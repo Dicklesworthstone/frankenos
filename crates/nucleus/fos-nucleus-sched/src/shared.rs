@@ -7,7 +7,7 @@
 
 use core::cmp::Reverse;
 use core::mem;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 use fos_frame_sync::{AllocBudget, IrqMask, IrqSpinMutex, IrqSpinMutexGuard, MpscInbox, YieldHook};
 use fos_nucleus_collections::FallibleVec;
@@ -15,13 +15,13 @@ use fos_nucleus_collections::FallibleVec;
 use crate::finalizers::{FinalizerLane, FinalizerRun, FinalizerTicket, FinalizerWork};
 use crate::timer::TimerError;
 use crate::{
-    Ahead, BALANCE_INTERVAL_NS, BudgetEvent, BudgetMode, CpuId, CpuLoad, CpuTopology,
-    DEFAULT_TIMESLICE_NS, DispatchAction, Ended, Floor, GroupId, GroupTurn, Holders, LaneKind,
-    MAX_CPUS, MAX_PRIORITY, NOMINAL_CAPACITY, PRIORITY_LEVELS, QueueChoice, SEND_AFTER_NS,
-    SchedError, SlotId, SlotRelinquishToken, Streaks, ThreadId, ThreadRecord, ThreadSpec,
-    ThreadState, TickOutcome, TurnHistory, VRUNTIME_SCALE, WAKE_THREAD_MASK, balance_room,
-    claim_of, count_turn, distance, even_share, hold_of, limit_credit, pack_wake_ticket, pick,
-    place_wake, preempts, share_of, unpack_wake_ticket,
+    Ahead, BALANCE_INTERVAL_NS, BudgetEvent, BudgetMode, CANCEL_STREAK_LIMIT, CpuId, CpuLoad,
+    CpuTopology, DEFAULT_TIMESLICE_NS, DispatchAction, Floor, GroupId, GroupTurn, MAX_CPUS,
+    MAX_PRIORITY, NOMINAL_CAPACITY, PRIORITY_LEVELS, QueueChoice, SEND_AFTER_NS, SchedError,
+    SlotId, SlotRelinquishToken, Streaks, ThreadId, ThreadRecord, ThreadSpec, ThreadState,
+    TickOutcome, Turn, TurnHistory, VRUNTIME_SCALE, WAKE_THREAD_MASK, balance_room, claim_of,
+    count_turn, distance, even_share, hold_of, limit_credit, pack_wake_ticket, pick, place_wake,
+    preempts, sees, share_of, unpack_wake_ticket,
 };
 
 /// The lock of a CPU's run queue has this id plus the number of the CPU.
@@ -59,6 +59,13 @@ impl<M: IrqMask> Copy for At<'_, M> {}
 #[derive(Default)]
 struct CpuBits([AtomicU64; 2]);
 
+/// The first CPU of this set in turn behind `after`, which is the last in turn itself.
+fn next_behind(after: CpuId, cpus: CpuSet) -> Option<CpuId> {
+    let first = (after + 1) % MAX_CPUS;
+    let steps = cpus.rotate_right(first as u32).trailing_zeros() as usize;
+    (cpus != 0).then_some((first + steps) % MAX_CPUS)
+}
+
 impl CpuBits {
     fn read(&self) -> CpuSet {
         let [low, high] = self.0.each_ref().map(|word| word.load(Ordering::Relaxed));
@@ -84,12 +91,7 @@ impl CpuBits {
     /// Take out the next one after this CPU, which is not taken itself.
     fn take_next(&self, after: CpuId) -> Option<CpuId> {
         loop {
-            let others = self.read() & !(1 << after);
-            if others == 0 {
-                return None;
-            }
-            let steps = others.rotate_right(after as u32).trailing_zeros();
-            let next = (after + steps as usize) % MAX_CPUS;
+            let next = next_behind(after, self.read() & !(1 << after))?;
             if self.take(1 << next) != 0 {
                 return Some(next);
             }
@@ -115,6 +117,32 @@ struct Slot {
     seat: AtomicU64,
 }
 
+/// A CPU asks for a slot for the holder of a lock.
+#[derive(Default)]
+struct Claim {
+    /// How strong the holder is that would run there, had it a slot, plus one. Only that CPU
+    /// writes it.
+    strength: AtomicU64,
+    /// Slots that the CPU got for its claims at each level since it last got one in turn.
+    /// Whoever gives it a slot writes this, or the CPU itself if it finds a free one.
+    row: [AtomicU32; PRIORITY_LEVELS],
+}
+
+impl Claim {
+    /// The CPU has got a slot that it was next in turn for, or that nobody else wants.
+    fn starts(&self) {
+        for level in &self.row {
+            level.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// The level of the thread that claims now.
+    fn level(&self) -> Option<&AtomicU32> {
+        let strength = self.strength.load(Ordering::Relaxed).checked_sub(1)?;
+        self.row.get(strength as usize / 4)
+    }
+}
+
 struct GroupShared {
     id: GroupId,
     weight: u64,
@@ -122,9 +150,13 @@ struct GroupShared {
     slots: FallibleVec<Slot>,
     /// CPUs with a ready thread of this group that found no slot.
     waiting: CpuBits,
-    /// For each CPU, if the group has a cap: how strong the holder of a lock is that would run
-    /// there, had it a slot, plus one. Only that CPU writes it.
-    claims: FallibleVec<AtomicU64>,
+    /// CPUs that lost their slot to a claim within a turn, and have not got one back for it. A
+    /// slot that such a CPU claims leaves the mark, also if the turn ends with that slot.
+    cut: CpuBits,
+    /// The CPU that last got a slot because it was next in turn.
+    served: AtomicUsize,
+    /// What each CPU claims, if the group has a cap.
+    claims: FallibleVec<Claim>,
     /// Idle CPUs that could take a ready thread of this group from another CPU, had
     /// there been a slot.
     helpers: CpuBits,
@@ -157,13 +189,19 @@ impl GroupShared {
                 .enumerate()
                 .map(move |s| (from, s))
         });
-        let (_, (id, slot)) = slots.find(|(from, (_, slot))| {
+        let (from, (id, slot)) = slots.find(|(from, (_, slot))| {
             slot.occupant.load(Ordering::Relaxed) == *from
                 && slot
                     .occupant
                     .compare_exchange(*from, tid + 1, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
         })?;
+        // Whoever gave it back found nobody else that waits.
+        if from == FREE
+            && let Some(claim) = self.claims.get(cpu)
+        {
+            claim.starts();
+        }
         Some(Some((id, slot.next_generation(1))))
     }
 
@@ -173,7 +211,7 @@ impl GroupShared {
         let waiting = self.waiting.read();
         let claims = self.claims.as_slice().iter();
         let claims = claims
-            .map(|claim| claim.load(Ordering::Relaxed))
+            .map(|claim| claim.strength.load(Ordering::Relaxed))
             .enumerate();
         claims
             .filter(|&(cpu, claim)| claim != 0 && waiting & (1 << cpu) != 0)
@@ -190,19 +228,50 @@ impl GroupShared {
         (claim > seat >> 32).then_some((claim, seat as u32 as CpuId))
     }
 
-    /// The next CPU to get a slot: the one with the strongest claim, or else the next in turn.
-    fn next_waiting(&self, cpu: CpuId) -> Option<CpuId> {
-        let claimed = self.claimed().map(|(to, _)| to).filter(|&to| to != cpu);
-        claimed
-            .filter(|&to| self.waiting.take(1 << to) != 0)
-            .or_else(|| self.waiting.take_next(cpu))
+    /// The next CPU to get a slot that `giver` does not need: the one with the strongest claim,
+    /// or else one that lost its slot to a claim within a turn, or else the next in turn. And
+    /// whether that is for its claim. It does not wait any more.
+    fn next_waiting(&self, giver: CpuId) -> Option<(CpuId, bool)> {
+        let claimed = self.claimed().map(|(to, _)| to).filter(|&to| to != giver);
+        if let Some(to) = claimed.filter(|&to| self.waiting.take(1 << to) != 0) {
+            return Some((to, true));
+        }
+        // In turn behind the last one that was, and not behind the giver: that one may have
+        // claimed its slot, and those behind it would come before others that have waited longer.
+        let last = self.served.load(Ordering::Relaxed);
+        loop {
+            let waiting = self.waiting.read() & !(1 << giver);
+            let cut = next_behind(last, waiting & self.cut.read());
+            let next = cut.or_else(|| next_behind(last, waiting))?;
+            if self.waiting.take(1 << next) != 0 {
+                return Some((next, false));
+            }
+        }
     }
 
-    /// Whoever has this slot does not need it any more. It goes to the next CPU
-    /// that waits for one, so that none waits forever. The answer is
-    /// that CPU. It has to dispatch, and there it uses the slot or passes it on.
+    /// This CPU has a slot from [`Self::next_waiting`]. Without a claim it has got one back, or
+    /// it was next in turn. Only in that last case it may claim as many as before: a slot that
+    /// it gets back is owed for a turn that it had, and the others have waited all the time.
+    fn serves(&self, cpu: CpuId, claimed: bool) {
+        let claim = self.claims.get(cpu);
+        if claimed {
+            if let Some(level) = claim.and_then(Claim::level) {
+                level.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if self.cut.take(1 << cpu) == 0 {
+            if let Some(claim) = claim {
+                claim.starts();
+            }
+            self.served.store(cpu, Ordering::Relaxed);
+        }
+    }
+
+    /// Whoever has this slot does not need it any more. It goes to the next CPU that waits for
+    /// one, and the answer is that CPU. It has to dispatch, and there it uses the slot or passes
+    /// it on.
     fn give_back(&self, slot: &Slot, cpu: CpuId) -> CpuSet {
-        if let Some(next) = self.next_waiting(cpu) {
+        if let Some((next, claimed)) = self.next_waiting(cpu) {
+            self.serves(next, claimed);
             let reserved = RESERVED | next as u64;
             slot.occupant.store(reserved, Ordering::Release);
             return 1 << next;
@@ -212,16 +281,19 @@ impl GroupShared {
         // With a full fence between the two steps on each side, one of the two
         // sees the other.
         fence(Ordering::SeqCst);
-        self.next_waiting(cpu).map_or(0, |next| {
-            match slot.occupant.compare_exchange(
+        self.next_waiting(cpu).map_or(0, |(next, claimed)| {
+            let reserved = RESERVED | next as u64;
+            let taken = slot.occupant.compare_exchange(
                 FREE,
-                RESERVED | next as u64,
+                reserved,
                 Ordering::Release,
                 Ordering::Relaxed,
-            ) {
-                // If someone was faster, that CPU looks and waits again.
-                Ok(_) | Err(_) => 1 << next,
+            );
+            // If someone was faster, that CPU looks and waits again, and keeps its place.
+            if taken.is_ok() {
+                self.serves(next, claimed);
             }
+            1 << next
         })
     }
 
@@ -333,38 +405,24 @@ impl RunQueue {
         self.ready.as_slice().iter().find(|t| t.id == tid)
     }
 
-    /// Count a dispatch out of this queue. The first cancelled thread of a
-    /// sweep freezes who else belongs to it (`fos-2pri`).
-    fn count(
+    /// This thread has been chosen out of this queue and begins its turn or goes on with it. The
+    /// answer is whether that counts as a turn of its group.
+    fn starts(
         &mut self,
         group: usize,
-        winner: &ThreadRecord,
+        winner: &mut ThreadRecord,
         choice: &QueueChoice,
         theft: bool,
-        capped: bool,
         now_ns: u64,
-    ) -> Ended {
-        let level = winner.effective_priority();
-        if !theft {
-            count_turn(&mut self.clock_turns, level, choice.overdue);
-        }
-        if choice.start_sweep {
-            for at in 0..self.ready.len() {
-                if let Some(t) = self.ready.get_mut(at)
-                    && t.group == winner.group
-                    && t.effective_priority() == level
-                    && t.lane.kind() == LaneKind::Cancel
-                {
-                    t.in_cancel_cohort = true;
-                }
+    ) -> bool {
+        let chosen = (winner.group, winner.effective_priority());
+        for at in 0..self.ready.len() {
+            if let Some(t) = self.ready.get_mut(at) {
+                sees(t, chosen, choice.start_sweep, !theft);
             }
         }
-        let boosted = capped.then(|| winner.is_boosted());
-        let lane = winner.lane.kind();
         let history = self.history.get_mut(group);
-        history.map_or(Ended::Nothing, |history| {
-            history.count(theft, level, lane, boosted, now_ns)
-        })
+        history.is_some_and(|history| history.starts(winner, theft, choice.overdue, now_ns))
     }
 }
 
@@ -674,7 +732,7 @@ impl SchedCore {
         let claimants = cap.map_or(0, |_| self.cpus.len());
         let mut claims = FallibleVec::try_with_capacity(claimants, budget)?;
         for _ in 0..claimants {
-            claims.try_push(AtomicU64::new(0), budget)?;
+            claims.try_push(Claim::default(), budget)?;
         }
         // Every CPU has its own part of these lists, so room to spare would add up.
         self.groups.try_reserve_exact(1, budget)?;
@@ -692,6 +750,8 @@ impl SchedCore {
             cap,
             slots,
             waiting: CpuBits::default(),
+            cut: CpuBits::default(),
+            served: AtomicUsize::new(0),
             claims,
             helpers: CpuBits::default(),
             clock_ns: Default::default(),
@@ -1450,7 +1510,8 @@ impl SchedCore {
         self.advance(port, now_ns)?;
         let me = self.cpu(port.cpu)?;
         let caller = port.current.as_ref().ok_or(SchedError::WrongState)?;
-        let (group, rest_ns, ended) = (caller.group, caller.slice_remaining_ns, caller.ended);
+        let (group, level) = (caller.group, caller.effective_priority());
+        let (rest_ns, turn) = (caller.slice_remaining_ns, caller.turn);
         let over = rest_ns == 0 || caller.budget.active_ns() == 0;
         // For `to`, if it has to wait here beside the caller.
         self.make_room(me, budget, at)?;
@@ -1461,18 +1522,19 @@ impl SchedCore {
         let away = self.put_away(port, ThreadState::Blocked, Some(seen), true, at);
         let mut left = away.as_ref().ok().and_then(|(_, left)| *left);
         if let Some(mut t) = taken {
+            let priority = t.effective_priority();
+            // At another level others were promised a turn, and not by that of the caller.
+            let same = (t.group, priority) == (group, level);
+            let new = Turn::new(priority, None, false);
+            t.turn = turn.filter(|_| same).or(Some(new));
             let goes = away.is_ok() && !over && !self.outranked(me, &t, at);
             let slot = goes.then(|| self.slot_after(&t, &mut left, port.cpu));
-            let priority = t.effective_priority();
             if let Some(slot) = slot.flatten() {
                 t.slice_remaining_ns = rest_ns;
-                let ended = if t.group == group {
-                    ended
-                } else {
-                    Ended::Nothing
-                };
+                t.lane.requeue(&mut port.next_seq);
+                t.ready_since_ns = port.now_ns;
                 self.enters_group(port, me, &t, t.group != group, &locked(&me.queue, at));
-                port.runs(t, slot, ended);
+                port.runs(t, slot);
                 // Whatever has come in since the last dispatch waits for the next one.
                 port.again |= !self.says(me, u64::from(priority) + 1, at);
                 self.confirm_left(port, left);
@@ -1483,6 +1545,8 @@ impl SchedCore {
                 self.take_seat(port, at);
                 return self.outcome(port, me, at).map(Some);
             }
+            // It has no turn after all.
+            t.ends_turn();
             self.join(port, me, t, at);
             if away.is_err() {
                 let own = self.kick_for(port.cpu, priority, at);
@@ -1921,11 +1985,14 @@ impl SchedCore {
         last: bool,
         at: At<'_, M>,
     ) -> Look {
-        // The holder of a lock takes the slot within a turn, which ends the turn.
-        let gives_way = self.gives_way(port);
-        let over = port.current.as_ref().is_none_or(|t| {
-            gives_up || gives_way || t.slice_remaining_ns == 0 || t.budget.active_ns() == 0
-        });
+        let current = port.current.as_ref();
+        let ends = current
+            .is_none_or(|t| gives_up || t.slice_remaining_ns == 0 || t.budget.active_ns() == 0);
+        // The holder of a lock takes the slot within a turn, which cuts the turn short.
+        let cut_at = self.gives_way(port);
+        let over = ends || cut_at.is_some();
+        let fell = current.is_some_and(ThreadRecord::has_fallen);
+        let chooses = over || fell;
         let held = port.slot();
         // At the end of a turn, a CPU that waits for a slot of the group gets it.
         let gives = held.filter(|_| over).is_some_and(|(id, ..)| {
@@ -1941,7 +2008,7 @@ impl SchedCore {
         let returning = port
             .current
             .as_ref()
-            .filter(|t| over && t.budget.active_ns() != 0);
+            .filter(|t| chooses && t.budget.active_ns() != 0);
         let facts = |t: &ThreadRecord| {
             let level = t.effective_priority();
             let (place, group) = self.group(t.group)?;
@@ -1949,18 +2016,15 @@ impl SchedCore {
             Some(GroupTurn {
                 id: t.group,
                 one_slot: group.cap == Some(1),
-                holders: match group.cap {
-                    Some(_) => history.holders(false, level),
-                    None => Holders::AsOthers,
-                },
+                holders_first: history.holders_first(false, level),
                 open: open(group),
                 vruntime_ns: self.clock(port, me, place)?,
                 total_service_ns: me.parts.get(place)?.service_ns.load(Ordering::Relaxed),
-                cancel_streak: history.streak(false, level),
+                cancel_streaks: history.streaks(false, level),
                 last_turn_ns: history.last_turn_ns(level),
             })
         };
-        let floor = over.then_some(Floor {
+        let floor = chooses.then_some(Floor {
             now_ns: port.now_ns,
             clock_turns: queue.clock_turns,
         });
@@ -1968,11 +2032,18 @@ impl SchedCore {
             queue.ready.as_slice().iter().chain(returning),
             self.groups.as_slice().iter().map(|group| group.id),
             facts,
-            returning.map(|t| (t.id, port.next_seq)),
+            returning.map(|t| {
+                let seq = if ends {
+                    port.next_seq
+                } else {
+                    t.lane.enqueue_seq()
+                };
+                (t.id, seq)
+            }),
             None,
             floor,
         );
-        if !over {
+        if !chooses {
             choice = choice.filter(|choice| {
                 let both = queue.find(choice.tid).zip(port.current.as_ref());
                 both.is_some_and(|(cand, cur)| preempts(cand, cur))
@@ -1981,7 +2052,10 @@ impl SchedCore {
         let winner = choice
             .as_ref()
             .and_then(|choice| queue.find(choice.tid))
-            .or(port.current.as_ref().filter(|_| choice.is_some() || !over));
+            .or(port
+                .current
+                .as_ref()
+                .filter(|_| choice.is_some() || !chooses));
         if let Some(t) = winner
             && !self.says(me, u64::from(t.effective_priority()) + 1, at)
         {
@@ -2020,7 +2094,7 @@ impl SchedCore {
                 },
             }
         }
-        if choice.is_none() && !over {
+        if choice.is_none() && !chooses {
             self.claim_slots(port, &queue, at);
             return Look::Runs;
         }
@@ -2032,29 +2106,50 @@ impl SchedCore {
             if t.budget.active_ns() == 0 {
                 stopped = Some(t);
             } else {
-                t.lane.requeue(&mut port.next_seq);
-                t.slice_remaining_ns = DEFAULT_TIMESLICE_NS;
-                t.ended = Ended::Nothing;
+                if ends {
+                    t.lane.requeue(&mut port.next_seq);
+                    t.slice_remaining_ns = DEFAULT_TIMESLICE_NS;
+                    t.ready_since_ns = port.now_ns;
+                    t.ends_turn();
+                } else if t.has_fallen() {
+                    t.turn = None;
+                } else if cut_at == Some(t.effective_priority())
+                    && let Some(turn) = &mut t.turn
+                {
+                    // Its slot goes to an equal on another CPU.
+                    turn.passed = turn.passed.saturating_add(1);
+                }
                 if choice.as_ref().is_some_and(|choice| choice.tid == t.id) {
                     winner = Some(t);
                 } else {
                     t.state = ThreadState::Ready;
                     t.on_queue_cpu = Some(port.cpu);
-                    t.ready_since_ns = port.now_ns;
                     queue.put(t, &me.count);
                 }
             }
         }
         if let Some(choice) = &choice
-            && let Some(t) = winner.or_else(|| queue.take(choice.tid, &me.count))
+            && let Some(mut t) = winner.or_else(|| queue.take(choice.tid, &me.count))
         {
-            let group = self.group(t.group);
-            let place = group.map_or(usize::MAX, |(place, _)| place);
-            let capped = group.is_some_and(|(_, group)| group.cap.is_some());
-            let ended = queue.count(place, &t, choice, false, capped, port.now_ns);
-            port.runs(t, slot, ended);
+            let place = self.group(t.group).map_or(usize::MAX, |(place, _)| place);
+            if queue.starts(place, &mut t, choice, false, port.now_ns) {
+                count_turn(
+                    &mut queue.clock_turns,
+                    t.effective_priority(),
+                    choice.overdue,
+                );
+            }
+            port.runs(t, slot);
         }
         if let Some(left) = left {
+            // The turn is still open, so this CPU gets the slot back before the next in turn.
+            if cut_at.is_some()
+                && !ends
+                && !fell
+                && let Some((_, group)) = self.group(left.0)
+            {
+                group.cut.add(port.cpu);
+            }
             self.leave_slot(port, left);
         }
         let missed = self.wait_for_slots(port, &queue, at);
@@ -2099,8 +2194,9 @@ impl SchedCore {
         missed
     }
 
-    /// Claim a slot for the holder of a lock that this CPU would run at once (§8.3). The CPU
-    /// with the weakest thread in a slot of the group has to look, if the claim is stronger.
+    /// Claim a slot for the holder of a lock that this CPU would run at once (§8.3), unless it
+    /// has got so many at that level that another CPU has to come first. The CPU with the
+    /// weakest thread in a slot of the group has to look, if the claim is stronger.
     /// Its thread may just have become weaker, and then it finds this claim itself: each side
     /// says what it has and then reads what the other one said, with a full fence in between.
     fn claim_slots<M: IrqMask>(
@@ -2117,24 +2213,26 @@ impl SchedCore {
             let may = |t: &&ThreadRecord| {
                 let level = t.effective_priority();
                 let history = queue.history.get(place);
+                let row = claim.row.get(usize::from(level));
                 own != Some(group.id)
+                    && row.is_some_and(|row| row.load(Ordering::Relaxed) < CANCEL_STREAK_LIMIT)
                     && t.group == group.id
                     && t.is_boosted()
-                    && history.is_some_and(|turns| turns.holders(false, level) == Holders::First)
+                    && history.is_some_and(|turns| turns.holders_first(false, level))
                     && port.current.as_ref().is_none_or(|cur| preempts(t, cur))
             };
             let ready = queue.ready.as_slice().iter().filter(may);
             let strongest = ready.map(|t| u64::from(claim_of(t)) + 1).max().unwrap_or(0);
             if strongest == 0 {
                 // Most CPUs claim nothing, so they only read here.
-                if claim.load(Ordering::Relaxed) != 0 {
-                    claim.store(0, Ordering::Relaxed);
+                if claim.strength.load(Ordering::Relaxed) != 0 {
+                    claim.strength.store(0, Ordering::Relaxed);
                 }
                 continue;
             }
             at.hook.yield_at("sched_waits");
             group.waiting.add(port.cpu);
-            claim.store(strongest, Ordering::Relaxed);
+            claim.strength.store(strongest, Ordering::Relaxed);
             at.hook.yield_at("sched_claims");
             fence(Ordering::SeqCst);
             if group.has_slot_for(port.cpu) {
@@ -2145,15 +2243,13 @@ impl SchedCore {
         }
     }
 
-    /// Whether the running thread has to leave its slot to the holder of a lock now.
-    fn gives_way(&self, port: &CpuPort) -> bool {
-        let held = port.slot().and_then(|(id, ..)| self.group(id));
-        let pressed = held.and_then(|(_, group)| group.pressed());
-        pressed
-            .zip(port.current.as_ref())
-            .is_some_and(|((claim, weakest), t)| {
-                weakest == port.cpu && claim > u64::from(hold_of(t)) + 1
-            })
+    /// If the running thread has to leave its slot to the holder of a lock now: the priority
+    /// level of that one.
+    fn gives_way(&self, port: &CpuPort) -> Option<u8> {
+        let (_, group) = self.group(port.slot()?.0)?;
+        let (claim, weakest) = group.pressed()?;
+        let holds = u64::from(hold_of(port.current.as_ref()?)) + 1;
+        (weakest == port.cpu && claim > holds).then_some(((claim - 1) / 4) as u8)
     }
 
     /// Say how strongly the running thread holds its slot, if that is new. A claim may have come
@@ -2217,7 +2313,7 @@ impl SchedCore {
         at: At<'_, M>,
     ) -> bool {
         t.slice_remaining_ns = DEFAULT_TIMESLICE_NS;
-        t.ended = Ended::Nothing;
+        t.ends_turn();
         // Not `expect`: that prints the error by `Debug`, which can call itself in `core`, and
         // the kernel's stack check (`FRM.03`) refuses an image with such a call.
         let Ok(mut cell) = self.cell(t.id, at) else {
@@ -2263,7 +2359,7 @@ impl SchedCore {
         requests.apply(&mut t, &mut port.next_seq);
         t.state = to;
         t.wake_gen = cell.wake_gen;
-        t.ended = Ended::Nothing;
+        t.ends_turn();
         if t.slice_remaining_ns == 0 {
             t.slice_remaining_ns = DEFAULT_TIMESLICE_NS;
         }
@@ -2344,14 +2440,11 @@ impl SchedCore {
             Some(GroupTurn {
                 id: t.group,
                 one_slot: group.cap == Some(1),
-                holders: match group.cap {
-                    Some(_) => history.holders(theft, level),
-                    None => Holders::AsOthers,
-                },
+                holders_first: history.holders_first(theft, level),
                 open: group.has_slot_for(cpu) || idle && group.gets_helper(cpu),
                 vruntime_ns: 0,
                 total_service_ns: 0,
-                cancel_streak: history.streak(theft, level),
+                cancel_streaks: history.streaks(theft, level),
                 last_turn_ns: 0,
             })
         };
@@ -2375,22 +2468,24 @@ impl SchedCore {
         let Some(mut t) = queue.take(choice.tid, &other.count) else {
             return false;
         };
-        let (theft, capped) = (group.cap != Some(1), group.cap.is_some());
-        let ended = queue.count(place, &t, &choice, theft, capped, port.now_ns);
+        queue.starts(place, &mut t, &choice, group.cap != Some(1), port.now_ns);
         me.parts.as_slice()[place]
             .members
             .fetch_add(1, Ordering::Relaxed);
         self.leaves_group(other, group.id);
         drop(queue);
 
+        // Its place was one in the other queue.
+        t.lane.requeue(&mut port.next_seq);
+        t.ready_since_ns = port.now_ns;
         self.requests_of(t.id, at).apply(&mut t, &mut port.next_seq);
         let priority = t.effective_priority();
-        port.runs(t, slot, ended);
+        port.runs(t, slot);
         port.again |= !self.says(me, u64::from(priority) + 1, at);
         // What this CPU claims is from before it had this thread.
         let claims = |group: &GroupShared| {
             let claim = group.claims.get(port.cpu);
-            claim.is_some_and(|claim| claim.load(Ordering::Relaxed) != 0)
+            claim.is_some_and(|claim| claim.strength.load(Ordering::Relaxed) != 0)
         };
         port.again |= self.groups.as_slice().iter().any(claims);
         self.offer(port, other, at);
@@ -2843,15 +2938,13 @@ impl SchedCore {
 
 impl CpuPort {
     /// This thread runs on this CPU now, with this slot of its group.
-    fn runs(&mut self, mut t: ThreadRecord, slot: Option<(SlotId, u64)>, ended: Ended) {
+    fn runs(&mut self, mut t: ThreadRecord, slot: Option<(SlotId, u64)>) {
         t.state = ThreadState::Running {
             cpu: self.cpu,
             slot,
         };
         t.last_cpu = self.cpu;
         t.on_queue_cpu = None;
-        t.in_cancel_cohort = false;
-        t.ended = ended;
         self.current = Some(t);
     }
 }

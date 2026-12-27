@@ -4,7 +4,7 @@
 
 use fos_fuzz::each;
 use fos_fuzz::nuc03::{
-    Kind, Oracle, Outcome, Plant, Scene, Slip, Tally, churn, flood, hold, race, roam,
+    Kind, Oracle, Outcome, Plant, Scene, Slip, Tally, churn, flood, hold, nap, race, roam,
 };
 use fos_fuzz::nuc03_smp::{
     DEFAULT_SMP_CPU_COUNTS, DEFAULT_SMP_LAB_SEEDS, run_nuc03_smp_fault_controls,
@@ -106,11 +106,11 @@ fn fos_8jmrg_lab_campaign_judges_order_starvation_and_budgets() {
         total.add(&sound(&name("flood"), 8, |seed| {
             flood(kind, seed, false, None)
         }));
+        total.add(&sound(&name("nap"), 48, |seed| {
+            nap(kind, seed, Plant::None, None)
+        }));
         let own: &[&str] = match kind {
-            Kind::Whole => &[
-                "repeated wake before the first arrived",
-                "turn of a lock holder under a cap",
-            ],
+            Kind::Whole => &["repeated wake before the first arrived"],
             Kind::Shared => &[
                 "spawn refused by a full inbox",
                 "request refused by a full inbox",
@@ -128,6 +128,13 @@ fn fos_8jmrg_lab_campaign_judges_order_starvation_and_budgets() {
             "sweep",
             "theft beside a sweep",
             "streak break",
+            "turn of a lock holder",
+            "turn after a run of lock holders",
+            "turn cut short",
+            "turn that goes on",
+            "turn that goes on on another CPU",
+            "turn after sixteen others",
+            "turn that ends below its level",
             "wake to the pinned CPU",
             "wake to an idle last CPU",
             "wake over lower work on the last CPU",
@@ -261,12 +268,13 @@ fn fos_8jmrg_lab_judge_catches_each_planted_defect() {
         check_cancel_bound(kind);
     }
     type Campaign = fn(Kind, u64, Plant, Option<Oracle>) -> Result<Outcome, String>;
-    let starve: Campaign = |kind, seed, _, only| flood(kind, seed, true, only);
+    let starve: Campaign = |kind, seed, plant, only| flood(kind, seed, plant != Plant::None, only);
     let planted = [
         (Oracle::Order, Plant::Lane, churn as Campaign),
         (Oracle::Deadline, Plant::Deadline, churn),
         (Oracle::Starvation, Plant::Lane, starve),
         (Oracle::Starvation, Plant::Level, hold),
+        (Oracle::Starvation, Plant::Urgent, nap),
         (Oracle::Share, Plant::Weight, hold),
         (Oracle::Conservation, Plant::Grant, churn),
         (Oracle::Conservation, Plant::Charge, churn),
@@ -289,7 +297,8 @@ fn fos_8jmrg_lab_judge_catches_each_planted_defect() {
         let (seed, fault) = (0..8)
             .find_map(|seed| Some((seed, run(seed)?)))
             .unwrap_or_else(|| panic!("{kind:?}: {oracle:?} missed {plant:?}"));
-        assert_eq!(fault.oracle, oracle);
+        let without = campaign(kind, seed, Plant::None, Some(oracle)).unwrap();
+        assert_eq!(without.first, None, "{kind:?}, seed {seed}: not the plant");
         println!("Simulated control {plant:?} in {kind:?}: seed {seed}, {fault:?}");
     }
 }

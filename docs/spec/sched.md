@@ -186,7 +186,13 @@ on this CPU, it runs at once, without a choice and without the queue. It goes on
 of the caller's turn, so two threads that call each other keep the CPU from the others for no
 longer than one that never stops. If both are of one group, the slot goes from one to the other
 in a new generation, and no other CPU sees it empty. If not, the caller's slot goes to whoever
-waits for it, and the other thread needs a free one of its own group.
+waits for it, and the other thread needs a free one of its own group. If both are also of one
+level, the other thread has the caller's turn with all that this turn has paid and waited for
+(dispatch order, step 5): what could not cut the caller short cannot cut it short either, and
+after a cut it goes on with the rest. Otherwise it begins a turn of its own with the rest of the
+slice. That is the caller's time, so this turn counts for nobody and pays nothing. A caller of a
+higher level can keep the threads of the lower level waiting through the threads that it calls,
+as it could by running itself.
 
 It takes the ordinary way instead, through the queue and the next dispatch, if the other thread
 is awake or slept elsewhere, if its budget is spent, if the CPU is leased to another group, if
@@ -248,19 +254,66 @@ verified independently for linearizability over the cross-CPU monotonic clock.
      queue**. An ordinary thread that runs on one CPU, or at another level, does
      nothing for an ordinary thread that waits here, so it must not restart this
      count. Thefts out of a queue have a count of their own, see step 6.
-     Inside a group with a cap, a PI-boosted lock holder outranks non-boosted
-     cancel threads so the holder clears its lock while the frozen cancel cohort
+     A PI-boosted lock holder outranks the other threads of its group and level,
+     cancellations too, so the holder clears its lock while the frozen cancel cohort
      still drains (`fos-2pri`, `fos-dej1`). Several such holders keep the order
-     of the lanes among themselves. Without a cap a boost gives the thread its
-     level and nothing more.
+     of the lanes among themselves.
      The debt of a boost is bounded. After `CANCEL_STREAK_LIMIT` turns of such
-     holders in a row, counted per group, level and run queue like the turns of the
-     cancel lane, the others go first for one turn. Nobody of the group and level
-     takes the CPU back within that turn.
+     holders, counted per group, level and run queue like the turns of the cancel
+     lane, the others go first for one turn. Nobody of the group and level takes the
+     CPU back within that turn. It starts the count again, and so does the next turn
+     of a holder if nobody else is there to take it. While a holder sleeps the others
+     run too, but it takes the CPU back when it wakes, and such a turn pays nothing.
+     So a holder that sleeps for a moment in each of its turns owes as much as one that
+     never does.
+     Holders and the others count their cancellations in a row apart. With one count
+     for both, the cancellations of a holder would use up the row of the others, and
+     the turn that it owes them would always go to the same one of their lanes.
+
+     *A turn that is cut short goes on later where it stopped*, as POSIX has it for
+     `SCHED_RR`. It is cut short if the thread still has slice and budget when a
+     stronger claim of its group or a higher level takes the CPU, or when its slot goes
+     to the holder of a lock on another CPU. The turn stays open then and belongs to the
+     thread, which keeps its place among its equals, the rest of its slice and the time
+     since when it has been waiting:
+     - When the level of the thread is served again, its open turn goes on before another
+       one begins, unless the thread that the rules above choose could cut it short. Of
+       several open turns the one goes on that is hardest to cut short, and among equals
+       the one whose thread came first.
+     - A turn counts once, when it begins: in the holders' count, among the cancellations
+       in a row and in the waits below. Going on counts for nothing and starts no sweep.
+     - While it waits, each dispatch of another thread of its group and level out of its
+       queue is one that went first, and so is each slot of its CPU that goes to a claim as
+       strong as itself. After `CANCEL_STREAK_LIMIT` of these nobody of the group and level
+       goes before this turn or cuts it short. The count stays with the turn when another
+       CPU takes the thread. There the thread has a new place, behind its equals.
+     - It pays what is due when it goes on, at the level at which it began. If the holders
+       have used up their count, the others get their one turn, and this is it. The
+       cancellations in a row before each of its parts count together, so that it needs no
+       second full row to be safe from the next one.
+     - It never pays for the kind of thread that began it. A turn that has been counted as a
+       cancellation, or as that of a holder, ends no long run of these, also if a direct switch
+       has handed it to an ordinary thread. Otherwise the two could pay their own debt in each
+       turn, and an ordinary thread that waits would never have one.
+     - It is over if the slice or the budget is used up or if the thread yields, blocks or
+       exits. After that the thread goes behind its equals. It is over too if the thread
+       falls below the level at which the turn began, because nobody has chosen it there.
+       Then the CPU chooses, and the thread keeps its place, its place in a sweep and the
+       rest of its slice.
+     Without this rule somebody who comes back at the right moment can take the same
+     thread's turn away for ever: beside a holder that sleeps briefly in each of its turns,
+     one of two threads that wait never had a whole turn. A first repair put all counts back
+     to what they were before a turn that was cut short. Then newcomers went before a member
+     of a sweep for ever, and a thread that two CPUs take from each other in turn was in no
+     count at all (`fos-dej1`).
   6. If the local CPU has no eligible work, steal via try-lock in topology order
      (cache sibling, home NUMA node, imbalanced remote node), taking `Cancel`,
-     then `Timed`, then at most half the cold end of `Ready`, never stealing
-     pinned, direct-switch, leased-core, or team threads.
+     then `Timed`, then the `Ready` thread that has waited longest. A theft takes
+     one thread, where §8.5 allows a batch of up to half of what the victim can
+     spare. Never steal a pinned thread or one of a leased core. The rule also
+     covers direct-switch partners and teams, but nothing makes a thread one of
+     these yet: a call runs at once or waits in the ordinary way, and teams come
+     with `NUC.04`.
      Choose the victim group at the highest stealable priority by that
      lane order. Apply the same one-slot holder, streak break, sweep,
      severity and FIFO rules as a local turn within the chosen group.
@@ -276,6 +329,9 @@ verified independently for linearizability over the cross-CPU monotonic clock.
        no member of the last one waits there at that level. If all that
        remain must stay, it takes the first arrival among the others,
        whatever its severity, and starts no sweep.
+     - An open turn that waits there does not count a theft as one that went first.
+     A sweep belongs to a level. A member that changes its level has no place in the sweep
+     of the new one. It has its place again when it comes back.
      In a one-slot group a thief competes for the owner's only slot. It
      follows the owner's order there, pinned threads included, and its
      thefts count as turns of the owner.
@@ -380,8 +436,9 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   queue for `GROUP_WAIT_NS` and the group had no turn. When a turn ends and the
   clocks have given the last `CLOCK_TURN_LIMIT` turns of that CPU and level, the group
   that has been overdue for longest gets the next one. Within the group step 5
-  decides. The turn is charged like any other. A preemption does not use this rule,
-  and a theft neither uses it nor ends a wait.
+  decides. The turn is charged like any other. If it is cut short, it goes on by the same
+  rule before the clocks choose. A preemption does not use this rule, and a theft neither
+  uses it nor ends a wait.
   The price: these turns do not follow the weights. They are at most one in 17 of a
   CPU and level, however many groups wait, and one slice per `GROUP_WAIT_NS` for each
   group.
@@ -487,7 +544,29 @@ verified independently for linearizability over the cross-CPU monotonic clock.
     It waits for the end of a turn, like others.
   - The debt bounds claims as well. When it is used up, the CPU waits for the end of a turn,
     so that turn is a whole one. With the slot that it gets then, it may claim again.
-  A waiting thread without a boost never interrupts another CPU for a slot.
+  - A turn that loses its slot to a claim is still open (dispatch order, step 5). If another CPU
+    gives a slot up and nobody claims it, it goes back to the CPU with the open turn before it
+    goes to the next in turn. "In turn" means behind the CPU that last got a slot in this way.
+    Behind the CPU that gives the slot back, two CPUs could use the claims of one to let the
+    other come first again and again.
+  - The debt alone does not bound claims. Another thread of the CPU can pay it while the CPU
+    keeps the slot, and then no other CPU has had anything. So each CPU also counts the slots
+    that it gets by claims at a level. After `CANCEL_STREAK_LIMIT` of them it claims no more at
+    that level until it gets a slot in turn, or one that nobody else waits for. A slot that it
+    gets back for an open turn does not start the count again: others have waited all the time.
+  - So holders on several CPUs cannot keep a slot among themselves. Take a group with one slot
+    and `n` CPUs, and a thread that waits alone on its CPU. Until its turn is over, each other
+    CPU gets at most one slot in turn, and by claims at one level at most `CANCEL_STREAK_LIMIT`
+    before that one and as many after it. Each claim cuts at most one turn short, and that CPU
+    gets the slot back once. One turn may have been open before. So the others have the slot at
+    most `(4 * CANCEL_STREAK_LIMIT + 2) * (n - 1)` times, if the holders stay at one level.
+  A waiting thread without a boost never interrupts another CPU for a slot. If a thread of a
+  higher level on the same CPU uses the slot that the CPU gets in turn, the others there wait
+  for the next one. One wake of such a thread in each turn of the other CPUs is enough to keep
+  them waiting for ever. A holder that may claim no more waits like the others, also for claims of
+  lower levels. And a slot that comes in turn while an equal of another group runs is passed on at
+  once. So a thread of a group with a cap can wait for ever beside an equal of another group, with
+  a cap or without, if the slices end at different moments. Caps belong to `NUC.04` (`fos-hiw39`).
 * **Budget charging:** Elapsed execution normalized by core capacity debits the
   active `BudgetMode`. Under `BudgetMode::Own`, exhaustion throttles, cancels
   (`CostBudget`), or fails per policy at a safe preemption boundary. Under
@@ -532,16 +611,27 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   ceiling `C_max` protects critical services.
   The bound in group turns: let `C` be the largest number of cancel-lane threads
   of one group and priority that waited in a run queue while one of them, `T`,
-  waited there. `T` runs within `2C + ceil(2C / CANCEL_STREAK_LIMIT)` dispatches
-  that take a thread of that group and priority out of that queue. If `T` may not
+  waited there. `T` runs within `2C + ceil(2C / CANCEL_STREAK_LIMIT)` turns of threads
+  of that group and priority that begin out of that queue. A turn that is cut short counts
+  once, however many parts it has. Turns that were open already when `T` came, at most one of
+  each other thread, go on besides. If `T` may not
   be stolen, only the turns of its own CPU count, and thefts cost it nothing.
   At most `C - 1` were there first and go before it, at most `C - 1` go before
   it in its own sweep, and each of the two streak counts adds one ordinary turn
-  at once and one for each full streak. Turns of a boosted holder in a group with a cap
-  do not count here. At most `CANCEL_STREAK_LIMIT` of them come between two others, so
-  they multiply the bound by `CANCEL_STREAK_LIMIT + 1` at the most. Each run queue
-  has its own count. How long a thread may keep its boost is not limited, only what
-  that costs the others.
+  at once and one for each full streak. Turns of a boosted holder
+  do not count here, and neither do its cancellations. At most `CANCEL_STREAK_LIMIT` of
+  its turns come before the others have one that it cannot cut short, so they multiply
+  the bound by `CANCEL_STREAK_LIMIT + 1` at the most. Each run queue has its own count.
+  How long a thread may keep its boost is not limited, only what that costs the others.
+  For each thread there is a second bound, on whole turns, in however many parts. While a
+  thread without a deadline is ready and has not ended a turn, the others of its group and
+  level end at most `M + 1` of theirs beside it, where `M` is the largest number of others
+  there. Cancelled threads among them multiply this by
+  `CANCEL_STREAK_LIMIT + 1`, and so do holders. This goes on when another CPU steals the
+  thread. If a CPU sends it away within its turn, it can find one running each time, and
+  that is one more. Time that another level lends with a call is that level's and does not count
+  here (§8.6). A thread with a deadline can go first
+  for ever, and beside one there is no such bound.
   Between groups: while a group has eligible work in a run queue, at the highest level
   there that has any, it gets a turn of that CPU within `GROUP_WAIT_NS` and
   `(CLOCK_TURN_LIMIT + 1) * G` further turns, where `G` is the largest number of groups
@@ -555,8 +645,8 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   While these sets stay the same, the service of a group over any window differs
   from the reference by at most
   `4 * cpus * (BALANCE_INTERVAL_NS + 2 * DEFAULT_TIMESLICE_NS)` nominal ns
-  `[TARGET]`, apart from the turns of overdue groups. The lab checks this number; `PL-sched` decides whether it is good
-  enough on hardware (`OQ-58`).
+  `[TARGET]`, apart from the turns of overdue groups. The lab checks this number for groups
+  without a cap; `PL-sched` decides whether it is good enough on hardware (`OQ-58`).
   These sets are not given when threads may move. In `SchedCore` a group whose threads
   may go to any CPU, and that has at least one for each, gets the share that it would
   have with work on all of them, wherever its threads began: within a tenth
@@ -653,13 +743,19 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   phases of changing and of constant demand. Judge every step. Each of the four
   history oracles must catch its own planted defect: the scheduler is given a
   different deadline, lane, weight or grant than the judge.
+  In campaign `nap` one thread goes first, sleeps after a moment and comes back soon, so
+  that it cuts the turns of the others short. The judge counts there, as in every campaign,
+  how many whole turns the others have while a thread waits for one. This count knows
+  nothing of lanes, places and streaks. It must catch cancelled threads that the scheduler
+  was given as threads with a deadline.
 * `fos-8jmrg` under Miri: host threads act as CPUs on one `SchedCore`, with the
   reorderings that Rust allows. One test stops a CPU right after it has said that a
   thread's registers are saved. The CPU that runs the thread next must read what was
   saved. It fails if that word is stored without `Release` ordering. Another test
   lets two CPUs cross: one falls asleep while the other wakes a thread, or one waits
   for a slot while the other leaves it. Whoever comes second must see the first, and
-  that fails without any one of the full fences between them. In another a CPU falls asleep
+  that fails without any one of the full fences between them. Without Miri these tests see no
+  missing fence, and no gate lane runs Miri on this crate yet. In another a CPU falls asleep
   while a second one saves the registers of a thread that the first may take. Either the
   first takes it or the second calls it. That fails without the fence before either look, the
   one at the queues and the one at the set of idle CPUs. In another a thread leaves the only slot
@@ -705,8 +801,31 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
 * `fos-dej1`, claims: give the holder of a lock its slot from the weakest of the threads that
   have one on other CPUs, whatever lane that is in, and from nobody who is as strong. Change the
   strength of an occupant while the claim is on its way, and take both steps of each side in
-  every order: no order may end with the holder waiting beside a weaker thread. A holder that
-  never gives its boost back leaves every other CPU a whole turn in each round of its debt.
+  every order: no order may end with the holder waiting beside a weaker thread. Beside a holder
+  that never gives its boost back, a thread on another CPU has its whole slice in each round of
+  the debt, in as many parts as the holder makes of it.
+  Beside one that never stops, or that sleeps for a moment in each turn, a cancelled thread and
+  an ordinary one both have their turns, at places in the order that are worked out by hand.
+  Cut turns short from within the group, from a higher level and from another CPU, with two and
+  three threads that wait. Each has its slices in the order in which they came, in as many parts
+  as it takes, and each turn counts once. After a theft the thread has a new place.
+  Let new cancellations come while a member of a sweep is cut short, change its level in between,
+  let two CPUs take the same thread from each other, and let holders on two CPUs ask for the only
+  slot by turns while a third one waits. Each of these four took a thread's turn away for ever, or
+  let newcomers go first for ever, under the first repair.
+  Two more schedules kept the only slot from a thread for ever under a later one. In the first,
+  claims leave a turn open again and again. In the second, one holder pays the debt of another
+  while their CPU keeps the slot, beside a thread of a lower level. The thread that waits gets the
+  slot after a bounded number of turns in both.
+  Most conditions of the rule have a case, worked out by hand, in which they alone decide: a place in
+  a sweep counts at its level, stays over a cut and ends with the next turn there; what a turn has
+  paid protects it at its own level; a theft is no turn of another thread; a group whose turn was
+  cut short still waits, and the parts of a turn count once. With one slot for four CPUs, the
+  strongest claim goes first, then a CPU whose turn is still open, then the next in turn. The order
+  among several open turns, and what a cut leaves of a place, are decided in the seeded campaign.
+  In the seeded campaign somebody sleeps for a moment in each turn, on one CPU or on two between
+  which the others are taken to and fro, and gives its lock back and takes it again. The judge
+  keeps an account of open turns of its own.
   In a race of two to four CPUs with fewer slots than CPUs, only the locks change that threads
   hold. Whenever no CPU is inside the scheduler and no interrupt is on its way, no holder that
   could run at once waits for the slot of a weaker thread. The observer judges the turns before
@@ -723,5 +842,6 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   machine-wide group lag bound at `BALANCE_INTERVAL_NS = 10_000_000`, shorten the
   rebalance interval or restate DEC-33 as per-CPU fairness with published lag.
 * `NUC.04` (G3) owns Linux `rseq` abort binding and real virtual-CPU slot
-  enumeration; until then G1 reports physical CPU counts and returns `ENOSYS` for
-  `rseq`.
+  enumeration. Until then G1 reports physical CPU counts, and `rseq` has the status
+  `absent` in `registries/linux_abi.toml`, which means `ENOSYS`. No test asks for it by
+  name yet (`fos-2pri`).

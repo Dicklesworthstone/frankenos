@@ -741,6 +741,29 @@ fn check_full_inbox() {
 fn fos_dej1_effective_priority_pi_boost_cancel_timed_edf_ready_order() {
     check_rule_order();
     check_holder_debt();
+    check_turns_in_parts();
+    check_slot_in_parts();
+    check_place_after_a_cut();
+    check_floor_after_a_cut();
+    check_cut_after_a_theft();
+    check_debt_after_a_cut();
+    check_wait_after_a_theft();
+    check_cut_after_a_call();
+    check_debt_beside_sleepers();
+    check_newcomer_after_cuts();
+    check_sweep_of_another_level();
+    check_cuts_on_two_cpus();
+    check_slot_debt_across_cpus();
+    check_places_in_a_sweep();
+    check_debts_of_another_level();
+    check_thefts_are_no_turns_of_others();
+    check_wait_of_an_open_turn();
+    check_place_after_a_theft();
+    check_place_after_a_call();
+    check_slot_claims_of_a_higher_level();
+    check_slots_in_turn();
+    check_wait_beside_claims();
+    check_claims_in_a_row();
     check_displacement();
     check_cancel_among_ready();
     check_slot_claims();
@@ -1185,6 +1208,12 @@ trait Load {
     }
     /// Somebody of this level waits for a lock of the thread.
     fn lends(&mut self, id: u64, level: u8);
+    /// The running thread of CPU 0 waits for something, and then it comes.
+    fn sleeps(&mut self) -> u64 {
+        self.sleeps_on(0)
+    }
+    fn sleeps_on(&mut self, cpu: usize) -> u64;
+    fn wakes(&mut self, id: u64);
     /// The thread that the last look of `cpu` sent away, and where it went.
     fn sent(&mut self, _cpu: usize) -> Option<(u64, usize)> {
         None
@@ -1209,6 +1238,16 @@ impl Load for Scheduler<'_> {
         self.set_pi_boost(id, Some(level)).unwrap();
     }
 
+    fn sleeps_on(&mut self, cpu: usize) -> u64 {
+        let mut budget = AllocBudget::unlimited();
+        let slept = self.block_current(cpu, false, &mut budget, &NoopYield);
+        slept.unwrap().0
+    }
+
+    fn wakes(&mut self, id: u64) {
+        self.wake_remote(id, &NoopYield).unwrap();
+    }
+
     fn parts(&self, group: u64) -> Vec<u64> {
         self.group(group).unwrap().per_cpu_share.as_slice().to_vec()
     }
@@ -1227,6 +1266,14 @@ impl Load for SharedTurns {
     fn lends(&mut self, id: u64, level: u8) {
         let at = quiet(0, &self.mask);
         self.core.set_pi_boost(id, Some(level), at).unwrap();
+    }
+
+    fn sleeps_on(&mut self, cpu: usize) -> u64 {
+        sleeps(self, cpu)
+    }
+
+    fn wakes(&mut self, id: u64) {
+        self.core.wake(id, quiet(0, &self.mask)).unwrap();
     }
 
     fn sent(&mut self, cpu: usize) -> Option<(u64, usize)> {
@@ -1355,6 +1402,12 @@ fn check_waiting_groups() {
         assert!(got.iter().all(|(turns, _)| *turns != 0), "{got:?}");
         let longest = got[1..].iter().map(|(_, longest)| *longest).max();
         assert!(longest <= Some(wait + (light + 1) * turns), "{got:?}");
+    }
+
+    // The turn of one thread is a turn of its group. The other one does not make it overdue again.
+    for s in loads(1, &[1000, 1]) {
+        let got = turns_under(s, 1, &[(1, 0), (2, 0), (2, 0)], slices);
+        assert!((2..=5).contains(&(got[1].0 + got[2].0)), "{got:?}");
     }
 }
 
@@ -1914,6 +1967,54 @@ fn check_finalizer_timer() {
     assert_eq!(sched.compute_next_deadline(0), Ok(None));
 }
 
+/// The oracle names each way in which the records of a thread and of a CPU can contradict each
+/// other. Thread 1 runs on CPU 0, thread 2 waits there, and CPU 1 has nothing.
+fn check_thread_oracle() {
+    let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut found = Vec::new();
+    for planted in [
+        OracleFault::DuplicateRunnableInstance(2),
+        OracleFault::RunningCpuMismatch(1),
+        OracleFault::RunningCpuMismatch(2),
+        OracleFault::QueueMetadataMismatch(2),
+        OracleFault::ThreadRunningOnTwoCpus(1),
+        OracleFault::LeakedRunQueueLock(1),
+    ] {
+        let mut b = AllocBudget::unlimited();
+        let mut s = Scheduler::try_new(&cpus, 4, &mut b).unwrap();
+        s.add_group(1, 100, None, &mut b).unwrap();
+        for id in [1, 2] {
+            let t = spec(id, 1, 4, LaneKind::Ready, 0, None);
+            s.spawn_thread(t, &mut b, &NoopYield).unwrap();
+        }
+        s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+        SchedulerOracle::verify(&s).unwrap();
+        assert_eq!(s.cpu(0).unwrap().current, Some(1));
+        match planted {
+            OracleFault::DuplicateRunnableInstance(id) => {
+                let queue = &mut s.cpu_mut(1).unwrap().local_threads;
+                queue.try_push(id, &mut b).unwrap();
+            }
+            OracleFault::RunningCpuMismatch(1) => s.cpu_mut(0).unwrap().current = None,
+            OracleFault::QueueMetadataMismatch(id) => {
+                s.thread_mut(id).unwrap().on_queue_cpu = Some(1);
+            }
+            OracleFault::RunningCpuMismatch(id) | OracleFault::ThreadRunningOnTwoCpus(id) => {
+                s.cpu_mut(1).unwrap().current = Some(id);
+            }
+            _ => {
+                let locks = &mut s.cpu_mut(1).unwrap().lock_state;
+                let own = LockClass::RunQueue(1);
+                locks.acquire(own, &mut b, &NoopYield).unwrap();
+            }
+        }
+        let fault = SchedulerOracle::verify(&s).unwrap_err();
+        assert_eq!(fault, planted);
+        found.push(fault);
+    }
+    observed("planted-thread", format!("{found:?}"));
+}
+
 /// The oracle names each way in which a slot can have a wrong owner.
 fn check_slot_oracle() {
     let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
@@ -1953,9 +2054,11 @@ fn check_slot_oracle() {
 fn fos_5gru_delayed_slot_relinquishment_rejects_simultaneous_and_stale_handoff() {
     check_leased_handoff();
     check_slot_oracle();
+    check_thread_oracle();
     check_slot_generations();
     check_used_tokens();
     check_calls_within_a_turn();
+    check_debts_after_a_call();
     check_calls_between_groups();
     check_calls_that_wait();
     check_refused_calls();
@@ -2261,6 +2364,49 @@ fn check_calls_within_a_turn() {
     }
     observed("calls", format!("{handed:?}"));
 
+    // Thread 1 has its turn because thread 10, which holds a lock and never stops, has used up its
+    // debt. Within the group that turn is whole, for whomever thread 1 calls. A thread of another
+    // group has no part in it, and there thread 11 goes first. Nor has one of a higher level:
+    // thread 12 had no turns there.
+    for (group, level) in [(1, 4), (2, 4), (1, 5)] {
+        let server = ThreadSpec {
+            group,
+            ..stays(2, level, Ready, 0)
+        };
+        let mut s = caller_and_server(2, None, server);
+        for (id, of) in [(10, 1), (11, 2)].into_iter().take(group as usize) {
+            s.add(ThreadSpec {
+                group: of,
+                ..stays(id, 3, Ready, 0)
+            });
+            s.lends(id, 4);
+        }
+        let mut order = vec![looks(&mut s, 0).0.unwrap()];
+        while !order.ends_with(&[1]) || !order.contains(&10) {
+            assert!(order.len() < 100, "thread 1 never has its turn: {order:?}");
+            let end = s.due.unwrap();
+            s.look(0, end);
+            order.push(s.ports[0].current().unwrap().id);
+        }
+        let turns = order.iter().filter(|&&id| id == 10).count();
+        assert_eq!(turns, CANCEL_STREAK_LIMIT as usize, "{order:?}");
+        let end = s.due.unwrap();
+        let quarter = (end - s.now) / 4;
+        let direct = calls(&mut s, 0, 2, end - 2 * quarter);
+        assert_eq!(direct, Ok(group == 1), "thread 2 of group {group}");
+        if level == 5 {
+            s.add(stays(12, 3, Ready, 0));
+            s.lends(12, 5);
+            s.look(0, end - quarter);
+            assert_eq!(s.ports[0].current().unwrap().id, 12);
+        } else if group == 1 {
+            for (now, runs) in [(end - quarter, 2), (end, 10)] {
+                s.look(0, now);
+                assert_eq!(s.ports[0].current().unwrap().id, runs);
+            }
+        }
+    }
+
     // A call counts as a wake. Whoever ran for it does not sleep with the count from before.
     let mut s = caller_and_server(1, None, stays(2, 4, Ready, 0));
     let before = s.core.wakes_of(2, quiet(0, &s.mask)).unwrap();
@@ -2269,6 +2415,109 @@ fn check_calls_within_a_turn() {
     let (at, port) = (quiet(0, &s.mask), &mut s.ports[0]);
     let slept = s.core.block(port, s.now, before, false, at);
     assert_eq!(slept, Err(SchedError::WakePending));
+}
+
+/// A turn has been counted as what its thread was when it began. So it ends no long run of that
+/// kind, also if a call hands it to another thread and a higher level cuts it short there. Nor does
+/// the time that a higher level lends with a call. Thread 14 never stops, is cancelled or holds a
+/// lock, and calls thread 12, or thread 6 does while thread 14 sleeps. Thread 1 waits. In the last
+/// case thread 14 is the holder, and cancelled thread 13 owes thread 1 a turn too. (`fos-5gru`, §8.6)
+fn check_debts_after_a_call() {
+    use LaneKind::{Cancel, Ready};
+    let limit = CANCEL_STREAK_LIMIT;
+    // The most turns that others had in a row, by case.
+    let mut rows = [0; 9];
+    for (case, longest) in rows.iter_mut().enumerate() {
+        let beside = case == 8;
+        let slots = [None, Some(1)][case & 1];
+        let lane = [Cancel, Ready][usize::from(case & 2 != 0 || beside)];
+        let from_above = case & 4 != 0;
+        let (turns, most) = match beside {
+            true => (4 * (limit + 1) * (limit + 1), (limit + 1) * (limit + 1)),
+            false => (30 * limit, limit),
+        };
+        let what = format!("slots {slots:?}, {lane:?}, from above {from_above}, beside {beside}");
+        let mut s = shared_turns(1, &[100], slots);
+        let runs = |s: &mut SharedTurns| looks(s, 0).0.unwrap();
+        let mut sleepers = vec![(5, 5, Ready), (6, 5, Ready), (12, 4, Ready)];
+        sleepers.extend(beside.then_some((13, 4, Cancel)));
+        for (id, level, lane) in sleepers {
+            s.add(stays(id, level, lane, 0));
+            assert_eq!((runs(&mut s), sleeps(&mut s, 0)), (id, id));
+        }
+        s.add(stays(14, 3 + u8::from(lane == Cancel), lane, 0));
+        if lane == Ready {
+            s.lends(14, 4);
+        }
+        s.add(stays(1, 4, Ready, 0));
+        let cut = |s: &mut SharedTurns, wakes: Option<u64>| {
+            s.wakes(5);
+            assert_eq!(runs(s), 5, "{what}");
+            if let Some(id) = wakes {
+                s.wakes(id);
+            }
+            assert_eq!(sleeps(s, 0), 5);
+        };
+        // Thread 13 sleeps at the end of each of its turns, or else nobody would run by a call.
+        let (mut row, mut had, mut called) = (0, 0, 0);
+        let mut asleep = [true, beside];
+        for _ in 0..turns {
+            let now = runs(&mut s);
+            let end = s.due.unwrap();
+            if now == 1 {
+                (row, had) = (0, had + 1);
+            } else if now != 12 {
+                row += 1;
+                assert!(row <= most, "{what}: {row} turns in a row, {had} of 1");
+                *longest = row.max(*longest);
+            }
+            match now {
+                12 if from_above => {
+                    assert_eq!(sleeps(&mut s, 0), 12);
+                    asleep[0] = true;
+                    continue;
+                }
+                12 => {
+                    let now = s.now;
+                    assert_eq!(calls(&mut s, 0, 14, now), Ok(true), "{what}");
+                    asleep[0] = true;
+                }
+                13 => {
+                    s.now = s.now.max(end - 1_000);
+                    assert_eq!(sleeps(&mut s, 0), 13);
+                    asleep[1] = true;
+                    continue;
+                }
+                14 if asleep[0] && from_above => {
+                    s.now = s.now.max(end - 1_000);
+                    assert_eq!(sleeps(&mut s, 0), 14);
+                    s.wakes(6);
+                    assert_eq!(runs(&mut s), 6);
+                    let now = s.now;
+                    assert_eq!(calls(&mut s, 0, 12, now), Ok(true), "{what}");
+                    (asleep[0], called) = (false, called + 1);
+                    cut(&mut s, Some(14));
+                    continue;
+                }
+                14 if asleep[0] && (asleep[1] || !beside) => {
+                    let half = end - DEFAULT_TIMESLICE_NS / 2;
+                    assert_eq!(calls(&mut s, 0, 12, half), Ok(true), "{what}");
+                    called += 1;
+                    cut(&mut s, beside.then_some(13));
+                    asleep = [false; 2];
+                    continue;
+                }
+                _ => {}
+            }
+            let end = s.due.unwrap();
+            s.look(0, end);
+        }
+        assert!(
+            had >= turns / (3 * most) && called >= limit,
+            "{what}: {had} turns, {called} calls"
+        );
+    }
+    observed("debts-after-a-call", format!("{rows:?}"));
 }
 
 /// The caller's slot goes to whoever waits for it if the other thread is of another group. That
@@ -2354,6 +2603,24 @@ fn check_calls_that_wait() {
     assert_eq!(looks(&mut s, 0), (Some(1), 0));
     assert_eq!(calls(&mut s, 0, 2, end), Ok(false));
     assert_eq!(looks(&mut s, 0), (Some(3), 0));
+
+    // The caller has no time left in the middle of its turn, so there is no turn to go on with.
+    let mut s = shared_turns(1, &[100], None);
+    s.add(stays(2, 4, Ready, 0));
+    assert_eq!(looks(&mut s, 0), (Some(2), 0));
+    assert_eq!(sleeps(&mut s, 0), 2);
+    let remaining_ns = 1_000;
+    s.add(ThreadSpec {
+        budget: BudgetMode::Own {
+            remaining_ns,
+            exhaustion: ExhaustionPolicy::Throttle,
+        },
+        ..stays(1, 4, Ready, 0)
+    });
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+    let now = s.now + remaining_ns;
+    assert_eq!(calls(&mut s, 0, 2, now), Ok(false));
+    assert_eq!(looks(&mut s, 0), (Some(2), 0));
 
     // It slept on another CPU, or is awake already.
     let mut s = shared_turns(2, &[100], None);
@@ -2644,13 +2911,13 @@ fn check_occupied_slot() {
         s.dispatch_cpu(0, &mut budget, &NoopYield),
         Ok(DispatchAction::Continue { thread: 2, .. })
     ));
-    assert!(!s.thread(3).unwrap().in_cancel_cohort);
+    assert!(!s.thread(3).unwrap().in_sweep());
     s.set_pi_boost(2, None).unwrap();
     assert_eq!(
         s.dispatch_cpu(0, &mut AllocBudget::fail_on(1), &NoopYield),
         Err(SchedError::OutOfMemory)
     );
-    assert!(!s.thread(3).unwrap().in_cancel_cohort);
+    assert!(!s.thread(3).unwrap().in_sweep());
     s.mark_cancel(1, 7).unwrap();
     assert!(matches!(
         s.dispatch_cpu(0, &mut budget, &NoopYield),
@@ -2661,7 +2928,14 @@ fn check_occupied_slot() {
             ..
         })
     ));
-    assert!(s.thread(3).unwrap().in_cancel_cohort);
+    // It goes on with the turn that was cut short. The next one that begins starts a sweep.
+    assert!(!s.thread(3).unwrap().in_sweep());
+    let next = s.yield_current(0, 1, &mut budget, &NoopYield);
+    assert!(
+        matches!(next, Ok(DispatchAction::Switch { to: 1, .. })),
+        "{next:?}"
+    );
+    assert!(s.thread(3).unwrap().in_sweep());
     assert_eq!(s.cpu(1).unwrap().local_threads.as_slice(), &[4]);
     SchedulerOracle::verify(&s).unwrap();
 }
@@ -2894,8 +3168,89 @@ fn fos_inv_34_donated_budget_never_throttles_server_and_records_caller_debt() {
     SchedulerOracle::verify(&s_reg).unwrap();
 }
 
+/// The same boundaries on the scheduler that the kernel runs. A thread that works for a caller is
+/// never throttled: when the caller's time is spent it goes on with its reserve, and when that is
+/// spent too it stops. (`FOS-INV-34`)
+fn check_donation_in_core() {
+    let donated = |caller_remaining_ns, server_grace_ns, caller_debt_ns, call_cancelled| {
+        BudgetMode::Donated {
+            caller_region: 7,
+            caller_remaining_ns,
+            server_grace_ns,
+            caller_debt_ns,
+            call_cancelled,
+        }
+    };
+    let serves = |budget| {
+        let s = shared_turns(1, &[100], Some(1));
+        let server = ThreadSpec {
+            budget,
+            ..stays(1, 4, LaneKind::Ready, 0)
+        };
+        let spawned = s.core.spawn(&server, quiet(0, &s.mask));
+        spawned.map(|_| s)
+    };
+    for budget in [
+        donated(0, 3, 0, false),
+        donated(5, 0, 0, false),
+        donated(5, 3, 0, true),
+    ] {
+        let refused = serves(budget).err();
+        assert_eq!(refused, Some(SchedError::BudgetExhausted), "{budget:?}");
+    }
+    let tick = |s: &mut SharedTurns, now_ns| {
+        let (at, port) = (quiet(0, &s.mask), &mut s.ports[0]);
+        let mut budget = AllocBudget::unlimited();
+        let next = s.core.tick(port, now_ns, &mut budget, at).unwrap();
+        if !matches!(next.action, DispatchAction::Continue { .. }) {
+            s.core.switched(port, at).unwrap();
+        }
+        let runs = port.current().map(|t| t.id);
+        (
+            next.charged_ns,
+            next.budget_event,
+            runs,
+            deadline_of(next.action),
+        )
+    };
+    let cancelled = |grace| BudgetEvent::DonatedCallCancelledCostBudget {
+        server_thread: 1,
+        caller_region: 7,
+        grace_charged_ns: grace,
+        debt_recorded_ns: grace,
+    };
+    let spent = BudgetEvent::ThreadBudgetExhausted { thread: 1 };
+
+    // Each interrupt comes when it is due. Then one comes late, and the next one far too late.
+    let on_time = vec![
+        (0, (0, BudgetEvent::None, Some(1), Some(5))),
+        (5, (5, cancelled(0), Some(1), Some(8))),
+        (6, (1, BudgetEvent::None, Some(1), Some(8))),
+        (8, (2, spent, None, None)),
+    ];
+    let late = vec![
+        (0, (0, BudgetEvent::None, Some(1), Some(5))),
+        (7, (7, cancelled(2), Some(1), Some(8))),
+        (20, (1, spent, None, None)),
+    ];
+    for steps in [on_time, late] {
+        let mut s = serves(donated(5, 3, 0, false)).unwrap();
+        for (now, expected) in steps {
+            assert_eq!(tick(&mut s, now), expected, "at {now}");
+        }
+        let cell = s.core.cell_of(1).unwrap();
+        let parked = cell.record.map(|t| (t.state, t.budget));
+        let end = (ThreadState::Blocked, donated(0, 0, 3, true));
+        assert_eq!(parked, Some(end));
+        assert_eq!(s.core.slots_of(1).next().unwrap().0, None);
+        let woken = s.core.wake(1, quiet(0, &s.mask));
+        assert_eq!(woken, Err(SchedError::BudgetExhausted));
+    }
+}
+
 fn check_exact_donation() {
     check_wide_donation();
+    check_donation_in_core();
     let mut b = AllocBudget::unlimited();
     let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut b).unwrap();
     s.add_group(1, 100, Some(1), &mut b).unwrap();
@@ -3228,8 +3583,8 @@ fn check_steal_order() {
             matches!(s.dispatch_cpu(1, &mut b, &NoopYield), Ok(DispatchAction::Switch { to, .. }) if to == expected)
         );
         if expected == 2 {
-            assert!(s.thread(1).unwrap().in_cancel_cohort);
-            assert!(s.thread(3).unwrap().in_cancel_cohort);
+            assert!(s.thread(1).unwrap().in_sweep());
+            assert!(s.thread(3).unwrap().in_sweep());
             let mut late = spec(4, 1, 4, LaneKind::Cancel, 0, None);
             late.cancel_severity = 7;
             s.spawn_thread(late, &mut b, &NoopYield).unwrap();
@@ -3262,7 +3617,7 @@ fn check_steal_order() {
 }
 
 fn streak(s: &Scheduler, cpu: usize) -> u32 {
-    s.group(1).unwrap().queues.as_slice()[cpu].history.own[4]
+    s.group(1).unwrap().queues.as_slice()[cpu].history.own[0][4]
 }
 
 /// Two CPUs of one cache domain drive a scheduler. A thread that gets a turn ends with it.
@@ -3491,11 +3846,11 @@ fn observed(name: &str, seen: impl core::fmt::Display) {
 
 /// The turns of threads that all wait on one CPU, in one group, before the first turn. `threads`
 /// is in the order in which they came. This is the text of the plan and knows no queue.
-fn order_by_rules(threads: &[Waits], capped: bool) -> Vec<u64> {
+fn order_by_rules(threads: &[Waits]) -> Vec<u64> {
     let mut order = threads.to_vec();
     // The sort is stable, so whoever came first stays first among equals.
     order.sort_by_key(|t| {
-        let holder = capped && t.effective() > t.own();
+        let holder = t.effective() > t.own();
         let lane = match t.lane {
             LaneKind::Cancel => (0, u64::from(u8::MAX - t.severity)),
             LaneKind::Timed => (1, t.deadline_ns),
@@ -3552,7 +3907,7 @@ fn first_fault(
     judged: &[Waits],
     slots: Option<usize>,
 ) -> Option<(usize, u64, u64)> {
-    let expected = order_by_rules(judged, slots.is_some());
+    let expected = order_by_rules(judged);
     let mut steps = expected.into_iter().zip(turns_of(given, slots)).enumerate();
     steps.find_map(|(step, (id, ran))| (id != ran).then_some((step, id, ran)))
 }
@@ -3588,13 +3943,9 @@ fn check_rule_order() {
     ];
     let turns = [Some(1), None].map(|slots| turns_of(&threads, slots));
     observed("order", format!("{turns:?}"));
-    let holders_first = [13, 8, 11, 1, 6, 7, 5, 4, 9, 3, 2, 12, 10];
-    for (slots, order) in [
-        (Some(1), holders_first),
-        (Some(2), holders_first),
-        (None, [8, 13, 6, 7, 5, 4, 9, 11, 3, 1, 2, 12, 10]),
-    ] {
-        assert_eq!(order_by_rules(&threads, slots.is_some()), order);
+    let order = [13, 8, 11, 1, 6, 7, 5, 4, 9, 3, 2, 12, 10];
+    assert_eq!(order_by_rules(&threads), order);
+    for slots in [Some(1), Some(2), None] {
         assert_eq!(first_fault(&threads, &threads, slots), None);
     }
 
@@ -3649,38 +4000,60 @@ fn check_rule_order() {
     }
 }
 
-/// With a cap the holders of locks go first, but after a long run of theirs the others have a
-/// turn. That one is whole: nobody of the same level ends it early. (`fos-dej1`)
+/// The holders of locks go first, but after a long run of theirs the others have a turn. That
+/// one is whole: nobody of the same level ends it early. (`fos-dej1`)
 fn check_holder_debt() {
     let limit = u64::from(CANCEL_STREAK_LIMIT);
-    for slots in [Some(1), Some(2), None] {
+    let ways = || {
+        let slots = [Some(1), Some(2), None].into_iter();
+        slots.flat_map(|slots| [LaneKind::Ready, LaneKind::Cancel].map(|lane| (slots, lane)))
+    };
+    for (slots, lane) in ways() {
         for (which, mut s) in ["Whole", "Shared"].into_iter().zip(one_cpu(slots)) {
             s.comes(1, LaneKind::Ready, 0, true);
             s.comes(2, LaneKind::Cancel, 0, true);
             for id in 10..=10 + limit {
                 s.arrives(ThreadSpec {
                     base_priority: 3,
-                    ..waiting(id, LaneKind::Ready, 0, true)
+                    ..waiting(id, lane, 0, true)
                 });
                 s.boosts(id, Some(4));
             }
             let order: Vec<_> = (0..limit + 3).map(|_| s.next(0)).collect();
-            if slots == Some(1) {
+            if (slots, lane) == (Some(1), LaneKind::Ready) {
                 observed(&format!("debt-{which}"), format!("{order:?}"));
             }
-            let expected: Vec<_> = match slots {
-                Some(_) => (10..10 + limit).chain([2, 10 + limit, 1]).collect(),
-                None => [2, 1].into_iter().chain(10..=10 + limit).collect(),
-            };
-            assert_eq!(order, expected, "slots {slots:?}");
+            let expected: Vec<_> = (10..10 + limit).chain([2, 10 + limit, 1]).collect();
+            assert_eq!(order, expected, "slots {slots:?}, {lane:?}");
+        }
+    }
+
+    // A holder, a cancelled thread and an ordinary one, and none of them ever stops. The turns
+    // that the holder leaves go to the other two by the rule of the lanes, whatever the lane of
+    // the holder: sixteen for the cancelled one, then one for the ordinary one. (`FOS-INV-25`)
+    let row = limit + 1;
+    for (slots, lane) in ways() {
+        for mut s in loads_with(1, &[100], slots) {
+            s.add(spec(1, 1, 4, LaneKind::Cancel, 0, None));
+            s.add(spec(2, 1, 4, LaneKind::Ready, 0, None));
+            s.add(spec(10, 1, 3, lane, 0, None));
+            s.lends(10, 4);
+            for turn in 0..2 * row * row {
+                let has = match (turn % row == limit, turn / row % row == limit) {
+                    (false, _) => 10,
+                    (true, false) => 1,
+                    (true, true) => 2,
+                };
+                // Whoever pays for the holder has a whole turn, whatever else it pays for.
+                let begins = turn * DEFAULT_TIMESLICE_NS;
+                let runs = [begins, begins + DEFAULT_TIMESLICE_NS / 4].map(|at| s.turn(0, at));
+                assert_eq!(runs, [has; 2], "turn {turn}, slots {slots:?}, {lane:?}");
+            }
         }
     }
 
     // One holder that never gives its boost back, and one ordinary thread.
-    for (slots, lane) in [Some(1), Some(2)]
-        .into_iter()
-        .flat_map(|slots| [LaneKind::Ready, LaneKind::Cancel].map(|lane| (slots, lane)))
-    {
+    for (slots, lane) in ways() {
         for mut s in loads_with(1, &[100], slots) {
             s.add(spec(1, 1, 4, lane, 0, None));
             s.add(spec(10, 1, 3, LaneKind::Cancel, 0, None));
@@ -3706,6 +4079,1012 @@ fn check_holder_debt() {
             s.add(spec(3, 1, 5, LaneKind::Ready, 0, None));
             assert_eq!(s.turn(0, begins + DEFAULT_TIMESLICE_NS / 4), 3);
         }
+    }
+}
+
+/// Whoever goes first sleeps after a moment, again and again, and takes the CPU back when it
+/// wakes. So it cuts each turn of the others short. Such a turn goes on where it stopped, for as
+/// many turns of the first one as if that one never slept, and then nobody cuts it any more. The
+/// others take turns as if nobody were there. (`fos-dej1`)
+fn check_turns_in_parts() {
+    use LaneKind::{Cancel, Ready, Timed};
+    const PART: u64 = 1000;
+    let limit = u64::from(CANCEL_STREAK_LIMIT);
+    let alone: fn(u64) -> u64 = |_| 1;
+    let in_turn: fn(u64) -> u64 = |round| 1 + round % 2;
+    // Sixteen for the cancelled one, then one for the ordinary one.
+    let by_lane: fn(u64) -> u64 = |round| if round % 17 == 16 { 2 } else { 1 };
+    let holder = spec(10, 1, 3, Ready, 0, None);
+    let cancelled = spec(10, 1, 4, Cancel, 0, None);
+    let cases: [(&ThreadSpec, &[LaneKind], _); 8] = [
+        (&holder, &[Cancel], alone),
+        (&holder, &[Ready], alone),
+        (&holder, &[Cancel, Cancel], in_turn),
+        (&holder, &[Timed, Timed], in_turn),
+        (&holder, &[Ready, Ready], in_turn),
+        (&holder, &[Cancel, Ready], by_lane),
+        (&cancelled, &[Ready], alone),
+        (&cancelled, &[Ready, Ready], in_turn),
+    ];
+    for (first, others, whose) in cases {
+        let rounds = if others == [Cancel, Ready] { 35 } else { 5 };
+        for slots in [Some(1), Some(2), None] {
+            for mut s in loads_with(1, &[100], slots) {
+                for (id, &lane) in (1..).zip(others) {
+                    s.add(spec(id, 1, 4, lane, 0, Some(9_000_000)));
+                }
+                s.add(*first);
+                if first.base_priority < 4 {
+                    s.lends(10, 4);
+                }
+                let mut now = 0;
+                for round in 0..rounds {
+                    let at = format!("{first:?}, {others:?}, slots {slots:?}, round {round}");
+                    let next = whose(round);
+                    for turn in 1..=limit {
+                        assert_eq!(s.turn(0, now), 10, "{at}, turn {turn}");
+                        now += PART;
+                        assert_eq!(s.turn(0, now), 10, "{at}, turn {turn}");
+                        assert_eq!(s.sleeps(), 10, "{at}, turn {turn}");
+                        assert_eq!(s.turn(0, now), next, "{at}, turn {turn}");
+                        s.wakes(10);
+                        now += PART;
+                        let has = if turn == limit { next } else { 10 };
+                        assert_eq!(s.turn(0, now), has, "{at}, turn {turn}");
+                    }
+                    // All parts together are one slice.
+                    now += DEFAULT_TIMESLICE_NS - limit * PART - 1;
+                    assert_eq!(s.turn(0, now), next, "{at}");
+                    now += 1;
+                }
+            }
+        }
+    }
+}
+
+/// The same, but the holder has CPU 1 and wants the only slot back, which the others have on CPU 0.
+fn check_slot_in_parts() {
+    const PART: u64 = 1000;
+    let limit = u64::from(CANCEL_STREAK_LIMIT);
+    for lane in [LaneKind::Cancel, LaneKind::Ready] {
+        let mut s = shared_turns(2, &[100], Some(1));
+        s.add(stays(10, 3, LaneKind::Ready, 1));
+        s.lends(10, 4);
+        s.look(1, 0);
+        s.add(stays(1, 4, lane, 0));
+        s.add(stays(2, 4, lane, 0));
+        let runs = |s: &SharedTurns, cpu: usize| s.ports[cpu].current().map(|t| t.id);
+        let mut now = 0;
+        for round in 0..5 {
+            let next = 1 + round % 2;
+            for turn in 1..=limit {
+                let at = format!("{lane:?}, round {round}, turn {turn}");
+                (0..2).for_each(|cpu| s.look(cpu, now));
+                assert_eq!((runs(&s, 0), runs(&s, 1)), (None, Some(10)), "{at}");
+                now += PART;
+                s.look(1, now);
+                assert_eq!(sleeps(&mut s, 1), 10, "{at}");
+                [1, 0].into_iter().for_each(|cpu| s.look(cpu, now));
+                assert_eq!((runs(&s, 0), runs(&s, 1)), (Some(next), None), "{at}");
+                s.wakes(10);
+                now += PART;
+                [1, 0, 1].into_iter().for_each(|cpu| s.look(cpu, now));
+                let has = if turn == limit {
+                    (Some(next), None)
+                } else {
+                    (None, Some(10))
+                };
+                assert_eq!((runs(&s, 0), runs(&s, 1)), has, "{at}");
+            }
+            now += DEFAULT_TIMESLICE_NS - limit * PART - 1;
+            s.look(0, now);
+            assert_eq!(runs(&s, 0), Some(next), "{lane:?}, round {round}");
+            now += 1;
+        }
+    }
+}
+
+/// More urgent work cuts a turn short. The thread keeps its place in the queue and in the sweep,
+/// and whoever comes meanwhile goes after it.
+fn check_place_after_a_cut() {
+    use LaneKind::{Cancel, Ready, Timed};
+    let quarter = DEFAULT_TIMESLICE_NS / 4;
+    for lane in [Cancel, Timed, Ready] {
+        let waits = |id, severity| ThreadSpec {
+            cancel_severity: severity,
+            ..spec(id, 1, 4, lane, 0, Some(9_000_000))
+        };
+        for (which, mut s) in loads(1, &[100]).into_iter().enumerate() {
+            s.add(waits(1, 1));
+            s.add(waits(2, 1));
+            assert_eq!(s.turn(0, 0), 1, "{lane:?}, {which}");
+            // It is cancelled more severely, but too late for this sweep.
+            s.add(waits(3, 9));
+            s.add(spec(9, 1, 5, Ready, 0, None));
+            assert_eq!(s.turn(0, quarter), 9, "{lane:?}, {which}");
+            assert_eq!(s.sleeps(), 9);
+            let looks = [(1, 1), (4, 2), (8, 3), (12, 1)].map(|(begins, next)| {
+                let before = s.turn(0, begins * quarter);
+                (before, s.turn(0, (begins + 3) * quarter - 1), next)
+            });
+            let right = looks
+                .iter()
+                .all(|(one, two, next)| one == next && two == next);
+            assert!(right, "{lane:?}, {which}: {looks:?}");
+        }
+    }
+}
+
+/// A group that has waited too long has a turn, and more urgent work cuts it short. It still has
+/// the rest of it before the groups go on by their clocks.
+fn check_floor_after_a_cut() {
+    use LaneKind::Ready;
+    let quarter = DEFAULT_TIMESLICE_NS / 4;
+    for (which, mut s) in loads(2, &[100, 100]).into_iter().enumerate() {
+        for (id, group, cpu) in [(1, 1, 0), (2, 2, 0), (3, 2, 1)] {
+            s.add(ThreadSpec {
+                group,
+                ..stays(id, 4, Ready, cpu)
+            });
+        }
+        // Thread 3 uses up the share of group 2, so thread 2 has only the turns of the floor.
+        let mut slice = 0;
+        let mut turns = 0;
+        while turns < 3 {
+            assert!(slice < 10_000, "thread 2 waits for ever, {which}");
+            let runs = [0, 1].map(|cpu| s.turn(cpu, slice * DEFAULT_TIMESLICE_NS));
+            assert_eq!(runs[1], 3);
+            turns += u64::from(runs[0] == 2);
+            slice += 1;
+        }
+        let begins = (slice - 1) * DEFAULT_TIMESLICE_NS;
+        s.add(stays(9, 5, Ready, 0));
+        assert_eq!(s.turn(0, begins + quarter), 9, "{which}");
+        assert_eq!(s.sleeps(), 9);
+        let rest = [quarter, 4 * quarter - 1, 4 * quarter].map(|at| s.turn(0, begins + at));
+        assert_eq!(rest, [2, 2, 1], "{which}");
+    }
+}
+
+/// The turn that pays the debt of a lock holder is cut short. It is still due, before the holder
+/// has another one.
+fn check_debt_after_a_cut() {
+    use LaneKind::Ready;
+    let limit = u64::from(CANCEL_STREAK_LIMIT);
+    let quarter = DEFAULT_TIMESLICE_NS / 4;
+    for (which, mut s) in loads(1, &[100]).into_iter().enumerate() {
+        s.add(spec(1, 1, 4, Ready, 0, None));
+        s.add(spec(10, 1, 3, Ready, 0, None));
+        s.lends(10, 4);
+        for turn in 0..limit {
+            let runs = s.turn(0, turn * DEFAULT_TIMESLICE_NS);
+            assert_eq!(runs, 10, "turn {turn}, {which}");
+        }
+        let begins = limit * DEFAULT_TIMESLICE_NS;
+        assert_eq!(s.turn(0, begins), 1, "{which}");
+        s.add(spec(9, 1, 5, Ready, 0, None));
+        assert_eq!(s.turn(0, begins + quarter), 9, "{which}");
+        assert_eq!(s.sleeps(), 9);
+        let rest = [quarter, 4 * quarter - 1, 4 * quarter].map(|at| s.turn(0, begins + at));
+        assert_eq!(rest, [1, 1, 10], "{which}");
+    }
+
+    // Cancelled thread 20 has used up its row too. The turn that pays both debts is safe from both
+    // until it ends, also after a cut.
+    for (which, mut s) in loads(1, &[100]).into_iter().enumerate() {
+        s.add(spec(1, 1, 4, Ready, 0, None));
+        s.add(spec(20, 1, 4, LaneKind::Cancel, 0, None));
+        s.add(spec(10, 1, 3, Ready, 0, None));
+        s.lends(10, 4);
+        let mut begins = 0;
+        for round in 0..=limit {
+            for _ in 0..limit {
+                assert_eq!(s.turn(0, begins), 10, "round {round}, {which}");
+                begins += DEFAULT_TIMESLICE_NS;
+            }
+            let due = if round < limit { 20 } else { 1 };
+            assert_eq!(s.turn(0, begins), due, "round {round}, {which}");
+            begins += DEFAULT_TIMESLICE_NS;
+        }
+        begins -= DEFAULT_TIMESLICE_NS;
+        s.add(spec(9, 1, 5, Ready, 0, None));
+        assert_eq!(s.turn(0, begins + quarter), 9, "{which}");
+        assert_eq!(s.sleeps(), 9);
+        let rest = [quarter, 4 * quarter - 1, 4 * quarter].map(|at| s.turn(0, begins + at));
+        assert_eq!(rest, [1, 1, 10], "{which}");
+    }
+}
+
+/// A thread has waited too long on CPU 1, and CPU 0 takes it. If its turn there is cut short, it
+/// has not waited any more, and the clocks say who goes on.
+fn check_wait_after_a_theft() {
+    use LaneKind::Ready;
+    use fos_nucleus_sched::{CLOCK_TURN_LIMIT, GROUP_WAIT_NS};
+    let wait = (GROUP_WAIT_NS / DEFAULT_TIMESLICE_NS).max(u64::from(CLOCK_TURN_LIMIT)) + 1;
+    let quarter = DEFAULT_TIMESLICE_NS / 4;
+    for (which, mut s) in loads(2, &[300, 100]).into_iter().enumerate() {
+        for new in [
+            stays(1, 4, Ready, 0),
+            // It never runs, but because of it group 1 never sleeps.
+            stays(4, 4, Ready, 1),
+            ThreadSpec {
+                group: 2,
+                ..stays(3, 5, Ready, 1)
+            },
+            ThreadSpec {
+                group: 2,
+                ..spec(2, 2, 4, Ready, 1, None)
+            },
+        ] {
+            s.add(new);
+        }
+        for slice in 0..=wait {
+            let runs = [0, 1].map(|cpu| s.turn(cpu, slice * DEFAULT_TIMESLICE_NS));
+            assert_eq!(runs, [1, 3], "slice {slice}, {which}");
+        }
+        let begins = wait * DEFAULT_TIMESLICE_NS;
+        assert_eq!(s.sleeps(), 1);
+        assert_eq!(s.turn(0, begins), 2, "CPU 0 takes it, {which}");
+        s.wakes(1);
+        s.add(stays(9, 5, Ready, 0));
+        assert_eq!(s.turn(0, begins + 3 * quarter), 9, "{which}");
+        assert_eq!(s.sleeps(), 9);
+        assert_eq!(s.turn(0, begins + 3 * quarter), 1, "{which}");
+    }
+}
+
+/// A thread runs because another one called it, and this turn is cut short. It goes on with the rest
+/// of the turn, before those that waited already. It has waited since the call.
+fn check_cut_after_a_call() {
+    use LaneKind::Ready;
+    use fos_nucleus_sched::{CLOCK_TURN_LIMIT, GROUP_WAIT_NS};
+    let quarter = DEFAULT_TIMESLICE_NS / 4;
+    let mut s = caller_and_server(1, None, stays(2, 4, Ready, 0));
+    s.add(stays(3, 4, Ready, 0));
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+    let begins = s.now;
+    assert_eq!(calls(&mut s, 0, 2, begins + 1), Ok(true));
+    s.add(stays(9, 5, Ready, 0));
+    s.look(0, begins + quarter);
+    assert_eq!(sleeps(&mut s, 0), 9);
+    assert_eq!(looks(&mut s, 0), (Some(2), 0));
+    let end = begins + DEFAULT_TIMESLICE_NS;
+    assert_eq!(s.due, Some(end), "the turn that thread 1 had begun");
+    s.look(0, end);
+    assert_eq!(s.ports[0].current().map(|t| t.id), Some(3));
+
+    // Group 2 has used its share on CPU 1, so the turn after the cut is one of group 1.
+    let of_two = |new| ThreadSpec { group: 2, ..new };
+    let mut s = caller_and_server(2, None, of_two(stays(2, 4, Ready, 0)));
+    s.add(of_two(stays(4, 4, Ready, 1)));
+    s.add(stays(3, 4, Ready, 0));
+    let slices = (GROUP_WAIT_NS / DEFAULT_TIMESLICE_NS).max(2 * u64::from(CLOCK_TURN_LIMIT)) + 2;
+    let begins = s.now;
+    for slice in 0..=slices {
+        (0..2).for_each(|cpu| s.look(cpu, begins + slice * DEFAULT_TIMESLICE_NS));
+        assert_eq!(s.ports[1].current().map(|t| t.id), Some(4));
+    }
+    let caller = s.ports[0].current().unwrap().id;
+    let begins = s.now;
+    assert_eq!(calls(&mut s, 0, 2, begins + 1), Ok(true));
+    s.add(stays(9, 5, Ready, 0));
+    s.look(0, begins + 3 * quarter);
+    assert_eq!(sleeps(&mut s, 0), 9);
+    let next = if caller == 1 { 3 } else { 1 };
+    assert_eq!(looks(&mut s, 0).0, Some(next));
+}
+
+/// The holder of a lock sleeps for a moment again and again and cuts the turn of a cancelled
+/// thread short each time. That thread goes on before one that came after it had begun, however
+/// severely the other one is cancelled.
+fn check_newcomer_after_cuts() {
+    const PART: u64 = 1000;
+    for lane in [LaneKind::Cancel, LaneKind::Ready] {
+        for (which, mut s) in loads(1, &[100]).into_iter().enumerate() {
+            let cancelled = |id, severity| ThreadSpec {
+                cancel_severity: severity,
+                ..spec(id, 1, 4, LaneKind::Cancel, 0, None)
+            };
+            s.add(spec(10, 1, 3, lane, 0, None));
+            s.lends(10, 4);
+            assert_eq!(s.turn(0, 0), 10);
+            assert_eq!(s.sleeps(), 10);
+            s.add(cancelled(1, 1));
+            assert_eq!(s.turn(0, 0), 1);
+            s.add(cancelled(2, 9));
+            let (mut now, mut ran, mut cuts) = (PART, PART, 0);
+            // The holder has had one turn before the first cut.
+            while cuts + 1 < CANCEL_STREAK_LIMIT {
+                s.wakes(10);
+                assert_eq!(s.turn(0, now), 10, "cut {cuts}, {lane:?}, {which}");
+                now += PART;
+                assert_eq!(s.turn(0, now), 10);
+                assert_eq!(s.sleeps(), 10);
+                cuts += 1;
+                assert_eq!(s.turn(0, now), 1, "cut {cuts}, {lane:?}, {which}");
+                now += PART;
+                ran += PART;
+            }
+            // Now it owes the others a turn that it does not cut short.
+            s.wakes(10);
+            let rest = DEFAULT_TIMESLICE_NS - ran;
+            let looks = [0, rest - 1, rest].map(|after| s.turn(0, now + after));
+            assert_eq!(looks, [1, 1, 10], "{lane:?}, {which}");
+            assert_eq!(s.sleeps(), 10);
+            assert_eq!(s.turn(0, now + rest), 2, "{lane:?}, {which}");
+        }
+    }
+}
+
+/// A cancelled thread runs with a donated priority and gives it back within the turn. At its own
+/// level it has no place in a sweep because of that, so a more severe cancellation goes first.
+fn check_sweep_of_another_level() {
+    const PART: u64 = 1000;
+    for (which, mut s) in loads(1, &[100]).into_iter().enumerate() {
+        let cancelled = |id, severity| ThreadSpec {
+            cancel_severity: severity,
+            ..spec(id, 1, 4, LaneKind::Cancel, 0, None)
+        };
+        s.add(cancelled(2, 0));
+        s.lends(2, 5);
+        s.add(cancelled(1, 9));
+        assert_eq!(s.turn(0, 0), 2);
+        s.lends(2, 0);
+        s.add(spec(9, 1, 6, LaneKind::Ready, 0, None));
+        assert_eq!(s.turn(0, PART), 9);
+        assert_eq!(s.sleeps(), 9);
+        assert_eq!(s.turn(0, PART), 1, "{which}");
+    }
+}
+
+/// Each of two CPUs has the holder of a lock that has to stay there and sleeps now and then. A
+/// third thread runs on either only until the holder there wakes. After as many cuts as in one
+/// place it has a turn that nobody takes away, wherever it is then.
+fn check_cuts_on_two_cpus() {
+    use LaneKind::{Cancel, Ready};
+    const PART: u64 = 1000;
+    for lane in [Cancel, Ready] {
+        for (which, mut s) in loads(2, &[100]).into_iter().enumerate() {
+            for cpu in [0, 1] {
+                s.add(stays(10 + cpu as u64, 3, Ready, cpu));
+                s.lends(10 + cpu as u64, 4);
+                assert_eq!(s.turn(cpu, 0), 10 + cpu as u64);
+            }
+            s.add(spec(1, 1, 4, lane, 1, None));
+            assert_eq!(s.turn(1, 0), 11);
+            let (mut now, mut ran, mut cuts) = (0, 0, 0);
+            for cpu in [0, 1].into_iter().cycle() {
+                let at = format!("cut {cuts}, {lane:?}, {which}");
+                assert_eq!(s.sleeps_on(cpu), 10 + cpu as u64, "{at}");
+                assert_eq!(s.turn(cpu, now), 1, "{at}");
+                now += PART;
+                ran += PART;
+                s.wakes(10 + cpu as u64);
+                if s.turn(cpu, now) == 1 {
+                    let rest = DEFAULT_TIMESLICE_NS - ran;
+                    assert_eq!(s.turn(cpu, now + rest - 1), 1, "{at}");
+                    assert_eq!(s.turn(cpu, now + rest), 10 + cpu as u64, "{at}");
+                    break;
+                }
+                cuts += 1;
+                assert!(cuts <= CANCEL_STREAK_LIMIT, "{lane:?}, {which}");
+                s.turn(1 - cpu, now);
+            }
+            assert_eq!(cuts, CANCEL_STREAK_LIMIT, "{lane:?}, {which}");
+        }
+    }
+}
+
+/// Two slots, a thread on CPU 0 and the holders of two locks on CPUs 1 and 2. Whenever the thread
+/// has a slot, one of the holders wants it or sleeps for a moment, so that the other one starts a
+/// new row. The thread still has a whole turn, after a number of theirs that can be worked out.
+fn check_slot_debt_across_cpus() {
+    const PART: u64 = 1000;
+    let row = u64::from(CANCEL_STREAK_LIMIT) + 1;
+    for lane in [LaneKind::Cancel, LaneKind::Ready] {
+        let [_, mut s] = loads_with(3, &[100], Some(2));
+        for id in [1, 2] {
+            s.add(stays(id, 3, LaneKind::Ready, id as usize));
+            s.lends(id, 4);
+        }
+        s.add(stays(10, 4, lane, 0));
+        let (mut now, mut ran, mut turns) = (0, 0, 0);
+        let mut asleep = None;
+        while ran < DEFAULT_TIMESLICE_NS {
+            let mut runs = [None; 3];
+            for _ in 0..3 {
+                runs = [0, 1, 2].map(|cpu| s.runs(cpu, now));
+            }
+            if runs[0].is_none() {
+                now += DEFAULT_TIMESLICE_NS;
+                turns += 1;
+                assert!(
+                    turns <= 2 * row * row,
+                    "{lane:?}: {ran} ns in {turns} turns"
+                );
+                continue;
+            }
+            now += PART;
+            ran += PART;
+            if let Some(id) = asleep.take() {
+                s.wakes(id);
+            } else if let Some(id) = runs[1].or(runs[2]) {
+                asleep = Some(s.sleeps_on(id as usize));
+                assert_eq!(asleep, Some(id));
+            }
+        }
+        println!("slot debt, {lane:?}: {turns} turns of the holders");
+    }
+}
+
+/// A place in a sweep is one at a level. A thread keeps it when it goes to another level and when
+/// its turn there is cut short. It loses it when it begins a turn at that level.
+fn check_places_in_a_sweep() {
+    const PART: u64 = 1000;
+    let cancelled = |id, severity| ThreadSpec {
+        cancel_severity: severity,
+        ..spec(id, 1, 4, LaneKind::Cancel, 0, None)
+    };
+    // Threads 2 and 3 wait at level 5 when a sweep begins there with 3.
+    let sweep_above = |s: &mut Box<dyn Load>, now| {
+        for (id, severity) in [(3, 9), (2, 0)] {
+            s.add(cancelled(id, severity));
+            s.lends(id, 5);
+        }
+        assert_eq!(s.turn(0, now), 3);
+    };
+    for which in 0..2 {
+        let new = || loads(1, &[100]).into_iter().nth(which).unwrap();
+
+        let mut s = new();
+        sweep_above(&mut s, 0);
+        s.lends(2, 0);
+        s.add(cancelled(1, 9));
+        assert_eq!(s.sleeps(), 3);
+        assert_eq!(s.turn(0, PART), 1, "2 has no place at level 4, {which}");
+
+        let mut s = new();
+        sweep_above(&mut s, 0);
+        s.lends(2, 0);
+        assert_eq!(s.turn(0, PART), 3);
+        s.lends(2, 5);
+        s.add(cancelled(4, 9));
+        s.lends(4, 5);
+        assert_eq!(s.sleeps(), 3);
+        assert_eq!(s.turn(0, PART), 2, "it has its place again, {which}");
+
+        // Now the sweep is one at level 4. Thread 2 begins a turn at level 5 and is cut short.
+        let mut s = new();
+        s.add(cancelled(1, 9));
+        s.add(cancelled(2, 0));
+        assert_eq!(s.turn(0, 0), 1);
+        s.lends(2, 5);
+        assert_eq!(s.turn(0, PART), 2);
+        s.add(spec(9, 1, 6, LaneKind::Ready, 0, None));
+        assert_eq!(s.turn(0, 2 * PART), 9);
+        s.lends(2, 0);
+        s.add(cancelled(3, 9));
+        assert_eq!(s.sleeps(), 9);
+        assert_eq!(s.turn(0, 2 * PART), 1, "{which}");
+        let end = PART + DEFAULT_TIMESLICE_NS;
+        assert_eq!(s.turn(0, end - 1), 1, "{which}");
+        assert_eq!(s.turn(0, end), 2, "before 3, {which}");
+
+        // It has begun a turn at level 5, so it has no place there any more.
+        let mut s = new();
+        s.add(cancelled(1, 9));
+        assert_eq!(s.turn(0, 0), 1);
+        sweep_above(&mut s, PART);
+        assert_eq!(s.sleeps(), 3);
+        assert_eq!(s.turn(0, PART), 2);
+        s.lends(2, 0);
+        assert_eq!(s.turn(0, 2 * PART), 1, "2 falls below 1, {which}");
+        s.wakes(3);
+        s.lends(2, 5);
+        assert_eq!(s.turn(0, 2 * PART), 3, "{which}");
+    }
+}
+
+/// What a turn pays at one level protects it only there, and a turn that began at another level
+/// pays no debt of this one.
+fn check_debts_of_another_level() {
+    use LaneKind::{Cancel, Ready};
+    const PART: u64 = 1000;
+    const SLICE: u64 = DEFAULT_TIMESLICE_NS;
+    let limit = u64::from(CANCEL_STREAK_LIMIT);
+    for (which, mut s) in loads(1, &[100]).into_iter().enumerate() {
+        s.add(spec(1, 1, 4, Ready, 0, None));
+        s.add(spec(10, 1, 3, Ready, 0, None));
+        s.lends(10, 4);
+        for turn in 0..limit {
+            assert_eq!(s.turn(0, turn * SLICE), 10, "turn {turn}, {which}");
+        }
+        assert_eq!(s.turn(0, limit * SLICE), 1, "{which}");
+        s.add(spec(20, 1, 4, Cancel, 0, None));
+        assert_eq!(s.turn(0, limit * SLICE + PART), 1, "a whole turn, {which}");
+        s.lends(1, 5);
+        s.lends(20, 5);
+        assert_eq!(s.turn(0, limit * SLICE + 2 * PART), 20, "{which}");
+    }
+    for which in 0..4 {
+        let mut s = loads(1, &[100]).into_iter().nth(which % 2).unwrap();
+        // Thread 1 may have a donated priority at level 4 already.
+        let donated = which >= 2;
+        s.add(spec(1, 1, 4 - u8::from(donated), Ready, 0, None));
+        if donated {
+            s.lends(1, 4);
+        }
+        assert_eq!(s.turn(0, 0), 1);
+        s.add(spec(20, 1, 4, Cancel, 0, None));
+        s.lends(20, 5);
+        for turn in 0..limit {
+            assert_eq!(s.turn(0, PART + turn * SLICE), 20, "turn {turn}, {which}");
+        }
+        s.lends(1, 5);
+        s.add(spec(30, 1, 4, Ready, 0, None));
+        s.lends(30, 5);
+        // Thread 1 goes on with a turn from level 4, and 30 has the one that is due.
+        let end = (limit + 1) * SLICE;
+        let next = [PART + limit * SLICE, end - 1, end, end + SLICE].map(|at| s.turn(0, at));
+        assert_eq!(next, [1, 1, 30, 20], "{which}");
+    }
+}
+
+/// While a turn waits to go on, others of its queue are stolen. None of them goes before it on
+/// its own CPU, so it can still be cut short.
+fn check_thefts_are_no_turns_of_others() {
+    use LaneKind::Ready;
+    const PART: u64 = 1000;
+    for (which, mut s) in loads(2, &[100]).into_iter().enumerate() {
+        s.add(stays(1, 4, Ready, 1));
+        assert_eq!(s.turn(1, 0), 1);
+        s.add(stays(10, 3, Ready, 1));
+        s.lends(10, 4);
+        assert_eq!(s.turn(1, PART), 10);
+        for id in 20..20 + u64::from(CANCEL_STREAK_LIMIT) {
+            s.add(spec(id, 1, 4, Ready, 1, None));
+            assert_eq!(s.turn(1, PART), 10, "{which}");
+            assert_eq!(s.turn(0, PART), id, "{which}");
+            assert_eq!(s.sleeps(), id);
+        }
+        assert_eq!(s.sleeps_on(1), 10);
+        assert_eq!(s.turn(1, PART), 1, "{which}");
+        s.wakes(10);
+        assert_eq!(s.turn(1, 2 * PART), 10, "{which}");
+    }
+}
+
+/// How long a group has waited while its turn was cut short, and what the parts of a turn count.
+fn check_wait_of_an_open_turn() {
+    use LaneKind::Ready;
+    use fos_nucleus_sched::{CLOCK_TURN_LIMIT, GROUP_WAIT_NS};
+    const PART: u64 = 1000;
+    const SLICE: u64 = DEFAULT_TIMESLICE_NS;
+    let begins = u64::from(CLOCK_TURN_LIMIT + 2) * SLICE;
+    for beside in [false, true] {
+        for (which, mut s) in loads(1, &[100, 100]).into_iter().enumerate() {
+            let at = format!("with thread 3: {beside}, {which}");
+            s.add(spec(1, 1, 4, Ready, 0, None));
+            if beside {
+                s.add(spec(3, 1, 4, Ready, 0, None));
+            }
+            for now in (0..begins).step_by(SLICE as usize) {
+                s.turn(0, now);
+            }
+            assert_eq!(s.turn(0, begins), 1, "{at}");
+            // Group 2 comes after this turn has begun, and before it is cut short.
+            assert_eq!(s.turn(0, begins + PART), 1, "{at}");
+            s.add(spec(2, 2, 4, Ready, 0, None));
+            assert_eq!(s.turn(0, begins + PART), 1, "{at}");
+            s.add(spec(9, 1, 5, Ready, 0, None));
+            assert_eq!(s.turn(0, begins + 2 * PART), 9, "{at}");
+            let now = begins + 2 * PART + GROUP_WAIT_NS;
+            assert_eq!(s.turn(0, now), 9, "{at}");
+            assert_eq!(s.sleeps(), 9);
+            // Group 1 has waited longer, and so it is until this turn ends, although it is cut
+            // short again. After that the clocks choose, and they are for group 2.
+            assert_eq!(s.turn(0, now), 1, "{at}");
+            s.wakes(9);
+            assert_eq!(s.turn(0, now + PART), 9, "{at}");
+            assert_eq!(s.sleeps(), 9);
+            let end = now + SLICE - 2 * PART;
+            let next = [now + PART, end - 1, end].map(|at| s.turn(0, at));
+            assert_eq!(next, [1, 1, 2], "{at}");
+        }
+    }
+    // One turn in many parts counts once, so group 2 is not due although it waits for so long.
+    for (which, mut s) in loads(1, &[300, 100, 100]).into_iter().enumerate() {
+        s.add(spec(2, 2, 4, Ready, 0, None));
+        assert_eq!(s.turn(0, 0), 2);
+        s.add(spec(1, 1, 4, Ready, 0, None));
+        assert_eq!(s.turn(0, PART), 2);
+        assert_eq!(s.turn(0, SLICE), 1, "{which}");
+        let mut now = SLICE;
+        s.add(spec(9, 3, 5, Ready, 0, None));
+        for _ in 0..CLOCK_TURN_LIMIT {
+            now += PART;
+            assert_eq!(s.turn(0, now), 9, "{which}");
+            now += GROUP_WAIT_NS / u64::from(CLOCK_TURN_LIMIT);
+            assert_eq!(s.turn(0, now), 9, "{which}");
+            assert_eq!(s.sleeps(), 9);
+            assert_eq!(s.turn(0, now), 1, "{which}");
+            s.wakes(9);
+        }
+        assert_eq!(s.turn(0, now), 9, "{which}");
+        assert_eq!(s.sleeps(), 9);
+        assert_eq!(s.turn(0, now), 1, "{which}");
+        let rest = SLICE - u64::from(CLOCK_TURN_LIMIT) * PART;
+        assert_eq!(s.turn(0, now + rest), 1, "a new turn, {which}");
+    }
+}
+
+/// CPU 0 has taken a thread from CPU 1, where many have come and gone. When it falls back to its
+/// own level, it has come to CPU 0 before whoever comes then.
+fn check_place_after_a_theft() {
+    use LaneKind::Ready;
+    for (which, mut s) in loads(2, &[100]).into_iter().enumerate() {
+        s.add(stays(5, 6, Ready, 1));
+        for _ in 0..8 {
+            assert_eq!(s.turn(1, 0), 5);
+            assert_eq!(s.sleeps_on(1), 5);
+            s.wakes(5);
+        }
+        assert_eq!(s.turn(1, 0), 5);
+        s.add(spec(2, 1, 3, Ready, 1, None));
+        s.lends(2, 4);
+        assert_eq!(s.turn(1, 0), 5);
+        assert_eq!(s.turn(0, 0), 2, "{which}");
+        s.lends(2, 0);
+        s.add(stays(3, 3, Ready, 0));
+        assert_eq!(s.turn(0, 1000), 2, "{which}");
+    }
+}
+
+/// A thread that a call has started has a new place. When it falls back to its own level, those
+/// that waited there before the call go first.
+fn check_place_after_a_call() {
+    use LaneKind::Ready;
+    let mut s = shared_turns(1, &[100], None);
+    s.add(stays(2, 3, Ready, 0));
+    s.lends(2, 4);
+    assert_eq!(looks(&mut s, 0), (Some(2), 0));
+    assert_eq!(sleeps(&mut s, 0), 2);
+    s.add(stays(1, 4, Ready, 0));
+    s.add(stays(3, 3, Ready, 0));
+    assert_eq!(looks(&mut s, 0), (Some(1), 0));
+    let now = s.now + 1;
+    assert_eq!(calls(&mut s, 0, 2, now), Ok(true));
+    assert_eq!(looks(&mut s, 0), (Some(2), 0));
+    takes_back(&s, 2);
+    assert_eq!(looks(&mut s, 0).0, Some(3));
+}
+
+/// Every CPU looks until nothing changes, and somebody has the only slot.
+fn has_the_slot(s: &mut SharedTurns) -> Option<u64> {
+    let mut runs = Vec::new();
+    for _ in 0..3 {
+        runs = (0..s.ports.len()).map(|cpu| looks(s, cpu).0).collect();
+    }
+    let mut runs = runs.into_iter().flatten();
+    let one = runs.next();
+    assert_eq!(runs.next(), None, "beside {one:?}");
+    one
+}
+
+/// The holder of a lock of a higher level takes the slot of a thread again and again. No equal
+/// has gone before that thread, so an equal claim still cuts it short.
+fn check_slot_claims_of_a_higher_level() {
+    use LaneKind::Ready;
+    let mut s = shared_turns(2, &[100], Some(1));
+    s.add(stays(1, 4, Ready, 0));
+    assert_eq!(has_the_slot(&mut s), Some(1));
+    s.add(stays(2, 3, Ready, 1));
+    for (level, turns) in [(5, CANCEL_STREAK_LIMIT), (4, 1)] {
+        s.lends(2, level);
+        for turn in 0..turns {
+            let at = format!("level {level}, turn {turn}");
+            assert_eq!(has_the_slot(&mut s), Some(2), "{at}");
+            assert_eq!(sleeps(&mut s, 1), 2);
+            assert_eq!(has_the_slot(&mut s), Some(1), "{at}");
+            s.wakes(2);
+        }
+    }
+
+    // Cancelled holders of its own level on two other CPUs share these claims. Each of the two
+    // could go on, but so many equals have gone before thread 1 that none cuts it short any more.
+    let mut s = shared_turns(3, &[100], Some(1));
+    s.add(stays(1, 4, Ready, 0));
+    assert_eq!(has_the_slot(&mut s), Some(1));
+    for turn in 0..CANCEL_STREAK_LIMIT {
+        let cpu = 1 + turn as usize % 2;
+        let id = 1 + cpu as u64;
+        if turn < 2 {
+            s.add(stays(id, 3, LaneKind::Cancel, cpu));
+            s.lends(id, 4);
+        } else {
+            s.wakes(id);
+        }
+        assert_eq!(has_the_slot(&mut s), Some(id), "turn {turn}");
+        assert_eq!(sleeps(&mut s, cpu), id);
+        assert_eq!(has_the_slot(&mut s), Some(1), "turn {turn}");
+    }
+    s.wakes(2);
+    assert_eq!(has_the_slot(&mut s), Some(1));
+    s.now += DEFAULT_TIMESLICE_NS;
+    assert_eq!(has_the_slot(&mut s), Some(2));
+}
+
+/// Four CPUs and one slot. Who gets it next: the strongest claim, then the turn that a claim has
+/// cut short, then the next CPU in turn. Thread 2 on CPU 1 holds a lock.
+fn check_slots_in_turn() {
+    use LaneKind::Ready;
+    let new = |first_level| {
+        let mut s = shared_turns(4, &[100], Some(1));
+        s.add(stays(1, 4, Ready, 0));
+        s.lends(1, first_level);
+        assert_eq!(has_the_slot(&mut s), Some(1));
+        s.add(stays(3, 4, Ready, 2));
+        s.add(stays(4, 4, Ready, 3));
+        assert_eq!(has_the_slot(&mut s), Some(1));
+        s
+    };
+    let holder = |s: &mut SharedTurns| {
+        s.add(stays(2, 3, Ready, 1));
+        s.lends(2, 4);
+    };
+    let ends = |s: &mut SharedTurns| {
+        s.now += DEFAULT_TIMESLICE_NS;
+        has_the_slot(s)
+    };
+
+    let mut s = new(4);
+    holder(&mut s);
+    assert_eq!(has_the_slot(&mut s), Some(2));
+    assert_eq!(sleeps(&mut s, 1), 2);
+    assert_eq!(has_the_slot(&mut s), Some(1), "its turn is still open");
+    let next = [ends(&mut s), ends(&mut s), ends(&mut s), ends(&mut s)];
+    assert_eq!(next, [Some(3), Some(4), Some(1), Some(3)]);
+
+    // CPU 0 is the last that gets the slot in turn. Then nobody wants it, and CPU 3 takes it.
+    for (cpu, next) in [(2, Some(4)), (3, Some(1)), (0, None)] {
+        sleeps(&mut s, cpu);
+        assert_eq!(has_the_slot(&mut s), next);
+    }
+    s.wakes(4);
+    assert_eq!(has_the_slot(&mut s), Some(4));
+    s.wakes(1);
+    s.wakes(3);
+    assert_eq!(has_the_slot(&mut s), Some(4));
+    s.wakes(2);
+    assert_eq!(has_the_slot(&mut s), Some(2));
+    assert_eq!(sleeps(&mut s, 1), 2);
+    assert_eq!(has_the_slot(&mut s), Some(4));
+    assert_eq!(ends(&mut s), Some(3), "behind CPU 0, not behind CPU 3");
+
+    // Thread 14 on CPU 3 holds a lock too, and claims while the turn of thread 3 is open.
+    s.wakes(2);
+    assert_eq!(has_the_slot(&mut s), Some(2));
+    s.add(stays(14, 3, Ready, 3));
+    s.lends(14, 4);
+    assert_eq!(has_the_slot(&mut s), Some(2));
+    assert_eq!(sleeps(&mut s, 1), 2);
+    assert_eq!(looks(&mut s, 1), (None, 1 << 3), "the claim goes first");
+    assert_eq!(has_the_slot(&mut s), Some(14));
+    assert_eq!(sleeps(&mut s, 3), 14);
+    assert_eq!(has_the_slot(&mut s), Some(3));
+
+    // Of two equal claims the one of the first CPU goes first, whichever came first.
+    let mut s = new(4);
+    s.add(stays(14, 3, Ready, 3));
+    s.lends(14, 4);
+    assert_eq!(looks(&mut s, 3), (None, 1));
+    holder(&mut s);
+    assert_eq!(looks(&mut s, 1), (None, 1));
+    assert_eq!(has_the_slot(&mut s), Some(2));
+    assert_eq!(sleeps(&mut s, 1), 2);
+    assert_eq!(has_the_slot(&mut s), Some(14));
+
+    // The claim comes just when the turn is over, and then nothing is left to go on with.
+    let mut s = new(4);
+    s.tick(0);
+    let end = s.due.unwrap();
+    holder(&mut s);
+    s.look(1, end - 1);
+    s.look(0, end);
+    assert_eq!(has_the_slot(&mut s), Some(2));
+    assert_eq!(sleeps(&mut s, 1), 2);
+    assert_eq!(has_the_slot(&mut s), Some(3));
+
+    // The same if the thread falls below the level at which it began, just when the claim comes.
+    let mut s = new(5);
+    holder(&mut s);
+    assert_eq!(has_the_slot(&mut s), Some(1));
+    takes_back(&s, 1);
+    s.lends(2, 6);
+    assert_eq!(looks(&mut s, 1), (None, 1));
+    assert_eq!(looks(&mut s, 0), (None, 1 << 1));
+    assert_eq!(has_the_slot(&mut s), Some(2));
+    assert_eq!(sleeps(&mut s, 1), 2);
+    assert_eq!(has_the_slot(&mut s), Some(3));
+}
+
+/// Three CPUs and one slot, and thread 1 waits alone on CPU 2. Threads 20, 21 and 22 hold locks,
+/// are cancelled and run for a moment in between. In both schedules thread 1 once waited for ever.
+fn check_wait_beside_claims() {
+    use LaneKind::{Cancel, Ready};
+    let limit = CANCEL_STREAK_LIMIT;
+    let holds = |s: &mut SharedTurns, id, lane, cpu, level| {
+        s.add(stays(id, 3, lane, cpu));
+        s.lends(id, level);
+    };
+    let holder = |s: &mut SharedTurns, id, lane, cpu| holds(s, id, lane, cpu, 4);
+    let moment = |s: &mut SharedTurns, id, cpu| {
+        s.now += DEFAULT_TIMESLICE_NS / 2;
+        s.wakes(id);
+        if has_the_slot(s) == Some(id) {
+            s.now += 1000;
+            assert_eq!(sleeps(s, cpu), id);
+            has_the_slot(s);
+        }
+    };
+    let watch = |s: &mut SharedTurns, what: &str, most, between: &mut dyn FnMut(&mut _, u64)| {
+        let (mut waits, mut longest, mut had) = (0, 0, 0);
+        for _ in 0..30 * limit {
+            let now = has_the_slot(s).unwrap();
+            if now == 1 {
+                (waits, had) = (0, had + 1);
+            } else {
+                waits += 1;
+                longest = longest.max(waits);
+                assert!(waits <= most, "{what}: {waits} turns of others");
+                between(s, now);
+            }
+            s.now += DEFAULT_TIMESLICE_NS;
+        }
+        println!("{what}: {had} turns, {longest} turns of others at most");
+    };
+
+    // Threads 10 and 11 hold locks too and never stop. In one of three turns the CPU without the
+    // slot claims it for a moment. So a turn that a claim has cut short is open again and again.
+    let mut s = shared_turns(3, &[100], Some(1));
+    for cpu in 0..2 {
+        holder(&mut s, 10 + cpu, Ready, cpu as usize);
+        holder(&mut s, 20 + cpu, Cancel, cpu as usize);
+    }
+    for _ in 0..2 {
+        let id = has_the_slot(&mut s).unwrap();
+        assert_eq!(sleeps(&mut s, id as usize - 20), id);
+    }
+    s.add(stays(1, 4, Ready, 2));
+    let mut turn = 0;
+    watch(&mut s, "beside open turns", 3 * limit, &mut |s, now| {
+        turn += 1;
+        if turn % 3 == 1 {
+            let other = 1 - now % 10;
+            moment(s, 20 + other, other as usize);
+        }
+    });
+
+    // Thread 10 has no lock and a lower level, and claims cut its turn short each time. Whenever
+    // thread 11 has had so many turns that its CPU owes one, thread 22 there begins another.
+    let mut s = shared_turns(3, &[100], Some(1));
+    holder(&mut s, 22, Cancel, 0);
+    assert_eq!(has_the_slot(&mut s), Some(22));
+    assert_eq!(sleeps(&mut s, 0), 22);
+    s.add(stays(10, 3, Ready, 1));
+    assert_eq!(has_the_slot(&mut s), Some(10));
+    holder(&mut s, 11, Ready, 0);
+    assert_eq!(has_the_slot(&mut s), Some(11));
+    s.add(stays(1, 4, Ready, 2));
+    let mut turns = 1;
+    watch(&mut s, "beside a lower level", 3 * limit, &mut |s, now| {
+        turns = if now == 11 { turns + 1 } else { 0 };
+        if turns == limit {
+            moment(s, 22, 0);
+            turns = 1;
+        }
+    });
+
+    // Two holders of higher levels on one CPU never stop, and one of them is cancelled. The claims
+    // of each count at its own level, and one slot more comes in turn.
+    let mut s = shared_turns(2, &[100], Some(1));
+    s.add(stays(1, 4, Ready, 0));
+    holds(&mut s, 10, Ready, 1, 6);
+    holds(&mut s, 11, Cancel, 1, 5);
+    watch(&mut s, "beside two levels", 2 * limit + 1, &mut |_, _| {});
+}
+
+/// A CPU gets no more than `CANCEL_STREAK_LIMIT` slots by claims at a level. After one that it
+/// got in turn, or that nobody else wanted, it gets as many again.
+fn check_claims_in_a_row() {
+    use LaneKind::Ready;
+    for (free, level) in [(false, 5), (true, 5), (false, 6), (false, 7)] {
+        let mut s = shared_turns(2, &[100], Some(1));
+        s.add(stays(1, 4, Ready, 0));
+        assert_eq!(has_the_slot(&mut s), Some(1));
+        let has_it = |s: &mut SharedTurns, turn| {
+            assert_eq!(has_the_slot(s), Some(2), "free {free}, turn {turn}");
+            assert_eq!(sleeps(s, 1), 2);
+        };
+        s.add(stays(2, 3, Ready, 1));
+        s.lends(2, level);
+        for round in 0..3 {
+            for turn in 1..CANCEL_STREAK_LIMIT + u32::from(round == 0) {
+                has_it(&mut s, turn);
+                assert_eq!(has_the_slot(&mut s), Some(1));
+                s.wakes(2);
+            }
+            if free {
+                assert_eq!(sleeps(&mut s, 0), 1);
+            } else {
+                assert_eq!(has_the_slot(&mut s), Some(1), "round {round}");
+                s.now += DEFAULT_TIMESLICE_NS;
+            }
+            has_it(&mut s, 0);
+            if free {
+                s.wakes(1);
+            }
+            assert_eq!(has_the_slot(&mut s), Some(1));
+            s.wakes(2);
+        }
+    }
+}
+
+/// The holder of a lock sleeps for a moment in each of its turns, and the other thread uses that
+/// time for turns that it ends itself. The holder owes as much as if it never slept.
+fn check_debt_beside_sleepers() {
+    const PART: u64 = 1000;
+    let limit = u64::from(CANCEL_STREAK_LIMIT);
+    for lane in [LaneKind::Cancel, LaneKind::Ready] {
+        for (which, mut s) in loads(1, &[100]).into_iter().enumerate() {
+            s.add(spec(1, 1, 4, lane, 0, None));
+            s.add(spec(10, 1, 3, LaneKind::Ready, 0, None));
+            s.lends(10, 4);
+            let mut now = 0;
+            for round in 0..3 {
+                let at = format!("{lane:?}, round {round}, {which}");
+                for turn in 1..limit {
+                    for id in [10, 1] {
+                        assert_eq!(s.turn(0, now), id, "{at}, turn {turn}");
+                        now += PART;
+                        assert_eq!(s.turn(0, now), id, "{at}, turn {turn}");
+                        assert_eq!(s.sleeps(), id);
+                    }
+                    s.wakes(1);
+                    s.wakes(10);
+                }
+                // In the last turn before the debt is due it uses up the rest of its slice.
+                for id in [10, 1] {
+                    assert_eq!(s.turn(0, now), id, "{at}");
+                    now += DEFAULT_TIMESLICE_NS - (limit - 1) * PART;
+                    assert_eq!(s.turn(0, now - 1), id, "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// A thread that CPU 0 has taken from CPU 1 has its place among those of CPU 0, whatever its
+/// number was over there.
+fn check_cut_after_a_theft() {
+    use LaneKind::Ready;
+    let quarter = DEFAULT_TIMESLICE_NS / 4;
+    for (which, mut s) in loads(2, &[100]).into_iter().enumerate() {
+        // CPU 1 has given out many numbers.
+        s.add(stays(1, 4, Ready, 1));
+        for slice in 0..=20 {
+            assert_eq!(s.turn(1, slice * DEFAULT_TIMESLICE_NS), 1);
+        }
+        let begins = 20 * DEFAULT_TIMESLICE_NS + 1;
+        s.add(spec(2, 1, 4, Ready, 1, None));
+        assert_eq!(s.turn(1, begins), 1, "{which}");
+        assert_eq!(s.turn(0, begins), 2, "{which}");
+        s.add(stays(3, 4, Ready, 0));
+        s.add(stays(9, 5, Ready, 0));
+        assert_eq!(s.turn(0, begins + quarter), 9, "{which}");
+        assert_eq!(s.sleeps(), 9);
+        let turns = [quarter, 4 * quarter - 1, 4 * quarter].map(|at| s.turn(0, begins + at));
+        assert_eq!(turns, [2, 2, 3], "{which}");
     }
 }
 
@@ -3999,15 +5378,16 @@ fn check_claims_of_the_past() {
     assert_eq!(looks(&mut s, 0), (Some(1), 0));
 }
 
-/// One slot, a holder on CPU 1 that never gives its boost back, and thread 1 on CPU 0. In each
-/// round of the holder's debt thread 1 has one whole turn.
+/// One slot, a holder on CPU 1 that never gives its boost back, and thread 1 on CPU 0. Thread 1
+/// has a moment after each turn of the holder. With the last of them its slice is complete.
 fn check_claim_debt() {
+    const PARTS: u64 = 64;
     let mut s = slots_taken(&[(4, LaneKind::Ready)]);
     s.add(stays(9, 3, LaneKind::Ready, 1));
     s.lends(9, 4);
-    let mut turns: Vec<(u64, u32)> = Vec::new();
-    for part in 1..=400 {
-        let now = part * DEFAULT_TIMESLICE_NS / 4;
+    let mut turns: Vec<(u64, u64)> = Vec::new();
+    for part in 1..=5 * (u64::from(CANCEL_STREAK_LIMIT) + 1) * PARTS {
+        let now = part * DEFAULT_TIMESLICE_NS / PARTS;
         for cpu in 0..2 {
             s.look(cpu, now);
         }
@@ -4019,13 +5399,21 @@ fn check_claim_debt() {
             _ => turns.push((has, 1)),
         }
     }
-    let whole = |&(id, parts): &(u64, u32)| id == 1 && parts >= 4;
-    let rounds: Vec<_> = turns.split(whole).collect();
-    assert!(rounds.len() > 3, "{turns:?}");
-    for round in &rounds[..rounds.len() - 1] {
-        let held = round.iter().filter(|(id, _)| *id == 9).count();
-        assert_eq!(held, CANCEL_STREAK_LIMIT as usize, "{turns:?}");
+    let (mut had, mut held, mut rounds) = (0, 0, Vec::new());
+    for &(id, parts) in &turns {
+        if id == 9 {
+            held += 1;
+            continue;
+        }
+        had += parts;
+        if had >= PARTS - 1 {
+            rounds.push((had, held));
+            (had, held) = (0, 0);
+        }
     }
+    assert!(rounds.len() > 3, "{turns:?}");
+    let right = |&(had, held): &(u64, u32)| had <= PARTS + 1 && held == CANCEL_STREAK_LIMIT;
+    assert!(rounds.iter().all(right), "{rounds:?} {turns:?}");
 }
 
 /// A CPU says what it wants and then looks who has a slot, while the other one says what it has
@@ -4190,19 +5578,46 @@ fn check_thief_turns_of_both() {
 /// else, whatever the owner had before. (`fos-dej1`)
 fn check_thief_debt() {
     let limit = u64::from(CANCEL_STREAK_LIMIT);
-    for (which, mut s) in ["Whole", "Shared"].into_iter().zip(two_cpus(Some(2))) {
-        s.comes(1, LaneKind::Cancel, 0, false);
-        for id in 10..=10 + limit {
-            s.arrives(ThreadSpec {
-                base_priority: 3,
-                ..waiting(id, LaneKind::Ready, 0, false)
-            });
-            s.boosts(id, Some(4));
+    let expected: Vec<_> = (10..10 + limit).chain([1, 10 + limit]).collect();
+    for (slots, lane) in [Some(2), None]
+        .into_iter()
+        .flat_map(|slots| [LaneKind::Ready, LaneKind::Cancel].map(|lane| (slots, lane)))
+    {
+        for (which, mut s) in ["Whole", "Shared"].into_iter().zip(two_cpus(slots)) {
+            s.comes(1, LaneKind::Cancel, 0, false);
+            // Cancellations of holders say nothing about how long this one waits.
+            s.comes(2, LaneKind::Ready, 0, false);
+            for id in 10..=10 + limit {
+                s.arrives(ThreadSpec {
+                    base_priority: 3,
+                    ..waiting(id, lane, 0, false)
+                });
+                s.boosts(id, Some(4));
+            }
+            let order: Vec<_> = (0..limit + 3).map(|_| s.next(1)).collect();
+            let all = expected.iter().copied().chain([2]).collect::<Vec<_>>();
+            assert_eq!(order, all, "{which}, slots {slots:?}, {lane:?}");
         }
-        let order: Vec<_> = (0..limit + 2).map(|_| s.next(1)).collect();
-        let expected: Vec<_> = (10..10 + limit).chain([1, 10 + limit]).collect();
-        assert_eq!(order, expected, "{which}");
     }
+
+    // With one slot a theft is a turn of the owner, so the two CPUs make one run together.
+    let mut b = AllocBudget::unlimited();
+    let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut s = Scheduler::try_new(&cpus, 64, &mut b).unwrap();
+    s.add_group(1, 100, Some(1), &mut b).unwrap();
+    s.spawn_thread(spec(1, 1, 4, LaneKind::Cancel, 0, None), &mut b, &NoopYield)
+        .unwrap();
+    for id in 10..=10 + limit {
+        s.spawn_thread(spec(id, 1, 3, LaneKind::Ready, 0, None), &mut b, &NoopYield)
+            .unwrap();
+        s.set_pi_boost(id, Some(4)).unwrap();
+    }
+    let turns = (0..limit + 2).map(|turn| {
+        let cpu = turn as usize % 2;
+        s.dispatch_cpu(cpu, &mut b, &NoopYield).unwrap();
+        s.exit_current(cpu, &mut b, &NoopYield).unwrap()
+    });
+    assert_eq!(turns.collect::<Vec<_>>(), expected);
 }
 
 /// Two cancellations that never finish share CPU 0 with ordinary thread 3, while CPU 1 runs
@@ -4257,7 +5672,7 @@ fn check_remote_streak() {
         s.dispatch_cpu(1, &mut b, &NoopYield).unwrap();
         assert_eq!(s.exit_current(1, &mut b, &NoopYield), Ok(id));
     }
-    let stolen = |s: &Scheduler<'_>| s.group(1).unwrap().queues.as_slice()[0].history.stolen[4];
+    let stolen = |s: &Scheduler<'_>| s.group(1).unwrap().queues.as_slice()[0].history.stolen[0][4];
     assert_eq!(
         (stolen(&s), streak(&s, 0), streak(&s, 1)),
         (CANCEL_STREAK_LIMIT, 0, 0)
@@ -4355,31 +5770,39 @@ fn check_one_slot_thief() {
     }
 
     // What a thief takes counts as a turn of the owner, so both together end a long run of
-    // cancellations. Then thread 1 has its turn, and it cannot have that on CPU 1.
-    let mut s = new();
-    let cancels = 10..=10 + u64::from(CANCEL_STREAK_LIMIT);
-    s.spawn(0, &stays(100, 2, 6));
-    for id in cancels.clone() {
-        s.spawn(0, &spec(id, 1, 4, LaneKind::Cancel, 0, None));
-    }
-    s.spawn(0, &stays(1, 1, 4));
-    assert_eq!(s.ends(0), 100);
-    let mut served = Vec::new();
-    for _ in 0..CANCEL_STREAK_LIMIT / 2 {
+    // cancellations, or of threads with a lock. Then thread 1 has its turn, and it cannot have
+    // that on CPU 1.
+    for holders in [false, true] {
+        let mut s = new();
+        let first = 10..=10 + u64::from(CANCEL_STREAK_LIMIT);
+        s.spawn(0, &stays(100, 2, 6));
+        for id in first.clone() {
+            if holders {
+                s.spawn(0, &spec(id, 1, 3, LaneKind::Ready, 0, None));
+                s.boosts(id, Some(4));
+            } else {
+                s.spawn(0, &spec(id, 1, 4, LaneKind::Cancel, 0, None));
+            }
+        }
+        s.spawn(0, &stays(1, 1, 4));
+        assert_eq!(s.ends(0), 100);
+        let mut served = Vec::new();
+        for _ in 0..CANCEL_STREAK_LIMIT / 2 {
+            s.tick(0);
+            served.push(s.ends(0));
+        }
+        s.spawn(0, &stays(101, 2, 6));
+        while let Some(id) = takes(&mut s) {
+            served.push(id);
+            assert_eq!(s.ends(1), id);
+        }
+        let before = first.clone().take(CANCEL_STREAK_LIMIT as usize);
+        assert_eq!(served, before.collect::<Vec<_>>(), "holders {holders}");
+        assert_eq!(s.ends(0), 101);
         s.tick(0);
-        served.push(s.ends(0));
+        assert_eq!(s.ends(0), 1);
+        assert_eq!(takes(&mut s), first.last());
     }
-    s.spawn(0, &stays(101, 2, 6));
-    while let Some(id) = takes(&mut s) {
-        served.push(id);
-        assert_eq!(s.ends(1), id);
-    }
-    let before = cancels.clone().take(CANCEL_STREAK_LIMIT as usize);
-    assert_eq!(served, before.collect::<Vec<_>>());
-    assert_eq!(s.ends(0), 101);
-    s.tick(0);
-    assert_eq!(s.ends(0), 1);
-    assert_eq!(takes(&mut s), cancels.last());
 }
 
 fn check_remote_holder() {
@@ -4418,7 +5841,7 @@ fn check_pinned_winner() {
             s.set_pi_boost(1, Some(5)).unwrap();
         } else {
             let queues = &mut s.group_mut(1).unwrap().queues;
-            queues.get_mut(0).unwrap().history.own[4] = CANCEL_STREAK_LIMIT;
+            queues.get_mut(0).unwrap().history.own[0][4] = CANCEL_STREAK_LIMIT;
         }
         let priority = if boost { 5 } else { 4 };
         s.spawn_thread(
@@ -4464,6 +5887,7 @@ fn check_group_room() {
 /// Fallible allocation rollback (`AllocBudget`) and DEC-19 double-runqueue lock refusal.
 #[test]
 fn fallible_allocation_failure_and_double_runqueue_lock_order_refusals() {
+    check_own_locks();
     check_port_retry();
     check_group_room();
     let mut zero = AllocBudget::fail_on(1);
@@ -6891,6 +8315,77 @@ impl YieldHook for Meanwhile<'_> {
     fn yield_at(&self, point: &'static str) {
         (self.0)(point);
     }
+}
+
+/// CPU 0 takes a thread of its own through its whole life. At each lock that it holds meanwhile,
+/// CPU 1 wakes a thread of its own, runs it and lets it sleep, and never waits for a lock. So no
+/// two run queues have one in common.
+fn check_own_locks() {
+    let mut s = shared_turns(2, &[100], None);
+    let pinned = |id, cpu| ThreadSpec {
+        pinned: true,
+        ..stays(id, 4, LaneKind::Ready, cpu)
+    };
+    s.add(pinned(2, 1));
+    assert_eq!(looks(&mut s, 1), (Some(2), 0));
+    assert_eq!(sleeps(&mut s, 1), 2);
+    let SharedTurns {
+        core, mut ports, ..
+    } = s;
+    let tick = |port: &mut CpuPort, at: At<'_, AtomicIrqMask>| {
+        let mut budget = AllocBudget::unlimited();
+        let next = core.tick(port, 1, &mut budget, at).unwrap();
+        if !matches!(next.action, DispatchAction::Continue { .. }) {
+            core.switched(port, at).unwrap();
+        }
+        port.current().map(|t| t.id)
+    };
+    let sleeps = |port: &mut CpuPort, at: At<'_, AtomicIrqMask>| {
+        let id = port.current().unwrap().id;
+        let seen = core.wakes_of(id, at).unwrap();
+        core.block(port, 1, seen, false, at).unwrap();
+        core.wake(id, at).unwrap();
+    };
+    let second = std::cell::RefCell::new((ports.pop().unwrap(), 0));
+    let first = &mut ports[0];
+    let masks = [0, 1].map(|_| AtomicIrqMask::new(false));
+    let never = |point: &'static str| assert_ne!(point, "irq_spin_wait", "CPU 1 waits");
+    let theirs = At {
+        cpu: 1,
+        mask: &masks[1],
+        hook: &Meanwhile(&never),
+    };
+    core.wake(2, theirs).unwrap();
+    let meanwhile = |point: &'static str| {
+        if point == "sched_held" {
+            let (port, turns) = &mut *second.borrow_mut();
+            assert_eq!(tick(port, theirs), Some(2));
+            sleeps(port, theirs);
+            *turns += 1;
+        }
+    };
+    let own = At {
+        cpu: 0,
+        mask: &masks[0],
+        hook: &Meanwhile(&meanwhile),
+    };
+    let mut held = Vec::new();
+    let mut steps = |done: &str| held.push((done.to_owned(), second.borrow().1));
+    core.spawn(&pinned(1, 0), own).unwrap();
+    steps("spawn");
+    assert_eq!(tick(first, own), Some(1));
+    steps("tick");
+    sleeps(first, own);
+    steps("sleep and wake");
+    assert_eq!(tick(first, own), Some(1));
+    steps("tick again");
+    assert_eq!(core.exit(first, 1, own), Ok(1));
+    steps("exit");
+    let counts: Vec<u32> = held.iter().map(|(_, turns)| *turns).collect();
+    assert!(
+        counts[0] > 0 && counts.is_sorted_by(|a, b| a < b),
+        "{held:?}"
+    );
 }
 
 /// CPU 2 is called for a thread. CPU 1 has the queue just then, and takes nothing because

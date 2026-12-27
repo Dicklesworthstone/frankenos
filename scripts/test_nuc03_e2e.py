@@ -62,6 +62,7 @@ import tempfile
 import time
 import uuid
 from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 CRATE_DIR = ROOT / "crates" / "nucleus" / "fos-nucleus-sched"
@@ -135,7 +136,7 @@ JUDGES = {
     for kind in ("Whole", "Shared")
     for plant, oracle in (
         ("Lane", "Order"), ("Deadline", "Deadline"), ("Lane", "Starvation"),
-        ("Level", "Starvation"), ("Weight", "Share"), ("Grant", "Conservation"),
+        ("Level", "Starvation"), ("Urgent", "Starvation"), ("Weight", "Share"), ("Grant", "Conservation"),
         ("Node", "Placement"), ("Stop", "State"),
     )
 } | {"Charge in Whole/Conservation", "Pin in Shared/Placement"}
@@ -165,6 +166,7 @@ CONTROLS = {
 
 # Frozen fos-4r2k row table mapping every NUC.03 work unit and invariant contract
 # to its focused integration tests and negative controls. Each row belongs to one binary.
+# `seeded_controls` names them for a reader. What must be observed is in OBSERVATIONS, G1 and CONTROLS.
 FROZEN_ROWS: tuple[dict[str, Any], ...] = (
     {
         "case": "fos-7dr8-remote-wake-queue-removal-idle-race-and-duplicate-oracle",
@@ -358,9 +360,8 @@ DEJ1, HTX4, GRU5, PRI2 = (
 HOLDER_TURNS = re.escape(str([*range(10, 26), 2, 26, 1]))
 OBSERVATIONS |= {
     DEJ1: {
-        # With a cap the lock holders of a level come first, without one the lanes alone decide.
-        "order": re.escape("[[13, 8, 11, 1, 6, 7, 5, 4, 9, 3, 2, 12, 10], "
-                           "[8, 13, 6, 7, 5, 4, 9, 11, 3, 1, 2, 12, 10]]"),
+        # The lock holders of a level come first, with a cap on the group and without one.
+        "order": re.escape(str([[13, 8, 11, 1, 6, 7, 5, 4, 9, 3, 2, 12, 10]] * 2)),
         # Thread 6 is told to be Ready. The fifth turn was its own and goes to thread 7.
         "wrong-lane": re.escape("Some((4, 6, 7))"),
         # 16 turns of holders, one of the Cancel lane, the last holder, the Ready thread.
@@ -384,6 +385,8 @@ OBSERVATIONS |= {
     GRU5: {
         "planted": re.escape("[RelinquishingSlotOccupied(1, 0), SlotExclusivityViolation(1, 0), "
                              "SlotOwnershipMismatch(1, 0)]"),
+        "planted-thread": re.escape("[DuplicateRunnableInstance(2), RunningCpuMismatch(1), RunningCpuMismatch(2), "
+                                    "QueueMetadataMismatch(2), ThreadRunningOnTwoCpus(1), LeakedRunQueueLock(1)]"),
         # Each step of the handoff has a generation of its own.
         "generations": r"([0-9]+) (?!\1 )([0-9]+) (?!\1$|\2$)[0-9]+",
         "refused": re.escape("Err(SlotBusy) Err(StaleSlotHandoff) [StaleSlotHandoff, StaleSlotHandoff]"),
@@ -396,6 +399,9 @@ OBSERVATIONS |= {
         "calls": re.escape("[[(Some(1), 5), (Some(2), 8), (Some(1), 11), (Some(2), 14), (None, 16)], "
                            "[(Some(1), 5), (Some(2), 8), (Some(1), 11), (Some(2), 14), (None, 16)]]"),
         "refused-calls": re.escape("Err(InvalidThread) Err(WakePending)"),
+        # At most 16 turns of others in a row, whoever began them. In the last case a holder has 16, a cancelled
+        # thread one and the holder 16 more. The cancelled thread runs in a break of each of these.
+        "debts-after-a-call": re.escape(str([16] * 8 + [48])),
     },
     PRI2: {
         "sweep": re.escape("[Some(1), Some(10), Some(11), Some(12), Some(20)]"),
@@ -413,7 +419,8 @@ G1 = {
                   *(p for p in g1.PROBES[25] if p.fixture == "nuc03_smp_lab"))
 }
 SEEDS = {
-    LAB[2]: {"churn of Whole": 96, "flood of Whole": 8, "churn of Shared": 96, "flood of Shared": 8},
+    LAB[2]: {f"{name} of {kind}": seeds for kind in ("Whole", "Shared")
+             for name, seeds in (("churn", 96), ("flood", 8), ("nap", 48))},
     LAB[3]: {"hold of Whole": 24, "hold of Shared": 24, "roam": 24},
     LAB[5]: {"race, Mixed": 192, "race, Crowd": 24},
     LAB[7]: {"race, Holders": 192},
@@ -622,6 +629,11 @@ def sha256_file(path: Path) -> str:
 
 
 def source_tree() -> str | None:
+    """The committed tree that this checkout holds unchanged. An export has no repository to ask, so whoever made
+    it names its tree."""
+    if not (ROOT / ".git").exists():
+        tree = os.environ.get("FOS_SOURCE_TREE", "")
+        return tree if re.fullmatch("[a-f0-9]{40}", tree) else None
     try:
         def git(*args):
             return subprocess.check_output(
@@ -767,6 +779,15 @@ def check_program(path: Path | None, roster: tuple[str, ...]) -> dict[str, Any]:
     return check
 
 
+def verdict(failed: bool, missing: bool, tree: str | None) -> tuple[str, int]:
+    """A run that nobody can tie to a committed tree says nothing about one, however good it looks."""
+    if failed:
+        return "failed", 1
+    if missing or tree is None:
+        return "did-not-run", 2
+    return "passed", 0
+
+
 def evaluate(
     bin_path: Path,
     lib_bin: Path | None = None,
@@ -783,6 +804,8 @@ def evaluate(
 
     if tree is None:
         tree = source_tree()
+    if tree is None:
+        gaps.append("no committed source tree")
     paths = {"nuc03": bin_path, "finalizers": finalizers_bin, "nuc03_smp_lab": lab_bin}
     owners = {test: name for name, tests in PROGRAMS.items() for test in tests}
     checks = {name: check_program(paths[name], tests) for name, tests in PROGRAMS.items()}
@@ -925,7 +948,7 @@ def evaluate(
             "observations": {t: test_results[t].get("observations", [])
                              for t in unit_tests if expected_samples(t)},
             "expected": row["expected"],
-            "observed": "all mapped unit/property/negative-control assertions passed on clean replay"
+            "observed": f"{len(unit_tests)} tests passed in 2 attempts each, with every expected observation"
             if row_status == "passed"
             else (first_div or "unrun"),
             "status": row_status,
@@ -974,17 +997,9 @@ def evaluate(
         or bool(duplicate_cases)
         or lib_check == "failed"
     )
-    incomplete = unrun > 0 or bool(missing_tests) or bool(missing_cases) or lib_check == "did-not-run"
-
-    if hard_errors:
-        status = "failed"
-        rc = 1
-    elif incomplete or passed != len(FROZEN_ROWS):
-        status = "did-not-run"
-        rc = 2
-    else:
-        status = "passed"
-        rc = 0
+    incomplete = (unrun > 0 or bool(missing_tests) or bool(missing_cases)
+                  or lib_check == "did-not-run" or passed != len(FROZEN_ROWS))
+    status, rc = verdict(hard_errors, incomplete, tree)
 
     summary = {
         "run": run_id,
@@ -1028,7 +1043,7 @@ def evaluate(
 # What the four units print when all is well, for the self-test.
 SAID = {
     DEJ1: [
-        "order [[13, 8, 11, 1, 6, 7, 5, 4, 9, 3, 2, 12, 10], [8, 13, 6, 7, 5, 4, 9, 11, 3, 1, 2, 12, 10]]",
+        "order [[13, 8, 11, 1, 6, 7, 5, 4, 9, 3, 2, 12, 10], [13, 8, 11, 1, 6, 7, 5, 4, 9, 3, 2, 12, 10]]",
         "wrong-lane Some((4, 6, 7))",
         "debt-Whole [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 2, 26, 1]",
         "debt-Shared [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 2, 26, 1]",
@@ -1041,6 +1056,8 @@ SAID = {
     ],
     GRU5: [
         "planted [RelinquishingSlotOccupied(1, 0), SlotExclusivityViolation(1, 0), SlotOwnershipMismatch(1, 0)]",
+        "planted-thread [DuplicateRunnableInstance(2), RunningCpuMismatch(1), RunningCpuMismatch(2), "
+        "QueueMetadataMismatch(2), ThreadRunningOnTwoCpus(1), LeakedRunQueueLock(1)]",
         "generations 1 2 3",
         "refused Err(SlotBusy) Err(StaleSlotHandoff) [StaleSlotHandoff, StaleSlotHandoff]", "taken Some(2)",
         "siblings [(Some(1), 1), (Some(2), 2), (Some(1), 3), (Some(2), 4)]",
@@ -1048,6 +1065,7 @@ SAID = {
         "calls [[(Some(1), 5), (Some(2), 8), (Some(1), 11), (Some(2), 14), (None, 16)], "
         "[(Some(1), 5), (Some(2), 8), (Some(1), 11), (Some(2), 14), (None, 16)]]",
         "refused-calls Err(InvalidThread) Err(WakePending)",
+        "debts-after-a-call [16, 16, 16, 16, 16, 16, 16, 16, 48]",
     ],
     PRI2: [
         "sweep [Some(1), Some(10), Some(11), Some(12), Some(20)]",
@@ -1224,10 +1242,12 @@ print(len(tests), "tests, 0 benchmarks")
             (HTX4, "parts", ("25600, 25600]]", "25600, 25599]]")), (HTX4, "service", ("80, 80", "77, 83")),
             (HTX4, "turns", ("90", "89")), (HTX4, "wrong-weight", ("160", "110")),
             (GRU5, "planted", ("SlotOwnershipMismatch", "SlotExclusivityViolation")),
+            (GRU5, "planted-thread", ("ThreadRunningOnTwoCpus(1)", "RunningCpuMismatch(1)")),
             (GRU5, "generations", ("1 2 3", "1 2 2")), (GRU5, "refused", ("Err(SlotBusy)", "Ok(())")),
             (GRU5, "taken", ("Some(2)", "None")), (GRU5, "siblings", ("(Some(2), 4)", "(Some(2), 2)")),
             (GRU5, "used-token", ("Err(StaleSlotHandoff) Err", "Ok(()) Err")),
             (GRU5, "calls", ("(Some(2), 8)", "(Some(2), 6)")), (GRU5, "refused-calls", ("Err(WakePending)", "Ok(None)")),
+            (GRU5, "debts-after-a-call", ("16, 48]", "17, 48]")),
             (PRI2, "sweep", ("Some(12), Some(20)", "Some(20), Some(12)")), (PRI2, "storm", ("[1, 20,", "[20, 1,")),
             (PRI2, "storm-without-boost", ("12, 20, 21]]", "20, 12, 21]]")), (PRI2, "levels", ("3, 2]]", "2, 3]]")),
         ):
@@ -1281,6 +1301,13 @@ report(t, omit=second and {mode == 'omitted'}, wrong=second and {mode == 'undete
             outcome = {"clean": "passed", "omitted": "did-not-run", "undetected": "failed"}[mode]
             assert s["events"][0]["attempts"][WAKE] == ["passed", outcome]
             assert not s["qualifies_simulated_nuc03_g1"]
+        for tree, bound in ((None, False), ("a" * 40, True)):
+            with mock.patch(f"{__name__}.source_tree", return_value=tree):
+                rc, s = evaluate(binary)
+            assert s["tree"] == tree and ("no committed source tree" not in s["gaps"]) == bound, s
+        assert verdict(False, False, "a" * 40) == ("passed", 0)
+        assert verdict(False, False, None) == verdict(False, True, "a" * 40) == ("did-not-run", 2)
+        assert verdict(True, False, "a" * 40) == verdict(True, True, None) == ("failed", 1)
 
         missing_bin = make_mock_bin(
             tmp / "mock_missing",

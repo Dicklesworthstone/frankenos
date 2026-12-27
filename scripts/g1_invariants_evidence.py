@@ -455,9 +455,10 @@ PROBES = {
         }),
         Probe("fos-fuzz-test", "nuc03_smp_lab",
               "fos_8jmrg_lab_campaign_judges_order_starvation_and_budgets", {
-            # 96 churn seeds and 8 cancellation floods. A run must exercise
-            # every common class and each scheduler's own inbox cases.
-            "lanes-Whole": (104, 0, "23"), "lanes-Shared": (104, 0, "26"),
+            # 96 churn seeds, 8 cancellation floods and 48 where turns are cut
+            # short. A run must exercise every common class and each
+            # scheduler's own inbox cases.
+            "lanes-Whole": (152, 0, "29"), "lanes-Shared": (152, 0, "33"),
         }),
     ],
     27: [Probe("fos-frame-api-test", "frm05_frm17",

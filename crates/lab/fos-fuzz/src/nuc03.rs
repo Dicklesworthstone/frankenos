@@ -5,9 +5,10 @@
 //! from its own account of the inputs and of the returned actions. It reads no clock, streak,
 //! sweep or queue position of the scheduler, so a wrong value there cannot excuse itself.
 //!
-//! Three seeded campaigns drive the same scheduler on `fos-lab` CPUs: [`churn`] mixes every
-//! operation, [`hold`] keeps threads busy on chosen CPUs in long phases, and [`flood`] sends
-//! cancellations against one ordinary thread. Each drives [`Scheduler`] or, one call after the
+//! Four seeded campaigns drive the same scheduler on `fos-lab` CPUs: [`churn`] mixes every
+//! operation, [`hold`] keeps threads busy on chosen CPUs in long phases, [`flood`] sends
+//! cancellations against one ordinary thread, and in [`nap`] whoever goes first sleeps after a
+//! moment and comes back soon. Each drives [`Scheduler`] or, one call after the
 //! other, [`SchedCore`]: both have to follow the same rules. Only [`SchedCore`] sends threads
 //! from one busy CPU to another, and [`roam`] checks that. A [`Plant`] gives the scheduler
 //! something else than the judge was told.
@@ -21,7 +22,7 @@
 #![forbid(unsafe_code)]
 
 use std::cell::Cell;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
@@ -49,7 +50,8 @@ pub enum Oracle {
     Order,
     /// Earliest deadline first within a group's timed lane.
     Deadline,
-    /// `FOS-INV-25`: a cancel-lane thread waits a bounded number of group turns.
+    /// `FOS-INV-25`: a cancel-lane thread waits a bounded number of group turns. And every thread
+    /// has a whole turn after a bounded number of them.
     Starvation,
     /// DEC-33: a group's service stays near its weighted max-min share.
     Share,
@@ -166,15 +168,15 @@ struct Seen {
     /// Wall time times core capacity, never rounded.
     work: u128,
     slice_left: u64,
-    in_sweep: bool,
-    /// Runs because its group had to leave the cancel lane.
-    broke: bool,
-    /// Runs because the holders of locks had to let others go first.
-    whole: bool,
-    /// Turns of its group and level that went to others while it waited to cancel.
+    /// The level of the sweep that it still has a turn in.
+    sweep: Option<u8>,
+    /// The turn that it has begun and that is not over.
+    turn: Option<Open>,
+    /// Turns of its group and level that others began while it waited to cancel.
     waited: u32,
     /// The most cancel-lane threads of its group and level in its queue meanwhile.
     crowd: u32,
+    patience: Patience,
     /// How often it was sent to another CPU since it ran.
     moves: usize,
     /// Requests that the CPU which has the thread does not know yet, and since when.
@@ -195,6 +197,38 @@ impl Seen {
         matches!(self.want, Want::Cancel(_))
     }
 
+    fn in_sweep(&self) -> bool {
+        self.sweep == Some(self.level())
+    }
+
+    /// The turn that it goes on with when its level is served.
+    fn open(&self) -> Option<&Open> {
+        self.turn.as_ref().filter(|turn| turn.level <= self.level())
+    }
+
+    /// Nobody has chosen it at the level that it has now.
+    fn fell(&self) -> bool {
+        self.turn.is_some() && self.open().is_none()
+    }
+
+    /// How strong it is, while it waits, against a thread of its group and level that runs.
+    fn claim(&self) -> u8 {
+        2 * u8::from(self.boosted()) + u8::from(self.cancels())
+    }
+
+    /// The strongest claim that does not cut its turn short.
+    fn hold(&self) -> u8 {
+        let turn = self.open();
+        let here = turn.filter(|turn| turn.level == self.level());
+        if turn.is_some_and(|turn| turn.passed >= CANCEL_STREAK_LIMIT)
+            || here.is_some_and(|turn| turn.whole)
+        {
+            return 3;
+        }
+        let broke = here.is_some_and(|turn| turn.broke);
+        2 * u8::from(self.boosted()) + u8::from(self.want != Want::Ready || broke)
+    }
+
     fn left(&self) -> u64 {
         self.granted.saturating_sub(self.charged)
     }
@@ -206,7 +240,41 @@ impl Seen {
     fn forget_wait(&mut self) {
         self.waited = 0;
         self.crowd = 0;
+        self.patience = Patience::default();
     }
+}
+
+/// A turn from its beginning until the slice is used up or the thread stops. If somebody cuts it
+/// short, it stays the thread's.
+#[derive(Clone, Debug)]
+struct Open {
+    level: u8,
+    /// Its group had to leave the cancel lane for it.
+    broke: bool,
+    /// The holders of locks had to let others go first.
+    whole: bool,
+    /// The cancellations in a row that it has ended.
+    cancels: u32,
+    /// Equals that went first since it began.
+    passed: u32,
+    /// Its group had waited for too long.
+    overdue: bool,
+}
+
+/// How long a thread that is ready waits for the end of a turn of its own, in one part or in
+/// several. This knows no lane, place, sweep or count of the scheduler, only what the others were.
+/// It goes on when another CPU takes the thread away. One that is sent away with no turn begun
+/// waits anew, and `sent` counts how often that happens.
+#[derive(Clone, Copy, Debug, Default)]
+struct Patience {
+    /// Turns that others of its group and level ended where it waited.
+    turns: u32,
+    /// The most others that were there.
+    crowd: u32,
+    cancels: bool,
+    holders: bool,
+    /// How often it was sent away within its turn. Each time somebody may just run there.
+    sent: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -259,13 +327,15 @@ pub struct Judge {
     groups: BTreeMap<u64, GroupSeen>,
     threads: BTreeMap<u64, Seen>,
     /// Cancellations in a row for each group, level and queue: the turns of its CPU, and thefts.
-    /// No campaign gives a group a single slot, where a theft counts as a turn.
-    streak: BTreeMap<(u64, u8, usize, bool), u32>,
-    /// In the same way, the turns in a row of threads with a lock that others wait for, if the
-    /// group has a cap.
+    /// No campaign gives a group a single slot, where a theft counts as a turn. Threads with a
+    /// lock that others wait for have a count of their own, told by the last part of the key.
+    streak: BTreeMap<(u64, u8, usize, bool, bool), u32>,
+    /// In the same way, the turns of those with a lock since the others had one because of them.
     holders: BTreeMap<(u64, u8, usize, bool), u32>,
     /// For each group, level and CPU, how long the group waits for a turn.
     waits: BTreeMap<(u64, u8, usize), Wait>,
+    /// For each level and CPU, the turns since the last one of an overdue group.
+    clocked: BTreeMap<(u8, usize), u32>,
     /// When each CPU last worked for each group.
     served: BTreeMap<(u64, usize), u64>,
     /// Since when a group that can spread out is compared with its share, and that share.
@@ -292,6 +362,7 @@ impl Judge {
             streak: BTreeMap::new(),
             holders: BTreeMap::new(),
             waits: BTreeMap::new(),
+            clocked: BTreeMap::new(),
             served: BTreeMap::new(),
             reach: None,
             arrivals: 0,
@@ -438,11 +509,11 @@ impl Judge {
                 charged: 0,
                 work: 0,
                 slice_left: DEFAULT_TIMESLICE_NS,
-                in_sweep: false,
-                broke: false,
-                whole: false,
+                sweep: None,
+                turn: None,
                 waited: 0,
                 crowd: 0,
+                patience: Patience::default(),
                 moves: 0,
                 asked: Vec::new(),
                 asked_at: 0,
@@ -507,7 +578,7 @@ impl Judge {
             (Change::Cancel(severity), _) => {
                 t.want = Want::Cancel(severity);
                 t.arrival = arrival;
-                t.in_sweep = false;
+                t.sweep = None;
                 t.forget_wait();
             }
             (Change::Boost(boost), _) => {
@@ -524,9 +595,10 @@ impl Judge {
             self.fault(Oracle::State, cpu, format!("thread {id} stopped elsewhere"));
             return;
         }
+        self.turn_over(cpu, id);
         let t = self.seen(id);
         t.place = if gone { Place::Gone } else { Place::Parked };
-        (t.broke, t.whole) = (false, false);
+        (t.turn, t.sweep) = (None, None);
         if t.slice_left == 0 {
             t.slice_left = DEFAULT_TIMESLICE_NS;
         }
@@ -738,6 +810,11 @@ impl Judge {
         let t = self.seen(id);
         t.arrival = arrival;
         t.place = Place::Posted(to);
+        if t.turn.is_some() {
+            t.patience.sent += 1;
+        } else {
+            t.patience = Patience::default();
+        }
         t.moves += 1;
     }
 
@@ -761,8 +838,10 @@ impl Judge {
             let t = &self.threads[&id];
             yielded || t.left() == 0 || t.slice_left == 0
         });
-        // A caller that gives up its slice competes again, behind its equals.
-        let returning = fit.filter(|_| spent);
+        let fell = !spent && fit.is_some_and(|id| self.threads[&id].fell());
+        // A caller that gives up its slice competes again, behind its equals. One that has lost a
+        // donated priority competes in its old place.
+        let returning = fit.filter(|_| spent || fell);
         let mut here = self.queued(cpu, cur, false);
         here.extend(returning);
         let top = here.iter().chain(&fit).map(|&id| self.level(id)).max();
@@ -773,7 +852,7 @@ impl Judge {
                 thread,
                 lane,
                 next_deadline_ns,
-            } if self.kind == Kind::Shared && spent && fit == Some(thread) => {
+            } if self.kind == Kind::Shared && returning == Some(thread) => {
                 self.tally.hit("new turn for the same thread");
                 DispatchAction::Switch {
                     from: cur,
@@ -807,11 +886,11 @@ impl Judge {
                     );
                     self.fault(Oracle::Order, cpu, detail);
                 }
-                self.leave(cpu, cur);
+                self.leave(cpu, cur, spent, fell);
             }
             DispatchAction::Continue { thread, .. } => {
                 self.tally.hit("continue");
-                if cur != Some(thread) || spent || top != cur.map(|id| self.level(id)) {
+                if cur != Some(thread) || spent || fell || top != cur.map(|id| self.level(id)) {
                     let detail = format!(
                         "continues {thread} with {cur:?} current, spent={spent}, level {top:?} waits"
                     );
@@ -831,7 +910,7 @@ impl Judge {
                         self.fault(Oracle::Order, cpu, detail);
                     }
                     if let Some(id) = fit
-                        && !spent
+                        && returning.is_none()
                         && !self.displaces(to, id)
                     {
                         let detail = format!("{to} displaced {id} within its slice");
@@ -860,32 +939,34 @@ impl Judge {
                     queue = source;
                     here = prey;
                 }
-                self.judge_lanes(cpu, queue, to, &here, returning);
+                self.judge_lanes(cpu, queue, to, &here, returning.filter(|_| spent));
+                let chooses = returning.is_some() || fit.is_none();
+                self.leave(cpu, cur, spent, fell);
+                let mut overdue = false;
                 if queue == cpu {
                     here.retain(|&id| Some(id) != returning);
-                    self.judge_wait(cpu, to, &here, spent || fit.is_none());
+                    overdue = self.judge_wait(cpu, to, &here, chooses);
                 }
-                self.leave(cpu, cur);
-                self.take(cpu, queue, to);
+                self.take(cpu, queue, to, overdue);
             }
         }
     }
 
     /// A slice may be cut short by a higher level, a boosted lock holder, or a cancellation
     /// that finds an ordinary thread which did not just break a streak (§8.3). Whoever runs
-    /// because the lock holders had their share gives way to a higher level only.
+    /// because the lock holders had their share, or because enough others went first, gives way
+    /// to a higher level only.
     fn displaces(&self, to: u64, cur: u64) -> bool {
         let (new, old) = (&self.threads[&to], &self.threads[&cur]);
         match new.level().cmp(&old.level()) {
             Ordering::Greater => true,
             Ordering::Less => false,
-            Ordering::Equal if new.group != old.group || old.whole => false,
-            Ordering::Equal if new.boosted() != old.boosted() => new.boosted(),
-            Ordering::Equal => new.cancels() && old.want == Want::Ready && !old.broke,
+            Ordering::Equal => new.group == old.group && new.claim() > old.hold(),
         }
     }
 
-    /// Within one group and level: the sweep by severity, then deadlines, then arrival.
+    /// Within one group and level: the sweep by severity, then deadlines, then arrival. But a turn
+    /// that was cut short goes on before one begins that could not have cut it.
     fn judge_lanes(
         &mut self,
         cpu: usize,
@@ -897,15 +978,17 @@ impl Judge {
         let (group, level) = (self.threads[&to].group, self.level(to));
         let sweeping = self.sweeping(queue, to);
         let count = (group, level, queue, queue != cpu);
-        // With a cap the holders of locks go first, and after a long run of theirs the others.
+        // The holders of locks go first, and after a long run of theirs the others.
         let peers = |id: &u64| {
             let t = &self.threads[id];
             t.group == group && t.level() == level
         };
         let run = self.holders.get(&count).copied().unwrap_or(0);
-        let turn_of = |id: &u64| self.threads[id].boosted() == (run < CANCEL_STREAK_LIMIT);
-        let split =
-            self.groups[&group].cap.is_some() && here.iter().filter(|id| peers(id)).any(turn_of);
+        let first_ones = run < CANCEL_STREAK_LIMIT;
+        let turn_of = |id: &u64| self.threads[id].boosted() == first_ones;
+        let split = here.iter().filter(|id| peers(id)).any(turn_of);
+        // Who is left if none of those is there are the other ones, all of them.
+        let holds = if split { first_ones } else { !first_ones };
         let first = |cancel: bool| {
             here.iter()
                 .copied()
@@ -921,9 +1004,9 @@ impl Judge {
                     };
                     match t.want {
                         // A thief that may take no member of a sweep takes who came first.
-                        Want::Cancel(_) if sweeping && !t.in_sweep => (1, 0, arrival),
+                        Want::Cancel(_) if sweeping && !t.in_sweep() => (1, 0, arrival),
                         Want::Cancel(severity) => (
-                            u64::from(!t.in_sweep),
+                            u64::from(!t.in_sweep()),
                             u64::from(u8::MAX - severity),
                             arrival,
                         ),
@@ -932,13 +1015,22 @@ impl Judge {
                     }
                 })
         };
-        let streak = self.streak.get(&count).copied().unwrap_or(0);
+        let streak = (group, level, queue, queue != cpu, holds);
+        let streak = self.streak.get(&streak).copied().unwrap_or(0);
         let (cancel, ordinary) = (first(true), first(false));
-        let due = if streak >= CANCEL_STREAK_LIMIT {
+        let mut due = if streak >= CANCEL_STREAK_LIMIT {
             ordinary.or(cancel)
         } else {
             cancel.or(ordinary)
         };
+        let begun = |id: &&u64| peers(id) && Some(**id) != returning;
+        let open = here.iter().filter(begun).map(|id| (id, &self.threads[id]));
+        let open = open.filter(|(_, t)| t.open().is_some());
+        if let Some((&id, t)) = open.min_by_key(|(_, t)| (Reverse(t.hold()), t.arrival))
+            && due.is_some_and(|due| self.threads[&due].claim() <= t.hold())
+        {
+            due = Some(id);
+        }
         if due == Some(to) {
             return;
         }
@@ -956,12 +1048,17 @@ impl Judge {
     }
 
     /// No group waits for ever (§8.3): `to` has a turn while the threads `here` are ready. A
-    /// group that is overdue gets the next turn but 17 for each group that waits.
-    fn judge_wait(&mut self, cpu: usize, to: u64, here: &[u64], turn_over: bool) {
+    /// group that is overdue gets the next turn but 17 for each group that waits. A turn counts
+    /// once, however many parts it has. The answer is whether this is one of an overdue group.
+    fn judge_wait(&mut self, cpu: usize, to: u64, here: &[u64], chooses: bool) -> bool {
         let (group, level, now) = (self.threads[&to].group, self.level(to), self.clock[cpu]);
+        let clocked = self.clocked.get(&(level, cpu)).copied().unwrap_or(0);
         let mut ready: BTreeMap<u64, u64> = BTreeMap::new();
+        // A group keeps the turn that it had for this reason until that is over.
+        let mut overdue = false;
         for t in here.iter().map(|id| &self.threads[id]) {
             if t.level() == level {
+                overdue |= t.group == group && t.open().is_some_and(|turn| turn.overdue);
                 let since = ready.entry(t.group).or_insert(t.ready_ns);
                 *since = t.ready_ns.min(*since);
                 let turn = self.waits.get(&(t.group, level, cpu));
@@ -971,6 +1068,17 @@ impl Judge {
                     *longest = now.saturating_sub(since).max(*longest);
                 }
             }
+        }
+        let last = self.waits.get(&(group, level, cpu)).copied();
+        let since = ready.get(&group).copied().unwrap_or(now);
+        let since = since.max(last.unwrap_or_default().last_turn_ns);
+        overdue |= clocked >= CLOCK_TURN_LIMIT && now.saturating_sub(since) >= GROUP_WAIT_NS;
+        overdue &= chooses;
+        let turn = self.threads[&to].open();
+        let counts = turn.is_none_or(|turn| overdue && !turn.overdue);
+        if counts {
+            let clocked = if overdue { 0 } else { clocked + 1 };
+            self.clocked.insert((level, cpu), clocked);
         }
         let crowd = ready.len() as u32;
         let mut late = None;
@@ -982,7 +1090,7 @@ impl Judge {
             } else if id == group {
                 self.tally.hit("turn of an overdue group");
             } else {
-                wait.passed += u32::from(turn_over);
+                wait.passed += u32::from(chooses && counts);
                 wait.crowd = wait.crowd.max(crowd);
                 if wait.passed > (CLOCK_TURN_LIMIT + 1) * wait.crowd {
                     late = Some(format!(
@@ -992,25 +1100,78 @@ impl Judge {
                 }
             }
         }
-        self.waits.insert(
-            (group, level, cpu),
-            Wait {
+        if counts {
+            let turn = Wait {
                 last_turn_ns: now,
                 ..Wait::default()
-            },
-        );
+            };
+            self.waits.insert((group, level, cpu), turn);
+        }
+        if let Some(detail) = late {
+            self.fault(Oracle::Starvation, cpu, detail);
+        }
+        overdue
+    }
+
+    /// Thread `id` ends its turn. Whoever is ready beside it has waited one turn longer for the
+    /// end of its own. Each of the others goes first once, and again only in a run: sixteen
+    /// cancellations before an ordinary thread, and sixteen holders of locks before one that has
+    /// none. Deadlines may go first for ever. Nobody is sent away more often than once for each
+    /// CPU between two parts of a turn, and equals leave it no more than seventeen parts.
+    fn turn_over(&mut self, cpu: usize, id: u64) {
+        let (group, level) = (self.threads[&id].group, self.level(id));
+        let mates = self.ids(|t| {
+            let here = [Place::Queued(cpu), Place::Running(cpu)].contains(&t.place);
+            here && t.group == group && t.level() == level
+        });
+        let any = |wanted: fn(&Seen) -> bool| mates.iter().any(|id| wanted(&self.threads[id]));
+        let (cancels, holders) = (any(Seen::cancels), any(Seen::boosted));
+        let timed = any(|t| matches!(t.want, Want::Timed(_)));
+        let run = CANCEL_STREAK_LIMIT + 1;
+        let moves = run * self.cpus.len() as u32;
+        let mut late = None;
+        for &mate in &mates {
+            let patience = &mut self.seen(mate).patience;
+            if mate == id || timed {
+                *patience = Patience::default();
+                continue;
+            }
+            patience.turns += 1;
+            patience.crowd = patience.crowd.max(mates.len() as u32 - 1);
+            patience.cancels |= cancels;
+            patience.holders |= holders;
+            let runs = [patience.cancels, patience.holders].map(|seen| if seen { run } else { 1 });
+            let bound = (patience.crowd + 1) * runs[0] * runs[1] + patience.sent.min(moves);
+            if patience.turns > bound {
+                late = Some(format!("{mate} never ends a turn: {patience:?}"));
+            }
+        }
         if let Some(detail) = late {
             self.fault(Oracle::Starvation, cpu, detail);
         }
     }
 
-    /// The current thread goes back to the queue, or stops when its budget is spent.
-    fn leave(&mut self, cpu: usize, cur: Option<u64>) {
+    /// The current thread goes back to the queue, or stops when its budget is spent. If its turn
+    /// is not over, it keeps its place and the rest of its slice. The turn stays its own then,
+    /// unless it fell below the level at which it was chosen.
+    fn leave(&mut self, cpu: usize, cur: Option<u64>, spent: bool, fell: bool) {
         let Some(id) = cur else { return };
+        if !spent {
+            self.tally.hit(if fell {
+                "turn that ends below its level"
+            } else {
+                "turn cut short"
+            });
+            let t = self.seen(id);
+            t.place = Place::Queued(cpu);
+            t.turn = t.turn.take_if(|_| !fell);
+            return;
+        }
+        self.turn_over(cpu, id);
         let (arrival, now) = (self.arrive(), self.clock[cpu]);
         let t = self.seen(id);
         t.slice_left = DEFAULT_TIMESLICE_NS;
-        (t.broke, t.whole) = (false, false);
+        (t.turn, t.sweep) = (None, None);
         t.forget_wait();
         if t.left() != 0 {
             t.arrival = arrival;
@@ -1027,31 +1188,43 @@ impl Judge {
     fn sweeping(&self, queue: usize, to: u64) -> bool {
         let to = &self.threads[&to];
         self.threads.values().any(|t| {
-            let waits = t.in_sweep && t.place == Place::Queued(queue);
+            let waits = t.in_sweep() && t.place == Place::Queued(queue);
             waits && t.group == to.group && t.level() == to.level()
         })
     }
 
-    /// `to` leaves `queue` and runs on `cpu`. Everyone who waits there to cancel, and whom `cpu`
-    /// could have taken, counts a turn.
-    fn take(&mut self, cpu: usize, queue: usize, to: u64) {
+    /// `to` leaves `queue` and runs on `cpu`. It begins a turn, or goes on with the one that is
+    /// open. Everyone who waits there to cancel, and whom `cpu` could have taken, counts a turn
+    /// that begins. Everyone there who has an open turn counts that somebody goes first.
+    fn take(&mut self, cpu: usize, queue: usize, to: u64, overdue: bool) {
         let theft = queue != cpu;
         let t = &self.threads[&to];
         let (group, level, cancels) = (t.group, t.level(), t.cancels());
-        // With a cap the holders of locks and the others take turns, by a rule of their own.
-        let holds = self.groups[&group].cap.map(|_| t.boosted());
-        let beside = cancels && !t.in_sweep && self.sweeping(queue, to);
-        let new_sweep = cancels && !t.in_sweep && !beside;
-        let peers = self.ids(|t| {
-            t.place == Place::Queued(queue) && t.group == group && t.level() == level && t.cancels()
-        });
-        let crowd = peers.len() as u32;
+        // The holders of locks and the others take turns, by a rule of their own.
+        let holds = t.boosted();
+        let begins = t.open().is_none();
+        let beside = begins && cancels && !t.in_sweep() && self.sweeping(queue, to);
+        let new_sweep = begins && cancels && !t.in_sweep() && !beside;
+        let peers =
+            self.ids(|t| t.place == Place::Queued(queue) && t.group == group && t.level() == level);
+        let crowd = peers.iter().filter(|id| self.threads[id].cancels());
+        let crowd = crowd.count() as u32;
         let mut late = None;
         for id in peers.into_iter().filter(|&id| id != to) {
             let t = self.seen(id);
-            t.in_sweep |= new_sweep;
-            let apart = holds.is_some_and(|holds| holds != t.boosted());
-            t.waited += u32::from(!(theft && t.pinned || apart));
+            if let Some(turn) = t.turn.as_mut().filter(|_| !theft) {
+                turn.passed += 1;
+            }
+            if !t.cancels() {
+                continue;
+            }
+            if new_sweep {
+                t.sweep = Some(level);
+            }
+            let apart = holds != t.boosted();
+            if begins && !(theft && t.pinned || apart) {
+                t.waited += 1;
+            }
             t.crowd = t.crowd.max(crowd);
             let bound = 2 * t.crowd + (2 * t.crowd).div_ceil(CANCEL_STREAK_LIMIT);
             if t.waited >= bound {
@@ -1061,25 +1234,54 @@ impl Judge {
         if let Some(detail) = late {
             self.fault(Oracle::Starvation, cpu, detail);
         }
-        let streak = self.streak.entry((group, level, queue, theft)).or_insert(0);
-        let broke = !cancels && *streak >= CANCEL_STREAK_LIMIT;
-        *streak = if cancels { *streak + 1 } else { 0 };
-        let mut whole = false;
-        if let Some(holds) = holds {
-            let run = self
-                .holders
-                .entry((group, level, queue, theft))
-                .or_insert(0);
-            whole = !holds && *run >= CANCEL_STREAK_LIMIT;
-            *run = match (holds, *run) {
-                (false, _) => 0,
-                // Nobody else was there.
-                (true, CANCEL_STREAK_LIMIT..) => 1,
-                (true, run) => run + 1,
-            };
-            if holds {
-                self.tally.hit("turn of a lock holder under a cap");
-            }
+        let mut turn = self
+            .seen(to)
+            .turn
+            .take()
+            .filter(|_| !begins)
+            .unwrap_or(Open {
+                level,
+                broke: false,
+                whole: false,
+                cancels: 0,
+                passed: 0,
+                overdue: false,
+            });
+        turn.overdue |= overdue;
+        // It pays what is owed at the level at which it began.
+        let pays = turn.level == level;
+        let streak = (group, level, queue, theft, holds);
+        let streak = self.streak.entry(streak).or_insert(0);
+        if cancels {
+            *streak += u32::from(begins);
+        } else if pays {
+            turn.cancels += std::mem::take(streak);
+        }
+        let broke = !cancels && pays && !turn.broke && turn.cancels >= CANCEL_STREAK_LIMIT;
+        turn.broke |= broke;
+        let count = (group, level, queue, theft);
+        let run = self.holders.entry(count).or_insert(0);
+        let long = *run >= CANCEL_STREAK_LIMIT;
+        let whole = !holds && long && pays;
+        turn.whole |= whole;
+        if whole {
+            *run = 0;
+        } else if holds && begins {
+            // After a long run nobody else was there.
+            *run = if long { 1 } else { *run + 1 };
+        }
+        if !begins {
+            self.tally.hit(if theft {
+                "turn that goes on on another CPU"
+            } else {
+                "turn that goes on"
+            });
+        }
+        if turn.passed >= CANCEL_STREAK_LIMIT {
+            self.tally.hit("turn after sixteen others");
+        }
+        if holds {
+            self.tally.hit("turn of a lock holder");
         }
         if new_sweep {
             self.tally.hit("sweep");
@@ -1090,13 +1292,21 @@ impl Judge {
         if broke {
             self.tally.hit("streak break");
         }
+        if whole {
+            self.tally.hit("turn after a run of lock holders");
+        }
+        let (arrival, now) = (self.arrive(), self.clock[cpu]);
         let t = self.seen(to);
         t.place = Place::Running(cpu);
         t.last = cpu;
-        t.in_sweep = false;
-        (t.broke, t.whole) = (broke, whole);
+        t.sweep = t.sweep.filter(|&sweep| sweep != level);
+        t.turn = Some(turn);
         t.moves = 0;
-        t.forget_wait();
+        (t.waited, t.crowd) = (0, 0);
+        if theft {
+            // It has a new place among those of this CPU.
+            (t.arrival, t.ready_ns) = (arrival, now);
+        }
         if queue != cpu && !self.threads[&to].asked.is_empty() {
             self.tally.hit("request that a thief takes along");
             self.told(to);
@@ -1315,6 +1525,8 @@ pub enum Plant {
     Level,
     /// Threads that have to stay as threads that may move.
     Pin,
+    /// Deadlines where cancellations were asked for.
+    Urgent,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1632,6 +1844,8 @@ struct Bench {
     rng: DetRng,
     plant: Plant,
     next_id: u64,
+    /// The longest time until a CPU looks again.
+    longest_ns: u64,
 }
 
 impl Bench {
@@ -1657,6 +1871,7 @@ impl Bench {
             rng: DetRng::new(seed.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
             plant,
             next_id: 1,
+            longest_ns: 10 * MS,
         }
     }
 
@@ -1675,6 +1890,9 @@ impl Bench {
         match self.plant {
             Plant::Deadline => given.deadline_ns = told.deadline_ns.map(|d| (1 << 62) - d),
             Plant::Lane if told.lane == LaneKind::Cancel => given.lane = LaneKind::Ready,
+            Plant::Urgent if told.lane == LaneKind::Cancel => {
+                (given.lane, given.deadline_ns) = (LaneKind::Timed, Some(0));
+            }
             Plant::Node => given.home_node ^= 1,
             Plant::Level if told.group == 1 => given.base_priority -= 1,
             Plant::Pin => given.pinned = false,
@@ -1777,7 +1995,7 @@ impl Bench {
             (Some(at), 5 | 6) => at.saturating_add(self.below(MS)),
             _ => now + self.below(2 * MS),
         };
-        next.clamp(now + 1, now + 10 * MS)
+        next.clamp(now + 1, now + self.longest_ns)
     }
 
     /// One seeded operation of the mixed campaign, then a dispatch that must notice it.
@@ -2091,6 +2309,92 @@ pub fn flood(
     bench.spawn(busy_thread(7, 1, LaneKind::Ready, 1));
     drive(bench, seed, 1_000 * MS, |bench, cpu, now| {
         bench.tick(cpu, now);
+    })
+}
+
+/// A group whose threads always have work, cancelled ones and ordinary ones. Beside them is one
+/// that goes first, the holder of a lock or a cancelled one. It sleeps after a moment and comes
+/// back soon, so it cuts the turns of the others short. In every other seed a thread of a higher
+/// level does so too, and in some there is a second group. In half of the seeds the others often
+/// give up their turns, so that even a long run of them ends in time. In every third seed there
+/// is one more CPU with such a thread, and the others may move: whoever is cut short here is
+/// taken there, and back. Some holders give their lock back while they run and soon have another.
+pub fn nap(kind: Kind, seed: u64, plant: Plant, only: Option<Oracle>) -> Result<Outcome, String> {
+    /// It goes first at its level on the first CPU.
+    const FIRST: u64 = 1;
+    /// So does this one on the other CPU.
+    const SECOND: u64 = 2;
+    /// It is of a higher level.
+    const ABOVE: u64 = 3;
+    let mut rng = DetRng::new(seed.wrapping_add(1).wrapping_mul(0x2545_f491_4f6c_dd1d));
+    let mut draw = |limit: u64| (rng.next_u64() >> 16) % limit;
+    let groups = [(1, 100, None), (2, [50, 100, 300][draw(3) as usize], None)];
+    let cpus = [0, 1].map(|cpu| CpuTopology::uniform(cpu, 0, 0));
+    let two = seed % 3 == 2;
+    let cpus = &cpus[..1 + usize::from(two)];
+    let mut bench = Bench::new(kind, cpus, 8, &groups, (seed, plant), only);
+    // Between two CPUs a turn can have more than sixteen parts.
+    bench.longest_ns = if two { MS / 8 } else { MS / 2 };
+    let holds = draw(2) == 0;
+    let napping = [FIRST, SECOND];
+    let napping = &napping[..cpus.len()];
+    for (cpu, &id) in napping.iter().enumerate() {
+        let mut first = busy_thread(id, 1, LaneKind::Cancel, cpu);
+        if holds {
+            (first.lane, first.base_priority) = (LaneKind::Ready, 3);
+        }
+        bench.spawn(first);
+        if holds {
+            bench.tick(cpu, 0);
+            bench.change(id, Change::Boost(Some(4)));
+        }
+    }
+    // Three of one kind, or a cancelled one and two others. A cancelled one that goes first needs
+    // ordinary threads beside it.
+    let both = draw(2) == 0;
+    let one = [LaneKind::Ready, LaneKind::Cancel][usize::from(holds) * draw(2) as usize];
+    let other = if both { LaneKind::Cancel } else { one };
+    let hurry = draw(2) == 0;
+    // Alone between two CPUs, a thread is taken to and fro.
+    let count = if two { 1 + draw(3) as usize } else { 3 };
+    for (id, lane) in [(10, one), (11, one), (12, other)].into_iter().take(count) {
+        let mut thread = busy_thread(id, 1, lane, 0);
+        thread.pinned = !two;
+        bench.spawn(thread);
+    }
+    let returns = holds && draw(2) == 0;
+    if seed % 2 == 1 {
+        let mut above = busy_thread(ABOVE, 1 + draw(2), LaneKind::Ready, 0);
+        above.base_priority = 5;
+        bench.spawn(above);
+    }
+    if draw(3) == 0 {
+        bench.spawn(busy_thread(20, 2, LaneKind::Ready, 0));
+    }
+    drive(bench, seed, 400 * MS, |bench, cpu, now| {
+        bench.tick(cpu, now);
+        let first = napping[cpu];
+        if returns && bench.below(8) == 0 {
+            let has = bench.judge.threads[&first].boosted();
+            if !has || bench.judge.running(cpu) == Some(first) {
+                bench.change(first, Change::Boost((!has).then_some(4)));
+            }
+        }
+        if bench.judge.running(cpu).is_some_and(|id| id <= ABOVE) && bench.below(4) != 0 {
+            bench.stop(cpu, false);
+        } else {
+            for id in bench.judge.ids(|t| t.place == Place::Parked) {
+                // The higher level comes less often, or nobody else would run.
+                if bench.below(if id == ABOVE { 16 } else { 2 }) == 0 {
+                    bench.wake(id);
+                }
+            }
+            let runs = bench.judge.running(cpu).is_some();
+            if hurry && runs && bench.below(2) == 0 {
+                return bench.yield_now(cpu);
+            }
+        }
+        bench.dispatch(cpu);
     })
 }
 
