@@ -48,10 +48,10 @@ use crate::witness::{
 };
 use crate::workflow::{
     EditKeyScope, ForkBranchRecord, LiveStores, Touched, WorkflowError, WorkspaceJail,
-    WorkspaceLock, WorkspaceProfile, WorkspaceProjection, depot_not_writable, discard_copies,
-    is_protected, is_server_operation, lease_conflict, live_swarm, lock_server, lock_stores,
-    open_depot, promotion_effect, query_workspace_records, record_cut, swarm_receipt, undo_effect,
-    wait_for_stores, workspace_budget_carve, workspace_compare, workspace_discard,
+    WorkspaceLock, WorkspaceProfile, WorkspaceProjection, depot_error, depot_not_writable,
+    discard_copies, is_protected, is_server_operation, lease_conflict, live_swarm, lock_server,
+    lock_stores, open_depot, promotion_effect, query_workspace_records, record_cut, swarm_receipt,
+    undo_effect, wait_for_stores, workspace_budget_carve, workspace_compare, workspace_discard,
     workspace_edit_scoped, workspace_edit_status_scoped, workspace_epoch_advance,
     workspace_fork_edit, workspace_fork_from, workspace_idem_compact, workspace_lease_acquire,
     workspace_lease_list, workspace_lease_release, workspace_lease_renew, workspace_promote,
@@ -588,7 +588,7 @@ impl HostedState {
         )]
         let _ = self.vault.finish_change();
         let behind = self.depot.behind_journals();
-        if behind.map_err(|e| PlaneError::Depot(e.to_string()))? {
+        if behind.map_err(depot_error)? {
             self.reload_depot()?;
         }
         #[expect(
@@ -1102,7 +1102,8 @@ impl HostedState {
     fn map_record_err(e: &PlaneError) -> (&'static str, String, JsonValue) {
         let failure = WorkflowError::from_plane(e.clone());
         let code = match e {
-            PlaneError::ChangesRefused(_)
+            PlaneError::ProfileBusy(_)
+            | PlaneError::ChangesRefused(_)
             | PlaneError::OperationTaken(_)
             | PlaneError::OutcomeUnknown(_)
             | PlaneError::RecordedOnly { .. } => failure.code,
@@ -1543,6 +1544,14 @@ impl HostedState {
                 );
                 let put = match put_res {
                     Ok(p) => p,
+                    Err(DepotError::StoreBusy(reason)) => {
+                        return DispatchOutcome::Reply(Self::record_error(
+                            request_id,
+                            posture,
+                            surface,
+                            &PlaneError::ProfileBusy(reason),
+                        ));
+                    }
                     Err(e) => {
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
@@ -1570,6 +1579,14 @@ impl HostedState {
                     false,
                 ) {
                     Ok(r) => r,
+                    Err(DepotError::StoreBusy(reason)) => {
+                        return DispatchOutcome::Reply(Self::record_error(
+                            request_id,
+                            posture,
+                            surface,
+                            &PlaneError::ProfileBusy(reason),
+                        ));
+                    }
                     Err(e) => {
                         #[expect(
                             clippy::let_underscore_must_use,
@@ -2998,6 +3015,14 @@ impl HostedState {
             .import_oci_layers(domain, &layer_refs, op_id, principal)
         {
             Ok(o) => o,
+            Err(DepotError::StoreBusy(reason)) => {
+                return DispatchOutcome::Reply(Self::record_error(
+                    request_id,
+                    posture,
+                    surface,
+                    &PlaneError::ProfileBusy(reason),
+                ));
+            }
             Err(DepotError::InvalidLayer(reason)) => {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
@@ -3034,6 +3059,14 @@ impl HostedState {
             false,
         ) {
             Ok(r) => r,
+            Err(DepotError::StoreBusy(reason)) => {
+                return DispatchOutcome::Reply(Self::record_error(
+                    request_id,
+                    posture,
+                    surface,
+                    &PlaneError::ProfileBusy(reason),
+                ));
+            }
             Err(e) => {
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -3053,6 +3086,14 @@ impl HostedState {
 
         let verified = match self.depot.open_oci(domain, image) {
             Ok(img) => img,
+            Err(DepotError::StoreBusy(reason)) => {
+                return DispatchOutcome::Reply(Self::record_error(
+                    request_id,
+                    posture,
+                    surface,
+                    &PlaneError::ProfileBusy(reason),
+                ));
+            }
             Err(e) => {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
@@ -3217,6 +3258,14 @@ impl HostedState {
 
         let image = match self.depot.open_oci(domain, image_name) {
             Ok(img) => img,
+            Err(DepotError::StoreBusy(reason)) => {
+                return DispatchOutcome::Reply(Self::record_error(
+                    request_id,
+                    posture,
+                    surface,
+                    &PlaneError::ProfileBusy(reason),
+                ));
+            }
             Err(DepotError::NotFound(_)) => {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
@@ -11628,6 +11677,56 @@ mod settle_tests {
         let state = HostedState::open(jail.clone()).unwrap();
         assert_eq!(state.witness.head_seq(), head);
         assert_eq!(state.atlas.applied_seq, head);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn busy_depot_store_returns_workspace_busy_not_damage() {
+        let (root, jail) = profile("depot_busy");
+        let workspace = root.with_extension("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let depot_dir = root.join("depot");
+        fs::create_dir_all(&depot_dir).unwrap();
+
+        // Hold the Depot directory lock from outside: `open_depot` via `workspace_init`
+        // must return `WORKSPACE_BUSY` (retryable) without falling through to `read_hosted`
+        // (waiting once, ~5s, not twice) and without reporting integrity damage.
+        let held = fs::File::open(&depot_dir).unwrap();
+        held.lock().unwrap();
+        let start = Instant::now();
+        let busy = workspace_init(&root, &workspace, 100, 2, 1).unwrap_err();
+        let waited = start.elapsed();
+        assert_eq!(busy.code, "WORKSPACE_BUSY", "got {busy:?}");
+        assert!(
+            waited < Duration::from_secs(9),
+            "open_depot waited twice ({waited:?})"
+        );
+        let env = busy.to_envelope();
+        let err_obj = env.get("error").unwrap();
+        assert_eq!(err_obj.get("retryable"), Some(&JsonValue::Bool(true)));
+        assert_eq!(err_obj.get("retry_after_ms"), Some(&JsonValue::Int(250)));
+
+        // Releasing the directory lock lets the exact same call succeed cleanly.
+        held.unlock().unwrap();
+        drop(held);
+        workspace_init(&root, &workspace, 100, 2, 1).unwrap();
+
+        // Same check on an already-open `HostedState` invoking `depot.publish`:
+        // lock contention on `depot.put` returns `WORKSPACE_BUSY`, never damage.
+        let mut state = HostedState::open(jail).unwrap();
+        let held = fs::File::open(&depot_dir).unwrap();
+        held.lock().unwrap();
+        let reply = request(&mut state, "p1", "depot.publish");
+        assert_eq!(code(&reply), "WORKSPACE_BUSY", "got {reply:?}");
+        assert_eq!(
+            reply.get("error").and_then(|e| e.get("retryable")),
+            Some(&JsonValue::Bool(true))
+        );
+        held.unlock().unwrap();
+        drop(held);
+        assert_eq!(code(&request(&mut state, "p1", "depot.publish")), "ok");
+
+        fs::remove_dir_all(&workspace).unwrap();
         fs::remove_dir_all(&root).unwrap();
     }
 }

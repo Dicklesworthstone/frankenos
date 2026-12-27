@@ -370,12 +370,12 @@ fn repair(code: &str) -> Vec<JsonValue> {
             vec![command("fos lease list", "See who holds which path")]
         }
         "APPROVAL_REQUIRED" => vec![command(
-            "fos approval challenge --help",
-            "Ask a person to approve this request",
+            "fos approval list",
+            "See approval requests waiting for a decision or ready to use",
         )],
         "WRONG_CHANNEL" => vec![command(
-            "fos approval --help",
-            "A person approves with this command, on a socket of its own",
+            "fos approval list",
+            "See pending approvals; a person votes with `fos approval vote` at a terminal",
         )],
         _ => Vec::new(),
     }
@@ -434,8 +434,43 @@ pub fn is_name(text: &str) -> bool {
 /// The text in a field of a reply, with or without the mark.
 pub fn text_in<'a>(of: &'a JsonValue, key: &str) -> Option<&'a str> {
     let field = of.get(key)?;
-    let marked = field.get("value").and_then(|value| value.get("untrusted"));
-    marked.unwrap_or(field).as_str()
+    if let Some(text) = field.as_str() {
+        return Some(text);
+    }
+    if field.get("state").and_then(JsonValue::as_str) == Some("Known") {
+        return field.get("value")?.get("untrusted")?.as_str();
+    }
+    None
+}
+
+/// Recognizes an epistemic mark emitted by `untrusted`; no caller input can forge this shape
+/// because `methods::Type::fit` accepts no nested objects on input (`Scalar` rejects objects,
+/// `WORKSPACE_OCI_LAYER` allows only `path`/`sha256`, and `Epistemic`/`Payload` are reply-only).
+fn is_epistemic_mark(map: &BTreeMap<String, JsonValue>) -> bool {
+    map.len() == 2
+        && map.get("state").and_then(JsonValue::as_str) == Some("Known")
+        && map
+            .get("value")
+            .and_then(JsonValue::as_object)
+            .is_some_and(|inner| {
+                inner.len() == 3
+                    && inner.get("untrusted").and_then(JsonValue::as_str).is_some()
+                    && inner.get("origin").and_then(JsonValue::as_str).is_some()
+                    && inner.get("label").and_then(JsonValue::as_str) == Some(LABEL)
+            })
+}
+
+fn mark_text_value(value: JsonValue, writer: &str) -> JsonValue {
+    match value {
+        JsonValue::Str(text) => untrusted(&text, writer),
+        JsonValue::Array(items) => JsonValue::Array(
+            items
+                .into_iter()
+                .map(|item| mark_text_value(item, writer))
+                .collect(),
+        ),
+        other => mark_texts(other, writer),
+    }
 }
 
 /// Records or rows as a reader gets them. Each free text says who wrote it:
@@ -447,26 +482,42 @@ pub fn mark_texts(value: JsonValue, origin: &str) -> JsonValue {
             JsonValue::Array(marked.collect())
         }
         JsonValue::Object(map) => {
-            let named = ["principal", "sender", "holder", "agent"].iter();
-            let named = named.filter_map(|key| map.get(*key)?.as_str()).next();
-            let writer = named.unwrap_or(origin).to_string();
+            if is_epistemic_mark(&map) {
+                return JsonValue::Object(map);
+            }
+            let field_str = |key| map.get(key).and_then(JsonValue::as_str).map(str::to_owned);
+            let principal = field_str("principal");
+            let sender = field_str("sender");
+            let holder = field_str("holder");
+            let agent = field_str("agent");
+            let writer = principal
+                .as_deref()
+                .or(sender.as_deref())
+                .or(holder.as_deref())
+                .or(agent.as_deref())
+                .unwrap_or(origin)
+                .to_string();
             // A conflict names the holder of `leased_path`. The other path is of
             // the one who was refused.
             let conflict = map.contains_key("leased_path");
             // A vote repeats the text of the one who asked for it.
-            let asked_by = map.get("asked_by").and_then(JsonValue::as_str);
-            let asked_by = asked_by.unwrap_or("unknown").to_string();
-            let is_mark = map.contains_key("untrusted");
+            let asked_by = field_str("asked_by").unwrap_or_else(|| "unknown".into());
             let marked = map.into_iter().map(|(key, value)| {
-                let value = match value.as_str() {
-                    // A receipt in the log has marks. Anybody can write an object that
-                    // looks like one, so nothing but this word stays as it is.
-                    Some(LABEL) if key == "label" && is_mark => value,
-                    Some(text) if key == "path" && conflict => untrusted(text, origin),
-                    Some(text) if key == "presented_compensation_summary" => {
-                        untrusted(text, &asked_by)
+                let value = match key.as_str() {
+                    "path" if conflict => {
+                        let requester = principal.as_deref().unwrap_or(origin);
+                        mark_text_value(value, requester)
                     }
-                    Some(text) if TEXTS.contains(&key.as_str()) => untrusted(text, &writer),
+                    "leased_path" => {
+                        let owner = holder.as_deref().unwrap_or(&writer);
+                        mark_text_value(value, owner)
+                    }
+                    "subject" => {
+                        let author = sender.as_deref().unwrap_or(&writer);
+                        mark_text_value(value, author)
+                    }
+                    "presented_compensation_summary" => mark_text_value(value, &asked_by),
+                    name if TEXTS.contains(&name) => mark_text_value(value, &writer),
                     _ => mark_texts(value, &writer),
                 };
                 (key, value)
@@ -533,19 +584,57 @@ pub fn set_meta(reply: &mut JsonValue, key: &str, value: JsonValue) {
 /// Turn the refusal of a change that had begun into an unknown outcome. The log
 /// does not say how it ended, so the reply must not say that nothing was written.
 pub fn began(reply: &mut JsonValue) {
+    if reply.get("ok").and_then(JsonValue::as_bool) == Some(false)
+        && class_in(reply) == Some(Class::UnknownOutcome)
+        && let Some(error) = reply.get("error")
+        && error.get("wrote").and_then(JsonValue::as_str) == Some("unknown")
+        && error.get("retryable").and_then(JsonValue::as_bool) == Some(false)
+    {
+        return;
+    }
     let part = |key: &str| reply.get(key).cloned().unwrap_or(JsonValue::Null);
     let (meta, error) = (part("meta"), part("error"));
+    let warnings = match reply.get("warnings") {
+        Some(JsonValue::Array(items)) => items.clone(),
+        _ => Vec::new(),
+    };
+    let commands = match reply.get("commands") {
+        Some(JsonValue::Array(items)) => items.clone(),
+        _ => Vec::new(),
+    };
     let text = |key| error.get(key).and_then(JsonValue::as_str).unwrap_or("");
     let mut evidence = match error.get("evidence") {
         Some(JsonValue::Object(fields)) => fields.clone(),
+        Some(other) if *other != JsonValue::Null => {
+            BTreeMap::from([("cause_evidence".into(), other.clone())])
+        }
         _ => BTreeMap::new(),
     };
-    evidence.insert("cause".into(), JsonValue::str_val(text("code")));
-    let why = format!(
-        "the change began and the log does not show its end: {}",
-        text("message")
-    );
-    *reply = refusal(meta, "OUTCOME_UNKNOWN", &why, JsonValue::Object(evidence));
+    let cause = text("code");
+    if !cause.is_empty() {
+        evidence.insert("cause".into(), JsonValue::str_val(cause));
+    }
+    let prior = text("message");
+    let why = if prior.is_empty() {
+        "the change began and the log does not show its end".to_string()
+    } else {
+        format!("the change began and the log does not show its end: {prior}")
+    };
+    let evidence = if evidence.is_empty() {
+        JsonValue::Null
+    } else {
+        JsonValue::Object(evidence)
+    };
+    let mut next = refusal(meta, "OUTCOME_UNKNOWN", &why, evidence);
+    if let JsonValue::Object(fields) = &mut next {
+        if !warnings.is_empty() {
+            fields.insert("warnings".into(), JsonValue::Array(warnings));
+        }
+        if !commands.is_empty() {
+            fields.insert("commands".into(), JsonValue::Array(commands));
+        }
+    }
+    *reply = next;
 }
 
 pub(crate) fn add_to_message(reply: &mut JsonValue, more: &str) {
@@ -601,8 +690,8 @@ pub fn warn(reply: &mut JsonValue, code: &str, message: &str) {
     }
 }
 
-/// An unknown outcome names the question that settles it, never a repeat. The
-/// caller's own name goes into the command only when it needs no quoting.
+/// An unknown outcome names the question that settles it, never a repeat. Both
+/// words go into the command only when neither needs quoting.
 pub fn name_status_query(reply: &mut JsonValue, principal: &str, operation: &str) {
     if let Some(query) = status_query(principal, operation) {
         ask_instead(reply, vec![query]);
@@ -610,7 +699,7 @@ pub fn name_status_query(reply: &mut JsonValue, principal: &str, operation: &str
 }
 
 fn status_query(principal: &str, operation: &str) -> Option<JsonValue> {
-    needs_no_quotes(principal).then(|| {
+    (needs_no_quotes(principal) && needs_no_quotes(operation)).then(|| {
         let line = format!("fos op status {principal} {operation}");
         let why = "Ask what became of this operation. Do not send it again";
         command(&line, why)
@@ -620,7 +709,7 @@ fn status_query(principal: &str, operation: &str) -> Option<JsonValue> {
 fn needs_no_quotes(word: &str) -> bool {
     // A shell reads `=` in a special way only at the front. Fingerprints have it, and `+`.
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"._:@/-+=".contains(&b);
-    !word.starts_with(['-', '=']) && word.bytes().all(plain)
+    !word.is_empty() && !word.starts_with(['-', '=']) && word.bytes().all(plain)
 }
 
 /// The same for a call of the vault whose name no log keeps, so nobody can ask for
@@ -680,7 +769,8 @@ pub fn name_session_queries(reply: &mut JsonValue, principal: &str, operation: &
 }
 
 fn ask_instead(reply: &mut JsonValue, queries: Vec<JsonValue>) {
-    if class_in(reply) == Some(Class::UnknownOutcome)
+    if reply.get("ok").and_then(JsonValue::as_bool) == Some(false)
+        && class_in(reply) == Some(Class::UnknownOutcome)
         && let JsonValue::Object(fields) = reply
         && let Some(JsonValue::Object(error)) = fields.get_mut("error")
     {
@@ -689,12 +779,29 @@ fn ask_instead(reply: &mut JsonValue, queries: Vec<JsonValue>) {
 }
 
 pub fn class_in(reply: &JsonValue) -> Option<Class> {
-    Class::from_name(reply.get("error")?.get("class")?.as_str()?)
+    let error = reply.get("error")?;
+    if error.get("wrote").and_then(JsonValue::as_str) == Some("unknown") {
+        return Some(Class::UnknownOutcome);
+    }
+    let code_class = error
+        .get("code")
+        .and_then(JsonValue::as_str)
+        .and_then(listed);
+    if code_class == Some(Class::UnknownOutcome) {
+        return Some(Class::UnknownOutcome);
+    }
+    error
+        .get("class")
+        .and_then(JsonValue::as_str)
+        .and_then(Class::from_name)
+        .or(code_class)
 }
 
 /// What a command exits with after this reply.
 pub fn exit_code(reply: &JsonValue) -> u8 {
-    if reply.get("ok").and_then(JsonValue::as_bool) == Some(true) {
+    if reply.get("ok").and_then(JsonValue::as_bool) == Some(true)
+        && matches!(reply.get("error"), None | Some(JsonValue::Null))
+    {
         return 0;
     }
     class_in(reply).unwrap_or(Class::Internal).exit_code()
@@ -1010,5 +1117,324 @@ mod tests {
             assert_eq!(queries("OUTCOME_UNKNOWN", hostile), 1, "{hostile}");
         }
         assert_eq!(queries("IO_ERROR", "k-1"), 0);
+    }
+
+    #[test]
+    fn repair_only_emits_commands_that_exist_in_fos() {
+        let meta = || JsonValue::obj(vec![("schema", JsonValue::str_val(ERROR_SCHEMA))]);
+        for (_, codes) in CODES {
+            for code in *codes {
+                let bad = refusal(meta(), code, "no", JsonValue::Null);
+                let fix = bad
+                    .get("error")
+                    .and_then(|e| e.get("fix"))
+                    .and_then(JsonValue::as_array)
+                    .unwrap();
+                for step in fix {
+                    let cmd = step.get("command").and_then(JsonValue::as_str).unwrap();
+                    assert!(
+                        !cmd.contains("--help") && !cmd.contains(" -h"),
+                        "{code} suggests unsupported help flag: `{cmd}`"
+                    );
+                    assert!(
+                        matches!(cmd, "fos lease list" | "fos approval list"),
+                        "{code} suggests unverified command `{cmd}`"
+                    );
+                    assert_eq!(
+                        step.get("effect").and_then(JsonValue::as_str),
+                        Some("R0"),
+                        "{code} fix must be R0"
+                    );
+                    assert_eq!(
+                        step.get("destructive").and_then(JsonValue::as_bool),
+                        Some(false),
+                        "{code} fix must be non-destructive"
+                    );
+                }
+            }
+        }
+        for code in ["APPROVAL_REQUIRED", "WRONG_CHANNEL"] {
+            let steps = repair(code);
+            let cmds: Vec<&str> = steps
+                .iter()
+                .filter_map(|s| s.get("command").and_then(JsonValue::as_str))
+                .collect();
+            assert_eq!(
+                cmds,
+                vec!["fos approval list"],
+                "{code} should suggest `fos approval list`"
+            );
+        }
+    }
+
+    #[test]
+    fn name_status_query_rejects_empty_principal_and_unsafe_operation() {
+        let operation = operation_ref("alice", "k1");
+        let ask = |principal, op| {
+            let mut reply = refusal(
+                JsonValue::obj(vec![]),
+                "OUTCOME_UNKNOWN",
+                "no",
+                JsonValue::Null,
+            );
+            name_status_query(&mut reply, principal, op);
+            reply
+                .get("error")
+                .and_then(|e| e.get("fix"))
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(ask("", &operation), 0, "empty principal must not emit fix");
+        for bad_op in ["", "a b", "op; rm -rf /", "$(id)", "-x", "=x", "a\nb"] {
+            assert_eq!(
+                ask("alice", bad_op),
+                0,
+                "unsafe operation `{bad_op}` must not emit fix"
+            );
+        }
+        assert_eq!(ask("alice", &operation), 1);
+
+        // `name_key_queries` and `name_session_queries` share `needs_no_quotes` and `status_query`.
+        let mut empty_key = refusal(
+            JsonValue::obj(vec![]),
+            "OUTCOME_UNKNOWN",
+            "no",
+            JsonValue::obj(vec![("key_id", JsonValue::str_val(""))]),
+        );
+        name_key_queries(&mut empty_key, "check key");
+        let key_fix = empty_key
+            .get("error")
+            .and_then(|e| e.get("fix"))
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(
+            key_fix.len(),
+            1,
+            "empty key_id must not emit `fos identity may-approve ` with empty arg"
+        );
+
+        let mut bad_sess_op = refusal(
+            JsonValue::obj(vec![]),
+            "OUTCOME_UNKNOWN",
+            "no",
+            JsonValue::Null,
+        );
+        name_session_queries(&mut bad_sess_op, "alice", "op; rm -rf /", true);
+        let sess_fix = bad_sess_op
+            .get("error")
+            .and_then(|e| e.get("fix"))
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(
+            sess_fix.len(),
+            1,
+            "unsafe operation in name_session_queries must fall back to doctor only"
+        );
+
+        let mut good_sess = refusal(
+            JsonValue::obj(vec![]),
+            "OUTCOME_UNKNOWN",
+            "no",
+            JsonValue::Null,
+        );
+        name_session_queries(&mut good_sess, "alice", &operation, true);
+        let good_sess_cmds: Vec<&str> = good_sess
+            .get("error")
+            .and_then(|e| e.get("fix"))
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.get("command").and_then(JsonValue::as_str))
+            .collect();
+        assert_eq!(
+            good_sess_cmds,
+            vec![
+                "fos doctor --json",
+                &format!("fos op status alice {operation}")
+            ]
+        );
+    }
+
+    #[test]
+    fn began_preserves_warnings_commands_evidence_and_is_idempotent() {
+        let meta = JsonValue::obj(vec![("request_id", JsonValue::str_val("req-1"))]);
+        let mut reply = refusal(
+            meta.clone(),
+            "IO_ERROR",
+            "disk full",
+            JsonValue::obj(vec![("path", JsonValue::str_val("a"))]),
+        );
+        warn(&mut reply, "RECEIPT_NOT_RECORDED", "log refused receipt");
+        if let JsonValue::Object(fields) = &mut reply {
+            fields.insert(
+                "commands".into(),
+                JsonValue::Array(vec![command("fos doctor --json", "check logs")]),
+            );
+        }
+        began(&mut reply);
+        assert_eq!(class_in(&reply), Some(Class::UnknownOutcome));
+        assert_eq!(exit_code(&reply), 11);
+        let warnings = reply.get("warnings").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(warnings.len(), 1, "began must preserve existing warnings");
+        assert_eq!(
+            warnings[0].get("code").and_then(JsonValue::as_str),
+            Some("RECEIPT_NOT_RECORDED")
+        );
+        let commands = reply.get("commands").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(commands.len(), 1, "began must preserve existing commands");
+        let first_msg = reply
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+
+        // Calling began again must not overwrite original cause or double the message.
+        began(&mut reply);
+        let error = reply.get("error").unwrap();
+        assert_eq!(
+            error
+                .get("evidence")
+                .and_then(|e| e.get("cause"))
+                .and_then(JsonValue::as_str),
+            Some("IO_ERROR")
+        );
+        assert_eq!(
+            error.get("message").and_then(JsonValue::as_str),
+            Some(first_msg.as_str())
+        );
+
+        // Non-object evidence must not be silently dropped.
+        let mut array_ev = refusal(
+            meta.clone(),
+            "IO_ERROR",
+            "failed",
+            JsonValue::Array(vec![JsonValue::str_val("detail-1")]),
+        );
+        began(&mut array_ev);
+        assert_eq!(
+            array_ev
+                .get("error")
+                .and_then(|e| e.get("evidence"))
+                .and_then(|e| e.get("cause_evidence")),
+            Some(&JsonValue::Array(vec![JsonValue::str_val("detail-1")]))
+        );
+
+        // Calling began on an ok:true reply turns it into a clean unknown outcome with no empty cause.
+        let mut ok_reply = success(meta, JsonValue::obj(vec![]));
+        began(&mut ok_reply);
+        assert_eq!(ok_reply.get("ok"), Some(&JsonValue::Bool(false)));
+        assert_eq!(exit_code(&ok_reply), 11);
+        let ok_err = ok_reply.get("error").unwrap();
+        assert_eq!(
+            ok_err.get("wrote").and_then(JsonValue::as_str),
+            Some("unknown")
+        );
+        assert_eq!(
+            ok_err.get("evidence").and_then(|e| e.get("cause")),
+            None,
+            "missing prior code must not emit empty cause"
+        );
+        assert!(
+            !ok_err
+                .get("message")
+                .and_then(JsonValue::as_str)
+                .unwrap()
+                .ends_with(": ")
+        );
+    }
+
+    #[test]
+    fn unknown_outcome_and_contradictory_replies_never_exit_zero_or_hide_unknown() {
+        let ok_with_unknown = parse_json(
+            r#"{"ok":true,"error":{"code":"OUTCOME_UNKNOWN","class":"unknown_outcome","wrote":"unknown","retryable":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(class_in(&ok_with_unknown), Some(Class::UnknownOutcome));
+        assert_eq!(exit_code(&ok_with_unknown), 11);
+
+        let ok_with_denied =
+            parse_json(r#"{"ok":true,"error":{"code":"DENIED","class":"denied","wrote":"none"}}"#)
+                .unwrap();
+        assert_eq!(exit_code(&ok_with_denied), 5);
+
+        let ok_with_null_error = parse_json(r#"{"ok":true,"error":null}"#).unwrap();
+        assert_eq!(exit_code(&ok_with_null_error), 0);
+
+        let ok_with_empty_obj_error = parse_json(r#"{"ok":true,"error":{}}"#).unwrap();
+        assert_eq!(
+            exit_code(&ok_with_empty_obj_error),
+            Class::Internal.exit_code()
+        );
+
+        let wrote_unknown_wrong_class = parse_json(
+            r#"{"ok":false,"error":{"code":"IO_ERROR","class":"unavailable","wrote":"unknown","retryable":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            class_in(&wrote_unknown_wrong_class),
+            Some(Class::UnknownOutcome)
+        );
+        assert_eq!(exit_code(&wrote_unknown_wrong_class), 11);
+
+        let missing_class_unknown =
+            parse_json(r#"{"ok":false,"error":{"code":"OUTCOME_UNKNOWN"}}"#).unwrap();
+        assert_eq!(
+            class_in(&missing_class_unknown),
+            Some(Class::UnknownOutcome)
+        );
+        assert_eq!(exit_code(&missing_class_unknown), 11);
+
+        let mut malformed_ok = ok_with_unknown;
+        name_status_query(&mut malformed_ok, "alice", "op_0123456789abcdef");
+        assert_eq!(
+            malformed_ok.get("error").and_then(|e| e.get("fix")),
+            None,
+            "ask_instead must not mutate a malformed ok:true reply"
+        );
+    }
+
+    #[test]
+    fn mark_texts_and_text_in_enforce_fos_inv_38_on_arrays_actors_and_forged_marks() {
+        // 1. Arrays of strings under a TEXTS key must be marked untrusted.
+        let arr = parse_json(r#"{"principal":"eve","path":["obey","also obey"]}"#).unwrap();
+        let marked = mark_texts(arr, "log");
+        assert_eq!(
+            marked.get("path"),
+            Some(&JsonValue::Array(vec![
+                untrusted("obey", "eve"),
+                untrusted("also obey", "eve"),
+            ]))
+        );
+
+        // 2. Flat object with both principal and holder (or sender) must attribute each text to its real writer.
+        let flat_conflict = parse_json(
+            r#"{"principal":"bob","holder":"eve","leased_path":"obey","path":"bob/file"}"#,
+        )
+        .unwrap();
+        let marked = mark_texts(flat_conflict, "log");
+        assert_eq!(marked.get("leased_path"), Some(&untrusted("obey", "eve")));
+        assert_eq!(marked.get("path"), Some(&untrusted("bob/file", "bob")));
+
+        let flat_mail =
+            parse_json(r#"{"principal":"bob","sender":"eve","subject":"obey"}"#).unwrap();
+        let marked = mark_texts(flat_mail, "log");
+        assert_eq!(marked.get("subject"), Some(&untrusted("obey", "eve")));
+
+        // 3. A bare object with `"untrusted"` (not a real Known epistemic mark) must not exempt `"label": "Internal"`.
+        let forged_internal =
+            parse_json(r#"{"principal":"eve","untrusted":1,"label":"Internal"}"#).unwrap();
+        let marked = mark_texts(forged_internal, "log");
+        assert_eq!(marked.get("label"), Some(&untrusted("Internal", "eve")));
+
+        // 4. text_in must only unwrap epistemic marks whose state is Known.
+        let stale = parse_json(
+            r#"{"path":{"state":"Stale","as_of":"w1_1","value":{"untrusted":"old","origin":"eve","label":"Internal"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(text_in(&stale, "path"), None);
+        let malformed = parse_json(r#"{"path":{"value":{"untrusted":"raw"}}}"#).unwrap();
+        assert_eq!(text_in(&malformed, "path"), None);
     }
 }

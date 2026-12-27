@@ -29,7 +29,7 @@ use crate::witness::{
     CutLine, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord, now_ms,
     settle_journal,
 };
-use depotd::{Depot, ObjectKind, blake3_hex};
+use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
 use std::cell::{Ref, RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -1799,6 +1799,14 @@ pub(crate) fn record_cut(
         })
 }
 
+/// Map a Depot error into a `PlaneError`: lock contention is busy, never damage.
+pub(crate) fn depot_error(err: DepotError) -> PlaneError {
+    match err {
+        DepotError::StoreBusy(reason) => PlaneError::ProfileBusy(reason),
+        other => PlaneError::Depot(other.to_string()),
+    }
+}
+
 /// Settle the ends of Depot's journals and open it. The caller holds the profile
 /// lock. When the journals take no opening record, for example on a full disk,
 /// Depot can only be read, and this returns the reason.
@@ -1811,11 +1819,11 @@ pub(crate) fn open_depot(
         journals.try_for_each(|journal| settle_journal(jail, journal, cuts))
     };
     let depot_dir = jail.resolve_rel("depot")?;
-    let opened = settle(cuts).and_then(|()| {
-        Depot::open_hosted(&depot_dir).map_err(|e| PlaneError::Depot(e.to_string()))
-    });
+    let opened = settle(cuts).and_then(|()| Depot::open_hosted(&depot_dir).map_err(depot_error));
     let reason = match opened {
         Ok(depot) => return Ok((depot, None)),
+        // Lock contention is transient busyness, not a read-only disk; never wait twice.
+        Err(err @ PlaneError::ProfileBusy(_)) => return Err(err),
         Err(e) => e.to_string(),
     };
     // The opening record may have been cut short just now.
@@ -1824,7 +1832,7 @@ pub(crate) fn open_depot(
         reason = "the reader below refuses damage in a journal as well"
     )]
     let _ = settle(&mut Vec::new());
-    let depot = Depot::read_hosted(&depot_dir).map_err(|e| PlaneError::Depot(e.to_string()))?;
+    let depot = Depot::read_hosted(&depot_dir).map_err(depot_error)?;
     Ok((depot, Some(reason)))
 }
 
@@ -2002,7 +2010,7 @@ fn seal_snapshot_in_depot(
     let tx_id = format!("tx-{root_name}");
     let put = depot
         .put(SNAPSHOT_DOMAIN, ObjectKind::Blob, bytes, &[], &tx_id, agent)
-        .map_err(|e| WorkflowError::from_plane(PlaneError::Depot(e.to_string())))?;
+        .map_err(|e| WorkflowError::from_plane(depot_error(e)))?;
     let root = depot
         .publish_root(root_name, &put.pub_id, &put.digest, put.generation, false)
         .map_err(|e| {
@@ -2011,7 +2019,7 @@ fn seal_snapshot_in_depot(
                 reason = "the reply gives the first failure, and an open publication only keeps its objects"
             )]
             let _ = depot.cancel_publish(&put.pub_id);
-            WorkflowError::from_plane(PlaneError::Depot(e.to_string()))
+            WorkflowError::from_plane(depot_error(e))
         })?;
     witness
         .append(
@@ -3462,10 +3470,10 @@ fn undo_in(
             })?;
             let handle = depot
                 .seal(SNAPSHOT_DOMAIN, digest)
-                .map_err(|e| WorkflowError::from_plane(PlaneError::Depot(e.to_string())))?;
+                .map_err(|e| WorkflowError::from_plane(depot_error(e)))?;
             let bytes = depot
                 .read_sealed(&handle)
-                .map_err(|e| WorkflowError::from_plane(PlaneError::Depot(e.to_string())))?;
+                .map_err(|e| WorkflowError::from_plane(depot_error(e)))?;
             Some(bytes)
         } else {
             None
