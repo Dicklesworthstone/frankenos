@@ -99,7 +99,7 @@ pub fn run_hst02_integrated(
         *idx += 1;
         steps.push(JsonValue::obj(vec![
             ("run", JsonValue::str_val(run_id)),
-            ("attempt", JsonValue::Int(attempt as i64)),
+            ("attempt", JsonValue::from(attempt)),
             ("case", JsonValue::str_val(case_id)),
             ("step", JsonValue::Int(*idx)),
             ("step_name", JsonValue::str_val(step_name)),
@@ -656,12 +656,12 @@ pub fn run_hst02_integrated(
     let report = JsonValue::obj(vec![
         ("log_digest", JsonValue::str_val(&log_digest)),
         ("run", JsonValue::str_val(run_id)),
-        ("attempt", JsonValue::Int(attempt as i64)),
+        ("attempt", JsonValue::from(attempt)),
         ("os", JsonValue::str_val(host_os_name())),
         ("embedding", JsonValue::str_val("Hosted")),
         ("adapter", JsonValue::str_val("unix-domain-socket")),
         ("fixture_digest", JsonValue::str_val(&fixture_digest)),
-        ("applied_seq", JsonValue::Int(seq_before as i64)),
+        ("applied_seq", JsonValue::from(seq_before)),
         ("cut_digest", JsonValue::str_val(&cut_before)),
         ("cleanup_state", JsonValue::str_val(if sockets_clean { "clean" } else { "leaked_sockets" })),
         ("all_passed", JsonValue::Bool(all_passed)),
@@ -823,5 +823,41 @@ pub fn run_hst02_negative_control(
         other => Err(PlaneError::InvalidInput(format!(
             "unknown negative-control fault `{other}`"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_hst02_integrated;
+    use crate::json::JsonValue;
+    use std::env;
+    use std::fs;
+
+    #[test]
+    fn hst02_integrated_preserves_attempt_above_i64_max() {
+        let dir = env::temp_dir().join(format!("fos-hst02-wide-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let wide_attempt = i64::MAX as u64 + 1;
+        let report =
+            run_hst02_integrated(&dir, "wide-attempt", wide_attempt).expect("hst02 integrated");
+        assert_eq!(
+            report.get("attempt"),
+            Some(&JsonValue::Wide(wide_attempt)),
+            "report attempt > i64::MAX must not wrap to negative i64"
+        );
+        let steps = report
+            .get("steps")
+            .and_then(JsonValue::as_array)
+            .expect("steps array");
+        assert!(!steps.is_empty());
+        for step in steps {
+            assert_eq!(
+                step.get("attempt"),
+                Some(&JsonValue::Wide(wide_attempt)),
+                "step attempt > i64::MAX must not wrap to negative i64"
+            );
+        }
+        drop(fs::remove_dir_all(&dir));
     }
 }

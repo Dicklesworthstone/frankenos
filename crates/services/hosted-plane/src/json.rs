@@ -358,6 +358,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > MAX_DEPTH {
+            return Err("json nesting depth exceeded".into());
+        }
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
@@ -377,6 +380,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > MAX_DEPTH {
+            return Err("json nesting depth exceeded".into());
+        }
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
@@ -442,6 +448,245 @@ mod tests {
         assert_eq!(parse_json("-1").unwrap().as_u64(), None);
         for too_far in ["18446744073709551616", "-9223372036854775809"] {
             assert!(parse_json(too_far).is_err(), "{too_far}");
+        }
+    }
+
+    #[test]
+    fn edge_cases_refuse_invalid_inputs_and_enforce_exact_max_depth() {
+        // Doubled keys (raw, \u-escaped, and nested).
+        for dup in [
+            r#"{"a":1,"a":2}"#,
+            r#"{"a":1,"\u0061":2}"#,
+            r#"{"outer":{"k":1,"\u006b":2}}"#,
+        ] {
+            assert!(parse_json(dup).is_err(), "duplicate key accepted: {dup}");
+        }
+
+        // Numbers outside i64/u64, -0, leading zeros, floats, scientific notation.
+        assert_eq!(
+            parse_json("-9223372036854775808").unwrap(),
+            JsonValue::Int(i64::MIN)
+        );
+        assert_eq!(
+            parse_json("9223372036854775807").unwrap(),
+            JsonValue::Int(i64::MAX)
+        );
+        assert_eq!(
+            parse_json("9223372036854775808").unwrap(),
+            JsonValue::Wide(i64::MAX as u64 + 1)
+        );
+        assert_eq!(
+            parse_json("18446744073709551615").unwrap(),
+            JsonValue::Wide(u64::MAX)
+        );
+        for bad_num in [
+            "-0",
+            "01",
+            "-01",
+            "+1",
+            "1.0",
+            "0.0",
+            "-1.5",
+            "1e3",
+            "1E3",
+            "1e+3",
+            "1e-1",
+            "18446744073709551616",
+            "99999999999999999999999999999",
+            "-9223372036854775809",
+        ] {
+            assert!(
+                parse_json(bad_num).is_err(),
+                "bad number accepted: {bad_num}"
+            );
+        }
+
+        // Lone surrogates and malformed surrogate pairs.
+        for bad_surr in [
+            r#""\ud800""#,
+            r#""\uD800""#,
+            r#""\uDBFF""#,
+            r#""\uDC00""#,
+            r#""\udfff""#,
+            r#""\ud800\u0041""#,
+            r#""\ud800\ud800""#,
+            r#""\ud800\""#,
+        ] {
+            assert!(
+                parse_json(bad_surr).is_err(),
+                "bad surrogate accepted: {bad_surr}"
+            );
+        }
+
+        // Every unescaped control character 0x00..=0x1f inside a string.
+        for byte in 0x00u8..=0x1f {
+            let s = format!("\"{}\"", char::from(byte));
+            assert!(
+                parse_json(&s).is_err(),
+                "unescaped control byte 0x{byte:02x} accepted"
+            );
+        }
+
+        // Trailing text after a complete JSON value.
+        for trailing in [
+            "{} x",
+            "1 2",
+            "true false",
+            "[1],",
+            r#""a""b""#,
+            "0\u{FEFF}",
+            "null\x0b",
+        ] {
+            assert!(
+                parse_json(trailing).is_err(),
+                "trailing bytes accepted: {trailing:?}"
+            );
+        }
+
+        // Exact nesting depth limit: MAX_DEPTH (64) allowed, MAX_DEPTH + 1 (65) refused
+        // for both populated AND empty arrays/objects.
+        let nested_arr = |depth: usize, inner: &str| {
+            format!("{}{}{}", "[".repeat(depth), inner, "]".repeat(depth))
+        };
+        let nested_obj = |depth: usize, inner: &str| {
+            if depth == 0 {
+                return inner.to_string();
+            }
+            let prefix = r#"{"a":"#.repeat(depth - 1);
+            let suffix = "}".repeat(depth - 1);
+            if inner.is_empty() {
+                format!("{prefix}{{}}{suffix}")
+            } else {
+                format!("{prefix}{{\"a\":{inner}}}{suffix}")
+            }
+        };
+        assert!(parse_json(&nested_arr(super::MAX_DEPTH, "")).is_ok());
+        assert!(parse_json(&nested_arr(super::MAX_DEPTH, "0")).is_ok());
+        assert!(parse_json(&nested_obj(super::MAX_DEPTH, "")).is_ok());
+        assert!(parse_json(&nested_obj(super::MAX_DEPTH, "0")).is_ok());
+        assert!(
+            parse_json(&nested_arr(super::MAX_DEPTH + 1, "0")).is_err(),
+            "depth 65 non-empty array must be refused"
+        );
+        assert!(
+            parse_json(&nested_arr(super::MAX_DEPTH + 1, "")).is_err(),
+            "depth 65 empty array must be refused"
+        );
+        assert!(
+            parse_json(&nested_obj(super::MAX_DEPTH + 1, "")).is_err(),
+            "depth 65 empty object must be refused"
+        );
+        assert!(
+            parse_json(&nested_obj(super::MAX_DEPTH + 1, "0")).is_err(),
+            "depth 65 non-empty object must be refused"
+        );
+        assert!(parse_json(&nested_arr(512, "")).is_err());
+    }
+
+    #[test]
+    fn canonical_serialization_is_a_fixed_point_under_seeded_generation() {
+        const SEED: u64 = 0x5f37_59df_c0de_1337;
+        eprintln!("json fixed-point seed = 0x{SEED:016x}");
+
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 ^= self.0 >> 12;
+                self.0 ^= self.0 << 25;
+                self.0 ^= self.0 >> 27;
+                self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+            }
+            fn gen_str(&mut self) -> String {
+                let len = (self.next_u64() % 16) as usize;
+                let mut s = String::with_capacity(len);
+                for _ in 0..len {
+                    let pick = self.next_u64() % 10;
+                    let ch = match pick {
+                        0 => char::from((self.next_u64() % 0x20) as u8),
+                        1 => '"',
+                        2 => '\\',
+                        3 => '/',
+                        4 => 'é',
+                        5 => '日',
+                        6 => '😀',
+                        _ => char::from(b'a' + (self.next_u64() % 26) as u8),
+                    };
+                    s.push(ch);
+                }
+                s
+            }
+            fn gen_val(&mut self, depth: usize) -> JsonValue {
+                let kind = if depth >= 4 {
+                    self.next_u64() % 5
+                } else {
+                    self.next_u64() % 8
+                };
+                match kind {
+                    0 => JsonValue::Null,
+                    1 => JsonValue::Bool((self.next_u64() & 1) == 1),
+                    2 => {
+                        let special = [i64::MIN, -1, 0, 1, i64::MAX];
+                        let r = self.next_u64();
+                        if r.is_multiple_of(3) {
+                            JsonValue::Int(special[(r as usize / 3) % special.len()])
+                        } else {
+                            JsonValue::Int(r as i64)
+                        }
+                    }
+                    3 => {
+                        let base = i64::MAX as u64 + 1;
+                        let r = self.next_u64();
+                        let n = if r.is_multiple_of(4) {
+                            u64::MAX
+                        } else if r % 4 == 1 {
+                            base
+                        } else {
+                            base | (r >> 1)
+                        };
+                        JsonValue::from(n)
+                    }
+                    4 => JsonValue::Str(self.gen_str()),
+                    5 => {
+                        let n = (self.next_u64() % 5) as usize;
+                        JsonValue::Array((0..n).map(|_| self.gen_val(depth + 1)).collect())
+                    }
+                    _ => {
+                        let n = (self.next_u64() % 5) as usize;
+                        let mut map = std::collections::BTreeMap::new();
+                        for _ in 0..n {
+                            let k = self.gen_str();
+                            let v = self.gen_val(depth + 1);
+                            map.insert(k, v);
+                        }
+                        JsonValue::Object(map)
+                    }
+                }
+            }
+        }
+
+        let mut rng = Rng(SEED);
+        for case in 0..256 {
+            let val = rng.gen_val(0);
+            let canon = val.to_canonical_string();
+            let reparsed = parse_json(&canon)
+                .unwrap_or_else(|e| panic!("seed=0x{SEED:016x} case={case} failed reparse: {e}"));
+            assert_eq!(reparsed, val, "seed=0x{SEED:016x} case={case}");
+            assert_eq!(
+                reparsed.to_canonical_string(),
+                canon,
+                "seed=0x{SEED:016x} case={case}"
+            );
+        }
+
+        // Non-canonical valid JSON inputs must also reach a fixed point in one step.
+        for raw in [
+            " { \"b\" : 2 , \"a\" : [ true , null , \"\\/\\u0041\\uD83D\\uDE00\\u000A\" ] } ",
+            "\t\n{\"z\":18446744073709551615,\"a\":-9223372036854775808}\r\n",
+            r#"{"\u0000":"\u0008\u000c\u0009\u000d\u001f"}"#,
+        ] {
+            let c1 = parse_json(raw).unwrap().to_canonical_string();
+            let c2 = parse_json(&c1).unwrap().to_canonical_string();
+            assert_eq!(c1, c2, "not a fixed point for {raw}");
         }
     }
 }

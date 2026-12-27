@@ -587,6 +587,41 @@ pub fn set_meta(reply: &mut JsonValue, key: &str, value: JsonValue) {
     }
 }
 
+/// Answer a committed change whose reply did not fit in one frame. The plane
+/// knows the change committed (`wrote: "complete"`), so it must not claim
+/// `"none"` or `OUTCOME_UNKNOWN`.
+pub fn committed_too_large(
+    meta: JsonValue,
+    principal: &str,
+    op_id: &str,
+    operation_ref: &str,
+) -> JsonValue {
+    let mut evidence = BTreeMap::new();
+    evidence.insert("op_id".into(), JsonValue::str_val(op_id));
+    evidence.insert("operation_ref".into(), JsonValue::str_val(operation_ref));
+    let message = format!(
+        "the change committed, but its reply exceeded the frame limit; read operation `{op_id}` with `fos op status` instead of sending it again"
+    );
+    let mut reply = refusal(
+        meta,
+        "RESPONSE_TOO_LARGE",
+        &message,
+        JsonValue::Object(evidence),
+    );
+    if let JsonValue::Object(fields) = &mut reply
+        && let Some(JsonValue::Object(error)) = fields.get_mut("error")
+    {
+        error.insert("wrote".into(), JsonValue::str_val("complete"));
+        error.insert("retryable".into(), JsonValue::Bool(false));
+        if needs_no_quotes(principal) {
+            let line = format!("fos op status {principal} {operation_ref}");
+            let why = "Read the committed outcome of this operation. Do not send it again";
+            error.insert("fix".into(), JsonValue::Array(vec![command(&line, why)]));
+        }
+    }
+    reply
+}
+
 /// Turn the refusal of a change that had begun into an unknown outcome. The log
 /// does not say how it ended, so the reply must not say that nothing was written.
 pub fn began(reply: &mut JsonValue) {

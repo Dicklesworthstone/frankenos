@@ -683,10 +683,10 @@ impl AllowanceLedger {
     pub fn to_json(&self) -> JsonValue {
         let ops: Vec<JsonValue> = self.settled_ops.iter().map(JsonValue::str_val).collect();
         JsonValue::obj(vec![
-            ("granted_units", JsonValue::Int(self.granted_units as i64)),
-            ("spent_units", JsonValue::Int(self.spent_units as i64)),
-            ("pending_units", JsonValue::Int(self.pending_units() as i64)),
-            ("remaining_units", JsonValue::Int(self.remaining() as i64)),
+            ("granted_units", JsonValue::from(self.granted_units)),
+            ("spent_units", JsonValue::from(self.spent_units)),
+            ("pending_units", JsonValue::from(self.pending_units())),
+            ("remaining_units", JsonValue::from(self.remaining())),
             ("settled_ops", JsonValue::Array(ops)),
         ])
     }
@@ -696,9 +696,9 @@ impl AllowanceLedger {
         let ops: Vec<JsonValue> = self.settled_ops.iter().map(JsonValue::str_val).collect();
         let legacy_remaining = self.granted_units.saturating_sub(self.spent_units);
         JsonValue::obj(vec![
-            ("granted_units", JsonValue::Int(self.granted_units as i64)),
-            ("spent_units", JsonValue::Int(self.spent_units as i64)),
-            ("remaining_units", JsonValue::Int(legacy_remaining as i64)),
+            ("granted_units", JsonValue::from(self.granted_units)),
+            ("spent_units", JsonValue::from(self.spent_units)),
+            ("remaining_units", JsonValue::from(legacy_remaining)),
             ("settled_ops", JsonValue::Array(ops)),
         ])
     }
@@ -1532,5 +1532,22 @@ mod tests {
         assert_eq!(restored.allowance.remaining(), 2);
 
         fs::remove_dir_all(&root).expect("clean temp dir");
+    }
+
+    #[test]
+    fn lane1_sixth_p2_allowance_ledger_to_json_preserves_wide_u64() {
+        let wide = i64::MAX as u64 + 7;
+        let ledger = AllowanceLedger::replay_from_records(&[], wide);
+        let json = ledger.to_json();
+        assert_eq!(
+            json.get("granted_units"),
+            Some(&JsonValue::Wide(wide)),
+            "granted_units wrapped negative: {json:?}"
+        );
+        assert_eq!(
+            json.get("remaining_units"),
+            Some(&JsonValue::Wide(wide)),
+            "remaining_units wrapped negative: {json:?}"
+        );
     }
 }

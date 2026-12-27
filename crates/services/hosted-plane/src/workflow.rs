@@ -34,7 +34,7 @@ use std::cell::{Ref, RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -443,11 +443,77 @@ fn unreadable(what: &str, path: &Path, e: &io::Error) -> WorkflowError {
     WorkflowError::new("IO_ERROR", why, JsonValue::Null)
 }
 
-/// Nothing, if the file has gone meanwhile.
+#[cfg(target_os = "macos")]
+const OPEN_REGULAR_FLAGS: i32 = 0x0004 | 0x0100; // O_NONBLOCK | O_NOFOLLOW
+#[cfg(target_os = "macos")]
+const ERRNO_ELOOP: i32 = 62;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const OPEN_REGULAR_FLAGS: i32 = 0x0800 | 0x20000; // O_NONBLOCK | O_NOFOLLOW
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const OPEN_REGULAR_FLAGS: i32 = 0x0800 | 0x8000; // O_NONBLOCK | O_NOFOLLOW
+#[cfg(target_os = "linux")]
+const ERRNO_ELOOP: i32 = 40;
+
+pub(crate) fn is_symlink_error(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(ERRNO_ELOOP)
+}
+
+/// Why opening or reading a workspace file did not yield a regular file.
+#[derive(Debug)]
+pub(crate) enum RegularReadError {
+    /// Target is a symlink (`O_NOFOLLOW`), FIFO, socket, device, or directory.
+    NotRegular(io::Error),
+    /// Underlying I/O error (`NotFound`, `NotADirectory`, permission denied, etc.).
+    Io(io::Error),
+}
+
+/// Open `path` without blocking on FIFOs and without following a symlink at the
+/// final component, then verify on the open descriptor that it is a regular file.
+pub(crate) fn open_regular_file(path: &Path) -> Result<(File, fs::Metadata), RegularReadError> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(OPEN_REGULAR_FLAGS)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(ERRNO_ELOOP)
+                || e.kind() == io::ErrorKind::IsADirectory
+                || e.kind() == io::ErrorKind::Unsupported
+                || e.raw_os_error() == Some(6)
+            {
+                RegularReadError::NotRegular(e)
+            } else {
+                RegularReadError::Io(e)
+            }
+        })?;
+    let meta = file.metadata().map_err(RegularReadError::Io)?;
+    if !meta.is_file() {
+        let kind = if meta.is_dir() {
+            io::ErrorKind::IsADirectory
+        } else {
+            io::ErrorKind::Other
+        };
+        return Err(RegularReadError::NotRegular(io::Error::new(
+            kind,
+            "not a regular file",
+        )));
+    }
+    Ok((file, meta))
+}
+
+pub(crate) fn read_regular_file(path: &Path) -> Result<Vec<u8>, RegularReadError> {
+    let (mut file, _) = open_regular_file(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(RegularReadError::Io)?;
+    Ok(bytes)
+}
+
+/// Nothing, if the file has gone or become non-regular meanwhile.
 fn read_file(path: &Path) -> Result<Option<Vec<u8>>, WorkflowError> {
-    match fs::read(path) {
-        Err(e) if went_away(&e) => Ok(None),
-        bytes => bytes.map(Some).map_err(|e| unreadable("read", path, &e)),
+    match read_regular_file(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(RegularReadError::NotRegular(_)) => Ok(None),
+        Err(RegularReadError::Io(e)) if went_away(&e) => Ok(None),
+        Err(RegularReadError::Io(e)) => Err(unreadable("read", path, &e)),
     }
 }
 
@@ -461,6 +527,10 @@ pub(crate) struct Touched {
     /// How often a turn read all files of a directory.
     #[cfg(test)]
     pub(crate) read_in_turn: usize,
+    /// Set only by tests that deliberately simulate an out-of-band external
+    /// filesystem swap after `Reading::make`.
+    #[cfg(test)]
+    external_writes: bool,
 }
 
 impl Touched {
@@ -1543,7 +1613,11 @@ impl<'a> WorkspaceProfile<'a> {
         };
         // In a test nobody else writes, so a difference is a change without a note.
         #[cfg(test)]
-        if let Ok(tree) = &tree {
+        if let Ok(tree) = &tree
+            && !self
+                .files
+                .is_some_and(|files| files.touched.borrow().external_writes)
+        {
             assert_eq!(Ok(tree), dir.tree_map().as_ref(), "a change was not noted");
         }
         tree
@@ -3186,13 +3260,23 @@ fn edit_in_scoped(
     let op_seq = witness.head_seq() + 1;
     let op_id = format!("op-edit-{op_seq}");
     let (pre_existed, pre_digest) = if target_existed {
-        let pre_bytes = fs::read(&phys_path).map_err(|e| {
-            WorkflowError::new(
-                "IO_ERROR",
-                format!("read pre-edit target failed: {e}"),
-                JsonValue::Null,
-            )
-        })?;
+        let pre_bytes = match read_regular_file(&phys_path) {
+            Ok(bytes) => bytes,
+            Err(RegularReadError::NotRegular(_)) => {
+                return Err(WorkflowError::new(
+                    "WORKSPACE_ESCAPE_REFUSED",
+                    format!("target `{norm_path}` is not a regular file"),
+                    JsonValue::obj(vec![("path", JsonValue::str_val(&norm_path))]),
+                ));
+            }
+            Err(RegularReadError::Io(e)) => {
+                return Err(WorkflowError::new(
+                    "IO_ERROR",
+                    format!("read pre-edit target failed: {e}"),
+                    JsonValue::Null,
+                ));
+            }
+        };
         let pre_root = format!("snap-s{op_seq}-pre");
         let (digest, _gen) = seal_snapshot_in_depot(
             depot,
@@ -3430,19 +3514,29 @@ fn undo_in(
                     }
                 }
             } else {
-                let current_bytes = fs::read(&phys_path).map_err(|_| {
-                    WorkflowError::new(
-                        "EXTERNAL_MODIFICATION_CONFLICT",
-                        format!(
-                            "file `{}` missing on disk before undo (expected {})",
-                            edit.path, edit.post_digest
-                        ),
-                        JsonValue::obj(vec![
-                            ("path", JsonValue::str_val(&edit.path)),
-                            ("expected_digest", JsonValue::str_val(&edit.post_digest)),
-                        ]),
-                    )
-                })?;
+                let current_bytes = match read_regular_file(&phys_path) {
+                    Ok(bytes) => bytes,
+                    Err(RegularReadError::NotRegular(_)) => {
+                        return Err(WorkflowError::new(
+                            "WORKSPACE_ESCAPE_REFUSED",
+                            format!("file `{}` is not a regular file before undo", edit.path),
+                            JsonValue::obj(vec![("path", JsonValue::str_val(&edit.path))]),
+                        ));
+                    }
+                    Err(RegularReadError::Io(_)) => {
+                        return Err(WorkflowError::new(
+                            "EXTERNAL_MODIFICATION_CONFLICT",
+                            format!(
+                                "file `{}` missing on disk before undo (expected {})",
+                                edit.path, edit.post_digest
+                            ),
+                            JsonValue::obj(vec![
+                                ("path", JsonValue::str_val(&edit.path)),
+                                ("expected_digest", JsonValue::str_val(&edit.post_digest)),
+                            ]),
+                        ));
+                    }
+                };
                 let observed = blake3_hex(&current_bytes);
                 if observed != edit.post_digest {
                     return Err(WorkflowError::new(
@@ -3545,7 +3639,7 @@ fn undo_in(
         restored_records.push(JsonValue::obj(vec![
             ("undo_op_id", JsonValue::str_val(&undo_op_id)),
             ("undone_edit_op_id", JsonValue::str_val(&step.edit.op_id)),
-            ("path", JsonValue::str_val(&step.edit.path)),
+            ("path", reply::untrusted(&step.edit.path, &step.edit.agent)),
             ("restored_existed", JsonValue::Bool(step.edit.pre_existed)),
             ("witness_seq", JsonValue::Int(commit.seq as i64)),
         ]));
@@ -4361,11 +4455,22 @@ impl WorkspaceCopy {
                 continue;
             }
             let (_, src) = ws.resolve_rel(rel)?;
-            let bytes = fs::read(&src).map_err(|e| {
-                let path = vec![("path", reply::untrusted(rel, "hosted-plane"))];
-                let why = format!("reading a file of the workspace failed: {e}");
-                WorkflowError::new("IO_ERROR", why, JsonValue::obj(path))
-            })?;
+            let bytes = match read_regular_file(&src) {
+                Ok(bytes) => bytes,
+                Err(RegularReadError::NotRegular(_)) => {
+                    let path = vec![("path", reply::untrusted(rel, "hosted-plane"))];
+                    return Err(WorkflowError::new(
+                        "WORKSPACE_ESCAPE_REFUSED",
+                        "a file of the workspace is not a regular file",
+                        JsonValue::obj(path),
+                    ));
+                }
+                Err(RegularReadError::Io(e)) => {
+                    let path = vec![("path", reply::untrusted(rel, "hosted-plane"))];
+                    let why = format!("reading a file of the workspace failed: {e}");
+                    return Err(WorkflowError::new("IO_ERROR", why, JsonValue::obj(path)));
+                }
+            };
             atomic_write_file(&self.dir.join(rel), &bytes)?;
             // Of what is in the copy, even if the file has changed once more.
             self.files.insert(rel.clone(), blake3_hex(&bytes));
@@ -4762,11 +4867,31 @@ pub fn workspace_compare<'a>(
         let mut total_lines_added: usize = 0;
         let mut total_lines_removed: usize = 0;
 
+        let read_compared = |path: &Path, rel: &str, author: &str| match read_regular_file(path) {
+            Ok(bytes) => Ok(bytes),
+            Err(RegularReadError::NotRegular(_)) => Err(WorkflowError::new(
+                "WORKSPACE_ESCAPE_REFUSED",
+                "a compared file is not a regular file. `evidence.path` names it",
+                JsonValue::obj(vec![
+                    ("branch", JsonValue::str_val(branch)),
+                    ("path", reply::untrusted(rel, author)),
+                ]),
+            )),
+            Err(RegularReadError::Io(e)) => Err(WorkflowError::new(
+                "IO_ERROR",
+                format!("reading a compared file failed: {e}. `evidence.path` names it"),
+                JsonValue::obj(vec![
+                    ("branch", JsonValue::str_val(branch)),
+                    ("path", reply::untrusted(rel, author)),
+                ]),
+            )),
+        };
+
         for (rel, b_digest) in &branch_map {
             match primary_map.get(rel) {
                 None => {
                     let (_n, b_phys) = fork_jail.resolve_rel(rel)?;
-                    let b_bytes = fs::read(&b_phys).unwrap_or_default();
+                    let b_bytes = read_compared(&b_phys, rel, &rec.agent)?;
                     let lines = String::from_utf8_lossy(&b_bytes).lines().count();
                     total_lines_added += lines;
                     path_touchers
@@ -4783,8 +4908,8 @@ pub fn workspace_compare<'a>(
                 Some(p_digest) if p_digest != b_digest => {
                     let (_n1, p_phys) = ws.resolve_rel(rel)?;
                     let (_n2, b_phys) = fork_jail.resolve_rel(rel)?;
-                    let p_bytes = fs::read(&p_phys).unwrap_or_default();
-                    let b_bytes = fs::read(&b_phys).unwrap_or_default();
+                    let p_bytes = read_compared(&p_phys, rel, "hosted-plane")?;
+                    let b_bytes = read_compared(&b_phys, rel, &rec.agent)?;
                     let (la, lr) = diff_line_counts(&p_bytes, &b_bytes);
                     total_lines_added += la;
                     total_lines_removed += lr;
@@ -4806,7 +4931,7 @@ pub fn workspace_compare<'a>(
         for (rel, p_digest) in &primary_map {
             if !branch_map.contains_key(rel) {
                 let (_n, p_phys) = ws.resolve_rel(rel)?;
-                let p_bytes = fs::read(&p_phys).unwrap_or_default();
+                let p_bytes = read_compared(&p_phys, rel, "hosted-plane")?;
                 let lines = String::from_utf8_lossy(&p_bytes).lines().count();
                 total_lines_removed += lines;
                 path_touchers
@@ -5086,8 +5211,23 @@ fn plan_promotion(
     for rel in primary_map.keys() {
         if !branch_map.contains_key(rel) {
             let (_n, p_phys) = ws.resolve_rel(rel).map_err(|e| outside(e, rel))?;
-            let pre_bytes = fs::read(&p_phys)
-                .map_err(|e| refused("IO_ERROR", format!("reading a file failed: {e}"), rel))?;
+            let pre_bytes = match read_regular_file(&p_phys) {
+                Ok(bytes) => bytes,
+                Err(RegularReadError::NotRegular(_)) => {
+                    return Err(refused(
+                        "WORKSPACE_ESCAPE_REFUSED",
+                        "a target is not a regular file".into(),
+                        rel,
+                    ));
+                }
+                Err(RegularReadError::Io(e)) => {
+                    return Err(refused(
+                        "IO_ERROR",
+                        format!("reading a file failed: {e}"),
+                        rel,
+                    ));
+                }
+            };
             unmoved(rel, &pre_bytes)?;
             removed_paths.insert(rel.clone());
             changes.push(PromoteChange::Remove {
@@ -5103,20 +5243,23 @@ fn plan_promotion(
         }
         let (_n1, b_phys) = fork_jail.resolve_rel(rel).map_err(|e| outside(e, rel))?;
         let (_n2, p_phys) = ws.resolve_rel(rel).map_err(|e| outside(e, rel))?;
-        let b_meta = fs::symlink_metadata(&b_phys).map_err(|e| {
-            refused(
-                "IO_ERROR",
-                format!("reading a file of the branch failed: {e}"),
-                rel,
-            )
-        })?;
-        if b_meta.file_type().is_symlink() || !b_meta.is_file() {
-            return Err(refused(
-                "WORKSPACE_ESCAPE_REFUSED",
-                "a target in the branch is not a regular file".into(),
-                rel,
-            ));
-        }
+        let (b_file, b_meta) = match open_regular_file(&b_phys) {
+            Ok(opened) => opened,
+            Err(RegularReadError::NotRegular(_)) => {
+                return Err(refused(
+                    "WORKSPACE_ESCAPE_REFUSED",
+                    "a target in the branch is not a regular file".into(),
+                    rel,
+                ));
+            }
+            Err(RegularReadError::Io(e)) => {
+                return Err(refused(
+                    "IO_ERROR",
+                    format!("reading a file of the branch failed: {e}"),
+                    rel,
+                ));
+            }
+        };
         if b_meta.len() > MAX_EDIT_BYTES as u64 {
             let why = format!(
                 "a file of the branch ({} bytes) exceeds the limit of {MAX_EDIT_BYTES}",
@@ -5124,20 +5267,41 @@ fn plan_promotion(
             );
             return Err(refused("EDIT_TOO_LARGE", why, rel));
         }
-        let new_bytes = fs::read(&b_phys).map_err(|e| {
-            refused(
-                "IO_ERROR",
-                format!("reading a file of the branch failed: {e}"),
-                rel,
-            )
-        })?;
+        let mut new_bytes = Vec::new();
+        b_file
+            .take((MAX_EDIT_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut new_bytes)
+            .map_err(|e| {
+                refused(
+                    "IO_ERROR",
+                    format!("reading a file of the branch failed: {e}"),
+                    rel,
+                )
+            })?;
+        if new_bytes.len() > MAX_EDIT_BYTES {
+            let why = format!(
+                "a file of the branch ({} bytes) exceeds the limit of {MAX_EDIT_BYTES}",
+                new_bytes.len()
+            );
+            return Err(refused("EDIT_TOO_LARGE", why, rel));
+        }
         if is_protected(profile.vault, &new_bytes) {
             let why = format!("a file of `{branch}` holds protected material");
             return Err(refused("EXFIL_REFUSED", why, rel));
         }
-        let (pre_existed, pre_bytes) = match fs::symlink_metadata(&p_phys) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, None),
-            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+        let (pre_existed, pre_bytes) = match open_regular_file(&p_phys) {
+            Ok((mut file, _)) => {
+                let mut b = Vec::new();
+                file.read_to_end(&mut b).map_err(|e| {
+                    refused("IO_ERROR", format!("reading a target failed: {e}"), rel)
+                })?;
+                unmoved(rel, &b)?;
+                (true, Some(b))
+            }
+            Err(RegularReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                (false, None)
+            }
+            Err(RegularReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotADirectory => {
                 let mut cursor = rel.as_str();
                 let mut ancestor_removed = false;
                 while let Some((parent, _)) = cursor.rsplit_once('/') {
@@ -5156,18 +5320,9 @@ fn plan_promotion(
                 }
                 (false, None)
             }
-            Err(e) => {
-                let why = format!("reading a target failed: {e}");
-                return Err(refused("IO_ERROR", why, rel));
-            }
-            Ok(meta) if meta.is_file() => {
-                let b = fs::read(&p_phys).map_err(|e| {
-                    refused("IO_ERROR", format!("reading a target failed: {e}"), rel)
-                })?;
-                unmoved(rel, &b)?;
-                (true, Some(b))
-            }
-            Ok(meta) if meta.is_dir() => {
+            Err(RegularReadError::NotRegular(e))
+                if e.kind() == std::io::ErrorKind::IsADirectory =>
+            {
                 let prefix = format!("{rel}/");
                 let cleared_by_removes = primary_map
                     .keys()
@@ -5182,12 +5337,16 @@ fn plan_promotion(
                 }
                 (false, None)
             }
-            Ok(_) => {
+            Err(RegularReadError::NotRegular(_)) => {
                 return Err(refused(
                     "WORKSPACE_ESCAPE_REFUSED",
                     "a target is not a regular file".into(),
                     rel,
                 ));
+            }
+            Err(RegularReadError::Io(e)) => {
+                let why = format!("reading a target failed: {e}");
+                return Err(refused("IO_ERROR", why, rel));
             }
         };
         changes.push(PromoteChange::Write {
@@ -5549,4 +5708,361 @@ pub fn workspace_discard<'a>(
             ("atlas_cut_digest", JsonValue::str_val(atlas.cut_digest())),
         ]),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::witness::settle_tests::profile;
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use std::sync::mpsc;
+
+    fn mkfifo(path: &Path) {
+        let status = Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed for {}", path.display());
+    }
+
+    fn unblock_fifo_reader(fifo: &Path) {
+        drop(OpenOptions::new().write(true).open(fifo));
+    }
+
+    fn run_with_timeout<T: Send + 'static>(
+        what: &str,
+        fifo: &Path,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            drop(tx.send(f()));
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(val) => {
+                handle.join().unwrap();
+                val
+            }
+            Err(e) => {
+                unblock_fifo_reader(fifo);
+                drop(handle.join());
+                panic!("{what} stood still on FIFO for >2s ({e})");
+            }
+        }
+    }
+
+    fn init_ws(tag: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+        let (root, _) = profile(tag);
+        let ws = root.with_extension("ws");
+        fs::create_dir(&ws).unwrap();
+        let ws = fs::canonicalize(ws).unwrap();
+        for (rel, body) in files {
+            let p = ws.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&p, body).unwrap();
+        }
+        workspace_init(&root, &ws, 1000, 2, 1).unwrap();
+        (root, ws)
+    }
+
+    /// Catches `fs::read` at `workflow.rs:3425` blocking on a FIFO and following
+    /// symlinks during `workspace_undo`.
+    #[test]
+    fn fifo_and_symlink_refused_without_hanging_in_undo() {
+        let (root, ws) = init_ws("wf-undo-fifo", &[("target.txt", "v1\n")]);
+        workspace_lease_acquire(
+            WorkspaceProfile::offline(&root),
+            &ws,
+            "alpha",
+            "target.txt",
+            "edit",
+            Some(60_000),
+        )
+        .unwrap();
+        workspace_edit(
+            WorkspaceProfile::offline(&root),
+            &ws,
+            "alpha",
+            "target.txt",
+            b"v2\n",
+            1,
+            Some("k1"),
+        )
+        .unwrap();
+
+        let target = ws.join("target.txt");
+        fs::remove_file(&target).unwrap();
+        mkfifo(&target);
+
+        let root_c = root.clone();
+        let ws_c = ws.clone();
+        let res = run_with_timeout("workspace_undo", &target, move || {
+            workspace_undo(&root_c, &ws_c, "alpha", None, None, false)
+        });
+        let err = res.expect_err("FIFO at undo target must be refused");
+        assert_eq!(err.code, "WORKSPACE_ESCAPE_REFUSED", "{err:?}");
+
+        // Replacing the target with a symlink to an outside file of matching content
+        // must also be refused and never touch the outside file.
+        fs::remove_file(&target).unwrap();
+        let outside = root.with_extension("outside");
+        fs::write(&outside, "v2\n").unwrap();
+        symlink(&outside, &target).unwrap();
+        let err = workspace_undo(&root, &ws, "alpha", None, None, false)
+            .expect_err("symlink at undo target must be refused");
+        assert_eq!(err.code, "WORKSPACE_ESCAPE_REFUSED", "{err:?}");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "v2\n");
+
+        fs::remove_file(&outside).unwrap();
+        fs::remove_dir_all(&ws).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Catches `fs::read` in `plan_promotion` (`workflow.rs:5081, 5119, 5156`)
+    /// hanging on a FIFO or following a symlink after `Reading::make`.
+    #[test]
+    fn fifo_and_symlink_refused_without_hanging_in_promote() {
+        let (root, ws) = init_ws(
+            "wf-promote-fifo",
+            &[("keep.txt", "keep\n"), ("drop.txt", "gone\n")],
+        );
+        workspace_fork(&root, &ws, "b1", "alpha").unwrap();
+        let fork_dir = fs::canonicalize(root.join("forks/b1")).unwrap();
+        fs::remove_file(fork_dir.join("drop.txt")).unwrap();
+
+        // Capture a two-turn `Reading` while `drop.txt` is still a regular file,
+        // matching how `HostedServer` reads trees before taking `state.lock()`.
+        let reading = Reading::make(vec![ws.clone(), fork_dir.clone()], 0, &|| Ok(()));
+
+        // 1. FIFO at `ws/drop.txt` (hits branch-removal read at line 5081).
+        let drop_path = ws.join("drop.txt");
+        fs::remove_file(&drop_path).unwrap();
+        mkfifo(&drop_path);
+
+        let root_c = root.clone();
+        let ws_c = ws.clone();
+        let res = run_with_timeout("workspace_promote", &drop_path, move || {
+            let touched = RefCell::new(Touched {
+                external_writes: true,
+                ..Touched::default()
+            });
+            let profile = WorkspaceProfile {
+                files: Some(KnownFiles {
+                    touched: &touched,
+                    reading: Some(&reading),
+                }),
+                ..WorkspaceProfile::offline(&root_c)
+            };
+            workspace_promote(profile, &ws_c, "b1", "alpha", false, None)
+        });
+        let err = res.expect_err("FIFO at promote target must be refused");
+        assert_eq!(err.code, "WORKSPACE_ESCAPE_REFUSED", "{err:?}");
+
+        // 2. Symlink at `ws/drop.txt` pointing outside workspace must be refused
+        // and leave the outside target intact.
+        fs::remove_file(&drop_path).unwrap();
+        let outside = root.with_extension("outside");
+        fs::write(&outside, "gone\n").unwrap();
+        symlink(&outside, &drop_path).unwrap();
+        let touched = RefCell::new(Touched {
+            external_writes: true,
+            ..Touched::default()
+        });
+        fs::write(fork_dir.join("drop.txt"), "replaced\n").unwrap();
+        let reading3 = Reading::make(vec![ws.clone(), fork_dir.clone()], 0, &|| Ok(()));
+        let profile = WorkspaceProfile {
+            files: Some(KnownFiles {
+                touched: &touched,
+                reading: Some(&reading3),
+            }),
+            ..WorkspaceProfile::offline(&root)
+        };
+        let err = workspace_promote(profile, &ws, "b1", "alpha", true, None)
+            .expect_err("symlink at promote target must be refused");
+        assert_eq!(err.code, "WORKSPACE_ESCAPE_REFUSED", "{err:?}");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "gone\n");
+
+        // 3. FIFO at branch file `b_phys` (hits line 5119) after `Reading`.
+        fs::remove_file(&drop_path).unwrap();
+        fs::write(&drop_path, "gone\n").unwrap();
+        let branch_file = fork_dir.join("drop.txt");
+        fs::write(&branch_file, "branch-v2\n").unwrap();
+        let reading4 = Reading::make(vec![ws.clone(), fork_dir.clone()], 0, &|| Ok(()));
+        fs::remove_file(&branch_file).unwrap();
+        mkfifo(&branch_file);
+
+        let root_c = root.clone();
+        let ws_c = ws.clone();
+        let res = run_with_timeout("workspace_promote branch FIFO", &branch_file, move || {
+            let touched = RefCell::new(Touched {
+                external_writes: true,
+                ..Touched::default()
+            });
+            let profile = WorkspaceProfile {
+                files: Some(KnownFiles {
+                    touched: &touched,
+                    reading: Some(&reading4),
+                }),
+                ..WorkspaceProfile::offline(&root_c)
+            };
+            workspace_promote(profile, &ws_c, "b1", "alpha", false, None)
+        });
+        let err = res.expect_err("FIFO in branch must be refused");
+        assert_eq!(err.code, "WORKSPACE_ESCAPE_REFUSED", "{err:?}");
+
+        fs::remove_file(&outside).unwrap();
+        fs::remove_dir_all(&ws).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Catches `workspace_compare` silently replacing unreadable files with empty
+    /// bytes via `unwrap_or_default()` (`workflow.rs:4761, 4778, 4779, 4801`) and
+    /// hanging on a FIFO.
+    #[test]
+    fn compare_refuses_unreadable_and_fifo_instead_of_reporting_empty() {
+        let (root, ws) = init_ws("wf-compare-fifo", &[("a.txt", "line1\nline2\nline3\n")]);
+        workspace_fork(&root, &ws, "b1", "alpha").unwrap();
+        let fork_dir = fs::canonicalize(root.join("forks/b1")).unwrap();
+        fs::write(fork_dir.join("a.txt"), "line1\nchanged\n").unwrap();
+        fs::write(fork_dir.join("added.txt"), "new1\nnew2\n").unwrap();
+
+        let reading = Reading::make(vec![ws.clone(), fork_dir.clone()], 0, &|| Ok(()));
+
+        // Remove `added.txt` after `Reading`: `unwrap_or_default()` used to report
+        // `bytes=0, lines_added=0` as a bogus diff instead of failing with the path.
+        fs::remove_file(fork_dir.join("added.txt")).unwrap();
+        let touched = RefCell::new(Touched {
+            external_writes: true,
+            ..Touched::default()
+        });
+        let profile = WorkspaceProfile {
+            files: Some(KnownFiles {
+                touched: &touched,
+                reading: Some(&reading),
+            }),
+            ..WorkspaceProfile::offline(&root)
+        };
+        let err = workspace_compare(profile, &ws, None)
+            .expect_err("unreadable added file must fail instead of reporting 0 bytes/lines");
+        assert!(
+            err.to_envelope()
+                .to_canonical_string()
+                .contains("added.txt"),
+            "error must name the file: {err:?}"
+        );
+
+        // Restore `added.txt` and replace `ws/a.txt` with a FIFO: compare must refuse
+        // promptly instead of hanging.
+        fs::write(fork_dir.join("added.txt"), "new1\nnew2\n").unwrap();
+        let primary_a = ws.join("a.txt");
+        fs::remove_file(&primary_a).unwrap();
+        mkfifo(&primary_a);
+        let root_c = root.clone();
+        let ws_c = ws.clone();
+        let res = run_with_timeout("workspace_compare", &primary_a, move || {
+            let touched = RefCell::new(Touched {
+                external_writes: true,
+                ..Touched::default()
+            });
+            let profile = WorkspaceProfile {
+                files: Some(KnownFiles {
+                    touched: &touched,
+                    reading: Some(&reading),
+                }),
+                ..WorkspaceProfile::offline(&root_c)
+            };
+            workspace_compare(profile, &ws_c, None)
+        });
+        let err = res.expect_err("FIFO in compare must be refused");
+        assert_eq!(err.code, "WORKSPACE_ESCAPE_REFUSED", "{err:?}");
+        assert!(
+            err.to_envelope().to_canonical_string().contains("a.txt"),
+            "error must name the file: {err:?}"
+        );
+
+        fs::remove_dir_all(&ws).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Catches `read_file` (`workflow.rs:448`) hanging on a FIFO or following a
+    /// symlink swapped in after `symlink_metadata`.
+    #[test]
+    fn read_file_skips_fifo_and_symlink_without_hanging() {
+        let (root, _) = profile("wf-read-file");
+        let secret = root.join("secret.txt");
+        fs::write(&secret, "top-secret").unwrap();
+        let link = root.join("link.txt");
+        symlink(&secret, &link).unwrap();
+        let pipe = root.join("pipe");
+        mkfifo(&pipe);
+
+        assert_eq!(
+            read_file(&link).unwrap(),
+            None,
+            "read_file must never follow a symlink"
+        );
+        let pipe_c = pipe.clone();
+        let res = run_with_timeout("read_file", &pipe, move || read_file(&pipe_c));
+        assert_eq!(
+            res.unwrap(),
+            None,
+            "read_file must skip a FIFO without hanging"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Mail 58929: `workspace.undo` must mark `data.restored[].path` as untrusted
+    /// text with the edit author as origin, matching `workspace.promote` and
+    /// `workspace.compare`.
+    #[test]
+    fn workspace_undo_marks_restored_paths_as_untrusted() {
+        let (root, ws) = init_ws("wf-undo-untrusted", &[("src/from-alice.txt", "initial\n")]);
+        workspace_lease_acquire(
+            WorkspaceProfile::offline(&root),
+            &ws,
+            "alice",
+            "src/from-alice.txt",
+            "edit",
+            Some(60_000),
+        )
+        .unwrap();
+        workspace_edit(
+            WorkspaceProfile::offline(&root),
+            &ws,
+            "alice",
+            "src/from-alice.txt",
+            b"hello\n",
+            1,
+            Some("undo-untrusted-1"),
+        )
+        .unwrap();
+
+        let undone = workspace_undo(
+            WorkspaceProfile::offline(&root),
+            &ws,
+            "bob",
+            Some("alice"),
+            None,
+            true,
+        )
+        .unwrap();
+        let restored = undone
+            .get("data")
+            .and_then(|d| d.get("restored"))
+            .and_then(JsonValue::as_array)
+            .expect("restored array");
+        assert_eq!(restored.len(), 1);
+        assert_eq!(
+            restored[0].get("path"),
+            Some(&reply::untrusted("src/from-alice.txt", "alice")),
+            "workspace.undo data.restored[].path must carry the untrusted-text mark: {undone:?}"
+        );
+
+        fs::remove_dir_all(&ws).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

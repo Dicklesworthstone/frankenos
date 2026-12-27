@@ -32,15 +32,68 @@ This specification covers work item `AGT.04`, design decision `DEC-11`, and firs
 * **Malformed request (`InvalidParams` / `MethodNotFound` / `MalformedEnvelope`):** Returns a protocol-level `ProtocolError`, never misclassified as a tool result.
 * **Closed session (`SessionClosed`):** Fails closed on all discovery and invocation attempts.
 
-### Hosted channel (`fos-vcejd`)
+### Hosted channel (`fos-vcejd`, `fos-du69l.1`)
 
-Each accepted profile-private Unix stream owns one session. For MCP
-`2024-11-05`, require `initialize` and the one-way
-`notifications/initialized` on that stream before tool traffic. FastMCP
-`2026-07-28` uses `server/discover` and versioned request metadata. Reject
-mixed dialects, malformed IDs, oversized or incomplete lines, and authority
-fields supplied by the peer. Preserve string and integer IDs. A disconnect
-ends that session and never replays a call.
+Each accepted profile-private Unix stream owns one session. The stateful
+`initialize` / `notifications/initialized` handshake supports MCP `2024-11-05`,
+`2025-06-18`, and `2025-11-25` (requiring `initialize` and the one-way
+`notifications/initialized` on that stream before tool traffic). Any other
+well-formed version text (such as `2025-03-26` or a newer draft) receives a
+result naming the newest supported handshake version (`2025-11-25`) so the
+client can decide whether to proceed; a missing, empty, non-text, or malformed
+`protocolVersion` stays `-32602`. MCP `2026-07-28` is stateless: clients carry
+`_meta["io.modelcontextprotocol/protocolVersion"] = "2026-07-28"` (and optional
+`_meta["fos/session"]`) on every request and MAY call `server/discover` first
+but are not required to—any valid `2026-07-28` request is served directly as
+the first line on a channel with the same session checks as `server/discover`.
+`server/discover` (`supportedVersions`) and unsupported-version errors
+(`-32022` `UnsupportedProtocolVersionError` with
+`data: {"supported": ["2026-07-28"], "requested": "<ver>"}`) list only
+`["2026-07-28"]` because `2024-11-05`, `2025-06-18`, and `2025-11-25` require
+the stateful `initialize` / `notifications/initialized` handshake and cannot be
+used via per-request `_meta["io.modelcontextprotocol/protocolVersion"]`. Every
+`2026-07-28` result includes `_meta["io.modelcontextprotocol/serverInfo"]`
+(`{"name": "hosted-plane", "version": "..."}`) alongside any `fos/op_id`.
+Reject mixed dialects (including `2026-07-28` metadata on a session opened with
+`initialize`), requests with no `_meta["io.modelcontextprotocol/protocolVersion"]`
+before `initialize`, malformed IDs, oversized or incomplete lines, and authority
+fields supplied by the peer. Preserve string and integer IDs. A disconnect ends
+that session and never replays a call.
+
+Protocol differences across `2024-11-05`, `2025-06-18`, and `2025-11-25`:
+
+* **Batches:** JSON-RPC batch arrays are rejected (`-32600`). `2025-03-26` is
+  not negotiated directly because it introduced JSON-RPC batching, which
+  `2025-06-18` removed again.
+* **`structuredContent` and `outputSchema`:** Every `tools/call` result carries
+  both `structuredContent` (the JSON envelope object) and a backwards-compatible
+  `content` text block with the same wire JSON (`2025-06-18` / `2025-11-25`).
+  Optional `outputSchema` is omitted because refusals carry the error envelope
+  instead of method data.
+* **Tool names:** All tool names are `fos_<wire>` (`<= 48` ASCII `[a-z0-9_]`
+  characters, unique), conforming to `2025-11-25` (SEP-986).
+* **`_meta` keys:** `fos/session`, `fos/op_id`, `fos/deadline_ms`, and
+  `fos/method` follow the `2025-06-18` / `2025-11-25` `<prefix>/<name>` grammar
+  and do not use reserved `mcp` or `modelcontextprotocol` prefixes.
+* **Cancellation:** `notifications/cancelled` requires `requestId` (string or
+  integer) for non-task requests, ignores unknown or malformed notifications,
+  and never cancels `initialize` or `server/discover`. Experimental `tasks` are
+  not advertised in `capabilities`.
+* **Invalid input errors:** Malformed JSON-RPC or `CallToolRequest` frames
+  return `-32602`. Argument validation failures on authenticated session tool
+  calls return a flagged tool execution error (`isError: true`,
+  `INVALID_ARGUMENT` envelope) for model self-correction (`2025-11-25`
+  SEP-1303); structural parameter errors on `fos_catalogue_search` and the
+  observer `fos_workspace_situation` path stay `-32602`.
+* **Stdio bridge:** `serve_stdio` stores the `protocolVersion` returned by the
+  server in `initialize` and replays that negotiated version on every new
+  per-request channel. On stateless `2026-07-28` requests sent without a prior
+  `server/discover` opening, the bridge still injects `fos/session` and
+  `fos/op_id` into `_meta` and forwards cancellations with a versioned barrier
+  `ping`. End of standard input is the bridge's only disconnect signal; a call
+  already under way runs to its own deadline or cancellation rather than polling
+  standard output, so one-shot piped clients (such as
+  `echo … | hosted-plane mcp-stdio`) always receive their final reply.
 
 **A channel with a session** (`fos-zckc7.6`) has the tools of its agent. The
 handshake presents the name and the secret of a session of `nerve.sock` in
@@ -80,13 +133,39 @@ call itself.
 
 **A channel without a session** gets only the bound workspace's
 R0 situation report under `hosted.observer`. Without a workspace it gets
-no tools. Serve the validated `fos.workspace@3` core descriptor from
+no tools and no resources. Serve the validated `fos.workspace@3` core descriptor from
 `nervec`, accepting only the channel-local handle `bound`. Project the
 declared fields and encode wide counters as decimal strings. Neither the
 workspace path nor private lease and budget records belong in this report.
 Check the grant again on invocation, including when using a hosted method
 name directly. A connection number is for correlation only and cannot be
 presented to the gateway to obtain rights.
+
+**Resources** (`resources` in `capabilities`, `resources/list`,
+`resources/templates/list`, `resources/read`): a resource is another path to an
+R0 method, using the same session, rights, capability, and untrusted-text
+marking (`reply::mark_texts`) checks and returning the same canonical envelope
+as `text` (`application/json`):
+
+* `fos://workspace/bound/situation`: the bound workspace's situation capsule,
+  routed through `workspace.situation` (on an authenticated session) or the
+  nine-field observer projection (on a channel without a session). Omitted from
+  `resources/list` and refused as not found whenever no initialized workspace
+  is bound.
+* `fos://session/{principal}/journal` (template
+  `fos://session/{principal}/journal`): the calling session's own redacted
+  journal, routed through `session.replay`. `{principal}` is percent-encoded
+  with uppercase `%XX` for every byte outside RFC 3986 `unreserved`
+  (`ALPHA / DIGIT / "-" / "." / "_" / "~"`), matching RFC 6570 simple
+  expansion; malformed escapes and non-canonical spellings return not-found so
+  each journal has one canonical URI. Only advertised on channels with an
+  active session. Asking for another principal's journal yields the exact same
+  not-found error (`-32002`, or `-32602` on `2026-07-28`) as asking for a
+  missing URI, without disclosing whether that principal exists. After
+  `session.end` or expiry, all resource methods fail closed with `-32600`.
+* **Mail threads are intentionally omitted** from resources and templates: the
+  hosted plane keeps no readable mailbox yet (`fos-lvb12.1`, `fos-3a9uy`), so
+  no mail resource is listed or invented.
 
 The Hosted control uses two simultaneous connections, attempts to call
 before initialization, tries a forged principal and a hidden mutator,

@@ -64,6 +64,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -79,6 +81,9 @@ pub use mcp::serve_stdio;
 
 const MAX_FRAME_BYTES: usize = 65_536;
 const MAX_REPLY_FRAME_BYTES: usize = 1_048_576;
+/// Maximum wire size of a `receipt` embedded in `op.reconcile` so `fos op status`
+/// fits within `MAX_REPLY_FRAME_BYTES` on both Nerve and MCP (where MCP doubles it).
+const MAX_OP_RECONCILE_RECEIPT_BYTES: usize = MAX_REPLY_FRAME_BYTES / 3;
 const MAX_OCI_LAYERS: usize = 64;
 /// How long a worker has for its first line.
 const SERVICE_WORKER_LIMIT: Duration = Duration::from_secs(10);
@@ -194,6 +199,17 @@ pub struct FaultHooks {
     /// A store that stands still: as long as somebody holds this, no request that
     /// reads the files outside of its turn gets any further (`fos-zckc7.4`).
     pub hold_files: Option<Arc<Mutex<()>>>,
+    /// Test-only hook: panic inside `serve` when dispatching this `op_id` (`fos-zckc7.26`).
+    pub panic_next_op: Option<String>,
+    /// Test-only hook: panic inside pre-turn `Work::run` outside `state.lock()` (`fos-zckc7.26`).
+    pub panic_next_work: Option<Arc<AtomicBool>>,
+    /// Test-only hook: override the worker binary spawned by `service.start`/`service.restart`.
+    pub service_worker_bin: Option<PathBuf>,
+    /// Test-only hook: override `SERVICE_WORKER_LIMIT` for `service.start`/`service.restart`.
+    pub service_worker_limit: Option<Duration>,
+    /// Test-only hook: atomically rename this path onto the OCI layer path right before opening.
+    #[cfg(test)]
+    pub swap_oci_path: Option<PathBuf>,
 }
 
 /// Live supervised OS service process tracked by `HostedState` (`RTM.07` hosted slice,
@@ -494,7 +510,7 @@ impl HostedState {
             return Err(WorkflowError::new(
                 "ATLAS_CUT_AHEAD",
                 format!("the log ends at record {last}, so no view can have record {wanted}"),
-                JsonValue::obj(vec![("applied_seq", JsonValue::Int(last as i64))]),
+                JsonValue::obj(vec![("applied_seq", JsonValue::from(last))]),
             ));
         }
         let digest = rebuilt.cut_digest();
@@ -517,17 +533,17 @@ impl HostedState {
                     format!(
                         "the new view is not saved for certain, and {what}. The plane tries again with the next request: {e}"
                     ),
-                    JsonValue::obj(vec![("applied_seq", JsonValue::Int(last as i64))]),
+                    JsonValue::obj(vec![("applied_seq", JsonValue::from(last))]),
                 ));
             }
         }
         let mut report = vec![
-            ("applied_seq", JsonValue::Int(last as i64)),
+            ("applied_seq", JsonValue::from(last)),
             ("cut_digest", JsonValue::str_val(digest)),
             ("matched_live_cut", JsonValue::Bool(matched)),
             ("isolated_only", JsonValue::Bool(true)),
         ];
-        report.extend(replaced.map(|seq| ("replaced_seq", JsonValue::Int(seq as i64))));
+        report.extend(replaced.map(|seq| ("replaced_seq", JsonValue::from(seq))));
         report.extend(dry_run.then_some(("dry_run", JsonValue::Bool(true))));
         Ok(JsonValue::obj(report))
     }
@@ -700,7 +716,7 @@ impl HostedState {
         let lost = kept_by_server.into_iter().filter(|(_, by)| !by.is_empty());
         let lost = lost.map(|(store, by_method)| {
             let counts = by_method.iter();
-            let counts = counts.map(|(method, n)| (method.clone(), JsonValue::Int(*n as i64)));
+            let counts = counts.map(|(method, n)| (method.clone(), JsonValue::from(*n)));
             JsonValue::obj(vec![
                 ("store", JsonValue::str_val(store)),
                 ("by_method", JsonValue::Object(counts.collect())),
@@ -1016,7 +1032,7 @@ impl HostedState {
     ) -> Result<JsonValue, PlaneError> {
         let published = JsonValue::obj(published);
         let seq = self.record_and_apply(op_id, principal, WitnessKind::DepotPublish, published)?;
-        receipt.push(("witness_seq", JsonValue::Int(seq as i64)));
+        receipt.push(("witness_seq", JsonValue::from(seq)));
         let receipt = JsonValue::obj(receipt);
         let end = JsonValue::obj(vec![
             ("method", JsonValue::str_val(method)),
@@ -1244,19 +1260,27 @@ impl HostedState {
                     method,
                     args,
                 );
-                if let DispatchOutcome::Reply(reply) = &mut outcome {
-                    let refused = reply.get("ok") != Some(&JsonValue::Bool(true));
-                    let open = self.unfinished_since(before).filter(|_| refused);
-                    if open.is_some()
-                        && reply::class_in(reply) != Some(reply::Class::UnknownOutcome)
-                    {
-                        reply::began(reply);
+                match &mut outcome {
+                    DispatchOutcome::Reply(reply) => {
+                        let refused = reply.get("ok") != Some(&JsonValue::Bool(true));
+                        let open = self.unfinished_since(before).filter(|_| refused);
+                        if open.is_some()
+                            && reply::class_in(reply) != Some(reply::Class::UnknownOutcome)
+                        {
+                            reply::began(reply);
+                        }
+                        if self.lost_refusals() > lost {
+                            reply::unrecorded(reply, self.doubtful_refusals() > doubtful);
+                        }
+                        let op_id = open.unwrap_or(op_id);
+                        self.sign_off(reply, principal, op_id, method);
                     }
-                    if self.lost_refusals() > lost {
-                        reply::unrecorded(reply, self.doubtful_refusals() > doubtful);
+                    DispatchOutcome::Later(turn::Work::RestartService(pending)) => {
+                        pending.before = before;
+                        pending.lost = self.lost_refusals().saturating_sub(lost);
+                        pending.doubtful = self.doubtful_refusals().saturating_sub(doubtful);
                     }
-                    let op_id = open.unwrap_or(op_id);
-                    self.sign_off(reply, principal, op_id, method);
+                    _ => {}
                 }
                 outcome
             }
@@ -1377,7 +1401,7 @@ impl HostedState {
                         JsonValue::obj(vec![
                             ("op_id", JsonValue::str_val(op_id)),
                             ("status", JsonValue::str_val(existing.state.as_str())),
-                            ("intent_seq", JsonValue::Int(existing.intent_seq as i64)),
+                            ("intent_seq", JsonValue::from(existing.intent_seq)),
                             ("effect_repeated", JsonValue::Bool(false)),
                         ]),
                     ));
@@ -1410,7 +1434,7 @@ impl HostedState {
                     out.insert("request_compared".into(), JsonValue::Bool(compared));
                     out.insert(
                         "execution_count".into(),
-                        JsonValue::Int(existing.execution_count as i64),
+                        JsonValue::from(existing.execution_count),
                     );
                     out.insert("receipt".into(), receipt);
                     let out = JsonValue::Object(out);
@@ -1442,11 +1466,12 @@ impl HostedState {
             ));
         }
 
-        let spent = match self.authorize(op_id, caller, method, args) {
+        let mut spent = match self.authorize(op_id, caller, method, args) {
             Ok(spent) => spent,
             Err(e) => return Self::refusal(request_id, posture, surface, &e),
         };
         let approved = spent.as_ref().map(|spent| spent.effect.clone());
+        let mut request = request;
         self.mark(request.as_ref());
         let ends = self.log_ends();
         let mut outcome = self.serve(
@@ -1477,8 +1502,18 @@ impl HostedState {
             reply::warn(reply, "RECEIPT_NOT_RECORDED", &what);
         }
         self.mark(None);
-        if let (Some(spent), DispatchOutcome::Reply(reply)) = (spent, &mut outcome) {
-            self.settle_approval(op_id, principal, method, &spent, reply);
+        match &mut outcome {
+            DispatchOutcome::Reply(reply) => {
+                if let Some(spent) = spent {
+                    self.settle_approval(op_id, principal, method, &spent, reply);
+                }
+            }
+            DispatchOutcome::Later(turn::Work::RestartService(pending)) => {
+                pending.spent = spent.take();
+                pending.request = request.take();
+                pending.ends = ends;
+            }
+            _ => {}
         }
         outcome
     }
@@ -1497,6 +1532,10 @@ impl HostedState {
         args: &JsonValue,
         approved: Option<&Effect>,
     ) -> DispatchOutcome {
+        if self.faults.panic_next_op.as_deref() == Some(op_id) {
+            self.faults.panic_next_op = None;
+            panic!("injected handler panic for `{op_id}`");
+        }
         let principal = caller.principal.as_str();
         let posture = MediationPosture::from_participating(participating);
         match method {
@@ -1607,7 +1646,7 @@ impl HostedState {
                     ("domain", JsonValue::str_val(&root.domain)),
                     ("root_name", JsonValue::str_val(&root.root_name)),
                     ("digest", JsonValue::str_val(&root.digest)),
-                    ("generation", JsonValue::Int(root.generation as i64)),
+                    ("generation", JsonValue::from(root.generation)),
                 ];
                 match self.end_publication(op_id, principal, name, published.clone(), published) {
                     Ok(receipt) => DispatchOutcome::Reply(Self::ok_envelope(
@@ -1657,7 +1696,7 @@ impl HostedState {
                         ("leased_path", JsonValue::str_val(&existing.path)),
                         ("holder", JsonValue::str_val(&existing.holder)),
                         ("lease_id", JsonValue::str_val(&existing.lease_id)),
-                        ("fence_token", JsonValue::Int(existing.fence_token as i64)),
+                        ("fence_token", JsonValue::from(existing.fence_token)),
                     ]);
                     if let Err(e) = self.record_and_apply(
                         op_id,
@@ -1694,7 +1733,7 @@ impl HostedState {
                     Some(l) => Ok((l.lease_id.clone(), l.fence_token, l.end_json())),
                     None => leases
                         .next_numbers()
-                        .map(|(id, token)| (id, token, JsonValue::Int(end as i64))),
+                        .map(|(id, token)| (id, token, JsonValue::from(end))),
                 };
                 let (lease_id, fence_token, expires_at_ms) = match numbers {
                     Ok(numbers) => numbers,
@@ -1725,7 +1764,7 @@ impl HostedState {
                 let lease_payload = JsonValue::obj(vec![
                     ("path", JsonValue::str_val(&path)),
                     ("lease_id", JsonValue::str_val(&lease_id)),
-                    ("fence_token", JsonValue::Int(fence_token as i64)),
+                    ("fence_token", JsonValue::from(fence_token)),
                     ("expires_at_ms", expires_at_ms.clone()),
                 ]);
                 if let Err(e) = self.record_and_apply(
@@ -1742,7 +1781,7 @@ impl HostedState {
                     ("lease_id", JsonValue::str_val(&lease_id)),
                     ("path", JsonValue::str_val(&path)),
                     ("holder", JsonValue::str_val(principal)),
-                    ("fence_token", JsonValue::Int(fence_token as i64)),
+                    ("fence_token", JsonValue::from(fence_token)),
                     ("expires_at_ms", expires_at_ms),
                     ("advisory_only", JsonValue::Bool(true)),
                 ]);
@@ -1837,10 +1876,7 @@ impl HostedState {
                                 ("recipient", JsonValue::str_val(&msg.recipient)),
                                 ("idempotency_key", JsonValue::str_val(&msg.idempotency_key)),
                                 ("body_digest", JsonValue::str_val(&msg.body_digest)),
-                                (
-                                    "delivered_count",
-                                    JsonValue::Int(msg.delivered_count as i64),
-                                ),
+                                ("delivered_count", JsonValue::from(msg.delivered_count)),
                                 ("replayed", JsonValue::Bool(true)),
                                 ("acked", JsonValue::Bool(true)),
                             ]),
@@ -1859,7 +1895,7 @@ impl HostedState {
                             JsonValue::obj(vec![
                                 ("op_id", JsonValue::str_val(existing_op)),
                                 ("status", JsonValue::str_val(status)),
-                                ("intent_seq", JsonValue::Int(intent_seq as i64)),
+                                ("intent_seq", JsonValue::from(intent_seq)),
                                 ("effect_repeated", JsonValue::Bool(false)),
                             ]),
                         ));
@@ -2061,7 +2097,7 @@ impl HostedState {
                             ("digest", JsonValue::str_val(&r.record_hash)),
                         ]);
                         JsonValue::obj(vec![
-                            ("seq", JsonValue::Int(r.seq as i64)),
+                            ("seq", JsonValue::from(r.seq)),
                             ("op_id", JsonValue::str_val(&r.op_id)),
                             ("kind", JsonValue::str_val(r.kind.as_str())),
                             ("record_hash", JsonValue::str_val(&r.record_hash)),
@@ -2075,7 +2111,7 @@ impl HostedState {
                     surface,
                     JsonValue::obj(vec![
                         ("principal", JsonValue::str_val(principal)),
-                        ("event_count", JsonValue::Int(events.len() as i64)),
+                        ("event_count", JsonValue::from(events.len() as u64)),
                         ("events", JsonValue::Array(events)),
                         ("redacted", JsonValue::Bool(true)),
                     ]),
@@ -2176,24 +2212,38 @@ impl HostedState {
                         } else {
                             op.receipt.clone().unwrap_or(JsonValue::Null)
                         };
+                        let mut receipt_omitted = false;
+                        let receipt = if receipt != JsonValue::Null
+                            && reply::to_wire(&receipt).len() > MAX_OP_RECONCILE_RECEIPT_BYTES
+                        {
+                            receipt_omitted = true;
+                            JsonValue::Null
+                        } else {
+                            receipt
+                        };
                         let data = JsonValue::obj(vec![
                             ("op_id", JsonValue::str_val(&op.op_id)),
                             ("principal", JsonValue::str_val(&op.principal)),
                             ("method", JsonValue::str_val(&op.method)),
                             ("status", JsonValue::str_val(op.state.as_str())),
-                            ("intent_seq", JsonValue::Int(op.intent_seq as i64)),
+                            ("intent_seq", JsonValue::from(op.intent_seq)),
                             (
                                 "commit_seq",
-                                op.commit_seq
-                                    .map_or(JsonValue::Null, |n| JsonValue::Int(n as i64)),
+                                op.commit_seq.map_or(JsonValue::Null, JsonValue::from),
                             ),
-                            ("execution_count", JsonValue::Int(op.execution_count as i64)),
+                            ("execution_count", JsonValue::from(op.execution_count)),
                             ("effect_repeated", JsonValue::Bool(false)),
                             ("receipt", receipt),
                         ]);
-                        DispatchOutcome::Reply(Self::ok_envelope(
-                            request_id, posture, surface, data,
-                        ))
+                        let mut reply = Self::ok_envelope(request_id, posture, surface, data);
+                        if receipt_omitted {
+                            reply::warn(
+                                &mut reply,
+                                "REPORT_UNAVAILABLE",
+                                "the recorded receipt exceeded the frame limit and was omitted; the operation status and sequence numbers above are authoritative",
+                            );
+                        }
+                        DispatchOutcome::Reply(reply)
                     }
                     None => DispatchOutcome::Reply(Self::ok_envelope(
                         request_id,
@@ -2890,54 +2940,31 @@ impl HostedState {
                     }
                 }
             };
-            // Refuse symlinks, FIFOs, sockets, and directories BEFORE calling `File::open`
-            // so opening a FIFO can never deadlock `HostedState` while holding `state.lock()`.
-            let pre_meta = match fs::symlink_metadata(&phys_path) {
-                Ok(m) => m,
-                Err(e) => {
+            #[cfg(test)]
+            if let Some(replacement) = self.faults.swap_oci_path.take() {
+                durable::rename(&replacement, &phys_path)
+                    .expect("test TOCTOU swap onto OCI layer path");
+            }
+            // Open atomically via `O_NONBLOCK | O_NOFOLLOW` + `fstat` so a swapped FIFO
+            // can never block `HostedState` and a swapped symlink can never escape the workspace.
+            let (file, meta) = match crate::workflow::open_regular_file(&phys_path) {
+                Ok(pair) => pair,
+                Err(crate::workflow::RegularReadError::NotRegular(e)) => {
+                    let (code, msg) = if crate::workflow::is_symlink_error(&e) {
+                        ("PERMISSION_DENIED", "OCI layer path cannot be a symlink")
+                    } else {
+                        ("INVALID_LAYER", "OCI layer path must be a regular file")
+                    };
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
                         posture,
                         surface,
-                        "IO_ERROR",
-                        &format!("stat layer `{}`: {e}", phys_path.display()),
+                        code,
+                        msg,
                         JsonValue::Null,
                     ));
                 }
-            };
-            if pre_meta.file_type().is_symlink() {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "PERMISSION_DENIED",
-                    "OCI layer path cannot be a symlink",
-                    JsonValue::Null,
-                ));
-            }
-            if !pre_meta.is_file() {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_LAYER",
-                    "OCI layer path must be a regular file",
-                    JsonValue::Null,
-                ));
-            }
-            if pre_meta.len() > remaining_archive_bytes as u64 {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_LAYER",
-                    "OCI layer exceeds MAX_ARCHIVE_BYTES",
-                    JsonValue::Null,
-                ));
-            }
-            let file = match fs::File::open(&phys_path) {
-                Ok(f) => f,
-                Err(e) => {
+                Err(crate::workflow::RegularReadError::Io(e)) => {
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
                         posture,
@@ -2948,26 +2975,13 @@ impl HostedState {
                     ));
                 }
             };
-            let post_meta = match file.metadata() {
-                Ok(m) => m,
-                Err(e) => {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "IO_ERROR",
-                        &format!("fstat layer `{}`: {e}", phys_path.display()),
-                        JsonValue::Null,
-                    ));
-                }
-            };
-            if !post_meta.is_file() {
+            if meta.len() > remaining_archive_bytes as u64 {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
                     posture,
                     surface,
                     "INVALID_LAYER",
-                    "OCI layer path must be a regular file",
+                    "OCI layer exceeds MAX_ARCHIVE_BYTES",
                     JsonValue::Null,
                 ));
             }
@@ -3127,19 +3141,25 @@ impl HostedState {
             ("root_name", JsonValue::str_val(&root.root_name)),
             ("kind", JsonValue::str_val("oci_image")),
             ("digest", JsonValue::str_val(&root.digest)),
-            ("generation", JsonValue::Int(root.generation as i64)),
-            ("layer_count", JsonValue::Int(layer_refs.len() as i64)),
-            ("entry_count", JsonValue::Int(verified.entries.len() as i64)),
+            ("generation", JsonValue::from(root.generation)),
+            ("layer_count", JsonValue::from(layer_refs.len() as u64)),
+            (
+                "entry_count",
+                JsonValue::from(verified.entries.len() as u64),
+            ),
         ];
         let receipt = vec![
             ("image", JsonValue::str_val(&root.root_name)),
             ("domain", JsonValue::str_val(&root.domain)),
             ("digest", JsonValue::str_val(&root.digest)),
-            ("generation", JsonValue::Int(root.generation as i64)),
-            ("layer_count", JsonValue::Int(layer_refs.len() as i64)),
-            ("entry_count", JsonValue::Int(verified.entries.len() as i64)),
-            ("file_count", JsonValue::Int(file_count as i64)),
-            ("dir_count", JsonValue::Int(dir_count as i64)),
+            ("generation", JsonValue::from(root.generation)),
+            ("layer_count", JsonValue::from(layer_refs.len() as u64)),
+            (
+                "entry_count",
+                JsonValue::from(verified.entries.len() as u64),
+            ),
+            ("file_count", JsonValue::from(file_count as u64)),
+            ("dir_count", JsonValue::from(dir_count as u64)),
             ("elf_entries", JsonValue::Array(elf_entries)),
         ];
         match self.end_publication(op_id, principal, METHOD, published, receipt) {
@@ -3171,8 +3191,8 @@ impl HostedState {
                     ("image", JsonValue::str_val(&root.root_name)),
                     ("domain", JsonValue::str_val(&root.domain)),
                     ("digest", JsonValue::str_val(&root.digest)),
-                    ("generation", JsonValue::Int(root.generation as i64)),
-                    ("layer_count", JsonValue::Int(meta.children.len() as i64)),
+                    ("generation", JsonValue::from(root.generation)),
+                    ("layer_count", JsonValue::from(meta.children.len() as u64)),
                     ("owner", JsonValue::str_val(&root.owner)),
                 ]));
             }
@@ -3183,7 +3203,7 @@ impl HostedState {
             surface,
             JsonValue::obj(vec![
                 ("domain", JsonValue::str_val(domain)),
-                ("count", JsonValue::Int(images.len() as i64)),
+                ("count", JsonValue::from(images.len() as u64)),
                 ("images", JsonValue::Array(images)),
             ]),
         ))
@@ -3603,9 +3623,9 @@ impl HostedState {
             ("zone", JsonValue::str_val(zone_name)),
             ("zone_rel", JsonValue::str_val(&zone_rel)),
             ("zone_root", JsonValue::str_val(&zone_root_str)),
-            ("entry_count", JsonValue::Int(image.entries.len() as i64)),
-            ("file_count", JsonValue::Int(file_count as i64)),
-            ("dir_count", JsonValue::Int(dir_count as i64)),
+            ("entry_count", JsonValue::from(image.entries.len() as u64)),
+            ("file_count", JsonValue::from(file_count as u64)),
+            ("dir_count", JsonValue::from(dir_count as u64)),
             ("elf_paths", JsonValue::Array(elf_paths)),
             ("tree_digest", JsonValue::str_val(&tree_digest)),
         ]);
@@ -3632,7 +3652,7 @@ impl HostedState {
                     JsonValue::Object(f) => f,
                     _ => BTreeMap::new(),
                 };
-                fields.insert("witness_seq".to_string(), JsonValue::Int(seq as i64));
+                fields.insert("witness_seq".to_string(), JsonValue::from(seq));
                 DispatchOutcome::Reply(Self::ok_envelope(
                     request_id,
                     posture,
@@ -3664,7 +3684,7 @@ impl HostedState {
                 self.revoked_service_tokens.insert(tok);
             }
             svc.pid = None;
-            if svc.state == "ready" {
+            if svc.state == "ready" || svc.state == "restarting" {
                 svc.state = "stopped".into();
             }
         }
@@ -3768,6 +3788,71 @@ impl HostedState {
         self.flush_dirty_crashes()
     }
 
+    /// How long reaping a killed worker may wait before giving up as unconfirmed.
+    const WORKER_REAP_LIMIT: Duration = Duration::from_secs(5);
+
+    /// Kill a worker child (keeping stdin open so the kill signal is recorded as the
+    /// exit cause) and poll `try_wait` up to `limit` so an uninterruptible process
+    /// cannot hold `state.lock()` or the profile lock without a bound.
+    fn kill_and_wait_bounded(child: &mut Child, limit: Duration) -> std::io::Result<ExitStatus> {
+        with_open_input(child, |child| {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if let Err(err) = child.kill() {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
+                return Err(err);
+            }
+            let deadline = Instant::now() + limit;
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out waiting for killed service worker to exit",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        })
+    }
+
+    /// Read at most 4 KiB of diagnostic stderr within a short bound so an inherited
+    /// pipe in a grandchild process cannot hang startup error handling.
+    fn read_stderr_bounded(stderr: Option<std::process::ChildStderr>) -> String {
+        let Some(stderr) = stderr else {
+            return String::new();
+        };
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "keep whatever diagnostic bytes were read before EOF or error"
+            )]
+            let _ = stderr.take(4096).read_to_end(&mut buf);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "after the diagnostic time limit nobody waits for stderr"
+            )]
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+        });
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(text) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "stderr reader already sent its output"
+                )]
+                let _ = handle.join();
+                text
+            }
+            Err(_) => String::new(),
+        }
+    }
     /// Kill & reap an active service child process (zero zombies) and permanently revoke
     /// its authority token BEFORE any replacement can start (`FOS-INV-04`).
     fn retire_service_process(
@@ -3783,8 +3868,7 @@ impl HostedState {
             .and_then(|svc| svc.child.as_mut())
         {
             let pid = child.id();
-            let end = |child: &mut Child| child.kill().and_then(|()| child.wait());
-            let status = match with_open_input(child, end) {
+            let status = match Self::kill_and_wait_bounded(child, Self::WORKER_REAP_LIMIT) {
                 Ok(status) => status,
                 Err(err) => {
                     self.wait_unconfirmed(name);
@@ -3827,15 +3911,24 @@ impl HostedState {
         expected_pid: u32,
         go_on: GoOn<'_>,
     ) -> Result<String, String> {
+        go_on().map_err(|e| format!("connect {}: {e}", sock.display()))?;
         let mut stream =
             UnixStream::connect(sock).map_err(|e| format!("connect {}: {e}", sock.display()))?;
         stream
             .set_read_timeout(Some(turn::LOOK_EVERY))
-            .and_then(|()| stream.set_write_timeout(Some(SERVICE_WORKER_LIMIT)))
+            .and_then(|()| stream.set_write_timeout(Some(turn::LOOK_EVERY)))
             .map_err(|e| format!("time limits of ping: {e}"))?;
-        stream
-            .write_all(b"{\"op\":\"ping\"}\n")
-            .map_err(|e| format!("write ping: {e}"))?;
+        let ping = b"{\"op\":\"ping\"}\n";
+        let mut written = 0;
+        while written < ping.len() {
+            go_on().map_err(|e| format!("write ping: {e}"))?;
+            match stream.write(&ping[written..]) {
+                Ok(0) => return Err("write ping: socket closed".into()),
+                Ok(n) => written += n,
+                Err(e) if turn::is_pause(&e) => {}
+                Err(e) => return Err(format!("write ping: {e}")),
+            }
+        }
         let mut line = Vec::new();
         while !line.ends_with(b"\n") {
             go_on().map_err(|e| format!("read pong: {e}"))?;
@@ -3872,21 +3965,40 @@ impl HostedState {
         Ok(digest)
     }
 
-    fn spawn_service_worker(
-        &self,
+    /// Spawn a supervised worker, wait for its ready line, and verify its initial
+    /// ping, bounded by both `limit` and `go_on`. Kills and reaps the child and
+    /// removes its socket on any failure, timeout, or cancellation.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_service_worker_at(
+        jail: &ProfileJail,
+        worker_bin: Option<&Path>,
         name: &str,
         region_id: u64,
         generation: u32,
         token: &str,
+        limit: Duration,
+        go_on: GoOn<'_>,
     ) -> Result<(Child, u32, PathBuf, String), String> {
-        let exe = std::env::var_os("FOS_HOSTED_PLANE_BIN")
-            .map(PathBuf::from)
+        let deadline = Instant::now() + limit;
+        let check = || -> std::io::Result<()> {
+            go_on()?;
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "service-worker start deadline exceeded",
+                ));
+            }
+            Ok(())
+        };
+        check().map_err(|e| format!("spawn service-worker `{name}`: {e}"))?;
+        let exe = worker_bin
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::var_os("FOS_HOSTED_PLANE_BIN").map(PathBuf::from))
             .or_else(|| std::env::current_exe().ok())
             .ok_or_else(|| "cannot resolve hosted-plane binary path".to_string())?;
         // Keep socket filename shorter than `nerve.sock` (10 bytes) so if the
         // profile bus bound cleanly, per-service sockets never exceed `SUN_LEN`.
-        let svc_sock = self
-            .jail
+        let svc_sock = jail
             .resolve_rel(&format!("s{region_id}.sock"))
             .map_err(|e| e.to_string())?;
         if svc_sock.exists() {
@@ -3911,9 +4023,10 @@ impl HostedState {
         let child_pid = child.id();
         let Some(stdout) = child.stdout.take() else {
             end_child(&mut child);
+            durable::discard(&svc_sock);
             return Err("service-worker missing stdout pipe".into());
         };
-        let mut child_stderr = child.stderr.take();
+        let child_stderr = child.stderr.take();
         let (tx, rx) = mpsc::channel();
         let reader_handle = thread::spawn(move || {
             let mut buf = String::new();
@@ -3927,37 +4040,55 @@ impl HostedState {
             )]
             let _ = tx.send(res);
         });
-        let ready_line = match rx.recv_timeout(SERVICE_WORKER_LIMIT) {
-            Ok(Ok((n, line))) if n > 0 && n <= MAX_FRAME_BYTES && line.ends_with('\n') => Ok(line),
-            Ok(Ok((n, _))) if n > MAX_FRAME_BYTES => {
-                Err("service-worker ready line exceeded MAX_FRAME_BYTES".to_string())
+        let ready_line = loop {
+            match rx.recv_timeout(turn::LOOK_EVERY) {
+                Ok(Ok((n, line))) if n > 0 && n <= MAX_FRAME_BYTES && line.ends_with('\n') => {
+                    break Ok(line);
+                }
+                Ok(Ok((n, _))) if n > MAX_FRAME_BYTES => {
+                    break Err("service-worker ready line exceeded MAX_FRAME_BYTES".to_string());
+                }
+                Ok(Ok(_)) => {
+                    break Err("service-worker exited without complete ready line".into());
+                }
+                Ok(Err(e)) => break Err(format!("read service-worker ready line: {e}")),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err("service-worker ready-line reader ended unexpectedly".into());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Err(e) = check() {
+                        break Err(format!(
+                            "service-worker timed out waiting for ready line: {e}"
+                        ));
+                    }
+                }
             }
-            Ok(Ok(_)) => Err("service-worker exited without complete ready line".into()),
-            Ok(Err(e)) => Err(format!("read service-worker ready line: {e}")),
-            Err(_) => Err("service-worker timed out waiting for ready line".into()),
         };
         if ready_line.is_err() {
             end_child(&mut child);
             durable::discard(&svc_sock);
+            // Wait briefly for the reader thread to observe EOF after the worker is killed;
+            // detach instead of blocking forever if a grandchild inherited stdout.
+            if rx.recv_timeout(Duration::from_millis(100)).is_ok() || reader_handle.is_finished() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a reader that panicked sent nothing, which is refused above"
+                )]
+                let _ = reader_handle.join();
+            }
+        } else {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "reader already sent its result on the channel"
+            )]
+            let _ = reader_handle.join();
         }
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "a reader that panicked sent nothing, which is refused above"
-        )]
-        let _ = reader_handle.join();
         let ready_line = ready_line?;
         let ready = match parse_json(ready_line.trim()) {
             Ok(v) if v.get("ready").and_then(JsonValue::as_bool) == Some(true) => v,
             other => {
                 let status = end_child(&mut child);
-                let mut err_buf = String::new();
-                if let Some(ref mut se) = child_stderr {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "the text has what was read until the failure"
-                    )]
-                    let _ = se.read_to_string(&mut err_buf);
-                }
+                let err_buf = Self::read_stderr_bounded(child_stderr);
                 durable::discard(&svc_sock);
                 return Err(format!(
                     "invalid service-worker ready payload: {other:?} (status={status:?}, stderr={})",
@@ -3976,7 +4107,7 @@ impl HostedState {
                 "service-worker ready pid mismatch ({reported_pid:?} != {child_pid})"
             ));
         }
-        let token_digest = match Self::ping_service_sock(&svc_sock, child_pid, &|| Ok(())) {
+        let token_digest = match Self::ping_service_sock(&svc_sock, child_pid, &check) {
             Ok(d) => d,
             Err(e) => {
                 end_child(&mut child);
@@ -3985,6 +4116,27 @@ impl HostedState {
             }
         };
         Ok((child, child_pid, svc_sock, token_digest))
+    }
+
+    fn spawn_service_worker(
+        &self,
+        name: &str,
+        region_id: u64,
+        generation: u32,
+        token: &str,
+    ) -> Result<(Child, u32, PathBuf, String), String> {
+        Self::spawn_service_worker_at(
+            &self.jail,
+            self.faults.service_worker_bin.as_deref(),
+            name,
+            region_id,
+            generation,
+            token,
+            self.faults
+                .service_worker_limit
+                .unwrap_or(SERVICE_WORKER_LIMIT),
+            &|| Ok(()),
+        )
     }
 
     fn handle_service_list(
@@ -3999,7 +4151,7 @@ impl HostedState {
             items.push(JsonValue::obj(vec![
                 ("name", JsonValue::str_val(&svc.name)),
                 ("state", JsonValue::str_val(&svc.state)),
-                ("region_id", JsonValue::Int(svc.region_id as i64)),
+                ("region_id", JsonValue::from(svc.region_id)),
                 ("generation", JsonValue::Int(i64::from(svc.generation))),
                 ("restarts", JsonValue::Int(i64::from(svc.restarts))),
                 (
@@ -4016,10 +4168,10 @@ impl HostedState {
             posture,
             surface,
             JsonValue::obj(vec![
-                ("count", JsonValue::Int(items.len() as i64)),
+                ("count", JsonValue::from(items.len() as u64)),
                 (
                     "revoked_total",
-                    JsonValue::Int(self.revoked_service_tokens.len() as i64),
+                    JsonValue::from(self.revoked_service_tokens.len() as u64),
                 ),
                 ("services", JsonValue::Array(items)),
             ]),
@@ -4069,7 +4221,7 @@ impl HostedState {
             JsonValue::obj(vec![
                 ("name", JsonValue::str_val(&svc.name)),
                 ("state", JsonValue::str_val(&svc.state)),
-                ("region_id", JsonValue::Int(svc.region_id as i64)),
+                ("region_id", JsonValue::from(svc.region_id)),
                 ("generation", JsonValue::Int(i64::from(svc.generation))),
                 ("restarts", JsonValue::Int(i64::from(svc.restarts))),
                 (
@@ -4080,7 +4232,7 @@ impl HostedState {
                 ("alive", JsonValue::Bool(svc.pid.is_some())),
                 (
                     "revoked_total",
-                    JsonValue::Int(self.revoked_service_tokens.len() as i64),
+                    JsonValue::from(self.revoked_service_tokens.len() as u64),
                 ),
             ]),
         );
@@ -4179,7 +4331,11 @@ impl HostedState {
             ));
         };
         let crash_warn = self.reap_if_exited(name);
-        if self.services.get(name).is_some_and(|s| s.child.is_some()) {
+        if self
+            .services
+            .get(name)
+            .is_some_and(|s| s.child.is_some() || s.state == "restarting")
+        {
             let mut reply = Self::err_envelope(
                 request_id,
                 posture,
@@ -4193,33 +4349,15 @@ impl HostedState {
         }
         let prev_gen = self.services.get(name).map_or(0, |s| s.generation);
         let prev_restarts = self.services.get(name).map_or(0, |s| s.restarts);
-        let region_id = self.next_service_region_id;
-        self.next_service_region_id = self.next_service_region_id.saturating_add(1);
-        let generation = prev_gen.saturating_add(1);
-        let token = format!(
-            "svc:{name}:r{region_id}:g{generation}:{}",
-            Self::random_service_token_hex(name, region_id, generation)
-        );
-
-        if let Err(e) = self.record_and_apply(
-            op_id,
-            principal,
-            WitnessKind::OpIntent,
-            JsonValue::obj(vec![
-                ("method", JsonValue::str_val("service.start")),
-                ("service", JsonValue::str_val(name)),
-                ("region_id", JsonValue::Int(region_id as i64)),
-                ("generation", JsonValue::Int(i64::from(generation))),
-            ]),
-        ) {
-            let mut reply = Self::record_error(request_id, posture, surface, &e);
-            Self::warn_crash_flush(&mut reply, crash_warn);
-            return DispatchOutcome::Reply(reply);
-        }
-
-        let (child, pid, svc_sock, token_digest) =
-            match self.spawn_service_worker(name, region_id, generation, &token) {
-                Ok(v) => v,
+        let expected_gen = prev_gen.saturating_add(1);
+        let pre = self
+            .ready
+            .as_mut()
+            .and_then(|ready| ready.spawned.take())
+            .filter(|spawned| spawned.name == name && spawned.generation == expected_gen);
+        let (region_id, generation, token, mut worker) = match pre {
+            Some(spawned) => match spawned.outcome {
+                Ok(worker) => (spawned.region_id, spawned.generation, spawned.token, worker),
                 Err(msg) => {
                     let mut reply = Self::err_envelope(
                         request_id,
@@ -4232,7 +4370,83 @@ impl HostedState {
                     Self::warn_crash_flush(&mut reply, crash_warn);
                     return DispatchOutcome::Reply(reply);
                 }
-            };
+            },
+            None if self.ready.is_some() => {
+                // Reserve the region id under the state lock before releasing locks
+                // to spawn off-lock so no concurrent start or restart can reuse
+                // `s{region_id}.sock`.
+                let region_id = self.next_service_region_id;
+                self.next_service_region_id = self.next_service_region_id.saturating_add(1);
+                return DispatchOutcome::Later(turn::Work::SpawnService {
+                    jail: self.jail.clone(),
+                    worker_bin: self.faults.service_worker_bin.clone(),
+                    limit: self
+                        .faults
+                        .service_worker_limit
+                        .unwrap_or(SERVICE_WORKER_LIMIT),
+                    name: name.to_string(),
+                    region_id,
+                    generation: expected_gen,
+                });
+            }
+            None => {
+                let region_id = self.next_service_region_id;
+                self.next_service_region_id = self.next_service_region_id.saturating_add(1);
+                let generation = expected_gen;
+                let token = format!(
+                    "svc:{name}:r{region_id}:g{generation}:{}",
+                    Self::random_service_token_hex(name, region_id, generation)
+                );
+                let (child, pid, svc_sock, token_digest) =
+                    match self.spawn_service_worker(name, region_id, generation, &token) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            let mut reply = Self::err_envelope(
+                                request_id,
+                                posture,
+                                surface,
+                                "SERVICE_SPAWN_ERROR",
+                                &msg,
+                                JsonValue::Null,
+                            );
+                            Self::warn_crash_flush(&mut reply, crash_warn);
+                            return DispatchOutcome::Reply(reply);
+                        }
+                    };
+                (
+                    region_id,
+                    generation,
+                    token,
+                    turn::SpawnedWorker {
+                        child: Some(child),
+                        pid,
+                        svc_sock,
+                        token_digest,
+                    },
+                )
+            }
+        };
+
+        if let Err(e) = self.record_and_apply(
+            op_id,
+            principal,
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("service.start")),
+                ("service", JsonValue::str_val(name)),
+                ("region_id", JsonValue::from(region_id)),
+                ("generation", JsonValue::Int(i64::from(generation))),
+            ]),
+        ) {
+            let mut reply = Self::record_error(request_id, posture, surface, &e);
+            Self::warn_crash_flush(&mut reply, crash_warn);
+            return DispatchOutcome::Reply(reply);
+        }
+
+        let child = worker.child.take();
+        let pid = worker.pid;
+        let svc_sock = worker.svc_sock.clone();
+        let token_digest = worker.token_digest.clone();
         let sock_str = svc_sock.to_string_lossy().to_string();
         self.services.insert(
             name.to_string(),
@@ -4246,7 +4460,7 @@ impl HostedState {
                 pid: Some(pid),
                 svc_sock: Some(svc_sock),
                 active_token: Some(token.clone()),
-                child: Some(child),
+                child,
             },
         );
         let svc_node = format!("svc:{name}");
@@ -4265,7 +4479,7 @@ impl HostedState {
         let receipt = JsonValue::obj(vec![
             ("name", JsonValue::str_val(name)),
             ("state", JsonValue::str_val("ready")),
-            ("region_id", JsonValue::Int(region_id as i64)),
+            ("region_id", JsonValue::from(region_id)),
             ("generation", JsonValue::Int(i64::from(generation))),
             ("restarts", JsonValue::Int(i64::from(prev_restarts))),
             ("pid", JsonValue::Int(i64::from(pid))),
@@ -4289,13 +4503,13 @@ impl HostedState {
                 JsonValue::obj(vec![
                     ("name", JsonValue::str_val(name)),
                     ("state", JsonValue::str_val("ready")),
-                    ("region_id", JsonValue::Int(region_id as i64)),
+                    ("region_id", JsonValue::from(region_id)),
                     ("generation", JsonValue::Int(i64::from(generation))),
                     ("restarts", JsonValue::Int(i64::from(prev_restarts))),
                     ("pid", JsonValue::Int(i64::from(pid))),
                     ("active_token", JsonValue::str_val(&token)),
                     ("ping_ok", JsonValue::Bool(true)),
-                    ("witness_seq", JsonValue::Int(seq as i64)),
+                    ("witness_seq", JsonValue::from(seq)),
                 ]),
             ),
             Err(e) => Self::record_error(request_id, posture, surface, &e),
@@ -4339,6 +4553,20 @@ impl HostedState {
                 JsonValue::Null,
             ));
         }
+        if self
+            .services
+            .get(name)
+            .is_some_and(|s| s.state == "restarting")
+        {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WORKSPACE_BUSY",
+                &format!("service `{name}` is restarting; retry after it settles"),
+                JsonValue::obj(vec![("dispatched", JsonValue::Bool(false))]),
+            ));
+        }
         let action = if is_fault { "fault" } else { "stop" };
         let next_state = if is_fault { "closed" } else { "stopped" };
         // The log says who ends the process before it ends (DEC-66). A cut or a full disk
@@ -4347,7 +4575,7 @@ impl HostedState {
         let intent = JsonValue::obj(vec![
             ("method", JsonValue::str_val(format!("service.{action}"))),
             ("service", JsonValue::str_val(name)),
-            ("region_id", JsonValue::Int(service.region_id as i64)),
+            ("region_id", JsonValue::from(service.region_id)),
             ("generation", JsonValue::Int(i64::from(service.generation))),
         ]);
         if let Err(e) = self.record_and_apply(op_id, principal, WitnessKind::OpIntent, intent) {
@@ -4388,7 +4616,7 @@ impl HostedState {
                 old_pid.map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
             ),
             ("reaped", JsonValue::Bool(true)),
-            ("retired_region", JsonValue::Int(old_region as i64)),
+            ("retired_region", JsonValue::from(old_region)),
             (
                 "retired_token_revoked",
                 JsonValue::Bool(retired_tok.is_some()),
@@ -4416,14 +4644,14 @@ impl HostedState {
                             old_pid.map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
                         ),
                         ("reaped", JsonValue::Bool(true)),
-                        ("retired_region", JsonValue::Int(old_region as i64)),
+                        ("retired_region", JsonValue::from(old_region)),
                         (
                             "retired_token",
                             retired_tok
                                 .as_deref()
                                 .map_or(JsonValue::Null, JsonValue::str_val),
                         ),
-                        ("witness_seq", JsonValue::Int(seq as i64)),
+                        ("witness_seq", JsonValue::from(seq)),
                     ]),
                 );
                 // Persist any newly recorded worker exit durably and warn if it
@@ -4469,6 +4697,16 @@ impl HostedState {
             ));
         };
         let before = self.services.get(name);
+        if before.is_some_and(|service| service.state == "restarting") {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WORKSPACE_BUSY",
+                &format!("service `{name}` is already restarting; retry after it settles"),
+                JsonValue::obj(vec![("dispatched", JsonValue::Bool(false))]),
+            ));
+        }
         let started_by = before.map_or(principal, |service| &service.started_by);
         let started_by = started_by.to_string();
         let new_region = self.next_service_region_id;
@@ -4480,7 +4718,7 @@ impl HostedState {
             JsonValue::obj(vec![
                 ("method", JsonValue::str_val("service.restart")),
                 ("service", JsonValue::str_val(name)),
-                ("region_id", JsonValue::Int(new_region as i64)),
+                ("region_id", JsonValue::from(new_region)),
             ]),
         ) {
             return DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e));
@@ -4516,6 +4754,20 @@ impl HostedState {
         }
         let prev_gen = self.services.get(name).map_or(0, |s| s.generation);
         let prev_restarts = self.services.get(name).map_or(0, |s| s.restarts);
+        self.services
+            .entry(name.to_string())
+            .or_insert_with(|| LiveService {
+                name: name.to_string(),
+                started_by: started_by.clone(),
+                state: "restarting".into(),
+                region_id: 0,
+                generation: prev_gen,
+                restarts: prev_restarts,
+                pid: None,
+                svc_sock: None,
+                active_token: None,
+                child: None,
+            });
         let generation = prev_gen.saturating_add(1);
         let restarts = prev_restarts.saturating_add(1);
         let new_token = format!(
@@ -4523,26 +4775,110 @@ impl HostedState {
             Self::random_service_token_hex(name, new_region, generation)
         );
 
-        let (child, new_pid, svc_sock, token_digest) =
-            match self.spawn_service_worker(name, new_region, generation, &new_token) {
-                Ok(v) => v,
-                Err(msg) => {
-                    if let Some(svc) = self.services.get_mut(name) {
-                        svc.state = "stopped".into();
-                    }
-                    let crash_warn = self.flush_dirty_crashes();
-                    let mut reply = Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "SERVICE_SPAWN_ERROR",
-                        &msg,
-                        JsonValue::Null,
-                    );
-                    Self::warn_crash_flush(&mut reply, crash_warn);
-                    return DispatchOutcome::Reply(reply);
+        // When served via `turn::attend`, release the state and profile locks while
+        // spawning and pinging the replacement worker so other clients are not blocked.
+        if self.ready.is_some() {
+            return DispatchOutcome::Later(turn::Work::RestartService(Box::new(
+                turn::PendingRestart {
+                    jail: self.jail.clone(),
+                    worker_bin: self.faults.service_worker_bin.clone(),
+                    worker_limit: self
+                        .faults
+                        .service_worker_limit
+                        .unwrap_or(SERVICE_WORKER_LIMIT),
+                    name: name.to_string(),
+                    started_by,
+                    new_region,
+                    generation,
+                    restarts,
+                    new_token,
+                    old_pid,
+                    old_region,
+                    retired_tok,
+                    request_id: request_id.to_string(),
+                    posture,
+                    surface: surface.to_string(),
+                    op_id: op_id.to_string(),
+                    principal: principal.to_string(),
+                    before: 0,
+                    lost: 0,
+                    doubtful: 0,
+                    spent: None,
+                    request: None,
+                    ends: [0; 3],
+                },
+            )));
+        }
+
+        let spawned = self
+            .spawn_service_worker(name, new_region, generation, &new_token)
+            .map(|(child, pid, svc_sock, token_digest)| turn::SpawnedWorker {
+                child: Some(child),
+                pid,
+                svc_sock,
+                token_digest,
+            });
+        self.commit_service_restart(
+            request_id,
+            posture,
+            surface,
+            op_id,
+            principal,
+            name,
+            started_by,
+            old_pid,
+            old_region,
+            retired_tok,
+            new_region,
+            generation,
+            restarts,
+            new_token,
+            spawned,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_service_restart(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        op_id: &str,
+        principal: &str,
+        name: &str,
+        started_by: String,
+        old_pid: Option<u32>,
+        old_region: u64,
+        retired_tok: Option<String>,
+        new_region: u64,
+        generation: u32,
+        restarts: u32,
+        new_token: String,
+        spawned: Result<turn::SpawnedWorker, String>,
+    ) -> DispatchOutcome {
+        let mut worker = match spawned {
+            Ok(worker) => worker,
+            Err(msg) => {
+                if let Some(svc) = self.services.get_mut(name) {
+                    svc.state = "stopped".into();
                 }
-            };
+                let crash_warn = self.flush_dirty_crashes();
+                let mut reply = Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "SERVICE_SPAWN_ERROR",
+                    &msg,
+                    JsonValue::Null,
+                );
+                Self::warn_crash_flush(&mut reply, crash_warn);
+                return DispatchOutcome::Reply(reply);
+            }
+        };
+        let child = worker.child.take();
+        let new_pid = worker.pid;
+        let svc_sock = worker.svc_sock.clone();
+        let token_digest = worker.token_digest.clone();
         self.services.insert(
             name.to_string(),
             LiveService {
@@ -4555,9 +4891,10 @@ impl HostedState {
                 pid: Some(new_pid),
                 svc_sock: Some(svc_sock),
                 active_token: Some(new_token.clone()),
-                child: Some(child),
+                child,
             },
         );
+        let svc_node = format!("svc:{name}");
         let new_reg_node = format!("region:{new_region}");
         self.graph.add_node(
             &svc_node,
@@ -4578,8 +4915,8 @@ impl HostedState {
             ),
             ("new_pid", JsonValue::Int(i64::from(new_pid))),
             ("reaped_old", JsonValue::Bool(true)),
-            ("old_region", JsonValue::Int(old_region as i64)),
-            ("new_region", JsonValue::Int(new_region as i64)),
+            ("old_region", JsonValue::from(old_region)),
+            ("new_region", JsonValue::from(new_region)),
             ("generation", JsonValue::Int(i64::from(generation))),
             ("restarts", JsonValue::Int(i64::from(restarts))),
             ("token_digest", JsonValue::str_val(&token_digest)),
@@ -4607,8 +4944,8 @@ impl HostedState {
                     ),
                     ("new_pid", JsonValue::Int(i64::from(new_pid))),
                     ("reaped_old", JsonValue::Bool(true)),
-                    ("old_region", JsonValue::Int(old_region as i64)),
-                    ("new_region", JsonValue::Int(new_region as i64)),
+                    ("old_region", JsonValue::from(old_region)),
+                    ("new_region", JsonValue::from(new_region)),
                     ("generation", JsonValue::Int(i64::from(generation))),
                     ("restarts", JsonValue::Int(i64::from(restarts))),
                     (
@@ -4619,13 +4956,148 @@ impl HostedState {
                     ),
                     ("active_token", JsonValue::str_val(&new_token)),
                     ("ping_ok", JsonValue::Bool(true)),
-                    ("witness_seq", JsonValue::Int(seq as i64)),
+                    ("witness_seq", JsonValue::from(seq)),
                 ]),
             ),
             Err(e) => Self::record_error(request_id, posture, surface, &e),
         };
         Self::warn_crash_flush(&mut reply, crash_warn);
         DispatchOutcome::Reply(reply)
+    }
+
+    /// Finish a `service.restart` whose replacement worker was spawned outside the
+    /// state and profile locks.
+    fn finish_service_restart(&mut self, restarted: turn::Restarted) -> DispatchOutcome {
+        let turn::Restarted { pending, outcome } = restarted;
+        let pending = *pending;
+        let turn::PendingRestart {
+            name,
+            started_by,
+            new_region,
+            generation,
+            restarts,
+            new_token,
+            old_pid,
+            old_region,
+            retired_tok,
+            request_id,
+            posture,
+            surface,
+            op_id,
+            principal,
+            before,
+            lost: phase1_lost,
+            doubtful: phase1_doubtful,
+            spent,
+            request,
+            ends,
+            ..
+        } = pending;
+        let (lost_before_phase2, doubtful_before_phase2) =
+            (self.lost_refusals(), self.doubtful_refusals());
+        let ready = lock_stores(&self.jail).and_then(|lock| {
+            self.refresh()?;
+            Ok(lock)
+        });
+        let mut outcome = match ready {
+            Ok(_lock) => {
+                self.mark(request.as_ref());
+                let mut outcome = self.commit_service_restart(
+                    &request_id,
+                    posture,
+                    &surface,
+                    &op_id,
+                    &principal,
+                    &name,
+                    started_by,
+                    old_pid,
+                    old_region,
+                    retired_tok,
+                    new_region,
+                    generation,
+                    restarts,
+                    new_token,
+                    outcome,
+                );
+                if request.is_some()
+                    && self.log_ends() != ends
+                    && let DispatchOutcome::Reply(reply) = &mut outcome
+                    && let Err(e) = self.keep_receipt(&op_id, &principal, "service.restart", reply)
+                {
+                    let again = match self.operation(&op_id) {
+                        Some(_) => "refused as unresolved",
+                        None => "done again",
+                    };
+                    let what = format!(
+                        "This was done, but the log did not take the receipt for it. If you send it again, it is {again}: {e}"
+                    );
+                    reply::warn(reply, "RECEIPT_NOT_RECORDED", &what);
+                }
+                self.mark(None);
+                if let (Some(spent), DispatchOutcome::Reply(reply)) = (&spent, &mut outcome) {
+                    self.settle_approval(&op_id, &principal, Method::ServiceRestart, spent, reply);
+                }
+                outcome
+            }
+            Err(e) => {
+                drop(outcome);
+                if let Some(svc) = self.services.get_mut(&name) {
+                    svc.state = "stopped".into();
+                }
+                let crash_warn = self
+                    .crashes
+                    .is_dirty_local()
+                    .then(|| format!("local crash metadata could not be saved: {e}"));
+                let refusal = WorkflowError::from_plane(e);
+                let mut reply = Self::err_envelope(
+                    &request_id,
+                    posture,
+                    &surface,
+                    refusal.code,
+                    &refusal.message,
+                    refusal.details,
+                );
+                Self::warn_crash_flush(&mut reply, crash_warn);
+                if let Some(spent) = &spent {
+                    self.settle_approval(
+                        &op_id,
+                        &principal,
+                        Method::ServiceRestart,
+                        spent,
+                        &mut reply,
+                    );
+                }
+                DispatchOutcome::Reply(reply)
+            }
+        };
+        if let DispatchOutcome::Reply(reply) = &mut outcome {
+            let refused = reply.get("ok") != Some(&JsonValue::Bool(true));
+            let has_open_intent = refused
+                && self
+                    .witness
+                    .records()
+                    .get(before as usize..)
+                    .is_some_and(|new| {
+                        let intent = new
+                            .iter()
+                            .any(|r| r.kind == WitnessKind::OpIntent && r.op_id == op_id);
+                        let commit = new
+                            .iter()
+                            .any(|r| r.kind == WitnessKind::OpCommit && r.op_id == op_id);
+                        intent && !commit
+                    });
+            if has_open_intent && reply::class_in(reply) != Some(reply::Class::UnknownOutcome) {
+                reply::began(reply);
+            }
+            if phase1_lost > 0 || self.lost_refusals() > lost_before_phase2 {
+                reply::unrecorded(
+                    reply,
+                    phase1_doubtful > 0 || self.doubtful_refusals() > doubtful_before_phase2,
+                );
+            }
+            self.sign_off(reply, &principal, &op_id, Method::ServiceRestart);
+        }
+        outcome
     }
 
     fn handle_service_ping(
@@ -4698,7 +5170,7 @@ impl HostedState {
                     JsonValue::obj(vec![
                         ("name", JsonValue::str_val(&svc.name)),
                         ("pid", JsonValue::Int(i64::from(pid))),
-                        ("region_id", JsonValue::Int(svc.region_id as i64)),
+                        ("region_id", JsonValue::from(svc.region_id)),
                         ("generation", JsonValue::Int(i64::from(svc.generation))),
                         ("token_digest", JsonValue::str_val(&token_digest)),
                         ("pong", JsonValue::Bool(true)),
@@ -4790,7 +5262,7 @@ impl HostedState {
                             svc.pid
                                 .map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
                         ),
-                        ("region_id", JsonValue::Int(svc.region_id as i64)),
+                        ("region_id", JsonValue::from(svc.region_id)),
                         ("generation", JsonValue::Int(i64::from(svc.generation))),
                     ]),
                 )
@@ -4869,8 +5341,8 @@ impl HostedState {
                 };
                 let details = vec![
                     ("agent", JsonValue::str_val(&branch.agent)),
-                    ("fork_seq", JsonValue::Int(branch.fork_seq as i64)),
-                    ("edits", JsonValue::Int(branch.edit_count as i64)),
+                    ("fork_seq", JsonValue::from(branch.fork_seq)),
+                    ("edits", JsonValue::from(branch.edit_count)),
                     ("state", JsonValue::str_val(branch.status.as_str())),
                 ];
                 (name.to_string(), JsonValue::obj(details))
@@ -4892,7 +5364,7 @@ impl HostedState {
                     return Err(refused("SERVICE_NOT_FOUND", why));
                 };
                 // The process that runs now. A later one has another region.
-                let region = JsonValue::Int(service.region_id as i64);
+                let region = JsonValue::from(service.region_id);
                 let generation = JsonValue::Int(i64::from(service.generation));
                 let instance = vec![("region_id", region), ("generation", generation)];
                 (name.to_string(), JsonValue::obj(instance))
@@ -5200,7 +5672,7 @@ impl HostedState {
             ("principal", JsonValue::str_val(&spend.principal)),
             ("method", JsonValue::str_val(&spend.method)),
             ("target", JsonValue::str_val(&spend.target)),
-            ("witness_seq", JsonValue::Int(spend.seq as i64)),
+            ("witness_seq", JsonValue::from(spend.seq)),
             ("outcome", JsonValue::str_val(outcome)),
         ])
     }
@@ -5600,7 +6072,7 @@ impl HostedState {
         };
         let recorded = shown.and_then(|s| s.event_seqs.first());
         let session = self.sessions.get(&session_id);
-        let expires = session.map_or(JsonValue::Null, |s| JsonValue::Int(s.expires_ms as i64));
+        let expires = session.map_or(JsonValue::Null, |s| JsonValue::from(s.expires_ms));
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,
             posture,
@@ -5612,7 +6084,7 @@ impl HostedState {
                 ("zone_id", text(|s| &s.zone_id)),
                 (
                     "witness_seq",
-                    recorded.map_or(JsonValue::Null, |seq| JsonValue::Int(*seq as i64)),
+                    recorded.map_or(JsonValue::Null, |seq| JsonValue::from(*seq)),
                 ),
                 // Null for a name without a secret, which is no session.
                 ("expires_ms", expires),
@@ -5671,7 +6143,7 @@ impl HostedState {
                 surface,
                 JsonValue::obj(vec![
                     ("session_id", JsonValue::str_val(&ended)),
-                    ("witness_seq", JsonValue::Int(seq as i64)),
+                    ("witness_seq", JsonValue::from(seq)),
                 ]),
             )),
             Err(e) => DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e)),
@@ -5821,13 +6293,13 @@ impl HostedState {
                     ("operation_id", JsonValue::str_val(operation_id)),
                     ("reviewer_id", JsonValue::str_val(reviewer_id)),
                     ("approved", JsonValue::Bool(approved)),
-                    ("admitted_count", JsonValue::Int(admitted_count as i64)),
+                    ("admitted_count", JsonValue::from(admitted_count as u64)),
                     ("consumed", JsonValue::Bool(consumed)),
                     (
                         "ready_for_execution",
                         JsonValue::Bool(self.check_approval_ready(operation_id).is_ok()),
                     ),
-                    ("witness_seq", JsonValue::Int(seq as i64)),
+                    ("witness_seq", JsonValue::from(seq)),
                 ]),
             )),
             Err(e) => DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e)),
@@ -5852,13 +6324,10 @@ impl HostedState {
                 "effect_identity",
                 JsonValue::str_val(summary.effect_identity),
             ),
-            (
-                "expires_at_ms",
-                JsonValue::Int(summary.expires_at_ms as i64),
-            ),
+            ("expires_at_ms", JsonValue::from(summary.expires_at_ms)),
             (
                 "admitted_count",
-                JsonValue::Int(summary.admitted_count as i64),
+                JsonValue::from(summary.admitted_count as u64),
             ),
             (
                 "ready_for_execution",
@@ -5906,12 +6375,12 @@ impl HostedState {
         JsonValue::obj(vec![
             (
                 "waiting_for_decision",
-                JsonValue::Int(waiting_for_decision as i64),
+                JsonValue::from(waiting_for_decision),
             ),
-            ("ready_to_use", JsonValue::Int(ready_to_use as i64)),
-            ("total", JsonValue::Int(total as i64)),
+            ("ready_to_use", JsonValue::from(ready_to_use)),
+            ("total", JsonValue::from(total)),
             ("truncated", JsonValue::Bool(truncated)),
-            ("others_count", JsonValue::Int(others_count as i64)),
+            ("others_count", JsonValue::from(others_count)),
             ("entries", JsonValue::Array(entries)),
         ])
     }
@@ -5972,11 +6441,11 @@ impl HostedState {
                 "expires_at_ms",
                 summary
                     .as_ref()
-                    .map_or(JsonValue::Null, |s| JsonValue::Int(s.expires_at_ms as i64)),
+                    .map_or(JsonValue::Null, |s| JsonValue::from(s.expires_at_ms)),
             ),
             (
                 "admitted_count",
-                JsonValue::Int(summary.as_ref().map_or(0, |s| s.admitted_count) as i64),
+                JsonValue::from(summary.as_ref().map_or(0, |s| s.admitted_count) as u64),
             ),
             ("consumed", JsonValue::Bool(consumed)),
             ("spent", self.spend_json(operation_id)),
@@ -6106,7 +6575,7 @@ impl HostedState {
                 surface,
                 JsonValue::obj(vec![
                     ("secret_id", JsonValue::str_val(secret_id)),
-                    ("version", JsonValue::Int(version as i64)),
+                    ("version", JsonValue::from(version)),
                     ("revoked", JsonValue::Bool(false)),
                 ]),
             )),
@@ -6139,7 +6608,7 @@ impl HostedState {
                     .map(|m| {
                         JsonValue::obj(vec![
                             ("secret_id", JsonValue::str_val(&m.secret_id)),
-                            ("version", JsonValue::Int(m.version as i64)),
+                            ("version", JsonValue::from(m.version)),
                             ("revoked", JsonValue::Bool(m.revoked)),
                             (
                                 "fingerprint_prefix",
@@ -6153,7 +6622,7 @@ impl HostedState {
                     posture,
                     surface,
                     JsonValue::obj(vec![
-                        ("count", JsonValue::Int(rows.len() as i64)),
+                        ("count", JsonValue::from(rows.len() as u64)),
                         ("secrets", JsonValue::Array(rows)),
                     ]),
                 ))
@@ -6431,7 +6900,7 @@ impl HostedState {
                 surface,
                 JsonValue::obj(vec![
                     ("secret_id", JsonValue::str_val(&rcpt.secret_id)),
-                    ("secret_version", JsonValue::Int(rcpt.secret_version as i64)),
+                    ("secret_version", JsonValue::from(rcpt.secret_version)),
                     ("destination", JsonValue::str_val(&rcpt.destination)),
                     ("session_id", JsonValue::str_val(&rcpt.session_binding)),
                     ("signature_hex", JsonValue::str_val(&rcpt.signature_hex)),
@@ -6509,7 +6978,7 @@ impl HostedState {
                 surface,
                 JsonValue::obj(vec![
                     ("secret_id", JsonValue::str_val(secret_id)),
-                    ("version", JsonValue::Int(version as i64)),
+                    ("version", JsonValue::from(version)),
                     ("rotated", JsonValue::Bool(true)),
                 ]),
             )),
@@ -6668,14 +7137,8 @@ impl HostedState {
                     "overall_status",
                     JsonValue::str_val(report.overall_status.as_str()),
                 ),
-                (
-                    "observed_reads",
-                    JsonValue::Int(report.observed_reads as i64),
-                ),
-                (
-                    "observed_writes",
-                    JsonValue::Int(report.observed_writes as i64),
-                ),
+                ("observed_reads", JsonValue::from(report.observed_reads)),
+                ("observed_writes", JsonValue::from(report.observed_writes)),
                 (
                     "pre_tree_digest",
                     JsonValue::str_val(&report.pre_tree_digest),
@@ -6685,11 +7148,11 @@ impl HostedState {
                     JsonValue::str_val(&report.post_tree_digest),
                 ),
                 ("tree_unchanged", JsonValue::Bool(report.tree_unchanged)),
-                ("services_total", JsonValue::Int(services_total as i64)),
-                ("services_ready", JsonValue::Int(services_ready as i64)),
+                ("services_total", JsonValue::from(services_total as u64)),
+                ("services_ready", JsonValue::from(services_ready as u64)),
                 (
                     "revoked_service_tokens",
-                    JsonValue::Int(self.revoked_service_tokens.len() as i64),
+                    JsonValue::from(self.revoked_service_tokens.len() as u64),
                 ),
                 ("logs", self.logs_json()),
                 ("findings", JsonValue::Array(findings)),
@@ -6726,7 +7189,7 @@ impl HostedState {
                     ("current_head", JsonValue::str_val(&current)),
                     (
                         "intervening_revisions",
-                        JsonValue::Int(intervening.len() as i64),
+                        JsonValue::from(intervening.len() as u64),
                     ),
                 ]),
             ),
@@ -6751,7 +7214,7 @@ impl HostedState {
             ConfigError::UnknownRevision(r) => (
                 "UNKNOWN_REVISION",
                 format!("unknown config revision {r}"),
-                JsonValue::obj(vec![("revision", JsonValue::Int(r as i64))]),
+                JsonValue::obj(vec![("revision", JsonValue::from(r))]),
             ),
             ConfigError::ValuesNotRecorded(keys) => {
                 let keys = keys.iter().map(JsonValue::str_val).collect();
@@ -6867,9 +7330,9 @@ impl HostedState {
             };
             JsonValue::obj(vec![
                 ("trial_id", JsonValue::str_val(&t.trial_id)),
-                ("trial_revision", JsonValue::Int(t.trial_revision as i64)),
-                ("lkg_revision", JsonValue::Int(t.lkg_revision as i64)),
-                ("deadline_tick", JsonValue::Int(t.deadline_tick as i64)),
+                ("trial_revision", JsonValue::from(t.trial_revision)),
+                ("lkg_revision", JsonValue::from(t.lkg_revision)),
+                ("deadline_tick", JsonValue::from(t.deadline_tick)),
                 ("outcome", JsonValue::str_val(outcome)),
             ])
         });
@@ -6881,18 +7344,18 @@ impl HostedState {
             surface,
             JsonValue::obj(vec![
                 ("values_not_recorded", JsonValue::Array(lost)),
-                ("revision", JsonValue::Int(self.config.revision() as i64)),
+                ("revision", JsonValue::from(self.config.revision())),
                 (
                     "authority_head",
                     JsonValue::str_val(self.config.authority_head()),
                 ),
                 (
                     "history_len",
-                    JsonValue::Int(self.config.history().len() as i64),
+                    JsonValue::from(self.config.history().len() as u64),
                 ),
                 (
                     "spent_authority_units",
-                    JsonValue::Int(self.config.spent_authority_units() as i64),
+                    JsonValue::from(self.config.spent_authority_units()),
                 ),
                 (
                     "views_digest",
@@ -6964,7 +7427,7 @@ impl HostedState {
             posture,
             surface,
             JsonValue::obj(vec![
-                ("revision", JsonValue::Int(rev.revision as i64)),
+                ("revision", JsonValue::from(rev.revision)),
                 ("prev_head", JsonValue::str_val(&rev.prev_head)),
                 ("new_head", JsonValue::str_val(&rev.new_head)),
                 ("principal", JsonValue::str_val(&rev.principal)),
@@ -7018,13 +7481,13 @@ impl HostedState {
             posture,
             surface,
             JsonValue::obj(vec![
-                ("revision", JsonValue::Int(rev.revision as i64)),
-                ("restored_from", JsonValue::Int(target_rev as i64)),
+                ("revision", JsonValue::from(rev.revision)),
+                ("restored_from", JsonValue::from(target_rev)),
                 ("prev_head", JsonValue::str_val(&rev.prev_head)),
                 ("new_head", JsonValue::str_val(&rev.new_head)),
                 (
                     "history_len",
-                    JsonValue::Int(self.config.history().len() as i64),
+                    JsonValue::from(self.config.history().len() as u64),
                 ),
                 (
                     "views_digest",
@@ -7135,14 +7598,11 @@ impl HostedState {
             surface,
             JsonValue::obj(vec![
                 ("trial_id", JsonValue::str_val(&trial.trial_id)),
-                (
-                    "trial_revision",
-                    JsonValue::Int(trial.trial_revision as i64),
-                ),
+                ("trial_revision", JsonValue::from(trial.trial_revision)),
                 ("trial_head", JsonValue::str_val(&trial.trial_head)),
-                ("lkg_revision", JsonValue::Int(trial.lkg_revision as i64)),
+                ("lkg_revision", JsonValue::from(trial.lkg_revision)),
                 ("lkg_head", JsonValue::str_val(&trial.lkg_head)),
-                ("deadline_tick", JsonValue::Int(trial.deadline_tick as i64)),
+                ("deadline_tick", JsonValue::from(trial.deadline_tick)),
                 ("outcome", JsonValue::str_val("pending")),
             ]),
         ))
@@ -7210,14 +7670,14 @@ impl HostedState {
             surface,
             JsonValue::obj(vec![
                 ("outcome", JsonValue::str_val(outcome_str)),
-                ("revision", JsonValue::Int(self.config.revision() as i64)),
+                ("revision", JsonValue::from(self.config.revision())),
                 (
                     "authority_head",
                     JsonValue::str_val(self.config.authority_head()),
                 ),
                 (
                     "history_len",
-                    JsonValue::Int(self.config.history().len() as i64),
+                    JsonValue::from(self.config.history().len() as u64),
                 ),
                 (
                     "views_digest",
@@ -7445,7 +7905,7 @@ impl HostedState {
             posture,
             surface,
             JsonValue::obj(vec![
-                ("revision", JsonValue::Int(self.config.revision() as i64)),
+                ("revision", JsonValue::from(self.config.revision())),
                 ("authority_head", JsonValue::str_val(&views.authority_head)),
                 ("views_digest", JsonValue::str_val(&views.views_digest)),
                 ("resolv_conf", JsonValue::str_val(&views.resolv_conf)),
@@ -7624,7 +8084,7 @@ impl HostedState {
             posture,
             surface,
             JsonValue::obj(vec![
-                ("seq", JsonValue::Int(rec.seq as i64)),
+                ("seq", JsonValue::from(rec.seq)),
                 ("principal", JsonValue::str_val(&rec.principal)),
                 (
                     "delegated_from",
@@ -7657,7 +8117,7 @@ impl HostedState {
         let scope_counts: BTreeMap<String, JsonValue> = ckpt
             .scope_counts
             .iter()
-            .map(|(k, &v)| (k.clone(), JsonValue::Int(v as i64)))
+            .map(|(k, &v)| (k.clone(), JsonValue::from(v as u64)))
             .collect();
         let retired: Vec<JsonValue> = ckpt
             .known_retired_handles
@@ -7678,8 +8138,8 @@ impl HostedState {
             posture,
             surface,
             JsonValue::obj(vec![
-                ("start_seq", JsonValue::Int(ckpt.start_seq as i64)),
-                ("end_seq", JsonValue::Int(ckpt.end_seq as i64)),
+                ("start_seq", JsonValue::from(ckpt.start_seq)),
+                ("end_seq", JsonValue::from(ckpt.end_seq)),
                 ("merkle_root", JsonValue::str_val(&ckpt.merkle_root)),
                 (
                     "checkpoint_digest",
@@ -7745,10 +8205,10 @@ impl HostedState {
             surface,
             JsonValue::obj(vec![
                 ("root_principal", JsonValue::str_val(root_principal)),
-                ("start_seq", JsonValue::Int(cert.start_seq as i64)),
-                ("end_seq", JsonValue::Int(cert.end_seq as i64)),
+                ("start_seq", JsonValue::from(cert.start_seq)),
+                ("end_seq", JsonValue::from(cert.end_seq)),
                 ("merkle_root", JsonValue::str_val(&cert.merkle_root)),
-                ("receipt_count", JsonValue::Int(cert.receipts.len() as i64)),
+                ("receipt_count", JsonValue::from(cert.receipts.len() as u64)),
                 ("covers", Self::audit_coverage(&ckpt)),
                 ("verdict", JsonValue::str_val(v_str)),
                 ("reason", reason),
@@ -7812,12 +8272,12 @@ impl HostedState {
             JsonValue::obj(vec![
                 ("root_principal", JsonValue::str_val(root_principal)),
                 ("protected_subtree", JsonValue::str_val(protected_subtree)),
-                ("start_seq", JsonValue::Int(cert.start_seq as i64)),
-                ("end_seq", JsonValue::Int(cert.end_seq as i64)),
+                ("start_seq", JsonValue::from(cert.start_seq)),
+                ("end_seq", JsonValue::from(cert.end_seq)),
                 ("merkle_root", JsonValue::str_val(&cert.merkle_root)),
                 (
                     "receipt_count",
-                    JsonValue::Int(cert.receipts_in_scope.len() as i64),
+                    JsonValue::from(cert.receipts_in_scope.len() as u64),
                 ),
                 ("retired_handles_included", JsonValue::Array(retired)),
                 ("covers", Self::audit_coverage(&ckpt)),
@@ -7893,10 +8353,10 @@ impl HostedState {
             posture,
             surface,
             JsonValue::obj(vec![
-                ("count", JsonValue::Int(items.len() as i64)),
+                ("count", JsonValue::from(items.len() as u64)),
                 (
                     "harvested_count",
-                    JsonValue::Int(self.crashes.harvested_count() as i64),
+                    JsonValue::from(self.crashes.harvested_count() as u64),
                 ),
                 (
                     "pending_partition",
@@ -7908,7 +8368,7 @@ impl HostedState {
                 ),
                 (
                     "external_egress_bytes",
-                    JsonValue::Int(self.crashes.external_egress_bytes as i64),
+                    JsonValue::from(self.crashes.external_egress_bytes),
                 ),
                 ("crashes", JsonValue::Array(items)),
                 ("harvested_ids", JsonValue::Array(harvested)),
@@ -8192,7 +8652,7 @@ impl HostedState {
                 ("record_digest", JsonValue::str_val(digest)),
                 ("nested_fault_metadata_only", JsonValue::Bool(meta_only)),
                 ("mac_hex", JsonValue::str_val(&mac_hex)),
-                ("ciphertext_bytes", JsonValue::Int(ct_bytes as i64)),
+                ("ciphertext_bytes", JsonValue::from(ct_bytes as u64)),
                 (
                     "plaintext_absent_in_blob",
                     JsonValue::Bool(plaintext_absent),
@@ -8203,7 +8663,7 @@ impl HostedState {
                 ),
                 (
                     "external_egress_bytes",
-                    JsonValue::Int(self.crashes.external_egress_bytes as i64),
+                    JsonValue::from(self.crashes.external_egress_bytes),
                 ),
             ]),
         );
@@ -8306,11 +8766,11 @@ impl HostedState {
                         ("active_slot", JsonValue::str_val(active_slot.as_str())),
                         (
                             "harvested_count",
-                            JsonValue::Int(self.crashes.harvested_count() as i64),
+                            JsonValue::from(self.crashes.harvested_count() as u64),
                         ),
                         (
                             "external_egress_bytes",
-                            JsonValue::Int(self.crashes.external_egress_bytes as i64),
+                            JsonValue::from(self.crashes.external_egress_bytes),
                         ),
                     ]),
                 ))
@@ -8368,7 +8828,7 @@ impl HostedState {
                     ("vault_unlocked", JsonValue::Bool(false)),
                     (
                         "external_egress_bytes",
-                        JsonValue::Int(self.crashes.external_egress_bytes as i64),
+                        JsonValue::from(self.crashes.external_egress_bytes),
                     ),
                 ]),
             );
@@ -8418,7 +8878,7 @@ impl HostedState {
                 ("vault_unlocked", JsonValue::Bool(true)),
                 (
                     "external_egress_bytes",
-                    JsonValue::Int(self.crashes.external_egress_bytes as i64),
+                    JsonValue::from(self.crashes.external_egress_bytes),
                 ),
             ]),
         ))
@@ -8568,7 +9028,7 @@ impl HostedState {
                 ("label", JsonValue::str_val(label)),
                 (
                     "cut_generation",
-                    JsonValue::Int(self.graph.cut_generation as i64),
+                    JsonValue::from(self.graph.scope_generation(scope)),
                 ),
             ]),
         ))
@@ -8649,7 +9109,7 @@ impl HostedState {
                 ("scope", JsonValue::str_val(scope)),
                 (
                     "cut_generation",
-                    JsonValue::Int(self.graph.cut_generation as i64),
+                    JsonValue::from(self.graph.scope_generation(scope)),
                 ),
             ]),
         ))
@@ -8725,18 +9185,18 @@ impl HostedState {
             surface,
             JsonValue::obj(vec![
                 ("root", JsonValue::str_val(root)),
-                ("cut_generation", JsonValue::Int(view.cut_generation as i64)),
+                ("cut_generation", JsonValue::from(view.cut_generation)),
                 ("reachable_nodes", JsonValue::Array(nodes_json)),
                 ("reachable_edges", JsonValue::Array(edges_json)),
                 (
                     "visible_nodes_scanned",
-                    JsonValue::Int(view.charge.visible_nodes_scanned as i64),
+                    JsonValue::from(view.charge.visible_nodes_scanned as u64),
                 ),
                 (
                     "visible_edges_scanned",
-                    JsonValue::Int(view.charge.visible_edges_scanned as i64),
+                    JsonValue::from(view.charge.visible_edges_scanned as u64),
                 ),
-                ("fuel_units", JsonValue::Int(view.charge.fuel_units as i64)),
+                ("fuel_units", JsonValue::from(view.charge.fuel_units)),
                 ("digest", JsonValue::str_val(&view.digest)),
                 (
                     "reference_equivalent",
@@ -8860,10 +9320,7 @@ impl HostedState {
                     surface,
                     JsonValue::obj(vec![
                         ("enrollment_id", JsonValue::str_val(&enrollment_id)),
-                        (
-                            "auth_epoch",
-                            JsonValue::Int(self.identity.auth_epoch() as i64),
-                        ),
+                        ("auth_epoch", JsonValue::from(self.identity.auth_epoch())),
                         ("witness_anchor", JsonValue::str_val(&anchor)),
                     ]),
                 ))
@@ -8929,10 +9386,7 @@ impl HostedState {
                 JsonValue::obj(vec![
                     ("key_id", JsonValue::str_val(key_id)),
                     ("approval_permitted", JsonValue::Bool(true)),
-                    (
-                        "auth_epoch",
-                        JsonValue::Int(self.identity.auth_epoch() as i64),
-                    ),
+                    ("auth_epoch", JsonValue::from(self.identity.auth_epoch())),
                 ]),
             )),
             Err(err) => {
@@ -8994,10 +9448,7 @@ impl HostedState {
                     JsonValue::obj(vec![
                         ("key_id", JsonValue::str_val(new_key_id)),
                         ("agent_principal", JsonValue::str_val(agent_principal)),
-                        (
-                            "auth_epoch",
-                            JsonValue::Int(self.identity.auth_epoch() as i64),
-                        ),
+                        ("auth_epoch", JsonValue::from(self.identity.auth_epoch())),
                         ("witness_anchor", JsonValue::str_val(&anchor)),
                     ]),
                 ))
@@ -9036,10 +9487,7 @@ impl HostedState {
                 JsonValue::obj(vec![
                     ("key_id", JsonValue::str_val(key_id)),
                     ("revoked", JsonValue::Bool(true)),
-                    (
-                        "auth_epoch",
-                        JsonValue::Int(self.identity.auth_epoch() as i64),
-                    ),
+                    ("auth_epoch", JsonValue::from(self.identity.auth_epoch())),
                     (
                         "stale_atlas_still_active",
                         JsonValue::Bool(self.stale_identity_cache.appears_active(key_id)),
@@ -9261,8 +9709,8 @@ impl HostedState {
                 surface,
                 JsonValue::obj(vec![
                     ("outcome", JsonValue::str_val("Verified")),
-                    ("cut_seq", JsonValue::Int(cut_seq as i64)),
-                    ("head_seq", JsonValue::Int(self.witness.head_seq() as i64)),
+                    ("cut_seq", JsonValue::from(cut_seq)),
+                    ("head_seq", JsonValue::from(self.witness.head_seq())),
                     ("table", JsonValue::str_val(table)),
                     ("cut_hash", JsonValue::str_val(&cut_hash)),
                     ("result_hash", JsonValue::str_val(&result_hash)),
@@ -9299,7 +9747,7 @@ impl HostedState {
                         ("outcome", JsonValue::str_val("Unknown")),
                         ("reason_kind", JsonValue::str_val(rkind)),
                         ("detail", JsonValue::str_val(&detail)),
-                        ("head_seq", JsonValue::Int(self.witness.head_seq() as i64)),
+                        ("head_seq", JsonValue::from(self.witness.head_seq())),
                     ]),
                 ))
             }
@@ -9360,7 +9808,7 @@ impl HostedState {
             Ok(anchor) => {
                 let fields = vec![
                     ("anchor_id", JsonValue::str_val(anchor_id)),
-                    ("cut_seq", JsonValue::Int(anchor.cut_seq as i64)),
+                    ("cut_seq", JsonValue::from(anchor.cut_seq)),
                     ("table", JsonValue::str_val(&anchor.table)),
                     ("cut_hash", JsonValue::str_val(&anchor.cut_hash)),
                     ("result_hash", JsonValue::str_val(&anchor.result_hash)),
@@ -9429,7 +9877,7 @@ impl HostedState {
                 JsonValue::obj(vec![
                     ("anchor_id", JsonValue::str_val(anchor_id)),
                     ("verified", JsonValue::Bool(true)),
-                    ("cut_seq", JsonValue::Int(cut_seq as i64)),
+                    ("cut_seq", JsonValue::from(cut_seq)),
                     ("cut_hash", JsonValue::str_val(&cut_hash)),
                     ("result_hash", JsonValue::str_val(&result_hash)),
                 ]),
@@ -9585,7 +10033,7 @@ impl HostedState {
             posture,
             surface,
             JsonValue::obj(vec![
-                ("prefix_seq", JsonValue::Int(prefix_seq as i64)),
+                ("prefix_seq", JsonValue::from(prefix_seq)),
                 ("head_hash", JsonValue::str_val(&verified.head_hash)),
                 ("atlas_digest", JsonValue::str_val(&verified.atlas_digest)),
                 (
@@ -9594,7 +10042,7 @@ impl HostedState {
                 ),
                 (
                     "bundle_bytes",
-                    JsonValue::Int(exp1.canonical_bytes.len() as i64),
+                    JsonValue::from(exp1.canonical_bytes.len() as u64),
                 ),
                 ("deterministic_bytes", JsonValue::Bool(deterministic_bytes)),
                 ("offline_verified", JsonValue::Bool(true)),
@@ -9634,33 +10082,33 @@ impl HostedState {
             JsonValue::obj(vec![
                 (
                     "total_grant",
-                    JsonValue::Int(self.recorded.budget.total_grant() as i64),
+                    JsonValue::from(self.recorded.budget.total_grant()),
                 ),
                 (
                     "cleanup_reserve",
-                    JsonValue::Int(self.recorded.budget.cleanup_reserve() as i64),
+                    JsonValue::from(self.recorded.budget.cleanup_reserve()),
                 ),
                 (
                     "final_turn_reserve",
-                    JsonValue::Int(self.recorded.budget.final_turn_reserve() as i64),
+                    JsonValue::from(self.recorded.budget.final_turn_reserve()),
                 ),
-                ("spent", JsonValue::Int(self.recorded.budget.spent() as i64)),
+                ("spent", JsonValue::from(self.recorded.budget.spent())),
                 (
                     "carved_total",
-                    JsonValue::Int(self.recorded.budget.carved_total() as i64),
+                    JsonValue::from(self.recorded.budget.carved_total()),
                 ),
                 (
                     "unsettled_exposure_total",
-                    JsonValue::Int(self.recorded.budget.unsettled_exposure_total() as i64),
+                    JsonValue::from(self.recorded.budget.unsettled_exposure_total()),
                 ),
                 (
                     "available",
-                    JsonValue::Int(self.recorded.budget.available() as i64),
+                    JsonValue::from(self.recorded.budget.available()),
                 ),
                 ("conserved", JsonValue::Bool(conserved)),
                 (
                     "live_capture_seq",
-                    JsonValue::Int(self.recorded.capture_seq as i64),
+                    JsonValue::from(self.recorded.capture_seq),
                 ),
             ]),
         ))
@@ -9706,7 +10154,7 @@ impl HostedState {
             Ok(available) => {
                 let change = vec![
                     ("res_id", JsonValue::str_val(res_id)),
-                    ("max_exposure", JsonValue::Int(max_exposure as i64)),
+                    ("max_exposure", JsonValue::from(max_exposure)),
                 ];
                 if let Err(e) = self.record_change(op_id, principal, "exposure.reserve", change) {
                     return Self::refusal(request_id, posture, surface, &e);
@@ -9717,15 +10165,15 @@ impl HostedState {
                     surface,
                     JsonValue::obj(vec![
                         ("res_id", JsonValue::str_val(res_id)),
-                        ("max_exposure", JsonValue::Int(max_exposure as i64)),
-                        ("available", JsonValue::Int(available as i64)),
+                        ("max_exposure", JsonValue::from(max_exposure)),
+                        ("available", JsonValue::from(available)),
                         (
                             "unsettled_exposure_total",
-                            JsonValue::Int(self.recorded.budget.unsettled_exposure_total() as i64),
+                            JsonValue::from(self.recorded.budget.unsettled_exposure_total()),
                         ),
                         (
                             "live_capture_seq",
-                            JsonValue::Int(self.recorded.capture_seq as i64),
+                            JsonValue::from(self.recorded.capture_seq),
                         ),
                     ]),
                 ))
@@ -9788,15 +10236,15 @@ impl HostedState {
                         ("state", JsonValue::str_val("CancelledPendingReconcile")),
                         (
                             "available",
-                            JsonValue::Int(self.recorded.budget.available() as i64),
+                            JsonValue::from(self.recorded.budget.available()),
                         ),
                         (
                             "unsettled_exposure_total",
-                            JsonValue::Int(self.recorded.budget.unsettled_exposure_total() as i64),
+                            JsonValue::from(self.recorded.budget.unsettled_exposure_total()),
                         ),
                         (
                             "live_capture_seq",
-                            JsonValue::Int(self.recorded.capture_seq as i64),
+                            JsonValue::from(self.recorded.capture_seq),
                         ),
                     ]),
                 ))
@@ -9855,7 +10303,7 @@ impl HostedState {
         let mut after = self.recorded.budget.clone();
         match after.reconcile_exposure(res_id, actual_usage) {
             Ok((actual_spent, refunded)) => {
-                let used = actual_usage.map_or(JsonValue::Null, |n| JsonValue::Int(n as i64));
+                let used = actual_usage.map_or(JsonValue::Null, JsonValue::from);
                 let change = vec![
                     ("res_id", JsonValue::str_val(res_id)),
                     ("actual_usage", used),
@@ -9870,17 +10318,17 @@ impl HostedState {
                     surface,
                     JsonValue::obj(vec![
                         ("res_id", JsonValue::str_val(res_id)),
-                        ("actual_spent", JsonValue::Int(actual_spent as i64)),
-                        ("refunded", JsonValue::Int(refunded as i64)),
-                        ("spent", JsonValue::Int(self.recorded.budget.spent() as i64)),
+                        ("actual_spent", JsonValue::from(actual_spent)),
+                        ("refunded", JsonValue::from(refunded)),
+                        ("spent", JsonValue::from(self.recorded.budget.spent())),
                         (
                             "available",
-                            JsonValue::Int(self.recorded.budget.available() as i64),
+                            JsonValue::from(self.recorded.budget.available()),
                         ),
                         ("conserved", JsonValue::Bool(conserved)),
                         (
                             "live_capture_seq",
-                            JsonValue::Int(self.recorded.capture_seq as i64),
+                            JsonValue::from(self.recorded.capture_seq),
                         ),
                     ]),
                 ))
@@ -10011,15 +10459,15 @@ impl HostedState {
                     posture,
                     surface,
                     JsonValue::obj(vec![
-                        ("witness_seq", JsonValue::Int(receipt.witness_seq as i64)),
+                        ("witness_seq", JsonValue::from(receipt.witness_seq)),
                         ("witness_hash", JsonValue::str_val(&receipt.witness_hash)),
                         (
                             "live_capture_seq",
-                            JsonValue::Int(receipt.live_capture_seq as i64),
+                            JsonValue::from(receipt.live_capture_seq),
                         ),
                         (
                             "live_budget_spent",
-                            JsonValue::Int(receipt.live_budget_spent as i64),
+                            JsonValue::from(receipt.live_budget_spent),
                         ),
                         (
                             "receipt_digest",
@@ -10095,6 +10543,9 @@ impl HostedState {
         operator: bool,
         peer: Peer,
     ) -> DispatchOutcome {
+        if let Some(restarted) = self.ready.as_mut().and_then(|ready| ready.restarted.take()) {
+            return self.finish_service_restart(restarted);
+        }
         let Some(req_id) = req
             .get("request_id")
             .and_then(JsonValue::as_str)
@@ -10251,14 +10702,19 @@ impl HostedState {
 /// `oper.sock`) confined strictly inside `ProfileJail`.
 pub struct HostedServer {
     state: Arc<Mutex<HostedState>>,
+    lines: Arc<turn::Lines>,
     stop: Arc<AtomicBool>,
     handled: Arc<AtomicU64>,
     nerve_sock: PathBuf,
     mcp_sock: PathBuf,
     operator_sock: PathBuf,
+    wakes: Vec<UnixStream>,
     nerve_thread: Option<JoinHandle<()>>,
     mcp_thread: Option<JoinHandle<()>>,
     operator_thread: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    accept_rounds: [Arc<AtomicU64>; 3],
+    torn_down: bool,
 }
 
 impl HostedServer {
@@ -10380,6 +10836,16 @@ impl HostedServer {
         let bind_res = (|| -> Result<UnixListener, PlaneError> {
             let listener = UnixListener::bind(&stage_sock)
                 .map_err(|e| PlaneError::Io(format!("bind {} failed: {e}", sock_path.display())))?;
+            // On Linux `shutdown(2)` on a cloned listener fd wakes a blocking `accept(2)`
+            // even when the socket path was unlinked; macOS keeps non-blocking polling.
+            listener
+                .set_nonblocking(!cfg!(target_os = "linux"))
+                .map_err(|e| {
+                    PlaneError::Io(format!(
+                        "set_nonblocking {} failed: {e}",
+                        sock_path.display()
+                    ))
+                })?;
             fs::set_permissions(&stage_sock, fs::Permissions::from_mode(0o600))
                 .map_err(|e| PlaneError::Io(e.to_string()))?;
             durable::rename(&stage_sock, &sock_path)
@@ -10412,6 +10878,14 @@ impl HostedServer {
         let (operator_listener, operator_sock) =
             Self::bind_private_unix_socket(&jail, OPERATOR_SOCK)
                 .inspect_err(|_| unbind(&[&nerve_sock, &mcp_sock]))?;
+        let wakes = (|| -> Result<Vec<UnixStream>, PlaneError> {
+            Ok(vec![
+                listener_wake(&nerve_listener)?,
+                listener_wake(&mcp_listener)?,
+                listener_wake(&operator_listener)?,
+            ])
+        })()
+        .inspect_err(|_| unbind(&[&nerve_sock, &mcp_sock, &operator_sock]))?;
         let opened = HostedState::open_internal(jail, workspace_root, passphrase);
         let mut state =
             opened.inspect_err(|_| unbind(&[&nerve_sock, &mcp_sock, &operator_sock]))?;
@@ -10422,13 +10896,38 @@ impl HostedServer {
         let handled = Arc::new(AtomicU64::new(0));
         let lines = Arc::new(turn::Lines::default());
 
-        let listen = |listener, operator| {
+        #[cfg(test)]
+        let accept_rounds = [
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        ];
+        let listen = |listener, operator, #[cfg(test)] rounds| {
             let (state, stop) = (Arc::clone(&state), Arc::clone(&stop));
             let (lines, handled) = (Arc::clone(&lines), Arc::clone(&handled));
-            spawn_listener(listener, operator, state, lines, stop, handled)
+            spawn_listener(
+                listener,
+                operator,
+                state,
+                lines,
+                stop,
+                handled,
+                #[cfg(test)]
+                rounds,
+            )
         };
-        let nerve_thread = listen(nerve_listener, false);
-        let operator_thread = listen(operator_listener, true);
+        let nerve_thread = listen(
+            nerve_listener,
+            false,
+            #[cfg(test)]
+            Arc::clone(&accept_rounds[0]),
+        );
+        let operator_thread = listen(
+            operator_listener,
+            true,
+            #[cfg(test)]
+            Arc::clone(&accept_rounds[2]),
+        );
         let mcp_thread = mcp::listen(
             mcp_listener,
             Arc::clone(&state),
@@ -10436,18 +10935,25 @@ impl HostedServer {
             Arc::clone(&stop),
             Arc::clone(&handled),
             tool,
+            #[cfg(test)]
+            Arc::clone(&accept_rounds[1]),
         );
 
         Ok(Self {
             state,
+            lines,
             stop,
             handled,
             nerve_sock,
             mcp_sock,
             operator_sock,
+            wakes,
             nerve_thread: Some(nerve_thread),
             mcp_thread: Some(mcp_thread),
             operator_thread: Some(operator_thread),
+            #[cfg(test)]
+            accept_rounds,
+            torn_down: false,
         })
     }
 
@@ -10471,14 +10977,51 @@ impl HostedServer {
         &self.state
     }
 
+    #[cfg(test)]
+    pub(crate) fn accept_rounds(&self) -> [u64; 3] {
+        [
+            self.accept_rounds[0].load(Ordering::SeqCst),
+            self.accept_rounds[1].load(Ordering::SeqCst),
+            self.accept_rounds[2].load(Ordering::SeqCst),
+        ]
+    }
+
     /// Cleanly stop the Unix listeners, join threads, unlink sockets, and verify teardown.
     pub fn shutdown(mut self) -> Result<bool, PlaneError> {
+        self.teardown()
+    }
+
+    fn teardown(&mut self) -> Result<bool, PlaneError> {
+        let socks = [&self.nerve_sock, &self.mcp_sock, &self.operator_sock];
+        if self.torn_down {
+            return Ok(!socks.iter().any(|sock| sock.exists()));
+        }
+        self.torn_down = true;
         self.stop.store(true, Ordering::SeqCst);
-        end_listener(&self.nerve_sock, self.nerve_thread.take());
-        end_listener(&self.mcp_sock, self.mcp_thread.take());
-        end_listener(&self.operator_sock, self.operator_thread.take());
+        // On Linux `shutdown(2)` on a duplicate of each listening socket wakes
+        // blocked `accept(2)` immediately even if the socket path was unlinked;
+        // on macOS `shutdown(2)` returns ENOTCONN and non-blocking loops check `stop`.
+        for wake in &self.wakes {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort wake for blocking accept(2); macOS returns ENOTCONN harmlessly"
+            )]
+            let _ = wake.shutdown(Shutdown::Both);
+        }
+        let nerve = self.nerve_thread.take();
+        let mcp = self.mcp_thread.take();
+        let operator = self.operator_thread.take();
+        for listener in [nerve, mcp, operator].into_iter().flatten() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a listener that panicked has ended as well"
+            )]
+            let _ = listener.join();
+        }
+        let broken = self.is_broken();
         let mut crash_flush_err: Option<String> = None;
-        if let Ok(mut guard) = self.state.lock() {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !broken {
             match lock_stores(&guard.jail) {
                 Ok(_lock) => {
                     crash_flush_err = guard.reap_all_exited();
@@ -10499,9 +11042,9 @@ impl HostedServer {
                     }
                 }
             }
-            guard.reap_all_services();
         }
-        let socks = [&self.nerve_sock, &self.mcp_sock, &self.operator_sock];
+        guard.reap_all_services();
+        drop(guard);
         let mut remove_err = None;
         for sock in socks {
             if fs::symlink_metadata(sock).is_ok_and(|meta| meta.file_type().is_socket())
@@ -10526,6 +11069,142 @@ impl HostedServer {
     }
 }
 
+impl Drop for HostedServer {
+    fn drop(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort teardown when HostedServer is dropped without calling shutdown()"
+        )]
+        let _ = self.teardown();
+    }
+}
+
+/// How long an in-flight reply write may flush once `stop` is set before aborting
+/// a client that is not reading.
+const STOP_FLUSH_GRACE: Duration = Duration::from_millis(200);
+
+/// Write a reply frame to a client Unix stream in `turn::LOOK_EVERY` timeout chunks.
+/// While running, normal slow clients get the full `limit` (30 s); once `stop` is
+/// set, healthy readers still flush within `STOP_FLUSH_GRACE` while a non-reading
+/// client cannot stall `HostedServer::shutdown()`.
+fn write_reply_bounded(
+    stream: &mut UnixStream,
+    bytes: &[u8],
+    stop: &AtomicBool,
+    limit: Duration,
+) -> std::io::Result<()> {
+    stream.set_write_timeout(Some(turn::LOOK_EVERY))?;
+    let overall = Instant::now() + limit;
+    let mut stop_deadline: Option<Instant> = None;
+    let check_limits = |stop_deadline: &mut Option<Instant>| -> std::io::Result<()> {
+        let now = Instant::now();
+        if now >= overall {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out writing reply to client",
+            ));
+        }
+        if stop.load(Ordering::SeqCst) {
+            let grace = *stop_deadline.get_or_insert_with(|| now + STOP_FLUSH_GRACE);
+            if now >= grace {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "server stopped while client was not reading reply",
+                ));
+            }
+        }
+        Ok(())
+    };
+    // Bound each write(2) call to a small chunk so Linux `unix_stream_sendmsg`
+    // returns to userspace between chunks instead of looping internally while a
+    // trickle-reading client drains bytes faster than `SO_SNDTIMEO`.
+    const WRITE_CHUNK_BYTES: usize = 8_192;
+    let mut written = 0;
+    while written < bytes.len() {
+        check_limits(&mut stop_deadline)?;
+        let end = (written + WRITE_CHUNK_BYTES).min(bytes.len());
+        match stream.write(&bytes[written..end]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write reply to client",
+                ));
+            }
+            Ok(n) => {
+                written += n;
+                if written < bytes.len() {
+                    check_limits(&mut stop_deadline)?;
+                }
+            }
+            Err(e) if turn::is_pause(&e) => {
+                check_limits(&mut stop_deadline)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Peek non-blocking for an already-buffered JSON request line on `stream`.
+pub(super) fn peek_buffered_json(stream: &mut UnixStream) -> Option<JsonValue> {
+    if stream.set_nonblocking(true).is_err() {
+        return None;
+    }
+    let mut buf = [0u8; 4096];
+    let n = match stream.read(&mut buf) {
+        Ok(n) if n > 0 => n,
+        _ => return None,
+    };
+    let end = buf[..n].iter().position(|&b| b == b'\n').unwrap_or(n);
+    let line = std::str::from_utf8(&buf[..end]).ok()?.trim();
+    if line.is_empty() {
+        None
+    } else {
+        parse_json(line).ok()
+    }
+}
+
+fn reject_busy_nerve(mut stream: UnixStream, stop: &AtomicBool) {
+    let req_id = peek_buffered_json(&mut stream)
+        .and_then(|req| {
+            req.get("request_id")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| "busy".to_owned());
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
+    let reply = HostedState::err_envelope(
+        &req_id,
+        MediationPosture::ObserveOnly,
+        "fos",
+        "WORKSPACE_BUSY",
+        "too many open connections; nothing was done. Retry shortly",
+        JsonValue::Null,
+    );
+    let mut wire = reply::to_wire(&reply);
+    wire.push('\n');
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort bounded busy refusal; client may have closed already"
+    )]
+    let _ = write_reply_bounded(
+        &mut stream,
+        wire.as_bytes(),
+        stop,
+        Duration::from_millis(100),
+    );
+}
+
+fn listener_wake(listener: &UnixListener) -> Result<UnixStream, PlaneError> {
+    let dup = listener
+        .try_clone()
+        .map_err(|e| PlaneError::Io(format!("clone listener for shutdown wake: {e}")))?;
+    Ok(UnixStream::from(OwnedFd::from(dup)))
+}
+
 fn spawn_listener(
     listener: UnixListener,
     operator: bool,
@@ -10533,28 +11212,112 @@ fn spawn_listener(
     lines: Arc<turn::Lines>,
     stop: Arc<AtomicBool>,
     handled: Arc<AtomicU64>,
+    #[cfg(test)] rounds: Arc<AtomicU64>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         thread::scope(|scope| {
             let mut live: Vec<thread::ScopedJoinHandle<'_, ()>> = Vec::new();
-            for incoming in listener.incoming() {
-                turn::wait_for_room(&mut live, |worker| worker.is_finished(), &stop);
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(stream) = incoming else {
-                    continue;
-                };
-                let (state, lines, handled, stop) = (&state, &lines, &handled, &stop);
-                let worker = thread::Builder::new().spawn_scoped(scope, move || {
-                    serve_nerve_connection(stream, operator, state, lines, handled, stop);
-                });
-                if let Ok(worker) = worker {
-                    live.push(worker);
+            let mut idle = Duration::from_micros(200);
+            while !stop.load(Ordering::SeqCst) {
+                #[cfg(test)]
+                rounds.fetch_add(1, Ordering::SeqCst);
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        idle = Duration::from_micros(200);
+                        live.retain(|worker| !worker.is_finished());
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let Some(slot) = lines.try_acquire_connection(operator) else {
+                            reject_busy_nerve(stream, &stop);
+                            continue;
+                        };
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
+                        let (state, lines, handled, stop) = (&state, &lines, &handled, &stop);
+                        let worker = thread::Builder::new().spawn_scoped(scope, move || {
+                            let _slot = slot;
+                            serve_nerve_connection(stream, operator, state, lines, handled, stop);
+                        });
+                        if let Ok(worker) = worker {
+                            live.push(worker);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        live.retain(|worker| !worker.is_finished());
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(idle);
+                        idle = (idle * 2).min(turn::LOOK_EVERY);
+                    }
+                    Err(_) => {
+                        live.retain(|worker| !worker.is_finished());
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(turn::LOOK_EVERY);
+                    }
                 }
             }
         });
     })
+}
+
+/// Build the bounded fallback envelope when a reply exceeds `MAX_REPLY_FRAME_BYTES`.
+/// When a mutating call committed (`ok: true`, not `dry_run`, `effect != R0`), report
+/// `wrote: "complete"`, `op_id`, and `fos op status` instead of claiming `"none"`.
+pub(super) fn oversized_reply_fallback(
+    reply: &JsonValue,
+    principal: Option<&str>,
+    op_id: Option<&str>,
+    method: Option<Method>,
+    dry_run: bool,
+    surface: &str,
+) -> JsonValue {
+    let orig_meta = reply.get("meta");
+    let req_id = orig_meta
+        .and_then(|m| m.get("request_id"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("oversized");
+    let posture = orig_meta
+        .and_then(|m| m.get("posture"))
+        .and_then(JsonValue::as_str)
+        .map_or(MediationPosture::ObserveOnly, |p| {
+            if p == "COOPERATIVE_GATE" {
+                MediationPosture::CooperativeGate
+            } else {
+                MediationPosture::ObserveOnly
+            }
+        });
+    let mut meta = HostedState::meta_json(req_id, posture, surface);
+    if let (JsonValue::Object(dst), Some(JsonValue::Object(src))) = (&mut meta, orig_meta) {
+        for key in ["anchor", "idempotency"] {
+            if let Some(val) = src.get(key) {
+                dst.insert(key.to_string(), val.clone());
+            }
+        }
+    }
+    let committed = reply.get("ok") == Some(&JsonValue::Bool(true))
+        && !dry_run
+        && reply.get("data").and_then(|d| d.get("dry_run")) != Some(&JsonValue::Bool(true))
+        && method.is_some_and(|m| m.contract().effect != crate::methods::Effect::R0);
+    if committed && let (Some(principal), Some(op_id)) = (principal, op_id) {
+        let op_ref = orig_meta
+            .and_then(|m| m.get("idempotency"))
+            .and_then(|i| i.get("key"))
+            .and_then(JsonValue::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| reply::operation_ref(principal, op_id));
+        return reply::committed_too_large(meta, principal, op_id, &op_ref);
+    }
+    reply::refusal(
+        meta,
+        "RESPONSE_TOO_LARGE",
+        "reply exceeded MAX_REPLY_FRAME_BYTES",
+        JsonValue::Null,
+    )
 }
 
 fn serve_nerve_connection(
@@ -10608,7 +11371,25 @@ fn serve_nerve_connection(
         return;
     }
     let peer = Peer::of(&stream);
-    let answered = HostedState::fos_frame(trimmed).and_then(|request| {
+    let parsed_req = HostedState::fos_frame(trimmed);
+    let req_ctx = parsed_req.as_ref().ok().map(|req| {
+        let principal = req
+            .get("principal")
+            .and_then(JsonValue::as_str)
+            .map(String::from);
+        let op_id = req
+            .get("op_id")
+            .and_then(JsonValue::as_str)
+            .map(String::from);
+        let method = req
+            .get("method")
+            .and_then(JsonValue::as_str)
+            .and_then(Method::named);
+        let dry_run =
+            req.get("args").and_then(|a| a.get("dry_run")) == Some(&JsonValue::Bool(true));
+        (principal, op_id, method, dry_run)
+    });
+    let answered = parsed_req.and_then(|request| {
         let refused = |e: &WorkflowError| HostedState::refused_early("fos", &request, e);
         let limit = turn::limit_of(request.get("deadline_ms")).map_err(|e| refused(&e))?;
         let gone = || turn::is_gone(&stream);
@@ -10629,19 +11410,12 @@ fn serve_nerve_connection(
         let mut wire = reply::to_wire(&reply);
         wire.push('\n');
         if wire.len() > MAX_REPLY_FRAME_BYTES {
-            let req_id = reply
-                .get("meta")
-                .and_then(|m| m.get("request_id"))
-                .and_then(JsonValue::as_str)
-                .unwrap_or("oversized");
-            let fallback = HostedState::err_envelope(
-                req_id,
-                MediationPosture::ObserveOnly,
-                "fos",
-                "RESPONSE_TOO_LARGE",
-                "reply exceeded MAX_REPLY_FRAME_BYTES",
-                JsonValue::Null,
-            );
+            let (principal, op_id, method, dry_run) = match req_ctx.as_ref() {
+                Some((p, o, m, d)) => (p.as_deref(), o.as_deref(), *m, *d),
+                None => (None, None, None, false),
+            };
+            let fallback =
+                oversized_reply_fallback(&reply, principal, op_id, method, dry_run, "fos");
             wire = reply::to_wire(&fallback);
             wire.push('\n');
         }
@@ -10649,7 +11423,7 @@ fn serve_nerve_connection(
             clippy::let_underscore_must_use,
             reason = "a client that is gone can ask later what became of its request"
         )]
-        let _ = stream.write_all(wire.as_bytes());
+        let _ = write_reply_bounded(&mut stream, wire.as_bytes(), stop, Duration::from_secs(30));
     }
     // DropConnection simply drops `stream` (the sole FD) for immediate peer EOF!
 }
@@ -10718,16 +11492,9 @@ fn with_open_input<T>(child: &mut Child, end: impl FnOnce(&mut Child) -> T) -> T
     ended
 }
 
-/// Stop a child and wait for its end.
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "only a child that has ended already cannot be stopped"
-)]
+/// Stop a child and wait for its end within a bound.
 fn end_child(child: &mut Child) -> Option<ExitStatus> {
-    with_open_input(child, |child| {
-        let _ = child.kill();
-        child.wait().ok()
-    })
+    HostedState::kill_and_wait_bounded(child, HostedState::WORKER_REAP_LIMIT).ok()
 }
 
 /// Wake the listener of this socket, which then sees that it has to stop, and
@@ -11809,9 +12576,29 @@ mod lease_tests {
         ) -> JsonValue {
             self.ops += 1;
             let op_id = format!("{}-{}", who.principal, self.ops);
+            self.call_as_op(who, &op_id, method, args)
+        }
+
+        pub(super) fn call_op(
+            &mut self,
+            who: &str,
+            op_id: &str,
+            method: &str,
+            args: Vec<(&str, JsonValue)>,
+        ) -> JsonValue {
+            self.call_as_op(&Caller::local(who), op_id, method, &JsonValue::obj(args))
+        }
+
+        pub(super) fn call_as_op(
+            &mut self,
+            who: &Caller,
+            op_id: &str,
+            method: &str,
+            args: &JsonValue,
+        ) -> JsonValue {
             let known = self.state.witness.records().len();
             let (state, args) = (&mut self.state, as_sent(method, args.clone()));
-            match state.dispatch_method("fos", "r", who, true, &op_id, method, &args) {
+            match state.dispatch_method("fos", "r", who, true, op_id, method, &args) {
                 DispatchOutcome::Reply(reply) => {
                     self.judge(method, &reply, known);
                     reply
@@ -15358,7 +16145,7 @@ mod recorded_tests {
             }
         }
         assert!(previewed.contains(&"workspace.edit"));
-        assert_eq!((previewed.len(), refused_count), (25, 65), "{previewed:?}");
+        assert_eq!((previewed.len(), refused_count), (23, 67), "{previewed:?}");
 
         // Non-boolean `dry_run` fails closed with INVALID_ARGUMENT (exit 2, wrote: none).
         let bad_type = plane.call(
@@ -16830,7 +17617,7 @@ mod recorded_tests {
                     ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
                     ("secret_digest", JsonValue::str_val(&legacy_digest)),
                     ("channel", JsonValue::str_val("agent")),
-                    ("expires_ms", JsonValue::Int(legacy_expires as i64)),
+                    ("expires_ms", JsonValue::from(legacy_expires)),
                 ]),
             )
             .expect("append legacy session record");
@@ -16849,6 +17636,1334 @@ mod recorded_tests {
                 .is_ok(),
             "legacy session without issued_at_ms must not invent a start time from expires_ms"
         );
+        plane.remove();
+    }
+
+    /// `orders/lane1-sixth.md` Part 1: repeating an identical request under the same
+    /// caller `op_id` for `config.views` (with `zone`), `anchor.capture`, `audit.record`,
+    /// `exposure.reserve` and `exposure.cancel` must replay the stored receipt without
+    /// appending new log records, mutating budget, or refusing a repeat after the first
+    /// succeeded — both live and after a restart — and changed arguments must fail with
+    /// `IDEMPOTENCY_CONFLICT`.
+    #[test]
+    fn lane1_sixth_p1_five_unkeyed_methods_must_not_run_twice() {
+        let mut plane = Plane::new("sixth-p1-repeat");
+        fs::create_dir_all(plane.ws.join("zones/z1")).unwrap();
+        fs::create_dir_all(plane.ws.join("zones/z2")).unwrap();
+        data(&plane.call(
+            "op",
+            "exposure.reserve",
+            vec![
+                ("res_id", text("e-cancel")),
+                ("max_exposure", JsonValue::Int(10)),
+            ],
+        ));
+        data(&plane.call(
+            "op",
+            "exposure.reserve",
+            vec![
+                ("res_id", text("e-other")),
+                ("max_exposure", JsonValue::Int(10)),
+            ],
+        ));
+
+        let mut failures: Vec<String> = Vec::new();
+        let mut check_repeat =
+            |plane: &mut Plane,
+             who: &str,
+             op_id: &str,
+             method: &str,
+             args: Args,
+             changed: Args,
+             reconcile_after_first: Option<&str>| {
+                let first = plane.call_op(who, op_id, method, args.clone());
+                assert_eq!(code(&first), "ok", "{method} first call: {first:?}");
+                let first_data = first.get("data").unwrap().clone();
+                let logs_1 = plane.state.log_ends();
+                let avail_1 = plane.state.recorded.budget.available();
+
+                // Live identical repeat under same op_id.
+                let second_live = plane.call_op(who, op_id, method, args.clone());
+                let logs_live = plane.state.log_ends();
+                let avail_live = plane.state.recorded.budget.available();
+                if code(&second_live) != "ok" {
+                    failures.push(format!(
+                        "{method} live repeat refused with {} although first succeeded",
+                        code(&second_live)
+                    ));
+                } else {
+                    let d = second_live.get("data").unwrap();
+                    if logs_live != logs_1 {
+                        failures.push(format!(
+                            "{method} live repeat appended log records: {logs_1:?} -> {logs_live:?}"
+                        ));
+                    }
+                    if avail_live != avail_1 {
+                        failures.push(format!(
+                        "{method} live repeat changed available budget: {avail_1} -> {avail_live}"
+                    ));
+                    }
+                    if d.get("replayed") != Some(&JsonValue::Bool(true))
+                        || d.get("request_compared") != Some(&JsonValue::Bool(true))
+                        || d.get("receipt") != Some(&first_data)
+                    {
+                        failures.push(format!(
+                        "{method} live repeat did not replay stored receipt: replayed={:?} compared={:?}",
+                        d.get("replayed"),
+                        d.get("request_compared")
+                    ));
+                    }
+                }
+
+                if let Some(res_id) = reconcile_after_first {
+                    data(&plane.call(
+                        who,
+                        "exposure.reconcile",
+                        vec![
+                            ("res_id", text(res_id)),
+                            ("actual_usage", JsonValue::Int(1)),
+                        ],
+                    ));
+                    let logs_pre = plane.state.log_ends();
+                    let after_reconcile = plane.call_op(who, op_id, method, args.clone());
+                    let logs_post = plane.state.log_ends();
+                    if code(&after_reconcile) != "ok" {
+                        failures.push(format!(
+                        "{method} live repeat after reconcile refused with {} although first succeeded",
+                        code(&after_reconcile)
+                    ));
+                    } else if logs_post != logs_pre {
+                        failures.push(format!(
+                        "{method} live repeat after reconcile wrote logs: {logs_pre:?} -> {logs_post:?}"
+                    ));
+                    }
+                }
+
+                // Restart and repeat identical request under same op_id.
+                plane.restart();
+                let logs_pre_restart = plane.state.log_ends();
+                let avail_pre_restart = plane.state.recorded.budget.available();
+                let second_restart = plane.call_op(who, op_id, method, args.clone());
+                let logs_post_restart = plane.state.log_ends();
+                let avail_post_restart = plane.state.recorded.budget.available();
+                if code(&second_restart) != "ok" {
+                    failures.push(format!(
+                        "{method} post-restart repeat refused with {} although first succeeded",
+                        code(&second_restart)
+                    ));
+                } else {
+                    let d = second_restart.get("data").unwrap();
+                    if logs_post_restart != logs_pre_restart {
+                        failures.push(format!(
+                        "{method} post-restart repeat appended log records: {logs_pre_restart:?} -> {logs_post_restart:?}"
+                    ));
+                    }
+                    if avail_post_restart != avail_pre_restart {
+                        failures.push(format!(
+                        "{method} post-restart repeat changed budget: {avail_pre_restart} -> {avail_post_restart}"
+                    ));
+                    }
+                    if d.get("replayed") != Some(&JsonValue::Bool(true))
+                        || d.get("request_compared") != Some(&JsonValue::Bool(true))
+                        || d.get("receipt") != Some(&first_data)
+                    {
+                        failures.push(format!(
+                        "{method} post-restart repeat did not replay stored receipt: replayed={:?} compared={:?}",
+                        d.get("replayed"),
+                        d.get("request_compared")
+                    ));
+                    }
+                }
+
+                // Changed arguments under the same op_id must be refused with IDEMPOTENCY_CONFLICT.
+                let logs_pre_conflict = plane.state.log_ends();
+                let conflict = plane.call_op(who, op_id, method, changed);
+                let logs_post_conflict = plane.state.log_ends();
+                if code(&conflict) != "IDEMPOTENCY_CONFLICT"
+                    || logs_post_conflict != logs_pre_conflict
+                {
+                    failures.push(format!(
+                    "{method} changed args under same op_id gave {} (logs {logs_pre_conflict:?} -> {logs_post_conflict:?}), expected IDEMPOTENCY_CONFLICT",
+                    code(&conflict)
+                ));
+                }
+            };
+        check_repeat(
+            &mut plane,
+            "op",
+            "op-cfg-views-1",
+            "config.views",
+            vec![("zone", text("z1"))],
+            vec![("zone", text("z2"))],
+            None,
+        );
+        check_repeat(
+            &mut plane,
+            "op",
+            "op-anchor-cap-1",
+            "anchor.capture",
+            vec![("anchor_id", text("a1")), ("table", text("leases"))],
+            vec![("anchor_id", text("a2")), ("table", text("leases"))],
+            None,
+        );
+        check_repeat(
+            &mut plane,
+            "ann",
+            "op-audit-rec-1",
+            "audit.record",
+            vec![
+                ("handle_id", text("h1")),
+                ("subtree", text("/tmp/s")),
+                ("kind", text("read_subtree")),
+                ("sink", text("s1")),
+            ],
+            vec![
+                ("handle_id", text("h2")),
+                ("subtree", text("/tmp/s")),
+                ("kind", text("read_subtree")),
+                ("sink", text("s1")),
+            ],
+            None,
+        );
+        check_repeat(
+            &mut plane,
+            "op",
+            "op-exp-res-1",
+            "exposure.reserve",
+            vec![
+                ("res_id", text("e-new")),
+                ("max_exposure", JsonValue::Int(20)),
+            ],
+            vec![
+                ("res_id", text("e-new")),
+                ("max_exposure", JsonValue::Int(25)),
+            ],
+            None,
+        );
+        check_repeat(
+            &mut plane,
+            "op",
+            "op-exp-can-1",
+            "exposure.cancel",
+            vec![("res_id", text("e-cancel"))],
+            vec![("res_id", text("e-other"))],
+            Some("e-cancel"),
+        );
+
+        plane.remove();
+        assert!(
+            failures.is_empty(),
+            "repeated requests broke idempotency:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// `orders/lane1-sixth.md` Part 1: run every method in `CONTRACTS` through the
+    /// dispatcher, observe empirically which methods advance any of the three logs,
+    /// and assert every log writer either declares `idempotency key` or stands in a
+    /// short justified list (with no stale entries).
+    #[test]
+    fn lane1_sixth_p1_every_log_writer_in_table_has_key_or_reason() {
+        /// Methods that write to one of the three logs without `idempotency key`, each
+        /// with the reason why a request digest / receipt replay does not apply.
+        const EXEMPT_UNKEYED_WRITERS: &[(&str, &str)] = &[
+            (
+                "config.trial.eval",
+                "guarded by OP_ID_CONFLICT; consumes active trial once",
+            ),
+            (
+                "config.trial.start",
+                "CAS on expected_head and unique trial_id once per profile",
+            ),
+            (
+                "crash.unlock-vault",
+                "takes SecretText (no request digest in log, fos-zckc7.18)",
+            ),
+            (
+                "identity.auth",
+                "mints a fresh session event per authentication",
+            ),
+            (
+                "identity.delegate",
+                "new_key_id is unique; repeat refuses without duplicating key",
+            ),
+            (
+                "identity.enroll",
+                "enrollment_id is single-use; repeat refuses ENROLLMENT_ALREADY_CONSUMED",
+            ),
+            (
+                "identity.password-login",
+                "Authority::Never and takes SecretText; only records refusal",
+            ),
+            (
+                "identity.revoke",
+                "revoking a key is naturally idempotent by key_id",
+            ),
+            (
+                "secret.add",
+                "takes SecretText (no request digest in log, fos-zckc7.18)",
+            ),
+            (
+                "secret.export-raw",
+                "Authority::Never; only records refusal",
+            ),
+            (
+                "secret.issue-ref",
+                "ref_id is unique per issued credential reference",
+            ),
+            (
+                "secret.rotate",
+                "takes SecretText and CAS on expected_version",
+            ),
+            (
+                "secret.sign",
+                "log keeps no signature to replay; each call consumes one use",
+            ),
+            (
+                "secret.unlock",
+                "takes SecretText (no request digest in log, fos-zckc7.18)",
+            ),
+            (
+                "session.end",
+                "guarded by OP_ID_CONFLICT; ending an ended session is NotFound",
+            ),
+            (
+                "session.register",
+                "takes session secret beside arguments; guarded by OP_ID_CONFLICT",
+            ),
+            (
+                "workspace.epoch.advance",
+                "monotonic epoch CAS; repeat with same epoch refuses stale",
+            ),
+            (
+                "workspace.idem.compact",
+                "naturally idempotent through compact_through_seq",
+            ),
+            (
+                "workspace.lease.acquire",
+                "naturally reentrant for caller's own path",
+            ),
+            (
+                "workspace.lease.release",
+                "releasing a released lease is NotFound",
+            ),
+            (
+                "workspace.lease.renew",
+                "naturally idempotent extension of caller's own lease",
+            ),
+        ];
+
+        let mut plane = Plane::new("sixth-p1-table");
+        with_shut_vault(&mut plane);
+        fs::write(plane.ws.join("a"), "one").unwrap();
+
+        // Deterministic 1-file USTAR tar layer for `oci.import`.
+        let mut tar = vec![0u8; 2048];
+        tar[0..9].copy_from_slice(b"hello.txt");
+        tar[100..108].copy_from_slice(b"0000644\0");
+        tar[108..116].copy_from_slice(b"0000000\0");
+        tar[116..124].copy_from_slice(b"0000000\0");
+        tar[124..136].copy_from_slice(b"00000000002\0");
+        tar[136..148].copy_from_slice(b"00000000000\0");
+        tar[148..156].copy_from_slice(b"007601\0 ");
+        tar[156] = b'0';
+        tar[257..263].copy_from_slice(b"ustar\0");
+        tar[263..265].copy_from_slice(b"00");
+        tar[512..514].copy_from_slice(b"hi");
+        fs::write(plane.ws.join("layer.tar"), &tar).unwrap();
+        const LAYER_SHA: &str = "1e600f3d3e3db420446e699611bc8d8f09e33ea96c34468aa675e7b66a37b4f8";
+        let dummy_hash = format!("blake3:{}", "a".repeat(64));
+
+        // Minimal mock worker so every `service.*` method executes its real path.
+        let mock_dir = plane.root.with_extension("mockw");
+        fs::create_dir(&mock_dir).unwrap();
+        let mock_worker = mock_dir.join("worker.py");
+        fs::write(
+            &mock_worker,
+            r#"#!/usr/bin/env python3
+import json, os, socket, sys
+args = sys.argv[1:]
+name = args[args.index("--name") + 1]
+sock_path = args[args.index("--sock") + 1]
+region = int(args[args.index("--region") + 1])
+gen = int(args[args.index("--gen") + 1])
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(4)
+print(json.dumps({"ready": True, "service": name, "pid": os.getpid(), "region": region, "gen": gen, "sock": sock_path}), flush=True)
+while True:
+    conn, _ = srv.accept()
+    raw = conn.recv(4096).decode()
+    op = json.loads(raw).get("op") if raw.strip() else ""
+    if op == "shutdown":
+        conn.sendall((json.dumps({"ok": True, "stopping": True, "pid": os.getpid()}) + "\n").encode())
+        conn.close()
+        break
+    conn.sendall((json.dumps({"ok": True, "service": name, "pid": os.getpid(), "region": region, "gen": gen, "token_digest": "ok"}) + "\n").encode())
+    conn.close()
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mock_worker, fs::Permissions::from_mode(0o755)).unwrap();
+        plane.state.faults.service_worker_bin = Some(mock_worker);
+        plane.state.faults.service_worker_limit = Some(Duration::from_secs(10));
+
+        let seen = RefCell::new(BTreeSet::<&'static str>::new());
+        let writers = RefCell::new(BTreeSet::<&'static str>::new());
+
+        let run_as = |plane: &mut Plane,
+                      caller: &Caller,
+                      method: &'static str,
+                      args: JsonValue,
+                      expect_code: &str|
+         -> JsonValue {
+            let before = plane.state.log_ends();
+            let reply = plane.call_as(caller, method, &args);
+            let after = plane.state.log_ends();
+            assert_eq!(code(&reply), expect_code, "{method}: {reply:?}");
+            seen.borrow_mut().insert(method);
+            if after != before {
+                writers.borrow_mut().insert(method);
+            }
+            reply
+        };
+        let run = |plane: &mut Plane,
+                   who: &str,
+                   method: &'static str,
+                   args: Args,
+                   expect_code: &str|
+         -> JsonValue {
+            run_as(
+                plane,
+                &Caller::local(who),
+                method,
+                JsonValue::obj(args),
+                expect_code,
+            )
+        };
+
+        // 1. Sessions
+        let ann_intro = Caller {
+            operator: false,
+            introduces: Some(("d-ann".into(), None)),
+            ..Caller::local("ann")
+        };
+        let reg = run_as(
+            &mut plane,
+            &ann_intro,
+            "session.register",
+            JsonValue::obj(vec![("alias", text("ann"))]),
+            "ok",
+        );
+        let ann_session = Caller {
+            session: Some(
+                reg.get("data")
+                    .and_then(|d| d.get("session_id"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+                    .to_string(),
+            ),
+            introduces: None,
+            ..ann_intro
+        };
+        let gus_caller = introduce(&mut plane, "gus", "d-gus");
+        run_as(
+            &mut plane,
+            &gus_caller,
+            "session.end",
+            JsonValue::obj(vec![]),
+            "ok",
+        );
+        run_as(
+            &mut plane,
+            &ann_session,
+            "session.replay",
+            JsonValue::obj(vec![("name", text("ann"))]),
+            "ok",
+        );
+
+        // 2. Depot, lease, mail, op, OCI
+        run(
+            &mut plane,
+            "ann",
+            "depot.publish",
+            words(&[("domain", "d"), ("root_name", "r"), ("content", "c")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "lease.acquire",
+            words(&[("path", "x")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "mail.send",
+            words(&[
+                ("recipient", "bob"),
+                ("idempotency_key", "m1"),
+                ("subject", "s"),
+                ("body", "b"),
+            ]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "op.reconcile",
+            words(&[("op_id", "ann-1")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "oci.import",
+            vec![
+                ("image", text("i:1")),
+                ("domain", text("d")),
+                (
+                    "layers",
+                    JsonValue::Array(vec![JsonValue::obj(vec![
+                        ("path", text("layer.tar")),
+                        ("sha256", text(LAYER_SHA)),
+                    ])]),
+                ),
+            ],
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "oci.list",
+            words(&[("domain", "d")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "oci.materialize",
+            words(&[("image", "i:1"), ("domain", "d"), ("zone", "zone-0")]),
+            "ok",
+        );
+
+        // 3. Supervised services
+        run(&mut plane, "op", "service.list", vec![], "ok");
+        run(
+            &mut plane,
+            "op",
+            "service.start",
+            words(&[("name", "example")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "service.status",
+            words(&[("name", "example")]),
+            "ok",
+        );
+        let tok_reply = run(
+            &mut plane,
+            "op",
+            "service.token",
+            words(&[("name", "example")]),
+            "ok",
+        );
+        let svc_token = tok_reply
+            .get("data")
+            .and_then(|d| d.get("token"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+        run(
+            &mut plane,
+            "op",
+            "service.check-auth",
+            vec![("name", text("example")), ("token", text(&svc_token))],
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "service.ping",
+            words(&[("name", "example")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "service.restart",
+            words(&[("name", "example")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "service.stop",
+            words(&[("name", "example")]),
+            "ok",
+        );
+        data(&plane.call("op", "service.start", words(&[("name", "example")])));
+        run(
+            &mut plane,
+            "op",
+            "service.fault",
+            words(&[("name", "example")]),
+            "ok",
+        );
+
+        // 4. Crashes
+        let crashes = run(&mut plane, "op", "crash.list", vec![], "ok");
+        let crash_id = crashes
+            .get("data")
+            .and_then(|d| d.get("crashes"))
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("crash_id"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+        let vault_key = "k".repeat(64);
+        run(
+            &mut plane,
+            "op",
+            "crash.unlock-vault",
+            vec![("vault_key", text(&vault_key))],
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "crash.view",
+            vec![
+                ("crash_id", text(&crash_id)),
+                ("clearance", text("operator")),
+            ],
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "crash.seal-core",
+            vec![
+                ("crash_id", text(&crash_id)),
+                ("vault_key", text(&vault_key)),
+            ],
+            "ok",
+        );
+        let harvested = run(
+            &mut plane,
+            "op",
+            "crash.harvest",
+            vec![
+                ("active_slot", text("slot-b")),
+                ("replay_last", JsonValue::Bool(true)),
+            ],
+            "ok",
+        );
+        let kept_crash = harvested
+            .get("data")
+            .and_then(|d| d.get("crash_id"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+        run(
+            &mut plane,
+            "op",
+            "crash.open-harvest",
+            vec![
+                ("crash_id", text(&kept_crash)),
+                ("clearance", text("private_secret")),
+                ("key", text(&vault_key)),
+            ],
+            "ok",
+        );
+
+        // 5. Secrets
+        run(
+            &mut plane,
+            "op",
+            "secret.unlock",
+            words(&[("passphrase", "words")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "secret.add",
+            words(&[("secret_id", "s1"), ("value", "value-long-enough-one-1234")]),
+            "ok",
+        );
+        run(&mut plane, "op", "secret.list", vec![], "ok");
+        run(
+            &mut plane,
+            "op",
+            "secret.issue-ref",
+            vec![
+                ("ref_id", text("r1")),
+                ("client_id", text("ann")),
+                ("secret_id", text("s1")),
+                ("allowed_destination", text("https://api.example")),
+                ("adapter", text("hmac")),
+                ("ops", JsonValue::Array(vec![text("sign_request")])),
+            ],
+            "ok",
+        );
+        run_as(
+            &mut plane,
+            &ann_session,
+            "secret.sign",
+            JsonValue::obj(vec![
+                ("ref_id", text("r1")),
+                ("destination", text("https://api.example")),
+                ("payload_digest", text(&dummy_hash)),
+            ]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "secret.rotate",
+            vec![
+                ("secret_id", text("s1")),
+                ("value", text("value-long-enough-two-5678")),
+                ("expected_version", JsonValue::Int(1)),
+            ],
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "secret.revoke",
+            words(&[("secret_id", "s1")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "secret.export-raw",
+            words(&[("secret_id", "s1")]),
+            "RAW_BYTES_FORBIDDEN_OUTSIDE_CUSTODY",
+        );
+
+        // 6. Plane & config
+        run(&mut plane, "op", "plane.doctor", vec![], "ok");
+        run(&mut plane, "op", "plane.confinement", vec![], "ok");
+        run(
+            &mut plane,
+            "op",
+            "config.get",
+            words(&[("key", HOST)]),
+            "ok",
+        );
+        let commit_args = vec![head(&plane), change(HOST, text("n"))];
+        run(&mut plane, NET, "config.commit", commit_args, "ok");
+        let trial_args = vec![
+            head(&plane),
+            change(HOST, text("m")),
+            ("trial_id", text("t1")),
+            ("deadline_tick", JsonValue::Int(5)),
+        ];
+        run(&mut plane, NET, "config.trial.start", trial_args, "ok");
+        run(
+            &mut plane,
+            NET,
+            "config.trial.eval",
+            vec![
+                ("now_tick", JsonValue::Int(1)),
+                ("health_credited", JsonValue::Bool(true)),
+            ],
+            "ok",
+        );
+        run(
+            &mut plane,
+            NET,
+            "config.rollback",
+            vec![("target_revision", JsonValue::Int(0))],
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "config.views",
+            words(&[("zone", "zone-0")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "config.import-view",
+            words(&[("view", "/etc/hostname"), ("contents", "x")]),
+            "GENERATED_VIEW_READ_ONLY",
+        );
+
+        // 7. Audit & graph
+        run(
+            &mut plane,
+            "ann",
+            "audit.record",
+            words(&[
+                ("handle_id", "h1"),
+                ("subtree", "/"),
+                ("kind", "read_subtree"),
+                ("sink", "s"),
+            ]),
+            "ok",
+        );
+        run(&mut plane, "op", "audit.checkpoint", vec![], "ok");
+        run(
+            &mut plane,
+            "op",
+            "audit.cert.use",
+            words(&[("root_principal", "ann")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "audit.cert.non-use",
+            words(&[("root_principal", "ann"), ("protected_subtree", "/p")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "graph.add-node",
+            words(&[("id", "n1"), ("scope", "public"), ("label", "l")]),
+            "ok",
+        );
+        data(&plane.call(
+            "op",
+            "graph.add-node",
+            words(&[("id", "n2"), ("scope", "public"), ("label", "l")]),
+        ));
+        run(
+            &mut plane,
+            "op",
+            "graph.add-edge",
+            words(&[
+                ("from", "n1"),
+                ("to", "n2"),
+                ("kind", "delegates"),
+                ("scope", "public"),
+            ]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "graph.query",
+            vec![
+                ("root", text("n1")),
+                ("scopes", JsonValue::Array(vec![text("public")])),
+            ],
+            "ok",
+        );
+
+        // 8. Identity
+        run(&mut plane, "op", "identity.enroll", words(&PEOPLE), "ok");
+        run(
+            &mut plane,
+            "op",
+            "identity.auth",
+            words(&[("key_id", "l"), ("transport", "local-console")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "identity.may-approve",
+            words(&[("key_id", "a")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "identity.delegate",
+            words(&[
+                ("delegator_key_id", "l"),
+                ("new_key_id", "k2"),
+                ("agent_principal", "ann"),
+                ("pubkey_fp", "f5"),
+            ]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "identity.bind-agent",
+            vec![
+                ("delegated_key_id", text("k2")),
+                ("manifest_digest", text(&dummy_hash)),
+                ("declared_model", text("m")),
+                ("broker_model", text("m")),
+            ],
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "identity.revoke",
+            words(&[("key_id", "k2")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "identity.password-login",
+            words(&[("username", "u"), ("password", "p")]),
+            "REMOTE_PASSWORD_AUTH_FORBIDDEN",
+        );
+
+        // 9. Anchors, exposure, capsule
+        run(
+            &mut plane,
+            "op",
+            "anchor.capture",
+            words(&[("anchor_id", "a1"), ("table", "leases")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "anchor.as-of",
+            vec![("cut_seq", JsonValue::Int(1)), ("table", text("leases"))],
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "anchor.verify",
+            words(&[("anchor_id", "a1")]),
+            "ok",
+        );
+        run(&mut plane, "op", "anchor.export-verify", vec![], "ok");
+        run(&mut plane, "op", "exposure.status", vec![], "ok");
+        run(
+            &mut plane,
+            "op",
+            "exposure.reserve",
+            vec![("res_id", text("e1")), ("max_exposure", JsonValue::Int(1))],
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "exposure.reconcile",
+            vec![("res_id", text("e1")), ("actual_usage", JsonValue::Int(1))],
+            "ok",
+        );
+        data(&plane.call(
+            "op",
+            "exposure.reserve",
+            vec![("res_id", text("e2")), ("max_exposure", JsonValue::Int(1))],
+        ));
+        run(
+            &mut plane,
+            "op",
+            "exposure.cancel",
+            words(&[("res_id", "e2")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "op",
+            "capsule.assemble",
+            words(&[("clearance", "public")]),
+            "ok",
+        );
+
+        // 10. Workspace, approvals, atlas
+        run(&mut plane, "ann", "workspace.situation", vec![], "ok");
+        run(
+            &mut plane,
+            "ann",
+            "workspace.atlas",
+            words(&[("agent", "ann")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "workspace.budget.carve",
+            vec![("agent", text("ann")), ("amount", JsonValue::Int(90))],
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "workspace.lease.acquire",
+            vec![
+                ("path", text("a")),
+                ("reason", text("r")),
+                ("ttl_ms", JsonValue::Int(600_000)),
+            ],
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "workspace.lease.renew",
+            vec![
+                ("path", text("a")),
+                ("reason", text("r")),
+                ("ttl_ms", JsonValue::Int(900_000)),
+            ],
+            "ok",
+        );
+        run(&mut plane, "ann", "workspace.lease.list", vec![], "ok");
+        run(
+            &mut plane,
+            "ann",
+            "workspace.edit",
+            vec![
+                ("path", text("a")),
+                ("content", text("two")),
+                ("idempotency_key", text("k1")),
+                ("cost", JsonValue::Int(1)),
+            ],
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "workspace.edit.status",
+            words(&[("idempotency_key", "k1")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "workspace.undo",
+            words(&[("agent", "ann")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "workspace.fork",
+            words(&[("branch", "b1")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "workspace.fork.edit",
+            words(&[("branch", "b1"), ("path", "a"), ("content", "three")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "workspace.compare",
+            vec![("branches", JsonValue::Array(vec![text("b1")]))],
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "workspace.promote",
+            words(&[("branch", "b1")]),
+            "ok",
+        );
+        data(&plane.call("ann", "workspace.fork", words(&[("branch", "b2")])));
+        run(
+            &mut plane,
+            "ann",
+            "workspace.discard",
+            words(&[("branch", "b2")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "workspace.swarm.run",
+            vec![("run_id", text("run1")), ("agents", JsonValue::Int(2))],
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "workspace.swarm.status",
+            words(&[("run_id", "run1")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "workspace.lease.release",
+            words(&[("path", "a")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "workspace.epoch.advance",
+            vec![("epoch", JsonValue::Int(2))],
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "workspace.idem.compact",
+            vec![("compact_through_seq", JsonValue::Int(1))],
+            "ok",
+        );
+
+        let effect_args =
+            JsonValue::obj(vec![head(&plane), change(HOST, text("q"))]).to_canonical_string();
+        let challenge = run(
+            &mut plane,
+            NET,
+            "approval.challenge",
+            vec![
+                ("operation_id", text("o1")),
+                ("effect_method", text("config.commit")),
+                ("effect_args", text(&effect_args)),
+                ("compensation_summary", text("c")),
+                ("presence_nonce", text("n")),
+                ("ttl_ms", JsonValue::Int(3_600_000)),
+            ],
+            "ok",
+        );
+        let challenge_digest = challenge
+            .get("data")
+            .and_then(|d| d.get("canonical_digest"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+        run(&mut plane, "op", "approval.list", vec![], "ok");
+        run(
+            &mut plane,
+            "op",
+            "approval.status",
+            words(&[("operation_id", "o1")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "bob",
+            "approval.vote",
+            vec![
+                ("operation_id", text("o1")),
+                ("signed_challenge_digest", text(&challenge_digest)),
+                ("presented_compensation_summary", text("c")),
+                ("presence_nonce", text("n")),
+                ("approved", JsonValue::Bool(true)),
+            ],
+            "ok",
+        );
+        run(&mut plane, "ann", "atlas.query", vec![], "ok");
+        run(
+            &mut plane,
+            "op",
+            "atlas.rebuild",
+            vec![("through_seq", JsonValue::Int(1))],
+            "ok",
+        );
+
+        plane.remove();
+        fs::remove_dir_all(&mock_dir).unwrap();
+
+        let seen = seen.into_inner();
+        let writers = writers.into_inner();
+        let all_methods: BTreeSet<&str> = CONTRACTS.iter().map(|c| c.name).collect();
+        assert_eq!(
+            seen, all_methods,
+            "every method in CONTRACTS must be exercised"
+        );
+
+        let exempt_map: BTreeMap<&str, &str> = EXEMPT_UNKEYED_WRITERS.iter().copied().collect();
+        let mut unkeyed_unexempt = Vec::new();
+        for &method in &writers {
+            let contract = Method::named(method).unwrap().contract();
+            if !contract.keyed && !exempt_map.contains_key(method) {
+                unkeyed_unexempt.push(method);
+            }
+        }
+        assert!(
+            unkeyed_unexempt.is_empty(),
+            "methods observed writing to a log without `idempotency key` or an exemption: {unkeyed_unexempt:?}"
+        );
+
+        // No dead or keyed entries in the exemption list.
+        for (&method, &reason) in &exempt_map {
+            assert!(!reason.trim().is_empty(), "{method} must state a reason");
+            let contract = Method::named(method).unwrap().contract();
+            assert!(
+                !contract.keyed,
+                "keyed method `{method}` must not be in EXEMPT_UNKEYED_WRITERS"
+            );
+            assert!(
+                writers.contains(method),
+                "exempt method `{method}` did not write to any log when run"
+            );
+        }
+    }
+
+    /// `orders/lane1-sixth.md` Part 2: `u64` values above `i64::MAX` in `bus.rs`
+    /// replies and error evidence (such as `config.rollback` `UnknownRevision` and
+    /// `config.trial.start` `deadline_tick`) must stay positive via `JsonValue::from`,
+    /// never wrap negative via `as i64`.
+    #[test]
+    fn lane1_sixth_p2_wide_u64_numbers_never_turn_negative_in_bus() {
+        let mut plane = Plane::new("sixth-p2-wide");
+        let reply = plane.call(
+            NET,
+            "config.rollback",
+            vec![("target_revision", JsonValue::from(u64::MAX))],
+        );
+        assert_eq!(code(&reply), "UNKNOWN_REVISION", "{reply:?}");
+        let rev = reply
+            .get("error")
+            .and_then(|e| e.get("evidence"))
+            .and_then(|ev| ev.get("revision"));
+        assert_eq!(
+            rev,
+            Some(&JsonValue::Wide(u64::MAX)),
+            "UnknownRevision evidence must preserve u64::MAX, not wrap negative: {reply:?}"
+        );
+
+        let wide_region = i64::MAX as u64 + 42;
+        plane.state.services.insert(
+            "wide-svc".into(),
+            LiveService {
+                name: "wide-svc".into(),
+                started_by: "op".into(),
+                state: "ready".into(),
+                region_id: wide_region,
+                generation: 1,
+                restarts: 0,
+                pid: Some(12345),
+                svc_sock: None,
+                active_token: None,
+                child: None,
+            },
+        );
+        let status = data(&plane.call("op", "service.status", words(&[("name", "wide-svc")])));
+        assert_eq!(
+            status.get("region_id"),
+            Some(&JsonValue::Wide(wide_region)),
+            "service.status region_id must not wrap negative: {status:?}"
+        );
+        plane.remove();
+    }
+
+    /// `orders/lane1-sixth.md` Part 3: `graph.add-node` and `graph.add-edge` must
+    /// report the caller's scope-local `cut_generation`, so mutations in a hidden
+    /// scope leave the answer unchanged.
+    #[test]
+    fn lane1_sixth_p3_graph_mutations_return_scope_local_cut_generation() {
+        let mut plane = Plane::new("sixth-p3-graph");
+        // `HostedState::open_with_workspace` seeds `init.supervisor` in scope `public`.
+        // Adding a node in a fresh scope `alpha` must report `1`, not leak `public`.
+        let n1 = data(&plane.call(
+            "op",
+            "graph.add-node",
+            words(&[("id", "n1"), ("scope", "alpha"), ("label", "one")]),
+        ));
+        let gen1 = n1
+            .get("cut_generation")
+            .and_then(JsonValue::as_u64)
+            .unwrap();
+        assert_eq!(gen1, 1);
+
+        // Mutate a hidden scope three times (two nodes + one edge).
+        data(&plane.call(
+            "op",
+            "graph.add-node",
+            words(&[("id", "h1"), ("scope", "secret"), ("label", "hidden")]),
+        ));
+        data(&plane.call(
+            "op",
+            "graph.add-node",
+            words(&[("id", "h2"), ("scope", "secret"), ("label", "hidden")]),
+        ));
+        data(&plane.call(
+            "op",
+            "graph.add-edge",
+            words(&[
+                ("from", "h1"),
+                ("to", "h2"),
+                ("kind", "delegates"),
+                ("scope", "secret"),
+            ]),
+        ));
+
+        // Next mutation in `alpha` must advance `alpha`'s counter by 1, not reveal `secret`.
+        let n2 = data(&plane.call(
+            "op",
+            "graph.add-node",
+            words(&[("id", "n2"), ("scope", "alpha"), ("label", "two")]),
+        ));
+        assert_eq!(
+            n2.get("cut_generation").and_then(JsonValue::as_u64),
+            Some(gen1 + 1),
+            "graph.add-node leaked hidden-scope mutations: {n2:?}"
+        );
+
+        // Mutate hidden scope again before adding an edge in `alpha`.
+        data(&plane.call(
+            "op",
+            "graph.add-node",
+            words(&[("id", "h3"), ("scope", "secret"), ("label", "hidden")]),
+        ));
+        let e1 = data(&plane.call(
+            "op",
+            "graph.add-edge",
+            words(&[
+                ("from", "n1"),
+                ("to", "n2"),
+                ("kind", "delegates"),
+                ("scope", "alpha"),
+            ]),
+        ));
+        assert_eq!(
+            e1.get("cut_generation").and_then(JsonValue::as_u64),
+            Some(gen1 + 2),
+            "graph.add-edge leaked hidden-scope mutations: {e1:?}"
+        );
+
+        // Duplicate edge in `alpha` leaves `alpha`'s counter unchanged.
+        let dup = data(&plane.call(
+            "op",
+            "graph.add-edge",
+            words(&[
+                ("from", "n1"),
+                ("to", "n2"),
+                ("kind", "delegates"),
+                ("scope", "alpha"),
+            ]),
+        ));
+        assert_eq!(
+            dup.get("cut_generation").and_then(JsonValue::as_u64),
+            Some(gen1 + 2),
+            "duplicate graph.add-edge should keep scope generation unchanged: {dup:?}"
+        );
+        plane.remove();
+    }
+
+    /// `orders/lane1-sixth.md` Part 3: `identity.password-login` is `Authority::Never`,
+    /// so `offered()` / `fos_catalogue_search` does not advertise it, while calling it
+    /// directly still refuses with `REMOTE_PASSWORD_AUTH_FORBIDDEN`.
+    #[test]
+    fn lane1_sixth_p3_password_login_is_not_offered_in_catalogue() {
+        let mut plane = Plane::new("sixth-p3-pw");
+        let offered: Vec<&str> = plane.state.offered().map(|c| c.name).collect();
+        assert!(
+            !offered.contains(&"identity.password-login"),
+            "always-refused identity.password-login must not be offered in catalogue"
+        );
+        let refused = plane.call(
+            "eve",
+            "identity.password-login",
+            words(&[("username", "u")]),
+        );
+        assert_eq!(code(&refused), "REMOTE_PASSWORD_AUTH_FORBIDDEN");
         plane.remove();
     }
 }
@@ -17206,5 +19321,1176 @@ mod supervised_exit_tests {
         assert_eq!(harvested.get("ok").and_then(JsonValue::as_bool), Some(true));
         assert!(server.shutdown().unwrap());
         fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod deadlock_audit_tests {
+    use super::*;
+    use crate::witness::settle_tests::profile;
+
+    fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::yield_now();
+        }
+    }
+
+    /// Finding P1-1a: a client on `nerve.sock` that requests a large reply (> kernel
+    /// Unix socket send buffer, < MAX_REPLY_FRAME_BYTES) and never reads must NOT
+    /// stall `HostedServer::shutdown()` for the 30-second write timeout.
+    #[test]
+    fn p1_shutdown_does_not_stall_on_non_reading_nerve_client() {
+        let (root, _) = profile("p1-nerve-noread");
+        let server = HostedServer::start(ProfileJail::open(&root).unwrap()).unwrap();
+        let fos = FosUnixClient::new(server.nerve_socket().to_owned());
+        fos.introduce("ann").unwrap();
+        let secret = fos.secret_of("ann").unwrap();
+
+        // Populate ~800 KiB of reachable graph nodes (< 1 MiB reply cap, > Linux Unix socket buffer).
+        {
+            let mut st = server.state().lock().unwrap();
+            let pad = "x".repeat(240);
+            for i in 0..1_400 {
+                let node = format!("n-{i:04}-{pad}");
+                st.graph.add_node(&node, "public", "lbl");
+                st.graph
+                    .add_edge("init.supervisor", &node, EdgeKind::Delegates, "public");
+            }
+        }
+
+        let before = server.handled_requests();
+        let mut client = UnixStream::connect(server.nerve_socket()).unwrap();
+        let req = JsonValue::obj(vec![
+            ("request_id", JsonValue::str_val("big-nerve")),
+            ("surface", JsonValue::str_val("fos")),
+            ("principal", JsonValue::str_val("ann")),
+            ("session", JsonValue::str_val(&secret)),
+            ("tool_participating", JsonValue::Bool(true)),
+            ("op_id", JsonValue::str_val("op-big-nerve")),
+            ("method", JsonValue::str_val("graph.query")),
+            (
+                "args",
+                JsonValue::obj(vec![
+                    ("root", JsonValue::str_val("init.supervisor")),
+                    (
+                        "scopes",
+                        JsonValue::Array(vec![JsonValue::str_val("public")]),
+                    ),
+                ]),
+            ),
+        ]);
+        let mut wire = req.to_canonical_string();
+        wire.push('\n');
+        client.write_all(wire.as_bytes()).unwrap();
+        client.flush().unwrap();
+
+        // `handled_requests()` increments immediately before `write_reply_bounded`.
+        wait_until("nerve worker entered reply write", || {
+            server.handled_requests() > before
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let shutdown_thread = thread::spawn(move || {
+            let res = server.shutdown();
+            drop(tx.send(res));
+        });
+
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(res) => {
+                drop(client);
+                shutdown_thread.join().unwrap();
+                assert!(res.unwrap(), "shutdown must clean sockets");
+                fs::remove_dir_all(&root).unwrap();
+            }
+            Err(_) => {
+                // Close client so the blocked `write_all` unblocks with EPIPE before panicking.
+                drop(client);
+                drop(shutdown_thread.join());
+                drop(fs::remove_dir_all(&root));
+                panic!("HostedServer::shutdown stood still > 3s on non-reading nerve.sock client");
+            }
+        }
+    }
+
+    /// Finding P1-3: dropping `HostedServer` without calling `shutdown()` must stop
+    /// its listener threads, unlink sockets, and release `server.lock` so a new
+    /// server can immediately start on the same profile.
+    #[test]
+    fn p1_dropping_server_without_shutdown_releases_lock_and_stops_listeners() {
+        let (root, _) = profile("p1-drop-server");
+        {
+            let server = HostedServer::start(ProfileJail::open(&root).unwrap()).unwrap();
+            let mut fos = FosUnixClient::new(server.nerve_socket().to_owned());
+            let reply = fos
+                .call(
+                    "ann",
+                    true,
+                    "op-ping",
+                    "atlas.query",
+                    JsonValue::obj(vec![]),
+                )
+                .unwrap();
+            assert_eq!(reply.get("ok"), Some(&JsonValue::Bool(true)));
+            // Drop `server` without calling `.shutdown()`.
+        }
+
+        let restarted = HostedServer::start(ProfileJail::open(&root).unwrap());
+        match restarted {
+            Ok(fresh) => {
+                assert!(fresh.shutdown().unwrap());
+                fs::remove_dir_all(&root).unwrap();
+            }
+            Err(e) => {
+                drop(fs::remove_dir_all(&root));
+                panic!("dropping HostedServer without shutdown leaked server.lock/listeners: {e}");
+            }
+        }
+    }
+
+    /// Part 1 end checks: `shutdown` while half-line clients sit open on all three
+    /// sockets (`nerve.sock`, `oper.sock`, `mcp.sock`), while a supervised worker
+    /// explicitly ignores `SIGTERM` and `SIGINT`, and when `teardown` runs twice
+    /// in a row (plus `Drop` afterwards).
+    #[test]
+    fn p1_shutdown_half_line_clients_sigterm_ignoring_worker_and_double_teardown() {
+        let (root, _) = profile("p1-ends-check");
+        let script_dir = root.with_extension("sigign");
+        fs::create_dir(&script_dir).unwrap();
+        let script = script_dir.join("sigign_worker.py");
+        fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, os, signal, socket, sys
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+args = sys.argv[1:]
+name = args[args.index("--name") + 1]
+sock_path = args[args.index("--sock") + 1]
+region = int(args[args.index("--region") + 1])
+gen = int(args[args.index("--gen") + 1])
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(4)
+print(json.dumps({"ready": True, "service": name, "pid": os.getpid(), "region": region, "gen": gen, "sock": sock_path}), flush=True)
+while True:
+    conn, _ = srv.accept()
+    data = conn.recv(4096)
+    if data:
+        reply = {"ok": True, "service": name, "pid": os.getpid(), "region": region, "gen": gen, "token_digest": "ok"}
+        conn.sendall((json.dumps(reply) + "\n").encode())
+    conn.close()
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut server = HostedServer::start(ProfileJail::open(&root).unwrap()).unwrap();
+        {
+            let mut st = server.state().lock().unwrap();
+            st.faults.service_worker_bin = Some(script);
+            st.faults.service_worker_limit = Some(Duration::from_secs(10));
+        }
+        let mut fos = FosUnixClient::new(server.nerve_socket().to_owned());
+        let started = fos
+            .call(
+                "ann",
+                true,
+                "op-start-sigign",
+                "service.start",
+                JsonValue::obj(vec![("name", JsonValue::str_val("stubborn"))]),
+            )
+            .unwrap();
+        assert_eq!(
+            started.get("ok"),
+            Some(&JsonValue::Bool(true)),
+            "{started:?}"
+        );
+        let worker_pid = started
+            .get("data")
+            .and_then(|d| d.get("pid"))
+            .and_then(JsonValue::as_u64)
+            .unwrap();
+
+        // Open half-line clients on all three sockets.
+        let mut half_nerve = UnixStream::connect(server.nerve_socket()).unwrap();
+        half_nerve.write_all(b"{\"method\":").unwrap();
+        let mut half_oper = UnixStream::connect(server.operator_socket()).unwrap();
+        half_oper.write_all(b"{\"method\":").unwrap();
+        let mut half_mcp = UnixStream::connect(server.mcp_socket()).unwrap();
+        half_mcp.write_all(b"{\"jsonrpc\":").unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let t = thread::spawn(move || {
+            let first = server.teardown();
+            let second = server.teardown();
+            // `Drop` runs a third time here when `server` leaves scope.
+            drop(tx.send((first, second)));
+        });
+        let (first, second) = rx.recv_timeout(Duration::from_secs(5)).expect(
+            "teardown must finish promptly with half-line clients and SIGTERM-ignoring worker",
+        );
+        t.join().unwrap();
+        drop((half_nerve, half_oper, half_mcp));
+        assert!(first.unwrap(), "first teardown must unlink all sockets");
+        assert!(second.unwrap(), "second teardown must be idempotent");
+
+        // Confirm the SIGTERM-ignoring worker was actually reaped (SIGKILL).
+        let alive = Command::new("kill")
+            .args(["-0", &worker_pid.to_string()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(
+            !alive,
+            "SIGTERM-ignoring worker {worker_pid} must be killed and reaped"
+        );
+        fs::remove_dir_all(&script_dir).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Part 1 panic check: when one handler panics inside `state.lock()`, it poisons
+    /// the mutex, receives `OUTCOME_UNKNOWN`, every waiting and later caller across
+    /// `nerve.sock` and `mcp.sock` receives `SERVER_STOPPING` (`handler_panic`), and
+    /// `shutdown()` recovers cleanly without double-panicking.
+    #[test]
+    fn p1_handler_panic_poisons_state_and_reports_cleanly_across_surfaces() {
+        let (root, _) = profile("p1-panic-poison");
+        let server = HostedServer::start(ProfileJail::open(&root).unwrap()).unwrap();
+        let fos = FosUnixClient::new(server.nerve_socket().to_owned());
+        fos.introduce("ann").unwrap();
+        let secret = fos.secret_of("ann").unwrap();
+
+        server.state().lock().unwrap().faults_mut().panic_next_op = Some("op-boom".into());
+        let mut client = FosUnixClient::new(server.nerve_socket().to_owned());
+        let boom = client
+            .call(
+                "ann",
+                true,
+                "op-boom",
+                "atlas.query",
+                JsonValue::obj(vec![]),
+            )
+            .unwrap();
+        assert_eq!(
+            boom.get("error").and_then(|e| e.get("code")),
+            Some(&JsonValue::str_val("OUTCOME_UNKNOWN")),
+            "{boom:?}"
+        );
+        assert!(
+            server.state().is_poisoned(),
+            "panic inside handler must poison state mutex"
+        );
+        assert!(server.is_broken());
+
+        // Subsequent nerve.sock caller gets SERVER_STOPPING with cause=handler_panic.
+        let after_nerve = client
+            .call(
+                "ann",
+                true,
+                "op-after-nerve",
+                "atlas.query",
+                JsonValue::obj(vec![]),
+            )
+            .unwrap();
+        assert_eq!(
+            after_nerve.get("error").and_then(|e| e.get("code")),
+            Some(&JsonValue::str_val("SERVER_STOPPING")),
+            "{after_nerve:?}"
+        );
+        assert_eq!(
+            after_nerve
+                .get("error")
+                .and_then(|e| e.get("evidence"))
+                .and_then(|d| d.get("cause")),
+            Some(&JsonValue::str_val("handler_panic")),
+            "{after_nerve:?}"
+        );
+
+        // Subsequent mcp.sock handshake also refuses cleanly instead of hanging/panicking.
+        let init = JsonValue::obj(vec![
+            ("jsonrpc", JsonValue::str_val("2.0")),
+            ("id", JsonValue::Int(1)),
+            ("method", JsonValue::str_val("initialize")),
+            (
+                "params",
+                JsonValue::obj(vec![
+                    ("protocolVersion", JsonValue::str_val("2024-11-05")),
+                    ("capabilities", JsonValue::obj(vec![])),
+                    (
+                        "clientInfo",
+                        JsonValue::obj(vec![
+                            ("name", JsonValue::str_val("t")),
+                            ("version", JsonValue::str_val("1")),
+                        ]),
+                    ),
+                    (
+                        "_meta",
+                        JsonValue::obj(vec![(
+                            "fos/session",
+                            JsonValue::obj(vec![
+                                ("principal", JsonValue::str_val("ann")),
+                                ("secret", JsonValue::str_val(&secret)),
+                                ("participating", JsonValue::Bool(true)),
+                            ]),
+                        )]),
+                    ),
+                ]),
+            ),
+        ]);
+        let mut mcp_stream = UnixStream::connect(server.mcp_socket()).unwrap();
+        mcp_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        writeln!(mcp_stream, "{}", init.to_canonical_string()).unwrap();
+        mcp_stream.flush().unwrap();
+        let mut line = String::new();
+        BufReader::new(&mcp_stream).read_line(&mut line).unwrap();
+        let mcp_reply = parse_json(line.trim_end()).unwrap();
+        let mcp_msg = mcp_reply
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        assert!(
+            mcp_msg.contains("earlier request panicked"),
+            "expected handler panic refusal on mcp.sock, got: {mcp_reply:?}"
+        );
+        drop(mcp_stream);
+
+        // Shutdown recovers the poisoned mutex cleanly without double-panicking.
+        assert!(server.shutdown().unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Finding 59140 #8: when a committed mutating call produces a reply larger than
+    /// `MAX_REPLY_FRAME_BYTES`, both `nerve.sock` and `mcp.sock` MUST tell the caller
+    /// `wrote: "complete"` (never `"none"` and never `OUTCOME_UNKNOWN`), name `op_id`,
+    /// and point to `fos op status`, which itself must succeed for that operation.
+    /// A read-only oversized reply (`graph.query`) must still say `wrote: "none"`.
+    #[test]
+    fn audit_59140_8_committed_oversized_reply_says_complete_on_nerve_and_mcp() {
+        let (root, jail) = profile("audit-59140-8");
+        let ws = root.with_extension("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        // Build one valid uncompressed USTAR OCI layer with a parent directory entry plus
+        // 6,000 64-byte ELF entries (~186-byte paths) so `oci.import`'s committed
+        // `elf_entries` receipt exceeds `MAX_REPLY_FRAME_BYTES` (1 MiB) on both sockets.
+        const COUNT: usize = 6_000;
+        let prefix = "p".repeat(95);
+        let pad = "x".repeat(80);
+        let mut tar = vec![0u8; (1 + COUNT * 2 + 2) * 512];
+        // Entry 0: directory entry for `prefix/` so `depotd::oci` accepts children under it.
+        {
+            let hdr = &mut tar[0..512];
+            hdr[..prefix.len()].copy_from_slice(prefix.as_bytes());
+            hdr[100..108].copy_from_slice(b"0000755\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            hdr[124..136].copy_from_slice(b"00000000000\0");
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[148..156].copy_from_slice(b"        ");
+            hdr[156] = b'5';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let sum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
+            let cksum = format!("{sum:06o}\0 ");
+            hdr[148..156].copy_from_slice(cksum.as_bytes());
+        }
+        for i in 0..COUNT {
+            let hdr_off = 512 + i * 1024;
+            let hdr = &mut tar[hdr_off..hdr_off + 512];
+            let name = format!("elf_{i:05}_{pad}");
+            hdr[..name.len()].copy_from_slice(name.as_bytes());
+            hdr[100..108].copy_from_slice(b"0000755\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            hdr[124..136].copy_from_slice(b"00000000100\0"); // 64 bytes
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[148..156].copy_from_slice(b"        ");
+            hdr[156] = b'0';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            hdr[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+            let sum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
+            let cksum = format!("{sum:06o}\0 ");
+            hdr[148..156].copy_from_slice(cksum.as_bytes());
+            tar[hdr_off + 512..hdr_off + 516].copy_from_slice(b"\x7fELF");
+        }
+        let sha_hex: String = fos_kernel_crypto::sha256::sha256(&tar)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        fs::write(ws.join("big.tar"), &tar).unwrap();
+
+        let server = HostedServer::start_with_workspace(jail, ws.clone()).unwrap();
+        let mut fos = FosUnixClient::new(server.nerve_socket().to_owned());
+        fos.introduce("ann").unwrap();
+        let secret = fos.secret_of("ann").unwrap();
+
+        let layer_arg = JsonValue::Array(vec![JsonValue::obj(vec![
+            ("path", JsonValue::str_val("big.tar")),
+            ("sha256", JsonValue::str_val(&sha_hex)),
+        ])]);
+
+        // 1. Committed oversized reply on `nerve.sock`.
+        let op_nerve = "op-oversized-nerve";
+        let nerve_rep = fos
+            .call(
+                "ann",
+                true,
+                op_nerve,
+                "oci.import",
+                JsonValue::obj(vec![
+                    ("image", JsonValue::str_val("big-nerve:1")),
+                    ("domain", JsonValue::str_val("d")),
+                    ("layers", layer_arg.clone()),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(nerve_rep.get("ok"), Some(&JsonValue::Bool(false)));
+        let nerve_err = nerve_rep.get("error").expect("nerve error object");
+        assert_eq!(
+            nerve_err.get("code").and_then(JsonValue::as_str),
+            Some("RESPONSE_TOO_LARGE"),
+            "nerve oversized committed reply must not be OUTCOME_UNKNOWN: {nerve_rep:?}"
+        );
+        assert_eq!(
+            nerve_err.get("wrote").and_then(JsonValue::as_str),
+            Some("complete"),
+            "nerve oversized committed reply must report wrote=complete: {nerve_rep:?}"
+        );
+        assert_eq!(
+            nerve_err.get("retryable").and_then(JsonValue::as_bool),
+            Some(false),
+            "{nerve_rep:?}"
+        );
+        assert_eq!(
+            nerve_err
+                .get("evidence")
+                .and_then(|e| e.get("op_id"))
+                .and_then(JsonValue::as_str),
+            Some(op_nerve),
+            "nerve reply must name op_id: {nerve_rep:?}"
+        );
+        let op_ref_nerve = reply::operation_ref("ann", op_nerve);
+        let expected_cmd_nerve = format!("fos op status ann {op_ref_nerve}");
+        assert_eq!(
+            nerve_err
+                .get("fix")
+                .and_then(JsonValue::as_array)
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("command"))
+                .and_then(JsonValue::as_str),
+            Some(expected_cmd_nerve.as_str()),
+            "nerve reply must name fos op status command: {nerve_rep:?}"
+        );
+
+        // Following `fos op status` (`op.reconcile`) must actually succeed and confirm Committed.
+        let rec_nerve = fos
+            .call(
+                "ann",
+                true,
+                "op-reconcile-nerve",
+                "op.reconcile",
+                JsonValue::obj(vec![("op_id", JsonValue::str_val(&op_ref_nerve))]),
+            )
+            .unwrap();
+        assert_eq!(
+            rec_nerve.get("ok"),
+            Some(&JsonValue::Bool(true)),
+            "op.reconcile for oversized committed receipt must succeed: {rec_nerve:?}"
+        );
+        assert_eq!(
+            rec_nerve
+                .get("data")
+                .and_then(|d| d.get("status"))
+                .and_then(JsonValue::as_str),
+            Some("Committed"),
+            "{rec_nerve:?}"
+        );
+
+        // 2. Committed oversized reply on `mcp.sock`.
+        let op_mcp = "op-oversized-mcp";
+        let mut mcp_stream = UnixStream::connect(server.mcp_socket()).unwrap();
+        mcp_stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut mcp_reader = BufReader::new(mcp_stream.try_clone().unwrap());
+        let send_mcp = |w: &mut UnixStream, r: &mut BufReader<UnixStream>, msg: &JsonValue| {
+            writeln!(w, "{}", msg.to_canonical_string()).unwrap();
+            w.flush().unwrap();
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            parse_json(line.trim_end()).unwrap()
+        };
+        let init = JsonValue::obj(vec![
+            ("jsonrpc", JsonValue::str_val("2.0")),
+            ("id", JsonValue::Int(1)),
+            ("method", JsonValue::str_val("initialize")),
+            (
+                "params",
+                JsonValue::obj(vec![
+                    ("protocolVersion", JsonValue::str_val("2024-11-05")),
+                    ("capabilities", JsonValue::obj(vec![])),
+                    (
+                        "clientInfo",
+                        JsonValue::obj(vec![
+                            ("name", JsonValue::str_val("t")),
+                            ("version", JsonValue::str_val("1")),
+                        ]),
+                    ),
+                    (
+                        "_meta",
+                        JsonValue::obj(vec![(
+                            "fos/session",
+                            JsonValue::obj(vec![
+                                ("principal", JsonValue::str_val("ann")),
+                                ("secret", JsonValue::str_val(&secret)),
+                                ("participating", JsonValue::Bool(true)),
+                            ]),
+                        )]),
+                    ),
+                ]),
+            ),
+        ]);
+        let init_rep = send_mcp(&mut mcp_stream, &mut mcp_reader, &init);
+        assert!(init_rep.get("result").is_some(), "{init_rep:?}");
+        let initialized = JsonValue::obj(vec![
+            ("jsonrpc", JsonValue::str_val("2.0")),
+            ("method", JsonValue::str_val("notifications/initialized")),
+        ]);
+        writeln!(mcp_stream, "{}", initialized.to_canonical_string()).unwrap();
+        mcp_stream.flush().unwrap();
+
+        let call_mcp = JsonValue::obj(vec![
+            ("jsonrpc", JsonValue::str_val("2.0")),
+            ("id", JsonValue::Int(2)),
+            ("method", JsonValue::str_val("tools/call")),
+            (
+                "params",
+                JsonValue::obj(vec![
+                    ("name", JsonValue::str_val("fos_catalogue_invoke")),
+                    (
+                        "arguments",
+                        JsonValue::obj(vec![
+                            ("name", JsonValue::str_val("oci.import")),
+                            (
+                                "arguments",
+                                JsonValue::obj(vec![
+                                    ("image", JsonValue::str_val("big-mcp:1")),
+                                    ("domain", JsonValue::str_val("d")),
+                                    ("layers", layer_arg),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "_meta",
+                        JsonValue::obj(vec![("fos/op_id", JsonValue::str_val(op_mcp))]),
+                    ),
+                ]),
+            ),
+        ]);
+        let mcp_rep = send_mcp(&mut mcp_stream, &mut mcp_reader, &call_mcp);
+        let mcp_res = mcp_rep.get("result").unwrap_or_else(|| {
+            panic!(
+                "mcp oversized committed reply must be a structured tool result, got: {mcp_rep:?}"
+            )
+        });
+        assert_eq!(mcp_res.get("isError"), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            mcp_res
+                .get("_meta")
+                .and_then(|m| m.get("fos/op_id"))
+                .and_then(JsonValue::as_str),
+            Some(op_mcp),
+            "{mcp_rep:?}"
+        );
+        let mcp_env = mcp_res
+            .get("structuredContent")
+            .expect("mcp structuredContent");
+        let mcp_err = mcp_env.get("error").expect("mcp structuredContent.error");
+        assert_eq!(
+            mcp_err.get("code").and_then(JsonValue::as_str),
+            Some("RESPONSE_TOO_LARGE"),
+            "{mcp_rep:?}"
+        );
+        assert_eq!(
+            mcp_err.get("wrote").and_then(JsonValue::as_str),
+            Some("complete"),
+            "mcp oversized committed reply must report wrote=complete: {mcp_rep:?}"
+        );
+        assert_eq!(
+            mcp_err
+                .get("evidence")
+                .and_then(|e| e.get("op_id"))
+                .and_then(JsonValue::as_str),
+            Some(op_mcp),
+            "{mcp_rep:?}"
+        );
+        let op_ref_mcp = reply::operation_ref("ann", op_mcp);
+        let expected_cmd_mcp = format!("fos op status ann {op_ref_mcp}");
+        assert_eq!(
+            mcp_err
+                .get("fix")
+                .and_then(JsonValue::as_array)
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("command"))
+                .and_then(JsonValue::as_str),
+            Some(expected_cmd_mcp.as_str()),
+            "{mcp_rep:?}"
+        );
+        // Reconcile the MCP operation via `fos_op_reconcile` on `mcp.sock` as well.
+        let rec_mcp = send_mcp(
+            &mut mcp_stream,
+            &mut mcp_reader,
+            &JsonValue::obj(vec![
+                ("jsonrpc", JsonValue::str_val("2.0")),
+                ("id", JsonValue::Int(3)),
+                ("method", JsonValue::str_val("tools/call")),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("name", JsonValue::str_val("fos_op_reconcile")),
+                        (
+                            "arguments",
+                            JsonValue::obj(vec![("op_id", JsonValue::str_val(&op_ref_mcp))]),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+        assert_eq!(
+            rec_mcp
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("data"))
+                .and_then(|d| d.get("status"))
+                .and_then(JsonValue::as_str),
+            Some("Committed"),
+            "MCP op.reconcile for oversized committed receipt must succeed: {rec_mcp:?}"
+        );
+        drop(mcp_reader);
+        drop(mcp_stream);
+
+        // 3. A read-only oversized reply (`graph.query`) must still say `wrote: "none"`.
+        {
+            let mut st = server.state().lock().unwrap();
+            let gpad = "g".repeat(240);
+            for i in 0..3_000 {
+                let node = format!("ro-{i:04}-{gpad}");
+                st.graph.add_node(&node, "public", "lbl");
+                st.graph
+                    .add_edge("init.supervisor", &node, EdgeKind::Delegates, "public");
+            }
+        }
+        let ro_rep = fos
+            .call(
+                "ann",
+                true,
+                "op-oversized-ro",
+                "graph.query",
+                JsonValue::obj(vec![
+                    ("root", JsonValue::str_val("init.supervisor")),
+                    (
+                        "scopes",
+                        JsonValue::Array(vec![JsonValue::str_val("public")]),
+                    ),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            ro_rep
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("RESPONSE_TOO_LARGE"),
+            "{ro_rep:?}"
+        );
+        assert_eq!(
+            ro_rep
+                .get("error")
+                .and_then(|e| e.get("wrote"))
+                .and_then(JsonValue::as_str),
+            Some("none"),
+            "read-only oversized reply must keep wrote=none: {ro_rep:?}"
+        );
+
+        assert!(server.shutdown().unwrap());
+        fs::remove_dir_all(&ws).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Finding 59140 #1: a trickle-reading client draining 1 byte faster than `LOOK_EVERY`
+    /// (50ms) must NOT bypass `write_reply_bounded`'s `overall` limit or `shutdown()`'s
+    /// `STOP_FLUSH_GRACE`.
+    #[test]
+    fn audit_59140_1_trickle_reader_bounded_on_shutdown_and_limit() {
+        use std::sync::mpsc;
+
+        // 1a. Direct `write_reply_bounded` `overall` limit on a real UnixStream pair.
+        // Drain 32 KiB every 25ms (< 50ms SO_SNDTIMEO) so each `sk_buff` frees in time
+        // and `stream.write` returns `Ok(n)` on every turn without hitting `is_pause`.
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        let payload = vec![b'z'; 8 * 1024 * 1024];
+        let stop = Arc::new(AtomicBool::new(false));
+        let drain_direct = Arc::new(AtomicBool::new(false));
+        let drain_direct_r = Arc::clone(&drain_direct);
+        let reader_thread = thread::spawn(move || {
+            drop(reader.set_read_timeout(Some(Duration::from_secs(2))));
+            let mut trickle_buf = vec![0u8; 32 * 1024];
+            let mut bulk = [0u8; 65_536];
+            loop {
+                if drain_direct_r.load(Ordering::SeqCst) {
+                    match reader.read(&mut bulk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => continue,
+                    }
+                }
+                match reader.read(&mut trickle_buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => thread::sleep(Duration::from_millis(25)),
+                }
+            }
+        });
+        let (tx1, rx1) = mpsc::channel();
+        let stop_w = Arc::clone(&stop);
+        let writer_thread = thread::spawn(move || {
+            let res =
+                write_reply_bounded(&mut writer, &payload, &stop_w, Duration::from_millis(150));
+            drop(tx1.send(res));
+        });
+        let direct_res = match rx1.recv_timeout(Duration::from_millis(1_200)) {
+            Ok(res) => {
+                drain_direct.store(true, Ordering::SeqCst);
+                writer_thread.join().unwrap();
+                reader_thread.join().unwrap();
+                res
+            }
+            Err(_) => {
+                drain_direct.store(true, Ordering::SeqCst);
+                drop(writer_thread.join());
+                drop(reader_thread.join());
+                panic!(
+                    "write_reply_bounded bypassed 150ms overall limit for >1.2s against trickle reader"
+                );
+            }
+        };
+        assert!(
+            matches!(direct_res, Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut from write_reply_bounded, got: {direct_res:?}"
+        );
+
+        // 1b. Real `HostedServer::shutdown()` against a trickle-reading `nerve.sock` client.
+        let (root, jail) = profile("audit-59140-1-srv");
+        let server = HostedServer::start(jail).unwrap();
+        let fos = FosUnixClient::new(server.nerve_socket().to_owned());
+        fos.introduce("ann").unwrap();
+        let secret = fos.secret_of("ann").unwrap();
+        {
+            let mut st = server.state().lock().unwrap();
+            let pad = "t".repeat(240);
+            for i in 0..1_400 {
+                let node = format!("tr-{i:04}-{pad}");
+                st.graph.add_node(&node, "public", "lbl");
+                st.graph
+                    .add_edge("init.supervisor", &node, EdgeKind::Delegates, "public");
+            }
+        }
+        let before = server.handled_requests();
+        let mut client = UnixStream::connect(server.nerve_socket()).unwrap();
+        let req = JsonValue::obj(vec![
+            ("request_id", JsonValue::str_val("trickle-nerve")),
+            ("surface", JsonValue::str_val("fos")),
+            ("principal", JsonValue::str_val("ann")),
+            ("session", JsonValue::str_val(&secret)),
+            ("tool_participating", JsonValue::Bool(true)),
+            ("op_id", JsonValue::str_val("op-trickle-nerve")),
+            ("method", JsonValue::str_val("graph.query")),
+            (
+                "args",
+                JsonValue::obj(vec![
+                    ("root", JsonValue::str_val("init.supervisor")),
+                    (
+                        "scopes",
+                        JsonValue::Array(vec![JsonValue::str_val("public")]),
+                    ),
+                ]),
+            ),
+        ]);
+        writeln!(client, "{}", req.to_canonical_string()).unwrap();
+        client.flush().unwrap();
+        wait_until("server began sending large reply", || {
+            server.handled_requests() > before
+        });
+
+        let drain_srv = Arc::new(AtomicBool::new(false));
+        let drain_srv_r = Arc::clone(&drain_srv);
+        let trickle = thread::spawn(move || {
+            drop(client.set_read_timeout(Some(Duration::from_secs(2))));
+            let mut trickle_buf = vec![0u8; 16 * 1024];
+            let mut bulk = [0u8; 65_536];
+            loop {
+                if drain_srv_r.load(Ordering::SeqCst) {
+                    match client.read(&mut bulk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => continue,
+                    }
+                }
+                match client.read(&mut trickle_buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => thread::sleep(Duration::from_millis(35)),
+                }
+            }
+        });
+        let (tx2, rx2) = mpsc::channel();
+        let shutting = thread::spawn(move || {
+            drop(tx2.send(server.shutdown()));
+        });
+        match rx2.recv_timeout(Duration::from_millis(1_200)) {
+            Ok(res) => {
+                drain_srv.store(true, Ordering::SeqCst);
+                shutting.join().unwrap();
+                trickle.join().unwrap();
+                assert!(res.unwrap(), "shutdown must report clean socket teardown");
+            }
+            Err(_) => {
+                drain_srv.store(true, Ordering::SeqCst);
+                drop(shutting.join());
+                drop(trickle.join());
+                fs::remove_dir_all(&root).unwrap();
+                panic!("HostedServer::shutdown stalled >1.2s on trickle-reading nerve client");
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Finding 59140 #2: unlinking `oper.sock` while running must NOT deadlock
+    /// `HostedServer::shutdown()`; listeners wake on `stop` without `connect(sock)`.
+    #[test]
+    fn audit_59140_2_shutdown_finishes_promptly_after_unlinking_oper_sock() {
+        use std::sync::mpsc;
+
+        let (root, jail) = profile("audit-59140-2");
+        let server = HostedServer::start(jail).unwrap();
+        fs::remove_file(server.operator_socket()).unwrap();
+        assert!(!server.operator_socket().exists());
+
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        let handle = thread::spawn(move || {
+            drop(tx.send(server.shutdown()));
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => {
+                handle.join().unwrap();
+                assert!(res.unwrap(), "shutdown must clean remaining sockets");
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "shutdown took {:?}",
+                    started.elapsed()
+                );
+                fs::remove_dir_all(&root).unwrap();
+            }
+            Err(_) => {
+                panic!("HostedServer::shutdown deadlocked >2s after unlinking oper.sock");
+            }
+        }
+    }
+
+    /// Finding 59140 #3: `oci.import` must open layer files atomically via
+    /// `workflow::open_regular_file` (`O_NONBLOCK | O_NOFOLLOW` + `fstat`), never
+    /// deadlocking on a TOCTOU FIFO swap or following a TOCTOU symlink escape.
+    #[test]
+    fn audit_59140_3_oci_import_does_not_deadlock_on_toctou_fifo_or_follow_symlink() {
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+
+        let (root, jail) = profile("audit-59140-3");
+        let ws = root.with_extension("ws");
+        let outside = root.with_extension("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(&outside, b"outside-secret-payload").unwrap();
+
+        let server = HostedServer::start_with_workspace(jail, ws.clone()).unwrap();
+        let mut fos = FosUnixClient::new(server.nerve_socket().to_owned());
+        fos.introduce("ann").unwrap();
+
+        // 3a. TOCTOU FIFO swap right before opening `layer.tar` must NOT deadlock.
+        let layer_path = ws.join("layer.tar");
+        let fifo_path = ws.join("swap.fifo");
+        fs::write(&layer_path, b"regular-before-open").unwrap();
+        let mk = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+        assert!(mk.success(), "mkfifo failed");
+        server.state().lock().unwrap().faults_mut().swap_oci_path = Some(fifo_path);
+
+        let nerve_sock = server.nerve_socket().to_owned();
+        let secret = fos.secret_of("ann").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let caller = thread::spawn(move || {
+            let mut stream = UnixStream::connect(&nerve_sock).unwrap();
+            drop(stream.set_read_timeout(Some(Duration::from_secs(5))));
+            let req = JsonValue::obj(vec![
+                ("request_id", JsonValue::str_val("oci-fifo")),
+                ("surface", JsonValue::str_val("fos")),
+                ("principal", JsonValue::str_val("ann")),
+                ("session", JsonValue::str_val(&secret)),
+                ("tool_participating", JsonValue::Bool(true)),
+                ("op_id", JsonValue::str_val("op-oci-fifo")),
+                ("method", JsonValue::str_val("oci.import")),
+                (
+                    "args",
+                    JsonValue::obj(vec![
+                        ("image", JsonValue::str_val("fifo:1")),
+                        ("domain", JsonValue::str_val("d")),
+                        (
+                            "layers",
+                            JsonValue::Array(vec![JsonValue::obj(vec![
+                                ("path", JsonValue::str_val("layer.tar")),
+                                ("sha256", JsonValue::str_val("0".repeat(64))),
+                            ])]),
+                        ),
+                    ]),
+                ),
+            ]);
+            writeln!(stream, "{}", req.to_canonical_string()).unwrap();
+            stream.flush().unwrap();
+            let mut line = String::new();
+            drop(BufReader::new(&stream).read_line(&mut line));
+            drop(tx.send(line));
+        });
+        let fifo_line = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(line) => {
+                caller.join().unwrap();
+                line
+            }
+            Err(_) => {
+                // Unblock the FIFO reader so the server can shut down cleanly before panicking.
+                drop(OpenOptions::new().write(true).open(&layer_path));
+                drop(caller.join());
+                drop(server.shutdown());
+                drop(fs::remove_dir_all(&ws));
+                drop(fs::remove_file(&outside));
+                drop(fs::remove_dir_all(&root));
+                panic!("oci.import deadlocked >2s on TOCTOU FIFO swap while holding state.lock()");
+            }
+        };
+        let fifo_rep = parse_json(fifo_line.trim_end()).unwrap();
+        assert_eq!(
+            fifo_rep
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("INVALID_LAYER"),
+            "FIFO swap must be refused as INVALID_LAYER: {fifo_rep:?}"
+        );
+
+        // 3b. TOCTOU symlink swap right before opening `layer2.tar` must refuse PERMISSION_DENIED.
+        let layer2_path = ws.join("layer2.tar");
+        let link_path = ws.join("swap.link");
+        fs::write(&layer2_path, b"regular-before-open").unwrap();
+        symlink(&outside, &link_path).unwrap();
+        server.state().lock().unwrap().faults_mut().swap_oci_path = Some(link_path);
+        let link_rep = fos
+            .call(
+                "ann",
+                true,
+                "op-oci-symlink",
+                "oci.import",
+                JsonValue::obj(vec![
+                    ("image", JsonValue::str_val("link:1")),
+                    ("domain", JsonValue::str_val("d")),
+                    (
+                        "layers",
+                        JsonValue::Array(vec![JsonValue::obj(vec![
+                            ("path", JsonValue::str_val("layer2.tar")),
+                            ("sha256", JsonValue::str_val("0".repeat(64))),
+                        ])]),
+                    ),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            link_rep
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("PERMISSION_DENIED"),
+            "symlink swap must be refused as PERMISSION_DENIED (O_NOFOLLOW): {link_rep:?}"
+        );
+
+        assert!(server.shutdown().unwrap());
+        fs::remove_dir_all(&ws).unwrap();
+        fs::remove_file(&outside).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Finding 59140 #4: when client connections fill the server's connection budget,
+    /// an extra client connection must immediately receive a typed retryable refusal
+    /// (`wrote: "none"`) without stalling accept, AND `oper.sock` must still have
+    /// reserved capacity to serve an operator request immediately.
+    #[test]
+    fn audit_59140_4_full_queue_refuses_excess_and_keeps_operator_slots() {
+        let (root, jail) = profile("audit-59140-4");
+        let server = HostedServer::start(jail).unwrap();
+        let fos = FosUnixClient::new(server.nerve_socket().to_owned());
+        fos.introduce("ann").unwrap();
+        let secret = fos.secret_of("ann").unwrap();
+
+        let connect_retry = |sock: &Path| -> UnixStream {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match UnixStream::connect(sock) {
+                    Ok(s) => return s,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::yield_now();
+                    }
+                    Err(e) => panic!("connect {} failed: {e}", sock.display()),
+                }
+            }
+        };
+
+        // Hold 256 partial-line connections on `nerve.sock` (fills both old 256 limit and
+        // new 240 client pool; any excess connections beyond 240 get refused immediately).
+        let mut held = Vec::with_capacity(256);
+        for _ in 0..256 {
+            let mut s = connect_retry(server.nerve_socket());
+            drop(s.write_all(b"{"));
+            drop(s.flush());
+            held.push(s);
+        }
+
+        // Extra client connection #257 on `nerve.sock` must get an immediate typed refusal
+        // (`wrote: "none"`, `retryable: true`) instead of stalling silently.
+        let mut extra = connect_retry(server.nerve_socket());
+        extra
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        extra
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req = JsonValue::obj(vec![
+            ("request_id", JsonValue::str_val("overflow-nerve")),
+            ("surface", JsonValue::str_val("fos")),
+            ("principal", JsonValue::str_val("ann")),
+            ("session", JsonValue::str_val(&secret)),
+            ("tool_participating", JsonValue::Bool(true)),
+            ("op_id", JsonValue::str_val("op-overflow-nerve")),
+            ("method", JsonValue::str_val("atlas.query")),
+            ("args", JsonValue::obj(vec![])),
+        ]);
+        drop(writeln!(extra, "{}", req.to_canonical_string()));
+        drop(extra.flush());
+        let mut line = String::new();
+        let read_res = BufReader::new(&extra).read_line(&mut line);
+        assert!(
+            matches!(read_res, Ok(n) if n > 0),
+            "excess nerve connection must receive an immediate typed refusal, got: {read_res:?}"
+        );
+        let rep = parse_json(line.trim_end()).unwrap();
+        assert_eq!(rep.get("ok"), Some(&JsonValue::Bool(false)), "{rep:?}");
+        let err = rep.get("error").expect("error object");
+        assert_eq!(
+            err.get("wrote").and_then(JsonValue::as_str),
+            Some("none"),
+            "{rep:?}"
+        );
+        assert_eq!(
+            err.get("retryable").and_then(JsonValue::as_bool),
+            Some(true),
+            "{rep:?}"
+        );
+
+        // Extra client connection on `mcp.sock` while client slots are full must also
+        // receive a typed retryable refusal (`wrote: "none"`).
+        let extra_mcp = connect_retry(server.mcp_socket());
+        extra_mcp
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut mcp_line = String::new();
+        let mcp_read = BufReader::new(&extra_mcp).read_line(&mut mcp_line);
+        assert!(
+            matches!(mcp_read, Ok(n) if n > 0),
+            "excess mcp connection must receive an immediate typed refusal, got: {mcp_read:?}"
+        );
+        let mcp_rep = parse_json(mcp_line.trim_end()).unwrap();
+        let mcp_data = mcp_rep
+            .get("error")
+            .and_then(|e| e.get("data"))
+            .expect("mcp error.data");
+        assert_eq!(
+            mcp_data.get("wrote").and_then(JsonValue::as_str),
+            Some("none"),
+            "{mcp_rep:?}"
+        );
+        assert_eq!(
+            mcp_data.get("retryable").and_then(JsonValue::as_bool),
+            Some(true),
+            "{mcp_rep:?}"
+        );
+
+        // Meanwhile, an operator on `oper.sock` must STILL get in immediately using reserved slots.
+        let mut oper = FosUnixClient::new(server.operator_socket().to_owned());
+        let op_rep = oper
+            .call(
+                "operator",
+                true,
+                "op-oper-reserved",
+                "approval.list",
+                JsonValue::obj(vec![]),
+            )
+            .unwrap();
+        assert_eq!(
+            op_rep.get("ok"),
+            Some(&JsonValue::Bool(true)),
+            "operator on oper.sock must succeed while client slots are full: {op_rep:?}"
+        );
+
+        drop(extra);
+        drop(extra_mcp);
+        drop(held);
+        assert!(server.shutdown().unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Mail #59242: on Linux an idle server must block in `accept(2)` and make zero
+    /// loop rounds across all three listeners over 300 ms (instead of polling ~6+ times).
+    #[test]
+    fn audit_59242_idle_listeners_do_not_poll_on_linux() {
+        let (root, jail) = profile("audit-59242-idle");
+        let server = HostedServer::start(jail).unwrap();
+        // Let all three listener threads enter their first `accept(2)` call.
+        thread::sleep(Duration::from_millis(60));
+        let before = server.accept_rounds();
+        thread::sleep(Duration::from_millis(300));
+        let after = server.accept_rounds();
+        let deltas = [
+            after[0].saturating_sub(before[0]),
+            after[1].saturating_sub(before[1]),
+            after[2].saturating_sub(before[2]),
+        ];
+        assert!(server.shutdown().unwrap());
+        fs::remove_dir_all(&root).unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            deltas,
+            [0, 0, 0],
+            "idle listeners must not poll on Linux (rounds in 300 ms: nerve={}, mcp={}, operator={})",
+            deltas[0],
+            deltas[1],
+            deltas[2]
+        );
+        #[cfg(not(target_os = "linux"))]
+        let _ = deltas;
     }
 }

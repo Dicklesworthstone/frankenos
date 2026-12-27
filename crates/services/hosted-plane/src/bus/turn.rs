@@ -11,15 +11,21 @@
 //! the server keeps a list of what it changes (`Touched`), and the last turn reads
 //! only those files again.
 
+#[cfg(test)]
+use super::thread;
 use super::{
-    Arc, AtomicBool, BTreeSet, DispatchOutcome, Duration, GoOn, HostedState, Instant, Introduced,
-    JsonValue, MediationPosture, Method, Mutex, Ordering, PathBuf, PoisonError, RefCell, Touched,
-    UnixStream, Way, WorkflowError, Write, fs, now_ms, parse_json, session, thread,
+    Arc, AtomicBool, BTreeSet, Child, DispatchOutcome, Duration, GoOn, HostedServer, HostedState,
+    Instant, Introduced, JsonValue, MediationPosture, Method, Mutex, Ordering, PathBuf,
+    PoisonError, ProfileJail, RefCell, Request, SpentApproval, Touched, UnixStream, Way,
+    WorkflowError, Write, durable, end_child, fs, now_ms, parse_json, session,
 };
+use crate::reply;
 use crate::workflow::{KnownFiles, Reading, WorkspaceCopy, branch_dirs, is_free_branch};
 use std::collections::VecDeque;
 use std::io;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Condvar;
+use std::sync::atomic::AtomicUsize;
 
 /// How long a request may take that does not say so. Clients wait 30 seconds.
 pub(super) const USUAL_LIMIT: Duration = Duration::from_secs(25);
@@ -27,34 +33,54 @@ pub(super) const USUAL_LIMIT: Duration = Duration::from_secs(25);
 const MOST_LIMIT_MS: u64 = 86_400_000;
 /// A deadline, a client that is gone and a server that stops are noticed so soon.
 pub(super) const LOOK_EVERY: Duration = Duration::from_millis(50);
-/// The most connections that one socket serves at a time. Others wait.
+/// The most connections that one server serves at a time across all sockets.
 const MOST_CONNECTIONS: usize = 256;
+/// Connection slots reserved exclusively for `oper.sock` so operators get in even
+/// when clients saturate `nerve.sock` and `mcp.sock`.
+const OPERATOR_RESERVE: usize = 16;
+/// Client connection slots shared across `nerve.sock` and `mcp.sock`.
+const CLIENT_CONNECTIONS: usize = MOST_CONNECTIONS - OPERATOR_RESERVE;
 
-/// Why a request ended before its last turn.
+/// Why a request ended before its last turn, or could not complete because of a panic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Ended {
     Deadline,
     ClientGone,
+    Cancelled,
     Stopping,
-    /// A request panicked in its turn, so nobody can say what the state is.
+    /// This request panicked inside its turn, so nobody can say what it wrote.
+    Panicked,
+    /// An earlier request panicked in its turn, so this server has to stop.
     Broken,
 }
 
 impl Ended {
-    /// What the client hears. Nothing, if nobody listens or the server is broken.
+    /// What the client hears. Nothing only if nobody is listening any more.
     pub(super) fn refusal(self) -> Option<WorkflowError> {
-        let (code, why) = match self {
+        let (code, why, details) = match self {
             Self::Deadline => (
                 "DEADLINE_EXCEEDED",
                 "the time of this request was over before it could be carried out. Nothing was done. Send it again, with more time in `deadline_ms` if it has much to do",
+                JsonValue::Null,
             ),
             Self::Stopping => (
                 "SERVER_STOPPING",
                 "this server is stopping. Nothing was done. Send the request again when a server runs",
+                JsonValue::Null,
             ),
-            Self::ClientGone | Self::Broken => return None,
+            Self::Panicked => (
+                "OUTCOME_UNKNOWN",
+                "a handler panicked while carrying out this request; its outcome is unknown and this server is stopping. Check what became of the operation before sending it again",
+                JsonValue::obj(vec![("cause", JsonValue::str_val("handler_panic"))]),
+            ),
+            Self::Broken => (
+                "SERVER_STOPPING",
+                "this server is stopping because an earlier request panicked. Nothing was done for this request. Start a new server and send it again",
+                JsonValue::obj(vec![("cause", JsonValue::str_val("handler_panic"))]),
+            ),
+            Self::ClientGone | Self::Cancelled => return None,
         };
-        Some(WorkflowError::new(code, why, JsonValue::Null))
+        Some(WorkflowError::new(code, why, details))
     }
 }
 
@@ -87,7 +113,9 @@ pub(super) struct Limits<'a> {
     until: Instant,
     clock: &'a dyn Fn() -> Instant,
     gone: &'a dyn Fn() -> bool,
+    cancelled: &'a dyn Fn() -> bool,
     stop: &'a AtomicBool,
+    broken: Option<&'a AtomicBool>,
 }
 
 impl<'a> Limits<'a> {
@@ -96,17 +124,43 @@ impl<'a> Limits<'a> {
             until: Instant::now() + limit,
             clock: &Instant::now,
             gone,
+            cancelled: &|| false,
             stop,
+            broken: None,
         }
     }
 
+    pub(super) fn with_cancelled(mut self, cancelled: &'a dyn Fn() -> bool) -> Self {
+        self.cancelled = cancelled;
+        self
+    }
+
+    fn with_broken<'b>(&'b self, broken: &'b AtomicBool) -> Limits<'b> {
+        Limits {
+            until: self.until,
+            clock: self.clock,
+            gone: self.gone,
+            cancelled: self.cancelled,
+            stop: self.stop,
+            broken: Some(broken),
+        }
+    }
+
+    fn is_stopped_or_broken(&self) -> bool {
+        self.broken.is_some_and(|b| b.load(Ordering::SeqCst)) || self.stop.load(Ordering::SeqCst)
+    }
+
     fn check(&self) -> Result<(), Ended> {
-        if self.stop.load(Ordering::SeqCst) {
+        if self.broken.is_some_and(|b| b.load(Ordering::SeqCst)) {
+            Err(Ended::Broken)
+        } else if self.stop.load(Ordering::SeqCst) {
             Err(Ended::Stopping)
         } else if (self.clock)() >= self.until {
             Err(Ended::Deadline)
         } else if (self.gone)() {
             Err(Ended::ClientGone)
+        } else if (self.cancelled)() {
+            Err(Ended::Cancelled)
         } else {
             Ok(())
         }
@@ -162,12 +216,84 @@ impl Turns {
                 return Ok(turn);
             }
             line = self.line.lock().unwrap_or_else(PoisonError::into_inner);
-            // The one before may have gone in the meantime.
-            if line.numbers.front() != Some(&number) {
+            // The one before may have gone, or the server may have stopped or broken, in the meantime.
+            if line.numbers.front() != Some(&number) && !limits.is_stopped_or_broken() {
                 let waited = self.moved.wait_timeout(line, LOOK_EVERY);
                 line = waited.unwrap_or_else(PoisonError::into_inner).0;
             }
         }
+    }
+    /// Wait for a follow-up turn after a request's last turn has already begun
+    /// (for example, finishing `service.restart` after retiring the old worker).
+    /// Only stops early if the server is broken, returning `Ended::Panicked` so the
+    /// caller never reports `wrote=none`.
+    fn take_final(&self, broken: &AtomicBool) -> Result<Turn<'_>, Ended> {
+        let mut line = self.line.lock().unwrap_or_else(PoisonError::into_inner);
+        let number = line.next;
+        line.next += 1;
+        line.numbers.push_back(number);
+        let turn = Turn {
+            turns: self,
+            number,
+        };
+        loop {
+            let first = line.numbers.front() == Some(&number);
+            drop(line);
+            if broken.load(Ordering::SeqCst) {
+                return Err(Ended::Panicked);
+            }
+            if first {
+                return Ok(turn);
+            }
+            line = self.line.lock().unwrap_or_else(PoisonError::into_inner);
+            if line.numbers.front() != Some(&number) && !broken.load(Ordering::SeqCst) {
+                let waited = self.moved.wait_timeout(line, LOOK_EVERY);
+                line = waited.unwrap_or_else(PoisonError::into_inner).0;
+            }
+        }
+    }
+}
+
+/// Test-only deterministic two-sided rendezvous gate (no sleep-for-luck).
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(super) struct Gate {
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
+}
+
+#[cfg(test)]
+impl Gate {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn pause(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.0 = true;
+        self.changed.notify_all();
+        while !guard.1 {
+            guard = self
+                .changed
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    pub(super) fn wait_arrived(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !guard.0 {
+            guard = self
+                .changed
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    pub(super) fn release(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.1 = true;
+        self.changed.notify_all();
     }
 }
 
@@ -178,6 +304,195 @@ pub(super) struct Lines {
     /// One copy of the workspace is made at a time, so that many requests cannot
     /// fill the disk together.
     copies: Turns,
+    /// Set once any turn panics, so waiting and later requests fail closed immediately.
+    broken: AtomicBool,
+    /// Active client connections across `nerve.sock` and `mcp.sock`.
+    client_connections: AtomicUsize,
+    /// Active operator connections on `oper.sock` (reserved pool).
+    operator_connections: AtomicUsize,
+    /// Test-only gate pausing the next `Work::SpawnService` before spawning.
+    #[cfg(test)]
+    spawn_gate: Mutex<Option<Arc<Gate>>>,
+    /// Test-only gate pausing `Work::RestartService` after durable `OpIntent` and before Turn 2.
+    #[cfg(test)]
+    restart_gate: Mutex<Option<Arc<Gate>>>,
+    /// Test-only gate pausing `mcp::serve` after a `tools/call` finishes its turn and before sending the reply.
+    #[cfg(test)]
+    mcp_reply_gate: Mutex<Option<Arc<Gate>>>,
+    /// Test-only switch dropping the `mcp.sock` connection right after a `tools/call` finishes its turn.
+    #[cfg(test)]
+    mcp_drop_next_reply: AtomicBool,
+    /// Test-only peak unread bytes (`queued + buf`) held by an MCP `Inbox` while peeking.
+    #[cfg(test)]
+    mcp_max_inbox_bytes: AtomicUsize,
+    /// Test-only counter of `Inbox::poll_cancel` polls while a request waits.
+    #[cfg(test)]
+    mcp_inbox_polls: AtomicUsize,
+    /// Test-only gate pausing `mcp::fast_ping` right before checking `broken`/`stop`.
+    #[cfg(test)]
+    mcp_fast_ping_gate: Mutex<Option<Arc<Gate>>>,
+}
+
+/// RAII guard holding one connection slot on `Lines`.
+pub(super) struct ConnectionGuard {
+    lines: Arc<Lines>,
+    operator: bool,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        let counter = if self.operator {
+            &self.lines.operator_connections
+        } else {
+            &self.lines.client_connections
+        };
+        counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Lines {
+    /// Try to reserve a connection slot immediately. Operator connections draw from
+    /// their dedicated reserve so an operator still gets in when clients take every
+    /// client slot.
+    pub(super) fn try_acquire_connection(
+        self: &Arc<Self>,
+        operator: bool,
+    ) -> Option<ConnectionGuard> {
+        let (counter, limit) = if operator {
+            (&self.operator_connections, OPERATOR_RESERVE)
+        } else {
+            (&self.client_connections, CLIENT_CONNECTIONS)
+        };
+        let mut cur = counter.load(Ordering::SeqCst);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match counter.compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => {
+                    return Some(ConnectionGuard {
+                        lines: Arc::clone(self),
+                        operator,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(super) fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn mark_broken(&self) {
+        self.broken.store(true, Ordering::SeqCst);
+        for turns in [&self.turns, &self.copies] {
+            let line = turns.line.lock().unwrap_or_else(PoisonError::into_inner);
+            turns.moved.notify_all();
+            drop(line);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn turn_waiters(&self) -> usize {
+        self.turns
+            .line
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .numbers
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_spawn_gate(&self, gate: Arc<Gate>) {
+        *self
+            .spawn_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(gate);
+    }
+
+    #[cfg(test)]
+    fn take_spawn_gate(&self) -> Option<Arc<Gate>> {
+        self.spawn_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_restart_gate(&self, gate: Arc<Gate>) {
+        *self
+            .restart_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(gate);
+    }
+
+    #[cfg(test)]
+    fn take_restart_gate(&self) -> Option<Arc<Gate>> {
+        self.restart_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_mcp_reply_gate(&self, gate: Arc<Gate>) {
+        *self
+            .mcp_reply_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(gate);
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_mcp_reply_gate(&self) -> Option<Arc<Gate>> {
+        self.mcp_reply_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    #[cfg(test)]
+    pub(super) fn arm_mcp_drop_next_reply(&self) {
+        self.mcp_drop_next_reply.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_mcp_drop_next_reply(&self) -> bool {
+        self.mcp_drop_next_reply.swap(false, Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_mcp_inbox_poll(&self, held_bytes: usize) {
+        self.mcp_max_inbox_bytes
+            .fetch_max(held_bytes, Ordering::SeqCst);
+        self.mcp_inbox_polls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn mcp_max_inbox_bytes(&self) -> usize {
+        self.mcp_max_inbox_bytes.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_mcp_fast_ping_gate(&self, gate: Arc<Gate>) {
+        *self
+            .mcp_fast_ping_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(gate);
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_mcp_fast_ping_gate(&self) -> Option<Arc<Gate>> {
+        self.mcp_fast_ping_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    #[cfg(test)]
+    pub(super) fn mcp_inbox_polls(&self) -> usize {
+        self.mcp_inbox_polls.load(Ordering::SeqCst)
+    }
 }
 
 /// What has to happen before the turn that carries out a request.
@@ -193,6 +508,18 @@ pub(super) enum Work {
         pid: u32,
         region: u64,
     },
+    /// Start a supervised service worker and wait for its ready line and initial ping.
+    SpawnService {
+        jail: ProfileJail,
+        worker_bin: Option<PathBuf>,
+        limit: Duration,
+        name: String,
+        region_id: u64,
+        generation: u32,
+    },
+    /// Spawn the replacement worker for a `service.restart` whose old worker was
+    /// already retired and whose `OpIntent` is already durable in Witness.
+    RestartService(Box<PendingRestart>),
     /// Copy the workspace for a new branch.
     Copy {
         profile: PathBuf,
@@ -206,6 +533,69 @@ pub(super) enum Work {
         mark: u64,
         hold: Option<Arc<Mutex<()>>>,
     },
+    /// Test-only hook: panic inside `Work::run` outside `state.lock()`.
+    Panic,
+}
+
+/// State carried from Phase 1 of `service.restart` (retire old worker) across
+/// the off-lock spawn of the replacement worker into Phase 2 (commit/settle).
+pub(super) struct PendingRestart {
+    pub(super) jail: ProfileJail,
+    pub(super) worker_bin: Option<PathBuf>,
+    pub(super) worker_limit: Duration,
+    pub(super) name: String,
+    pub(super) started_by: String,
+    pub(super) new_region: u64,
+    pub(super) generation: u32,
+    pub(super) restarts: u32,
+    pub(super) new_token: String,
+    pub(super) old_pid: Option<u32>,
+    pub(super) old_region: u64,
+    pub(super) retired_tok: Option<String>,
+    pub(super) request_id: String,
+    pub(super) posture: MediationPosture,
+    pub(super) surface: String,
+    pub(super) op_id: String,
+    pub(super) principal: String,
+    pub(super) before: u64,
+    pub(super) lost: u64,
+    pub(super) doubtful: u64,
+    pub(super) spent: Option<SpentApproval>,
+    pub(super) request: Option<Request>,
+    pub(super) ends: [u64; 3],
+}
+
+/// Result of spawning the replacement worker for `service.restart`.
+pub(super) struct Restarted {
+    pub(super) pending: Box<PendingRestart>,
+    pub(super) outcome: Result<SpawnedWorker, String>,
+}
+
+/// A worker started outside the state lock, owned until the commit turn adopts it.
+/// Dropping it unadopted kills and reaps the child and removes its socket.
+pub(super) struct SpawnedWorker {
+    pub(super) child: Option<Child>,
+    pub(super) pid: u32,
+    pub(super) svc_sock: PathBuf,
+    pub(super) token_digest: String,
+}
+
+impl Drop for SpawnedWorker {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            end_child(&mut child);
+            durable::discard(&self.svc_sock);
+        }
+    }
+}
+
+/// The outcome of starting a service worker outside the state lock.
+pub(super) struct Spawned {
+    pub(super) name: String,
+    pub(super) region_id: u64,
+    pub(super) generation: u32,
+    pub(super) token: String,
+    pub(super) outcome: Result<SpawnedWorker, String>,
 }
 
 /// What a request found out before its turn.
@@ -213,6 +603,8 @@ pub(super) enum Work {
 pub(super) struct Ready {
     processes: session::Seen,
     pub(super) pong: Option<Pong>,
+    pub(super) spawned: Option<Spawned>,
+    pub(super) restarted: Option<Restarted>,
     pub(super) copy: Option<Result<WorkspaceCopy, WorkflowError>>,
     reading: Option<Reading>,
 }
@@ -246,7 +638,8 @@ pub(super) struct Pong {
 }
 
 impl Work {
-    fn run(self, copies: &Turns, limits: &Limits<'_>, ready: &mut Ready) -> Result<(), Ended> {
+    fn run(self, lines: &Lines, limits: &Limits<'_>, ready: &mut Ready) -> Result<(), Ended> {
+        let copies = &lines.copies;
         let check = || {
             let over = |_| io::Error::other("the request ended");
             limits.check().map_err(over)
@@ -266,6 +659,82 @@ impl Work {
                 let said = HostedState::ping_service_sock(&sock, pid, &check);
                 ready.pong = Some(Pong { region, said });
             }
+            Self::SpawnService {
+                jail,
+                worker_bin,
+                limit,
+                name,
+                region_id,
+                generation,
+            } => {
+                ready.spawned = None;
+                #[cfg(test)]
+                if let Some(gate) = lines.take_spawn_gate() {
+                    gate.pause();
+                }
+                let token = format!(
+                    "svc:{name}:r{region_id}:g{generation}:{}",
+                    HostedState::random_service_token_hex(&name, region_id, generation)
+                );
+                let outcome = HostedState::spawn_service_worker_at(
+                    &jail,
+                    worker_bin.as_deref(),
+                    &name,
+                    region_id,
+                    generation,
+                    &token,
+                    limit,
+                    &check,
+                )
+                .map(|(child, pid, svc_sock, token_digest)| SpawnedWorker {
+                    child: Some(child),
+                    pid,
+                    svc_sock,
+                    token_digest,
+                });
+                ready.spawned = Some(Spawned {
+                    name,
+                    region_id,
+                    generation,
+                    token,
+                    outcome,
+                });
+            }
+            Self::RestartService(pending) => {
+                #[cfg(test)]
+                if let Some(gate) = lines.take_restart_gate() {
+                    gate.pause();
+                }
+                // Phase 1 already wrote OpIntent and retired the old worker; finish
+                // spawning within `worker_limit` unless the server is stopping or broken.
+                let stop_or_broken = || {
+                    if limits.is_stopped_or_broken() {
+                        Err(io::Error::other("server is stopping or broken"))
+                    } else {
+                        Ok(())
+                    }
+                };
+                let outcome = HostedState::spawn_service_worker_at(
+                    &pending.jail,
+                    pending.worker_bin.as_deref(),
+                    &pending.name,
+                    pending.new_region,
+                    pending.generation,
+                    &pending.new_token,
+                    pending.worker_limit,
+                    &stop_or_broken,
+                )
+                .map(|(child, pid, svc_sock, token_digest)| SpawnedWorker {
+                    child: Some(child),
+                    pid,
+                    svc_sock,
+                    token_digest,
+                });
+                ready.restarted = Some(Restarted { pending, outcome });
+                // Do NOT abort with `Ended::Deadline`/`Ended::Stopping` (`wrote=none`):
+                // Phase 2 must run to commit or report `OUTCOME_UNKNOWN`.
+                return Ok(());
+            }
             Self::Copy {
                 profile,
                 workspace,
@@ -281,9 +750,25 @@ impl Work {
                 let go_on = when_free(hold.as_ref(), &check);
                 ready.reading = Some(Reading::make(roots, mark, &go_on));
             }
+            Self::Panic => {
+                #[cfg(test)]
+                if let Some(gate) = lines.take_spawn_gate() {
+                    gate.pause();
+                }
+                panic!("injected pre-turn work panic");
+            }
         }
         // If it ended during the work, the result is only what was left of it.
         limits.check()
+    }
+}
+
+/// Drops any unconsumed pre-turn work if a handler panics before finishing its turn.
+struct ClearReady<'a>(&'a mut HostedState);
+
+impl Drop for ClearReady<'_> {
+    fn drop(&mut self) {
+        self.0.ready = None;
     }
 }
 
@@ -295,37 +780,103 @@ pub(super) fn attend(
     mut each: impl FnMut(&mut HostedState) -> Option<DispatchOutcome>,
 ) -> Result<Option<DispatchOutcome>, Ended> {
     let mut ready = Ready::default();
+    let limits = limits.with_broken(&lines.broken);
     loop {
-        let turn = lines.turns.take(limits)?;
-        let mut host = state.lock().map_err(|_| Ended::Broken)?;
-        host.ready = Some(ready);
-        let outcome = each(&mut host);
-        ready = host.ready.take().unwrap_or_default();
-        drop(host);
-        drop(turn);
+        let finalizing = ready.restarted.is_some();
+        if lines.is_broken() || state.is_poisoned() {
+            lines.mark_broken();
+            return Err(if finalizing {
+                Ended::Panicked
+            } else {
+                Ended::Broken
+            });
+        }
+        let turn = if finalizing {
+            lines.turns.take_final(&lines.broken)?
+        } else {
+            lines.turns.take(&limits)?
+        };
+        let next_ready = std::mem::take(&mut ready);
+        let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+            let Ok(mut host) = state.lock() else {
+                return Err(if finalizing {
+                    Ended::Panicked
+                } else {
+                    Ended::Broken
+                });
+            };
+            if lines.is_broken() {
+                return Err(if finalizing {
+                    Ended::Panicked
+                } else {
+                    Ended::Broken
+                });
+            }
+            host.ready = Some(next_ready);
+            let guard = ClearReady(&mut host);
+            let outcome = each(guard.0);
+            let next = guard.0.ready.take().unwrap_or_default();
+            drop(guard);
+            Ok((outcome, next))
+        }));
+        let outcome = match ran {
+            Ok(Ok((outcome, next))) => {
+                drop(turn);
+                ready = next;
+                outcome
+            }
+            Ok(Err(ended)) => {
+                lines.mark_broken();
+                drop(turn);
+                return Err(ended);
+            }
+            Err(_) => {
+                lines.mark_broken();
+                drop(turn);
+                return Err(Ended::Panicked);
+            }
+        };
         match outcome {
-            Some(DispatchOutcome::Later(work)) => work.run(&lines.copies, limits, &mut ready)?,
+            Some(DispatchOutcome::Later(work)) => {
+                match panic::catch_unwind(AssertUnwindSafe(|| work.run(lines, &limits, &mut ready)))
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(ended)) => return Err(ended),
+                    Err(_) => {
+                        lines.mark_broken();
+                        return Err(Ended::Panicked);
+                    }
+                }
+            }
             done => return Ok(done),
         }
     }
 }
 
-/// Wait until one more connection can be served.
-pub(super) fn wait_for_room<T>(live: &mut Vec<T>, ended: impl Fn(&T) -> bool, stop: &AtomicBool) {
-    live.retain(|worker| !ended(worker));
-    while live.len() >= MOST_CONNECTIONS && !stop.load(Ordering::SeqCst) {
-        thread::sleep(LOOK_EVERY);
-        live.retain(|worker| !ended(worker));
+impl HostedServer {
+    /// Whether a request panicked either while holding the server's state or
+    /// during pre-turn work.
+    pub fn is_broken(&self) -> bool {
+        self.lines.is_broken() || self.state.is_poisoned()
+    }
+
+    /// Observe whether this server broke even after `shutdown(self)` consumes it,
+    /// including a panic that occurs while open connections drain.
+    pub fn broken_after_shutdown(&self) -> impl Fn() -> bool + 'static {
+        let lines = Arc::clone(&self.lines);
+        let state = Arc::clone(&self.state);
+        move || lines.is_broken() || state.is_poisoned()
     }
 }
 
 impl HostedState {
-    /// The refusal of a request that never had its last turn.
+    /// The refusal of a request that never had its last turn, or panicked inside one.
     pub(super) fn refused_early(surface: &str, req: &JsonValue, e: &WorkflowError) -> JsonValue {
         let text = |key| req.get(key).and_then(JsonValue::as_str);
         let id = text("request_id").filter(|id| !id.is_empty());
         let participating = req.get("tool_participating") == Some(&JsonValue::Bool(true));
-        let reply = Self::err_envelope(
+        let method = text("method").and_then(Method::named);
+        let mut reply = Self::err_envelope(
             id.unwrap_or("invalid"),
             MediationPosture::from_participating(participating),
             surface,
@@ -333,7 +884,23 @@ impl HostedState {
             &e.message,
             e.details.clone(),
         );
-        Way::Out.reply(reply, text("method").and_then(Method::named))
+        if reply::class_in(&reply) == Some(reply::Class::UnknownOutcome) {
+            let vault_only = method.is_some_and(|m| {
+                let contract = m.contract();
+                contract.name.starts_with("secret.") && !contract.repeats()
+            });
+            if vault_only {
+                reply::name_vault_queries(&mut reply);
+            } else if let Some(principal) = text("principal").filter(|p| !p.is_empty()) {
+                let op_id = text("op_id")
+                    .filter(|op| !op.is_empty())
+                    .or(id)
+                    .unwrap_or("invalid");
+                let operation = reply::operation_ref(principal, op_id);
+                reply::name_status_query(&mut reply, principal, &operation);
+            }
+        }
+        Way::Out.reply(reply, method)
     }
 
     /// How this call learns about processes. A request from a socket has asked
@@ -356,11 +923,20 @@ impl HostedState {
         args: &JsonValue,
     ) -> Option<Work> {
         let ready = self.ready.as_ref()?;
+        if self
+            .faults
+            .panic_next_work
+            .as_ref()
+            .is_some_and(|flag| flag.swap(false, Ordering::SeqCst))
+        {
+            return Some(Work::Panic);
+        }
         // Of the previews, only this one reads files.
         let preview = args.get("dry_run") == Some(&JsonValue::Bool(true));
         if preview && method != Method::WorkspacePromote {
             return None;
         }
+        Self::validate_posture_claim(args).ok()?;
         let args = self.arguments(method, args).ok()?;
         let text = |key| args.get(key).and_then(JsonValue::as_str);
         // For the first three, decide as the turn will, and see which processes that
@@ -452,12 +1028,12 @@ impl HostedState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::bus::lease_tests::code;
     use crate::bus::{
-        BTreeMap, BufRead, BufReader, FosUnixClient, HostedAtlas, HostedServer, HostedWitness,
-        Path, ProfileJail, WITNESS_FILE, WitnessKind, mcp, reply, roundtrip_unix,
+        BTreeMap, BufRead, BufReader, FosUnixClient, HostedAtlas, HostedWitness, Path,
+        WITNESS_FILE, WitnessKind, mcp, roundtrip_unix,
     };
     use crate::witness::settle_tests::profile;
     use crate::workflow::{WorkspaceJail, workspace_init};
@@ -1166,5 +1742,1044 @@ mod tests {
         }
         assert_eq!(plane.seen(), before);
         plane.remove();
+    }
+
+    /// A handler panic inside `attend` poisons the state, reports the panicking
+    /// request as `OUTCOME_UNKNOWN` (never done), and wakes waiting and later
+    /// clients with a typed `SERVER_STOPPING` refusal within a bound (`fos-zckc7.26`).
+    #[test]
+    fn fos_zckc7_26_handler_panic_reports_unknown_and_wakes_waiters() {
+        let (root, _) = profile("t-panic-turn");
+        let jail = ProfileJail::open(&root).unwrap();
+        let state = Mutex::new(HostedState::open(jail).unwrap());
+        let lines = Lines::default();
+        let stop = AtomicBool::new(false);
+        let stays = || false;
+        let in_turn = AtomicBool::new(false);
+        let ran_after_panic = AtomicBool::new(false);
+
+        let (first, second, waited_elapsed) = thread::scope(|scope| {
+            let (state, lines, stop, stays, in_turn, ran_after_panic) =
+                (&state, &lines, &stop, &stays, &in_turn, &ran_after_panic);
+            let first = scope.spawn(move || {
+                let limits = Limits::new(HOUR, stays, stop);
+                attend(state, lines, &limits, |host| {
+                    // Simulate a handler that already recorded durable Witness intent
+                    // before panicking mid-turn.
+                    host.witness
+                        .append(
+                            "op-panic-1",
+                            "ann",
+                            WitnessKind::OpIntent,
+                            JsonValue::obj(vec![("method", text("lease.acquire"))]),
+                        )
+                        .unwrap();
+                    in_turn.store(true, Ordering::SeqCst);
+                    until("second client queued", || {
+                        lines.turns.line.lock().unwrap().numbers.len() >= 2
+                    });
+                    panic!("simulated handler panic");
+                })
+            });
+            until("first in turn", || in_turn.load(Ordering::SeqCst));
+            let started = Instant::now();
+            let second = scope.spawn(move || {
+                let limits = Limits::new(HOUR, stays, stop);
+                attend(state, lines, &limits, |_| {
+                    ran_after_panic.store(true, Ordering::SeqCst);
+                    Some(DispatchOutcome::Reply(JsonValue::obj(vec![])))
+                })
+            });
+            let first_res = first.join().unwrap();
+            let second_res = second.join().unwrap();
+            (first_res, second_res, started.elapsed())
+        });
+
+        assert!(state.is_poisoned(), "panic in turn must poison state");
+        assert!(lines.is_broken(), "panic in turn must mark lines broken");
+        assert!(
+            !ran_after_panic.load(Ordering::SeqCst),
+            "waiting client must never run on suspect post-panic state"
+        );
+        assert!(
+            waited_elapsed < Duration::from_secs(2),
+            "waiting client must wake quickly after panic, took {waited_elapsed:?}"
+        );
+
+        // Panicking request itself is reported as OUTCOME_UNKNOWN, never ok/done.
+        let Err(first_ended) = first else {
+            panic!("expected panicking turn to end with Err(Ended::Panicked)");
+        };
+        assert_eq!(first_ended, Ended::Panicked);
+        let panic_err = first_ended.refusal().unwrap();
+        assert_eq!(panic_err.code, "OUTCOME_UNKNOWN");
+        let req1 = JsonValue::obj(vec![
+            ("request_id", text("req-panic")),
+            ("principal", text("ann")),
+            ("op_id", text("op-panic-1")),
+            ("method", text("lease.acquire")),
+            ("tool_participating", JsonValue::Bool(true)),
+        ]);
+        let reply1 = HostedState::refused_early("fos", &req1, &panic_err);
+        assert_eq!(reply1.get("ok"), Some(&JsonValue::Bool(false)));
+        assert_eq!(code(&reply1), "OUTCOME_UNKNOWN");
+        assert_eq!(reply::exit_code(&reply1), 11);
+        let err1 = reply1.get("error").unwrap();
+        assert_eq!(err1.get("wrote"), Some(&text("unknown")));
+        assert_eq!(err1.get("retryable"), Some(&JsonValue::Bool(false)));
+        let fix1 = err1.get("fix").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(fix1.len(), 1);
+        let cmd1 = fix1[0].get("command").and_then(JsonValue::as_str).unwrap();
+        assert!(
+            cmd1.starts_with("fos op status ann op_"),
+            "unexpected fix command: {cmd1}"
+        );
+
+        // Non-repeating secret methods point to vault queries rather than `fos op status`.
+        let secret_req = JsonValue::obj(vec![
+            ("request_id", text("req-secret")),
+            ("principal", text("ann")),
+            ("op_id", text("op-secret-1")),
+            ("method", text("secret.add")),
+            ("tool_participating", JsonValue::Bool(true)),
+        ]);
+        let secret_reply = HostedState::refused_early("fos", &secret_req, &panic_err);
+        assert_eq!(code(&secret_reply), "OUTCOME_UNKNOWN");
+        let secret_fix = secret_reply
+            .get("error")
+            .and_then(|e| e.get("fix"))
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert!(
+            secret_fix
+                .iter()
+                .any(|c| c.get("command") == Some(&text("fos secret list")))
+        );
+
+        // Waiting client gets typed SERVER_STOPPING with wrote=none.
+        let Err(second_ended) = second else {
+            panic!("expected waiting turn to end with Err(Ended::Broken)");
+        };
+        assert_eq!(second_ended, Ended::Broken);
+        let broken_err = second_ended.refusal().unwrap();
+        assert_eq!(broken_err.code, "SERVER_STOPPING");
+        let req2 = JsonValue::obj(vec![
+            ("request_id", text("req-wait")),
+            ("principal", text("bob")),
+            ("op_id", text("op-wait-1")),
+            ("method", text("atlas.query")),
+            ("tool_participating", JsonValue::Bool(true)),
+        ]);
+        let reply2 = HostedState::refused_early("fos", &req2, &broken_err);
+        assert_eq!(reply2.get("ok"), Some(&JsonValue::Bool(false)));
+        assert_eq!(code(&reply2), "SERVER_STOPPING");
+        assert_eq!(reply::exit_code(&reply2), 7);
+        let err2 = reply2.get("error").unwrap();
+        assert_eq!(err2.get("wrote"), Some(&text("none")));
+        assert_eq!(err2.get("retryable"), Some(&JsonValue::Bool(true)));
+
+        // A third request arriving after the panic also fails closed immediately.
+        let third_start = Instant::now();
+        let third_limits = Limits::new(HOUR, &stays, &stop);
+        let third = attend(&state, &lines, &third_limits, |_| {
+            ran_after_panic.store(true, Ordering::SeqCst);
+            None
+        });
+        let Err(third_ended) = third else {
+            panic!("expected post-panic turn to end with Err(Ended::Broken)");
+        };
+        assert_eq!(third_ended, Ended::Broken);
+        assert!(third_start.elapsed() < Duration::from_secs(1));
+        assert!(!ran_after_panic.load(Ordering::SeqCst));
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Once a panic poisons `HostedServer`'s state, both `nerve.sock` and `mcp.sock`
+    /// answer the next client with a typed refusal within a bound instead of silently
+    /// closing connections, and shutdown still cleans up sockets (`fos-zckc7.26`).
+    #[test]
+    fn fos_zckc7_26_poisoned_server_gives_typed_refusals_over_both_sockets() {
+        let plane = Running::new("t-panic-sock");
+        let secret = plane.client().secret_of("ann").unwrap();
+
+        // Open an authenticated MCP session before the panic so we can send a
+        // `tools/call` on it right after the panic.
+        let mut mcp_stream = UnixStream::connect(plane.server.mcp_socket()).unwrap();
+        mcp_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        mcp_stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let init = JsonValue::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", JsonValue::Int(1)),
+            ("method", text("initialize")),
+            (
+                "params",
+                JsonValue::obj(vec![
+                    ("protocolVersion", text("2024-11-05")),
+                    ("capabilities", JsonValue::obj(vec![])),
+                    (
+                        "clientInfo",
+                        JsonValue::obj(vec![("name", text("t")), ("version", text("1"))]),
+                    ),
+                    (
+                        "_meta",
+                        JsonValue::obj(vec![(
+                            "fos/session",
+                            JsonValue::obj(vec![
+                                ("principal", text("ann")),
+                                ("secret", text(&secret)),
+                                ("participating", JsonValue::Bool(true)),
+                            ]),
+                        )]),
+                    ),
+                ]),
+            ),
+        ]);
+        let initialized = JsonValue::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("method", text("notifications/initialized")),
+        ]);
+        let ping = JsonValue::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", JsonValue::Int(2)),
+            ("method", text("ping")),
+        ]);
+        writeln!(mcp_stream, "{}", init.to_canonical_string()).unwrap();
+        let mut mcp_reader = BufReader::new(mcp_stream.try_clone().unwrap());
+        let mut line = String::new();
+        mcp_reader.read_line(&mut line).unwrap();
+        assert!(parse_json(line.trim()).unwrap().get("result").is_some());
+        writeln!(mcp_stream, "{}", initialized.to_canonical_string()).unwrap();
+        writeln!(mcp_stream, "{}", ping.to_canonical_string()).unwrap();
+        line.clear();
+        mcp_reader.read_line(&mut line).unwrap();
+        assert!(parse_json(line.trim()).unwrap().get("result").is_some());
+
+        assert!(!plane.server.is_broken());
+        // Poison the server's state mutex as an unhandled panic inside a turn would.
+        let state = Arc::clone(plane.server.state());
+        let panicked = thread::spawn(move || {
+            let guard = state.lock().unwrap();
+            panic!("poison server state at seq {}", guard.witness.head_seq());
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(plane.server.is_broken());
+
+        // Next Nerve client gets a typed SERVER_STOPPING refusal within a bound.
+        let started = Instant::now();
+        let frame = plane.frame(
+            ("bob", "after-panic"),
+            "atlas.query",
+            vec![],
+            JsonValue::Null,
+        );
+        let reply = roundtrip_unix(plane.server.nerve_socket(), &frame).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "next nerve client waited too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(reply.get("ok"), Some(&JsonValue::Bool(false)));
+        assert_eq!(code(&reply), "SERVER_STOPPING", "{reply:?}");
+        assert_eq!(reply::exit_code(&reply), 7);
+        let err = reply.get("error").unwrap();
+        assert_eq!(err.get("wrote"), Some(&text("none")));
+        assert_eq!(err.get("retryable"), Some(&JsonValue::Bool(true)));
+
+        // Next MCP `tools/call` on the existing session also gets a typed refusal.
+        let mcp_started = Instant::now();
+        let call = JsonValue::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", JsonValue::Int(3)),
+            ("method", text("tools/call")),
+            (
+                "params",
+                JsonValue::obj(vec![
+                    ("name", text("fos_atlas_query")),
+                    ("arguments", JsonValue::obj(vec![])),
+                ]),
+            ),
+        ]);
+        writeln!(mcp_stream, "{}", call.to_canonical_string()).unwrap();
+        line.clear();
+        mcp_reader.read_line(&mut line).unwrap();
+        assert!(
+            mcp_started.elapsed() < Duration::from_secs(2),
+            "next mcp client waited too long: {:?}",
+            mcp_started.elapsed()
+        );
+        let mcp_reply = parse_json(line.trim()).unwrap();
+        let env = mcp_reply
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .unwrap_or_else(|| panic!("expected typed MCP refusal, got {mcp_reply:?}"));
+        assert_eq!(code(env), "SERVER_STOPPING", "{env:?}");
+        assert_eq!(reply::exit_code(env), 7);
+        assert_eq!(
+            env.get("error").and_then(|e| e.get("wrote")),
+            Some(&text("none"))
+        );
+
+        drop(mcp_reader);
+        drop(mcp_stream);
+        let Running {
+            root, ws, server, ..
+        } = plane;
+        assert!(server.shutdown().unwrap(), "sockets must unlink cleanly");
+        // A fresh server can open the profile again from Witness.
+        let fresh =
+            HostedServer::start_with_workspace(ProfileJail::open(&root).unwrap(), ws.clone())
+                .unwrap();
+        let mut client = FosUnixClient::new(fresh.nerve_socket().to_owned());
+        let ok = client
+            .call(
+                "bob",
+                true,
+                "after-restart",
+                "atlas.query",
+                JsonValue::obj(vec![]),
+            )
+            .unwrap();
+        assert_eq!(code(&ok), "ok", "{ok:?}");
+        assert!(fresh.shutdown().unwrap());
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&ws).unwrap();
+    }
+
+    struct RemoveDir(PathBuf);
+    impl Drop for RemoveDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    pub(crate) fn write_gated_worker_script(gate_dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = gate_dir.join("gated_worker.py");
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import json, os, socket, sys, threading, time
+
+args = sys.argv[1:]
+sock_path = args[args.index("--sock") + 1]
+svc_name = args[args.index("--name") + 1]
+region = int(args[args.index("--region") + 1])
+gen = int(args[args.index("--gen") + 1])
+gate_dir = {gate_dir:?}
+
+def watch_stdin():
+    try:
+        sys.stdin.buffer.read()
+    except Exception:
+        pass
+    os._exit(0)
+threading.Thread(target=watch_stdin, daemon=True).start()
+
+rec = {{"name": svc_name, "region": region, "gen": gen, "sock": sock_path, "pid": os.getpid()}}
+rec_path = os.path.join(gate_dir, f"{{svc_name}}-g{{gen}}.json")
+tmp_path = f"{{rec_path}}.{{os.getpid()}}.tmp"
+with open(tmp_path, "w") as f:
+    json.dump(rec, f)
+os.replace(tmp_path, rec_path)
+with open(os.path.join(gate_dir, f"spawn-{{os.getpid()}}.json"), "w") as f:
+    json.dump(rec, f)
+
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+os.chmod(sock_path, 0o600)
+srv.listen(8)
+
+ready = {{
+    "ready": True,
+    "service": svc_name,
+    "pid": os.getpid(),
+    "region": region,
+    "gen": gen,
+    "sock": sock_path,
+}}
+print(json.dumps(ready), flush=True)
+
+hold_flag = os.path.join(gate_dir, f"{{svc_name}}.hold")
+release_flag = os.path.join(gate_dir, f"{{svc_name}}.release")
+at_ping_flag = os.path.join(gate_dir, f"{{svc_name}}.at_ping")
+
+while True:
+    conn, _ = srv.accept()
+    with conn:
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        if not data:
+            continue
+        if os.path.exists(hold_flag):
+            open(at_ping_flag, "w").close()
+            while not os.path.exists(release_flag):
+                time.sleep(0.005)
+        reply = {{
+            "ok": True,
+            "service": svc_name,
+            "pid": os.getpid(),
+            "region": region,
+            "gen": gen,
+            "token_digest": "test-digest",
+        }}
+        conn.sendall((json.dumps(reply) + "\n").encode())
+"#,
+            gate_dir = gate_dir.to_string_lossy()
+        );
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        script
+    }
+
+    fn read_spawn_record(gate_dir: &Path, name: &str, generation: u32) -> (u64, String) {
+        let path = gate_dir.join(format!("{name}-g{generation}.json"));
+        let raw = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
+        let parsed = parse_json(raw.trim()).unwrap();
+        let region = parsed.get("region").and_then(JsonValue::as_u64).unwrap();
+        let sock = parsed
+            .get("sock")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+        (region, sock)
+    }
+
+    fn assert_all_spawns_unique(gate_dir: &Path) {
+        let mut regions = BTreeSet::new();
+        let mut socks = BTreeSet::new();
+        let mut count = 0usize;
+        for entry in fs::read_dir(gate_dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("spawn-") || !name.ends_with(".json") {
+                continue;
+            }
+            let raw = fs::read_to_string(entry.path()).unwrap();
+            let parsed = parse_json(raw.trim()).unwrap();
+            let region = parsed.get("region").and_then(JsonValue::as_u64).unwrap();
+            let sock = parsed
+                .get("sock")
+                .and_then(JsonValue::as_str)
+                .unwrap()
+                .to_owned();
+            assert!(
+                regions.insert(region),
+                "duplicate region {region} across spawns in {gate_dir:?}"
+            );
+            assert!(
+                socks.insert(sock.clone()),
+                "duplicate socket {sock} across spawns in {gate_dir:?}"
+            );
+            count += 1;
+        }
+        assert!(count >= 3, "expected at least 3 worker spawns, got {count}");
+    }
+
+    /// Holding A in its spawn while a second start B runs out of time must not
+    /// let a concurrent `service.restart` C reuse A's region id or socket path
+    /// (`fos-zckc7.26`).
+    #[test]
+    fn fos_zckc7_26_waiting_start_timeout_does_not_overlap_restart_region() {
+        let plane = Running::new("t-reg-wait");
+        let gate_dir = RemoveDir(plane.root.with_extension("gate"));
+        fs::create_dir(&gate_dir.0).unwrap();
+        let script = write_gated_worker_script(&gate_dir.0);
+        {
+            let mut state = plane.server.state().lock().unwrap();
+            state.faults.service_worker_bin = Some(script);
+            state.faults.service_worker_limit = Some(Duration::from_secs(10));
+        }
+
+        // Start service `c` first so `service.restart("c")` has a live worker to replace.
+        let c_start = roundtrip_unix(
+            plane.server.nerve_socket(),
+            &plane.frame(
+                ("ann", "op-c-start"),
+                "service.start",
+                vec![("name", text("c"))],
+                JsonValue::Null,
+            ),
+        )
+        .unwrap();
+        assert_eq!(code(&c_start), "ok", "{c_start:?}");
+
+        // Hold A at its initial ping and hold B silent so B hits its short deadline.
+        fs::write(gate_dir.0.join("a.hold"), b"").unwrap();
+        fs::write(gate_dir.0.join("b.hold"), b"").unwrap();
+
+        let (reply_a, reply_b, reply_c) = thread::scope(|scope| {
+            let a_frame = plane.frame(
+                ("ann", "op-a-start"),
+                "service.start",
+                vec![("name", text("a"))],
+                JsonValue::Null,
+            );
+            let sock = plane.server.nerve_socket();
+            let t_a = scope.spawn(move || roundtrip_unix(sock, &a_frame).unwrap());
+            until("A held at ping", || gate_dir.0.join("a.at_ping").exists());
+
+            // B times out while A is still spawning.
+            let b_frame = plane.frame(
+                ("bob", "op-b-start"),
+                "service.start",
+                vec![("name", text("b"))],
+                JsonValue::Int(200),
+            );
+            let reply_b = roundtrip_unix(sock, &b_frame).unwrap();
+
+            // C restarts while A is still held in its spawn.
+            let c_frame = plane.frame(
+                ("ann", "op-c-restart"),
+                "service.restart",
+                vec![("name", text("c"))],
+                JsonValue::Null,
+            );
+            let reply_c = roundtrip_unix(sock, &c_frame).unwrap();
+
+            // Release A's gate so A finishes cleanly.
+            fs::write(gate_dir.0.join("a.release"), b"").unwrap();
+            (t_a.join().unwrap(), reply_b, reply_c)
+        });
+
+        assert_eq!(code(&reply_b), "DEADLINE_EXCEEDED", "{reply_b:?}");
+        assert_all_spawns_unique(&gate_dir.0);
+        let (a_region, a_sock) = read_spawn_record(&gate_dir.0, "a", 1);
+        let (c_region, c_sock) = read_spawn_record(&gate_dir.0, "c", 2);
+        assert_ne!(
+            a_region, c_region,
+            "start(a) and restart(c) reused region {a_region} (a_sock={a_sock}, c_sock={c_sock})"
+        );
+        assert_ne!(
+            a_sock, c_sock,
+            "start(a) and restart(c) reused socket path {a_sock}"
+        );
+        assert_eq!(code(&reply_c), "ok", "{reply_c:?}");
+        assert_eq!(code(&reply_a), "ok", "{reply_a:?}");
+
+        let ping_a = roundtrip_unix(
+            plane.server.nerve_socket(),
+            &plane.frame(
+                ("ann", "op-ping-a"),
+                "service.ping",
+                vec![("name", text("a"))],
+                JsonValue::Null,
+            ),
+        )
+        .unwrap();
+        let ping_c = roundtrip_unix(
+            plane.server.nerve_socket(),
+            &plane.frame(
+                ("ann", "op-ping-c"),
+                "service.ping",
+                vec![("name", text("c"))],
+                JsonValue::Null,
+            ),
+        )
+        .unwrap();
+        assert_eq!(code(&ping_a), "ok", "{ping_a:?}");
+        assert_eq!(code(&ping_c), "ok", "{ping_c:?}");
+        plane.remove();
+    }
+
+    /// Pausing A between the floor check and claim (or before spawning) while C
+    /// restarts must still give A and C distinct region ids and socket paths
+    /// (`fos-zckc7.26`).
+    #[test]
+    fn fos_zckc7_26_start_and_restart_do_not_share_region_across_claim_gap() {
+        let plane = Running::new("t-reg-gap");
+        let gate_dir = RemoveDir(plane.root.with_extension("gate"));
+        fs::create_dir(&gate_dir.0).unwrap();
+        let script = write_gated_worker_script(&gate_dir.0);
+        {
+            let mut state = plane.server.state().lock().unwrap();
+            state.faults.service_worker_bin = Some(script);
+            state.faults.service_worker_limit = Some(Duration::from_secs(10));
+        }
+
+        let c_start = roundtrip_unix(
+            plane.server.nerve_socket(),
+            &plane.frame(
+                ("ann", "op-gap-c-start"),
+                "service.start",
+                vec![("name", text("c"))],
+                JsonValue::Null,
+            ),
+        )
+        .unwrap();
+        assert_eq!(code(&c_start), "ok", "{c_start:?}");
+
+        let gate = Arc::new(Gate::new());
+        plane.server.lines.set_spawn_gate(Arc::clone(&gate));
+
+        let (reply_a, reply_c) = thread::scope(|scope| {
+            let a_frame = plane.frame(
+                ("ann", "op-gap-a-start"),
+                "service.start",
+                vec![("name", text("a"))],
+                JsonValue::Null,
+            );
+            let sock = plane.server.nerve_socket();
+            let t_a = scope.spawn(move || roundtrip_unix(sock, &a_frame).unwrap());
+            gate.wait_arrived();
+
+            let c_frame = plane.frame(
+                ("ann", "op-gap-c-restart"),
+                "service.restart",
+                vec![("name", text("c"))],
+                JsonValue::Null,
+            );
+            let reply_c = roundtrip_unix(sock, &c_frame).unwrap();
+            gate.release();
+            (t_a.join().unwrap(), reply_c)
+        });
+
+        assert_all_spawns_unique(&gate_dir.0);
+        let (a_region, a_sock) = read_spawn_record(&gate_dir.0, "a", 1);
+        let (c_region, c_sock) = read_spawn_record(&gate_dir.0, "c", 2);
+        assert_ne!(
+            a_region, c_region,
+            "start(a) and restart(c) reused region {a_region} (a_sock={a_sock}, c_sock={c_sock})"
+        );
+        assert_ne!(
+            a_sock, c_sock,
+            "start(a) and restart(c) reused socket path {a_sock}"
+        );
+        assert_eq!(code(&reply_c), "ok", "{reply_c:?}");
+        assert_eq!(code(&reply_a), "ok", "{reply_a:?}");
+
+        let ping_a = roundtrip_unix(
+            plane.server.nerve_socket(),
+            &plane.frame(
+                ("ann", "op-gap-ping-a"),
+                "service.ping",
+                vec![("name", text("a"))],
+                JsonValue::Null,
+            ),
+        )
+        .unwrap();
+        let ping_c = roundtrip_unix(
+            plane.server.nerve_socket(),
+            &plane.frame(
+                ("ann", "op-gap-ping-c"),
+                "service.ping",
+                vec![("name", text("c"))],
+                JsonValue::Null,
+            ),
+        )
+        .unwrap();
+        assert_eq!(code(&ping_a), "ok", "{ping_a:?}");
+        assert_eq!(code(&ping_c), "ok", "{ping_c:?}");
+        plane.remove();
+    }
+
+    /// A silent or slow worker in `service.start` must not block an unrelated
+    /// `service.start` (`fos-zckc7.26` / L1-3).
+    #[test]
+    fn fos_zckc7_26_silent_start_does_not_block_unrelated_service_start() {
+        let plane = Running::new("t-l1-3");
+        let gate_dir = RemoveDir(plane.root.with_extension("gate"));
+        fs::create_dir(&gate_dir.0).unwrap();
+        let script = write_gated_worker_script(&gate_dir.0);
+        {
+            let mut state = plane.server.state().lock().unwrap();
+            state.faults.service_worker_bin = Some(script);
+            state.faults.service_worker_limit = Some(Duration::from_millis(1200));
+        }
+
+        // Hold `svc-slow` at its ping gate (never released) so it hits worker limit,
+        // while `svc-fast` answers immediately.
+        fs::write(gate_dir.0.join("svc-slow.hold"), b"").unwrap();
+        let sock = plane.server.nerve_socket();
+        let (slow_reply, fast_reply) = thread::scope(|scope| {
+            let slow_frame = plane.frame(
+                ("ann", "op-l13-slow"),
+                "service.start",
+                vec![("name", text("svc-slow"))],
+                JsonValue::Int(5_000),
+            );
+            let t_slow = scope.spawn(move || roundtrip_unix(sock, &slow_frame).unwrap());
+            until("svc-slow held at ping", || {
+                gate_dir.0.join("svc-slow.at_ping").exists()
+            });
+
+            let fast_frame = plane.frame(
+                ("bob", "op-l13-fast"),
+                "service.start",
+                vec![("name", text("svc-fast"))],
+                JsonValue::Int(1_500),
+            );
+            let fast_reply = roundtrip_unix(sock, &fast_frame).unwrap();
+            assert!(
+                !t_slow.is_finished(),
+                "svc-fast must finish while svc-slow is still waiting"
+            );
+            (t_slow.join().unwrap(), fast_reply)
+        });
+
+        assert_eq!(code(&fast_reply), "ok", "{fast_reply:?}");
+        assert_eq!(code(&slow_reply), "SERVICE_SPAWN_ERROR", "{slow_reply:?}");
+        let ping_fast = roundtrip_unix(
+            sock,
+            &plane.frame(
+                ("bob", "op-l13-ping-fast"),
+                "service.ping",
+                vec![("name", text("svc-fast"))],
+                JsonValue::Null,
+            ),
+        )
+        .unwrap();
+        assert_eq!(code(&ping_fast), "ok", "{ping_fast:?}");
+        plane.remove();
+    }
+
+    /// MCP `service.restart` without an explicit `fos/op_id` must use one `op_id`
+    /// across Turn 1, Turn 2, and `_meta["fos/op_id"]`, so `op.reconcile` (`fos op
+    /// status`) finds the operation both on healthy restart and when the replacement
+    /// fails (`fos-zckc7.26` / L1-4).
+    #[test]
+    fn fos_zckc7_26_mcp_service_restart_op_id_matches_op_status() {
+        use std::os::unix::fs::PermissionsExt;
+        let plane = Running::new("t-l1-4-opid");
+        let gate_dir = RemoveDir(plane.root.with_extension("gate"));
+        fs::create_dir(&gate_dir.0).unwrap();
+        let good_script = write_gated_worker_script(&gate_dir.0);
+        let fail_script = gate_dir.0.join("fail_worker.sh");
+        fs::write(&fail_script, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o700)).unwrap();
+
+        {
+            let mut state = plane.server.state().lock().unwrap();
+            state.faults.service_worker_bin = Some(good_script);
+            state.faults.service_worker_limit = Some(Duration::from_secs(10));
+        }
+        let started = roundtrip_unix(
+            plane.server.nerve_socket(),
+            &plane.frame(
+                ("ann", "op-l14-start"),
+                "service.start",
+                vec![("name", text("web"))],
+                JsonValue::Null,
+            ),
+        )
+        .unwrap();
+        assert_eq!(code(&started), "ok", "{started:?}");
+
+        let secret = plane.client().secret_of("ann").unwrap();
+        let restart_req = |rpc_id: i64| {
+            JsonValue::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", JsonValue::Int(rpc_id)),
+                ("method", text("tools/call")),
+                (
+                    "params",
+                    JsonValue::obj(vec![
+                        ("name", text("fos_catalogue_invoke")),
+                        (
+                            "arguments",
+                            JsonValue::obj(vec![
+                                ("name", text("service.restart")),
+                                ("arguments", JsonValue::obj(vec![("name", text("web"))])),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])
+        };
+
+        // 1. Healthy replacement: `_meta["fos/op_id"]` must resolve via `op.reconcile` as Committed.
+        let ok_reply = mcp::request_as(
+            plane.server.mcp_socket(),
+            ("ann", &secret, true),
+            &restart_req(1),
+        )
+        .unwrap();
+        let ok_env = ok_reply
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .unwrap();
+        assert_eq!(code(ok_env), "ok", "{ok_reply:?}");
+        let ok_op_id = ok_reply
+            .get("result")
+            .and_then(|r| r.get("_meta"))
+            .and_then(|m| m.get("fos/op_id"))
+            .and_then(JsonValue::as_str)
+            .expect("healthy MCP restart must include _meta.fos/op_id")
+            .to_owned();
+        let ok_status = roundtrip_unix(
+            plane.server.nerve_socket(),
+            &plane.frame(
+                ("ann", "op-l14-check-ok"),
+                "op.reconcile",
+                vec![("op_id", text(&ok_op_id))],
+                JsonValue::Null,
+            ),
+        )
+        .unwrap();
+        assert_eq!(code(&ok_status), "ok", "{ok_status:?}");
+        assert_eq!(
+            ok_status
+                .get("data")
+                .and_then(|d| d.get("status"))
+                .and_then(JsonValue::as_str),
+            Some("Committed"),
+            "op.reconcile for healthy MCP _meta fos/op_id `{ok_op_id}` missed record: {ok_status:?}"
+        );
+
+        // 2. Failing replacement: `_meta["fos/op_id"]` must resolve as UnresolvedAfterDurableIntent
+        //    and `error.fix` must name the same operation reference.
+        {
+            let mut state = plane.server.state().lock().unwrap();
+            state.faults.service_worker_bin = Some(fail_script);
+        }
+        let fail_reply = mcp::request_as(
+            plane.server.mcp_socket(),
+            ("ann", &secret, true),
+            &restart_req(2),
+        )
+        .unwrap();
+        let fail_env = fail_reply
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .unwrap();
+        assert_eq!(code(fail_env), "OUTCOME_UNKNOWN", "{fail_reply:?}");
+        let fail_op_id = fail_reply
+            .get("result")
+            .and_then(|r| r.get("_meta"))
+            .and_then(|m| m.get("fos/op_id"))
+            .and_then(JsonValue::as_str)
+            .expect("failed MCP restart must include _meta.fos/op_id")
+            .to_owned();
+        let fail_status = roundtrip_unix(
+            plane.server.nerve_socket(),
+            &plane.frame(
+                ("ann", "op-l14-check-fail"),
+                "op.reconcile",
+                vec![("op_id", text(&fail_op_id))],
+                JsonValue::Null,
+            ),
+        )
+        .unwrap();
+        assert_eq!(code(&fail_status), "ok", "{fail_status:?}");
+        assert_eq!(
+            fail_status
+                .get("data")
+                .and_then(|d| d.get("status"))
+                .and_then(JsonValue::as_str),
+            Some("UnresolvedAfterDurableIntent"),
+            "op.reconcile for failed MCP _meta fos/op_id `{fail_op_id}` missed record: {fail_status:?}"
+        );
+        let expected_cmd = format!(
+            "fos op status ann {}",
+            reply::operation_ref("ann", &fail_op_id)
+        );
+        let fix_cmd = fail_env
+            .get("error")
+            .and_then(|e| e.get("fix"))
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|f| f.get("command"))
+            .and_then(JsonValue::as_str);
+        assert_eq!(
+            fix_cmd,
+            Some(expected_cmd.as_str()),
+            "error.fix must match _meta fos/op_id: {fail_reply:?}"
+        );
+        plane.remove();
+    }
+
+    /// When an MCP `tools/call` panics in its turn or pre-turn work, the returned
+    /// `OUTCOME_UNKNOWN` reply must carry both `_meta["fos/op_id"]` and the
+    /// `fos op status` recovery command in `error.fix` (`fos-zckc7.26` / L1-4).
+    #[test]
+    fn fos_zckc7_26_mcp_panic_preserves_op_id_and_recovery_fix() {
+        // Case A: explicit `_meta["fos/op_id"]`, panic inside handler turn.
+        let plane = Running::new("t-l1-4-panic-explicit");
+        {
+            let mut state = plane.server.state().lock().unwrap();
+            state.faults.panic_next_op = Some("mcp-boom-explicit".into());
+        }
+        let secret = plane.client().secret_of("ann").unwrap();
+        let req_explicit = JsonValue::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", JsonValue::Int(1)),
+            ("method", text("tools/call")),
+            (
+                "params",
+                JsonValue::obj(vec![
+                    ("name", text("fos_catalogue_invoke")),
+                    (
+                        "arguments",
+                        JsonValue::obj(vec![
+                            ("name", text("lease.acquire")),
+                            ("arguments", JsonValue::obj(vec![("path", text("a"))])),
+                        ]),
+                    ),
+                    (
+                        "_meta",
+                        JsonValue::obj(vec![("fos/op_id", text("mcp-boom-explicit"))]),
+                    ),
+                ]),
+            ),
+        ]);
+        let reply_a = mcp::request_as(
+            plane.server.mcp_socket(),
+            ("ann", &secret, true),
+            &req_explicit,
+        )
+        .unwrap();
+        let env_a = reply_a
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .unwrap();
+        assert_eq!(code(env_a), "OUTCOME_UNKNOWN", "{reply_a:?}");
+        assert_eq!(reply::exit_code(env_a), 11);
+        assert_eq!(
+            reply_a
+                .get("result")
+                .and_then(|r| r.get("_meta"))
+                .and_then(|m| m.get("fos/op_id"))
+                .and_then(JsonValue::as_str),
+            Some("mcp-boom-explicit"),
+            "MCP panic reply must preserve _meta.fos/op_id: {reply_a:?}"
+        );
+        let expected_a = format!(
+            "fos op status ann {}",
+            reply::operation_ref("ann", "mcp-boom-explicit")
+        );
+        let fix_a = env_a
+            .get("error")
+            .and_then(|e| e.get("fix"))
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|f| f.get("command"))
+            .and_then(JsonValue::as_str);
+        assert_eq!(
+            fix_a,
+            Some(expected_a.as_str()),
+            "MCP panic reply must carry fos op status fix: {reply_a:?}"
+        );
+        let Running {
+            root, ws, server, ..
+        } = plane;
+        assert!(server.shutdown().unwrap());
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&ws).unwrap();
+
+        // Case B: auto-generated `op_id` (chosen once before Turn 1), panic inside Work::run.
+        let plane = Running::new("t-l1-4-panic-auto");
+        {
+            let mut state = plane.server.state().lock().unwrap();
+            state.faults.panic_next_work = Some(Arc::new(AtomicBool::new(true)));
+        }
+        let secret = plane.client().secret_of("ann").unwrap();
+        let req_auto = JsonValue::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", JsonValue::Int(2)),
+            ("method", text("tools/call")),
+            (
+                "params",
+                JsonValue::obj(vec![
+                    ("name", text("fos_atlas_query")),
+                    ("arguments", JsonValue::obj(vec![])),
+                ]),
+            ),
+        ]);
+        let reply_b =
+            mcp::request_as(plane.server.mcp_socket(), ("ann", &secret, true), &req_auto).unwrap();
+        let env_b = reply_b
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .unwrap();
+        assert_eq!(code(env_b), "OUTCOME_UNKNOWN", "{reply_b:?}");
+        let auto_op_id = reply_b
+            .get("result")
+            .and_then(|r| r.get("_meta"))
+            .and_then(|m| m.get("fos/op_id"))
+            .and_then(JsonValue::as_str)
+            .expect("auto-generated MCP op_id must appear in panic _meta");
+        let expected_b = format!(
+            "fos op status ann {}",
+            reply::operation_ref("ann", auto_op_id)
+        );
+        let fix_b = env_b
+            .get("error")
+            .and_then(|e| e.get("fix"))
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|f| f.get("command"))
+            .and_then(JsonValue::as_str);
+        assert_eq!(
+            fix_b,
+            Some(expected_b.as_str()),
+            "auto-generated MCP panic fix must match _meta fos/op_id: {reply_b:?}"
+        );
+        let Running {
+            root, ws, server, ..
+        } = plane;
+        assert!(server.shutdown().unwrap());
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&ws).unwrap();
+    }
+
+    /// A panic that occurs while open connections drain during `shutdown()` must
+    /// still be observed afterwards by `broken_after_shutdown()` (`fos-zckc7.26`).
+    #[test]
+    fn fos_zckc7_26_broken_after_shutdown_sees_panic_during_drain() {
+        let plane = Running::new("t-drain-panic");
+        let Running {
+            root, ws, server, ..
+        } = plane;
+        let stop = Arc::clone(&server.stop);
+        let sock = server.nerve_socket().to_owned();
+        let secret = FosUnixClient::new(sock.clone()).secret_of("ann").unwrap();
+        let boom_frame = JsonValue::obj(vec![
+            ("request_id", text("r-drain")),
+            ("surface", text("fos")),
+            ("principal", text("ann")),
+            ("session", text(&secret)),
+            ("tool_participating", JsonValue::Bool(true)),
+            ("op_id", text("op-drain-boom")),
+            ("method", text("atlas.query")),
+            ("args", JsonValue::obj(vec![])),
+        ]);
+        let gate = Arc::new(Gate::new());
+        server.lines.set_spawn_gate(Arc::clone(&gate));
+        server.state().lock().unwrap().faults.panic_next_work =
+            Some(Arc::new(AtomicBool::new(true)));
+        let check_broken = server.broken_after_shutdown();
+        assert!(!server.is_broken());
+        assert!(!check_broken());
+
+        let (reply, clean) = thread::scope(|scope| {
+            let req = scope.spawn(move || roundtrip_unix(&sock, &boom_frame).unwrap());
+            // Request is paused inside `Work::Panic` before panicking.
+            gate.wait_arrived();
+            assert!(!server.is_broken());
+            let ending = scope.spawn(move || server.shutdown().unwrap());
+            until("shutdown started", || stop.load(Ordering::SeqCst));
+            assert!(!check_broken());
+            // Release so the panic happens during shutdown drain.
+            gate.release();
+            (req.join().unwrap(), ending.join().unwrap())
+        });
+
+        assert!(clean, "sockets must unlink cleanly");
+        assert!(
+            check_broken(),
+            "broken_after_shutdown must observe a panic that occurred during shutdown drain"
+        );
+        assert_eq!(code(&reply), "OUTCOME_UNKNOWN", "{reply:?}");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&ws).unwrap();
     }
 }

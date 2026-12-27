@@ -3865,11 +3865,21 @@ fn verify_scoped_mcp(server: &HostedServer) {
         "expected MCP channel interrupted error in stderr, got: {}",
         String::from_utf8_lossy(&bad_out.stderr)
     );
+    let bad_stdout = String::from_utf8_lossy(&bad_out.stdout);
+    let bad_lines: Vec<JsonValue> = bad_stdout
+        .lines()
+        .map(|l| parse_json(l).expect("valid JSON-RPC line"))
+        .collect();
     assert_eq!(
-        String::from_utf8_lossy(&bad_out.stdout).lines().count(),
-        1,
-        "mismatched tools/list reply must not be forwarded to stdout: {}",
-        String::from_utf8_lossy(&bad_out.stdout)
+        bad_lines.len(),
+        2,
+        "expected initialize reply + one JSON-RPC error for id 77 (never the forged reply): {bad_stdout}"
+    );
+    assert_eq!(bad_lines[1].get("id"), Some(&JsonValue::Int(77)));
+    assert!(bad_lines[1].get("error").is_some());
+    assert!(
+        !bad_stdout.contains("forged-stdio-id"),
+        "mismatched tools/list reply must not be forwarded to stdout: {bad_stdout}"
     );
     // Clear fault if not consumed (should have been consumed).
     assert!(
@@ -6325,5 +6335,908 @@ mod fos_644h7_tests {
         let server = HostedServer::start(jail).unwrap();
         assert_views(&server, "restarted");
         assert!(server.shutdown().unwrap());
+    }
+}
+
+mod fos_zckc7_26_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    fn pid_alive(pid: u32) -> bool {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn wait_until(what: &str, limit: Duration, mut pred: impl FnMut() -> bool) {
+        let end = Instant::now() + limit;
+        while !pred() {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Write a tiny executable Python script that mimics `service-worker` up to
+    /// printing its ready JSON line and binding `--sock`, records its PID to
+    /// `pidfile`, accepts connections on `--sock`, and then stays silent forever.
+    fn write_silent_worker_script(dir: &Path, name: &str, pidfile: &Path) -> PathBuf {
+        let script = dir.join(name);
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import json, os, socket, sys, time
+
+args = sys.argv[1:]
+sock_path = args[args.index("--sock") + 1]
+svc_name = args[args.index("--name") + 1]
+region = int(args[args.index("--region") + 1])
+gen = int(args[args.index("--gen") + 1])
+
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+os.chmod(sock_path, 0o600)
+srv.listen(8)
+
+pid = os.getpid()
+pid_tmp = {pidfile:?} + ".tmp"
+with open(pid_tmp, "w") as f:
+    f.write(str(pid))
+os.replace(pid_tmp, {pidfile:?})
+
+ready = {{
+    "ready": True,
+    "service": svc_name,
+    "pid": pid,
+    "region": region,
+    "gen": gen,
+    "sock": sock_path,
+}}
+print(json.dumps(ready), flush=True)
+
+# Accept the initial ping connection and stay silent without replying.
+conns = []
+while True:
+    try:
+        conn, _ = srv.accept()
+        conns.append(conn)
+    except Exception:
+        time.sleep(1)
+"#,
+            pidfile = pidfile.to_string_lossy()
+        );
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        script
+    }
+
+    /// After a handler panics inside a real Nerve request, the panicking request
+    /// itself is reported as `OUTCOME_UNKNOWN` (never `ok`), `is_broken()` is true,
+    /// subsequent Nerve and MCP clients get typed `SERVER_STOPPING` refusals within
+    /// a bound instead of EOF, and a fresh server recovers cleanly from Witness
+    /// (`fos-zckc7.26` Item 1).
+    #[test]
+    fn fos_zckc7_26_handler_panic_reports_unknown_and_typed_refusals() {
+        let shared = Shared::new("panic-op");
+        let server = shared.serve();
+        let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let mut mcp = McpUnixClient::new(&server);
+        assert_eq!(
+            verdict(
+                &fos.call("alice", true, "before-panic", "atlas.query", text_args(&[]))
+                    .unwrap()
+            ),
+            "ok"
+        );
+        assert!(!server.is_broken());
+
+        // Inject a panic inside `serve()` for `op-boom`.
+        server.state().lock().unwrap().faults_mut().panic_next_op = Some("op-boom".into());
+        let panic_reply = fos
+            .call(
+                "alice",
+                true,
+                "op-boom",
+                "lease.acquire",
+                text_args(&[("path", "a")]),
+            )
+            .expect("panicking request must receive a typed OUTCOME_UNKNOWN reply, not EOF");
+        assert_eq!(
+            panic_reply.get("ok").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(verdict(&panic_reply), "OUTCOME_UNKNOWN", "{panic_reply:?}");
+        assert_eq!(hosted_plane::reply::exit_code(&panic_reply), 11);
+        let panic_err = panic_reply.get("error").unwrap();
+        assert_eq!(
+            panic_err.get("wrote").and_then(JsonValue::as_str),
+            Some("unknown")
+        );
+        assert_eq!(
+            panic_err.get("retryable").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        let fix = panic_err.get("fix").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(fix.len(), 1);
+        assert!(
+            fix[0]
+                .get("command")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|cmd| cmd.starts_with("fos op status alice op_")),
+            "unexpected fix: {fix:?}"
+        );
+        assert!(server.is_broken());
+        assert!(server.state().is_poisoned());
+
+        // Next Nerve client gets a typed SERVER_STOPPING refusal within a bound,
+        // never TransportInterrupted / EOF.
+        let start = Instant::now();
+        let reply = fos
+            .call("alice", true, "after-panic", "atlas.query", text_args(&[]))
+            .expect("broken server must return a typed refusal rather than EOF");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "next Nerve client took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(reply.get("ok").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(verdict(&reply), "SERVER_STOPPING", "{reply:?}");
+        assert_eq!(hosted_plane::reply::exit_code(&reply), 7);
+        let err = reply.get("error").unwrap();
+        assert_eq!(err.get("wrote").and_then(JsonValue::as_str), Some("none"));
+        assert_eq!(
+            err.get("retryable").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        // Next MCP client gets a typed JSON-RPC refusal on handshake rather than EOF.
+        let mcp_start = Instant::now();
+        let mcp_err = mcp
+            .call_tool(
+                "alice",
+                true,
+                "mcp-after-panic",
+                "atlas.query",
+                text_args(&[]),
+            )
+            .expect_err("broken server must refuse MCP client");
+        assert!(
+            mcp_start.elapsed() < Duration::from_secs(2),
+            "next MCP client took {:?}",
+            mcp_start.elapsed()
+        );
+        match mcp_err {
+            PlaneError::InvalidInput(msg) => {
+                assert!(
+                    msg.contains("panicked") && msg.contains("stopping"),
+                    "unexpected MCP refusal: {msg}"
+                );
+            }
+            other => {
+                panic!("expected typed InvalidInput refusal from MCP handshake, got {other:?}")
+            }
+        }
+
+        assert!(
+            server.shutdown().unwrap(),
+            "sockets must be removed on shutdown"
+        );
+        let fresh = shared.serve();
+        let mut fresh_fos = FosUnixClient::new(fresh.nerve_socket().to_path_buf());
+        let ok = fresh_fos
+            .call(
+                "alice",
+                true,
+                "after-restart",
+                "atlas.query",
+                text_args(&[]),
+            )
+            .unwrap();
+        assert_eq!(verdict(&ok), "ok", "{ok:?}");
+        assert!(fresh.shutdown().unwrap());
+    }
+
+    /// A panic inside pre-turn `Work::run()` happens outside `state.lock()`, so the
+    /// mutex is not poisoned, yet `is_broken()` must still return true so
+    /// `workspace-serve` stops and exits non-zero, and subsequent clients receive
+    /// typed refusals (`fos-zckc7.26` Item 1).
+    #[test]
+    fn fos_zckc7_26_work_run_panic_marks_server_broken_without_poisoned_mutex() {
+        let shared = Shared::new("panic-work");
+        let server = shared.serve();
+        let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        assert_eq!(
+            verdict(
+                &fos.call("alice", true, "warm", "atlas.query", text_args(&[]))
+                    .unwrap()
+            ),
+            "ok"
+        );
+        assert!(!server.is_broken());
+
+        server.state().lock().unwrap().faults_mut().panic_next_work =
+            Some(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let panic_reply = fos
+            .call("alice", true, "op-work-boom", "atlas.query", text_args(&[]))
+            .expect("work.run panic must return typed OUTCOME_UNKNOWN");
+        assert_eq!(verdict(&panic_reply), "OUTCOME_UNKNOWN", "{panic_reply:?}");
+        assert_eq!(hosted_plane::reply::exit_code(&panic_reply), 11);
+        assert_eq!(
+            panic_reply
+                .get("error")
+                .and_then(|e| e.get("wrote"))
+                .and_then(JsonValue::as_str),
+            Some("unknown")
+        );
+
+        // Mutex is NOT poisoned because `Work::run` ran outside `state.lock()`, yet
+        // `is_broken()` MUST observe `lines.is_broken()`.
+        assert!(!server.state().is_poisoned());
+        assert!(
+            server.is_broken(),
+            "is_broken() must observe lines.is_broken() after a work.run() panic"
+        );
+
+        let start = Instant::now();
+        let next = fos
+            .call(
+                "alice",
+                true,
+                "after-work-panic",
+                "atlas.query",
+                text_args(&[]),
+            )
+            .expect("next client must get typed refusal");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(verdict(&next), "SERVER_STOPPING", "{next:?}");
+        assert_eq!(hosted_plane::reply::exit_code(&next), 7);
+        assert_eq!(
+            next.get("error")
+                .and_then(|e| e.get("wrote"))
+                .and_then(JsonValue::as_str),
+            Some("none")
+        );
+
+        assert!(server.shutdown().unwrap());
+    }
+
+    /// A worker that goes silent after printing its ready line must fail `service.start`
+    /// with a typed refusal within the bound, kill and reap its process, remove its
+    /// socket, and NOT block a second client while waiting (`fos-zckc7.26` Item 2).
+    #[test]
+    fn fos_zckc7_26_silent_worker_times_out_reaps_process_and_serves_other_clients() {
+        let shared = Shared::new("silent-start");
+        let pidfile = shared.root.0.join("silent.pid");
+        let script = write_silent_worker_script(&shared.root.0, "silent_worker.py", &pidfile);
+        let server = shared.serve();
+        {
+            let mut st = server.state().lock().unwrap();
+            st.faults_mut().service_worker_bin = Some(script);
+            st.faults_mut().service_worker_limit = Some(Duration::from_millis(1200));
+        }
+
+        let mut c1 = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let mut c2 = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        c1.introduce("alice").unwrap();
+        c2.introduce("bob").unwrap();
+
+        let start = Instant::now();
+        let (reply1, other_elapsed) = thread::scope(|scope| {
+            let t1 = scope.spawn(move || {
+                c1.call(
+                    "alice",
+                    true,
+                    "op-silent-1",
+                    "service.start",
+                    text_args(&[("name", "silent-svc")]),
+                )
+                .expect("silent worker must return typed refusal")
+            });
+            wait_until("silent worker pidfile", Duration::from_secs(5), || {
+                pidfile.exists() && !fs::read_to_string(&pidfile).unwrap_or_default().is_empty()
+            });
+            // While Client 1 waits on the silent worker's initial ping, Client 2 must
+            // be served immediately (both read and write, proving neither state.lock
+            // nor the profile lock is held).
+            let c2_start = Instant::now();
+            let q = c2
+                .call("bob", true, "op-c2-q", "atlas.query", text_args(&[]))
+                .unwrap();
+            assert_eq!(verdict(&q), "ok", "{q:?}");
+            let lease = c2
+                .call(
+                    "bob",
+                    true,
+                    "op-c2-lease",
+                    "workspace.lease.acquire",
+                    text_args(&[("path", "a")]),
+                )
+                .unwrap();
+            assert_eq!(verdict(&lease), "ok", "{lease:?}");
+            let other_elapsed = c2_start.elapsed();
+            assert!(
+                !t1.is_finished(),
+                "Client 2 must complete while Client 1 is still waiting on the silent worker"
+            );
+            (t1.join().unwrap(), other_elapsed)
+        });
+        let total = start.elapsed();
+
+        assert!(
+            other_elapsed < Duration::from_millis(900),
+            "second client was blocked during worker start: {other_elapsed:?}"
+        );
+        assert!(
+            total < Duration::from_secs(4),
+            "silent worker start took too long: {total:?}"
+        );
+        assert_eq!(verdict(&reply1), "SERVICE_SPAWN_ERROR", "{reply1:?}");
+        assert_eq!(hosted_plane::reply::exit_code(&reply1), 9);
+        assert_eq!(
+            reply1
+                .get("error")
+                .and_then(|e| e.get("wrote"))
+                .and_then(JsonValue::as_str),
+            Some("none")
+        );
+
+        let worker_pid: u32 = fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !pid_alive(worker_pid),
+            "silent worker pid {worker_pid} must be killed and reaped on timeout"
+        );
+        let leftover_socks: Vec<_> = fs::read_dir(&shared.profile)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with('s') && n.ends_with(".sock")
+            })
+            .collect();
+        assert!(
+            leftover_socks.is_empty(),
+            "stale worker sockets left behind: {leftover_socks:?}"
+        );
+
+        // Positive control: a real `hosted-plane` service-worker starts, answers
+        // `service.ping`, and stops cleanly over the same off-lock path.
+        {
+            let mut st = server.state().lock().unwrap();
+            st.faults_mut().service_worker_bin = Some(PathBuf::from(hosted_plane_bin()));
+            st.faults_mut().service_worker_limit = Some(Duration::from_secs(10));
+        }
+        let mut c3 = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let started = c3
+            .call(
+                "alice",
+                true,
+                "op-real-start",
+                "service.start",
+                text_args(&[("name", "real-svc")]),
+            )
+            .unwrap();
+        assert_eq!(verdict(&started), "ok", "{started:?}");
+        let real_pid = started
+            .get("data")
+            .and_then(|d| d.get("pid"))
+            .and_then(JsonValue::as_u64)
+            .unwrap() as u32;
+        assert!(pid_alive(real_pid));
+        let ping = c3
+            .call(
+                "alice",
+                true,
+                "op-real-ping",
+                "service.ping",
+                text_args(&[("name", "real-svc")]),
+            )
+            .unwrap();
+        assert_eq!(verdict(&ping), "ok", "{ping:?}");
+        let stopped = c3
+            .call(
+                "alice",
+                true,
+                "op-real-stop",
+                "service.stop",
+                text_args(&[("name", "real-svc")]),
+            )
+            .unwrap();
+        assert_eq!(verdict(&stopped), "ok", "{stopped:?}");
+        assert!(!pid_alive(real_pid));
+
+        assert!(server.shutdown().unwrap());
+    }
+
+    /// `service.restart` must retire the old worker first (`FOS-INV-04`), release both
+    /// the state lock and the profile lock while waiting for the replacement worker,
+    /// refuse concurrent mutations to the same restarting service, and bound a silent
+    /// replacement worker (`fos-zckc7.26` Item 3).
+    #[test]
+    fn fos_zckc7_26_service_restart_releases_locks_during_replacement_spawn() {
+        let shared = Shared::new("silent-restart");
+        let pidfile = shared.root.0.join("restart-silent.pid");
+        let script = write_silent_worker_script(&shared.root.0, "silent_restart.py", &pidfile);
+        let server = shared.serve();
+        {
+            let mut st = server.state().lock().unwrap();
+            st.faults_mut().service_worker_bin = Some(PathBuf::from(hosted_plane_bin()));
+            st.faults_mut().service_worker_limit = Some(Duration::from_secs(10));
+        }
+
+        let mut c1 = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let mut c2 = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        c1.introduce("alice").unwrap();
+        c2.introduce("bob").unwrap();
+
+        let started = c1
+            .call(
+                "alice",
+                true,
+                "op-r-start",
+                "service.start",
+                text_args(&[("name", "web")]),
+            )
+            .unwrap();
+        assert_eq!(verdict(&started), "ok", "{started:?}");
+        let old_pid = started
+            .get("data")
+            .and_then(|d| d.get("pid"))
+            .and_then(JsonValue::as_u64)
+            .unwrap() as u32;
+        assert!(pid_alive(old_pid));
+
+        // Healthy restart first (positive control).
+        let restarted_ok = c1
+            .call(
+                "alice",
+                true,
+                "op-r-ok",
+                "service.restart",
+                text_args(&[("name", "web")]),
+            )
+            .unwrap();
+        assert_eq!(verdict(&restarted_ok), "ok", "{restarted_ok:?}");
+        let healthy_pid = restarted_ok
+            .get("data")
+            .and_then(|d| d.get("new_pid"))
+            .and_then(JsonValue::as_u64)
+            .unwrap() as u32;
+        assert!(!pid_alive(old_pid), "old worker must be reaped");
+        assert!(pid_alive(healthy_pid));
+
+        // Switch worker binary to silent script and restart again.
+        {
+            let mut st = server.state().lock().unwrap();
+            st.faults_mut().service_worker_bin = Some(script);
+            st.faults_mut().service_worker_limit = Some(Duration::from_millis(1200));
+        }
+        let start = Instant::now();
+        let (reply1, other_elapsed) = thread::scope(|scope| {
+            let t1 = scope.spawn(move || {
+                c1.call(
+                    "alice",
+                    true,
+                    "op-r-silent",
+                    "service.restart",
+                    text_args(&[("name", "web")]),
+                )
+                .expect("silent replacement must return typed refusal")
+            });
+            wait_until("silent replacement pidfile", Duration::from_secs(5), || {
+                pidfile.exists() && !fs::read_to_string(&pidfile).unwrap_or_default().is_empty()
+            });
+            // Non-overlapping restart (FOS-INV-04): previous worker is already dead
+            // before the replacement starts.
+            assert!(
+                !pid_alive(healthy_pid),
+                "previous worker must already be reaped while replacement starts"
+            );
+            // Unrelated client is served immediately without waiting on the restart.
+            let c2_start = Instant::now();
+            let q = c2
+                .call("bob", true, "op-r-c2-q", "atlas.query", text_args(&[]))
+                .unwrap();
+            assert_eq!(verdict(&q), "ok", "{q:?}");
+            let lease = c2
+                .call(
+                    "bob",
+                    true,
+                    "op-r-c2-lease",
+                    "workspace.lease.acquire",
+                    text_args(&[("path", "b")]),
+                )
+                .unwrap();
+            assert_eq!(verdict(&lease), "ok", "{lease:?}");
+            let other_elapsed = c2_start.elapsed();
+            // Concurrent start on the same restarting service is refused cleanly.
+            let race = c2
+                .call(
+                    "bob",
+                    true,
+                    "op-r-race-start",
+                    "service.start",
+                    text_args(&[("name", "web")]),
+                )
+                .unwrap();
+            assert_eq!(verdict(&race), "SERVICE_ALREADY_RUNNING", "{race:?}");
+            assert!(
+                !t1.is_finished(),
+                "Client 2 must complete during restart wait"
+            );
+            (t1.join().unwrap(), other_elapsed)
+        });
+        assert!(
+            other_elapsed < Duration::from_millis(900),
+            "second client was blocked during service.restart: {other_elapsed:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "silent restart took too long: {:?}",
+            start.elapsed()
+        );
+        // OpIntent was already recorded and the old worker stopped, so the refusal
+        // is promoted to OUTCOME_UNKNOWN with cause SERVICE_SPAWN_ERROR.
+        assert_eq!(verdict(&reply1), "OUTCOME_UNKNOWN", "{reply1:?}");
+        assert_eq!(hosted_plane::reply::exit_code(&reply1), 11);
+        assert_eq!(
+            reply1
+                .get("error")
+                .and_then(|e| e.get("evidence"))
+                .and_then(|ev| ev.get("cause"))
+                .and_then(JsonValue::as_str),
+            Some("SERVICE_SPAWN_ERROR")
+        );
+        let silent_pid: u32 = fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !pid_alive(silent_pid),
+            "silent replacement pid {silent_pid} must be killed and reaped"
+        );
+
+        assert!(server.shutdown().unwrap());
+    }
+
+    fn send_raw_nerve(sock: &Path, frame: &JsonValue) -> JsonValue {
+        let mut stream = UnixStream::connect(sock).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let line = format!("{}\n", frame.to_canonical_string());
+        stream.write_all(line.as_bytes()).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut resp = String::new();
+        reader.read_line(&mut resp).unwrap();
+        parse_json(resp.trim()).unwrap()
+    }
+
+    /// A client-supplied `deadline_ms` shorter than `SERVICE_WORKER_LIMIT` must end
+    /// `service.start` with `DEADLINE_EXCEEDED` (`wrote=none`, exit 8), kill and reap
+    /// the silent worker, and remove its socket (`fos-zckc7.26` Item 2).
+    #[test]
+    fn fos_zckc7_26_silent_worker_honors_client_deadline_and_reaps_process() {
+        let shared = Shared::new("silent-deadline");
+        let pidfile = shared.root.0.join("silent-deadline.pid");
+        let script = write_silent_worker_script(&shared.root.0, "silent_dl.py", &pidfile);
+        let server = shared.serve();
+        {
+            let mut st = server.state().lock().unwrap();
+            st.faults_mut().service_worker_bin = Some(script);
+            st.faults_mut().service_worker_limit = Some(Duration::from_secs(5));
+        }
+
+        let secret = hosted_plane::session::new_secret().unwrap();
+        let reg = JsonValue::obj(vec![
+            ("request_id", JsonValue::str_val("reg-dl")),
+            ("surface", JsonValue::str_val("fos")),
+            ("principal", JsonValue::str_val("alice")),
+            ("session", JsonValue::str_val(&secret)),
+            ("tool_participating", JsonValue::Bool(true)),
+            ("method", JsonValue::str_val("session.register")),
+        ]);
+        let reg_reply = send_raw_nerve(server.nerve_socket(), &reg);
+        assert_eq!(verdict(&reg_reply), "ok", "{reg_reply:?}");
+
+        let req = JsonValue::obj(vec![
+            ("request_id", JsonValue::str_val("req-dl")),
+            ("surface", JsonValue::str_val("fos")),
+            ("principal", JsonValue::str_val("alice")),
+            ("session", JsonValue::str_val(&secret)),
+            ("tool_participating", JsonValue::Bool(true)),
+            ("op_id", JsonValue::str_val("op-dl-start")),
+            ("method", JsonValue::str_val("service.start")),
+            ("args", text_args(&[("name", "dl-svc")])),
+            ("deadline_ms", JsonValue::Int(400)),
+        ]);
+        let started = Instant::now();
+        let reply = send_raw_nerve(server.nerve_socket(), &req);
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "client deadline_ms=400 was ignored (waited {elapsed:?})"
+        );
+        assert_eq!(verdict(&reply), "DEADLINE_EXCEEDED", "{reply:?}");
+        assert_eq!(hosted_plane::reply::exit_code(&reply), 8);
+        let err = reply.get("error").unwrap();
+        assert_eq!(err.get("wrote").and_then(JsonValue::as_str), Some("none"));
+        assert_eq!(
+            err.get("retryable").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        if pidfile.exists() {
+            let worker_pid: u32 = fs::read_to_string(&pidfile)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                !pid_alive(worker_pid),
+                "silent worker pid {worker_pid} must be killed and reaped on client deadline"
+            );
+        }
+        let leftover_socks: Vec<_> = fs::read_dir(&shared.profile)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with('s') && n.ends_with(".sock")
+            })
+            .collect();
+        assert!(
+            leftover_socks.is_empty(),
+            "stale worker sockets left behind: {leftover_socks:?}"
+        );
+
+        // Ending early must leave no service or Witness intent behind, and the
+        // next real start gets a fresh region id without reusing the aborted one.
+        let mut client = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let listed = client
+            .call(
+                "bob",
+                true,
+                "op-after-dl-list",
+                "service.list",
+                text_args(&[]),
+            )
+            .unwrap();
+        assert_eq!(verdict(&listed), "ok", "{listed:?}");
+        assert_eq!(
+            listed
+                .get("data")
+                .and_then(|d| d.get("services"))
+                .and_then(JsonValue::as_array)
+                .map(<[_]>::len),
+            Some(0),
+            "timed-out service.start must leave no service registered: {listed:?}"
+        );
+        {
+            let mut st = server.state().lock().unwrap();
+            st.faults_mut().service_worker_bin = Some(PathBuf::from(hosted_plane_bin()));
+            st.faults_mut().service_worker_limit = Some(Duration::from_secs(10));
+        }
+        let ok = client
+            .call(
+                "bob",
+                true,
+                "op-after-dl-start",
+                "service.start",
+                text_args(&[("name", "real-after-dl")]),
+            )
+            .unwrap();
+        assert_eq!(verdict(&ok), "ok", "{ok:?}");
+        assert!(
+            ok.get("data")
+                .and_then(|d| d.get("region_id"))
+                .and_then(JsonValue::as_u64)
+                .is_some_and(|r| r >= 11),
+            "subsequent service.start must get a fresh region id after reserved abort: {ok:?}"
+        );
+        let stopped = client
+            .call(
+                "bob",
+                true,
+                "op-after-dl-stop",
+                "service.stop",
+                text_args(&[("name", "real-after-dl")]),
+            )
+            .unwrap();
+        assert_eq!(verdict(&stopped), "ok", "{stopped:?}");
+
+        assert!(server.shutdown().unwrap());
+    }
+}
+
+mod fos_vcejd_tests {
+    use super::*;
+    use hosted_plane::session::new_secret;
+    use std::sync::{Arc, Mutex};
+
+    fn introduce(server: &HostedServer, principal: &str, secret: &str) {
+        let frame = JsonValue::obj(vec![
+            ("request_id", JsonValue::str_val("introduce")),
+            ("surface", JsonValue::str_val("fos")),
+            ("principal", JsonValue::str_val(principal)),
+            ("tool_participating", JsonValue::Bool(true)),
+            ("session", JsonValue::str_val(secret)),
+            ("method", JsonValue::str_val("session.register")),
+        ]);
+        let mut nerve = BufReader::new(UnixStream::connect(server.nerve_socket()).unwrap());
+        writeln!(nerve.get_mut(), "{}", frame.to_canonical_string()).unwrap();
+        let mut reply = String::new();
+        nerve.read_line(&mut reply).unwrap();
+        assert_eq!(verdict(&parse_json(reply.trim_end()).unwrap()), "ok");
+    }
+
+    /// Point 1: wrong ID on a mutating `tools/call` over `hosted-plane mcp-stdio`
+    /// sends one JSON-RPC error with the harness's ID naming the operation and
+    /// `fos_op_reconcile`, never forwards the forged reply, and exits non-zero.
+    #[test]
+    fn fos_vcejd_wrong_id_on_mutator_tells_harness_op_and_reconcile() {
+        let shared = Shared::new("vcejd-red-1");
+        let server = shared.serve();
+        let secret = new_secret().unwrap();
+        introduce(&server, "ann", &secret);
+
+        let digest = fos_kernel_crypto::sha256::sha256(
+            b"fos-operation-v1\nann\nlease.acquire\nred-wrong-id",
+        );
+        let digits: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let op = format!("nervec-fos-op-{}", &digits[..32]);
+
+        server
+            .state()
+            .lock()
+            .unwrap()
+            .faults_mut()
+            .mismatch_next_mcp_req_id = Some("forged-mutator-id".into());
+
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"t","version":"1"},"capabilities":{}}}"#;
+        let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let call = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"fos_catalogue_invoke","arguments":{"name":"fos_lease_acquire","arguments":{"path":"a","idempotency_key":"red-wrong-id"}}}}"#;
+        let wire = format!("{init}\n{ready}\n{call}\n");
+
+        let mut child = Command::new(hosted_plane_bin())
+            .args(["mcp-stdio", "--profile"])
+            .arg(&shared.profile)
+            .env("FOS_MCP_PRINCIPAL", "ann")
+            .env("FOS_MCP_SESSION", &secret)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(wire.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            !out.status.success(),
+            "bridge must exit non-zero on wrong ID"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let replies: Vec<JsonValue> = stdout
+            .lines()
+            .map(|l| parse_json(l).expect("valid JSON-RPC line"))
+            .collect();
+        assert!(server.shutdown().unwrap());
+        assert_eq!(
+            replies.len(),
+            2,
+            "harness got no error line for mutator with wrong ID (stdout={stdout:?})"
+        );
+        assert_eq!(replies[1].get("id"), Some(&JsonValue::Int(9)));
+        let msg = replies[1]
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        assert!(
+            msg.contains(&op) && msg.contains("fos_op_reconcile"),
+            "error must name operation `{op}` and `fos_op_reconcile`: {msg:?}"
+        );
+        assert!(!stdout.contains("forged-mutator-id"));
+    }
+
+    /// Point 3: `notifications/cancelled` while a mutating call waits in pre-turn
+    /// work takes it out of the queue so Witness has zero records and the harness
+    /// receives no response for the cancelled ID (only the follow-up ping reply).
+    #[test]
+    fn fos_vcejd_cancel_while_waiting_removes_call_without_running() {
+        let shared = Shared::new("vcejd-red-3");
+        let store = Arc::new(Mutex::new(()));
+        let server = shared.serve();
+        server.state().lock().unwrap().faults_mut().hold_files = Some(Arc::clone(&store));
+        let secret = new_secret().unwrap();
+        introduce(&server, "ann", &secret);
+
+        let mut gateway = Command::new(hosted_plane_bin())
+            .args(["mcp-stdio", "--profile"])
+            .arg(&shared.profile)
+            .env("FOS_MCP_PRINCIPAL", "ann")
+            .env("FOS_MCP_SESSION", &secret)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut harness = gateway.stdin.take().unwrap();
+        let mut replies = BufReader::new(gateway.stdout.take().unwrap());
+
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"t","version":"1"},"capabilities":{}}}"#;
+        let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        writeln!(harness, "{init}").unwrap();
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        assert!(parse_json(line.trim_end()).unwrap().get("result").is_some());
+        writeln!(harness, "{ready}").unwrap();
+
+        let still = store.lock().unwrap();
+        let fork = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"fos_workspace_fork","arguments":{"branch":"cancelled-b"},"_meta":{"fos/op_id":"op-cancel-fork"}}}"#;
+        writeln!(harness, "{fork}").unwrap();
+        harness.flush().unwrap();
+
+        let copies = || {
+            std::fs::read_dir(shared.profile.join("forks"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".copy-"))
+                .count()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while copies() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fork never entered copy"
+            );
+            std::thread::yield_now();
+        }
+
+        // Send notifications/cancelled while fork is still waiting before its durable turn.
+        let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10,"reason":"user cancelled"}}"#;
+        let ping = r#"{"jsonrpc":"2.0","id":11,"method":"ping"}"#;
+        writeln!(harness, "{cancel}").unwrap();
+        writeln!(harness, "{ping}").unwrap();
+        harness.flush().unwrap();
+
+        // Release store so the server could proceed if it failed to cancel.
+        drop(still);
+
+        line.clear();
+        replies.read_line(&mut line).unwrap();
+        let first_reply = parse_json(line.trim_end()).unwrap();
+        drop(harness);
+        let _ = gateway.wait().unwrap();
+        let records = shared.records();
+        let committed = records
+            .iter()
+            .filter(|r| r.op_id == "op-cancel-fork")
+            .count();
+        assert!(server.shutdown().unwrap());
+        assert_eq!(
+            committed, 0,
+            "cancelled fork was still carried out in Witness (records={committed}, first_reply={first_reply:?})"
+        );
+        assert_eq!(
+            first_reply.get("id"),
+            Some(&JsonValue::Int(11)),
+            "expected ping reply (no reply for cancelled id 10), got: {first_reply:?}"
+        );
     }
 }

@@ -253,10 +253,7 @@ impl Contract {
             let Some(value) = args.get_mut(param.name) else {
                 continue;
             };
-            let number = matches!(value, JsonValue::Int(_) | JsonValue::Wide(_));
-            if !number || matches!(param.ty, Type::U64) {
-                *value = param.ty.carried(value.clone(), Way::Out);
-            }
+            *value = param.ty.as_sent(value.clone());
         }
         JsonValue::Object(args)
     }
@@ -508,6 +505,36 @@ impl Type {
         Ok(value.clone())
     }
 
+    /// Wide integers in client arguments go as decimal text; a number in the place
+    /// of any other type stays a number, including inside lists, maps and records.
+    fn as_sent(&self, value: JsonValue) -> JsonValue {
+        match (self, value) {
+            (Self::U64, value @ (JsonValue::Int(_) | JsonValue::Wide(_))) => Way::Out.wide(value),
+            (Self::List(of), JsonValue::Array(items)) => {
+                let items = items.into_iter().map(|item| of.as_sent(item));
+                JsonValue::Array(items.collect())
+            }
+            (Self::Map(of), JsonValue::Object(named)) => {
+                let named = named
+                    .into_iter()
+                    .map(|(name, item)| (name, of.as_sent(item)));
+                JsonValue::Object(named.collect())
+            }
+            (Self::Record(params), JsonValue::Object(fields)) => {
+                let fields = fields.into_iter().map(|(name, value)| {
+                    let known = params.iter().find(|param| param.name == name);
+                    let value = match known {
+                        Some(param) => param.ty.as_sent(value),
+                        None => value,
+                    };
+                    (name, value)
+                });
+                JsonValue::Object(fields.collect())
+            }
+            (_, value) => value,
+        }
+    }
+
     /// A value of this type on its way.
     fn carried(&self, value: JsonValue, way: Way) -> JsonValue {
         match (self, value) {
@@ -606,9 +633,10 @@ mod tests {
             assert_eq!(Method::named(contract.name), Some(contract.method));
             assert!(contract.name.split('.').count() >= 2, "{}", contract.name);
             assert!(contract.interface.starts_with("fos."), "{}", contract.name);
-            // What changes something can be asked for as a preview.
+            // Only a method that actually previews offers `dry_run`.
             let changes = contract.effect != Effect::R0;
-            assert_eq!(contract.dry_run, changes, "{}", contract.name);
+            let previews = contract.previews_itself() || (changes && contract.authority.asks());
+            assert_eq!(contract.dry_run, previews, "{}", contract.name);
             assert!(changes || !contract.keyed, "{}", contract.name);
             // Anybody who can read the log could test guesses at a secret on a digest.
             let secret = contract.params.iter().any(Param::is_secret);
@@ -852,5 +880,96 @@ mod tests {
             let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
             assert!(name.len() <= 48 && name.chars().all(plain), "{name}");
         }
+    }
+
+    #[test]
+    fn as_sent_preserves_invalid_numbers_inside_nested_lists_and_records() {
+        // `graph.query` expects `scopes: [Name]`. A number inside `scopes` must stay a number
+        // so `arguments` refuses it instead of coercing `7` to `"7"`.
+        let query = Method::GraphQuery.contract();
+        let bad_scopes = query.as_sent(parse_json(r#"{"root":"a","scopes":[7]}"#).unwrap());
+        assert_eq!(
+            bad_scopes.to_canonical_string(),
+            r#"{"root":"a","scopes":[7]}"#,
+            "nested number in [Name] must not be coerced to a string"
+        );
+        assert!(query.arguments(&bad_scopes).is_err());
+
+        // `oci.import` expects `layers: [Record { path: RelPath, sha256: Hash }]`.
+        let import = Method::OciImport.contract();
+        let bad_layers = import
+            .as_sent(parse_json(r#"{"image":"i","layers":[{"path":7,"sha256":9}]}"#).unwrap());
+        assert_eq!(
+            bad_layers.to_canonical_string(),
+            r#"{"image":"i","layers":[{"path":7,"sha256":9}]}"#,
+            "nested numbers in Record string fields must not be coerced to strings"
+        );
+        assert!(import.arguments(&bad_layers).is_err());
+
+        // Top-level U64 arguments are still sent as decimal text.
+        let edit = Method::WorkspaceEdit.contract();
+        let wide = i64::MAX as u64 + 1;
+        let sent_edit = edit.as_sent(JsonValue::obj(vec![
+            ("path", JsonValue::str_val("a")),
+            ("content", JsonValue::str_val("x")),
+            ("cost", JsonValue::from(wide)),
+        ]));
+        assert_eq!(
+            sent_edit.get("cost"),
+            Some(&JsonValue::str_val(wide.to_string()))
+        );
+    }
+
+    #[test]
+    fn lane1_sixth_p3_interfaces_declare_honest_effects_authority_and_dry_run() {
+        let open_harvest = Method::CrashOpenHarvest.contract();
+        assert_eq!(open_harvest.effect, Effect::R0);
+        assert_eq!(open_harvest.authority, Authority::Others);
+        assert!(!open_harvest.dry_run);
+        assert!(
+            open_harvest
+                .schema()
+                .get("properties")
+                .and_then(|p| p.get("dry_run"))
+                .is_none()
+        );
+
+        let svc_token = Method::ServiceToken.contract();
+        assert_eq!(svc_token.effect, Effect::R0);
+        assert_eq!(svc_token.authority, Authority::Others);
+        assert!(!svc_token.dry_run);
+        assert!(
+            svc_token
+                .schema()
+                .get("properties")
+                .and_then(|p| p.get("dry_run"))
+                .is_none()
+        );
+
+        let pw_login = Method::IdentityPasswordLogin.contract();
+        assert_eq!(pw_login.authority, Authority::Never);
+        assert!(!pw_login.dry_run);
+
+        let mut wrong_dry_run = Vec::new();
+        for contract in &CONTRACTS {
+            let previews = contract.previews_itself()
+                || (contract.effect != Effect::R0 && contract.authority.asks());
+            let schema_has_dry_run = contract
+                .schema()
+                .get("properties")
+                .and_then(|p| p.get("dry_run"))
+                .is_some();
+            if contract.dry_run != previews || schema_has_dry_run != previews {
+                wrong_dry_run.push(format!(
+                    "{} (table={}, schema={}, previews={})",
+                    contract.name, contract.dry_run, schema_has_dry_run, previews
+                ));
+            }
+        }
+        assert!(
+            wrong_dry_run.is_empty(),
+            "methods whose dry_run declaration/schema disagrees with actual preview support:\n{}",
+            wrong_dry_run.join("\n")
+        );
     }
 }

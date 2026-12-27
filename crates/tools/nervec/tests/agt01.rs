@@ -4446,18 +4446,18 @@ fn fos_1hy83_dry_run_refuses_peer_ok_without_dry_run_confirmation() {
     const WORKSPACE: &str = include_str!("../../../../nerve/workspace.nerve");
 
     let cases = [
-        // Old server ignores dry_run and executes fork, answering ok without data.dry_run = true.
+        // Old server ignores dry_run and executes promote, answering ok without data.dry_run = true.
         (
-            "workspace fork --branch b1 --dry-run",
+            "workspace promote --branch b1 --dry-run",
             r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_7_ab"},"data":{"branch":"b1","witness_seq":8}}"#,
             11_u8,
             Some("OUTCOME_UNKNOWN"),
             Some("unknown"),
         ),
-        // Old server ignores dry_run and executes carve_budget.
+        // Old server ignores dry_run and executes discard, answering ok without data.dry_run = true.
         (
-            "workspace carve-budget --agent child1 --amount 25 --dry-run",
-            r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_8_ab"},"data":{"agent":"child1","amount":25}}"#,
+            "workspace discard --branch b1 --dry-run",
+            r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_8_ab"},"data":{"branch":"b1","witness_seq":9}}"#,
             11_u8,
             Some("OUTCOME_UNKNOWN"),
             Some("unknown"),
@@ -4544,6 +4544,46 @@ fn fos_1hy83_dry_run_refuses_peer_ok_without_dry_run_confirmation() {
         assert!(checked.is_ok(), "{checked:?} {at}");
     }
     peer.join().expect("peer");
+
+    // Methods that do not declare `dry_run;` must be refused locally (exit 2,
+    // INVALID_OPTION, wrote: none) before any connection or bytes touch the socket.
+    let quiet_sock = dir.join("quiet");
+    let quiet_listener = UnixListener::bind(&quiet_sock).expect("bind quiet");
+    quiet_listener.set_nonblocking(true).expect("nonblocking");
+    for command in [
+        "workspace fork --branch b1 --dry-run",
+        "workspace carve-budget --agent child1 --amount 25 --dry-run",
+    ] {
+        let words = command.split(' ').map(String::from);
+        let socket = [
+            "--plane-socket",
+            quiet_sock.to_str().unwrap(),
+            "--format",
+            "json",
+        ];
+        let args: Vec<String> = words.chain(socket.map(String::from)).collect();
+        let got = fos.execute(&args, None);
+        let at = format!("local refusal for `{command}`: {}", got.rendered);
+        assert_eq!(got.exit_code, 2, "{at}");
+        assert_eq!(
+            verify_cli_stream(OutputFormat::Json, 2, &got.rendered),
+            Ok(()),
+            "{at}"
+        );
+        assert_eq!(got.envelope.get("ok"), Some(&JsonValue::Bool(false)), "{at}");
+        let err = got.envelope.get("error").expect(&at);
+        assert_eq!(err.get("code"), Some(&jstr("INVALID_OPTION")), "{at}");
+        assert_eq!(err.get("wrote"), Some(&jstr("none")), "{at}");
+        assert!(
+            matches!(
+                quiet_listener.accept(),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "client must not connect to socket for undeclared --dry-run `{command}`"
+        );
+        let checked = validate_agent_envelope(&got.envelope, &[]);
+        assert!(checked.is_ok(), "{checked:?} {at}");
+    }
 }
 
 #[test]

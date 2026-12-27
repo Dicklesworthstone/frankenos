@@ -92,8 +92,12 @@ impl SystemGraph {
         *ctr = ctr.saturating_add(1);
     }
 
+    pub fn scope_generation(&self, scope: &str) -> u64 {
+        self.scoped_generations.get(scope).copied().unwrap_or(0)
+    }
+
     pub fn add_node(&mut self, id: &str, scope: &str, label: &str) {
-        self.cut_generation += 1;
+        self.cut_generation = self.cut_generation.saturating_add(1);
         let node = GraphNode {
             id: id.to_string(),
             scope: scope.to_string(),
@@ -115,7 +119,6 @@ impl SystemGraph {
     }
 
     pub fn add_edge(&mut self, from: &str, to: &str, kind: EdgeKind, scope: &str) {
-        self.cut_generation += 1;
         let edge = GraphEdge {
             from: from.to_string(),
             to: to.to_string(),
@@ -123,6 +126,7 @@ impl SystemGraph {
             scope: scope.to_string(),
         };
         if self.raw_edges.insert(edge) {
+            self.cut_generation = self.cut_generation.saturating_add(1);
             let list = self
                 .scoped_adj
                 .entry(scope.to_string())
@@ -144,7 +148,7 @@ impl SystemGraph {
             scope: scope.to_string(),
         };
         if self.raw_edges.remove(&edge) {
-            self.cut_generation += 1;
+            self.cut_generation = self.cut_generation.saturating_add(1);
             self.bump_scope(scope);
             if let Some(by_from) = self.scoped_adj.get_mut(scope)
                 && let Some(list) = by_from.get_mut(from)
@@ -303,18 +307,34 @@ impl SystemGraph {
                 escape_snap_field(&e.scope)
             ));
         }
+        if self.cut_generation > 0 || !self.scoped_generations.is_empty() {
+            out.push_str(&format!("C\t{}\n", self.cut_generation));
+            for (scope, scope_gen) in &self.scoped_generations {
+                out.push_str(&format!("G\t{}\t{scope_gen}\n", escape_snap_field(scope)));
+            }
+        }
         Ok(durable::replace(path, out.as_bytes(), Some(0o600))?)
     }
 
     pub fn rebuild_from_snapshot(path: &Path) -> Result<Self, PlaneError> {
         let raw = fs::read_to_string(path).map_err(|e| PlaneError::Io(e.to_string()))?;
-        if !raw.is_empty() && !raw.ends_with('\n') {
+        if raw.is_empty() {
+            return Ok(Self::new());
+        }
+        let Some(body) = raw.strip_suffix('\n') else {
             return Err(PlaneError::InvalidInput(
                 "unterminated trailing graph snapshot line".into(),
             ));
-        }
+        };
         let mut g = Self::new();
-        for (line_idx, line) in raw.lines().enumerate() {
+        let mut saved_cut: Option<u64> = None;
+        let mut saved_scopes: BTreeMap<String, u64> = BTreeMap::new();
+        for (line_idx, line) in body.split('\n').enumerate() {
+            if line.contains('\r') {
+                return Err(PlaneError::InvalidInput(format!(
+                    "malformed graph snapshot line `{line}`"
+                )));
+            }
             if line.trim().is_empty() {
                 return Err(PlaneError::InvalidInput(format!(
                     "blank line in graph snapshot at line {}",
@@ -341,11 +361,49 @@ impl SystemGraph {
                 };
                 let scope = unescape_snap_field(p[4])?;
                 g.add_edge(&from, &to, kind, &scope);
+            } else if p.first().copied() == Some("C") && p.len() == 2 {
+                if saved_cut.is_some() {
+                    return Err(PlaneError::InvalidInput(
+                        "duplicate cut_generation line in graph snapshot".into(),
+                    ));
+                }
+                let cut: u64 = p[1].parse().map_err(|_| {
+                    PlaneError::InvalidInput(format!("bad cut_generation `{}`", p[1]))
+                })?;
+                saved_cut = Some(cut);
+            } else if p.first().copied() == Some("G") && p.len() == 3 {
+                let scope = unescape_snap_field(p[1])?;
+                let scope_gen: u64 = p[2].parse().map_err(|_| {
+                    PlaneError::InvalidInput(format!("bad scope generation `{}`", p[2]))
+                })?;
+                if saved_scopes.insert(scope, scope_gen).is_some() {
+                    return Err(PlaneError::InvalidInput(
+                        "duplicate scope generation line in graph snapshot".into(),
+                    ));
+                }
             } else {
                 return Err(PlaneError::InvalidInput(format!(
                     "malformed graph snapshot line `{line}`"
                 )));
             }
+        }
+        if let Some(cut) = saved_cut {
+            if cut < g.cut_generation {
+                return Err(PlaneError::InvalidInput(
+                    "graph snapshot cut_generation below replayed entries".into(),
+                ));
+            }
+            g.cut_generation = cut;
+        }
+        if !saved_scopes.is_empty() {
+            for (scope, replayed) in &g.scoped_generations {
+                if saved_scopes.get(scope).copied().unwrap_or(0) < *replayed {
+                    return Err(PlaneError::InvalidInput(format!(
+                        "graph snapshot scope generation below replayed entries for `{scope}`"
+                    )));
+                }
+            }
+            g.scoped_generations = saved_scopes;
         }
         Ok(g)
     }
@@ -518,15 +576,179 @@ pub fn run_sta09_integrated(
     let all_passed = fos_f2qz && fos_pe87;
     Ok(JsonValue::obj(vec![
         ("run", JsonValue::str_val(run_id)),
-        ("attempt", JsonValue::Int(attempt as i64)),
+        ("attempt", JsonValue::from(attempt)),
         ("embedding", JsonValue::str_val("Hosted")),
         ("fos_f2qz", JsonValue::Bool(fos_f2qz)),
         ("fos_pe87", JsonValue::Bool(fos_pe87)),
         ("visible_digest", JsonValue::str_val(&view_before.digest)),
-        (
-            "fuel_units",
-            JsonValue::Int(view_before.charge.fuel_units as i64),
-        ),
+        ("fuel_units", JsonValue::from(view_before.charge.fuel_units)),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EdgeKind, SystemGraph, run_sta09_integrated};
+    use crate::json::JsonValue;
+    use std::collections::BTreeSet;
+    use std::env;
+    use std::fs;
+
+    fn scopes(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn cycles_dangling_edges_overwrites_and_restart_order_stay_consistent() {
+        let dir = env::temp_dir().join(format!("fos-graph-audit-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let snap = dir.join("graph.snap");
+
+        // 1. Cycles: self-loop, 3-cycle, multi-edge cycle, and cycle through a hidden node.
+        let mut g = SystemGraph::new();
+        g.add_node("c", "vis", "node-c");
+        g.add_node("a", "vis", "node-a");
+        g.add_node("b", "vis", "node-b");
+        g.add_node("h", "hidden", "secret-h");
+        g.add_edge("a", "a", EdgeKind::Delegates, "vis");
+        g.add_edge("a", "b", EdgeKind::Delegates, "vis");
+        g.add_edge("a", "b", EdgeKind::HoldsCapability, "vis");
+        g.add_edge("b", "c", EdgeKind::OwnsRegion, "vis");
+        g.add_edge("c", "a", EdgeKind::MemberOfZone, "vis");
+        g.add_edge("a", "h", EdgeKind::Delegates, "vis");
+        g.add_edge("h", "a", EdgeKind::Delegates, "hidden");
+        // 2. Dangling edge to a node that does not exist.
+        g.add_edge("a", "does-not-exist", EdgeKind::Delegates, "vis");
+
+        let vis = scopes(&["vis"]);
+        let view = g.query_reachable(&vis, "a");
+        let (ref_nodes, ref_edges) = g.reference_authorized_traversal(&vis, "a");
+        assert_eq!(view.reachable_nodes, vec!["a", "b", "c"]);
+        assert_eq!(view.reachable_nodes, ref_nodes);
+        assert_eq!(view.reachable_edges, ref_edges);
+        assert!(!view.reachable_nodes.contains(&"does-not-exist".to_string()));
+        assert!(!view.reachable_nodes.contains(&"h".to_string()));
+        // Adding the missing target in a hidden scope must not change visible view or charge.
+        g.add_node("does-not-exist", "hidden", "hidden-ghost");
+        let view_after_hidden_ghost = g.query_reachable(&vis, "a");
+        assert_eq!(view_after_hidden_ghost, view);
+
+        // 3. Duplicate edge must NOT advance cut_generation when nothing changed.
+        let gen_before_dup = g.cut_generation;
+        let view_gen_before_dup = g.query_reachable(&vis, "a").cut_generation;
+        g.add_edge("a", "b", EdgeKind::Delegates, "vis");
+        assert_eq!(
+            g.cut_generation, gen_before_dup,
+            "duplicate add_edge must not advance global cut_generation"
+        );
+        assert_eq!(
+            g.query_reachable(&vis, "a").cut_generation,
+            view_gen_before_dup
+        );
+
+        // 4. Node added twice with other content (label change + scope change) and edge removal,
+        //    then snapshot save + rebuild must preserve traversal order and updated content.
+        g.add_node("b", "vis", "node-b-updated");
+        g.add_node("x", "old_scope", "moving-node");
+        g.add_node("x", "vis", "moved-node");
+        assert!(g.remove_edge("a", "b", EdgeKind::HoldsCapability, "vis"));
+
+        let view_before = g.query_reachable(&vis, "a");
+
+        g.save_snapshot(&snap).expect("save snapshot");
+        let rebuilt = SystemGraph::rebuild_from_snapshot(&snap).expect("rebuild snapshot");
+        let view_after = rebuilt.query_reachable(&vis, "a");
+
+        assert_eq!(view_after.reachable_nodes, view_before.reachable_nodes);
+        assert_eq!(view_after.reachable_edges, view_before.reachable_edges);
+        assert_eq!(view_after.charge, view_before.charge);
+        assert_eq!(view_after.digest, view_before.digest);
+        assert_eq!(
+            rebuilt.raw_nodes.get("b").map(|n| n.label.as_str()),
+            Some("node-b-updated")
+        );
+        assert_eq!(
+            rebuilt
+                .raw_nodes
+                .get("x")
+                .map(|n| (n.scope.as_str(), n.label.as_str())),
+            Some(("vis", "moved-node"))
+        );
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn snapshot_restart_preserves_cut_generation_and_scoped_generations() {
+        let dir = env::temp_dir().join(format!("fos-graph-gen-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let snap = dir.join("gen.snap");
+
+        let mut g = SystemGraph::new();
+        g.add_node("a", "vis", "v1");
+        g.add_node("a", "vis", "v2");
+        g.add_node("x", "old_scope", "moving");
+        g.add_node("x", "vis", "moved");
+        g.add_edge("a", "x", EdgeKind::Delegates, "vis");
+        assert!(g.remove_edge("a", "x", EdgeKind::Delegates, "vis"));
+
+        let vis = scopes(&["vis"]);
+        let old_scope = scopes(&["old_scope"]);
+        let vis_before = g.query_reachable(&vis, "a");
+        let old_before = g.query_reachable(&old_scope, "x");
+        let global_before = g.cut_generation;
+
+        g.save_snapshot(&snap).expect("save snapshot");
+        let rebuilt = SystemGraph::rebuild_from_snapshot(&snap).expect("rebuild snapshot");
+        let vis_after = rebuilt.query_reachable(&vis, "a");
+        let old_after = rebuilt.query_reachable(&old_scope, "x");
+
+        assert_eq!(
+            rebuilt.cut_generation, global_before,
+            "global cut_generation must not shrink after snapshot restart"
+        );
+        assert_eq!(
+            vis_after.cut_generation, vis_before.cut_generation,
+            "visible scoped cut_generation must not shrink after snapshot restart"
+        );
+        assert_eq!(
+            old_after.cut_generation, old_before.cut_generation,
+            "emptied scope cut_generation must not shrink after snapshot restart"
+        );
+        // Legacy snapshots without C/G lines still load cleanly, while raw CR or
+        // contradictory cut_generation below replayed entries fail closed.
+        let legacy = dir.join("legacy.snap");
+        fs::write(&legacy, "N\ta\tvis\tok\n").expect("write legacy");
+        assert_eq!(
+            SystemGraph::rebuild_from_snapshot(&legacy)
+                .expect("legacy snap")
+                .cut_generation,
+            1
+        );
+        let bad_cr = dir.join("cr.snap");
+        fs::write(&bad_cr, "N\ta\tvis\tok\r\n").expect("write cr");
+        assert!(SystemGraph::rebuild_from_snapshot(&bad_cr).is_err());
+        let bad_cut = dir.join("bad_cut.snap");
+        fs::write(&bad_cut, "N\ta\tvis\tok\nC\t0\n").expect("write bad cut");
+        assert!(SystemGraph::rebuild_from_snapshot(&bad_cut).is_err());
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn sta09_integrated_preserves_attempt_above_i64_max() {
+        let dir = env::temp_dir().join(format!("fos-sta09-wide-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let wide_attempt = i64::MAX as u64 + 1;
+        let report =
+            run_sta09_integrated(&dir, "wide-attempt", wide_attempt).expect("sta09 integrated");
+        assert_eq!(
+            report.get("attempt"),
+            Some(&JsonValue::Wide(wide_attempt)),
+            "attempt > i64::MAX must not wrap to negative i64: {report:?}"
+        );
+        drop(fs::remove_dir_all(&dir));
+    }
 }

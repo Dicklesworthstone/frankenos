@@ -603,7 +603,6 @@ service Session {
   /// Introduce a session. Its secret stands beside the arguments, and the log keeps only a digest.
   method register(alias: Option<Text>) -> SessionReport {
     effect R1;
-    dry_run;
     errors PermissionDenied, InvalidArgument;
     tier extended;
   }
@@ -611,7 +610,6 @@ service Session {
   /// End a session of the caller, or for a person at the operator's socket any session.
   method end(name: Option<PrincipalRef>) -> SessionEndReceipt {
     effect R1;
-    dry_run;
     errors NotFound, PermissionDenied;
     tier extended;
   }
@@ -629,7 +627,6 @@ service Depot {
   method publish(domain: Name = "hosted_mvp", root_name: Name, content: Text) -> RootReceipt {
     effect R1;
     idempotency key;
-    dry_run;
     errors InvalidArgument, IdempotencyConflict;
     tier extended;
   }
@@ -640,7 +637,6 @@ service Lease {
   method acquire(path: RelPath, ttl_ms: Option<u64>) -> LeaseReceipt {
     effect R1;
     idempotency key;
-    dry_run;
     errors InvalidArgument, IdempotencyConflict;
     tier extended;
   }
@@ -650,7 +646,6 @@ service WorkspaceLease {
   /// Take or extend a lease on a path of the bound workspace.
   method acquire(path: RelPath, reason: Text = "", ttl_ms: Option<u64>) -> WorkspaceLeaseReceipt {
     effect R1;
-    dry_run;
     errors InvalidArgument;
     tier core;
     wire "workspace.lease.acquire";
@@ -659,7 +654,6 @@ service WorkspaceLease {
   /// Extend a lease that the caller still holds. Refused after it has ended.
   method renew(path: RelPath, reason: Text = "", ttl_ms: Option<u64>) -> WorkspaceLeaseReceipt {
     effect R1;
-    dry_run;
     errors InvalidArgument, PermissionDenied;
     tier core;
     wire "workspace.lease.renew";
@@ -668,7 +662,6 @@ service WorkspaceLease {
   /// Give back the lease on a path, so that others can change it.
   method release(path: RelPath) -> LeaseReleaseReceipt {
     effect R1;
-    dry_run;
     errors InvalidArgument, PermissionDenied;
     tier core;
     wire "workspace.lease.release";
@@ -715,7 +708,6 @@ service Mail {
     effect R2;
     requires recipient: session(send);
     idempotency key;
-    dry_run;
     errors InvalidArgument, IdempotencyConflict;
     tier core;
   }
@@ -763,9 +755,8 @@ service Service {
 
   /// The token that the running process accepts. Whoever has it speaks for the service.
   method token(name: Name, approval_op_id: Option<Name>) -> ServiceTokenReport {
-    effect R1;
+    effect R0;
     requires approval_op_id: approval(others);
-    dry_run;
     errors NotFound, PermissionDenied, InvalidArgument;
     tier extended;
   }
@@ -860,7 +851,6 @@ service Secret {
   method export_raw(secret_id: Option<Name>) -> Never {
     effect R3;
     requires secret_id: approval(never);
-    dry_run;
     errors PermissionDenied;
     tier extended;
     wire "secret.export-raw";
@@ -906,7 +896,6 @@ service Config {
   method import_view(view: Option<Name>, contents: Option<Text>) -> Never {
     effect R2;
     requires view: approval(never);
-    dry_run;
     errors PermissionDenied;
     tier extended;
     wire "config.import-view";
@@ -923,8 +912,8 @@ service Audit {
     sink: Option<Name>
   ) -> AuditRecordReceipt {
     effect R1;
-    dry_run;
-    errors PermissionDenied, InvalidArgument;
+    idempotency key;
+    errors PermissionDenied, InvalidArgument, IdempotencyConflict;
     tier extended;
   }
 
@@ -947,7 +936,6 @@ service Crash {
   /// Take a sealed crash record out of the slot that did not start.
   method harvest(active_slot: Name, replay_last: bool = false) -> CrashHarvestReceipt {
     effect R1;
-    dry_run;
     errors NotFound, InvalidArgument;
     tier extended;
   }
@@ -964,9 +952,8 @@ service Crash {
 
   /// One crash that was harvested after a restart, with its sealed core if the key opens it.
   method open_harvest(crash_id: Name, clearance: Name = "public", key: Option<SecretText>, approval_op_id: Option<Name>) -> CrashReport {
-    effect R1;
+    effect R0;
     requires approval_op_id: approval(others);
-    dry_run;
     errors NotFound, PermissionDenied, InvalidArgument;
     tier extended;
     wire "crash.open-harvest";
@@ -977,7 +964,6 @@ service Graph {
   /// Add a node to the knowledge graph, in the scope whose readers may see it.
   method add_node(id: Name, kind: Option<Name>, scope: Name, label: Text = "") -> GraphNodeReceipt {
     effect R1;
-    dry_run;
     errors InvalidArgument;
     tier extended;
     wire "graph.add-node";
@@ -986,7 +972,6 @@ service Graph {
   /// Connect two nodes of the knowledge graph.
   method add_edge(from: Name, to: Name, kind: Name, scope: Name) -> GraphEdgeReceipt {
     effect R1;
-    dry_run;
     errors NotFound, InvalidArgument;
     tier extended;
     wire "graph.add-edge";
@@ -1018,7 +1003,7 @@ service Identity {
   /// Always refused: nobody logs in with a password. It is here so that asking gets the reason.
   method password_login(username: Option<Name>, password: Option<SecretText>) -> Never {
     effect R1;
-    dry_run;
+    requires username: approval(never);
     errors PermissionDenied;
     tier extended;
     wire "identity.password-login";
@@ -1059,7 +1044,6 @@ service Identity {
   /// Start a session for an enrolled key, from the network (`remote`) or at the machine (`local-console`).
   method auth(key_id: Name, transport: Name = "remote", epoch: Option<u64>) -> KeySessionReport {
     effect R1;
-    dry_run;
     errors NotFound, PermissionDenied, InvalidArgument;
     tier extended;
   }
@@ -1069,8 +1053,8 @@ service Anchor {
   /// Remember the state of a table at a record, for a later comparison.
   method capture(anchor_id: Name, table: Name = "atlas", cut_seq: Option<u64>) -> AnchorReceipt {
     effect R1;
-    dry_run;
-    errors InvalidArgument;
+    idempotency key;
+    errors InvalidArgument, IdempotencyConflict;
     tier extended;
   }
 
@@ -1092,7 +1076,7 @@ service Exposure {
   /// Set aside the most that an external call may cost, before it is made.
   method reserve(res_id: Name, max_exposure: u64) -> ExposureReserveReceipt {
     effect R1;
-    dry_run;
+    idempotency key;
     errors BudgetExhausted, InvalidArgument, IdempotencyConflict;
     tier extended;
   }
@@ -1100,8 +1084,8 @@ service Exposure {
   /// Cancel a reservation. What it may already have cost stays counted until it is reconciled.
   method cancel(res_id: Name) -> ExposureCancelReceipt {
     effect R1;
-    dry_run;
-    errors NotFound, InvalidArgument;
+    idempotency key;
+    errors NotFound, InvalidArgument, IdempotencyConflict;
     tier extended;
   }
 }
