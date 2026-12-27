@@ -386,7 +386,8 @@ OBSERVATIONS |= {
         "planted": re.escape("[RelinquishingSlotOccupied(1, 0), SlotExclusivityViolation(1, 0), "
                              "SlotOwnershipMismatch(1, 0)]"),
         "planted-thread": re.escape("[DuplicateRunnableInstance(2), RunningCpuMismatch(1), RunningCpuMismatch(2), "
-                                    "QueueMetadataMismatch(2), ThreadRunningOnTwoCpus(1), LeakedRunQueueLock(1)]"),
+                                    "QueueMetadataMismatch(2), ThreadRunningOnTwoCpus(1), LeakedRunQueueLock(1), "
+                                    "FinalizerAccount(1)]"),
         # Each step of the handoff has a generation of its own.
         "generations": r"([0-9]+) (?!\1 )([0-9]+) (?!\1$|\2$)[0-9]+",
         "refused": re.escape("Err(SlotBusy) Err(StaleSlotHandoff) [StaleSlotHandoff, StaleSlotHandoff]"),
@@ -534,7 +535,10 @@ def campaign(test: str, line: str) -> tuple[str, str] | None:
             return None
         if any(counts.get(name, 0) <= n for name, n in least.items()):
             return None
-        return f"cpus-{result[1]}", " ".join(f"{name}={counts[name]}" for name in least)
+        # With one CPU nothing can move, and with four a campaign without moves shows nothing about them.
+        if "moved" not in counts or (counts["moved"] > 100) != (result[1] == "4"):
+            return None
+        return f"cpus-{result[1]}", " ".join(f"{name}={counts[name]}" for name in (*least, "moved"))
     match = re.fullmatch(r"Simulated ([^:]+): ([1-9][0-9]*) seeds, (.+)", line)
     if not match:
         return None
@@ -1057,7 +1061,7 @@ SAID = {
     GRU5: [
         "planted [RelinquishingSlotOccupied(1, 0), SlotExclusivityViolation(1, 0), SlotOwnershipMismatch(1, 0)]",
         "planted-thread [DuplicateRunnableInstance(2), RunningCpuMismatch(1), RunningCpuMismatch(2), "
-        "QueueMetadataMismatch(2), ThreadRunningOnTwoCpus(1), LeakedRunQueueLock(1)]",
+        "QueueMetadataMismatch(2), ThreadRunningOnTwoCpus(1), LeakedRunQueueLock(1), FinalizerAccount(1)]",
         "generations 1 2 3",
         "refused Err(SlotBusy) Err(StaleSlotHandoff) [StaleSlotHandoff, StaleSlotHandoff]", "taken Some(2)",
         "siblings [(Some(1), 1), (Some(2), 2), (Some(1), 3), (Some(2), 4)]",
@@ -1271,15 +1275,20 @@ print(len(tests), "tests, 0 benchmarks")
         assert not planted(FINALIZERS[6], slip.replace("a thread waits", "late"))
         assert not planted(FINALIZERS[6], slip.replace("AtOnce", "Unknown"))
         lives = ("Simulated: 1 CPUs, seeds 0 to 59, no wait above 9: Tally { closed: 1001, in_slices: 501, "
-                 "no_time: 101, no_money: 101, slices: [101, 0, 0, 0], longest_wait_ns: 7, tightest: 900 }")
+                 "no_time: 101, no_money: 101, moved: 0, slices: [101, 0, 0, 0], longest_wait_ns: 7, tightest: 900 }")
         assert campaign(FINALIZERS[5], lives)
+        four = lives.replace("1 CPUs", "4 CPUs").replace("moved: 0", "moved: 101")
+        assert campaign(FINALIZERS[5], four)
+        assert not campaign(FINALIZERS[5], four.replace("moved: 101", "moved: 100"))
+        assert not campaign(FINALIZERS[5], four.replace("moved: 101, ", ""))
         assert not campaign(FINALIZERS[5], lives.replace("1 CPUs", "2 CPUs"))
         assert not campaign(FINALIZERS[5], lives.replace("1001", "1000"))
         assert not campaign(FINALIZERS[5], lives.replace("no_money: 101, ", ""))
         assert not campaign(FINALIZERS[7], lives)
         loop = ("Simulated: 4 CPUs, seeds 0 to 79: Seen { cleaned: 1001, refused: 21, beside: 501, idle: 101, "
-                "helped: 101, looks: 101, no_memory: 341, longest_idle_ns: 0, longest_wait_ns: 7 }")
+                "helped: 101, moved: 101, looks: 101, no_memory: 341, longest_idle_ns: 0, longest_wait_ns: 7 }")
         assert campaign(FINALIZERS[7], loop)
+        assert not campaign(FINALIZERS[7], loop.replace("moved: 101", "moved: 0"))
         assert not campaign(FINALIZERS[7], loop.replace("0 to 79", "0 to 9"))
         assert not campaign(FINALIZERS[7], loop.replace("beside: 501", "beside: 0"))
         assert not campaign(FINALIZERS[7], loop.replace("idle: 101", "idle: 101, idle: 101"))

@@ -789,7 +789,11 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   the CPU has no thread for a while, or others help it, and every group takes all once
   more. At the end only the floor is left, and all of it still has to end in its window.
   Regions that move to another CPU while they are open are in the race above, which judges
-  that they get clean, not when.
+  that they get clean. When they do is judged in two campaigns with one to four CPUs, for a
+  whole scheduler and for the loop of the kernel's threads. In a case worked out by hand three
+  busy CPUs offer regions to a fourth: it takes as many as fit into its part, the next one stays
+  where it was, and all that it took end in their window. A caller that asks it for a part of
+  the work only must be found late.
 * `fos-5gru`: delay virtual-CPU slot relinquishment; reject simultaneous direct
   dispatch and stale handoff generations before acknowledgment. A sibling that takes the
   slot over on the same CPU gets a new generation, and nobody can confirm that an occupied

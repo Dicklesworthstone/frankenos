@@ -1064,7 +1064,7 @@ pub struct CpuRunQueue {
     // Allocated on the first arm. CPUs with no timers never need the
     // wheel's 1024 buckets, including during early boot.
     timers: Option<TimerPort>,
-    finalizers: FinalizerLane,
+    pub finalizers: FinalizerLane,
     pub total_dispatched_ns: u64,
     pub local_threads: FallibleVec<ThreadId>,
     pub deferred_irqs: FallibleVec<u64>,

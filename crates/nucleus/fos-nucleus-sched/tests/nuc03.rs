@@ -902,6 +902,14 @@ fn fos_dej1_effective_priority_pi_boost_cancel_timed_edf_ready_order() {
 /// Capped-demand weight division MUST keep machine-wide service equal within 1 slice per CPU!
 #[test]
 fn fos_htx4_capped_demand_weight_division_fairness_under_skewed_threads() {
+    // The numbers of the specification. The checks measure in these units, so they would follow
+    // a change of any of them.
+    use fos_nucleus_sched::{BALANCE_INTERVAL_NS, CLOCK_TURN_LIMIT, GROUP_WAIT_NS, SEND_AFTER_NS};
+    let times = [DEFAULT_TIMESLICE_NS, BALANCE_INTERVAL_NS, SEND_AFTER_NS];
+    assert_eq!(times, [4_000_000, 10_000_000, 40_000_000]);
+    assert_eq!(GROUP_WAIT_NS, 640_000_000);
+    assert_eq!((CLOCK_TURN_LIMIT, CANCEL_STREAK_LIMIT), (16, 16));
+
     check_weighted_clock();
     check_tick_balance();
     check_parts();
@@ -1607,6 +1615,156 @@ impl Cleans for SharedTurns {
     }
 }
 
+/// The same with several CPUs, each with a service that never stops. Regions go to CPU 0.
+trait Brings: Cleans {
+    fn opens(&mut self, cpu: usize, work: FinalizerWork) -> Result<FinalizerTicket, SchedError>;
+    fn brings(&mut self, ticket: FinalizerTicket) -> Result<FinalizerTicket, SchedError>;
+    fn gives_back(&mut self, ticket: FinalizerTicket) -> Result<(), SchedError>;
+}
+
+impl Brings for Scheduler<'_> {
+    fn opens(&mut self, cpu: usize, work: FinalizerWork) -> Result<FinalizerTicket, SchedError> {
+        self.reserve_finalizer(cpu, work, &mut AllocBudget::unlimited())
+    }
+
+    fn brings(&mut self, ticket: FinalizerTicket) -> Result<FinalizerTicket, SchedError> {
+        self.move_finalizer(ticket, 0, &mut AllocBudget::unlimited())
+    }
+
+    fn gives_back(&mut self, ticket: FinalizerTicket) -> Result<(), SchedError> {
+        self.release_finalizer(ticket)
+    }
+}
+
+impl Brings for SharedTurns {
+    fn opens(&mut self, cpu: usize, work: FinalizerWork) -> Result<FinalizerTicket, SchedError> {
+        let at = quiet(cpu, &self.mask);
+        self.core.reserve_finalizer(work, cpu, self.now, at)
+    }
+
+    fn brings(&mut self, ticket: FinalizerTicket) -> Result<FinalizerTicket, SchedError> {
+        let at = quiet(ticket.cpu, &self.mask);
+        self.core.move_finalizer(ticket, 0, self.now, at)
+    }
+
+    fn gives_back(&mut self, ticket: FinalizerTicket) -> Result<(), SchedError> {
+        let at = quiet(ticket.cpu, &self.mask);
+        self.core.release_finalizer(ticket, at)
+    }
+}
+
+/// Three CPUs offer eleven regions each to CPU 0, which takes them until it has no time for one
+/// more. What it has taken closes at once. The answer is how many those are, and when the last
+/// one is clean. If the caller is not `honest`, it asks CPU 0 for a part of the work only.
+fn regions_that_move(mut s: impl Brings, honest: bool) -> (usize, u64) {
+    const WORK_NS: u64 = FINALIZER_SLICE_NS;
+    let work = |region, pinned| FinalizerWork {
+        region,
+        group: Some(1),
+        work_ns: WORK_NS,
+        window: 3,
+        pinned,
+    };
+    // Those that may not go, and those that are there, stay.
+    for (cpu, pinned) in [(1, true), (0, false)] {
+        let stays = s.opens(cpu, work(0, pinned)).unwrap();
+        assert_eq!(s.brings(stays), Err(SchedError::WrongState));
+        s.gives_back(stays).unwrap();
+    }
+    let mut left_ns = Vec::new();
+    let mut here = Vec::new();
+    for cpu in 1..4 {
+        for _ in 0..11 {
+            let work = work(left_ns.len(), false);
+            let old = s.opens(cpu, work).unwrap();
+            assert_eq!(old.cpu, cpu);
+            let new = if honest {
+                s.brings(old)
+            } else {
+                let part = s.reserve(FinalizerWork { work_ns: 1, ..work });
+                part.inspect(|_| s.gives_back(old).unwrap())
+            };
+            match new {
+                Ok(new) => {
+                    assert_eq!(new.cpu, 0);
+                    here.push(new);
+                    left_ns.push(WORK_NS);
+                }
+                Err(error) => {
+                    assert_eq!(error, SchedError::FinalizerOvercommitted);
+                    s.gives_back(old).unwrap();
+                }
+            }
+            let again = s.gives_back(old);
+            assert_eq!(again, Err(SchedError::DuplicateTicketDebit));
+        }
+        // Whoever has left takes up no time there.
+        let fit: Vec<_> = (0..12).map(|_| s.opens(cpu, work(0, true))).collect();
+        assert!(fit[..11].iter().all(Result::is_ok), "{fit:?}");
+        assert_eq!(fit[11], Err(SchedError::FinalizerOvercommitted));
+    }
+    let (mut now, mut clean) = (CLOSED_NS, 0);
+    s.at(now);
+    for &ticket in &here {
+        s.close(ticket, 2).unwrap();
+    }
+    let mut due = Some(now);
+    while clean < here.len() {
+        now = due.expect("closed regions wait");
+        due = s.at(now);
+        while let Some(run) = s.next() {
+            let ran_ns = run.run_ns.min(left_ns[run.region]);
+            left_ns[run.region] -= ran_ns;
+            let done = left_ns[run.region] == 0;
+            s.ran(run, ran_ns, done).unwrap();
+            clean += usize::from(done);
+            now += ran_ns;
+            due = s.at(now);
+        }
+        assert!(due > Some(now), "{due:?} at {now}");
+    }
+    (here.len(), now)
+}
+
+/// When the regions of [`regions_that_move`] close.
+const CLOSED_NS: u64 = 10;
+
+/// A region that has moved ends in its window like any other one. A tenth of 80 ms without the
+/// 5.05 ms for the start, and three quarters of that, are 5.62 ms. That is enough for eleven of
+/// 0.5 ms, and the floor serves one of those in each 5 ms, counted from the start of the clock.
+fn check_moved_regions() {
+    let whole = || {
+        let mut b = AllocBudget::unlimited();
+        let mut s = Scheduler::try_new(&machine(&[NOMINAL_CAPACITY; 4]), 16, &mut b).unwrap();
+        s.add_group(1, 100, None, &mut b).unwrap();
+        for cpu in 0..4 {
+            let mut t = spec(1 + cpu as u64, 1, 6, LaneKind::Ready, cpu, None);
+            t.pinned = true;
+            s.spawn_thread(t, &mut b, &NoopYield).unwrap();
+            s.on_timer_tick(cpu, 1, &mut b, &NoopYield).unwrap();
+        }
+        s
+    };
+    let shared = || {
+        let mut s = shared_turns(4, &[100], None);
+        let mut b = AllocBudget::unlimited();
+        s.core.add_finalizer_places(32, &mut b).unwrap();
+        (0..4).for_each(|cpu| s.fill(cpu));
+        s
+    };
+    let in_time = (11, 50_500_000);
+    assert_eq!(regions_that_move(whole(), true), in_time);
+    assert_eq!(regions_that_move(shared(), true), in_time);
+    // The planted mistake: CPU 0 takes them all, and the last one ends after its window.
+    for (taken, end_ns) in [
+        regions_that_move(whole(), false),
+        regions_that_move(shared(), false),
+    ] {
+        let is_late = end_ns > CLOSED_NS + 80_000_000;
+        assert!(taken == 33 && is_late, "{taken}, {end_ns}");
+    }
+}
+
 /// `fos-lwt2`: ten regions close at once beside a critical service (e.g. `witnessd`) that never
 /// stops. `tests/finalizers.rs` has the rules of the lane. This is about both schedulers.
 #[test]
@@ -1614,6 +1772,7 @@ fn fos_lwt2_finalizer_floor_ceiling_and_single_ticket_debit() {
     check_funded_stop();
     check_finalizer_timer();
     check_finalizer_help();
+    check_moved_regions();
     for priority in [7, 6, 2] {
         let mut budget = AllocBudget::unlimited();
         let cpus = [CpuTopology::uniform(0, 0, 0)];
@@ -1979,6 +2138,7 @@ fn check_thread_oracle() {
         OracleFault::QueueMetadataMismatch(2),
         OracleFault::ThreadRunningOnTwoCpus(1),
         OracleFault::LeakedRunQueueLock(1),
+        OracleFault::FinalizerAccount(1),
     ] {
         let mut b = AllocBudget::unlimited();
         let mut s = Scheduler::try_new(&cpus, 4, &mut b).unwrap();
@@ -2001,6 +2161,19 @@ fn check_thread_oracle() {
             }
             OracleFault::RunningCpuMismatch(id) | OracleFault::ThreadRunningOnTwoCpus(id) => {
                 s.cpu_mut(1).unwrap().current = Some(id);
+            }
+            OracleFault::FinalizerAccount(cpu) => {
+                let work = FinalizerWork {
+                    region: 1,
+                    group: Some(1),
+                    work_ns: 1_000,
+                    window: 0,
+                    pinned: false,
+                };
+                s.reserve_finalizer(cpu, work, &mut b).unwrap();
+                SchedulerOracle::verify(&s).unwrap();
+                // A second account of the group, and that one knows nothing of the region.
+                s.cpu_mut(cpu).unwrap().finalizers.add_group(1, 100, 0);
             }
             _ => {
                 let locks = &mut s.cpu_mut(1).unwrap().lock_state;

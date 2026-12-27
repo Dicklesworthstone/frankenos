@@ -949,7 +949,8 @@ enum Slip {
 struct Home {
     id: usize,
     ticket: FinalizerTicket,
-    window: usize,
+    work: FinalizerWork,
+    has_moved: bool,
     made: u64,
     slices: u64,
     ended_ns: u64,
@@ -970,6 +971,8 @@ struct Tally {
     in_slices: u64,
     no_time: u64,
     no_money: u64,
+    /// Of `closed`, those that another CPU than the first one had to clean in time.
+    moved: u64,
     slices: [u64; 4],
     longest_wait_ns: u64,
     /// The most of a window that a region needed, in thousandths.
@@ -1094,7 +1097,8 @@ impl<'r> Machine<'r> {
                 self.open.push(Home {
                     id,
                     ticket,
-                    window,
+                    work,
+                    has_moved: false,
                     made: 0,
                     slices: 0,
                     ended_ns: 0,
@@ -1107,6 +1111,26 @@ impl<'r> Machine<'r> {
                 self.tally.no_money += 1;
             }
         }
+    }
+
+    /// Another CPU takes the cleanup of an open region, or it stays where it is.
+    fn move_one(&mut self) {
+        let at = self.rng.below(self.open.len() as u64) as usize;
+        let to = self.rng.below(self.cpus.len() as u64) as usize;
+        let Home { ticket, work, .. } = self.open[at];
+        let b = &mut AllocBudget::unlimited();
+        match self.s.move_finalizer(ticket, to, b) {
+            Ok(there) => {
+                assert!(there.cpu == to && to != ticket.cpu && !work.pinned);
+                let again = self.s.release_finalizer(ticket);
+                assert_eq!(again, Err(SchedError::DuplicateTicketDebit));
+                self.open[at].ticket = there;
+                self.open[at].has_moved = true;
+            }
+            Err(SchedError::WrongState) => assert!(work.pinned || to == ticket.cpu),
+            Err(error) => assert_eq!(error, SchedError::FinalizerOvercommitted),
+        }
+        SchedulerOracle::verify(&self.s).unwrap();
     }
 
     /// Open regions make objects, and their handles go to others or are given back.
@@ -1184,7 +1208,7 @@ impl<'r> Machine<'r> {
     }
 
     fn act(&mut self) {
-        match self.rng.below(10) {
+        match self.rng.below(11) {
             0..=2 => {
                 for _ in 0..=self.rng.below(6) {
                     self.open_one();
@@ -1202,6 +1226,11 @@ impl<'r> Machine<'r> {
             9 => {
                 while !self.open.is_empty() {
                     self.close_one();
+                }
+            }
+            10 if !self.open.is_empty() => {
+                for _ in 0..=self.rng.below(12) {
+                    self.move_one();
                 }
             }
             _ => {}
@@ -1309,9 +1338,10 @@ impl<'r> Machine<'r> {
         assert_eq!(self.step(RegionOp::Close(home.id)), Ok(RegionReply::Done));
         self.s.regions().unwrap().verify_invariants().unwrap();
         let took = self.now_ns - home.ended_ns;
-        let share = 1000 * took / FINALIZER_WINDOWS_NS[home.window];
+        let share = 1000 * took / FINALIZER_WINDOWS_NS[home.work.window];
         self.tally.tightest = self.tally.tightest.max(share);
         self.tally.closed += 1;
+        self.tally.moved += u64::from(home.has_moved);
         self.tally.in_slices += u64::from(home.slices > 1);
         Ok(())
     }
@@ -1332,7 +1362,7 @@ impl<'r> Machine<'r> {
         }
         self.now_ns = at_ns;
         for home in &self.ending {
-            let end_ns = home.ended_ns + FINALIZER_WINDOWS_NS[home.window];
+            let end_ns = home.ended_ns + FINALIZER_WINDOWS_NS[home.work.window];
             if at_ns > end_ns {
                 return Err(format!("late: region {}, {at_ns} after {end_ns}", home.id));
             }
@@ -1409,6 +1439,7 @@ fn fos_gmu0o_3_11_closed_regions_are_cleaned_in_the_lane() {
             all.in_slices += tally.in_slices;
             all.no_time += tally.no_time;
             all.no_money += tally.no_money;
+            all.moved += tally.moved;
             for (sum, slices) in all.slices.iter_mut().zip(tally.slices) {
                 *sum += slices;
             }
@@ -1418,6 +1449,7 @@ fn fos_gmu0o_3_11_closed_regions_are_cleaned_in_the_lane() {
         println!("Simulated: {cpus} CPUs, seeds 0 to 59, no wait above {LONGEST_WAIT_NS}: {all:?}");
         assert!(all.closed > 1_000 && all.in_slices > 500, "{all:?}");
         assert!(all.no_time > 100 && all.no_money > 100, "{all:?}");
+        assert!((all.moved > 100) == (cpus > 1), "{all:?}");
         assert!(
             all.slices[..cpus].iter().all(|&slices| slices > 100),
             "{all:?}"
@@ -1493,6 +1525,8 @@ struct Seen {
     beside: u64,
     idle: u64,
     helped: u64,
+    /// Open regions that another CPU has taken over.
+    moved: u64,
     /// Interrupts in the middle of a slice.
     looks: u64,
     no_memory: u64,
@@ -1789,6 +1823,7 @@ impl Board {
         match what {
             0..5 => {
                 self.open(cpu, thread);
+                self.move_one(cpu, thread);
                 Ok(())
             }
             5 => self.call(cpu, |threads, here| threads.give_way(here)),
@@ -1855,6 +1890,38 @@ impl Board {
             closed_ns: None,
             runs: false,
         });
+    }
+
+    /// Another CPU takes the cleanup of an open region, or it stays where it is.
+    fn move_one(&self, cpu: usize, thread: ThreadId) {
+        let desk = &mut *self.desk.borrow_mut();
+        let Some(open) = desk.jobs[&thread].open.len().checked_sub(1) else {
+            return;
+        };
+        let at = desk.rng.below(open as u64 + 1) as usize;
+        let to = desk.rng.below(self.masks.len() as u64) as usize;
+        let region = &mut desk.jobs.get_mut(&thread).unwrap().open[at];
+        let (ticket, now_ns) = (region.ticket, desk.now_ns);
+        let stays = region.work.pinned || to == ticket.cpu;
+        let was = self.masks[cpu].save_and_mask();
+        let there = At {
+            cpu,
+            mask: &self.masks[cpu],
+            hook: &NoopYield,
+        };
+        let core = self.threads.core();
+        match core.move_finalizer(ticket, to, now_ns, there) {
+            Ok(moved) => {
+                assert!(moved.cpu == to && !stays);
+                let again = core.release_finalizer(ticket, there);
+                assert_eq!(again, Err(SchedError::DuplicateTicketDebit));
+                region.ticket = moved;
+                desk.seen.moved += 1;
+            }
+            Err(SchedError::WrongState) => assert!(stays),
+            Err(error) => assert_eq!(error, SchedError::FinalizerOvercommitted),
+        }
+        self.masks[cpu].restore(was);
     }
 
     fn close(&self, cpu: usize, mut region: Region) {
@@ -2201,6 +2268,7 @@ fn fos_gmu0o_3_11_the_loop_cleans_in_the_idle_threads() {
             all.beside += seen.beside;
             all.idle += seen.idle;
             all.helped += seen.helped;
+            all.moved += seen.moved;
             all.looks += seen.looks;
             all.no_memory += seen.no_memory;
             all.longest_idle_ns = all.longest_idle_ns.max(seen.longest_idle_ns);
@@ -2215,5 +2283,6 @@ fn fos_gmu0o_3_11_the_loop_cleans_in_the_idle_threads() {
             all.looks > 100 && (all.helped > 100) == (cpus > 1),
             "{all:?}"
         );
+        assert!((all.moved > 100) == (cpus > 1), "{all:?}");
     }
 }
