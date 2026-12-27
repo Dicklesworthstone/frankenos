@@ -388,6 +388,12 @@ impl<I: Isa> Board<I> {
 
     /// No page is writable anywhere while it is executable anywhere, and each space is right.
     fn audit(&self, hardware: &Spaces<Port, Vec<Space>>) {
+        // The program would only fault once more, and nobody would see it.
+        let refused = hardware.census().refused;
+        if refused != 0 {
+            self.ram
+                .fail(format!("Frame refused {refused} calls of the core"));
+        }
         let mut seen = BTreeMap::new();
         for place in 0..PLACES {
             let Some(root) = hardware.root(place) else {

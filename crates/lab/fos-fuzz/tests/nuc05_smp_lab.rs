@@ -250,6 +250,7 @@ fn fos_i2be_lab_judge_catches_each_planted_mistake() {
             [0, 2],
             "which has two holders",
         ),
+        (Campaign::Forks, Slip::StaysReadable, [0, 2], "faults again"),
         (
             Campaign::Forks,
             Slip::EmptyCopy,
@@ -342,9 +343,9 @@ fn fos_gmu0o_3_3_lab_parts_of_a_mapping_come_together_again() {
     );
 }
 
-/// An object whose seal is refused is what it was, and so are its pages for whoever maps it.
+/// An object whose seal is refused has its contents, also if the machine has sealed one of its pages.
 #[test]
-fn fos_gmu0o_3_3_lab_a_refused_seal_changes_nothing() {
+fn fos_gmu0o_3_3_lab_a_refused_seal_keeps_the_contents() {
     let outcome = refused_seals().unwrap();
     assert_eq!(outcome.fault, None);
     let count = |class| outcome.tally.get(class).copied();

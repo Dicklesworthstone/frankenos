@@ -2002,7 +2002,10 @@ impl<H: Hardware> VmCore<H> {
     /// Make an anonymous object that nothing maps a sealed one, which no space owns. The
     /// old key is `Stale` from then on. `Range` if the object lacks a page, `Rule` if
     /// another object has a page of it too, and `Busy` if something maps it or writes
-    /// into it just now. An object that is refused stays as it is.
+    /// into it just now. An object that is refused keeps its key and its contents. If the
+    /// machine has sealed only some of its pages, which is `Rule` too, those stay sealed. A
+    /// write to one through a mapping gets a copy. Until each of them has been replaced,
+    /// another seal is refused, and so is an [`Self::object_write`] that meets one.
     ///
     /// Whoever asks has decided that a program may execute what is in the object.
     pub fn object_seal<M: IrqMask>(

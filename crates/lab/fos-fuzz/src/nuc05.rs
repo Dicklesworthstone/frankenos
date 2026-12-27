@@ -151,6 +151,8 @@ pub enum Slip {
     LostHolder,
     /// The machine lets a page be written that should only be read.
     StaysWritable,
+    /// The machine lets a page only be read that has just been copied for a write.
+    StaysReadable,
     /// A copy has zeros and not the contents of the page.
     EmptyCopy,
     /// A page is sealed, and instruction fetches do not get what was written to it.
@@ -336,6 +338,8 @@ struct Processor {
     call: Option<Call>,
     /// At its last step it had its interrupts masked.
     masked: bool,
+    /// How many calls had begun when its last one ended, if no other call ran beside that one.
+    quiet: Option<u64>,
     /// The space in which its program runs.
     inside: Option<SpaceKey>,
     /// It has been told there that the space is open, so its program runs until it leaves.
@@ -385,6 +389,8 @@ struct World {
     /// A flush drops all of a space, as `Spaces` wants it, and its tables are compared. Otherwise a
     /// flush drops no more than the core has asked for.
     whole: bool,
+    /// How many calls have begun.
+    begun: u64,
     /// The pages of [`Ram`] that nobody has, and the last one that somebody took.
     pool: Vec<usize>,
     taken: usize,
@@ -783,6 +789,9 @@ impl World {
         self.judge_use(cpu, entry);
         self.count("access");
         if access == Access::Write {
+            if !entry.perm.writable() {
+                self.blame(|| format!("CPU {cpu} writes through {entry:x?}"));
+            }
             // A page that can be written has one holder. So this is the page of one object.
             self.stored += 1;
             self.pages[entry.frame].1 = self.stored;
@@ -1071,6 +1080,7 @@ impl World {
 
     fn begin(&mut self, cpu: usize, what: What) {
         let late = self.is_dead(&what);
+        self.begun += 1;
         let mut company = false;
         for call in self.cpus.iter_mut().filter_map(|cpu| cpu.call.as_mut()) {
             company = true;
@@ -1478,6 +1488,7 @@ impl World {
         let Some(call) = self.cpus[cpu].call.take() else {
             return self.blame(|| format!("CPU {cpu} returns from no call"));
         };
+        self.cpus[cpu].quiet = (!call.company).then_some(self.begun);
         let shape = |answer: &Answer| {
             matches!(
                 answer,
@@ -2284,8 +2295,12 @@ impl Hardware for Board {
         let perm = {
             let mut world = self.world();
             let is_code = world.is_code(page.0);
-            let writes = world.slip == Slip::StaysWritable && perm == Perm::R && !is_code;
-            let perm = if writes { Perm::RW } else { perm };
+            let is_copy = world.cpus[CPU.get()].copied.is_some();
+            let perm = match world.slip {
+                Slip::StaysWritable if perm == Perm::R && !is_code => Perm::RW,
+                Slip::StaysReadable if perm == Perm::RW && is_copy => Perm::R,
+                _ => perm,
+            };
             world.count(if is_code {
                 "page of code"
             } else {
@@ -2658,7 +2673,7 @@ impl<M: IrqMask> Script<'_, M> {
             self.world().cpus[me].tlb.clear();
         }
         // Others can take the page away again after each fault.
-        let mut tries = 0;
+        let (mut tries, mut is_mapped) = (0, false);
         while tries < 8 {
             tries += 1;
             let reached = self.core.enter(space, |_, place, is_open| {
@@ -2682,11 +2697,19 @@ impl<M: IrqMask> Script<'_, M> {
                 Some(false) => {
                     // It has left the program, and drops what refused it.
                     let mut world = self.world();
+                    let quiet = world.cpus[me].quiet == Some(world.begun);
+                    if is_mapped && quiet {
+                        world.blame(|| {
+                            format!("CPU {me}: {access:?} at {page:x} faults again, with nobody else there")
+                        });
+                    }
                     let tlb = &mut world.cpus[me].tlb;
                     tlb.retain(|old| (old.place, old.page) != (place, page));
                 }
             }
-            match self.call(What::Fault(space, addr, access)) {
+            let got = self.call(What::Fault(space, addr, access));
+            is_mapped = matches!(got, Ok(2 | 3));
+            match got {
                 Ok(4) => {
                     tries -= 1;
                     if self.world().fault.is_some() {
@@ -3521,6 +3544,7 @@ fn machine_for(places: usize, cpus: usize, short: bool, whole: bool, slip: Slip)
         slip,
         short,
         whole,
+        begun: 0,
         pool: (0..size).collect(),
         taken: 0,
         tops: vec![vec![Entry::Poison; ROOTS]; places],
@@ -3568,7 +3592,8 @@ fn machine_for(places: usize, cpus: usize, short: bool, whole: bool, slip: Slip)
 
 /// Make one region home to as many objects as it takes, and then touch a page that it pays for, in a
 /// space with all the root slots that there are. A space with one more is refused and costs nothing.
-/// The answer is how many objects that were, and whether the page came.
+/// The answer is how many objects that were, and whether the page came. The judge does not follow this, so
+/// nothing but the answer counts.
 pub fn crowded_region() -> Result<(usize, bool), VmError> {
     let (alloc, mask) = (&mut unlimited(), Nest::default());
     let places = Places {
@@ -3599,7 +3624,8 @@ pub fn crowded_region() -> Result<(usize, bool), VmError> {
 }
 
 /// Fill one space after the other with mappings of one region. The answer is how many there were when one
-/// was refused in a space that has room, what it was refused with, and what another region gets there.
+/// was refused in a space that has room, what it was refused with, and what another region gets there. The
+/// judge does not follow this, so nothing but the answer counts.
 pub fn full_region() -> Result<(usize, [Result<(), VmError>; 2]), VmError> {
     let (alloc, mask) = (&mut unlimited(), Nest::default());
     let places = Places {
@@ -3635,8 +3661,9 @@ pub fn full_region() -> Result<(usize, [Result<(), VmError>; 2]), VmError> {
 
 /// Ask a core that has a place for one space and one object for what it does not have: more places, code
 /// that is not in the image, and addresses that no root slot of a space reaches. One space after the other
-/// comes into the place, and each begins in another root slot. Then end all that there is. A region can only
-/// close if no refused call has left something there. `Err` names the first wrong answer.
+/// comes into the place, and each begins in another root slot. Then end all that there is. The region pays for
+/// nothing then, and it can only close if no refused call has left something there. The judge does not follow
+/// this. `Err` names the first wrong answer.
 pub fn small_core() -> Result<(), String> {
     let (alloc, mask) = (&mut unlimited(), Nest::default());
     let places = Places {
@@ -3737,6 +3764,8 @@ pub fn small_core() -> Result<(), String> {
     let (key, _) = core.code_create(region, CODE - 1, 1).map_err(failed)?;
     let ended = core.object_destroy(rest(&mask), key);
     right("the end of the code".into(), ended, Ok(()))?;
+    let charged = core.charged(region);
+    right("what the region still pays for".into(), charged, Ok(0))?;
     let ended = core.region_close(rest(&mask), region, 1, alloc);
     let all = Slice {
         mappings: 0,
@@ -3954,7 +3983,8 @@ pub fn large_program() -> Result<Outcome, VmError> {
 
 /// Each seal that has to be refused although nobody else is there: when the machine does not seal every page,
 /// when a fork has a page too, and when the object is sealed or part of the image. After each refusal the
-/// object is what it was, and it can be sealed once nothing speaks against that any more.
+/// object has its contents, and it can be sealed once nothing speaks against that any more. A page that the
+/// machine has sealed speaks against it until a copy has taken its place.
 pub fn refused_seals() -> Result<Outcome, VmError> {
     const PAGES: u64 = 2;
     let mask = Nest::default();

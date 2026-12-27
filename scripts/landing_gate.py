@@ -323,7 +323,7 @@ ISOLATED = {
                 "fos_gmu0o_3_3_lab_spaces_share_the_mappings_of_their_region",
                 "fos_gmu0o_3_3_lab_what_a_small_core_refuses_leaves_nothing",
                 "fos_gmu0o_3_3_lab_a_large_program_runs_as_a_whole",
-                "fos_gmu0o_3_3_lab_a_refused_seal_changes_nothing",
+                "fos_gmu0o_3_3_lab_a_refused_seal_keeps_the_contents",
                 "fos_gmu0o_3_3_lab_a_discard_goes_on_behind_every_border",
                 "fos_gmu0o_3_3_lab_parts_of_a_mapping_come_together_again",
                 "fos_gmu0o_3_3_lab_a_fork_has_the_contents_of_one_moment",
