@@ -5,6 +5,8 @@
 //! retirement state machine, and independent `TrapOracle`.
 #![forbid(unsafe_code)]
 
+use crate::space::Access;
+
 pub const RFLAGS_IF: u64 = 1 << 9;
 pub const RFLAGS_IOPL_MASK: u64 = 3 << 12;
 pub const RFLAGS_NT: u64 = 1 << 14;
@@ -522,9 +524,8 @@ pub struct UserStop {
 
 pub type UserEntry<'a> = dyn FnMut(UserStep) -> Result<UserStop, &'static str> + 'a;
 
-/// The 2 MiB blocks of a loaded program's window (`fos-1njuo`): one leaf
-/// table maps each, over a run of its own that Frame takes only once the
-/// program names a page in it.
+/// The 2 MiB blocks of a loaded program's window (`fos-1njuo`). A program has
+/// memory for a block only once it names a page in it.
 pub const LOADED_BLOCKS: usize = 8;
 /// The pages of one block.
 pub const BLOCK_PAGES: usize = 512;
@@ -533,7 +534,7 @@ pub const BLOCK_PAGES: usize = 512;
 pub const LOADED_WINDOW: usize = LOADED_BLOCKS * BLOCK_PAGES - 1;
 /// Most spans of image pages one loaded program has.
 pub const LOADED_SPANS: usize = 16;
-/// How many loaded programs may wait outside the window (`fos-tak1`).
+/// How many loaded programs may wait while another one runs (`fos-tak1`).
 pub const LOADED_SPARES: usize = 6;
 const PAGE: u64 = 4096;
 
@@ -564,12 +565,10 @@ impl LoadedSpan {
     }
 }
 
-/// Where Frame will place one loaded program (`fos-jotdz`): a user range of
-/// [`LOADED_WINDOW`] pages at `base` that maps nothing else, and its sealed
-/// call gateway. Frame owns the zeroed frames behind it and reaches them
-/// through its own mapping, never while the program can run. Nucleus never
-/// holds a pointer to either: it hands the bytes over in pieces
-/// ([`LoadedStep::Stage`]).
+/// Where a loaded program lies in its address space (`fos-jotdz`): a user
+/// range of [`LOADED_WINDOW`] pages at `base` that maps nothing else, and its
+/// sealed call gateway. Nucleus never holds a pointer to either: it hands the
+/// bytes over in pieces ([`LoadedStep::Stage`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadedWindow {
     pub base: u64,
@@ -631,115 +630,6 @@ impl LoadedWindow {
         let offset = usize::try_from(va.checked_sub(self.base)?).ok()?;
         (offset.checked_add(len)? <= Self::BYTES).then_some(offset)
     }
-
-    /// The pieces of `len` bytes at window offset `offset`, each in one
-    /// block: its block, where it starts in that block and in the bytes, and
-    /// its length. Nothing past the window.
-    pub fn pieces(offset: usize, len: usize) -> impl Iterator<Item = BlockPiece> {
-        let end = offset.saturating_add(len).min(Self::BYTES).max(offset);
-        let mut at = offset;
-        core::iter::from_fn(move || {
-            let within = at % Self::BLOCK_BYTES;
-            let next = end.min((at - within).saturating_add(Self::BLOCK_BYTES));
-            let piece = BlockPiece {
-                block: at / Self::BLOCK_BYTES,
-                within,
-                from: at - offset,
-                len: next - at,
-            };
-            at = next;
-            (piece.len != 0).then_some(piece)
-        })
-    }
-
-    /// Check `image` and the `staged` bytes of its `block` before anything is
-    /// mapped: every page there that the image does not name is still all
-    /// zero. A block holds [`BLOCK_PAGES`] pages; the window's last page is
-    /// the gateway's, which no image names.
-    pub fn accepts_block(
-        self,
-        image: &LoadedImage,
-        block: usize,
-        staged: &[u8],
-    ) -> Result<(), LoadedError> {
-        let window = self.at(image.entry);
-        if window == Self::FIXED && !image.is_linux() {
-            return Err(LoadedError::Gateway(image.gateway));
-        }
-        image.validate(window.range(), window.gateway)?;
-        if block >= LOADED_BLOCKS || staged.len() != Self::BLOCK_BYTES {
-            return Err(LoadedError::Staged(staged.len() as u64));
-        }
-        let first = window.base + (block * Self::BLOCK_BYTES) as u64;
-        for (i, page) in staged.as_chunks::<{ PAGE as usize }>().0.iter().enumerate() {
-            let base = first + i as u64 * PAGE;
-            if image.access(base).is_none() && !all_zero(page) {
-                return Err(LoadedError::Staged(base));
-            }
-        }
-        Ok(())
-    }
-
-    /// [`Self::accepts_block`] for each block of a whole staged window, as a
-    /// model of Frame holds it: [`LOADED_BLOCKS`] blocks, the gateway's page
-    /// included.
-    pub fn accepts(self, image: &LoadedImage, staged: &[u8]) -> Result<(), LoadedError> {
-        if staged.len() != LOADED_BLOCKS * Self::BLOCK_BYTES {
-            return Err(LoadedError::Staged(staged.len() as u64));
-        }
-        let mut blocks = staged
-            .as_chunks::<{ Self::BLOCK_BYTES }>()
-            .0
-            .iter()
-            .enumerate();
-        blocks.try_for_each(|(block, bytes)| self.accepts_block(image, block, bytes))
-    }
-}
-
-/// Bytes of the window that lie in one block ([`LoadedWindow::pieces`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BlockPiece {
-    pub block: usize,
-    /// Where it starts in the block.
-    pub within: usize,
-    /// Where it starts in the bytes asked for.
-    pub from: usize,
-    pub len: usize,
-}
-
-/// The frames behind a loaded program, by physical address: an aligned run
-/// for each block of its window that has one (`fos-1njuo`), and the kernel
-/// text page that holds Frame's call gateway.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LoadedFrames {
-    pub runs: [Option<u64>; LOADED_BLOCKS],
-    pub gateway: u64,
-}
-
-impl LoadedFrames {
-    /// Frames with one run, behind the window's first block.
-    pub fn one(run: u64, gateway: u64) -> Self {
-        let mut runs = [None; LOADED_BLOCKS];
-        runs[0] = Some(run);
-        Self { runs, gateway }
-    }
-
-    /// Whether a run backs every block in `blocks` ([`LoadedImage::blocks`]).
-    pub fn backs(&self, blocks: u16) -> bool {
-        (0..LOADED_BLOCKS).all(|block| blocks & (1 << block) == 0 || self.runs[block].is_some())
-    }
-
-    /// The runs, each with its block.
-    pub fn each(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
-        (0..LOADED_BLOCKS).filter_map(|block| Some((block, self.runs[block]?)))
-    }
-}
-
-/// Whether every byte is zero, a word at a time: Frame asks it of the whole
-/// window before and after each program.
-pub fn all_zero(bytes: &[u8]) -> bool {
-    let (words, rest) = bytes.as_chunks::<8>();
-    words.iter().all(|&word| u64::from_ne_bytes(word) == 0) && rest.iter().all(|&b| b == 0)
 }
 
 /// A static program Nucleus staged in the loaded window: its image pages,
@@ -784,9 +674,6 @@ pub enum LoadedError {
     Entry(u64),
     /// The initial SP lies outside the stack or is not 16-byte aligned.
     Stack(u64),
-    /// The staged bytes are not a whole block, or a page the image does not
-    /// name is not zero.
-    Staged(u64),
 }
 
 /// The calls a loaded program may make, in its call gateway.
@@ -902,7 +789,7 @@ impl LoadedImage {
 
     /// The blocks of its window, of the two `window` stands for, in which
     /// the program names a page: a bit for each (`fos-1njuo`). Only these
-    /// need a run.
+    /// need memory.
     pub fn blocks(&self, window: LoadedWindow) -> u16 {
         const _: () = assert!(LOADED_BLOCKS <= 16);
         let base = window.at(self.entry).base;
@@ -914,17 +801,6 @@ impl LoadedImage {
             .fold(0, |blocks, block| blocks | 1 << block)
     }
 
-    /// The blocks whose leaf tables have a leaf: those of [`Self::blocks`],
-    /// and for a native program the last, where its gateway is.
-    pub fn linked_blocks(&self, window: LoadedWindow) -> u16 {
-        let gateway = if self.gateway != 0 {
-            1 << (LOADED_BLOCKS - 1)
-        } else {
-            0
-        };
-        self.blocks(window) | gateway
-    }
-
     /// The access of the page holding `addr`, if the program maps one.
     pub fn access(&self, addr: u64) -> Option<PageAccess> {
         self.all_spans()
@@ -932,9 +808,12 @@ impl LoadedImage {
             .map(|span| span.access)
     }
 
-    /// Check a program before anything of it is mapped: its layout, and the
-    /// entry in an executable page.
+    /// Check a program before anything of it is mapped: an image, its layout,
+    /// and the entry in an executable page.
     pub fn validate(&self, window: core::ops::Range<u64>, gateway: u64) -> Result<(), LoadedError> {
+        if self.image_spans().next().is_none() {
+            return Err(LoadedError::Empty);
+        }
         self.validate_layout(window, gateway)?;
         if !self.exec_contains(self.entry) {
             return Err(LoadedError::Entry(self.entry));
@@ -951,9 +830,6 @@ impl LoadedImage {
         window: core::ops::Range<u64>,
         gateway: u64,
     ) -> Result<(), LoadedError> {
-        if self.image_spans().next().is_none() {
-            return Err(LoadedError::Empty);
-        }
         for (i, span) in self.all_spans().enumerate() {
             let base = span.base;
             if !base.is_multiple_of(PAGE) {
@@ -1134,10 +1010,10 @@ pub struct Machine {
     /// that run the kernel, the boot processor included in both.
     pub listed: u16,
     pub online: u16,
-    /// The 2 MiB runs that all programs share, and those of them that Frame
-    /// gives up when a program needs them.
-    pub runs: u16,
-    pub spare: u16,
+    /// The pages of 4 KiB that all programs share, and those of them that
+    /// nobody uses.
+    pub pages: u32,
+    pub free: u32,
     pub processor: Processor,
 }
 
@@ -1185,14 +1061,18 @@ pub struct ArmProcessor {
 /// with every register restored and a zero result.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LoadedStep<'a> {
-    /// Copy `src` to `va` in the window, before anything is mapped there.
-    /// A block takes an all-zero run from the pool when its first piece lands
-    /// (`fos-1njuo`).
+    /// Say what the next program will look like, before its first piece, while
+    /// none is live. One that was planned before and never started is gone then.
+    Plan(&'a LoadedImage),
+    /// Copy `src` to `va` of the planned program, whose memory is zero until
+    /// then. [`LoadedStop::MemoryDenied`] if there is no memory for it, and then
+    /// the program can only be planned anew.
     Stage {
         va: u64,
         src: &'a [u8],
     },
-    /// Map the staged image and enter.
+    /// Enter the planned program, of which every piece is there. Since the plan
+    /// only its handles may have changed.
     Start(&'a LoadedImage),
     AfterYield,
     /// Resume from an accepted non-yield call returning `(value, status)` in
@@ -1205,19 +1085,20 @@ pub enum LoadedStep<'a> {
     /// every register and flag as the tick found it.
     AfterTick,
     /// Map the Linux program that stopped at a call as this image says from now
-    /// on: what `mprotect` asks for (`fos-m9w0`). The bytes of every page stay,
-    /// also of one that is in no span any more. A block in which it names a
-    /// page for the first time takes an all-zero run from the pool, and keeps
-    /// it until [`Self::Release`] returns an empty block or the program ends
-    /// (`fos-1njuo`, `fos-yjloe`). The answer is
+    /// on: what `mprotect` asks for (`fos-m9w0`). All pages from the first to the
+    /// last one that changes have the same access then. The bytes of every page
+    /// stay, also of one that is in no span any more. A page that has none yet is
+    /// zero, and it takes memory only when it is used. The answer is
     /// [`LoadedStop::MemoryDenied`], and nothing has changed, if the program may
-    /// not become this or the pool has too few runs.
+    /// not become this or if there is no memory for the change.
     Remap(&'a LoadedImage),
-    /// Scrub and return to the pool any 2 MiB run for blocks set in the bitmask
-    /// that hold neither mapped pages in the live image nor live `PROT_NONE`
-    /// allocations (`fos-yjloe`). Fails with `ORDER` if any requested block is
-    /// still mapped in the current image or exceeds `LOADED_BLOCKS`.
-    Release(u16),
+    /// The program needs what is in `pages` pages from `va` on no more
+    /// (`fos-yjloe`): their memory goes back, and who uses them next finds zeros.
+    /// Code goes only where the image has none any more, and then for good.
+    Release {
+        va: u64,
+        pages: usize,
+    },
     /// Copy out the registers of the Linux program that stopped at a call, as
     /// they were when it made it (`fos-m9w0`), or at a tick.
     Context(&'a mut LoadedContext),
@@ -1248,14 +1129,16 @@ pub enum LoadedStep<'a> {
     SetGsBase(u64),
     /// Say what programs may know of the machine, at any time (`fos-9xdjs.2`).
     Machine(&'a mut Machine),
-    /// Copy the stopped Linux program, its memory and its registers, into the
-    /// empty spare `slot`: a child that waits to return from the same call
-    /// (`fos-tak1`). It wakes with its stack pointer at `stack`, unless that
-    /// is zero. A stack outside its writable memory, or a copy for which the
-    /// pool has too few runs, is [`LoadedStop::MemoryDenied`].
+    /// Make a child of the stopped Linux program in the empty spare `slot`. It
+    /// waits to return from the same call (`fos-tak1`). It wakes with its stack
+    /// pointer at `stack`, unless that is zero. It has a copy of the memory, or
+    /// the very same if the parent `lends` it, until the child starts a program
+    /// or ends (`vfork`). A stack outside its writable memory, or a copy for
+    /// which there is no memory, is [`LoadedStop::MemoryDenied`].
     Fork {
         slot: usize,
         stack: u64,
+        lends: bool,
     },
     /// Save a second Linux return from this call. The slot holds only a
     /// register file, including vector state and the thread pointer. Its
@@ -1273,60 +1156,69 @@ pub enum LoadedStep<'a> {
     },
     /// Drop every other task in the live group before leaving the instance.
     EndThreads,
-    /// Write the live program's memory over that of the one in `slot`, which
-    /// waited for a child to which it lent it. [`LoadedStop::MemoryDenied`],
-    /// with nothing changed, if the pool has too few runs for the blocks the
-    /// child has and the lender lacks.
-    Share {
-        slot: usize,
-    },
-    /// Exchange the live program with the one in `slot`, each with its own
-    /// runs: no memory is copied (`fos-1njuo`). Either place may be empty, not
-    /// both. A staged image that never started goes back to the pool,
-    /// scrubbed.
+    /// Exchange the live program with the one in `slot`. No memory is copied and
+    /// none is mapped anew. Either place may be empty, not both. A planned
+    /// program that never started is gone then.
     Swap {
         slot: usize,
     },
-    /// The staged image takes the place of the program in `slot`, which is
-    /// scrubbed (`execve`). [`Self::Start`] is the next step.
+    /// The planned program takes the place of the one in `slot`, which is gone
+    /// then (`execve`). Its space stays if it has a name. [`Self::Start`] is the
+    /// next step.
     Replace {
         slot: usize,
     },
-    /// Keep a copy of the staged image, in place of one kept before, so that
-    /// the same program can start again without its file (`fos-atbv8`).
-    /// Nothing in it has run. [`Self::Retire`] and [`Self::Kill`] give it up,
-    /// and so does a program that needs memory when the pool has no other
-    /// run. The answer is [`LoadedStop::MemoryDenied`], and nothing is kept,
-    /// if the pool has too few runs for the copy.
+    /// Keep a copy of what has been staged so far, in place of one kept before,
+    /// so that the same program can start again without its file (`fos-atbv8`).
+    /// Its code can take no other piece then. Nothing in it has run.
+    /// [`Self::Unload`] gives it up, and so does a program that needs memory when
+    /// there is no other. The answer is
+    /// [`LoadedStop::MemoryDenied`], and nothing is kept, if there is no memory
+    /// for the copy.
     Keep,
-    /// Stage the kept image in the empty window, as if [`Self::Stage`] had
-    /// brought every byte of it. It stays kept if the pool has the runs for a
-    /// copy. [`LoadedStop::MemoryDenied`], with nothing staged, if none is
-    /// kept.
+    /// Give the planned program, of which nothing is staged, all that was kept.
+    /// It stays kept. [`LoadedStop::MemoryDenied`], with nothing staged, if none
+    /// is kept, if that one had another layout, or if there is no memory for a
+    /// copy.
     Kept,
-    /// Scrub the child in `slot`, which never runs again.
+    /// Name the address space of the planned program, once something of it is
+    /// staged, or that of the child in `slot`. So a region can own the space before
+    /// the program runs. The answer is [`LoadedStop::Space`]. From then on the
+    /// space stays until [`Self::EndSpace`] or [`Self::Unload`].
+    Space {
+        slot: Option<usize>,
+    },
+    /// End the space with this name, and the memory that only it has. Every program
+    /// that was in it has ended. The answer is [`LoadedStop::Space`] with the name
+    /// of the space that is gone.
+    EndSpace(u64),
+    /// End the child in `slot`, which never runs again.
     Discard {
         slot: usize,
     },
-    /// Unmap and scrub the live program, a child that ended. The window is
-    /// empty until a [`Self::Swap`].
+    /// End the live program, a child. None is live until a [`Self::Swap`] or a
+    /// [`Self::Start`].
     Reap,
     /// Read the machine's clock once it has reached `until`, which is at once
     /// if that has passed (`fos-mgrdz`). Until then nothing runs. Answers
-    /// [`LoadedStop::Time`], whatever program is in the window.
+    /// [`LoadedStop::Time`], whatever program is live.
     Clock {
         until: u64,
     },
-    /// Sample the loaded window's monotonic and user counters together
+    /// Sample the monotonic and user counters of the programs together
     /// without waiting, swapping a task or changing a timer (fos-1sq19).
     CpuClock,
-    /// Unmap every loaded page and scrub the window, after `thread_exit` or
-    /// a refused stop. The spares must be empty.
+    /// End the first program, after `thread_exit` or a refused stop. The spares
+    /// must be empty. [`Self::Unload`] has to follow before the next plan.
     Retire,
-    /// Unmap and scrub as [`Self::Retire`] does, for a live program its
-    /// supervisor terminates at a yield (`fos-lbmwn`). Once per boot; a
-    /// fresh start may follow.
+    /// End it as [`Self::Retire`] does, for a live program its supervisor
+    /// terminates at a yield (`fos-lbmwn`). Once per boot; a fresh start may
+    /// follow.
     Kill,
+    /// Give back all that the instance still has, also what was planned or kept. No
+    /// program may be there, live or in a slot. Every page has to be back then. The
+    /// answer is [`LoadedStop::MemoryOk`].
+    Unload,
 }
 
 /// How long Frame lets a [`Personality::Linux`] program run without a call.
@@ -1362,15 +1254,22 @@ pub enum LoadedStop {
     /// Refused [`LoadedStep::ReadUser`] or [`LoadedStep::WriteUser`] due to
     /// bad/unmapped/non-writable user address (Nucleus translates to `BadAddr`).
     MemoryDenied,
+    /// The program needs a page and there is none, so it cannot go on. After
+    /// [`LoadedStep::ReadUser`] or [`LoadedStep::WriteUser`] only that copy failed.
+    NoMemory,
     /// A [`Personality::Linux`] program ran for [`TICK_NS`] without a call
     /// (`fos-3k4gv`). It may be at any of its instructions:
     /// [`LoadedStep::AfterTick`] or [`LoadedStep::ResumeAt`] goes on.
     Tick,
     /// Anything else: a fault, an off-gateway trap or a refused call.
     Refused { pc: u64, syndrome: u64 },
-    /// After [`LoadedStep::Retire`] or [`LoadedStep::Kill`]: every loaded
-    /// page is unmapped and the window is zero.
+    /// After [`LoadedStep::Reap`], [`LoadedStep::Retire`] or
+    /// [`LoadedStep::Kill`]: the program is gone, with its registers and with a
+    /// space that nobody else has and that was never named.
     Retired,
+    /// After [`LoadedStep::Space`] and [`LoadedStep::EndSpace`]: the name of the
+    /// address space. No other one ever has the same.
+    Space(u64),
     /// After [`LoadedStep::Clock`]: nanoseconds since the machine started, or
     /// since Frame first read its counter. It never goes back.
     Time(u64),
@@ -1515,13 +1414,11 @@ impl LoadedThreads {
         last: Option<LoadedStop>,
         step: &LoadedStep<'_>,
     ) -> Result<u8, &'static str> {
-        const ORDER: &str = "reason=loaded_order";
         const { assert!(LOADED_SPARES <= u8::BITS as usize) };
         let slot = match *step {
             LoadedStep::Thread { slot, .. }
             | LoadedStep::SwitchThread { slot, .. }
             | LoadedStep::Fork { slot, .. }
-            | LoadedStep::Share { slot }
             | LoadedStep::Swap { slot }
             | LoadedStep::Replace { slot }
             | LoadedStep::Discard { slot } => slot,
@@ -1595,6 +1492,269 @@ impl LoadedThreads {
     }
 }
 
+/// A step that the state of the program does not allow.
+const ORDER: &str = "reason=loaded_order";
+
+/// What the two architectures do each in its own way with the registers of a loaded program
+/// (`fos-gmu0o.3.3`). None of it needs the processor, so the lab runs programs with the same code.
+pub trait LoadedIsa {
+    /// What the processor leaves when a program stops.
+    type Trap: Copy;
+    /// What an entry loads and a stop stores besides the integer registers.
+    type Thread: Copy;
+    /// The way into user mode, and the integer registers that it loads.
+    type Plan: Copy;
+    type Regs: Copy;
+    const ISA: Isa;
+
+    fn start(image: &LoadedImage) -> Option<(Self::Plan, Self::Regs)>;
+    /// Return from the call at `trap` with `value` and, if there is one, `status` as its results. Every
+    /// other register is as it was.
+    fn after_call(
+        trap: &Self::Trap,
+        value: u64,
+        status: Option<u64>,
+    ) -> Option<(Self::Plan, Self::Regs)>;
+    /// Go on at the very instruction, with every register and the flags that the program computes with.
+    fn same_place(trap: &Self::Trap) -> Option<(Self::Plan, Self::Regs)>;
+    /// Go on with these registers. `None` changes nothing.
+    fn at(context: &LoadedContext, thread: &mut Self::Thread) -> Option<(Self::Plan, Self::Regs)>;
+    /// What a program with this image did when it stopped like this.
+    fn judge(image: &LoadedImage, trap: &Self::Trap, root: u64) -> LoadedStop;
+    fn refused(trap: &Self::Trap) -> LoadedStop;
+    /// The address of a page fault and what the program did there. `None` if it was no page fault.
+    fn fault(trap: &Self::Trap) -> Option<(u64, Access)>;
+    /// Whether the processor found an entry at the address of the page fault and refused the access.
+    fn found_entry(trap: &Self::Trap) -> bool;
+    /// Whether an interrupt has ended the entry.
+    fn interrupted(trap: &Self::Trap) -> bool;
+    fn context(trap: &Self::Trap, thread: &Self::Thread) -> LoadedContext;
+    /// The call returns on this stack. False, with nothing changed, if no return takes it.
+    fn set_stack(trap: &mut Self::Trap, sp: u64) -> bool;
+    /// `None` if a program sets it without the kernel, false for an address that it cannot have.
+    fn set_thread_pointer(thread: &mut Self::Thread, address: u64) -> Option<bool>;
+    /// The same for GS base.
+    fn set_gs_base(thread: &mut Self::Thread, address: u64) -> Option<bool>;
+    /// Where a new thread has its own data (`CLONE_SETTLS`). False, with nothing changed, for an address
+    /// that it cannot have.
+    fn set_tls(thread: &mut Self::Thread, address: u64) -> bool;
+}
+
+/// Why a loaded program came back from user mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadedEvent {
+    /// It needs a page, or it did what it may not. The address space knows which.
+    Fault {
+        address: u64,
+        access: Access,
+    },
+    /// An interrupt came, and the program has no turn that it could end. It goes on where it was.
+    Interrupted,
+    Stop(LoadedStop),
+}
+
+/// A loaded program between two entries: all that it has in registers, and what it may do next. What a
+/// stop was is decided when the program stops, with the image that it has then (`fos-2fzdm`).
+#[derive(Clone)]
+pub struct LoadedProgram<I: LoadedIsa> {
+    thread: I::Thread,
+    state: LoadedState<I>,
+}
+
+#[derive(Clone)]
+enum LoadedState<I: LoadedIsa> {
+    /// The next entry. After a page fault that is the same instruction again, and the trap is still there
+    /// for the case that nobody can resolve it.
+    Ready {
+        entry: (I::Plan, I::Regs),
+        fault: Option<I::Trap>,
+    },
+    Stopped {
+        trap: I::Trap,
+        stop: LoadedStop,
+    },
+}
+
+impl<I: LoadedIsa> LoadedProgram<I> {
+    /// One that has not run, before its first instruction. `None` if no entry leads there.
+    pub fn new(image: &LoadedImage, thread: I::Thread) -> Option<Self> {
+        let entry = I::start(image)?;
+        Some(Self {
+            thread,
+            state: LoadedState::Ready { entry, fault: None },
+        })
+    }
+
+    /// What the next entry loads. `None` for a program that stopped and got no answer.
+    pub fn entry(&mut self) -> Option<(I::Plan, &I::Regs, &mut I::Thread)> {
+        match &self.state {
+            LoadedState::Ready { entry, .. } => Some((entry.0, &entry.1, &mut self.thread)),
+            LoadedState::Stopped { .. } => None,
+        }
+    }
+
+    /// Keep what the program left, and say why it came back.
+    pub fn came_back(&mut self, trap: &I::Trap, image: &LoadedImage, root: u64) -> LoadedEvent {
+        if let Some((address, access)) = I::fault(trap)
+            && let Some(entry) = I::same_place(trap)
+        {
+            let fault = Some(*trap);
+            self.state = LoadedState::Ready { entry, fault };
+            return LoadedEvent::Fault { address, access };
+        }
+        // Only a Linux program has turns.
+        if !image.is_linux()
+            && I::interrupted(trap)
+            && let Some(entry) = I::same_place(trap)
+        {
+            self.state = LoadedState::Ready { entry, fault: None };
+            return LoadedEvent::Interrupted;
+        }
+        let stop = I::judge(image, trap, root);
+        self.state = LoadedState::Stopped { trap: *trap, stop };
+        LoadedEvent::Stop(stop)
+    }
+
+    /// Nobody can resolve the page fault with which the program came back.
+    pub fn refuse(&mut self) -> Result<LoadedStop, &'static str> {
+        self.fault_ends(I::refused)
+    }
+
+    /// There is no memory for the page with whose fault the program came back.
+    pub fn starve(&mut self) -> Result<LoadedStop, &'static str> {
+        self.fault_ends(|_| LoadedStop::NoMemory)
+    }
+
+    /// The page with whose fault the program came back is there now, but its turn is over.
+    pub fn end_turn(&mut self) -> Result<LoadedStop, &'static str> {
+        self.fault_ends(|_| LoadedStop::Tick)
+    }
+
+    fn fault_ends(
+        &mut self,
+        stop: impl FnOnce(&I::Trap) -> LoadedStop,
+    ) -> Result<LoadedStop, &'static str> {
+        let LoadedState::Ready {
+            fault: Some(trap), ..
+        } = self.state
+        else {
+            return Err(ORDER);
+        };
+        let stop = stop(&trap);
+        self.state = LoadedState::Stopped { trap, stop };
+        Ok(stop)
+    }
+
+    /// Whether the processor found an entry at the address of the last page fault, and refused the access.
+    pub fn found_entry(&self) -> bool {
+        match &self.state {
+            LoadedState::Ready {
+                fault: Some(trap), ..
+            } => I::found_entry(trap),
+            _ => false,
+        }
+    }
+
+    /// The stop for which the program waits. `None` if it can go on.
+    pub fn stop(&self) -> Option<LoadedStop> {
+        match self.state {
+            LoadedState::Ready { .. } => None,
+            LoadedState::Stopped { stop, .. } => Some(stop),
+        }
+    }
+
+    /// Answer the stop with one of the steps that let a program go on. False, with nothing changed, if a
+    /// program cannot have the registers of [`LoadedStep::ResumeAt`].
+    pub fn resume(&mut self, step: &LoadedStep<'_>) -> Result<bool, &'static str> {
+        let LoadedState::Stopped { trap, stop } = &self.state else {
+            return Err(ORDER);
+        };
+        let entry = match (step, *stop) {
+            (LoadedStep::AfterYield, LoadedStop::Call { id, .. }) if id == THREAD_YIELD_ID => {
+                I::after_call(trap, 0, None)
+            }
+            (&LoadedStep::AfterCall(value, status), LoadedStop::Call { id, .. })
+                if id != THREAD_YIELD_ID && loaded_call_resumes(id) =>
+            {
+                I::after_call(trap, value, Some(status))
+            }
+            (
+                &LoadedStep::AfterLinuxSyscall(value),
+                LoadedStop::LinuxSyscall {
+                    exit_status: None, ..
+                },
+            ) => I::after_call(trap, value, None),
+            (LoadedStep::AfterTick, LoadedStop::Tick) => I::same_place(trap),
+            (
+                LoadedStep::ResumeAt(context),
+                LoadedStop::Tick
+                | LoadedStop::LinuxSyscall {
+                    exit_status: None, ..
+                },
+            ) => match I::at(context, &mut self.thread) {
+                None => return Ok(false),
+                entry => entry,
+            },
+            _ => return Err(ORDER),
+        };
+        let entry = entry.ok_or("reason=loaded_resume")?;
+        self.state = LoadedState::Ready { entry, fault: None };
+        Ok(true)
+    }
+
+    /// The registers of a Linux program that stopped at a call or a tick.
+    pub fn context(&self) -> Result<LoadedContext, &'static str> {
+        match &self.state {
+            LoadedState::Stopped {
+                trap,
+                stop: LoadedStop::LinuxSyscall { .. } | LoadedStop::Tick,
+            } => Ok(I::context(trap, &self.thread)),
+            _ => Err(ORDER),
+        }
+    }
+
+    /// The Linux call for which the program waits, with the rest of its registers.
+    fn at_linux_call(&mut self) -> Result<(&mut I::Trap, &mut I::Thread), &'static str> {
+        match &mut self.state {
+            LoadedState::Stopped {
+                trap,
+                stop: LoadedStop::LinuxSyscall { .. },
+            } => Ok((trap, &mut self.thread)),
+            _ => Err(ORDER),
+        }
+    }
+
+    /// What a new thread has: a second return from the Linux call, on a stack of its own. `None` if no
+    /// return takes that stack, or for a place of its own data that it cannot have.
+    pub fn sibling(&self, stack: u64, tls: Option<u64>) -> Result<Option<Self>, &'static str>
+    where
+        I: Clone,
+    {
+        let mut other = self.clone();
+        let (trap, thread) = other.at_linux_call()?;
+        let is_possible =
+            I::set_stack(trap, stack) && tls.is_none_or(|address| I::set_tls(thread, address));
+        Ok(is_possible.then_some(other))
+    }
+
+    /// The Linux call returns on this stack. False, with nothing changed, if no return takes it.
+    pub fn set_stack(&mut self, sp: u64) -> Result<bool, &'static str> {
+        self.at_linux_call().map(|(trap, _)| I::set_stack(trap, sp))
+    }
+
+    /// Set what a program reads through FS. False, with nothing changed, for an address that it cannot have.
+    pub fn set_thread_pointer(&mut self, address: u64) -> Result<bool, &'static str> {
+        let (_, thread) = self.at_linux_call()?;
+        I::set_thread_pointer(thread, address).ok_or(ORDER)
+    }
+
+    /// The same for GS.
+    pub fn set_gs_base(&mut self, address: u64) -> Result<bool, &'static str> {
+        let (_, thread) = self.at_linux_call()?;
+        I::set_gs_base(thread, address).ok_or(ORDER)
+    }
+}
+
 /// What Frame saw of one loaded program, step by step. Frame prints the
 /// `FOS_PROC:exit` line from this record alone, only once it is complete.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1602,7 +1762,7 @@ pub struct LoadedRecord {
     pub pages: usize,
     pub yields: u64,
     pub status: Option<u64>,
-    /// A refused stop: nothing but a retire may follow.
+    /// A refused stop, or one for want of memory: nothing but a retire may follow.
     pub refused: bool,
     pub retired: bool,
     /// The pages and yields of a run the supervisor killed before this one.
@@ -1665,7 +1825,6 @@ impl LoadedRecord {
     /// record. A kill needs a live program that has yielded, and only one
     /// kill is recorded: it clears the run for a fresh start.
     pub fn apply(&mut self, step: LoadedStep<'_>, stop: LoadedStop) -> Result<(), &'static str> {
-        const ORDER: &str = "reason=loaded_order";
         let open = self.open();
         match (step, stop) {
             (LoadedStep::Start(image), stop)
@@ -1675,7 +1834,7 @@ impl LoadedRecord {
                     && match stop {
                         LoadedStop::Call { .. } => !image.is_linux(),
                         LoadedStop::LinuxSyscall { .. } | LoadedStop::Tick => image.is_linux(),
-                        LoadedStop::Refused { .. } => true,
+                        LoadedStop::Refused { .. } | LoadedStop::NoMemory => true,
                         _ => false,
                     } =>
             {
@@ -1684,11 +1843,14 @@ impl LoadedRecord {
             }
             (
                 LoadedStep::AfterYield | LoadedStep::AfterCall(_, _),
-                LoadedStop::Call { .. } | LoadedStop::Refused { .. },
+                LoadedStop::Call { .. } | LoadedStop::Refused { .. } | LoadedStop::NoMemory,
             ) if open && !self.linux => {}
             (
                 LoadedStep::AfterLinuxSyscall(_) | LoadedStep::AfterTick | LoadedStep::ResumeAt(_),
-                LoadedStop::LinuxSyscall { .. } | LoadedStop::Refused { .. } | LoadedStop::Tick,
+                LoadedStop::LinuxSyscall { .. }
+                | LoadedStop::Refused { .. }
+                | LoadedStop::NoMemory
+                | LoadedStop::Tick,
             ) if open && self.linux => {}
             (LoadedStep::Retire | LoadedStep::Kill, _) if self.child => return Err(ORDER),
             (LoadedStep::Retire, LoadedStop::Retired) if self.pages != 0 && !self.retired => {

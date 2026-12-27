@@ -31,6 +31,14 @@ impl BootTimer {
         }
     }
 
+    /// Whether the interrupt with this number, as the controller gives it, may end a turn of user mode.
+    /// The timer's may, also when it comes late: a page fault ended the entry just before it, and the
+    /// timer was armed again for the rest of the turn. Then it has not expired now, or the controller has
+    /// nothing to name any more (1020 to 1023). The turn is a little shorter then.
+    pub const fn ends_turn(number: u32, timer: u32) -> bool {
+        number == timer || matches!(number, 1020..=1023)
+    }
+
     /// A bad PPI must wake the wait loop to report failure. Reserve the
     /// saturated count as a sticky fault until the next boot.
     pub const fn next_irq_count(previous: usize, control: u64) -> usize {

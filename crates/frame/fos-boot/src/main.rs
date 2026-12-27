@@ -1269,9 +1269,9 @@ mod uefi_entry {
                     probe_nmi: boot_cfg.probe_nmi,
                 },
                 super::heap_range(),
-                &mut |p, r, m, u, l, w, images, disk, nic, console, boot_seed| {
+                &mut |p, r, m, u, l, images, disk, nic, console, boot_seed| {
                     let (seal, cfg) = (seal.as_ref(), &boot_cfg);
-                    let loaded = Some((l, w, cfg.probe_loaded));
+                    let loaded = (l, cfg.probe_loaded);
                     super::enter_nucleus(
                         p, r, m, u, loaded, images, seal, disk, nic, console, cfg, pin, boot_seed,
                     )
@@ -1301,9 +1301,9 @@ mod uefi_entry {
                     smp_sched_bsp: Some(super::arm_bsp_smp_sched),
                 },
                 super::heap_range(),
-                &mut |p, r, m, u, l, w, images, disk, nic, console, boot_seed| {
+                &mut |p, r, m, u, l, images, disk, nic, console, boot_seed| {
                     let (seal, cfg) = (seal.as_ref(), &boot_cfg);
-                    let loaded = Some((l, w, cfg.probe_loaded));
+                    let loaded = (l, cfg.probe_loaded);
                     super::enter_nucleus(
                         p, r, m, u, loaded, images, seal, disk, nic, console, cfg, pin, boot_seed,
                     )
@@ -1377,9 +1377,6 @@ mod uefi_entry {
         })
         .ok_or("reason=map_buffer_busy")??;
         let frames = *slot.insert(pool);
-        // Reserve user + spare runs before lending any frame (`fos-1njuo`).
-        frames.carve_user().map_err(|_| "reason=user_run_missing")?;
-        frames.carve_spares();
         // Pages of address spaces have a record each (`fos-gmu0o.3.3`).
         frames
             .carve_records()
@@ -3034,11 +3031,10 @@ fn enter_nucleus(
     resume: &mut dyn FnMut(usize) -> Result<u64, &'static str>,
     marker: &mut dyn core::fmt::Write,
     user: &mut fos_boot::nucleus::UserEntry<'_>,
-    loaded: Option<(
-        &mut fos_boot::nucleus::LoadedEntry<'_>,
-        fos_boot::nucleus::LoadedWindow,
+    (cpu, defect): (
+        &mut fos_boot::processes::guest::LoadedCpu,
         Option<fos_boot::nucleus::LoadedDefect>,
-    )>,
+    ),
     images: &fos_frame_mm::BootPages,
     seal: Option<&fos_boot::boot_info::BootSeal>,
     disk: Option<&mut dyn fos_frame_pci::Disk>,
@@ -3082,11 +3078,14 @@ fn enter_nucleus(
             };
             fos_boot::programs::guest::run(cfg.attempt(), cfg.programs, frames, heap)
         });
-        if let Err(reason) = ran {
-            let slab = BSP_HEAP.finish()?;
-            scrub()?;
-            return Ok((Err(reason), slab, pages));
-        }
+        let spaces = match ran {
+            Ok(spaces) => spaces,
+            Err(reason) => {
+                let slab = BSP_HEAP.finish()?;
+                scrub()?;
+                return Ok((Err(reason), slab, pages));
+            }
+        };
         // The first native read of the claimed disk needs the heap; Frame
         // prints what it read once this call returns. It rereads the sealed
         // bootfs from the disk's ESP and checks it against the loader's seal.
@@ -3248,7 +3247,6 @@ fn enter_nucleus(
         // `fos-jotdz`, `fos-axctx`: run the sealed init, the program it pins, or
         // the linked control. `BOOT.CFG` `probe_loaded` (`fos-bx7y4`) applies
         // only to the linked control; granted personality is fixed by the slot.
-        let defect = loaded.as_ref().and_then(|&(_, _, defect)| defect);
         // `service=` (`fos-nfxov`) runs the linked client of a linked
         // service, and like a probe never stands in for a sealed program.
         let [init, client, service] = programs();
@@ -3303,43 +3301,46 @@ fn enter_nucleus(
             let mut route = |event: &_| report_route(cfg.attempt(), event);
             let mut refused = |refused: &_| report_refused(cfg.attempt(), refused);
             source.and_then(|source| {
-                let sinks: (
-                    &mut fos_boot::nucleus::SupervisionSink<'_>,
-                    &mut fos_boot::nucleus::RouteSink<'_>,
-                ) = (&mut pair_audit, &mut route);
-                let pair = pair.map(move |(elf, fault)| fos_boot::nucleus::PairService {
-                    elf,
-                    fault,
-                    supervision: sinks.0,
-                    route: sinks.1,
-                });
-                let loaded = loaded.map(|(enter, window, _)| fos_boot::nucleus::LoadedProgram {
-                    enter,
-                    window,
-                    source,
-                    isa: if cfg!(target_arch = "aarch64") {
-                        fos_boot::nucleus::TargetIsa::Aarch64
-                    } else {
-                        fos_boot::nucleus::TargetIsa::X86_64
-                    },
-                    restart: cfg
-                        .supervise_restart
-                        .then_some(&mut audit as &mut fos_boot::nucleus::SupervisionSink<'_>),
-                    refused: Some(&mut refused),
-                    linux_personality,
-                    services: native_io.as_mut(),
-                    boot_entropy: Some(boot_seed),
-                    pair,
-                });
-                fos_boot::nucleus::run_programs_with_audit_probe(
-                    pages,
-                    resume,
-                    marker,
-                    None,
-                    Some(program),
-                    loaded,
-                    cfg.probe_audit_degraded,
-                )
+                // They run in the address spaces that the programs above have left.
+                fos_boot::processes::guest::run(cpu, spaces, frames, |enter| {
+                    let sinks: (
+                        &mut fos_boot::nucleus::SupervisionSink<'_>,
+                        &mut fos_boot::nucleus::RouteSink<'_>,
+                    ) = (&mut pair_audit, &mut route);
+                    let pair = pair.map(move |(elf, fault)| fos_boot::nucleus::PairService {
+                        elf,
+                        fault,
+                        supervision: sinks.0,
+                        route: sinks.1,
+                    });
+                    let loaded = fos_boot::nucleus::LoadedProgram {
+                        enter,
+                        window: fos_boot::processes::guest::LOADED,
+                        source,
+                        isa: if cfg!(target_arch = "aarch64") {
+                            fos_boot::nucleus::TargetIsa::Aarch64
+                        } else {
+                            fos_boot::nucleus::TargetIsa::X86_64
+                        },
+                        restart: cfg
+                            .supervise_restart
+                            .then_some(&mut audit as &mut fos_boot::nucleus::SupervisionSink<'_>),
+                        refused: Some(&mut refused),
+                        linux_personality,
+                        services: native_io.as_mut(),
+                        boot_entropy: Some(boot_seed),
+                        pair,
+                    };
+                    fos_boot::nucleus::run_programs_with_audit_probe(
+                        pages,
+                        resume,
+                        marker,
+                        None,
+                        Some(program),
+                        Some(loaded),
+                        cfg.probe_audit_degraded,
+                    )
+                })
             })
         };
         drop(defective);
@@ -3349,18 +3350,15 @@ fn enter_nucleus(
         scrub()?;
         Ok((result, slab, pages))
     })?;
+    // After a failed run its programs may still have pages. The boot ends then, with its reason.
+    result?;
     let reclaimed = frames
         .available()
         .checked_sub(remaining)
         .ok_or("reason=heap_restore")?;
-    if reclaimed != HEAP_PAGES {
+    if reclaimed != HEAP_PAGES || !slab {
         return Err("reason=heap_accounting");
     }
-    result?;
-    if !slab {
-        return Err("reason=heap_accounting");
-    }
-    // Check heap frame reclamation first, then propagate result before slab check.
     write!(marker, " heap={HEAP_PAGES} slab=1 reclaimed={reclaimed}")
         .map_err(|_| "reason=heap_marker")
 }

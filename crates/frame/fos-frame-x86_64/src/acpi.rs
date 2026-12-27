@@ -353,7 +353,8 @@ fn walk<'a>(
 }
 
 /// Walk the RSDP and XSDT, then parse each MADT, FADT and HPET the XSDT
-/// names.
+/// names. Never inlined, like [`discover_topology`].
+#[inline(never)]
 pub fn discover<'a>(
     rsdp: u64,
     read: impl Fn(u64, usize) -> Option<&'a [u8]>,
@@ -373,8 +374,9 @@ pub fn discover<'a>(
 }
 
 /// Walk the RSDP and XSDT, then parse the SRAT and SLIT the XSDT names
-/// (§6.12, for `FRM.07`). Kept apart from [`discover`] so the boot path's
-/// stack does not carry topology it does not use.
+/// (§6.12, for `FRM.07`). Kept apart from [`discover`] and never inlined, so
+/// the boot path's stack has the working tables of only one of them at a time.
+#[inline(never)]
 pub fn discover_topology<'a>(
     rsdp: u64,
     read: impl Fn(u64, usize) -> Option<&'a [u8]>,

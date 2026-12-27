@@ -3,7 +3,8 @@
 //! Vectors are worked on as two 64-bit halves, one lane at a time. Single-precision arithmetic goes
 //! through double precision, which rounds to the same result for every operation but fused
 //! multiply-add, and that one is done in its own precision. A signalling NaN is taken for a quiet one.
-use crate::cpu::{Cpu, Done, Memory, Trap, bit, field, sext};
+use crate::cpu::{Cpu, Done, Trap, bit, field, sext};
+use crate::memory::Memory;
 
 const BAD: Trap = Trap::Undefined;
 

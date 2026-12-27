@@ -5,23 +5,32 @@
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use fos_frame_api::Provenance;
 use fos_frame_api::mmu::Perm;
 use fos_frame_api::space::{self, Machine, PageNumber, Sealed, Space, Spaces, Stop, Visit, Words};
+use fos_frame_api::time::{MonotonicClock, TimeError, loaded_user_ns};
+use fos_frame_api::trap::{self as loaded, LoadedCalls, LoadedIsa as _, LoadedRecord};
 use fos_frame_mm::{BootFrames, FrameId, FreeOutcome, IrqMask, NoopYield, SMP_BOOT_FRAMES};
 
 use super::threads::{self, Interrupts};
-use super::{EARLY_TABLES, Probed, enter_el0, entry, fresh_keys, probe_page};
+use super::{
+    AP_GENERATION, AP_REPORTS, BootTimer, EARLY_TABLES, Probed, Secondaries, enter_el0, entry,
+    finish_el0_tick, fos_arm_call_gateway, fresh_keys, probe_arm_ids, probe_page, set_tick,
+    user_image, with_live_tables,
+};
+use crate::HandoffConfig;
 use crate::discovery::MAX_CPUS;
 use crate::mmu::{
     DESC_AP_RO_EL1, EarlyArmTables, FIRST_SPACE, PAGE_SIZE_4K, SPACES_END, program_leaf,
     program_link, space_base, space_page,
 };
-use crate::vectors::Program;
+use crate::smp;
+use crate::vectors::{self, EntryPlan, LoadedArm, Program, ThreadState, UserImage, UserTrap};
 
 /// How many address spaces there can be at a time. Each has an identifier of its own.
 pub const PLACES: usize = (SPACES_END - FIRST_SPACE) as usize;
-/// How many pages of the image programs may run.
-const CODE: usize = 1;
+/// How many pages of the image programs may run ([`code`]).
+const CODE: usize = 2;
 
 static SPACES: [Space; PLACES] = [const { Space::empty() }; PLACES];
 static VISITS: [Visit; MAX_CPUS] = [const { Visit::none() }; MAX_CPUS];
@@ -40,6 +49,15 @@ pub struct Memory {
 
 /// Every address space of the boot.
 pub type Programs = Spaces<Memory, &'static [Space]>;
+
+/// The addresses of these pages: the fixed program of an address space, and the call gateway of loaded
+/// programs. Each is a page of its own in the image's text, which nobody can write to.
+fn code() -> [u64; CODE] {
+    [
+        &raw const fos_aarch64_space_program as u64,
+        &raw const fos_arm_call_gateway as u64,
+    ]
+}
 
 /// Give each page that an address space can get an entry of its own in the kernel's tables, so that it
 /// can be sealed. This is for the boot, before the tables are in use.
@@ -81,6 +99,9 @@ pub fn prepare() -> Result<Programs, &'static str> {
     let mapped = |start, len| tables.maps_boot_data(root, start, len);
     if !mapped(at, (pages * size_of::<u64>()) as u64) || !pool.numbered_mapped(mapped) {
         return Err("page_records_mapping");
+    }
+    if !code().iter().all(|&page| tables.maps_text(root, page)) {
+        return Err("page_records_code");
     }
     let leaves = tables.leaves_of(root, &pool.numbered_blocks());
     // SAFETY: SITE-ARM-097: The kernel's root maps these bytes writable at their own address, as
@@ -180,14 +201,14 @@ impl Machine for Memory {
         if number < self.records.len() {
             self.base + number as u64 * PAGE_SIZE_4K
         } else {
-            &raw const fos_aarch64_space_program as u64
+            code()[number - self.records.len()]
         }
     }
 
     fn page_at(&self, address: u64) -> Option<PageNumber> {
         let page = |number: usize| PageNumber(number as u32);
-        if address == &raw const fos_aarch64_space_program as u64 {
-            return Some(page(self.records.len()));
+        if let Some(which) = code().iter().position(|&at| at == address) {
+            return Some(page(self.records.len() + which));
         }
         let number = (address.checked_sub(self.base)? / PAGE_SIZE_4K) as usize;
         (number < self.records.len()).then(|| page(number))
@@ -201,10 +222,10 @@ impl Machine for Memory {
     fn words(&self, page: PageNumber) -> &Words {
         let at = core::ptr::with_exposed_provenance::<Words>(self.address(page) as usize);
         // SAFETY: SITE-ARM-098: `Spaces` alone has this value, and it names a page that `take` has
-        // given it and that it has not given back, or the page of code, to which it never writes.
+        // given it and that it has not given back, or a page of code, to which it never writes.
         // So the pool lends the page to nobody else. The kernel's root maps all pages with a number
-        // at their own address (`prepare`), and the page of code. It writes only where that is
-        // allowed: `Spaces` writes to no page that it has sealed, until a flush has followed
+        // at their own address, and the pages of code: `prepare` has checked both. It writes only
+        // where that is allowed: `Spaces` writes to no page that it has sealed, until a flush has followed
         // `unseal`. Every access of the kernel is atomic, and what programs and processors do there
         // meanwhile is none of Rust's.
         unsafe { &*at }
@@ -365,6 +386,157 @@ fn enter_masked(
         forget(place, address);
     }
     Some(stop)
+}
+
+/// What a loaded program left when it came back ([`LoadedCpu::enter`]).
+pub struct Came {
+    pub trap: UserTrap,
+    pub root: u64,
+    /// So long it ran, if it had a time.
+    pub ns: u64,
+}
+
+/// What a loaded program loads when it goes on, and where it leaves what is not in its trap.
+pub type LoadedEntry<'a> = (EntryPlan, &'a [u64; 31], &'a mut ThreadState);
+
+/// What the boot processor runs loaded programs with (`docs/spec/vm.md`, 16). They are on no thread yet,
+/// so it has the timer for the turn of a Linux program itself.
+pub struct LoadedCpu {
+    clock: Option<MonotonicClock>,
+    /// Counts of the timer in a second, and in one [`loaded::TICK_NS`].
+    timer_hz: u64,
+    tick: u64,
+    /// How many processors the firmware lists.
+    listed: u16,
+    /// The program that came with the image, until the first loaded one starts.
+    bootstrap: Option<UserImage>,
+    /// What became of the first program. Whoever runs them leaves it here for Frame's lines.
+    pub record: LoadedRecord,
+    /// The Linux calls of all programs.
+    pub calls: LoadedCalls,
+}
+
+impl LoadedCpu {
+    /// `frequency` is that of the generic counter, which is the clock.
+    pub(super) fn new(cfg: &HandoffConfig<'_>, frequency: u64) -> Self {
+        Self {
+            clock: BootTimer::clock(frequency, Provenance::Native).ok(),
+            timer_hz: frequency,
+            tick: vectors::tick_count(frequency),
+            listed: cfg.smp.map_or(1, |plan| plan.listed() as u16),
+            bootstrap: Some(user_image(cfg.boot.is_some())),
+            record: LoadedRecord::default(),
+            calls: LoadedCalls::default(),
+        }
+    }
+
+    /// Nanoseconds since the machine started.
+    pub fn now(&mut self) -> Result<u64, &'static str> {
+        let clock = self.clock.as_mut().ok_or("reason=no_clock")?;
+        let count = smp::Machine::count(&mut Secondaries { entry: 0 });
+        let time = clock.sample(0, count);
+        Ok(time.map_err(TimeError::loaded_clock_reason)?.ns)
+    }
+
+    /// What a new program has besides its general registers. No program had its pointer keys before.
+    pub fn thread(&mut self) -> ThreadState {
+        ThreadState::fresh(fresh_keys())
+    }
+
+    /// What programs may know of the processors (`fos-9xdjs.2`). How much memory there is, others say.
+    #[inline(never)]
+    pub fn processors(&self) -> loaded::Machine {
+        let generation = AP_GENERATION.load(Ordering::Relaxed);
+        let joined = AP_REPORTS.iter().filter(|report| {
+            let word = report.load(Ordering::Acquire);
+            smp::slot::id(word, generation).is_some()
+        });
+        let online = 1 + joined.count() as u16;
+        let ids = probe_arm_ids();
+        loaded::Machine {
+            listed: self.listed.max(online),
+            online,
+            processor: loaded::Processor::Arm(loaded::ArmProcessor {
+                midr: ids.midr_el1,
+                isar0: ids.id_aa64isar0_el1,
+                pfr0: ids.id_aa64pfr0_el1,
+                timer_hz: self.timer_hz,
+            }),
+            ..loaded::Machine::default()
+        }
+    }
+
+    /// Let a loaded program run in the space at `place` until it stops, or until the timer ends its turn
+    /// after `time` ns (`fos-3k4gv`). A native program has no time and ends its turn with a call. An
+    /// interrupt in flight can end a later turn early, or bring back a native program, which then goes on.
+    /// `None` if the space is not open.
+    pub fn enter(
+        &mut self,
+        spaces: &Programs,
+        place: usize,
+        entry: LoadedEntry<'_>,
+        time: Option<u64>,
+        is_open: &dyn Fn() -> bool,
+    ) -> Option<Result<Came, &'static str>> {
+        if let Err(reason) = self.retire_bootstrap() {
+            return Some(Err(reason));
+        }
+        let masked = Interrupts.save_and_mask();
+        let came = self.enter_masked(spaces, place, entry, time, is_open);
+        Interrupts.restore(masked);
+        came
+    }
+
+    fn enter_masked(
+        &mut self,
+        spaces: &Programs,
+        place: usize,
+        (plan, regs, thread): LoadedEntry<'_>,
+        time: Option<u64>,
+        is_open: &dyn Fn() -> bool,
+    ) -> Option<Result<Came, &'static str>> {
+        let cpu = threads::cpu();
+        if cpu != 0 || threads::on_thread() {
+            return Some(Err("reason=user_cpu"));
+        }
+        let ran = spaces.stay(cpu, place, is_open, |root| {
+            // As for the programs of threads above.
+            let own = entry::program_root(cpu);
+            let other = own.swap(space_base(root, place), Ordering::Relaxed);
+            let ran = match time {
+                None => Ok((finish_el0_tick(enter_el0(plan, *regs, thread)), 0)),
+                Some(time) => self.now().and_then(|before| {
+                    set_tick(Some(vectors::turn_count(self.tick, time)));
+                    let trap = finish_el0_tick(enter_el0(plan, *regs, thread));
+                    set_tick(None);
+                    let ns = loaded_user_ns(0, before, self.now()?)?;
+                    Ok((trap, ns))
+                }),
+            };
+            own.store(other, Ordering::Relaxed);
+            ran.map(|(trap, ns)| Came { trap, root, ns })
+        })?;
+        if let Ok(came) = &ran
+            && let Some((address, _)) = LoadedArm::fault(&came.trap)
+        {
+            forget(place, address);
+        }
+        Some(ran)
+    }
+
+    /// Take the program that came with the image out of the kernel's tables, once.
+    fn retire_bootstrap(&mut self) -> Result<(), &'static str> {
+        let Some(image) = self.bootstrap.take() else {
+            return Ok(());
+        };
+        with_live_tables(|tables, root| {
+            if tables.maps_user_image(root, image) {
+                tables.retire_user_image(root, image)
+            } else {
+                Ok(())
+            }
+        })
+    }
 }
 
 /// Drop what this processor has of one address in a space. It may have kept the translation that has

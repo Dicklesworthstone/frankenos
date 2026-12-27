@@ -2,16 +2,12 @@
 //!
 //! It covers the A64 integer set, the scalar floating-point set and the vector instructions that
 //! compilers emit for ordinary static programs. Anything else stops the program, as an undefined
-//! instruction does on hardware. Memory is the kernel's 16 MiB window: each page has the access the
-//! kernel gave it, and every load, store and fetch is checked against it.
+//! instruction does on hardware. Every load, store and fetch goes through the page tables of the
+//! program's address space. Where they do not allow it, the instruction does not complete, and it can
+//! run again.
+use crate::memory::Memory;
 use crate::simd;
-
-pub const PAGE: usize = 4096;
-pub const BLOCK: usize = 512 * PAGE;
-pub const BLOCKS: usize = 8;
-pub const READ: u8 = 1;
-pub const WRITE: u8 = 2;
-pub const EXEC: u8 = 4;
+use fos_frame_api::space::Access::{self, Execute, Read};
 
 /// Why an instruction did not complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,124 +15,14 @@ pub enum Trap {
     /// `SVC #0`.
     Call,
     Undefined,
-    /// This address may not be used that way.
-    Memory(u64),
+    /// The tables do not let the program use this address that way. They may have an entry for it.
+    Memory {
+        at: u64,
+        access: Access,
+        found: bool,
+    },
 }
 pub type Done = Result<(), Trap>;
-
-/// One program's memory: 2 MiB blocks, present once the program names a page in them.
-#[derive(Clone, Default)]
-pub struct Memory {
-    pub base: u64,
-    pub blocks: [Option<Vec<u8>>; BLOCKS],
-    /// The access of each page. Nothing is both writable and executable.
-    pub access: Vec<u8>,
-}
-
-impl Memory {
-    pub fn new(base: u64) -> Self {
-        Self {
-            base,
-            blocks: Default::default(),
-            access: vec![0; BLOCK / PAGE * BLOCKS],
-        }
-    }
-
-    /// The bytes of `len` at `va`, if they lie in one page with this access.
-    #[inline(always)]
-    fn at(&self, va: u64, len: usize, need: u8) -> Option<(usize, usize)> {
-        let off = va.wrapping_sub(self.base) as usize;
-        let page = off / PAGE;
-        let ok = off % PAGE + len <= PAGE && self.access.get(page).is_some_and(|a| a & need != 0);
-        ok.then_some((off / BLOCK, off % BLOCK))
-    }
-
-    #[inline(always)]
-    pub fn load<const N: usize>(&self, va: u64, need: u8) -> Result<[u8; N], Trap> {
-        if let Some((block, at)) = self.at(va, N, need)
-            && let Some(Some(bytes)) = self.blocks.get(block)
-            && let Some(bytes) = bytes.get(at..at + N)
-            && let Ok(bytes) = bytes.try_into()
-        {
-            return Ok(bytes);
-        }
-        self.load_across(va, need)
-    }
-
-    #[cold]
-    fn load_across<const N: usize>(&self, va: u64, need: u8) -> Result<[u8; N], Trap> {
-        let mut out = [0; N];
-        if va as usize % PAGE + N <= PAGE {
-            return Err(Trap::Memory(va));
-        }
-        for (i, b) in out.iter_mut().enumerate() {
-            let at = va.wrapping_add(i as u64);
-            *b = self.load::<1>(at, need)?[0];
-        }
-        Ok(out)
-    }
-
-    #[inline(always)]
-    pub fn store<const N: usize>(&mut self, va: u64, src: [u8; N]) -> Done {
-        if let Some((block, at)) = self.at(va, N, WRITE)
-            && let Some(Some(bytes)) = self.blocks.get_mut(block)
-            && let Some(bytes) = bytes.get_mut(at..at + N)
-        {
-            bytes.copy_from_slice(&src);
-            return Ok(());
-        }
-        self.store_across(va, src)
-    }
-
-    #[cold]
-    fn store_across<const N: usize>(&mut self, va: u64, src: [u8; N]) -> Done {
-        if va as usize % PAGE + N <= PAGE {
-            return Err(Trap::Memory(va));
-        }
-        // Neither page may be touched unless both may.
-        for end in [va, va.wrapping_add(N as u64 - 1)] {
-            self.at(end, 1, WRITE).ok_or(Trap::Memory(end))?;
-        }
-        for (i, b) in src.into_iter().enumerate() {
-            self.store(va.wrapping_add(i as u64), [b])?;
-        }
-        Ok(())
-    }
-
-    /// Copies out of the window, whatever its pages' access.
-    pub fn peek(&self, off: usize, dst: &mut [u8]) {
-        for (i, chunk) in split(off, dst.len()) {
-            if let Some(Some(b)) = self.blocks.get(chunk.0) {
-                dst[i..i + chunk.2].copy_from_slice(&b[chunk.1..chunk.1 + chunk.2]);
-            } else {
-                dst[i..i + chunk.2].fill(0);
-            }
-        }
-    }
-
-    /// Copies into the window, whatever its pages' access, adding the blocks it needs.
-    pub fn poke(&mut self, off: usize, src: &[u8]) {
-        for (i, (block, at, len)) in split(off, src.len()) {
-            if let Some(slot) = self.blocks.get_mut(block) {
-                let b = slot.get_or_insert_with(|| vec![0; BLOCK]);
-                b[at..at + len].copy_from_slice(&src[i..i + len]);
-            }
-        }
-    }
-}
-
-/// The pieces of `len` bytes from `off`, each in one block: where it is in the bytes, then its
-/// block, its place there and its length.
-fn split(off: usize, len: usize) -> impl Iterator<Item = (usize, (usize, usize, usize))> {
-    let mut done = 0;
-    std::iter::from_fn(move || {
-        let at = off + done;
-        let n = (BLOCK - at % BLOCK).min(len - done);
-        let piece = (done, (at / BLOCK, at % BLOCK, n));
-        done += n;
-        (n > 0).then_some(piece)
-    })
-}
 
 #[derive(Clone, Default)]
 pub struct Cpu {
@@ -309,7 +195,7 @@ impl Cpu {
     /// Runs until a trap, or `fuel` instructions.
     pub fn run(&mut self, m: &mut Memory, fuel: u64) -> Option<Trap> {
         for _ in 0..fuel {
-            let word = match m.load::<4>(self.pc, EXEC) {
+            let word = match m.load::<4>(self.pc, Execute) {
                 Ok(b) => u32::from_le_bytes(b),
                 Err(trap) => return Some(trap),
             };
@@ -729,10 +615,10 @@ impl Cpu {
     #[inline(always)]
     pub fn load_sized(m: &Memory, at: u64, size: u32) -> Result<u64, Trap> {
         Ok(match size {
-            0 => m.load::<1>(at, READ)?[0].into(),
-            1 => u16::from_le_bytes(m.load(at, READ)?).into(),
-            2 => u32::from_le_bytes(m.load(at, READ)?).into(),
-            _ => u64::from_le_bytes(m.load(at, READ)?),
+            0 => m.load::<1>(at, Read)?[0].into(),
+            1 => u16::from_le_bytes(m.load(at, Read)?).into(),
+            2 => u32::from_le_bytes(m.load(at, Read)?).into(),
+            _ => u64::from_le_bytes(m.load(at, Read)?),
         })
     }
 
@@ -748,7 +634,7 @@ impl Cpu {
 
     pub fn load_vector(&mut self, m: &Memory, at: u64, size: u32, rt: u32) -> Done {
         self.v[rt as usize & 31] = match size {
-            4 => u128::from_le_bytes(m.load(at, READ)?),
+            4 => u128::from_le_bytes(m.load(at, Read)?),
             _ => Self::load_sized(m, at, size)?.into(),
         };
         Ok(())

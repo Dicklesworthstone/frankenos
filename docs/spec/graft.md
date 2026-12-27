@@ -952,7 +952,12 @@ image and its stack. The boot kernel keeps a program in one window of 16 MiB, so
 `LOADED_SPANS` pieces. It does not take away the program's stack or the page that
 its signal handlers return through (`munmap`: `EINVAL`), and the program's own
 pages keep some access: `mprotect` to none, or any other access for those two, is a
-gap with `EACCES`. After `MADV_DONTNEED` a page of a file has the
+gap with `EACCES`. So is write access to the program's own code, which could never
+run again after that. A program gets a page when it first uses one. If the kernel has
+none left then, a child ends as by `SIGKILL`, with a record in the audit log. If it is
+the zone's first program, the boot ends (`reason=loaded_memory`), as it does after a
+fault of that one. The kernel's own store of a thread's TID counts as such a use. A
+system call that finds no page for the program's buffer answers `ENOMEM`. After `MADV_DONTNEED` a page of a file has the
 file's bytes again on Linux. Both embeddings refuse that with `EINVAL`, record a
 gap and change no page, for a mapping of a file and for the program's image and
 stack; `MADV_FREE` of the image and the stack likewise, without a record. Linux

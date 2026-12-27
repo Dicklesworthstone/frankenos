@@ -2292,8 +2292,10 @@ fn fos_m9w0_a_running_program_gains_no_executable_page() {
         assert!(image.becomes(&to(list)), "{list:?}");
         assert!(LoadedWindow::FIXED.takes(&to(list)), "{list:?}");
     }
-    // `fos-2fzdm`: it may give up the page that it started in, or all its code. Nothing can start so.
+    // `fos-2fzdm`: it may give up the page that it started in, all its code, or its whole image.
+    // Nothing can start so.
     for list in [
+        &[][..],
         &[span(0, 2, Read), span(2, 2, ReadExecute)][..],
         &[span(2, 1, ReadExecute)],
         &[span(1, 3, Read)],
@@ -2763,8 +2765,8 @@ fn fos_jotdz_loaded_record_order_and_line() {
         );
     }
 
-    // A refused stop or an unknown call never completes, even once retired.
-    for stop in [refused, call(13, 0)] {
+    // A refused stop, one for want of a page or an unknown call never completes, even once retired.
+    for stop in [refused, LoadedStop::NoMemory, call(13, 0)] {
         let mut record = LoadedRecord::default();
         record.apply(LoadedStep::Start(image), stop).unwrap();
         assert_eq!(
@@ -3069,14 +3071,13 @@ fn fos_jotdz_loaded_record_order_and_line() {
     assert_eq!(first.yields, 1);
 }
 
-/// `fos-jotdz`, `fos-1njuo`: Frame maps a staged window only for an image
-/// that fits it, with every page the image does not name still zero, block
-/// by block; a copy goes to each block in its own piece.
+/// `fos-jotdz`, `fos-1njuo`: a window takes only an image that lies in it with
+/// its gateway, and says which bytes and which blocks are the program's.
 #[test]
-fn fos_jotdz_loaded_window_accepts_only_exact_composed_pages() {
+fn fos_1njuo_a_window_takes_what_lies_in_it_and_knows_the_used_blocks() {
     use fos_frame_api::trap::{
-        BLOCK_PAGES, BlockPiece, LOADED_BLOCKS, LOADED_SPANS, LOADED_WINDOW, LoadedError,
-        LoadedFrames, LoadedImage, LoadedSpan, LoadedWindow, PageAccess, all_zero,
+        BLOCK_PAGES, LOADED_BLOCKS, LOADED_SPANS, LOADED_WINDOW, LoadedImage, LoadedSpan,
+        LoadedWindow, PageAccess,
     };
     const BLOCK: usize = LoadedWindow::BLOCK_BYTES;
     let window = LoadedWindow {
@@ -3099,43 +3100,6 @@ fn fos_jotdz_loaded_window_accepts_only_exact_composed_pages() {
         (u64::MAX, 1),
     ] {
         assert_eq!(window.offset(va, len), None, "{va:#x} {len:#x}");
-    }
-    // Each piece lies in one block, in order, and together they are the bytes.
-    let piece = |block, within, from, len| BlockPiece {
-        block,
-        within,
-        from,
-        len,
-    };
-    let pieces = |offset, len| LoadedWindow::pieces(offset, len).collect::<Vec<_>>();
-    assert_eq!(pieces(0x8001, 2), [piece(0, 0x8001, 0, 2)]);
-    assert_eq!(
-        pieces(BLOCK - 2, 5),
-        [piece(0, BLOCK - 2, 0, 2), piece(1, 0, 2, 3)]
-    );
-    assert_eq!(
-        pieces(BLOCK - 1, 2 * BLOCK),
-        [
-            piece(0, BLOCK - 1, 0, 1),
-            piece(1, 0, 1, BLOCK),
-            piece(2, 0, BLOCK + 1, BLOCK - 1)
-        ]
-    );
-    // Nothing past the window, and nothing of nothing.
-    assert_eq!(
-        pieces(LoadedWindow::BYTES - 1, 9),
-        [piece(7, BLOCK - 0x1001, 0, 1)]
-    );
-    assert!(pieces(LoadedWindow::BYTES, 1).is_empty() && pieces(0x10, 0).is_empty());
-    assert!(pieces(usize::MAX, usize::MAX).is_empty());
-    assert!(pieces(LoadedWindow::BYTES + 5, 3).is_empty());
-    // The zero check sees every byte, also past the last whole word.
-    let mut odd = [0u8; 19];
-    assert!(all_zero(&odd) && all_zero(&[]));
-    for at in 0..odd.len() {
-        odd[at] = 0x80;
-        assert!(!all_zero(&odd), "{at}");
-        odd[at] = 0;
     }
     // Code in the first block, data across the third and fourth, and the
     // stack in the last.
@@ -3162,7 +3126,6 @@ fn fos_jotdz_loaded_window_accepts_only_exact_composed_pages() {
         service_handle: 0,
     };
     assert_eq!(image.blocks(window), 0b1000_1101);
-    assert_eq!(image.linked_blocks(window), 0b1000_1101);
     let linux = LoadedImage {
         stack: 0x20_8000,
         sp: 0x20_8FF0,
@@ -3171,112 +3134,16 @@ fn fos_jotdz_loaded_window_accepts_only_exact_composed_pages() {
         ..image
     };
     assert_eq!(linux.blocks(window), 0b1101);
-    // Only the native gateway's leaf is in the last block.
-    assert_eq!(linux.linked_blocks(window), 0b1101);
-    assert_eq!(
-        LoadedImage {
-            gateway: 0x18_0000,
-            ..linux
-        }
-        .linked_blocks(window),
-        0b1000_1101
-    );
-    let mut frames = LoadedFrames::one(0x4000_0000, 0x18_0000);
-    assert_eq!(frames.each().collect::<Vec<_>>(), [(0, 0x4000_0000)]);
-    assert!(frames.backs(1) && !frames.backs(0b1101) && frames.backs(0));
-    frames.runs[2] = Some(0x4020_0000);
-    frames.runs[3] = Some(0x4060_0000);
-    assert!(frames.backs(0b1101) && !frames.backs(image.blocks(window)));
-    let mut first = vec![0u8; BLOCK];
-    first[0x1000] = 0xC3;
-    let mut last = vec![0u8; BLOCK];
-    last[BLOCK - 0x1010] = 1;
-    let zero = vec![0u8; BLOCK];
-    for (block, bytes) in [(0, &first), (2, &zero), (3, &zero), (5, &zero), (7, &last)] {
-        assert_eq!(
-            window.accepts_block(&image, block, bytes),
-            Ok(()),
-            "{block}"
-        );
-    }
-    let short = &first[..BLOCK - 1];
-    assert_eq!(
-        window.accepts_block(&image, 0, short),
-        Err(LoadedError::Staged(BLOCK as u64 - 1))
-    );
-    let mut longer = first.clone();
-    longer.push(0);
-    assert_eq!(
-        window.accepts_block(&image, 0, &longer),
-        Err(LoadedError::Staged(BLOCK as u64 + 1))
-    );
-    assert_eq!(
-        window.accepts_block(&image, LOADED_BLOCKS, &zero),
-        Err(LoadedError::Staged(BLOCK as u64))
-    );
-    // A byte on a page the image does not name, first or last of a block,
-    // or the gateway's, which no image names.
-    for (block, offset, page) in [
-        (0, 0, 0x20_0000),
-        (0, 0x2000, 0x20_2000),
-        (0, BLOCK - 1, 0x3F_F000),
-        (2, 0, 0x60_0000),
-        (3, 0x1000, 0x80_1000),
-        (5, 0x8000, 0xC0_8000),
-        (7, 0, 0x100_0000),
-        (7, BLOCK - 1, 0x11F_F000),
-    ] {
-        let mut hidden = if block == 7 {
-            last.clone()
-        } else {
-            zero.clone()
-        };
-        if block == 0 {
-            hidden.copy_from_slice(&first);
-        }
-        hidden[offset] = 1;
-        assert_eq!(
-            window.accepts_block(&image, block, &hidden),
-            Err(LoadedError::Staged(page)),
-            "{block} {offset:#x}"
-        );
-        // The whole window, as a model of Frame holds it, block by block.
-        let mut whole = vec![0u8; LOADED_BLOCKS * BLOCK];
-        whole[..BLOCK].copy_from_slice(&first);
-        whole[7 * BLOCK..].copy_from_slice(&last);
-        assert_eq!(window.accepts(&image, &whole), Ok(()));
-        whole[block * BLOCK..][..BLOCK].copy_from_slice(&hidden);
-        assert_eq!(
-            window.accepts(&image, &whole),
-            Err(LoadedError::Staged(page))
-        );
-        let short = &whole[..whole.len() - 1];
-        let len = short.len() as u64;
-        assert_eq!(window.accepts(&image, short), Err(LoadedError::Staged(len)));
-    }
-    // The image itself is checked against the window and gateway first.
-    assert_eq!(
-        window.accepts_block(
-            &LoadedImage {
-                stack: 0x120_0000,
-                ..image
-            },
-            0,
-            &first
-        ),
-        Err(LoadedError::Outside(0x120_0000))
-    );
-    assert_eq!(
-        window.accepts_block(
-            &LoadedImage {
-                gateway: 0x18_1000,
-                ..image
-            },
-            0,
-            &first
-        ),
-        Err(LoadedError::Gateway(0x18_1000))
-    );
+    assert!(window.takes(&image) && window.takes(&linux));
+    let outside = LoadedImage {
+        stack: 0x120_0000,
+        ..image
+    };
+    let gateway = LoadedImage {
+        gateway: 0x18_1000,
+        ..image
+    };
+    assert!(!window.takes(&outside) && !window.takes(&gateway));
 }
 
 /// `fos-mgrdz`: the PM timer tells the time across its wraps, whatever the
@@ -4104,8 +3971,11 @@ fn sibling_slots(isa: Isa, [exit, exit_group]: [u64; 2]) {
         LoadedStep::Swap {
             slot: LOADED_SPARES,
         },
-        LoadedStep::Share { slot: 2 },
-        LoadedStep::Fork { slot: 2, stack: 0 },
+        LoadedStep::Fork {
+            slot: 2,
+            stack: 0,
+            lends: true,
+        },
         LoadedStep::Replace { slot: 2 },
         LoadedStep::Discard { slot: 2 },
         exchange(true),

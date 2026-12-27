@@ -16,16 +16,10 @@ use crate::entropy::condition_boot_entropy;
 use crate::entry::EntryFrames;
 use crate::features::{ArmFeatures, BootTimer, RawArmIds};
 use crate::markers::{MarkerBuf, READY_CAPACITY, marker_line, ready_line};
-use crate::mmu::{
-    EarlyArmTables, LOADED, MAIR_VALUE, MmuError, PROGRAM_SPACE, TCR_VALUE_4K, translation_base,
-};
+use crate::mmu::{EarlyArmTables, LOADED, MAIR_VALUE, MmuError, TCR_VALUE_4K};
 use crate::smp;
 use crate::vectors::{EntryPlan, ExceptionClass, UserTrap, decode_esr_el1};
-use fos_frame_api::trap::{
-    ArmProcessor, BlockPiece, LOADED_BLOCKS, LOADED_SPARES, LoadedFrames, LoadedImage,
-    LoadedRecord, LoadedStep, LoadedStop, LoadedWindow, Machine, PageAccess, Processor,
-    THREAD_YIELD_ID, all_zero,
-};
+use fos_frame_api::trap::LoadedImage;
 use fos_frame_mm::{BootPages, BootStacks};
 const DEFAULT_PL011_BASE: u64 = 0x0900_0000;
 const PSCI_SYSTEM_OFF: u64 = fos_frame_api::power::PSCI_SYSTEM_OFF as u64;
@@ -428,7 +422,6 @@ fn install_el1(
     if !cfg.frames.excludes_boot_span(info_addr, BootPages::BYTES) {
         return Err("handoff_frame_overlap");
     }
-    let run = cfg.frames.user_run().ok_or("user_run_missing")?;
     let stack_before: u64;
 
     // SAFETY: SITE-ARM-019: Only the BSP owns the two aligned statics. Initialize the
@@ -452,7 +445,6 @@ fn install_el1(
             || !cfg
                 .frames
                 .excludes_boot_span(user.stack, USER_DATA_PAGES * 4096)
-            || !cfg.frames.excludes_boot_span(run, fos_frame_mm::USER_BYTES)
         {
             return Err("user_frame_overlap");
         }
@@ -487,7 +479,6 @@ fn install_el1(
                 .as_ref()
                 .is_ok_and(|plan| !plan.memory_mapped(mapped))
             || !tables.maps_boot_info(root, info_addr)
-            || !tables.holds_run(root, run)
         {
             return Err("handoff_mapping_invalid");
         }
@@ -564,8 +555,6 @@ fn install_el1(
         };
         installed == crate::entry::VECTORS && entry::is_text(candidate)
     };
-    // Whatever the firmware left in the user run never reaches a program.
-    with_run(run, |window| window.fill(0)).map_err(|_| "user_run_mapping")?;
     Ok((guards[0], vectors_valid))
 }
 
@@ -1305,8 +1294,7 @@ pub type BspEntry<'a> = &'a mut dyn FnMut(
     &mut dyn FnMut(usize) -> Result<u64, &'static str>,
     &mut dyn core::fmt::Write,
     &mut fos_frame_api::trap::UserEntry<'_>,
-    &mut fos_frame_api::trap::LoadedEntry<'_>,
-    LoadedWindow,
+    &mut spaces::LoadedCpu,
     &BootPages,
     Option<&mut dyn fos_frame_pci::Disk>,
     Option<&mut dyn fos_frame_pci::Nic>,
@@ -1376,11 +1364,7 @@ fn run_workers(
         }
         _ => None,
     };
-    // The frames behind the window, and a run for each program that may wait
-    // outside it (`fos-tak1`). The pool set them all aside before it lent any
-    // frame, and takes none of them back.
-    let mut loaded = LoadedRun::over(cfg.frames, timer.frequency_hz, cfg.boot.is_some());
-    loaded.listed = cfg.smp.map_or(1, |plan| plan.listed() as u16);
+    let mut loaded = spaces::LoadedCpu::new(cfg, timer.frequency_hz);
     let entered = enter(
         cfg.frames,
         &mut |id| {
@@ -1450,8 +1434,7 @@ fn run_workers(
         },
         out,
         &mut |step| enter_user(step, cfg.boot.is_some()),
-        &mut |step| loaded.step(step),
-        LOADED,
+        &mut loaded,
         // SAFETY: SITE-ARM-034: The BSP finished every store probe. The reserved pages
         // remain supervisor RO+PXN+UXN under this root for the entire call.
         unsafe { &*HANDOFF.get() },
@@ -1727,8 +1710,8 @@ fn enter_el0(
         set_keys(thread.keys());
     }
     // SAFETY: SITE-ARM-044: Only a plan `Arm64UserContext::validate` accepted (a linked or
-    // loaded entry, a sealed gateway resume, or a tick's) reaches ERET, or the
-    // probe's, whose SPSR_EL1 makes ERET stay at EL1 and run nothing.
+    // loaded entry, a sealed gateway resume, or the place of a tick or a page fault)
+    // reaches ERET, or the probe's, whose SPSR_EL1 makes ERET stay at EL1 and run nothing.
     // `fos_el0_enter` keeps the buffer's address in its EL1 frame; the lower
     // vector that ends the entry stores X0..X30 there and returns through it,
     // never an EL0 LR. It keeps `thread`'s address the same way and stores
@@ -1759,72 +1742,6 @@ fn enter_el0(
     trap
 }
 
-/// One run behind a block of the loaded window, through Frame's own mapping,
-/// for staging, copies and scrubbing. Refused while a loaded program can
-/// reach any run: callers hide or retire it first, with the TLB invalidated.
-#[allow(unsafe_code)]
-fn with_run<R>(run: u64, op: impl FnOnce(&mut [u8]) -> R) -> Result<R, &'static str> {
-    // SAFETY: SITE-ARM-045: The shared read of the BSP-owned tables ends at the check. It
-    // found the run's one identity block writable and no user table linked,
-    // so the whole slice is mapped and EL0 cannot reach it. The pool took the
-    // loaded runs out for good and only this function names them, on the
-    // BSP. A call inside another names another run (`with_runs`).
-    let window = unsafe {
-        if !(*EARLY_TABLES.get()).holds_run(EARLY_TABLES.get() as u64, run) {
-            return Err("reason=loaded_map");
-        }
-        core::slice::from_raw_parts_mut(
-            core::ptr::with_exposed_provenance_mut::<u8>(run as usize),
-            fos_frame_mm::USER_BYTES as usize,
-        )
-    };
-    Ok(op(window))
-}
-
-/// Clean the staged image's executable pages from the data cache to the
-/// point of unification, by Frame's addresses for them, and drop every
-/// instruction cache line, so EL0 fetches the code just copied in. The
-/// caller still holds the runs.
-#[allow(unsafe_code)]
-fn sync_staged_code(frames: &LoadedFrames, image: &LoadedImage) {
-    let base = LOADED.at(image.entry).base;
-    let code = image
-        .image_spans()
-        .filter(|span| span.access == PageAccess::ReadExecute);
-    let pieces = code.flat_map(|span| {
-        LoadedWindow::pieces(
-            (span.base - base) as usize,
-            (span.end() - span.base) as usize,
-        )
-    });
-    // SAFETY: SITE-ARM-046: Cache maintenance by address on the runs, which `with_run` just
-    // found mapped at EL1, for the pieces of spans `LOADED.accepts_block`
-    // found inside them, then on this PE's instruction cache. No data changes.
-    unsafe {
-        let ctr: u64;
-        asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
-        let line = 4u64 << ((ctr >> 16) & 0xf);
-        for piece in pieces {
-            let Some(run) = frames.runs[piece.block] else {
-                continue;
-            };
-            let mut addr = run + piece.within as u64;
-            let end = addr + piece.len as u64;
-            while addr < end {
-                asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags));
-                addr += line;
-            }
-        }
-        asm!(
-            "dsb ish",
-            "ic ialluis",
-            "dsb ish",
-            "isb",
-            options(nostack, preserves_flags)
-        );
-    }
-}
-
 /// Change the live tables, then invalidate this PE's TLB, so no
 /// translation of a page `op` changed survives.
 #[allow(unsafe_code)]
@@ -1852,147 +1769,6 @@ fn with_live_tables(
         result.map_err(|_| "reason=loaded_map")
     }
 }
-
-/// Frame's loaded window (`fos-jotdz`) and its zeroed free runs (`fos-1njuo`).
-/// User time spans all Linux images on this CPU (`fos-1sq19`).
-#[derive(Default)]
-struct LoadedRun {
-    runs: [Option<u64>; LOADED_BLOCKS],
-    staged: Option<LoadedWindow>,
-    image: Option<LoadedImage>,
-    last: Option<(UserTrap, LoadedStop)>,
-    thread: crate::vectors::ThreadState,
-    record: LoadedRecord,
-    clock: Option<fos_frame_api::time::MonotonicClock>,
-    user_ns: u64,
-    tick: u64,
-    free: [Option<u64>; LOADED_POOL],
-    parked: [Option<Parked>; LOADED_SPARES],
-    slots: fos_frame_api::trap::LoadedThreads,
-    calls: fos_frame_api::trap::LoadedCalls,
-    boot_file: bool,
-    bootstrap_retired: bool,
-    kept: Option<KeptImage>,
-    /// How many processors the firmware lists.
-    listed: u16,
-    timer_hz: u64,
-}
-
-impl LoadedRun {
-    const ORDER: &'static str = "reason=loaded_order";
-
-    fn step(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
-        // Handles Native calls, Linux syscalls (FOS-INV-11), PAN UserCopy,
-        // and loaded-page retirement/kill without shifting hw.rs unsafe rows.
-        //
-        //
-        self.step_impl(step)
-    }
-
-    fn frames(&self) -> Result<LoadedFrames, &'static str> {
-        Ok(LoadedFrames {
-            runs: self.runs,
-            gateway: &raw const fos_arm_call_gateway as u64,
-        })
-    }
-
-    /// Copy one piece of the next program in, each block's on a run from the
-    /// pool, all zero before it.
-    fn stage(&mut self, va: u64, src: &[u8]) -> Result<LoadedStop, &'static str> {
-        self.stage_impl(va, src)
-        // Delegated below the ledgered unsafe sites so line numbers stay fixed.
-        //
-        //
-    }
-
-    /// Map the staged image and enter. A refused image leaves nothing staged.
-    fn start(&mut self, image: LoadedImage) -> Result<LoadedStop, &'static str> {
-        let Some(staged_window) = self.staged.take() else {
-            return Err(Self::ORDER);
-        };
-        if self.image.is_some() || !self.record.startable() {
-            return Err(Self::ORDER);
-        }
-        let mapped = self
-            .accept(&image, staged_window)
-            .and_then(|()| self.retire_bootstrap_user())
-            .and_then(|()| crate::vectors::loaded_start(&image).ok_or("reason=loaded_plan"))
-            .and_then(|entry| {
-                let frames = self.frames()?;
-                sync_staged_code(&frames, &image);
-                with_live_tables(|tables, root| tables.install_loaded(root, frames, &image))?;
-                Ok(entry)
-            });
-        let (plan, regs) = match mapped {
-            Ok(entry) => entry,
-            Err(reason) => {
-                self.release()?;
-                return Err(reason);
-            }
-        };
-        self.image = Some(image);
-        self.thread = crate::vectors::ThreadState::fresh(fresh_keys());
-        self.enter(&image, plan, regs)
-    }
-
-    fn resume(&mut self, call: Option<(u64, u64)>) -> Result<LoadedStop, &'static str> {
-        let image = self.image.ok_or(Self::ORDER)?;
-        let Some((trap, LoadedStop::Call { id, .. })) = self.last else {
-            return Err(Self::ORDER);
-        };
-        let (plan, regs) = match call {
-            None if id == THREAD_YIELD_ID => crate::vectors::loaded_resume(&image, &trap),
-            Some((v, s)) if id != THREAD_YIELD_ID => {
-                crate::vectors::loaded_resume_call(&image, &trap, v, s)
-            }
-            _ => return Err(Self::ORDER),
-        }
-        .ok_or("reason=loaded_resume")?;
-        self.enter(&image, plan, regs)
-    }
-
-    #[allow(unsafe_code)]
-    fn enter(
-        &mut self,
-        image: &LoadedImage,
-        plan: EntryPlan,
-        regs: [u64; 31],
-    ) -> Result<LoadedStop, &'static str> {
-        let root = EARLY_TABLES.get() as u64;
-        let frames = self.frames()?;
-        // SAFETY: SITE-ARM-048: A shared read of the BSP-owned tables; it ends before the
-        // exception return.
-        if !unsafe { (*EARLY_TABLES.get()).maps_loaded(root, frames, image) } {
-            return Err("reason=loaded_root");
-        }
-        // Until it stops, each way back to EL0 on this processor takes the
-        // program's root.
-        let root = EarlyArmTables::program_root(root);
-        let own_root = entry::program_root(threads::cpu());
-        let before = own_root.swap(translation_base(root, PROGRAM_SPACE), Ordering::Relaxed);
-        let trap = self.enter_for_a_tick(image, plan, regs);
-        own_root.store(before, Ordering::Relaxed);
-        let trap = trap?;
-        if crate::vectors::met_foreign_page(image, &trap) {
-            return Err("reason=loaded_foreign_page");
-        }
-        let stop = crate::vectors::loaded_stop(image, &trap, root);
-        self.last = Some((trap, stop));
-        Ok(stop)
-    }
-
-    /// Unmap every loaded page, invalidate, then scrub the runs back to the
-    /// pool.
-    fn retire(&mut self) -> Result<LoadedStop, &'static str> {
-        let image = self.image.take().ok_or(Self::ORDER)?;
-        let frames = self.frames()?;
-        self.last = None;
-        self.retire_tables(frames, &image)?;
-        self.release()?;
-        Ok(LoadedStop::Retired)
-    }
-}
-
 // SAFETY: Only the lower A64 synchronous and IRQ vectors use this frame. They bring
 // SP_EL1 back to it (`hw::entry`). All values consumed by the privileged return, including
 // LR, come from the kernel stack or constants. EL0 has exactly two RX pages,
@@ -2618,118 +2394,6 @@ fn emit_ready(attempt: &str, details: &str, ok: bool) {
     }
 }
 
-impl LoadedRun {
-    fn step_impl(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
-        match step {
-            LoadedStep::ReadUser { va, dst } => self.read_user(va, dst),
-            LoadedStep::WriteUser { va, src } => self.write_user(va, src),
-            LoadedStep::SetThreadPointer(_) => Err(Self::ORDER),
-            LoadedStep::Stage { va, src } => self.stage(va, src),
-            LoadedStep::Start(image) => {
-                let s = self.start(*image)?;
-                self.finish(LoadedStep::Start(image), s)
-            }
-            LoadedStep::AfterYield => {
-                let s = self.resume(None)?;
-                self.finish(LoadedStep::AfterYield, s)
-            }
-            LoadedStep::AfterCall(v, r) => {
-                let s = self.resume(Some((v, r)))?;
-                self.finish(LoadedStep::AfterCall(v, r), s)
-            }
-            LoadedStep::AfterLinuxSyscall(ret) => {
-                let s = self.resume_linux(ret)?;
-                self.finish(LoadedStep::AfterLinuxSyscall(ret), s)
-            }
-            LoadedStep::Retire | LoadedStep::Kill => self.leave(step),
-            // The steps of programs that wait are with the rest of that code
-            // at the end, so the ledgered lines below stay put.
-            other => self.step_parked(other),
-        }
-    }
-
-    fn resume_linux(&mut self, ret: u64) -> Result<LoadedStop, &'static str> {
-        let image = self.image.ok_or(Self::ORDER)?;
-        let Some((
-            trap,
-            stop @ LoadedStop::LinuxSyscall {
-                exit_status: None, ..
-            },
-        )) = self.last
-        else {
-            return Err(Self::ORDER);
-        };
-        let (plan, regs) =
-            crate::vectors::loaded_resume_linux(&stop, &trap, ret).ok_or("reason=loaded_resume")?;
-        self.enter(&image, plan, regs)
-    }
-
-    fn finish(
-        &mut self,
-        step: LoadedStep<'_>,
-        stop: LoadedStop,
-    ) -> Result<LoadedStop, &'static str> {
-        self.calls.finish(&mut self.record, step, stop)?;
-        Ok(stop)
-    }
-
-    /// The live program, if it stopped where it can go on: at a call or a tick.
-    fn stopped(&self) -> Option<LoadedImage> {
-        let (_, stop) = self.last?;
-        let goes_on = matches!(
-            stop,
-            LoadedStop::Call { .. } | LoadedStop::LinuxSyscall { .. } | LoadedStop::Tick
-        );
-        self.image.filter(|_| goes_on)
-    }
-
-    fn read_user(&self, va: u64, dst: &mut [u8]) -> Result<LoadedStop, &'static str> {
-        let image = self.stopped().ok_or(Self::ORDER)?;
-        let Some(offset) = image.user_slice_offset(LOADED, va, dst.len(), false) else {
-            return Ok(LoadedStop::MemoryDenied);
-        };
-        if !dst.is_empty() {
-            self.copy(&image, (offset, dst.len()), |block, piece| {
-                dst[piece.from..][..piece.len].copy_from_slice(&block[piece.within..][..piece.len]);
-            })?;
-        }
-        Ok(LoadedStop::MemoryOk(dst.len()))
-    }
-
-    /// Copy through Frame's own mapping, so PAN stays enforced and no frame
-    /// is writable here while it is executable there (`DEC-25`): `op` gets
-    /// each block that the `len` bytes at `offset` of the window lie in, and
-    /// where. The next entry rechecks every leaf.
-    fn copy(
-        &self,
-        image: &LoadedImage,
-        (offset, len): (usize, usize),
-        mut op: impl FnMut(&mut [u8], BlockPiece),
-    ) -> Result<(), &'static str> {
-        let frames = self.frames()?;
-        with_live_tables(|tables, root| tables.hide_loaded(root, frames, image))?;
-        let copied = LoadedWindow::pieces(offset, len).try_for_each(|piece| {
-            let run = frames.runs[piece.block].ok_or("reason=loaded_window")?;
-            with_run(run, |block| op(block, piece))
-        });
-        with_live_tables(|tables, root| tables.show_loaded(root, frames, image))?;
-        copied
-    }
-
-    fn write_user(&self, va: u64, src: &[u8]) -> Result<LoadedStop, &'static str> {
-        let image = self.stopped().ok_or(Self::ORDER)?;
-        let Some(offset) = image.user_slice_offset(LOADED, va, src.len(), true) else {
-            return Ok(LoadedStop::MemoryDenied);
-        };
-        if !src.is_empty() {
-            self.copy(&image, (offset, src.len()), |block, piece| {
-                block[piece.within..][..piece.len].copy_from_slice(&src[piece.from..][..piece.len]);
-            })?;
-        }
-        Ok(LoadedStop::MemoryOk(src.len()))
-    }
-}
-
 /// Five dedicated 4 KiB DMA pages for the strictly read-only PCIe NVMe bring-up probe
 /// (ASQ, ACQ, IOSQ1, IOCQ1, and 4 KiB PRP1 buffer).
 static NVME_PAGES: BootCell<[AlignedPage; fos_frame_pci::nvme::NVME_PAGES]> =
@@ -2831,394 +2495,6 @@ fn finish_boot_seed(
     Ok(())
 }
 
-/// A program that waits outside the window (`fos-tak1`): all that
-/// [`LoadedRun`] keeps of the live one, its runs included.
-struct Parked {
-    image: LoadedImage,
-    last: (UserTrap, LoadedStop),
-    thread: crate::vectors::ThreadState,
-    record: LoadedRecord,
-    runs: [Option<u64>; LOADED_BLOCKS],
-}
-
-/// The runs the loaded programs share (`fos-1njuo`): the user run and the
-/// spares.
-const LOADED_POOL: usize = fos_frame_mm::USER_SPARES + 1;
-
-/// Two different runs at once, each as [`with_run`] lends it.
-fn with_runs<R>(
-    one: u64,
-    other: u64,
-    op: impl FnOnce(&mut [u8], &mut [u8]) -> R,
-) -> Result<R, &'static str> {
-    if one == other {
-        return Err("reason=loaded_spare");
-    }
-    with_run(one, |one| with_run(other, |other| op(one, other)))?
-}
-
-impl LoadedRun {
-    /// `frequency` is that of the generic counter, which is the clock. Every
-    /// run starts all zero: a program's blocks take runs from the pool as
-    /// they are, so no run may hold what firmware left in it. A run that
-    /// cannot be scrubbed is no run.
-    fn over(frames: &fos_frame_mm::BootFrames, frequency: u64, boot_file: bool) -> Self {
-        let mut free = [None; LOADED_POOL];
-        let runs = core::iter::once(frames.user_run()).chain(frames.spare_runs());
-        for (slot, run) in free.iter_mut().zip(runs) {
-            *slot = run.filter(|&run| Self::scrub(run).is_ok());
-        }
-        Self {
-            free,
-            clock: BootTimer::clock(frequency, fos_frame_api::Provenance::Native).ok(),
-            tick: crate::vectors::tick_count(frequency),
-            boot_file,
-            timer_hz: frequency,
-            ..Self::default()
-        }
-    }
-
-    /// Enter EL0 with the Linux tick, or untimed for a native program (`fos-3k4gv`).
-    fn enter_for_a_tick(
-        &mut self,
-        image: &LoadedImage,
-        plan: EntryPlan,
-        regs: [u64; 31],
-    ) -> Result<UserTrap, &'static str> {
-        if !image.is_linux() {
-            return Ok(finish_el0_tick(enter_el0(plan, regs, &mut self.thread)));
-        }
-        let before = self.now()?;
-        set_tick(Some(self.tick));
-        let trap = finish_el0_tick(enter_el0(plan, regs, &mut self.thread));
-        set_tick(None);
-        self.user_ns = fos_frame_api::time::loaded_user_ns(self.user_ns, before, self.now()?)?;
-        Ok(trap)
-    }
-
-    /// Go on after a tick exactly where it found the program.
-    fn after_tick(&mut self) -> Result<LoadedStop, &'static str> {
-        let image = self.image.ok_or(Self::ORDER)?;
-        let Some((trap, LoadedStop::Tick)) = self.last else {
-            return Err(Self::ORDER);
-        };
-        let (plan, regs) =
-            crate::vectors::loaded_after_tick(&image, &trap).ok_or("reason=loaded_resume")?;
-        let stop = self.enter(&image, plan, regs)?;
-        self.finish(LoadedStep::AfterTick, stop)
-    }
-
-    fn now(&mut self) -> Result<u64, &'static str> {
-        let clock = self.clock.as_mut().ok_or("reason=no_clock")?;
-        let count = smp::Machine::count(&mut Secondaries { entry: 0 });
-        let time = clock.sample(0, count);
-        Ok(time.map_err(TimeError::loaded_clock_reason)?.ns)
-    }
-
-    fn step_window(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
-        match step {
-            LoadedStep::Fork { slot, stack } => self.fork(slot, stack),
-            LoadedStep::Share { slot } => self.share(slot),
-            LoadedStep::Swap { slot } => self.swap(slot),
-            LoadedStep::Replace { slot } => self.replace(slot),
-            LoadedStep::Discard { slot } => self.discard(slot),
-            LoadedStep::Reap => self.reap(),
-            LoadedStep::Clock { until } => LoadedStop::wait_until(until, || self.now()),
-            LoadedStep::CpuClock => Ok(LoadedStop::CpuClock {
-                now: self.now()?,
-                user: self.user_ns,
-            }),
-            LoadedStep::Context(to) => self.context(to),
-            LoadedStep::Remap(image) => self.remap(image),
-            LoadedStep::Release(blocks) => self.release_blocks(blocks),
-            LoadedStep::ResumeAt(at) => self.resume_at(at),
-            LoadedStep::AfterTick => self.after_tick(),
-            _ => self.step_kept(step),
-        }
-    }
-
-    /// The first program ends, after every other.
-    fn leave(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
-        if self.parked.iter().any(Option::is_some) {
-            return Err(Self::ORDER);
-        }
-        let stop = self.retire_last()?;
-        self.finish(step, stop)
-    }
-
-    /// The empty slot `slot`.
-    fn empty_slot(&self, slot: usize) -> Result<(), &'static str> {
-        match self.parked.get(slot) {
-            Some(None) => Ok(()),
-            _ => Err(Self::ORDER),
-        }
-    }
-
-    fn fork(&mut self, slot: usize, stack: u64) -> Result<LoadedStop, &'static str> {
-        let image = self.image.ok_or(Self::ORDER)?;
-        let (mut trap, stop) = self.last.ok_or(Self::ORDER)?;
-        let record = self.record.forked().ok_or(Self::ORDER)?;
-        let LoadedStop::LinuxSyscall { .. } = stop else {
-            return Err(Self::ORDER);
-        };
-        self.empty_slot(slot)?;
-        if stack != 0 {
-            let room = stack.checked_sub(16);
-            let room = room.and_then(|at| image.user_slice_offset(LOADED, at, 16, true));
-            if !stack.is_multiple_of(16) || room.is_none() {
-                return Ok(LoadedStop::MemoryDenied);
-            }
-            trap.sp = stack;
-        }
-        let Some(runs) = self.copy_out([None; LOADED_BLOCKS])? else {
-            return Ok(LoadedStop::MemoryDenied);
-        };
-        self.parked[slot] = Some(Parked {
-            image,
-            last: (trap, stop),
-            thread: self.thread,
-            record,
-            runs,
-        });
-        Ok(LoadedStop::MemoryOk(0))
-    }
-
-    /// Copy the live program's window into `into`, a waiting program's runs:
-    /// each block onto its own run, from the pool where it has none, and the
-    /// runs of blocks the live one has not back to the pool. `None`, with
-    /// nothing changed, if the pool is short.
-    fn copy_out(
-        &mut self,
-        into: [Option<u64>; LOADED_BLOCKS],
-    ) -> Result<Option<[Option<u64>; LOADED_BLOCKS]>, &'static str> {
-        self.copy_out_impl(into)
-        // Delegated below `set_tick` so ledgered unsafe line numbers stay fixed.
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-    }
-
-    /// Whether the pool has a run for each block of `blocks` that `runs`
-    /// lacks.
-    fn can_back(&self, blocks: u16, runs: &[Option<u64>; LOADED_BLOCKS]) -> bool {
-        let need = (0..LOADED_BLOCKS).filter(|&block| blocks & 1 << block != 0);
-        let short = need.filter(|&block| runs[block].is_none()).count();
-        short <= self.in_reach()
-    }
-
-    /// Run `op` while no program is mapped, not even the live one, which
-    /// keeps its runs. Frame touches no run otherwise ([`with_run`]).
-    fn apart<R>(
-        &mut self,
-        op: impl FnOnce(&mut Self) -> Result<R, &'static str>,
-    ) -> Result<R, &'static str> {
-        let frames = self.frames()?;
-        let Some(image) = self.image else {
-            return op(self);
-        };
-        with_live_tables(|tables, root| tables.hide_loaded(root, frames, &image))?;
-        let done = op(self);
-        if self.runs != frames.runs {
-            return Err("reason=loaded_window");
-        }
-        with_live_tables(|tables, root| tables.show_loaded(root, frames, &image))?;
-        done
-    }
-
-    /// A run from the pool, checked all zero; `None` if the pool is empty.
-    /// Nothing may be mapped.
-    fn take(&mut self) -> Result<Option<u64>, &'static str> {
-        let Some(run) = self.next_run()? else {
-            return Ok(None);
-        };
-        let zero = with_run(run, |block| all_zero(block))?;
-        zero.then_some(Some(run)).ok_or("reason=loaded_dirty")
-    }
-
-    /// Scrub `run` back into the pool. Nothing may be mapped.
-    fn give(&mut self, run: u64) -> Result<(), &'static str> {
-        Self::scrub(run)?;
-        let slot = self.free.iter_mut().find(|slot| slot.is_none());
-        *slot.ok_or("reason=loaded_spare")? = Some(run);
-        Ok(())
-    }
-
-    /// Scrub every run of `runs` back into the pool.
-    fn give_all(&mut self, runs: [Option<u64>; LOADED_BLOCKS]) -> Result<(), &'static str> {
-        runs.into_iter()
-            .flatten()
-            .try_for_each(|run| self.give(run))
-    }
-
-    /// Give the window's runs back to the pool. Nothing may be mapped.
-    fn release(&mut self) -> Result<(), &'static str> {
-        let runs = core::mem::take(&mut self.runs);
-        self.give_all(runs)
-    }
-
-    /// The run behind the window's `block`, from the pool if it has none.
-    /// Nothing may be mapped.
-    fn back(&mut self, block: usize) -> Result<u64, &'static str> {
-        let slot = self.runs.get(block).ok_or("reason=loaded_window")?;
-        if let Some(run) = *slot {
-            return Ok(run);
-        }
-        let run = self.take()?.ok_or("reason=loaded_spare")?;
-        self.runs[block] = Some(run);
-        Ok(run)
-    }
-
-    /// Write `src` at `offset` of the window, each piece on its block's run.
-    /// Nothing may be mapped.
-    fn put(&mut self, offset: usize, src: &[u8]) -> Result<(), &'static str> {
-        for piece in LoadedWindow::pieces(offset, src.len()) {
-            let run = self.back(piece.block)?;
-            with_run(run, |block| {
-                block[piece.within..][..piece.len].copy_from_slice(&src[piece.from..][..piece.len]);
-            })?;
-        }
-        Ok(())
-    }
-
-    /// Check the staged image block by block before anything is mapped: no
-    /// byte where it names no page, and a run for each block it names, from
-    /// the pool where nothing was staged. A block it names nothing in goes
-    /// back to the pool.
-    fn accept(
-        &mut self,
-        image: &LoadedImage,
-        staged_window: LoadedWindow,
-    ) -> Result<(), &'static str> {
-        self.accept_impl(image, staged_window)
-        // Delegated below `set_tick` so ledgered unsafe line numbers stay fixed.
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-        //
-    }
-
-    fn share(&mut self, slot: usize) -> Result<LoadedStop, &'static str> {
-        let image = self.image.ok_or(Self::ORDER)?;
-        let lender = self.parked.get(slot).ok_or(Self::ORDER)?.as_ref();
-        let lender = lender.filter(|lender| lender.image.becomes(&image));
-        let runs = lender.ok_or(Self::ORDER)?.runs;
-        let Some(runs) = self.copy_out(runs)? else {
-            return Ok(LoadedStop::MemoryDenied);
-        };
-        if let Some(lender) = &mut self.parked[slot] {
-            lender.image = image;
-            lender.runs = runs;
-        }
-        Ok(LoadedStop::MemoryOk(0))
-    }
-
-    /// The live program and the one in `slot` change places, each with its
-    /// runs (`fos-1njuo`): only tables are written. An empty window holds no
-    /// run: a staged image that never started goes back to the pool.
-    fn swap(&mut self, slot: usize) -> Result<LoadedStop, &'static str> {
-        let incoming = self.parked.get_mut(slot).ok_or(Self::ORDER)?.take();
-        let frames = self.frames()?;
-        let leaving = match (self.image.take(), self.last.take()) {
-            (Some(image), Some(last)) => {
-                self.retire_tables(frames, &image)?;
-                let (thread, record) = (self.thread, self.record);
-                Some(Parked {
-                    image,
-                    last,
-                    thread,
-                    record,
-                    runs: core::mem::take(&mut self.runs),
-                })
-            }
-            (None, None) => None,
-            _ => return Err(Self::ORDER),
-        };
-        if leaving.is_none() && incoming.is_none() {
-            return Err(Self::ORDER);
-        }
-        self.staged = None;
-        self.release()?;
-        self.parked[slot] = leaving;
-        self.thread = crate::vectors::ThreadState::FRESH;
-        self.record = LoadedRecord::beside(self.parked.iter().any(Option::is_some));
-        if let Some(program) = incoming {
-            // A fork or a share wrote these runs' code as data.
-            self.runs = program.runs;
-            let frames = self.frames()?;
-            sync_staged_code(&frames, &program.image);
-            with_live_tables(|tables, root| tables.install_loaded(root, frames, &program.image))?;
-            self.image = Some(program.image);
-            self.last = Some(program.last);
-            self.thread = program.thread;
-            self.record = program.record;
-        }
-        Ok(LoadedStop::MemoryOk(0))
-    }
-
-    fn replace(&mut self, slot: usize) -> Result<LoadedStop, &'static str> {
-        if self.image.is_some() || self.staged.is_none() {
-            return Err(Self::ORDER);
-        }
-        let old = self.parked.get_mut(slot).ok_or(Self::ORDER)?.take();
-        let old = old.ok_or(Self::ORDER)?;
-        self.record = old.record.replaced().ok_or(Self::ORDER)?;
-        self.give_all(old.runs)?;
-        Ok(LoadedStop::MemoryOk(0))
-    }
-
-    fn discard(&mut self, slot: usize) -> Result<LoadedStop, &'static str> {
-        let old = self.parked.get_mut(slot).ok_or(Self::ORDER)?.take();
-        let old = old.filter(|old| old.record.child).ok_or(Self::ORDER)?;
-        self.apart(|this| this.give_all(old.runs))?;
-        Ok(LoadedStop::MemoryOk(0))
-    }
-
-    fn scrub(run: u64) -> Result<LoadedStop, &'static str> {
-        with_run(run, |window| {
-            window.fill(0);
-            all_zero(window)
-                .then_some(LoadedStop::MemoryOk(0))
-                .ok_or("reason=loaded_scrub")
-        })?
-    }
-
-    fn reap(&mut self) -> Result<LoadedStop, &'static str> {
-        if !self.record.child {
-            return Err(Self::ORDER);
-        }
-        self.record = LoadedRecord::beside(self.parked.iter().any(Option::is_some));
-        self.retire()
-    }
-}
-
 /// Have the EL1 physical timer interrupt EL0 in `ticks` of the counter, or turn
 /// it off. Its line is a level: off, it asks for nothing. It goes off before the
 /// count is written, so a zero count never meets an old enable and pulses it.
@@ -3234,254 +2510,16 @@ fn set_tick(ticks: Option<u64>) {
     }
 }
 
-impl LoadedRun {
-    fn remap(&mut self, to: &LoadedImage) -> Result<LoadedStop, &'static str> {
-        let image = self.image.take().ok_or(Self::ORDER)?;
-        let Some((_, LoadedStop::LinuxSyscall { .. })) = &self.last else {
-            self.image = Some(image);
-            return Err(Self::ORDER);
-        };
-        // A block the new layout names takes a run while nothing is mapped,
-        // and keeps it until the program ends (`fos-1njuo`). It holds no code.
-        let blocks = to.blocks(LOADED);
-        if !image.becomes(to) || !LOADED.holds(to) || !self.can_back(blocks, &self.runs) {
-            self.image = Some(image);
-            return Ok(LoadedStop::MemoryDenied);
-        }
-        let frames = self.frames()?;
-        if let Err(e) = self.retire_tables(frames, &image) {
-            self.image = Some(image);
-            return Err(e);
-        }
-        let remapped = (0..LOADED_BLOCKS)
-            .filter(|&block| blocks & 1 << block != 0)
-            .try_for_each(|block| self.back(block).map(|_| ()))
-            .and_then(|()| {
-                let frames = self.frames()?;
-                with_live_tables(|tables, root| tables.install_loaded(root, frames, to))
-            });
-        if let Err(e) = remapped {
-            self.last = None;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "the first error, returned below, ends the boot"
-            )]
-            let _ = self.release();
-            return Err(e);
-        }
-        self.image = Some(*to);
-        Ok(LoadedStop::MemoryOk(0))
-    }
-
-    fn stage_impl(&mut self, va: u64, src: &[u8]) -> Result<LoadedStop, &'static str> {
-        if self.image.is_some() || !self.record.startable() {
-            return Err(Self::ORDER);
-        }
-        let window = LOADED.at(va);
-        if self.staged.is_some_and(|w| w != window) {
-            return Err("reason=loaded_layout");
-        }
-        let offset = window.offset(va, src.len()).ok_or("reason=loaded_layout")?;
-        self.put(offset, src)?;
-        self.staged = Some(window);
-        Ok(LoadedStop::MemoryOk(src.len()))
-    }
-
-    fn accept_impl(
-        &mut self,
-        image: &LoadedImage,
-        staged_window: LoadedWindow,
-    ) -> Result<(), &'static str> {
-        if LOADED.at(image.entry) != staged_window {
-            return Err("reason=loaded_layout");
-        }
-        let blocks = image.blocks(LOADED);
-        for block in 0..LOADED_BLOCKS {
-            if let Some(run) = self.runs[block] {
-                with_run(run, |staged| LOADED.accepts_block(image, block, staged))?
-                    .map_err(|_| "reason=loaded_layout")?;
-            }
-            if blocks & 1 << block != 0 {
-                self.back(block)?;
-            } else if let Some(run) = self.runs[block].take() {
-                self.give(run)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn retire_bootstrap_user(&mut self) -> Result<(), &'static str> {
-        if self.bootstrap_retired {
-            return Ok(());
-        }
-        let image = user_image(self.boot_file);
-        with_live_tables(|tables, root| {
-            if tables.maps_user_image(root, image) {
-                tables.retire_user_image(root, image)
-            } else {
-                Ok(())
-            }
-        })?;
-        self.bootstrap_retired = true;
-        Ok(())
-    }
-
-    /// Two-phase ARMv8 break-before-make retirement: unlink and broadcast TLBI
-    /// before zeroing the program's tables.
-    fn retire_tables(&self, frames: LoadedFrames, image: &LoadedImage) -> Result<(), &'static str> {
-        with_live_tables(|tables, root| tables.hide_loaded(root, frames, image))?;
-        with_live_tables(|tables, root| tables.clear_loaded_tables(root, frames))
-    }
-
-    fn copy_out_impl(
-        &mut self,
-        mut into: [Option<u64>; LOADED_BLOCKS],
-    ) -> Result<Option<[Option<u64>; LOADED_BLOCKS]>, &'static str> {
-        let live = self.runs;
-        let held = live.iter().enumerate().fold(0, |blocks, (block, run)| {
-            blocks | u16::from(run.is_some()) << block
-        });
-        if !self.can_back(held, &into) {
-            return Ok(None);
-        }
-        let orig = into;
-        self.apart(|this| {
-            for block in 0..LOADED_BLOCKS {
-                if let Some(from) = live[block] {
-                    let to = match into[block] {
-                        Some(to) => to,
-                        None => match this.take() {
-                            Ok(Some(to)) => to,
-                            res => {
-                                for b in 0..block {
-                                    if orig[b].is_none()
-                                        && let Some(new_run) = into[b].take()
-                                    {
-                                        #[expect(
-                                            clippy::let_underscore_must_use,
-                                            reason = "the first error, returned below, ends the boot"
-                                        )]
-                                        let _ = this.give(new_run);
-                                    }
-                                }
-                                return Err(res.err().unwrap_or("reason=loaded_spare"));
-                            }
-                        },
-                    };
-                    into[block] = Some(to);
-                    if let Err(e) = with_runs(from, to, |from, to| to.copy_from_slice(from)) {
-                        for b in 0..=block {
-                            if orig[b].is_none()
-                                && let Some(new_run) = into[b].take()
-                            {
-                                #[expect(
-                                    clippy::let_underscore_must_use,
-                                    reason = "the first error, returned below, ends the boot"
-                                )]
-                                let _ = this.give(new_run);
-                            }
-                        }
-                        return Err(e);
-                    }
-                }
-            }
-            for block in 0..LOADED_BLOCKS {
-                if live[block].is_none()
-                    && let Some(to) = into[block].take()
-                {
-                    this.give(to)?;
-                }
-            }
-            Ok(Some(into))
-        })
-    }
-
-    /// The registers of the live Linux program, which stopped at a call or a
-    /// tick.
-    fn context(
-        &self,
-        to: &mut fos_frame_api::trap::LoadedContext,
-    ) -> Result<LoadedStop, &'static str> {
-        let Some((trap, LoadedStop::LinuxSyscall { .. } | LoadedStop::Tick)) = &self.last else {
-            return Err(Self::ORDER);
-        };
-        *to = crate::vectors::loaded_context(trap, &self.thread);
-        Ok(LoadedStop::MemoryOk(0))
-    }
-
-    fn resume_at(
-        &mut self,
-        at: &fos_frame_api::trap::LoadedContext,
-    ) -> Result<LoadedStop, &'static str> {
-        let image = self.image.ok_or(Self::ORDER)?;
-        let Some((
-            _,
-            LoadedStop::Tick
-            | LoadedStop::LinuxSyscall {
-                exit_status: None, ..
-            },
-        )) = self.last
-        else {
-            return Err(Self::ORDER);
-        };
-        let Some((plan, regs)) = crate::vectors::loaded_resume_at(&image, at, &mut self.thread)
-        else {
-            return Ok(LoadedStop::MemoryDenied);
-        };
-        let stop = self.enter(&image, plan, regs)?;
-        self.finish(LoadedStep::ResumeAt(at), stop)
-    }
-
-    fn release_blocks(&mut self, blocks: u16) -> Result<LoadedStop, &'static str> {
-        let image = self.image.ok_or(Self::ORDER)?;
-        let Some((_, LoadedStop::LinuxSyscall { .. })) = &self.last else {
-            return Err(Self::ORDER);
-        };
-        if blocks >> LOADED_BLOCKS != 0 || (blocks & image.blocks(LOADED)) != 0 {
-            return Err(Self::ORDER);
-        }
-        let has_any = (0..LOADED_BLOCKS)
-            .any(|block| (blocks & (1 << block)) != 0 && self.runs[block].is_some());
-        if !has_any {
-            return Ok(LoadedStop::MemoryOk(0));
-        }
-        let frames = self.frames()?;
-        with_live_tables(|tables, root| tables.hide_loaded(root, frames, &image))?;
-        let mut released = Ok(());
-        for block in 0..LOADED_BLOCKS {
-            if (blocks & (1 << block)) != 0
-                && let Some(run) = self.runs[block].take()
-                && let Err(e) = self.give(run)
-            {
-                released = Err(e);
-                break;
-            }
-        }
-        if let Err(e) = released {
-            self.last = None;
-            self.image = None;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "the first error, returned below, ends the boot"
-            )]
-            let _ = self.release();
-            return Err(e);
-        }
-        let frames = self.frames()?;
-        with_live_tables(|tables, root| tables.show_loaded(root, frames, &image))?;
-        Ok(LoadedStop::MemoryOk(0))
-    }
-}
-
-/// Acknowledge any GIC interrupt that ended an EL0 turn (`fos_el0_irq`):
-/// read IAR, verify the generic timer PPI was genuinely pending before
-/// disabling it, and write EOIR + `dsb sy; isb` via `acknowledge_irq`.
-/// Clears `TICK_SYNDROME` if the IRQ was spurious or not the armed timer.
+/// Take the interrupt that ended an entry of EL0 (`fos_el0_irq`) from the
+/// controller and give it back finished (`acknowledge_irq`). It is the timer's,
+/// on time or late ([`BootTimer::ends_turn`]). Nobody expects another one here,
+/// so that clears `TICK_SYNDROME`.
 fn finish_el0_tick(mut trap: UserTrap) -> UserTrap {
     if trap.syndrome != crate::vectors::TICK_SYNDROME {
         return trap;
     }
-    if !acknowledge_irq().1.is_some_and(BootTimer::pending) {
+    let (number, _) = acknowledge_irq();
+    if !BootTimer::ends_turn(number, TIMER_PPI_ACTIVE.load(Ordering::Acquire)) {
         trap.syndrome = 0;
     }
     trap
@@ -3925,112 +2963,6 @@ pub fn ap_join_and_frame_work(slot: u64, generation: u64) -> Option<usize> {
     )
     .ok()?;
     Some(ap_joined_work(slot as usize))
-}
-
-/// The image of the last program file that was staged and found right, as it
-/// was before it ran (`fos-atbv8`): its window, and its runs, which no program
-/// has. The pool takes them back when it has no other.
-type KeptImage = (LoadedWindow, [Option<u64>; LOADED_BLOCKS]);
-
-impl LoadedRun {
-    fn step_kept(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
-        match step {
-            LoadedStep::Keep => self.keep(),
-            LoadedStep::Kept => self.stage_kept(),
-            LoadedStep::Machine(to) => {
-                *to = self.machine();
-                Ok(LoadedStop::MemoryOk(0))
-            }
-            _ => Err(Self::ORDER),
-        }
-    }
-
-    /// What programs may know of the machine (`fos-9xdjs.2`).
-    #[inline(never)]
-    fn machine(&self) -> Machine {
-        let generation = AP_GENERATION.load(Ordering::Relaxed);
-        let joined = AP_REPORTS.iter().filter(|report| {
-            let word = report.load(Ordering::Acquire);
-            fos_frame_api::smp::slot::id(word, generation).is_some()
-        });
-        let online = 1 + joined.count() as u16;
-        let count = |runs: &[Option<u64>]| runs.iter().flatten().count() as u16;
-        let parked = self.parked.iter().flatten();
-        let held: u16 = parked.map(|parked| count(&parked.runs)).sum();
-        let spare = self.kept.map_or(0, |kept| count(&kept.1));
-        let free = count(&self.free);
-        let ids = probe_arm_ids();
-        Machine {
-            listed: self.listed.max(online),
-            online,
-            runs: free + spare + held + count(&self.runs),
-            spare,
-            processor: Processor::Arm(ArmProcessor {
-                midr: ids.midr_el1,
-                isar0: ids.id_aa64isar0_el1,
-                pfr0: ids.id_aa64pfr0_el1,
-                timer_hz: self.timer_hz,
-            }),
-        }
-    }
-
-    fn keep(&mut self) -> Result<LoadedStop, &'static str> {
-        let Some(window) = self.staged.filter(|_| self.image.is_none()) else {
-            return Err(Self::ORDER);
-        };
-        self.forget()?;
-        let copy = self.copy_out([None; LOADED_BLOCKS])?;
-        self.kept = copy.map(|runs| (window, runs));
-        Ok(match self.kept {
-            Some(_) => LoadedStop::MemoryOk(0),
-            None => LoadedStop::MemoryDenied,
-        })
-    }
-
-    /// The window gets the kept runs themselves, and a copy of them is kept.
-    /// Without room for the copy nothing is kept any more.
-    fn stage_kept(&mut self) -> Result<LoadedStop, &'static str> {
-        let staged = self.staged.is_some() || self.runs.iter().any(Option::is_some);
-        if staged || self.image.is_some() || !self.record.startable() {
-            return Err(Self::ORDER);
-        }
-        let Some((window, runs)) = self.kept.take() else {
-            return Ok(LoadedStop::MemoryDenied);
-        };
-        self.runs = runs;
-        self.staged = Some(window);
-        let copy = self.copy_out([None; LOADED_BLOCKS])?;
-        self.kept = copy.map(|runs| (window, runs));
-        Ok(LoadedStop::MemoryOk(0))
-    }
-
-    /// Give the kept image's runs back to the pool. Nothing may be mapped.
-    fn forget(&mut self) -> Result<(), &'static str> {
-        let kept = self.kept.take();
-        kept.map_or(Ok(()), |(_, runs)| self.give_all(runs))
-    }
-
-    /// The next free run, one of the kept image's if there is no other.
-    /// Nothing may be mapped.
-    fn next_run(&mut self) -> Result<Option<u64>, &'static str> {
-        if self.free.iter().all(Option::is_none) {
-            self.forget()?;
-        }
-        Ok(self.free.iter_mut().find_map(Option::take))
-    }
-
-    /// How many runs [`Self::next_run`] can still give.
-    fn in_reach(&self) -> usize {
-        let kept = self.kept.iter().flat_map(|(_, runs)| runs.iter().flatten());
-        self.free.iter().flatten().count() + kept.count()
-    }
-
-    /// End the first program, and what was kept for the next start with it.
-    fn retire_last(&mut self) -> Result<LoadedStop, &'static str> {
-        let stop = self.retire()?;
-        self.forget()?;
-        Ok(stop)
-    }
 }
 
 use crate::vectors::{KeyReport, PointerKeys, TaskState};
@@ -4798,7 +3730,7 @@ fn finish(cfg: &HandoffConfig<'_>, psci_hvc: bool, frequency_hz: u64, ready: boo
     psci_system_off();
 }
 
-impl LoadedRun {
+impl spaces::LoadedCpu {
     fn write_calls(&self, attempt: &str) -> Result<(), &'static str> {
         if self.record.linux {
             let mut line = MarkerBuf::new();
@@ -4808,82 +3740,12 @@ impl LoadedRun {
         }
         Ok(())
     }
-
-    /// Plan slot ownership before touching any program. The window operations
-    /// can refuse a request, in which case their old ownership stays intact.
-    fn step_parked(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
-        let (mut slots, mut record) = (self.slots, self.record);
-        let last = self.last.map(|(_, stop)| stop);
-        let retired = slots.change(fos_frame_api::trap::Isa::Aarch64, &mut record, last, &step)?;
-        let result = match step {
-            LoadedStep::Thread { slot, stack, tls } => self.start_thread(slot, stack, tls)?,
-            LoadedStep::SwitchThread { slot, ending } => {
-                let saved = self
-                    .parked
-                    .get_mut(slot)
-                    .and_then(Option::as_mut)
-                    .ok_or(Self::ORDER)?;
-                let last = self.last.as_mut().ok_or(Self::ORDER)?;
-                core::mem::swap(last, &mut saved.last);
-                core::mem::swap(&mut self.thread, &mut saved.thread);
-                if ending {
-                    self.parked[slot] = None;
-                }
-                self.record = record;
-                LoadedStop::MemoryOk(0)
-            }
-            LoadedStep::EndThreads => LoadedStop::MemoryOk(0),
-            other => self.step_window(other)?,
-        };
-        if result != LoadedStop::MemoryDenied {
-            self.slots = slots;
-            if retired != 0 {
-                for (at, saved) in self.parked.iter_mut().enumerate() {
-                    if retired & (1 << at) != 0 {
-                        *saved = None;
-                    }
-                }
-            }
-        }
-        Ok(result)
-    }
-
-    /// Only the register file travels between siblings. Remaps, staging
-    /// and the exit record always use the group's current image.
-    fn start_thread(
-        &mut self,
-        slot: usize,
-        stack: u64,
-        tls: Option<u64>,
-    ) -> Result<LoadedStop, &'static str> {
-        self.empty_slot(slot)?;
-        let image = self.image.ok_or(Self::ORDER)?;
-        let (mut trap, stop) = self.last.ok_or(Self::ORDER)?;
-        let room = stack
-            .checked_sub(16)
-            .and_then(|at| image.user_slice_offset(LOADED, at, 16, true));
-        if !stack.is_multiple_of(16) || room.is_none() {
-            return Ok(LoadedStop::MemoryDenied);
-        }
-        let mut thread = self.thread;
-        if let Some(addr) = tls {
-            thread.set_thread_pointer(addr);
-        }
-        trap.sp = stack;
-        self.parked[slot] = Some(Parked {
-            image,
-            last: (trap, stop),
-            thread,
-            record: LoadedRecord::default(),
-            runs: [None; LOADED_BLOCKS],
-        });
-        Ok(LoadedStop::MemoryOk(0))
-    }
 }
 
 mod component;
 /// The way into a program and out of it.
 mod entry;
-/// Kernel threads. They are here because they use this module's registers.
+/// Address spaces of programs, and the way into one.
 pub mod spaces;
+/// Kernel threads. They are here because they use this module's registers.
 pub mod threads;

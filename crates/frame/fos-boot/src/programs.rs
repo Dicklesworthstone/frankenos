@@ -218,6 +218,15 @@ impl<R: Runner> Hardware for Faulty<R> {
     }
 }
 
+/// What Frame saw, as the core asks for it.
+pub(crate) const fn access_of(access: space::Access) -> Access {
+    match access {
+        space::Access::Read => Access::Read,
+        space::Access::Write => Access::Write,
+        space::Access::Execute => Access::Execute,
+    }
+}
+
 /// How a program ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
@@ -443,6 +452,11 @@ impl<R: Runner> Play<R> {
 
     pub fn runner(&self) -> &R {
         &self.core.hardware().runner
+    }
+
+    /// Everybody is back and all spaces are gone. What the programs ran on is for others now.
+    pub fn into_runner(self) -> R {
+        self.core.into_hardware().runner
     }
 
     /// All that worker `me` has to do ([`Platform::work`]).
@@ -778,11 +792,7 @@ impl<R: Runner, P: Platform> Actor<'_, R, P> {
 
     /// Whether the program has its page now, or else has to ask again. `Err` is its end.
     fn fault(&self, space: SpaceKey, address: u64, access: space::Access) -> Result<bool, End> {
-        let access = match access {
-            space::Access::Read => Access::Read,
-            space::Access::Write => Access::Write,
-            space::Access::Execute => Access::Execute,
-        };
+        let access = access_of(access);
         let core = &self.play.core;
         match self.insist(|at, alloc| core.fault(at, space, address, access, alloc)) {
             Ok(Resolved::Mapped { .. }) => Ok(true),
@@ -1209,14 +1219,14 @@ pub mod guest {
 
     /// Run the programs of `plan` on every CPU that is there, fill the heap once, and print what
     /// came of it. The programs are a run of threads of their own. When this returns, all pages of
-    /// `pool` and all memory of the heap are free again.
+    /// `pool` and all memory of the heap are free again, and Frame's address spaces are for others.
     #[inline(never)]
     pub fn run(
         attempt: &str,
         plan: Plan,
         pool: &BootFrames,
         heap: Heap,
-    ) -> Result<(), &'static str> {
+    ) -> Result<frame::Programs, &'static str> {
         let mut line = MarkerBuf::<1024>::sized();
         let begun = write!(
             line,
@@ -1245,24 +1255,22 @@ pub mod guest {
             let report = play.report(online.count_ones() as usize);
             let told = play.tell(&report, &mut line);
             // What it still has on the heap would keep whole blocks out of the pool.
-            drop(play);
+            let programs = play.into_runner().0;
             let spare = (heap.spare)();
             let runs = fill_heap()?;
             (heap.trim)();
             let missing = before.saturating_sub(pool.available());
             told.and_then(|()| write!(line, " missing={missing} spare={spare} runs={runs}"))
                 .map_err(|_| "line")?;
-            Ok(report.passed() && missing == 0)
+            Ok((report.passed() && missing == 0).then_some(programs))
         });
-        let ended = match ran {
-            Ok(true) => line.write_str(" ok\n"),
-            Ok(false) => line.write_str(" fail\n"),
+        let ended = match &ran {
+            Ok(Some(_)) => line.write_str(" ok\n"),
+            Ok(None) => line.write_str(" fail\n"),
             Err(reason) => writeln!(line, "reason={reason} fail"),
         };
         print(line.as_str());
-        if ended.is_err() || ran != Ok(true) {
-            return Err("reason=programs");
-        }
-        Ok(())
+        let programs = ran.ok().flatten().filter(|_| ended.is_ok());
+        programs.ok_or("reason=programs")
     }
 }

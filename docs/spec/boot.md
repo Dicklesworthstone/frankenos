@@ -216,14 +216,14 @@ the program's window. Compare the digest after the last block and before the
 start, so bytes that were not hashed never run. Nothing keeps a whole copy
 of the file.
 
-A Linux program can start its own file again. For that Frame keeps the image
-that was staged and found right, without the stack (`LoadedStep::Keep`,
-`fos-atbv8`). The next start of the same file with the same digest copies it
-into the window (`Kept`) and reads no block of the file but the first. Nucleus
-forgets the image as soon as anything writes to one of the file's blocks, and
-for good once the disk has failed. Then the file is read and hashed as before.
-Frame gives the image up when the program ends, or when a program needs
-memory and the pool has no other run.
+A Linux program can start its own file again. For that the kernel keeps the
+image that was staged and found right, without the stack, in an address space
+where nothing runs (`LoadedStep::Keep`, `fos-atbv8`). The next start of the
+same file with the same digest gets a fork of that space (`Kept`) and reads no
+block of the file but the first. Nucleus forgets the image as soon as anything
+writes to one of the file's blocks, and for good once the disk has failed. Then
+the file is read and hashed as before. The kept image goes when the program
+ends, or when a program needs memory and there is no other.
 
 Each refusal ends at ready:
 - `reason=loaded_file`: the file is missing or a read fails;

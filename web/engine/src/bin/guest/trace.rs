@@ -1,5 +1,5 @@
 //! What the machine did, one JSON object to a line on standard error, for the page to draw.
-use crate::cpu::{EXEC, Memory, READ, WRITE};
+use fos_frame_api::trap::{LoadedImage, PageAccess};
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -55,19 +55,16 @@ pub fn call(id: u32, (nr, args): (u64, [u64; 6]), result: Option<u64>) {
 
 /// The program broke a rule of its memory: which instruction, which address, and what the kernel
 /// lets it do there.
-pub fn fault(id: u32, pc: u64, memory: &Memory, va: Option<u64>) {
-    let access = |va: u64| {
-        let page = va.wrapping_sub(memory.base) / 4096;
-        let a = memory.access.get(page as usize).copied().unwrap_or(0);
-        let mark = |bit, c| if a & bit != 0 { c } else { '-' };
-        [mark(READ, 'r'), mark(WRITE, 'w'), mark(EXEC, 'x')]
-            .iter()
-            .collect::<String>()
-    };
+pub fn fault(id: u32, pc: u64, image: &LoadedImage, va: Option<u64>) {
     let at = va.unwrap_or(pc);
+    let access = match image.access(at) {
+        None => "---",
+        Some(PageAccess::Read) => "r--",
+        Some(PageAccess::ReadWrite) => "rw-",
+        Some(PageAccess::ReadExecute) => "r-x",
+    };
     line(format_args!(
-        r#"{{"on":"fault","id":{id},"pc":{pc},"at":{at},"access":"{}","undefined":{}}}"#,
-        access(at),
+        r#"{{"on":"fault","id":{id},"pc":{pc},"at":{at},"access":"{access}","undefined":{}}}"#,
         va.is_none()
     ));
 }

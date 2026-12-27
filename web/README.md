@@ -15,7 +15,7 @@ These outputs are kept in the repository because building them needs more than B
 
 | Output | What it is | Redraw it |
 |---|---|---|
-| `engine/fos-guest.wasm` | The boot image's kernel (`fos_boot::nucleus`) with the computer of `engine/src/bin/guest/` under it: an Arm64 interpreter for user programs, a disk and a network card | `bun run engine <commit>`, then `bun run test`, after changing the kernel or the computer. A build worker makes it from exactly that commit. Without one it takes the files as they are, unfinished changes of others included |
+| `engine/fos-guest.wasm` | The boot image's kernel (`fos_boot::nucleus`) with the computer of `engine/src/bin/guest/` under it: an Arm64 interpreter for user programs, memory with page tables, a disk and a network card | `bun run engine <commit>`, then `bun run test`, after changing the kernel or the computer. A build worker makes it from exactly that commit. Without one it takes the files as they are, unfinished changes of others included |
 | `engine/fos-web.wasm` | The region, Warden, label, Witness and Nerve crates in one module | The same |
 | `engine/disks/` | A GPT and ext4 disk for each program, with the program's SHA-256 and place on it | `engine/programs.sh`, which builds SQLite, Lua, the console and the attacks' Lua as static Arm64 programs with zig and rustup |
 | `media/art/` | The chapters' objects, and the still that stands in for the opening until its scene loads | `bun run art [name…]` after changing `src/scene/` |

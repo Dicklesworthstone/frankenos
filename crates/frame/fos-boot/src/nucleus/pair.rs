@@ -42,8 +42,8 @@ const UNCERTAIN: &[u8] = b"ERR:UNCERTAIN";
 /// entries and no subregion, and two must fit in Nucleus's heap at once.
 const PAIR_GRANT: Budget = {
     let mut grant = LOADED_GRANT;
-    grant.memory_guarantee = LOADED_MEMORY / 3;
-    grant.memory_limit = LOADED_MEMORY / 3;
+    grant.memory_guarantee = LOADED_MEMORY / 3 + SPACE_UNITS;
+    grant.memory_limit = LOADED_MEMORY / 3 + SPACE_UNITS;
     grant
 };
 const PAIR: &str = "reason=loaded_pair";
@@ -156,10 +156,12 @@ impl Native {
         regions: &Regions,
         evidence: &mut EvidenceRuntime,
         stopped: bool,
+        end: LoadedEnd<'_, '_>,
         budget: &mut AllocBudget,
     ) -> Result<(u64, u64), &'static str> {
-        let most = (self.calls, LOADED_ENTRIES + MAX_LOADED_ESCROW);
-        self.loaded.retire(regions, evidence, most, stopped, budget)
+        let most = (self.calls, LOADED_ENTRIES + MAX_LOADED_ESCROW + 1);
+        self.loaded
+            .retire(regions, evidence, most, stopped, end, budget)
     }
 }
 
@@ -263,6 +265,7 @@ pub(super) fn run_pair<I: LoadedIo>(
     image.initial_handle = encode_handle(client_ep).map_err(|_| PAIR)?;
     composed.stage(enter, None::<&mut I>, budget)?;
     drop(composed);
+    loaded.own_space(regions, enter, budget)?;
     let mut client = Native {
         loaded,
         gateway: image.gateway,
@@ -355,7 +358,8 @@ pub(super) fn run_pair<I: LoadedIo>(
             if !client.loaded.runs(sched, &next) {
                 return Err(SCHED);
             }
-            ended[generation] = Some(old.native.close(regions, evidence, true, budget)?);
+            let end = LoadedEnd::new(enter, true);
+            ended[generation] = Some(old.native.close(regions, evidence, true, end, budget)?);
             supervisor.closed(sched, stopped.handles.number, budget)?;
             let slot = supervisor.init.service_slot(LOADED_SERVICE).ok_or(PAIR)?;
             route.closed(&slot).map_err(|_| PAIR)?;
@@ -416,6 +420,7 @@ pub(super) fn run_pair<I: LoadedIo>(
                     current.native.gateway = image.gateway;
                     composed.stage(enter, None::<&mut I>, budget)?;
                     drop(composed);
+                    current.native.loaded.own_space(regions, enter, budget)?;
                     let first = enter(LoadedStep::Start(&image))?;
                     current.started = true;
                     first
@@ -603,13 +608,16 @@ pub(super) fn run_pair<I: LoadedIo>(
     {
         return Err(SCHED);
     }
-    ended[generation] = Some(last.native.close(regions, evidence, false, budget)?);
+    // The client's region is the last one, and its end takes the rest along.
+    let end = LoadedEnd::new(enter, true);
+    ended[generation] = Some(last.native.close(regions, evidence, false, end, budget)?);
     supervisor.closed(sched, service.handles.number, budget)?;
     let slot = supervisor.init.service_slot(LOADED_SERVICE).ok_or(PAIR)?;
     route.closed(&slot).map_err(|_| PAIR)?;
     print_route(&mut route, route_sink)?;
     teardown_loaded_ipc(regions, &mut ipc_box)?;
-    let spent = client.close(regions, evidence, false, budget)?;
+    let end = LoadedEnd::new(enter, false);
+    let spent = client.close(regions, evidence, false, end, budget)?;
     if route.open_requests() != 0 {
         return Err(PAIR);
     }
@@ -861,7 +869,7 @@ fn admit(
         args,
     } = stop
     else {
-        return Err("reason=loaded_refused");
+        return Err(loaded_end(stop));
     };
     let gateway = program.gateway;
     if instruction != gateway + 16 * u64::from(id) {
@@ -916,7 +924,7 @@ fn admit(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{SimLoadedIo, WINDOW, fixed_stop, three_segment_elf};
+    use super::super::tests::{Names, SimLoadedIo, WINDOW, fixed_stop, three_segment_elf};
     use super::*;
     use core::cell::RefCell;
     use fos_frame_api::trap::LOADED_BLOCKS;
@@ -991,6 +999,7 @@ mod tests {
     /// The protocol of the assembled client and service in `main.rs`, one
     /// call at a time.
     struct Program {
+        space: u64,
         defect: Defect,
         service: bool,
         image: LoadedImage,
@@ -1126,6 +1135,8 @@ mod tests {
         live: Option<Program>,
         parked: Option<Program>,
         staged: Option<Vec<u8>>,
+        names: Names,
+        unloads: usize,
         steps: Vec<&'static str>,
         heard: Vec<Vec<u8>>,
         unanswered: usize,
@@ -1140,12 +1151,27 @@ mod tests {
 
         fn step(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
             Ok(match step {
+                LoadedStep::Plan(_) if self.live.is_none() => {
+                    self.staged = None;
+                    LoadedStop::MemoryOk(0)
+                }
                 LoadedStep::Stage { va, src } => {
                     let size = LOADED_BLOCKS * LoadedWindow::BLOCK_BYTES;
                     let ram = self.staged.get_or_insert_with(|| std::vec![0; size]);
                     let at = WINDOW.at(va).offset(va, src.len()).ok_or(ORDER)?;
                     ram[at..at + src.len()].copy_from_slice(src);
                     LoadedStop::MemoryOk(src.len())
+                }
+                LoadedStep::Space { slot: None } if self.staged.is_some() => self.names.plan(),
+                // Programs of either side go on beside it, each in a space of its own.
+                LoadedStep::EndSpace(name) => {
+                    let mut programs = [&self.live, &self.parked].into_iter().flatten();
+                    assert!(programs.all(|program| program.space != name));
+                    self.names.end(name)
+                }
+                LoadedStep::Unload if self.live.is_none() && self.parked.is_none() => {
+                    self.unloads += 1;
+                    self.names.unload()
                 }
                 LoadedStep::Start(image) => {
                     let ram = self.staged.take().ok_or(ORDER)?;
@@ -1155,6 +1181,7 @@ mod tests {
                     self.steps.push("start");
                     let service = self.parked.is_some();
                     let program = self.live.insert(Program {
+                        space: self.names.start(),
                         defect: self.defect,
                         service,
                         image: *image,
@@ -1305,10 +1332,13 @@ mod tests {
                 }),
             }),
         );
+        // The two shared the window to the end, so its memory went once.
+        let window = window.into_inner();
+        assert!(result.is_err() || window.unloads == 1);
         Seen {
             result,
             marker,
-            window: window.into_inner(),
+            window,
             console: io.console_writes,
             route: route.into_inner(),
             supervision: supervision.into_inner(),

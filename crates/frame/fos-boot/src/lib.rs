@@ -14,6 +14,7 @@ pub mod esp;
 pub mod kernel;
 pub mod memory_map;
 pub mod nucleus;
+pub mod processes;
 pub mod programs;
 mod release;
 pub mod threads;

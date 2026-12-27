@@ -17,10 +17,9 @@ use fos_frame_x86_64::idt::{
 };
 use fos_frame_x86_64::markers::{format_marker, is_valid_attempt, marker_line, ready_line};
 use fos_frame_x86_64::paging::{
-    EarlyPageTables, PAGE_SIZE_2M, PAGE_SIZE_4K, PTE_ACCESSED, PTE_CACHE_DISABLE, PTE_DIRTY,
-    PTE_GLOBAL, PTE_HUGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE, PTE_WRITE_THROUGH,
-    PageTable, PagingError, USER_DATA_PAGES, is_canonical_48, make_leaf_4k, split_vaddr,
-    validate_leaf_pte,
+    EarlyPageTables, PAGE_SIZE_4K, PTE_ACCESSED, PTE_CACHE_DISABLE, PTE_DIRTY, PTE_GLOBAL,
+    PTE_HUGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE, PTE_WRITE_THROUGH, PageTable,
+    PagingError, USER_DATA_PAGES, is_canonical_48, make_leaf_4k, split_vaddr, validate_leaf_pte,
 };
 use fos_frame_x86_64::smp::{
     self, ApPlan, CpuPlace, Entries, Machine, SmpRefusal, SmpReport, Wait, layout, slot,
@@ -248,6 +247,31 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
         3 << 30,
     ] {
         assert!(!tables.maps_boot_info(root, addr));
+    }
+    // A page of text is one entry, which nobody writes to and only the kernel has.
+    for page in (text_start..text_end).step_by(PAGE_SIZE_4K as usize) {
+        assert!(tables.maps_text(root, page));
+        assert!(!tables.maps_text(root, page + 1));
+        assert!(!tables.maps_text(root + PAGE_SIZE_4K, page));
+        let slot = split_vaddr(page).unwrap().3;
+        for bit in [
+            PTE_PRESENT,
+            PTE_WRITABLE,
+            PTE_USER,
+            PTE_NO_EXECUTE,
+            PTE_GLOBAL,
+            PAGE_SIZE_4K,
+        ] {
+            tables.pts[0].entries[slot] ^= bit;
+            assert!(!tables.maps_text(root, page));
+            tables.pts[0].entries[slot] ^= bit;
+        }
+        tables.pts[0].entries[slot] |= PTE_ACCESSED;
+        assert!(tables.maps_text(root, page));
+        tables.pts[0].entries[slot] ^= PTE_ACCESSED;
+    }
+    for other in [guard_vaddr, rw_vaddr, info, 0x2000_0000, 3 << 30] {
+        assert!(!tables.maps_text(root, other));
     }
     let original = tables.pts[0].entries[idx];
     for bit in [
@@ -672,8 +696,6 @@ fn tables_of(t: &EarlyPageTables) -> Vec<&PageTable> {
     tables.extend(t.pds.iter().chain(&t.pts));
     tables.extend([&t.hi_pdpt, &t.hi_pd, &t.pt_dev, &t.fb_pdpt, &t.fb_pd]);
     tables.extend([&t.probe_pdpt, &t.probe_pd, &t.probe_pt]);
-    tables.extend([&t.program.pml4, &t.program.pdpt, &t.program.pd]);
-    tables.extend(&t.program.pts);
     // After them comes where the leaf tables of the pool are.
     assert_eq!((tables.len() + 1) * 4096, size_of::<EarlyPageTables>());
     tables
@@ -5984,504 +6006,6 @@ fn fos_w4qs_x86_smp_line_reports_counts_missing_and_refusals() {
     }
 }
 
-/// `fos-jotdz`, `fos-xm6wm`, `fos-1njuo`: ring 3 sees a loaded program's
-/// pages on its blocks' own runs, each page with its own access, only while
-/// Frame's writable block over each run is gone; copies and retirement swap
-/// the two views exactly. A block the image names no page in may keep a run,
-/// which ring 3 does not see either.
-#[test]
-fn fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly() {
-    use fos_frame_api::trap::{
-        LOADED_BLOCKS, LOADED_SPANS, LOADED_WINDOW, LoadedFrames, LoadedImage, LoadedSpan,
-        PageAccess, Personality,
-    };
-    use fos_frame_x86_64::paging::LOADED;
-    let root = 0x000f_f000;
-    let user_data = 0x0620_b000;
-    let mut tables = EarlyPageTables::empty();
-    build_with(&mut tables, 0x0622_0000, user_data).unwrap();
-    // Blocks 0, 1 and 7 hold pages; block 3 a run and no page.
-    let mut frames = LoadedFrames::one(0x0800_0000, 0x0620_3000);
-    frames.runs[1] = Some(0x0a00_0000);
-    frames.runs[7] = Some(0x0a40_0000);
-    let mut spare = frames;
-    spare.runs[3] = Some(0x0c00_0000);
-    let at = |page: u64| LOADED.base + page * PAGE_SIZE_4K;
-    let span = |page, pages, access| {
-        Some(LoadedSpan {
-            base: at(page),
-            pages,
-            access,
-        })
-    };
-    let mut spans = [None; LOADED_SPANS];
-    spans[0] = span(0, 1, PageAccess::Read);
-    spans[1] = span(1, 2, PageAccess::ReadExecute);
-    spans[2] = span(3, 700, PageAccess::ReadWrite);
-    let image = LoadedImage {
-        spans,
-        stack: at(4063),
-        stack_pages: 32,
-        gateway: LOADED.gateway,
-        entry: at(1),
-        sp: LOADED.gateway - 0x50,
-        personality: Personality::Native,
-        initial_handle: 0,
-        service_handle: 0,
-    };
-    assert_eq!(LOADED.gateway, at(LOADED_WINDOW as u64));
-    assert_eq!(image.blocks(LOADED), 0b1000_0011);
-    let refused = Err(PagingError::OutOfEarlyIdentityRange);
-    let block = |run: u64| run | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | PTE_NO_EXECUTE;
-    // Each run's identity block in the first two gigabytes.
-    let held = |t: &EarlyPageTables, run: u64| {
-        let gb = (run >> 30) as usize;
-        t.pds[gb].entries[((run >> 21) & 511) as usize]
-    };
-    let pristine = snapshot(&tables);
-    assert!(spare.each().all(|(_, run)| tables.holds_run(root, run)));
-    assert!(!tables.maps_loaded(root, frames, &image));
-    assert_eq!(tables.hide_loaded(root, frames, &image), refused);
-    assert_eq!(tables.retire_loaded(root, frames, &image), refused);
-    assert!(snapshot(&tables) == pristine);
-    // The CPU may have set accessed and dirty bits on Frame's blocks.
-    tables.pds[0].entries[64] |= PTE_ACCESSED | PTE_DIRTY;
-    tables.pds[0].entries[82] |= PTE_ACCESSED;
-    assert_eq!(tables.install_loaded(root, spare, &image), Ok(()));
-    assert!(tables.maps_loaded(root, spare, &image));
-    // The run of a block with no page is hidden all the same.
-    assert_eq!(held(&tables, 0x0c00_0000), 0);
-    let user = PTE_PRESENT | PTE_USER;
-    for block in 0..LOADED_BLOCKS {
-        for (i, &leaf) in tables.program.pts[block].entries.iter().enumerate() {
-            let page = block * 512 + i;
-            let frame = spare.runs[block].map_or(0, |run| run + i as u64 * PAGE_SIZE_4K);
-            let want = match page {
-                0 => frame | user | PTE_NO_EXECUTE,
-                1..=2 => frame | user,
-                3..=702 | 4063..=4094 => frame | user | PTE_WRITABLE | PTE_NO_EXECUTE,
-                4095 => frames.gateway | user,
-                _ => 0,
-            };
-            assert_eq!(leaf, want, "page {page}");
-            assert_eq!(validate_leaf_pte(leaf), Ok(()), "page {page}");
-        }
-    }
-    for (b, &link) in tables.program.pd.entries.iter().enumerate() {
-        assert_eq!(link != 0, [0, 1, 7].contains(&b), "{b}");
-    }
-    // `DEC-25`: no writable view of the frames is left, and Frame's own text
-    // leaf for the gateway did not change.
-    for (_, run) in spare.each() {
-        assert_eq!(held(&tables, run), 0);
-        assert!(!tables.holds_run(root, run));
-    }
-    assert_eq!(
-        tables.pts[0].entries[split_vaddr(frames.gateway).unwrap().3],
-        frames.gateway | PTE_PRESENT
-    );
-    // Every seeded change to a leaf, a link or Frame's block is refused.
-    type Entry = fn(&mut EarlyPageTables) -> &mut u64;
-    let seeds: [(Entry, u64); 24] = [
-        (|t| &mut t.program.pts[0].entries[0], PTE_WRITABLE),
-        (|t| &mut t.program.pts[0].entries[0], PTE_NO_EXECUTE),
-        (|t| &mut t.program.pts[0].entries[1], PTE_WRITABLE),
-        (|t| &mut t.program.pts[0].entries[2], PTE_NO_EXECUTE),
-        (|t| &mut t.program.pts[0].entries[3], PTE_NO_EXECUTE),
-        (|t| &mut t.program.pts[0].entries[511], PTE_USER),
-        (|t| &mut t.program.pts[1].entries[0], PAGE_SIZE_4K),
-        (|t| &mut t.program.pts[1].entries[190], PTE_USER),
-        (|t| &mut t.program.pts[1].entries[191], PTE_PRESENT),
-        (|t| &mut t.program.pts[3].entries[0], PTE_PRESENT),
-        (|t| &mut t.program.pts[7].entries[478], PTE_PRESENT),
-        (|t| &mut t.program.pts[7].entries[510], PTE_GLOBAL),
-        (|t| &mut t.program.pts[7].entries[511], PTE_WRITABLE),
-        (|t| &mut t.program.pts[7].entries[511], PTE_USER),
-        (|t| &mut t.program.pml4.entries[255], PTE_USER),
-        (|t| &mut t.program.pdpt.entries[0], PAGE_SIZE_4K),
-        (|t| &mut t.program.pdpt.entries[1], PTE_PRESENT),
-        (|t| &mut t.program.pd.entries[0], PTE_USER),
-        (|t| &mut t.program.pd.entries[1], PAGE_SIZE_4K),
-        (|t| &mut t.program.pd.entries[3], PTE_PRESENT),
-        (|t| &mut t.program.pd.entries[511], PTE_PRESENT),
-        (|t| &mut t.pds[0].entries[64], 0x0800_0083 | PTE_NO_EXECUTE),
-        (|t| &mut t.pds[0].entries[96], 0x0c00_0083 | PTE_NO_EXECUTE),
-        (|t| &mut t.program.pts[2].entries[0], PTE_PRESENT),
-    ];
-    for (n, (entry, bits)) in seeds.into_iter().enumerate() {
-        *entry(&mut tables) ^= bits;
-        assert!(!tables.maps_loaded(root, spare, &image), "seed {n}");
-        *entry(&mut tables) ^= bits;
-    }
-    let mut elsewhere = spare;
-    elsewhere.runs[1] = Some(0x0a00_0000 + PAGE_SIZE_2M);
-    assert!(!tables.maps_loaded(root, elsewhere, &image));
-    let mut swapped = spare;
-    swapped.runs.swap(0, 1);
-    assert!(!tables.maps_loaded(root, swapped, &image));
-    // The CPU's own bits are not a change.
-    tables.program.pts[0].entries[3] |= PTE_ACCESSED | PTE_DIRTY;
-    tables.program.pd.entries[7] |= PTE_ACCESSED;
-    tables.program.pml4.entries[255] |= PTE_ACCESSED;
-    assert!(tables.maps_loaded(root, spare, &image));
-    // A second install finds the runs gone, and changes nothing.
-    let installed = snapshot(&tables);
-    assert_eq!(tables.install_loaded(root, spare, &image), refused);
-    assert_eq!(tables.show_loaded(root, spare, &image), refused);
-    assert!(snapshot(&tables) == installed);
-    // Around a copy Frame holds the runs and ring 3 nothing, then the reverse.
-    assert_eq!(tables.hide_loaded(root, spare, &image), Ok(()));
-    for (_, run) in spare.each() {
-        assert!(tables.holds_run(root, run));
-        assert_eq!(held(&tables, run), block(run));
-    }
-    assert_eq!(tables.program.pml4.entries[255], 0);
-    assert!(!tables.maps_loaded(root, spare, &image));
-    assert_eq!(tables.hide_loaded(root, spare, &image), refused);
-    assert_eq!(tables.show_loaded(root, spare, &image), Ok(()));
-    assert!(spare.each().all(|(_, run)| held(&tables, run) == 0));
-    assert!(tables.maps_loaded(root, spare, &image));
-    // Retiring leaves the tables as they were built.
-    assert_eq!(tables.retire_loaded(root, spare, &image), Ok(()));
-    assert!(spare.each().all(|(_, run)| tables.holds_run(root, run)));
-    assert!(snapshot(&tables) == pristine);
-
-    // Refused before anything is written: a run that is not one whole block
-    // Frame holds, a block the image names that has none, one run behind
-    // two blocks, a gateway that is not a text page, and an image that does
-    // not fit the window.
-    let mut twice = image;
-    twice.spans[3] = span(702, 1, PageAccess::ReadExecute);
-    let mut beyond = image;
-    beyond.spans[3] = span(LOADED_WINDOW as u64, 1, PageAccess::ReadWrite);
-    let with = |block: usize, run: Option<u64>| {
-        let mut runs = frames.runs;
-        runs[block] = run;
-        runs
-    };
-    for (runs, gateway, bad) in [
-        (
-            with(0, Some(0x0800_0000 + PAGE_SIZE_4K)),
-            frames.gateway,
-            image,
-        ),
-        (with(1, Some(0x0620_0000)), frames.gateway, image),
-        (with(7, Some(0xC000_0000)), frames.gateway, image),
-        (with(1, None), frames.gateway, image),
-        (with(7, None), frames.gateway, image),
-        (with(1, Some(0x0800_0000)), frames.gateway, image),
-        (with(3, Some(0x0a40_0000)), frames.gateway, image),
-        (frames.runs, user_data, image),
-        (frames.runs, 0x0800_0000, image),
-        (frames.runs, frames.gateway, twice),
-        (frames.runs, frames.gateway, beyond),
-        (
-            frames.runs,
-            frames.gateway,
-            LoadedImage {
-                gateway: frames.gateway,
-                ..image
-            },
-        ),
-        (
-            frames.runs,
-            frames.gateway,
-            LoadedImage {
-                stack: LOADED.base - PAGE_SIZE_4K,
-                ..image
-            },
-        ),
-    ] {
-        let bad_frames = LoadedFrames { runs, gateway };
-        assert_eq!(
-            tables.install_loaded(root, bad_frames, &bad),
-            refused,
-            "{bad_frames:?} {bad:?}"
-        );
-        assert!(snapshot(&tables) == pristine, "{bad_frames:?} {bad:?}");
-    }
-    // So is a table or slot something else already uses.
-    for entry in [
-        (|t| &mut t.program.pts[0].entries[400]) as Entry,
-        |t| &mut t.program.pts[5].entries[0],
-        |t| &mut t.program.pd.entries[7],
-        |t| &mut t.program.pdpt.entries[7],
-        |t| &mut t.program.pml4.entries[255],
-        |t| &mut t.program.pml4.entries[1],
-        |t| &mut t.pml4.entries[255],
-    ] {
-        *entry(&mut tables) = PTE_PRESENT;
-        assert_eq!(tables.install_loaded(root, frames, &image), refused);
-        *entry(&mut tables) = 0;
-        assert!(snapshot(&tables) == pristine);
-    }
-    // FOS-INV-11: Personality::Linux never maps the native gateway page for
-    // Ring 3, and links no table for it: one block alone is enough.
-    let mut one = image;
-    one.spans[2] = span(3, 300, PageAccess::ReadWrite);
-    one.stack = at(470);
-    one.sp = at(502) - 0x50;
-    let linux_img = LoadedImage {
-        personality: Personality::Linux,
-        gateway: 0,
-        ..one
-    };
-    let first = LoadedFrames::one(0x0800_0000, frames.gateway);
-    assert_eq!(linux_img.linked_blocks(LOADED), 1);
-    assert_eq!(tables.install_loaded(root, first, &linux_img), Ok(()));
-    assert!(tables.maps_loaded(root, first, &linux_img));
-    assert!(!tables.maps_loaded(root, first, &one));
-    assert_eq!(tables.program.pts[7].entries[511], 0);
-    assert_eq!(tables.program.pd.entries[7], 0);
-    assert_eq!(tables.retire_loaded(root, first, &linux_img), Ok(()));
-    assert!(snapshot(&tables) == pristine);
-    // `fos-2fzdm`: one that runs may have given up its code, the page of its entry too.
-    let mut given_up = linux_img;
-    given_up.spans[1] = span(1, 2, PageAccess::Read);
-    assert!(!LOADED.takes(&given_up));
-    assert_eq!(tables.install_loaded(root, first, &given_up), Ok(()));
-    assert!(tables.maps_loaded(root, first, &given_up));
-    assert!(!tables.maps_loaded(root, first, &linux_img));
-    assert_eq!(tables.retire_loaded(root, first, &given_up), Ok(()));
-    assert!(snapshot(&tables) == pristine);
-}
-
-/// `fos-gmu0o.3.3`: a program has the lower half of a root of its own, so one
-/// that is linked at a fixed address (`fos-2kcsk`) needs nothing of the kernel's
-/// to make room for it. A walk over the tables says what each root reaches.
-#[test]
-fn fos_gmu0o_3_3_a_loaded_program_has_a_root_of_its_own() {
-    use fos_frame_api::trap::{
-        LOADED_SPANS, LoadedFrames, LoadedImage, LoadedSpan, LoadedWindow, PageAccess, Personality,
-    };
-    use fos_frame_x86_64::paging::LOADED;
-    let root = 0x000f_f000;
-    let own = EarlyPageTables::program_root(root);
-    let refused = Err(PagingError::OutOfEarlyIdentityRange);
-    assert_eq!(LoadedWindow::FIXED.base, 0x40_0000);
-    for window in [LOADED, LoadedWindow::FIXED] {
-        let mut tables = Box::new(EarlyPageTables::empty());
-        build_with(&mut tables, 0x0622_0000, 0x0620_b000).unwrap();
-        // The entry part, as Frame links it at the boot.
-        let entry_part = (511 << 39, 0x0630_0000);
-        tables.pml4.entries[511] = entry_part.1 | PTE_PRESENT | PTE_WRITABLE;
-        let native = window == LOADED;
-        let at = |page: u64| window.base + page * PAGE_SIZE_4K;
-        // The frames at the fixed window's own address back a program too.
-        let mut frames = LoadedFrames::one(LoadedWindow::FIXED.base, 0x0620_3000);
-        frames.runs[3] = Some(0x0c00_0000);
-        frames.runs[7] = Some(0x0a00_0000);
-        let span = |page, pages, access| {
-            Some(LoadedSpan {
-                base: at(page),
-                pages,
-                access,
-            })
-        };
-        let mut spans = [None; LOADED_SPANS];
-        spans[0] = span(0, 2, PageAccess::ReadExecute);
-        spans[1] = span(2, 300, PageAccess::ReadWrite);
-        spans[2] = span(302, 1, PageAccess::Read);
-        let image = LoadedImage {
-            spans,
-            stack: at(4063),
-            stack_pages: 32,
-            gateway: if native { window.gateway } else { 0 },
-            entry: at(1),
-            sp: at(4095) - 0x50,
-            personality: if native {
-                Personality::Native
-            } else {
-                Personality::Linux
-            },
-            initial_handle: 0,
-            service_handle: 0,
-        };
-        let page = |page: u64, frame, write, run| Reached {
-            at: at(page),
-            frame,
-            bytes: PAGE_SIZE_4K,
-            user: true,
-            write,
-            run,
-        };
-        let (first, last) = (LoadedWindow::FIXED.base, 0x0a00_0000 - 7 * PAGE_SIZE_2M);
-        let on = |run: u64, n: u64| run + n * PAGE_SIZE_4K;
-        let mut want: Vec<Reached> = (0..2).map(|n| page(n, on(first, n), false, true)).collect();
-        want.extend((2..302).map(|n| page(n, on(first, n), true, false)));
-        want.push(page(302, on(first, 302), false, false));
-        want.extend((4063..4095).map(|n| page(n, on(last, n), true, false)));
-        want.extend(native.then(|| page(4095, frames.gateway, false, true)));
-
-        let pristine = snapshot(&tables);
-        let kernel = walk(&tables, root, root);
-        assert_eq!(kernel.1, [entry_part]);
-        assert_eq!(kernel.0.iter().filter(|leaf| leaf.user).count(), 0);
-        assert_eq!(walk(&tables, root, own), (vec![], vec![]));
-        // What the kernel's root has while the program has its runs: the same
-        // but for them, so it cannot write what the program may execute.
-        let lent = |frame: u64| {
-            frames
-                .each()
-                .any(|(_, run)| (run..run + PAGE_SIZE_2M).contains(&frame))
-        };
-        let mut without = kernel.clone();
-        without.0.retain(|leaf| !lent(leaf.frame));
-        assert_eq!(without.0.len() + 3, kernel.0.len());
-
-        assert_eq!(tables.install_loaded(root, frames, &image), Ok(()));
-        assert_eq!(walk(&tables, root, own), (want.clone(), vec![entry_part]));
-        assert_eq!(walk(&tables, root, root), without);
-        assert!(tables.maps_loaded(root, frames, &image));
-        assert!(!tables.holds_run(root, 0x0e00_0000));
-        // The CPU's own bits are not a change, in either root.
-        tables.pml4.entries[511] |= PTE_ACCESSED;
-        tables.program.pdpt.entries[0] |= PTE_ACCESSED;
-        assert!(tables.maps_loaded(root, frames, &image));
-
-        // Anything more or less in either root is one. The other window is as
-        // empty as each entry that nobody ever needs.
-        type Entry = fn(&mut EarlyPageTables) -> &mut u64;
-        let (slot, _, block, _) = split_vaddr(window.base).unwrap();
-        let other = if native { 0 } else { 255 };
-        type Seed<'a> = (&'a dyn Fn(&mut EarlyPageTables) -> &mut u64, u64);
-        let seeds: [Seed<'_>; 13] = [
-            (&|t| &mut t.program.pml4.entries[slot], PTE_USER),
-            (&|t| &mut t.program.pml4.entries[other], PTE_PRESENT),
-            (&|t| &mut t.program.pml4.entries[256], PTE_PRESENT),
-            (&|t| &mut t.program.pml4.entries[511], PTE_PRESENT),
-            (&|t| &mut t.program.pml4.entries[511], PTE_USER),
-            (&|t| &mut t.program.pml4.entries[511], PAGE_SIZE_4K),
-            (&|t| &mut t.program.pdpt.entries[1], PTE_PRESENT),
-            (&|t| &mut t.program.pd.entries[block + 3], PTE_PRESENT),
-            (&|t| &mut t.program.pd.entries[block + 8], PTE_PRESENT),
-            (&|t| &mut t.pml4.entries[0], PTE_USER),
-            (&|t| &mut t.pml4.entries[255], PTE_PRESENT),
-            (&|t| &mut t.pds[0].entries[2], PTE_PRESENT),
-            (&|t| &mut t.pds[0].entries[80], PTE_PRESENT),
-        ];
-        for (n, (entry, bits)) in seeds.into_iter().enumerate() {
-            *entry(&mut tables) ^= bits;
-            assert!(!tables.maps_loaded(root, frames, &image), "seed {n}");
-            assert_eq!(tables.hide_loaded(root, frames, &image), refused);
-            *entry(&mut tables) ^= bits;
-        }
-
-        // Around a copy the kernel has the runs and the program's root nothing.
-        assert_eq!(tables.hide_loaded(root, frames, &image), Ok(()));
-        assert_eq!(walk(&tables, root, own), (vec![], vec![]));
-        assert_eq!(walk(&tables, root, root), kernel);
-        assert!(!tables.maps_loaded(root, frames, &image));
-        assert_eq!(tables.show_loaded(root, frames, &image), Ok(()));
-        assert_eq!(walk(&tables, root, own), (want, vec![entry_part]));
-        assert_eq!(walk(&tables, root, root), without);
-        assert_eq!(tables.retire_loaded(root, frames, &image), Ok(()));
-        tables.pml4.entries[511] &= !PTE_ACCESSED;
-        assert!(snapshot(&tables) == pristine);
-
-        // An image may not name pages of both windows.
-        let mut both = image;
-        both.spans[3] = Some(LoadedSpan {
-            base: if native {
-                LoadedWindow::FIXED.base
-            } else {
-                LOADED.base
-            },
-            pages: 1,
-            access: PageAccess::Read,
-        });
-        assert_eq!(tables.install_loaded(root, frames, &both), refused);
-        // Nor is there room while the probe has its page, or for the program
-        // while a leaf of another is left.
-        tables
-            .set_probe_page(root, Some((0x0640_0000, false, false, false)))
-            .unwrap();
-        assert_eq!(tables.install_loaded(root, frames, &image), refused);
-        tables.set_probe_page(root, None).unwrap();
-        for entry in [
-            (|t| &mut t.program.pts[2].entries[9]) as Entry,
-            |t| &mut t.program.pd.entries[100],
-            |t| &mut t.program.pml4.entries[7],
-        ] {
-            *entry(&mut tables) = PTE_PRESENT;
-            assert_eq!(tables.install_loaded(root, frames, &image), refused);
-            *entry(&mut tables) = 0;
-        }
-        assert!(snapshot(&tables) == pristine);
-    }
-}
-
-/// `fos-gmu0o.3.3`: a fault at a page that is there and is none of the program's
-/// says that the processor was not on the program's root.
-#[test]
-fn fos_gmu0o_3_3_a_fault_tells_whose_page_it_met() {
-    use fos_frame_api::trap::{LOADED_SPANS, LoadedImage, LoadedSpan, PageAccess, Personality};
-    use fos_frame_x86_64::paging::LOADED;
-    let mut spans = [None; LOADED_SPANS];
-    spans[0] = Some(LoadedSpan {
-        base: LOADED.base,
-        pages: 2,
-        access: PageAccess::ReadExecute,
-    });
-    let native = LoadedImage {
-        spans,
-        stack: LOADED.gateway - 2 * PAGE_SIZE_4K,
-        stack_pages: 1,
-        gateway: LOADED.gateway,
-        entry: LOADED.base,
-        sp: LOADED.gateway - PAGE_SIZE_4K - 0x50,
-        personality: Personality::Native,
-        initial_handle: 0,
-        service_handle: 0,
-    };
-    let linux = LoadedImage {
-        gateway: 0,
-        personality: Personality::Linux,
-        ..native
-    };
-    let fault = |vector, error, far| UserTrap {
-        syndrome: user::fault_syndrome(vector, error),
-        far,
-        ..UserTrap::default()
-    };
-    // The local APIC, the page after the program's last one, and address 0.
-    for foreign in [
-        0xFEE0_0000,
-        LOADED.base + 2 * PAGE_SIZE_4K,
-        0,
-        (1 << 47) - 1,
-    ] {
-        for image in [&native, &linux] {
-            for error in [0b101, 0b111, 0b1_0101] {
-                assert!(user::met_foreign_page(image, &fault(14, error, foreign)));
-                // Nothing is there: the program's own mistake.
-                assert!(!user::met_foreign_page(
-                    image,
-                    &fault(14, error & !1, foreign)
-                ));
-            }
-            // An error code of another exception has other bits.
-            assert!(!user::met_foreign_page(image, &fault(13, 1, foreign)));
-        }
-    }
-    // Its own pages, which it may not write, and the entry part's in the
-    // other half, which every root has.
-    for own in [
-        LOADED.base,
-        LOADED.base + 2 * PAGE_SIZE_4K - 1,
-        native.stack,
-        fos_frame_x86_64::entry::BASE,
-        u64::MAX,
-    ] {
-        for image in [&native, &linux] {
-            assert!(!user::met_foreign_page(image, &fault(14, 0b111, own)));
-        }
-    }
-    let gateway = fault(14, 0b111, LOADED.gateway + 4095);
-    assert!(!user::met_foreign_page(&native, &gateway));
-    assert!(user::met_foreign_page(&linux, &gateway));
-}
-
 /// `fos-lsuqz`: a program starts with the ABI's control words and zero
 /// registers, in the layout `FXRSTOR64` reads, and only a canonical
 /// lower-half address becomes its FS base.
@@ -6533,6 +6057,21 @@ fn fos_9xdjs_2_x86_thread_state_takes_only_user_gs_bases() {
     assert_eq!(state, same);
 }
 
+/// What the next entry of a program with this image loads once `step` has answered `trap`. `None` if a
+/// program cannot go on like that.
+fn goes_on(
+    image: &fos_frame_api::trap::LoadedImage,
+    trap: &UserTrap,
+    step: &fos_frame_api::trap::LoadedStep<'_>,
+) -> Option<(EntryPlan, [u64; 16])> {
+    let mut program = user::LoadedProgram::new(image, user::ThreadState::FRESH).unwrap();
+    program.came_back(trap, image, 0);
+    if program.resume(step) != Ok(true) {
+        return None;
+    }
+    program.entry().map(|(plan, regs, _)| (plan, *regs))
+}
+
 /// `fos-jotdz`: the loaded program enters at its entry with only RDI set,
 /// resumes from a yield with every saved register, and only `SYSCALL` at an
 /// exact call-gateway stub with its own flags is a call.
@@ -6541,8 +6080,8 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
     use fos_frame_api::trap::{
         ABI_QUERY_ID, CHANNEL_CREATE_ID, CHANNEL_RECEIVE_ID, CHANNEL_SEND_ID, HANDLE_CLOSE_ID,
         HANDLE_DUPLICATE_ID, HANDLE_REPLACE_ID, HANDLE_REVOKE_ID, LOADED_SPANS, LoadedImage,
-        LoadedSpan, LoadedStop, PageAccess, Personality, REGION_CLOSE_ID, REGION_OPEN_ID,
-        THREAD_EXIT_ID, THREAD_YIELD_ID,
+        LoadedSpan, LoadedStep, LoadedStop, PageAccess, Personality, REGION_CLOSE_ID,
+        REGION_OPEN_ID, THREAD_EXIT_ID, THREAD_YIELD_ID,
     };
     use user::{R8, R9, R10, R11, RAX, RCX, RDI, RDX, RSI, RSP};
     let base = 0x0620_e000;
@@ -6630,7 +6169,7 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
             args: expected_args,
         }
     );
-    let (plan, regs) = user::loaded_resume(&image, &yielded).unwrap();
+    let (plan, regs) = goes_on(&image, &yielded, &LoadedStep::AfterYield).unwrap();
     assert_eq!(
         plan,
         EntryPlan {
@@ -6647,8 +6186,9 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
     restored[R11] = user::USER_RFLAGS;
     restored[RSP] = image.sp - 8;
     assert_eq!(regs, restored);
-    // loaded_resume_call refuses yield and accepts all 10 non-yield resumable calls.
-    assert_eq!(user::loaded_resume_call(&image, &yielded, 1, 0), None);
+    // A yield has no results, and the other ten calls that return have theirs.
+    let done = LoadedStep::AfterCall((1u64 << 32) | 1, 0);
+    assert_eq!(goes_on(&image, &yielded, &done), None);
     for (id, offset) in [
         (ABI_QUERY_ID, 0u64),
         (HANDLE_CLOSE_ID, 16u64),
@@ -6678,15 +6218,15 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
                 args: expected_args,
             }
         );
-        assert_eq!(user::loaded_resume(&image, &htrap), None);
-        let (hplan, hregs) = user::loaded_resume_call(&image, &htrap, (1u64 << 32) | 1, 0).unwrap();
+        assert_eq!(goes_on(&image, &htrap, &LoadedStep::AfterYield), None);
+        let (hplan, hregs) = goes_on(&image, &htrap, &done).unwrap();
         assert_eq!(hplan.transfer, UserReturnPlan::Sysret);
         assert_eq!(hplan.pc, gateway + offset + 2);
         assert_eq!(hregs[RAX], (1u64 << 32) | 1);
         assert_eq!(hregs[RDX], 0);
         assert_eq!(hregs[RDI], saved[RDI]);
     }
-    // Only a yield resumes via loaded_resume; exit and every other site never resume.
+    // Nothing comes after an exit.
     let exited = UserTrap {
         pc: gateway + 144 + 2,
         value: 5,
@@ -6703,8 +6243,9 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
             args: expected_args,
         }
     );
-    assert_eq!(user::loaded_resume(&image, &exited), None);
-    assert_eq!(user::loaded_resume_call(&image, &exited, 0, 0), None);
+    for step in [&LoadedStep::AfterYield, &done] {
+        assert_eq!(goes_on(&image, &exited, step), None);
+    }
     // An exit needs no stack.
     let lost = UserTrap { sp: 8, ..exited };
     let kernels = UserTrap { sp: !7, ..exited };
@@ -6764,7 +6305,9 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
             refused(trap),
             "{trap:?}"
         );
-        assert_eq!(user::loaded_resume(&image, &trap), None, "{trap:?}");
+        for step in [&LoadedStep::AfterYield, &done] {
+            assert_eq!(goes_on(&image, &trap, step), None, "{trap:?}");
+        }
     }
     // FOS-INV-11 + Linux System V AMD64 syscall trap decoding & resume.
     let linux_img = LoadedImage {
@@ -6794,8 +6337,8 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
             is_yield: false,
         }
     );
-    let stopped = |trap: &UserTrap| user::loaded_stop(&linux_img, trap, root);
-    let (lplan, lret) = user::loaded_resume_linux(&stopped(&ltrap), &ltrap, 12).unwrap();
+    let answered = LoadedStep::AfterLinuxSyscall(12);
+    let (lplan, lret) = goes_on(&linux_img, &ltrap, &answered).unwrap();
     assert_eq!(lplan.transfer, UserReturnPlan::Sysret);
     assert_eq!(lplan.pc, base + 0x1022);
     assert_eq!(lret[RAX], 12);
@@ -6828,7 +6371,7 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
         }
     ));
     for trap in [lexit, bad_site] {
-        assert_eq!(user::loaded_resume_linux(&stopped(&trap), &trap, 0), None);
+        assert_eq!(goes_on(&linux_img, &trap, &answered), None);
     }
 }
 
@@ -6838,7 +6381,8 @@ fn fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact() {
 #[test]
 fn fos_3k4gv_x86_tick_goes_on_where_it_was() {
     use fos_frame_api::trap::{
-        LOADED_SPANS, LoadedContext, LoadedImage, LoadedStop, Personality, TICK_NS,
+        LOADED_SPANS, LoadedContext, LoadedImage, LoadedSpan, LoadedStep, LoadedStop, PageAccess,
+        Personality, TICK_NS,
     };
     use user::{RAX, RSP, ThreadState, USER_RFLAGS};
     let linux = LoadedImage {
@@ -6882,20 +6426,18 @@ fn fos_3k4gv_x86_tick_goes_on_where_it_was() {
     };
     let mut restored = regs;
     restored[RSP] = tick.sp;
-    assert_eq!(
-        user::loaded_after_tick(&linux, &tick),
-        Some((expected, restored))
-    );
+    let on = LoadedStep::AfterTick;
+    assert_eq!(goes_on(&linux, &tick, &on), Some((expected, restored)));
     // TF, IOPL, NT, RF, AC and ID do not come back.
     let odd = UserTrap {
         status: tick.status | 0x100 | 0x3000 | 0x4000 | 0x1_0000 | 0x4_0000 | 0x20_0000,
         ..tick
     };
-    let (plan, _) = user::loaded_after_tick(&linux, &odd).unwrap();
+    let (plan, _) = goes_on(&linux, &odd, &on).unwrap();
     assert_eq!(plan, expected);
     // RSP is only ever used in ring 3, so any value goes back as it is.
     for sp in [0, 3, 0x0000_8000_0000_0000, u64::MAX] {
-        let (plan, regs) = user::loaded_after_tick(&linux, &UserTrap { sp, ..tick }).unwrap();
+        let (plan, regs) = goes_on(&linux, &UserTrap { sp, ..tick }, &on).unwrap();
         assert_eq!((plan.sp, regs[RSP]), (sp, sp));
     }
     // No address of a program's next, a native program, and any other stop.
@@ -6906,41 +6448,430 @@ fn fos_3k4gv_x86_tick_goes_on_where_it_was() {
     for pc in [0x0000_8000_0000_0000, 0xffff_8000_0000_0000] {
         let trap = UserTrap { pc, ..tick };
         assert_eq!(user::loaded_stop(&linux, &trap, 0), refused(trap));
-        assert_eq!(user::loaded_after_tick(&linux, &trap), None);
+        assert_eq!(goes_on(&linux, &trap, &on), None);
     }
     assert_eq!(user::loaded_stop(&native, &tick, 0), refused(tick));
-    assert_eq!(user::loaded_after_tick(&native, &tick), None);
+    assert_eq!(goes_on(&native, &tick, &on), None);
+    let mut code = linux;
+    code.spans[0] = Some(LoadedSpan {
+        base: 0x0620_f000,
+        pages: 1,
+        access: PageAccess::ReadExecute,
+    });
     let call = UserTrap {
         syndrome: user::SYSCALL_SYNDROME,
         status: USER_RFLAGS,
         ..tick
     };
-    assert_eq!(user::loaded_after_tick(&linux, &call), None);
-    let stop = user::loaded_stop(&linux, &tick, 0);
-    assert_eq!(user::loaded_resume_linux(&stop, &tick, 0), None);
+    let answered = LoadedStep::AfterLinuxSyscall(0);
+    assert!(goes_on(&code, &call, &answered).is_some());
+    assert_eq!(goes_on(&code, &call, &on), None);
+    assert_eq!(goes_on(&code, &tick, &answered), None);
 
     // Where a handler returns to, the flags come back by the same rule.
-    let mut thread = ThreadState::FRESH;
-    let mut at = user::loaded_context(&odd, &thread);
+    let mut at = user::loaded_context(&odd, &ThreadState::FRESH);
     assert_eq!(at.flags, odd.status);
-    assert_eq!(
-        user::loaded_resume_at(&linux, &at, &mut thread),
-        Some((expected, restored))
-    );
+    let there = |at: &LoadedContext| goes_on(&linux, &tick, &LoadedStep::ResumeAt(at));
+    assert_eq!(there(&at), Some((expected, restored)));
     at.flags = LoadedContext::ZERO.flags;
-    let (plan, _) = user::loaded_resume_at(&linux, &at, &mut thread).unwrap();
-    assert_eq!(plan.flags, USER_RFLAGS);
+    assert_eq!(there(&at).unwrap().0.flags, USER_RFLAGS);
     at.sp = 0x0000_8000_0000_0000;
-    assert_eq!(user::loaded_resume_at(&linux, &at, &mut thread), None);
+    assert_eq!(there(&at), None);
 
     // A millisecond of QEMU's timer, a slow one's, and no measurement.
     assert_eq!(user::tick_count(62_500, 1_000_000), 625_000);
     assert_eq!(user::tick_count(1_500, 1_000_000), 15_000);
     assert_eq!(user::tick_count(125_000, 2_000_000), 625_000);
+    // What is left of a turn: in proportion, never more than one and never next to nothing.
+    for (tick, time, count) in [
+        (625_000, TICK_NS, 625_000),
+        (625_000, u64::MAX, 625_000),
+        (625_000, TICK_NS / 2, 312_500),
+        (625_000, TICK_NS / 64 - 1, 9_765),
+        (625_000, 0, 9_765),
+        (u32::MAX, TICK_NS, u32::MAX),
+        (1, 0, 1),
+    ] {
+        assert_eq!(user::turn_count(tick, time), count, "{tick} {time}");
+    }
     let unmeasured = (TICK_NS / 16) as u32;
     for (counted, passed) in [(0, 0), (0, 1_000_000), (5, 0), (u32::MAX, 1)] {
         assert_eq!(user::tick_count(counted, passed), unmeasured);
     }
+}
+
+/// `fos-gmu0o.3.3`: a loaded program goes on with all that it had in registers, and only by a step that
+/// answers its stop.
+#[test]
+fn fos_gmu0o_3_3_x86_a_loaded_program_goes_on_as_its_stop_allows() {
+    use fos_frame_api::space::Access;
+    use fos_frame_api::trap::{
+        CHANNEL_SEND_ID, LOADED_SPANS, LoadedContext, LoadedEvent, LoadedImage, LoadedSpan,
+        LoadedStep, LoadedStop, PageAccess, Personality, THREAD_EXIT_ID, THREAD_YIELD_ID,
+    };
+    use user::{LoadedProgram, R11, RAX, RCX, RDX, RSP, ThreadState, USER_RFLAGS};
+    const ORDER: &str = "reason=loaded_order";
+    const NOBODYS: u64 = 0x0000_8000_0000_0000;
+    let (base, gateway, root) = (0x0620_e000, 0x0620_3000, 0x000f_f000);
+    let mut spans = [None; LOADED_SPANS];
+    spans[1] = Some(LoadedSpan {
+        base: base + 0x1000,
+        pages: 1,
+        access: PageAccess::ReadExecute,
+    });
+    let native = LoadedImage {
+        spans,
+        stack: base + 0x8000,
+        stack_pages: 1,
+        gateway,
+        entry: base + 0x1010,
+        sp: base + 0x8FB0,
+        personality: Personality::Native,
+        initial_handle: 1 << 32,
+        service_handle: 0,
+    };
+    let linux = LoadedImage {
+        gateway: 0,
+        personality: Personality::Linux,
+        ..native
+    };
+    let saved: [u64; 16] = core::array::from_fn(|reg| match reg {
+        RSP => 0,
+        RAX => 1,
+        _ => 0x0101_0101_0101_0101 * (reg as u64 + 1),
+    });
+    // CF, ZF and SF. A tick and a page fault also leave DF to the program, and nothing else.
+    let trap = UserTrap {
+        pc: 0,
+        sp: native.sp - 8,
+        status: USER_RFLAGS | 0xC1,
+        syndrome: user::SYSCALL_SYNDROME,
+        far: 0,
+        value: saved[RAX],
+        mask: saved[RDX],
+        regs: saved,
+    };
+    let called = |id: u16| UserTrap {
+        pc: gateway + 16 * u64::from(id) + 2,
+        ..trap
+    };
+    let asked = |nr: u64| {
+        let mut trap = UserTrap {
+            pc: base + 0x1102,
+            ..trap
+        };
+        trap.regs[RAX] = nr;
+        trap
+    };
+    let anywhere = |syndrome: u64, far: u64| UserTrap {
+        pc: base + 0x1234,
+        status: USER_RFLAGS | 0x4C1 | 0x4_0100,
+        syndrome,
+        far,
+        ..trap
+    };
+    let tick = anywhere(user::TICK_SYNDROME, 0);
+    let context = LoadedContext {
+        pc: base + 0x1400,
+        sp: base + 0x8800,
+        flags: USER_RFLAGS | 0x40,
+        regs: core::array::from_fn(|reg| if reg < 16 { 0x77 + reg as u64 } else { 0 }),
+        fp: core::array::from_fn(|at| {
+            if (160..176).contains(&at) {
+                at as u8
+            } else {
+                0
+            }
+        }),
+    };
+    // What the next entry loads after each of the steps that let a program go on.
+    let returned = |trap: &UserTrap, value: u64, status: Option<u64>| {
+        let mut regs = trap.regs;
+        (regs[RAX], regs[RCX], regs[R11]) = (value, trap.pc, USER_RFLAGS);
+        (regs[RDX], regs[RSP]) = (status.unwrap_or(regs[RDX]), trap.sp);
+        let plan = EntryPlan {
+            transfer: UserReturnPlan::Sysret,
+            pc: trap.pc,
+            sp: trap.sp,
+            value,
+            flags: USER_RFLAGS,
+        };
+        (plan, regs)
+    };
+    let there = |trap: &UserTrap| {
+        let mut regs = trap.regs;
+        regs[RSP] = trap.sp;
+        let plan = EntryPlan {
+            transfer: UserReturnPlan::CheckedIretqWithFixup,
+            pc: trap.pc,
+            sp: trap.sp,
+            value: regs[RAX],
+            flags: USER_RFLAGS | 0x4C1,
+        };
+        (plan, regs)
+    };
+    let mut handler = there(&UserTrap {
+        pc: context.pc,
+        sp: context.sp,
+        regs: *context.regs.first_chunk().unwrap(),
+        ..trap
+    });
+    handler.0.flags = context.flags;
+    let steps = || {
+        [
+            LoadedStep::AfterYield,
+            LoadedStep::AfterCall(21, 22),
+            LoadedStep::AfterLinuxSyscall(23),
+            LoadedStep::AfterTick,
+            LoadedStep::ResumeAt(&context),
+            LoadedStep::Reap,
+            LoadedStep::Retire,
+            LoadedStep::Kill,
+        ]
+    };
+    let after = |step: usize, trap: &UserTrap| match step {
+        0 => returned(trap, 0, None),
+        1 => returned(trap, 21, Some(22)),
+        2 => returned(trap, 23, None),
+        3 => there(trap),
+        _ => handler,
+    };
+
+    for (image, trap, allowed) in [
+        (&native, called(THREAD_YIELD_ID), &[0][..]),
+        (&native, called(CHANNEL_SEND_ID), &[1]),
+        (&native, called(THREAD_EXIT_ID), &[]),
+        (&linux, asked(1), &[2, 4]),
+        (&linux, asked(231), &[]),
+        (&linux, tick, &[3, 4]),
+        (&linux, anywhere(user::fault_syndrome(6, 0), 0), &[]),
+        (
+            &linux,
+            UserTrap {
+                sp: NOBODYS,
+                ..asked(1)
+            },
+            &[],
+        ),
+    ] {
+        let mut program = LoadedProgram::new(image, ThreadState::FRESH).unwrap();
+        let (plan, regs) = user::loaded_start(image).unwrap();
+        let (first, loaded, thread) = program.entry().unwrap();
+        assert_eq!((first, *loaded, *thread), (plan, regs, ThreadState::FRESH));
+        assert_eq!((program.stop(), program.found_entry()), (None, false));
+        assert_eq!(program.refuse(), Err(ORDER));
+        assert_eq!(program.context(), Err(ORDER));
+        for step in steps() {
+            assert_eq!(program.resume(&step), Err(ORDER), "{step:?} before it ran");
+        }
+
+        let stop = user::loaded_stop(image, &trap, root);
+        assert_eq!(
+            program.came_back(&trap, image, root),
+            LoadedEvent::Stop(stop)
+        );
+        for (number, step) in steps().iter().enumerate() {
+            let what = format!("{step:?} after {stop:?}");
+            let mut program = program.clone();
+            assert!(program.entry().is_none(), "{what}");
+            assert_eq!(program.stop(), Some(stop), "{what}");
+            if !allowed.contains(&number) {
+                assert_eq!(program.resume(step), Err(ORDER), "{what}");
+                assert_eq!(program.stop(), Some(stop), "{what}");
+                assert!(program.entry().is_none(), "{what}");
+                continue;
+            }
+            assert_eq!(program.resume(step), Ok(true), "{what}");
+            assert_eq!(program.stop(), None, "{what}");
+            let (plan, regs, thread) = program.entry().unwrap();
+            assert_eq!((plan, *regs), after(number, &trap), "{what}");
+            let fp = user::loaded_context(&trap, thread).fp;
+            let expected = if number == 4 {
+                // What the processor says of its MXCSR stays, whatever the program writes there.
+                let mut fp = context.fp;
+                fp[28..32].copy_from_slice(&0xFFBF_u32.to_le_bytes());
+                fp
+            } else {
+                user::loaded_context(&trap, &ThreadState::FRESH).fp
+            };
+            assert!(fp == expected, "{what}");
+            // One stop, one answer.
+            assert_eq!(program.resume(step), Err(ORDER), "{what}");
+        }
+        let seen = matches!(stop, LoadedStop::LinuxSyscall { .. } | LoadedStop::Tick);
+        let registers = user::loaded_context(&trap, &ThreadState::FRESH);
+        let expected = if seen { Ok(registers) } else { Err(ORDER) };
+        assert_eq!(program.context(), expected, "{stop:?}");
+        let at_call = matches!(stop, LoadedStop::LinuxSyscall { .. });
+        for (address, taken) in [(0x0700_0000, true), (NOBODYS, false)] {
+            let expected = if at_call { Ok(taken) } else { Err(ORDER) };
+            assert_eq!(program.set_thread_pointer(address), expected, "{stop:?}");
+            assert_eq!(program.set_gs_base(address + 8), expected, "{stop:?}");
+        }
+        assert_eq!(
+            program.set_stack(base),
+            if at_call { Ok(true) } else { Err(ORDER) }
+        );
+    }
+
+    // Registers that no program can have change nothing, and the call is still to be answered.
+    let mut program = LoadedProgram::new(&linux, ThreadState::FRESH).unwrap();
+    program.came_back(&asked(1), &linux, root);
+    for bad in [
+        LoadedContext {
+            pc: NOBODYS,
+            ..context
+        },
+        LoadedContext {
+            sp: NOBODYS,
+            ..context
+        },
+    ] {
+        assert_eq!(program.resume(&LoadedStep::ResumeAt(&bad)), Ok(false));
+    }
+    // A copy of the program goes on beside it, on a stack of its own and with what was set before.
+    assert_eq!(program.set_thread_pointer(0x0700_0000), Ok(true));
+    assert_eq!(program.set_gs_base(0x0700_1000), Ok(true));
+    let mut child = program.clone();
+    for (sp, taken) in [
+        (base + 0x8404, false),
+        (NOBODYS, false),
+        (base + 0x8408, true),
+    ] {
+        assert_eq!(child.set_stack(sp), Ok(taken), "{sp:x}");
+    }
+    assert_eq!(child.resume(&LoadedStep::AfterLinuxSyscall(0)), Ok(true));
+    assert_eq!(program.resume(&LoadedStep::AfterLinuxSyscall(7)), Ok(true));
+    let elsewhere = UserTrap {
+        sp: base + 0x8408,
+        ..asked(1)
+    };
+    for (program, expected) in [
+        (&mut child, returned(&elsewhere, 0, None)),
+        (&mut program, returned(&asked(1), 7, None)),
+    ] {
+        let (plan, regs, thread) = program.entry().unwrap();
+        assert_eq!((plan, *regs), expected);
+        assert_eq!(
+            (thread.fs_base(), thread.gs_base()),
+            (0x0700_0000, 0x0700_1000)
+        );
+        assert_eq!(
+            user::loaded_context(&trap, thread).fp,
+            registers_of_a_new_one()
+        );
+    }
+
+    // After a page fault it goes on at the same instruction, whatever the image says about the page.
+    for (error, access, found) in [
+        (0b0_0100, Access::Read, false),
+        (0b0_0101, Access::Read, true),
+        (0b0_0110, Access::Write, false),
+        (0b0_0111, Access::Write, true),
+        (0b1_0100, Access::Execute, false),
+        (0b1_0101, Access::Execute, true),
+    ] {
+        for (image, address) in [(&native, base + 0x1008), (&linux, 8), (&linux, !7)] {
+            let fault = anywhere(user::fault_syndrome(14, error), address);
+            let mut program = LoadedProgram::new(image, ThreadState::FRESH).unwrap();
+            let event = LoadedEvent::Fault { address, access };
+            assert_eq!(program.came_back(&fault, image, root), event);
+            assert_eq!(program.stop(), None);
+            assert_eq!(program.found_entry(), found && address < NOBODYS);
+            let (plan, regs, _) = program.entry().unwrap();
+            assert_eq!((plan, *regs), there(&fault));
+            for step in steps() {
+                assert_eq!(
+                    program.resume(&step),
+                    Err(ORDER),
+                    "{step:?} after a page fault"
+                );
+            }
+            // Either it has the page and comes back for something else, or that was its end.
+            let mut other = program.clone();
+            other.came_back(&tick, &linux, root);
+            assert_eq!(
+                (other.stop(), other.refuse()),
+                (Some(LoadedStop::Tick), Err(ORDER))
+            );
+            let refused = LoadedStop::Refused {
+                pc: fault.pc,
+                syndrome: fault.syndrome,
+            };
+            // Without a page for it the program ends as well, but not by its own fault.
+            let mut starved = program.clone();
+            assert_eq!(starved.starve(), Ok(LoadedStop::NoMemory));
+            assert_eq!(
+                (starved.stop(), starved.starve(), starved.refuse()),
+                (Some(LoadedStop::NoMemory), Err(ORDER), Err(ORDER))
+            );
+            for step in steps() {
+                assert_eq!(starved.resume(&step), Err(ORDER), "{step:?} without a page");
+            }
+            assert!(starved.entry().is_none());
+            // With its page, but at the end of its turn, it waits like after any other tick.
+            let mut late = program.clone();
+            assert_eq!(late.end_turn(), Ok(LoadedStop::Tick));
+            assert_eq!(
+                (late.stop(), late.end_turn(), late.refuse()),
+                (Some(LoadedStop::Tick), Err(ORDER), Err(ORDER))
+            );
+            assert!(late.entry().is_none());
+            assert_eq!(late.context().unwrap().pc, fault.pc);
+            assert_eq!(late.resume(&LoadedStep::AfterTick), Ok(true));
+            let (plan, regs, _) = late.entry().unwrap();
+            assert_eq!((plan, *regs), there(&fault));
+            assert_eq!(program.refuse(), Ok(refused));
+            assert_eq!(
+                (program.stop(), program.refuse()),
+                (Some(refused), Err(ORDER))
+            );
+            assert!(program.entry().is_none() && !program.found_entry());
+        }
+    }
+    // An interrupt is nothing that the program did. One without turns goes on where it was.
+    let mut program = LoadedProgram::new(&native, ThreadState::FRESH).unwrap();
+    assert_eq!(
+        program.came_back(&tick, &native, root),
+        LoadedEvent::Interrupted
+    );
+    assert_eq!(
+        (program.stop(), program.refuse(), program.end_turn()),
+        (None, Err(ORDER), Err(ORDER))
+    );
+    let (plan, regs, _) = program.entry().unwrap();
+    assert_eq!((plan, *regs), there(&tick));
+    // Neither a bit that no page explains nor an instruction that no program can have.
+    let reserved = anywhere(user::fault_syndrome(14, 0b0_1101), base);
+    let beyond = UserTrap {
+        pc: NOBODYS,
+        ..anywhere(user::fault_syndrome(14, 0b1_0100), NOBODYS)
+    };
+    for fault in [reserved, beyond] {
+        let mut program = LoadedProgram::new(&linux, ThreadState::FRESH).unwrap();
+        let refused = LoadedStop::Refused {
+            pc: fault.pc,
+            syndrome: fault.syndrome,
+        };
+        let event = program.came_back(&fault, &linux, root);
+        assert_eq!(event, LoadedEvent::Stop(refused));
+        assert_eq!(program.refuse(), Err(ORDER));
+    }
+    assert!(
+        LoadedProgram::new(
+            &LoadedImage {
+                sp: NOBODYS,
+                ..linux
+            },
+            ThreadState::FRESH
+        )
+        .is_none()
+    );
+}
+
+/// The floating-point registers of a program that has not run.
+fn registers_of_a_new_one() -> [u8; fos_frame_api::trap::LoadedContext::FP] {
+    user::loaded_context(&UserTrap::default(), &user::ThreadState::FRESH).fp
 }
 
 /// What a processor lets ring 3 do through three links and a leaf: where it leads, and whether the
@@ -7769,8 +7700,7 @@ fn fos_zyju8_the_page_of_the_probe_is_the_only_leaf_of_its_tables() {
     ];
     let (slot, pdpt, pd, pt) = split_vaddr(LOADED.base).unwrap();
     assert_eq!((pdpt, pd, pt), (0, 0, 0));
-    let (frame, run) = (0x0640_0000, 0x0800_0000);
-    assert!(tables.holds_run(root, run));
+    let frame = 0x0640_0000;
     // One after the other, as x86 allows. Only the page of the two tasks has
     // the user bit, and nobody can write that.
     for (leaf, want) in [
@@ -7799,8 +7729,6 @@ fn fos_zyju8_the_page_of_the_probe_is_the_only_leaf_of_its_tables() {
             ],
             links
         );
-        // No program can be mapped meanwhile.
-        assert!(!tables.holds_run(root, run));
         // The CPU's own bits do not make the page somebody else's.
         tables.pml4.entries[slot] |= PTE_ACCESSED;
         tables.probe_pdpt.entries[0] |= PTE_ACCESSED;
@@ -7811,7 +7739,6 @@ fn fos_zyju8_the_page_of_the_probe_is_the_only_leaf_of_its_tables() {
         tables.set_probe_page(root, None).unwrap();
         assert!(snapshot(&tables) == empty);
     }
-    assert!(tables.holds_run(root, run));
 
     for (leaf, want) in [
         (
@@ -7836,7 +7763,7 @@ fn fos_zyju8_the_page_of_the_probe_is_the_only_leaf_of_its_tables() {
     }
 
     // Anything else in the window's tables is refused, and kept.
-    let others: [fn(&mut EarlyPageTables) -> &mut u64; 8] = [
+    let others: [fn(&mut EarlyPageTables) -> &mut u64; 7] = [
         |t| &mut t.pml4.entries[255],
         |t| &mut t.probe_pdpt.entries[0],
         |t| &mut t.probe_pdpt.entries[1],
@@ -7844,8 +7771,6 @@ fn fos_zyju8_the_page_of_the_probe_is_the_only_leaf_of_its_tables() {
         |t| &mut t.probe_pt.entries[0],
         |t| &mut t.probe_pt.entries[1],
         |t| &mut t.probe_pt.entries[511],
-        // A program is mapped.
-        |t| &mut t.program.pml4.entries[255],
     ];
     for (i, other) in others.into_iter().enumerate() {
         let (mut used, _) = early_tables();

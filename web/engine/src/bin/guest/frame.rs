@@ -1,454 +1,348 @@
-//! What Frame does for the kernel on real hardware, done here by an interpreter: it holds each
-//! program's memory and registers, runs the one in the window until it stops, and says why.
+//! The computer that the kernel's loader runs programs on. Its processor is an interpreter: it runs
+//! the live program behind the page tables of its address space until it stops, and says why, as the
+//! hardware does.
 //!
-//! The kernel decides everything else. It asks for each of these steps the same way it asks Frame
-//! on a real machine, and this module refuses what Frame refuses.
-use crate::cpu::{BLOCK, Cpu, EXEC, Memory, PAGE, READ, Trap, WRITE};
+//! The kernel decides everything else. Its own loader and address spaces are under it here
+//! ([`fos_boot::processes`]), the same as on a real machine.
+use crate::cpu::{Cpu, Trap};
+use crate::memory::{Memory, PAGE, Port, Ram};
 use crate::trace;
-use fos_frame_api::trap::{
-    Isa, LOADED_BLOCKS, LOADED_SPARES, LoadedContext, LoadedImage, LoadedStep, LoadedStop,
-    LoadedWindow, Machine, PageAccess, linux_exit_status, linux_is_yield,
+use fos_boot::processes::{Entry, Processes, Ran, Runner};
+use fos_frame_aarch64::vectors::{
+    EC_DATA_ABORT_LOWER_EL, EC_INSTRUCTION_ABORT_LOWER_EL, LoadedArm, SVC_SYNDROME, TICK_SYNDROME,
+    ThreadState, UserTrap,
 };
+use fos_frame_api::space::{Access, Space, Spaces};
+use fos_frame_api::trap::{
+    LOADED_SPARES, LoadedImage, LoadedStep, LoadedStop, LoadedWindow, Machine, TICK_NS,
+};
+use fos_frame_sync::{AllocBudget, AtomicIrqMask, NoopYield, YieldHook};
+use std::rc::Rc;
 use std::time::Instant;
 
-/// Where a program that names no address of its own would run. These are all linked at
+/// Where a program runs that names no address of its own. These are all linked at
 /// [`LoadedWindow::FIXED`], where Linux programs usually are.
-pub const WINDOW: LoadedWindow = LoadedWindow {
-    base: 0x4020_0000,
-    gateway: 0x4010_0000,
-};
-/// Instructions in one turn. The kernel sees the end of a turn as a timer tick.
-const TURN: u64 = 2_000_000;
-/// The page tables of the one window, which every program runs in when its turn comes.
-const ROOT: u64 = 0x4300_0000;
-const ORDER: &str = "reason=loaded_order";
+pub use fos_frame_aarch64::mmu::LOADED as WINDOW;
 
+/// Instructions in a whole turn. The kernel sees the end of a turn as a timer tick.
+const TURN: u64 = 2_000_000;
+/// More address spaces than the loader has programs.
+const SPACES: usize = 64;
+
+struct Host {
+    ram: Rc<Ram>,
+    mask: AtomicIrqMask,
+    began: Instant,
+    /// How far sleeps have moved the clock on.
+    skipped: u64,
+    /// Instructions since the machine was switched on.
+    ran: u64,
+    /// The address that the last program came back for.
+    fault: u64,
+}
+
+impl Runner for Host {
+    type Isa = LoadedArm;
+    type Hardware = Spaces<Port, Vec<Space>>;
+    type Mask = AtomicIrqMask;
+    const WINDOW: LoadedWindow = WINDOW;
+    /// There is none, so a native program does not start here.
+    const GATEWAY: u64 = 0;
+
+    fn cpu(&self) -> usize {
+        0
+    }
+
+    fn mask(&self) -> &AtomicIrqMask {
+        &self.mask
+    }
+
+    fn hook(&self) -> &dyn YieldHook {
+        &NoopYield
+    }
+
+    /// This processor signs no pointers, so nobody needs keys of its own.
+    fn thread(&mut self) -> Result<ThreadState, &'static str> {
+        Ok(ThreadState::FRESH)
+    }
+
+    fn enter(
+        &mut self,
+        hardware: &Self::Hardware,
+        place: usize,
+        (plan, regs, thread): Entry<'_, LoadedArm>,
+        time: Option<u64>,
+        is_open: &dyn Fn() -> bool,
+    ) -> Option<Result<Ran<LoadedArm>, &'static str>> {
+        hardware.stay(0, place, is_open, |root| {
+            let mut memory = Memory::new(&self.ram, root).ok_or("reason=loaded_root")?;
+            let mut cpu = Cpu {
+                x: *regs,
+                sp: plan.sp,
+                pc: plan.pc,
+                flags: (plan.flags >> 28) as u8 & 15,
+                thread: thread.thread_pointer(),
+                count: self.ran,
+                ..Cpu::default()
+            };
+            let fp = thread.fp();
+            for (v, from) in cpu.v.iter_mut().zip(fp.as_chunks().0) {
+                *v = u128::from_le_bytes(*from);
+            }
+            let word = |i: usize| u32::from_le_bytes([fp[i], fp[i + 1], fp[i + 2], fp[i + 3]]);
+            (cpu.fpsr, cpu.fpcr) = (word(512), word(516));
+
+            // A program that comes back for a page still gets the rest of its turn.
+            let fuel = time.map_or(u64::MAX, |ns| ns / (TICK_NS / TURN));
+            let start = Instant::now();
+            let trap = cpu.run(&mut memory, fuel.max(1));
+            let ns = start.elapsed().as_nanos() as u64;
+            trace::ran(cpu.count - self.ran);
+            self.ran = cpu.count;
+
+            let mut fp = fp;
+            for (to, v) in fp.as_chunks_mut().0.iter_mut().zip(cpu.v) {
+                *to = v.to_le_bytes();
+            }
+            fp[512..516].copy_from_slice(&cpu.fpsr.to_le_bytes());
+            fp[516..].copy_from_slice(&cpu.fpcr.to_le_bytes());
+            thread.set_fp(&fp);
+            thread.set_thread_pointer(cpu.thread);
+            let trap = report(&cpu, trap);
+            self.fault = trap.far;
+            Ok(Ran { trap, root, ns })
+        })
+    }
+
+    fn now(&mut self) -> Result<u64, &'static str> {
+        Ok(self.began.elapsed().as_nanos() as u64 + self.skipped)
+    }
+
+    fn machine(&self, _: &Self::Hardware) -> Machine {
+        Machine {
+            listed: 1,
+            online: 1,
+            pages: self.ram.total(),
+            free: self.ram.free(),
+            ..Machine::default()
+        }
+    }
+
+    fn in_use(&self, hardware: &Self::Hardware) -> u64 {
+        let census = hardware.census();
+        u64::from(census.tables + census.memory + census.going)
+    }
+}
+
+/// What an Arm processor leaves for the kernel when a program stops.
+fn report(cpu: &Cpu, trap: Option<Trap>) -> UserTrap {
+    /// Every instruction has 32 bits.
+    const LONG: u64 = 1 << 25;
+    const WRITE: u64 = 1 << 6;
+    // At the last level of the tables.
+    const TRANSLATION: u64 = 0b000111;
+    const PERMISSION: u64 = 0b001111;
+    let (syndrome, far) = match trap {
+        None => (TICK_SYNDROME, 0),
+        Some(Trap::Call) => (SVC_SYNDROME, 0),
+        Some(Trap::Undefined) => (LONG, 0),
+        Some(Trap::Memory { at, access, found }) => {
+            let (class, how) = match access {
+                Access::Read => (EC_DATA_ABORT_LOWER_EL, 0),
+                Access::Write => (EC_DATA_ABORT_LOWER_EL, WRITE),
+                Access::Execute => (EC_INSTRUCTION_ABORT_LOWER_EL, 0),
+            };
+            let status = if found { PERMISSION } else { TRANSLATION };
+            (u64::from(class) << 26 | LONG | how | status, at)
+        }
+    };
+    UserTrap {
+        pc: cpu.pc,
+        sp: cpu.sp,
+        status: u64::from(cpu.flags) << 28,
+        syndrome,
+        far,
+        value: cpu.x[0],
+        mask: cpu.x[1],
+        regs: cpu.x,
+    }
+}
+
+/// A program as the trace tells of it. Its other threads have entries of their own with the same number.
+#[derive(Clone, Copy)]
 struct Program {
-    /// Counts the programs this machine has held, for the trace.
+    /// Counts the programs this machine has held.
     id: u32,
     image: LoadedImage,
-    memory: Memory,
-    cpu: Cpu,
-    child: bool,
     /// The call it stopped at and its arguments, until the kernel answers.
     call: Option<(u64, [u64; 6])>,
 }
 
-/// A thread that waits: registers of its own on the memory of the program `of`.
-struct Thread {
-    of: u32,
-    cpu: Cpu,
-    call: Option<(u64, [u64; 6])>,
-}
-
 pub struct Frame {
+    programs: Processes<Host>,
     live: Option<Program>,
-    staged: Option<Memory>,
-    /// The next program to start takes over from a waiting one.
-    replaces: Option<(u32, bool)>,
     spares: [Option<Program>; LOADED_SPARES],
-    /// The kernel numbers waiting threads and waiting programs together, so a slot holds one of them.
-    threads: [Option<Thread>; LOADED_SPARES],
-    programs: u32,
-    began: Instant,
-    /// How far sleeps have moved the clock on.
-    skipped: u64,
-    /// Only the intervals spent in the interpreter, across all images.
-    user_ns: u64,
+    /// The next program to start takes over from this one.
+    replaces: Option<u32>,
+    count: u32,
 }
 
 impl Frame {
-    pub fn new() -> Self {
-        Self {
-            live: None,
-            staged: None,
-            replaces: None,
-            spares: Default::default(),
-            threads: Default::default(),
-            programs: 0,
+    pub fn new() -> Result<Self, &'static str> {
+        let ram = Rc::new(Ram::new());
+        let spaces = (0..SPACES).map(|_| Space::empty()).collect();
+        let hardware = Spaces::new(Port(ram.clone()), spaces);
+        let limit = u64::from(ram.total()) * PAGE;
+        let host = Host {
+            ram,
+            mask: AtomicIrqMask::new(false),
             began: Instant::now(),
             skipped: 0,
-            user_ns: 0,
-        }
+            ran: 0,
+            fault: 0,
+        };
+        let programs = Processes::try_new(host, hardware, limit, &mut AllocBudget::unlimited());
+        Ok(Self {
+            programs: programs.ok_or("reason=loaded_memory")?,
+            live: None,
+            spares: [None; LOADED_SPARES],
+            replaces: None,
+            count: 0,
+        })
     }
 
-    fn live(&mut self) -> Result<&mut Program, &'static str> {
-        self.live.as_mut().ok_or(ORDER)
-    }
-
-    fn is_free(&self, slot: usize) -> Result<(), &'static str> {
-        let program = self.spares.get(slot).ok_or(ORDER)?;
-        let free = program.is_none() && self.threads[slot].is_none();
-        free.then_some(()).ok_or(ORDER)
-    }
-
-    fn end_threads(&mut self, of: u32) {
-        for thread in &mut self.threads {
-            thread.take_if(|thread| thread.of == of);
-        }
-    }
-
+    /// The loader answers the kernel. The trace says what it did.
     pub fn step(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
-        let done = Ok(LoadedStop::MemoryOk(0));
-        match step {
-            LoadedStep::CpuClock => Ok(LoadedStop::CpuClock {
-                now: self.began.elapsed().as_nanos() as u64 + self.skipped,
-                user: self.user_ns,
-            }),
-            // One processor, and memory for the window of each program.
-            LoadedStep::Machine(to) => {
-                *to = Machine {
-                    listed: 1,
-                    online: 1,
-                    runs: (LOADED_BLOCKS * (LOADED_SPARES + 1)) as u16,
-                    ..Machine::default()
-                };
-                done
-            }
+        // The kernel can be refused these three, and goes on.
+        let (mut forks, mut threads, mut maps) = (None, None, None);
+        match &step {
             LoadedStep::Clock { until } => {
-                let now = self.began.elapsed().as_nanos() as u64 + self.skipped;
                 // Nothing runs while a program sleeps, so its sleep takes no time here.
-                self.skipped += until.saturating_sub(now);
-                Ok(LoadedStop::Time(now.max(until)))
-            }
-            LoadedStep::ReadUser { va, dst } => {
-                let p = self.live()?;
-                let Some(at) = p.image.user_slice_offset(WINDOW, va, dst.len(), false) else {
-                    return Ok(LoadedStop::MemoryDenied);
-                };
-                p.memory.peek(at, dst);
-                Ok(LoadedStop::MemoryOk(dst.len()))
-            }
-            LoadedStep::WriteUser { va, src } => {
-                let p = self.live()?;
-                let Some(at) = p.image.user_slice_offset(WINDOW, va, src.len(), true) else {
-                    return Ok(LoadedStop::MemoryDenied);
-                };
-                p.memory.poke(at, src);
-                Ok(LoadedStop::MemoryOk(src.len()))
-            }
-            LoadedStep::Stage { va, src } => {
-                if self.live.is_some() {
-                    return Err(ORDER);
-                }
-                let window = WINDOW.at(va);
-                let at = window.offset(va, src.len()).ok_or("reason=loaded_layout")?;
-                let memory = self.staged.get_or_insert_with(|| Memory::new(window.base));
-                memory.poke(at, src);
-                Ok(LoadedStop::MemoryOk(src.len()))
+                let host = self.programs.runner();
+                host.skipped += until.saturating_sub(host.now()?);
             }
             LoadedStep::Start(image) => {
-                let mut memory = self.staged.take().ok_or(ORDER)?;
-                let empty = vec![0; BLOCK];
-                for (i, block) in memory.blocks.iter().enumerate() {
-                    let bytes = block.as_deref().unwrap_or(&empty);
-                    WINDOW
-                        .accepts_block(image, i, bytes)
-                        .map_err(|_| "reason=loaded_layout")?;
-                }
-                // A Linux program has no native gateway and is handed no capability.
-                if !image.is_linux() || image.gateway != 0 || image.initial_handle != 0 {
-                    return Err("reason=loaded_layout");
-                }
-                map(&mut memory, image);
-                let (id, child) = self.replaces.take().unwrap_or_else(|| {
-                    self.programs += 1;
-                    (self.programs, false)
-                });
-                trace::start(id);
+                let id = self.replaces.take().unwrap_or_else(|| self.next());
                 self.live = Some(Program {
                     id,
-                    image: *image,
-                    memory,
-                    cpu: Cpu {
-                        pc: image.entry,
-                        sp: image.sp,
-                        ..Cpu::default()
-                    },
-                    child,
+                    image: **image,
                     call: None,
                 });
-                self.run()
+                trace::start(id);
             }
-            LoadedStep::AfterLinuxSyscall(value) => {
-                let p = self.live()?;
-                let call = p.call.take().ok_or(ORDER)?;
-                trace::call(p.id, call, Some(value));
-                p.cpu.x[0] = value;
-                self.run()
-            }
-            LoadedStep::AfterTick => self.run(),
-            LoadedStep::Context(to) => {
-                *to = context(&self.live()?.cpu);
-                done
-            }
-            LoadedStep::ResumeAt(at) => {
-                let p = self.live()?;
-                if let Some(call) = p.call.take() {
-                    trace::call(p.id, call, None);
-                }
-                if at.pc % 4 != 0 || at.sp % 16 != 0 {
-                    return Ok(LoadedStop::MemoryDenied);
-                }
-                resume(&mut p.cpu, at);
-                self.run()
-            }
-            LoadedStep::Remap(image) => {
-                let p = self.live()?;
-                if !p.image.becomes(image) || !WINDOW.holds(image) {
-                    return Ok(LoadedStop::MemoryDenied);
-                }
-                p.image = *image;
-                map(&mut p.memory, image);
-                done
-            }
-            LoadedStep::Release(blocks) => {
-                let p = self.live()?;
-                if blocks >> LOADED_BLOCKS != 0 || blocks & p.image.blocks(WINDOW) != 0 {
-                    return Err(ORDER);
-                }
-                for (i, block) in p.memory.blocks.iter_mut().enumerate() {
-                    if blocks & 1 << i != 0 {
-                        *block = None;
-                    }
-                }
-                done
-            }
-            LoadedStep::Fork { slot, stack } => {
-                self.is_free(slot)?;
-                self.programs += 1;
-                let id = self.programs;
-                let p = self.live.as_ref().ok_or(ORDER)?;
-                let mut cpu = p.cpu.clone();
-                if stack != 0 {
-                    cpu.sp = stack;
-                }
-                trace::fork(p.id, id);
-                self.spares[slot] = Some(Program {
-                    id,
-                    image: p.image,
-                    memory: p.memory.clone(),
-                    cpu,
-                    child: true,
-                    call: p.call,
-                });
-                done
-            }
-            LoadedStep::Thread { slot, stack, tls } => {
-                self.is_free(slot)?;
-                let p = self.live.as_ref().ok_or(ORDER)?;
-                let room = stack
-                    .checked_sub(16)
-                    .and_then(|at| p.image.user_slice_offset(WINDOW, at, 16, true));
-                if stack % 16 != 0 || room.is_none() {
-                    return Ok(LoadedStop::MemoryDenied);
-                }
-                let mut cpu = p.cpu.clone();
-                cpu.sp = stack;
-                if let Some(address) = tls {
-                    cpu.thread = address;
-                }
-                self.threads[slot] = Some(Thread {
-                    of: p.id,
-                    cpu,
-                    call: p.call,
-                });
-                done
-            }
+            LoadedStep::AfterLinuxSyscall(value) => self.answered(Some(*value)),
+            LoadedStep::ResumeAt(_) => self.answered(None),
+            LoadedStep::Fork { slot, .. } => forks = Some(*slot),
+            LoadedStep::Thread { slot, .. } => threads = Some(*slot),
             LoadedStep::SwitchThread { slot, ending } => {
-                let p = self.live.as_mut().ok_or(ORDER)?;
-                let waiting = self.threads.get_mut(slot).ok_or(ORDER)?;
-                let mut other = waiting.take_if(|other| other.of == p.id).ok_or(ORDER)?;
-                std::mem::swap(&mut p.cpu, &mut other.cpu);
-                std::mem::swap(&mut p.call, &mut other.call);
-                // The other thread may have changed the word and changed it back.
-                p.cpu.exclusive = None;
-                if !ending {
-                    *waiting = Some(other);
+                if let (Some(old), Some(new)) = (self.live, self.take(*slot)) {
+                    self.live = Some(Program {
+                        image: old.image,
+                        ..new
+                    });
+                    self.spares[*slot] = (!ending).then_some(old);
                 }
-                done
             }
-            LoadedStep::EndThreads => {
-                let of = self.live()?.id;
-                self.end_threads(of);
-                done
-            }
-            LoadedStep::Share { slot } => {
-                let p = self.live.as_ref().ok_or(ORDER)?;
-                let lender = self
-                    .spares
-                    .get_mut(slot)
-                    .and_then(Option::as_mut)
-                    .ok_or(ORDER)?;
-                if !lender.image.becomes(&p.image) {
-                    return Err(ORDER);
-                }
-                lender.image = p.image;
-                lender.memory = p.memory.clone();
-                done
-            }
+            LoadedStep::EndThreads => self.forget(self.live),
+            LoadedStep::Remap(image) => maps = Some(**image),
             LoadedStep::Swap { slot } => {
-                let spare = self.spares.get_mut(slot).ok_or(ORDER)?;
-                if self.threads[slot].is_some() {
-                    return Err(ORDER);
+                if let Some(spare) = self.spares.get_mut(*slot) {
+                    std::mem::swap(&mut self.live, spare);
                 }
-                self.staged = None;
-                std::mem::swap(&mut self.live, spare);
                 if let Some(p) = &self.live {
                     trace::switch(p.id);
                 }
-                done
             }
             LoadedStep::Replace { slot } => {
-                if self.live.is_some() || self.staged.is_none() {
-                    return Err(ORDER);
-                }
-                let old = self
-                    .spares
-                    .get_mut(slot)
-                    .and_then(Option::take)
-                    .ok_or(ORDER)?;
-                self.end_threads(old.id);
-                self.replaces = Some((old.id, old.child));
-                done
+                let old = self.take(*slot);
+                self.forget(old);
+                self.replaces = old.map(|p| p.id);
             }
             LoadedStep::Discard { slot } => {
-                let old = self
-                    .spares
-                    .get_mut(slot)
-                    .and_then(Option::take)
-                    .ok_or(ORDER)?;
-                self.end_threads(old.id);
-                trace::gone(old.id);
-                done
+                let old = self.take(*slot);
+                self.gone(old);
             }
-            LoadedStep::Reap => {
-                let old = self.live.take().filter(|p| p.child).ok_or(ORDER)?;
-                self.end_threads(old.id);
-                trace::gone(old.id);
-                Ok(LoadedStop::Retired)
+            LoadedStep::Reap | LoadedStep::Retire | LoadedStep::Kill => {
+                let old = self.live.take();
+                self.gone(old);
             }
-            LoadedStep::Retire | LoadedStep::Kill => {
-                if self.spares.iter().any(Option::is_some)
-                    || self.threads.iter().any(Option::is_some)
-                {
-                    return Err(ORDER);
-                }
-                if let Some(old) = self.live.take() {
-                    trace::gone(old.id);
-                }
-                Ok(LoadedStop::Retired)
-            }
-            // There is no room for a copy of an image, so the kernel reads its file again.
-            LoadedStep::Keep | LoadedStep::Kept => Ok(LoadedStop::MemoryDenied),
-            // Those of native programs, and of x86.
-            LoadedStep::AfterYield
-            | LoadedStep::AfterCall(..)
-            | LoadedStep::SetThreadPointer(_)
-            | LoadedStep::SetGsBase(_) => Err(ORDER),
+            _ => {}
         }
-    }
-
-    /// Runs the live program until it stops.
-    fn run(&mut self) -> Result<LoadedStop, &'static str> {
-        let p = self.live.as_mut().ok_or(ORDER)?;
-        let before = p.cpu.count;
-        let start = Instant::now();
-        let trap = p.cpu.run(&mut p.memory, TURN);
-        self.user_ns = self
-            .user_ns
-            .saturating_add(start.elapsed().as_nanos() as u64);
-        trace::ran(p.cpu.count - before);
-        let pc = p.cpu.pc;
-        Ok(match trap {
-            None => LoadedStop::Tick,
-            Some(Trap::Call) => {
-                let (nr, args) = (p.cpu.x[8], arguments(&p.cpu));
-                let exit_status = linux_exit_status(Isa::Aarch64, nr, args[0]);
-                if exit_status.is_some() {
-                    trace::call(p.id, (nr, args), None);
-                } else {
+        let stop = self.programs.step(step)?;
+        match stop {
+            LoadedStop::MemoryOk(_) => {
+                if let (Some(slot), Some(p)) = (forks, self.live) {
+                    let id = self.next();
+                    trace::fork(p.id, id);
+                    if let Some(spare) = self.spares.get_mut(slot) {
+                        *spare = Some(Program { id, ..p });
+                    }
+                }
+                if let (Some(slot), Some(p)) = (threads, self.live)
+                    && let Some(spare) = self.spares.get_mut(slot)
+                {
+                    *spare = Some(Program { call: None, ..p });
+                }
+                if let (Some(image), Some(p)) = (maps, &mut self.live) {
+                    p.image = image;
+                }
+            }
+            LoadedStop::LinuxSyscall {
+                nr,
+                args,
+                exit_status,
+                ..
+            } => {
+                if let Some(p) = &mut self.live {
                     p.call = Some((nr, args));
                 }
-                LoadedStop::LinuxSyscall {
-                    root: ROOT,
-                    instruction: pc - 4,
-                    nr,
-                    args,
-                    exit_status,
-                    is_yield: linux_is_yield(Isa::Aarch64, nr),
+                if exit_status.is_some() {
+                    self.answered(None);
                 }
             }
-            // The exception classes hardware reports: undefined, fetch abort, data abort.
-            Some(Trap::Undefined) => {
-                trace::fault(p.id, pc, &p.memory, None);
-                LoadedStop::Refused {
-                    pc,
-                    syndrome: 1 << 25,
+            LoadedStop::Refused { pc, syndrome } => {
+                // An exception of class 0 is an instruction that the processor does not know.
+                let at = (syndrome >> 26 != 0).then_some(self.programs.runner().fault);
+                if let Some(p) = &self.live {
+                    trace::fault(p.id, pc, &p.image, at);
                 }
             }
-            Some(Trap::Memory(va)) => {
-                trace::fault(p.id, pc, &p.memory, Some(va));
-                let class = if va == pc { 0x20 } else { 0x24 };
-                LoadedStop::Refused {
-                    pc,
-                    syndrome: class << 26 | 1 << 25 | 0xF,
-                }
-            }
-        })
+            _ => {}
+        }
+        Ok(stop)
     }
-}
 
-fn arguments(cpu: &Cpu) -> [u64; 6] {
-    std::array::from_fn(|i| cpu.x[i])
-}
-
-/// Gives each page the access the kernel's image names, and none to the rest.
-fn map(memory: &mut Memory, image: &LoadedImage) {
-    memory.access.fill(0);
-    for span in image.all_spans() {
-        let access = match span.access {
-            PageAccess::Read => READ,
-            PageAccess::ReadExecute => READ | EXEC,
-            PageAccess::ReadWrite => READ | WRITE,
-        };
-        let first = (span.base - memory.base) as usize / PAGE;
-        memory.access[first..first + span.pages].fill(access);
+    fn next(&mut self) -> u32 {
+        self.count += 1;
+        self.count
     }
-    let blocks = image.blocks(WINDOW);
-    for (i, block) in memory.blocks.iter_mut().enumerate() {
-        if blocks & 1 << i != 0 {
-            block.get_or_insert_with(|| vec![0; BLOCK]);
+
+    fn take(&mut self, slot: usize) -> Option<Program> {
+        self.spares.get_mut(slot).and_then(Option::take)
+    }
+
+    /// The other threads of this program are no more.
+    fn forget(&mut self, program: Option<Program>) {
+        for spare in &mut self.spares {
+            if spare.is_some_and(|thread| program.is_some_and(|p| p.id == thread.id)) {
+                *spare = None;
+            }
         }
     }
-}
 
-fn context(cpu: &Cpu) -> LoadedContext {
-    let mut to = LoadedContext {
-        pc: cpu.pc,
-        sp: cpu.sp,
-        flags: u64::from(cpu.flags) << 28,
-        regs: cpu.x,
-        ..LoadedContext::ZERO
-    };
-    for (to, v) in to.fp.as_chunks_mut().0.iter_mut().zip(cpu.v) {
-        *to = v.to_le_bytes();
+    /// Neither is the program.
+    fn gone(&mut self, program: Option<Program>) {
+        self.forget(program);
+        if let Some(p) = program {
+            trace::gone(p.id);
+        }
     }
-    to.fp[512..516].copy_from_slice(&cpu.fpsr.to_le_bytes());
-    to.fp[516..].copy_from_slice(&cpu.fpcr.to_le_bytes());
-    to
-}
 
-fn resume(cpu: &mut Cpu, at: &LoadedContext) {
-    cpu.pc = at.pc;
-    cpu.sp = at.sp;
-    cpu.flags = (at.flags >> 28) as u8 & 15;
-    cpu.x = at.regs;
-    let (vectors, _) = at.fp.as_chunks::<16>();
-    for (v, from) in cpu.v.iter_mut().zip(vectors) {
-        *v = u128::from_le_bytes(*from);
+    fn answered(&mut self, value: Option<u64>) {
+        if let Some(p) = &mut self.live
+            && let Some(call) = p.call.take()
+        {
+            trace::call(p.id, call, value);
+        }
     }
-    let word = |i: usize| u32::from_le_bytes([at.fp[i], at.fp[i + 1], at.fp[i + 2], at.fp[i + 3]]);
-    cpu.fpsr = word(512);
-    cpu.fpcr = word(516);
 }

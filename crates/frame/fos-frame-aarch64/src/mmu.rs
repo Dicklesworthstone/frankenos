@@ -4,9 +4,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use fos_frame_api::mmu::Perm;
-use fos_frame_api::trap::{
-    BLOCK_PAGES, LOADED_BLOCKS, LOADED_WINDOW, LoadedFrames, LoadedImage, LoadedWindow, PageAccess,
-};
+use fos_frame_api::trap::{BLOCK_PAGES, LOADED_BLOCKS, LOADED_WINDOW, LoadedWindow};
 
 pub const PAGE_SIZE_4K: u64 = 4096;
 pub const PAGE_SIZE_2M: u64 = 2 * 1024 * 1024;
@@ -46,9 +44,8 @@ pub const TCR_VALUE_4K: u64 = 16
     | (0b010 << 32);
 
 /// The address-space identifiers of the roots that `TTBR0_EL1` can hold: the
-/// kernel's, the loaded program's and the one of `FRM.16`'s component.
+/// kernel's and the one of `FRM.16`'s component. Nobody has 1.
 pub const KERNEL_SPACE: u64 = 0;
-pub const PROGRAM_SPACE: u64 = 1;
 pub const COMPONENT_SPACE: u64 = 2;
 /// The identifiers from here on are those of the address spaces (`fos-gmu0o.3.3`), up to the
 /// last one that has eight bits.
@@ -89,7 +86,7 @@ pub enum MmuError {
 
 /// Where EL0 sees a loaded program (`fos-xm6wm`, `fos-1njuo`): the pages of
 /// one leaf table for each of its blocks in the gigabyte below
-/// [`REMAP_GIGABYTE`] of a root of its own ([`ProgramTables`]), with the call
+/// [`REMAP_GIGABYTE`] of its address space's own root, with the call
 /// gateway in the last one.
 pub const LOADED: LoadedWindow = {
     let base = (REMAP_GIGABYTE - 1) << 30;
@@ -102,25 +99,9 @@ const LOADED_GIGABYTE: usize = (LOADED.base >> 30) as usize;
 const _: () = assert!(
     LOADED_WINDOW + 1 == LOADED_BLOCKS * ENTRIES_PER_TABLE
         && BLOCK_PAGES == ENTRIES_PER_TABLE
-        && LOADED_BLOCKS <= ENTRIES_PER_TABLE
-        && fos_frame_mm::USER_BYTES == PAGE_SIZE_2M
         && LoadedWindow::BLOCK_BYTES as u64 == PAGE_SIZE_2M
-);
-
-/// The entries of a program's root and of its directory that lead to the first
-/// block of `window`. All its blocks lie in one gigabyte, so one directory has
-/// all of it.
-const fn way_to(window: LoadedWindow) -> (usize, usize) {
-    (
-        (window.base >> 30) as usize,
-        (window.base / PAGE_SIZE_2M) as usize % ENTRIES_PER_TABLE,
-    )
-}
-const _: () = assert!(
-    LOADED.base.is_multiple_of(PAGE_SIZE_2M)
+        && LOADED.base.is_multiple_of(PAGE_SIZE_1G)
         && LoadedWindow::FIXED.base.is_multiple_of(PAGE_SIZE_2M)
-        && way_to(LOADED).1 + LOADED_BLOCKS <= ENTRIES_PER_TABLE
-        && way_to(LoadedWindow::FIXED).1 + LOADED_BLOCKS <= ENTRIES_PER_TABLE
 );
 
 /// A writable Device-nGnRnE 2 MiB block that never executes, of the low
@@ -246,12 +227,10 @@ pub const fn validate_el1_leaf(desc: u64) -> Result<(), MmuError> {
 ///   at [`REMAP_GIGABYTE`] ([`Self::map_remap`]).
 /// - A directory and a leaf table for the page of the multi-CPU probe, linked
 ///   only while it leads somewhere ([`Self::set_probe_page`]).
-/// - The loaded program's root and tables, to which none of the others leads
-///   ([`Self::install_loaded`]).
 /// - Leaf tables in the frame pool for each block with pages that address
 ///   spaces can get ([`Self::split_blocks`]).
 ///
-/// No leaf is global, because the program's root maps other pages at the same
+/// No leaf is global, because a program's root maps other pages at the same
 /// addresses.
 #[repr(C, align(4096))]
 pub struct EarlyArmTables {
@@ -267,58 +246,9 @@ pub struct EarlyArmTables {
     pub l3_c: TranslationTable,
     pub probe_l2: TranslationTable,
     pub probe_l3: TranslationTable,
-    pub program: ProgramTables,
     /// The tables that [`Self::split_blocks`] has linked. Entry `i` is for page
     /// `i` of the RAM that starts at [`PAGE_SIZE_1G`].
     pub leaves: Option<&'static [AtomicU64]>,
-}
-
-/// The root of the loaded program and the tables below it (`fos-gmu0o.3.3`).
-/// A processor has this root in `TTBR0_EL1` while it runs the program, so all
-/// of the lower half is the program's. The root leads nowhere unless Frame lets
-/// the program have its runs.
-#[repr(C, align(4096))]
-pub struct ProgramTables {
-    pub l0: TranslationTable,
-    pub l1: TranslationTable,
-    pub l2: TranslationTable,
-    /// A leaf table for each block of its window.
-    pub l3: [TranslationTable; LOADED_BLOCKS],
-}
-
-impl ProgramTables {
-    const fn empty() -> Self {
-        Self {
-            l0: TranslationTable::empty(),
-            l1: TranslationTable::empty(),
-            l2: TranslationTable::empty(),
-            l3: [TranslationTable::empty(); LOADED_BLOCKS],
-        }
-    }
-
-    /// In place: the firmware's stack, on which this runs, has no room for a copy.
-    fn clear(&mut self) {
-        let upper = [&mut self.l0, &mut self.l1, &mut self.l2];
-        for table in upper.into_iter().chain(&mut self.l3) {
-            table.entries.fill(0);
-        }
-    }
-
-    /// Whether the root leads nowhere.
-    fn is_hidden(&self) -> bool {
-        has(&self.l0, |_| 0) && has(&self.l1, |_| 0)
-    }
-
-    /// The tables with the leaves, and what leads to them.
-    fn lower(&self) -> impl Iterator<Item = &TranslationTable> {
-        core::iter::once(&self.l2).chain(&self.l3)
-    }
-}
-
-/// Whether `table` has in each entry what `want` says.
-fn has(table: &TranslationTable, want: impl Fn(usize) -> u64) -> bool {
-    let mut entries = table.entries.iter().enumerate();
-    entries.all(|(i, &entry)| entry == want(i))
 }
 
 impl EarlyArmTables {
@@ -410,7 +340,7 @@ impl EarlyArmTables {
                 let addr = start + i as u64 * PAGE_SIZE_4K;
                 let leaf = match self.ram_entry(root, addr) {
                     Some((leaf, PAGE_SIZE_4K)) => leaf,
-                    Some((entry, _)) if entry == Self::run_block(start) => {
+                    Some((entry, _)) if entry == Self::whole_block(start) => {
                         make_el1_page_4k(addr, true, false, false, true)?
                     }
                     _ => return Err(MmuError::OutOfEarlyRange),
@@ -466,7 +396,7 @@ impl EarlyArmTables {
         let block = page & ADDR_MASK_2M;
         match self.ram_entry(root, page) {
             Some((entry, PAGE_SIZE_4K)) if entry == data => {}
-            Some((entry, PAGE_SIZE_2M)) if entry == Self::run_block(block) => {
+            Some((entry, PAGE_SIZE_2M)) if entry == Self::whole_block(block) => {
                 let spare = [
                     core::mem::offset_of!(Self, l3_a),
                     core::mem::offset_of!(Self, l3_b),
@@ -488,6 +418,13 @@ impl EarlyArmTables {
             _ => return Err(MmuError::OutOfEarlyRange),
         }
         self.set_leaf(root, page, 0)
+    }
+
+    /// Whether `root` maps this page of the image's text to itself with an entry of its own, to read and
+    /// to run and for nobody to write.
+    pub fn maps_text(&self, root: u64, page: u64) -> bool {
+        make_el1_page_4k(page, false, true, false, true)
+            .is_ok_and(|leaf| self.ram_entry(root, page) == Some((leaf, PAGE_SIZE_4K)))
     }
 
     pub fn maps_boot_info(&self, root: u64, page: u64) -> bool {
@@ -625,78 +562,15 @@ impl EarlyArmTables {
                 ))
     }
 
-    /// The leaves a valid loaded image needs (`fos-jotdz`, `fos-1njuo`), by
-    /// block and index in that block's table: its spans and stack on the
-    /// frames of their block's run and (for `Native` only) the call gateway
-    /// in the last page, all EL0, non-global and never executable at EL1. A
-    /// page whose block has no run has no leaf: [`Self::can_show`] refuses
-    /// such frames first. Under `Personality::Linux` (`gateway == 0`), the
-    /// native gateway page is never mapped for EL0 (`FOS-INV-11`).
-    fn loaded_leaves(
-        frames: LoadedFrames,
-        image: &LoadedImage,
-    ) -> impl Iterator<Item = (usize, usize, u64)> + '_ {
-        let user = DESC_VALID
-            | DESC_TABLE_OR_PAGE
-            | DESC_AF
-            | DESC_ATTR_NORMAL
-            | DESC_SH_INNER
-            | DESC_NG
-            | DESC_PXN
-            | DESC_AP_USER;
-        let gateway = (image.gateway != 0).then_some((
-            LOADED_BLOCKS - 1,
-            BLOCK_PAGES - 1,
-            frames.gateway | user | DESC_AP_RO_EL1,
-        ));
-        let base = LOADED.at(image.entry).base;
-        image
-            .all_spans()
-            .flat_map(move |span| {
-                let access = match span.access {
-                    PageAccess::Read => DESC_UXN | DESC_AP_RO_EL1,
-                    PageAccess::ReadExecute => DESC_AP_RO_EL1,
-                    PageAccess::ReadWrite => DESC_UXN,
-                };
-                let first = (span.base.saturating_sub(base) / PAGE_SIZE_4K) as usize;
-                (first..first + span.pages).filter_map(move |page| {
-                    let (block, i) = (page / BLOCK_PAGES, page % BLOCK_PAGES);
-                    let run = frames.runs.get(block).copied().flatten()?;
-                    Some((block, i, (run + i as u64 * PAGE_SIZE_4K) | user | access))
-                })
-            })
-            .chain(gateway)
-    }
-
-    /// Where the loaded program's root is, for the bundle at `root`.
-    pub const fn program_root(root: u64) -> u64 {
-        root + core::mem::offset_of!(Self, program.l0) as u64
-    }
-
     /// A link into the bundle at `root`, to its table at `offset`.
     fn bundle_link(root: u64, offset: usize) -> u64 {
         (root + offset as u64) | DESC_VALID | DESC_TABLE_OR_PAGE
     }
 
-    /// The link of the program's root.
-    fn program_link(root: u64) -> u64 {
-        Self::bundle_link(root, core::mem::offset_of!(Self, program.l1))
-    }
-
-    /// The link to the program's directory.
-    fn directory_link(root: u64) -> u64 {
-        Self::bundle_link(root, core::mem::offset_of!(Self, program.l2))
-    }
-
-    /// The link to the leaf table of the program's `block`.
-    fn block_link(root: u64, block: usize) -> u64 {
-        let table = core::mem::offset_of!(Self, program.l3) + block * size_of::<TranslationTable>();
-        Self::bundle_link(root, table)
-    }
-
-    /// Frame's own block over `run`: what [`Self::build_virt_early`] wrote.
-    fn run_block(run: u64) -> u64 {
-        run | DESC_VALID
+    /// Frame's own block over the 2 MiB at `start`: what [`Self::build_virt_early`] wrote.
+    fn whole_block(start: u64) -> u64 {
+        start
+            | DESC_VALID
             | DESC_ATTR_NORMAL
             | DESC_AP_RW_EL1
             | DESC_SH_INNER
@@ -706,175 +580,11 @@ impl EarlyArmTables {
             | DESC_UXN
     }
 
-    /// Whether the identity entry that covers exactly `run` holds `want`.
-    fn run_entry_is(&self, root: u64, run: u64, want: u64) -> bool {
-        run.is_multiple_of(PAGE_SIZE_2M) && self.ram_entry(root, run) == Some((want, PAGE_SIZE_2M))
-    }
-
-    /// Whether Frame alone reaches `run` (`DEC-25`): its identity block is
-    /// Frame's own RW leaf that never executes, the program's root leads
-    /// nowhere, and the kernel's root to no page of the multi-CPU probe.
-    pub fn holds_run(&self, root: u64, run: u64) -> bool {
-        self.l1.entries[LOADED_GIGABYTE] == 0
-            && self.program.is_hidden()
-            && self.run_entry_is(root, run, Self::run_block(run))
-    }
-
-    /// Whether Frame holds every run and `image` can take them: a run for
-    /// each block it names, none twice.
-    fn can_show(&self, root: u64, frames: LoadedFrames, image: &LoadedImage) -> bool {
-        frames.backs(image.blocks(LOADED))
-            && frames.each().all(|(block, run)| {
-                self.holds_run(root, run)
-                    && frames.each().all(|(other, at)| other == block || at != run)
-            })
-    }
-
-    /// Map a staged program in its own root, while no processor is on that
-    /// one. The caller invalidates the TLB before the program is entered. Frame
-    /// must hold the runs and the program's tables be empty, or nothing changes.
-    /// Only invalid descriptors become valid and the runs' blocks the reverse,
-    /// so no break-before-make is owed.
-    pub fn install_loaded(
-        &mut self,
-        root: u64,
-        frames: LoadedFrames,
-        image: &LoadedImage,
-    ) -> Result<(), MmuError> {
-        let text = make_el1_page_4k(frames.gateway, false, true, false, true)?;
-        if (image.gateway != 0
-            && self.ram_entry(root, frames.gateway) != Some((text, PAGE_SIZE_4K)))
-            || !LOADED.holds(image)
-            || !self.can_show(root, frames, image)
-            || !self.program.lower().all(|table| has(table, |_| 0))
-        {
-            return Err(MmuError::OutOfEarlyRange);
-        }
-        for (block, i, leaf) in Self::loaded_leaves(frames, image) {
-            self.program.l3[block].entries[i] = leaf;
-        }
-        let (_, first) = way_to(LOADED.at(image.entry));
-        let linked = image.linked_blocks(LOADED);
-        for block in (0..LOADED_BLOCKS).filter(|block| linked & (1 << block) != 0) {
-            self.program.l2.entries[first + block] = Self::block_link(root, block);
-        }
-        self.show_loaded(root, frames, image)?;
-        if !self.maps_loaded(root, frames, image) {
-            return Err(MmuError::WritableAndExecutable);
-        }
-        Ok(())
-    }
-
-    /// Recheck at every entry that the program's root maps exactly the image:
-    /// each leaf, each link and no other. The kernel's root has nothing for
-    /// EL0, and Frame's writable view of the program's frames is gone
-    /// (`DEC-25`).
-    pub fn maps_loaded(&self, root: u64, frames: LoadedFrames, image: &LoadedImage) -> bool {
-        let linked = image.linked_blocks(LOADED);
-        let (gigabyte, first) = way_to(LOADED.at(image.entry));
-        let hidden = self.l1.entries[LOADED_GIGABYTE] == 0
-            && !self.has_bootstrap_user_leaves()
-            && frames.each().all(|(block, run)| {
-                self.run_entry_is(root, run, 0)
-                    && frames.each().all(|(other, at)| other == block || at != run)
-            });
-        let only = |table, at, link| has(table, |i| if i == at { link } else { 0 });
-        let links = only(&self.program.l0, 0, Self::program_link(root))
-            && only(&self.program.l1, gigabyte, Self::directory_link(root))
-            && has(&self.program.l2, |i| match i.checked_sub(first) {
-                Some(block) if block < LOADED_BLOCKS && linked & (1 << block) != 0 => {
-                    Self::block_link(root, block)
-                }
-                _ => 0,
-            });
-        let mut want = [0usize; LOADED_BLOCKS];
-        for (block, _, _) in Self::loaded_leaves(frames, image) {
-            want[block] += 1;
-        }
-        LOADED.holds(image)
-            && frames.backs(image.blocks(LOADED))
-            && hidden
-            && links
-            && (self.program.l3.iter().zip(want)).all(|(table, want)| {
-                table.entries.iter().filter(|&&entry| entry != 0).count() == want
-            })
-            && Self::loaded_leaves(frames, image)
-                .all(|(block, i, leaf)| self.program.l3[block].entries[i] == leaf)
-    }
-
-    /// Give the program its runs: Frame's blocks go first. The caller
-    /// invalidates the TLB, and rechecks [`Self::maps_loaded`] before it enters.
-    pub fn show_loaded(
-        &mut self,
-        root: u64,
-        frames: LoadedFrames,
-        image: &LoadedImage,
-    ) -> Result<(), MmuError> {
-        if !self.can_show(root, frames, image) {
-            return Err(MmuError::OutOfEarlyRange);
-        }
-        for (_, run) in frames.each() {
-            self.l2_ram.entries[((run >> 21) & 511) as usize] = 0;
-        }
-        let (gigabyte, _) = way_to(LOADED.at(image.entry));
-        self.program.l1.entries[gigabyte] = Self::directory_link(root);
-        self.program.l0.entries[0] = Self::program_link(root);
-        Ok(())
-    }
-
-    /// Take the runs back for Frame's own copies; the tables below the
-    /// program's root stay for [`Self::show_loaded`]. The caller invalidates
-    /// the TLB before it copies.
-    pub fn hide_loaded(
-        &mut self,
-        root: u64,
-        frames: LoadedFrames,
-        image: &LoadedImage,
-    ) -> Result<(), MmuError> {
-        if !self.maps_loaded(root, frames, image) {
-            return Err(MmuError::OutOfEarlyRange);
-        }
-        self.program.l0.entries.fill(0);
-        self.program.l1.entries.fill(0);
-        for (_, run) in frames.each() {
-            self.l2_ram.entries[((run >> 21) & 511) as usize] = Self::run_block(run);
-        }
-        Ok(())
-    }
-
-    /// Clear the loaded-program tables after [`Self::hide_loaded`] and a
-    /// live TLB invalidation (ARMv8 break-before-make before zeroing tables).
-    pub fn clear_loaded_tables(&mut self, root: u64, frames: LoadedFrames) -> Result<(), MmuError> {
-        if !self.program.is_hidden() {
-            return Err(MmuError::OutOfEarlyRange);
-        }
-        self.program.l2.entries.fill(0);
-        for table in &mut self.program.l3 {
-            table.entries.fill(0);
-        }
-        if !frames.each().all(|(_, run)| self.holds_run(root, run)) {
-            return Err(MmuError::OutOfEarlyRange);
-        }
-        Ok(())
-    }
-
-    /// Unmap the program for good and empty its tables; the caller
-    /// invalidates the TLB before scrubbing the frames.
-    pub fn retire_loaded(
-        &mut self,
-        root: u64,
-        frames: LoadedFrames,
-        image: &LoadedImage,
-    ) -> Result<(), MmuError> {
-        self.hide_loaded(root, frames, image)?;
-        self.clear_loaded_tables(root, frames)
-    }
-
     /// Lead the multi-CPU probe's address (`FRM.05`), the first page of
     /// [`LOADED`], to `leaf`, a frame with its writable, executable and user
     /// bits, or nowhere. That is in the kernel's root, where the probe's two
-    /// tasks run too. Refused without a change while a program is mapped, or
-    /// if the probe's tables hold anything else. A page that leads somewhere
+    /// tasks run too. Refused without a change if the probe's tables hold
+    /// anything else. A page that leads somewhere
     /// must lead nowhere first, with the broadcast after it (break-before-make).
     pub fn set_probe_page(
         &mut self,
@@ -901,7 +611,7 @@ impl EarlyArmTables {
         let alone = [&self.probe_l2, &self.probe_l3]
             .iter()
             .all(|table| table.entries[1..].iter().all(|&entry| entry == 0));
-        if !(nowhere || (leaf.is_none() && now == links)) || !alone || !self.program.is_hidden() {
+        if !(nowhere || (leaf.is_none() && now == links)) || !alone {
             return Err(MmuError::DeviceWindowInUse);
         }
         let [top, low] = if leaf.is_some() { links } else { [0; 2] };
@@ -1115,7 +825,6 @@ impl EarlyArmTables {
             l3_c: TranslationTable::empty(),
             probe_l2: TranslationTable::empty(),
             probe_l3: TranslationTable::empty(),
-            program: ProgramTables::empty(),
             leaves: None,
         }
     }
@@ -1191,7 +900,6 @@ impl EarlyArmTables {
         self.l2_remap = TranslationTable::empty();
         self.probe_l2 = TranslationTable::empty();
         self.probe_l3 = TranslationTable::empty();
-        self.program.clear();
         self.leaves = None;
 
         // L1[0]: Device-nGnRnE blocks (`0x0000_0000..0x3FFF_FFFF`), RW + UXN + PXN. The
@@ -1207,7 +915,7 @@ impl EarlyArmTables {
 
         // Populate every L2 2 MiB Normal WBWA block as strictly non-executable (`RW + UXN + PXN`).
         for (i, slot) in self.l2_ram.entries.iter_mut().enumerate() {
-            *slot = Self::run_block(PAGE_SIZE_1G + (i as u64) * PAGE_SIZE_2M);
+            *slot = Self::whole_block(PAGE_SIZE_1G + (i as u64) * PAGE_SIZE_2M);
         }
 
         // Collect the distinct 2 MiB blocks for guards, BootInfo and text.

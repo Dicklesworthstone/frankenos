@@ -7,13 +7,13 @@
 #![forbid(unsafe_code)]
 
 use fos_frame_aarch64::entry::{self, BASE, Behind, EntryFrames, EntryShared, EntryTables};
-use fos_frame_aarch64::mmu::{KERNEL_SPACE, MmuError, PROGRAM_SPACE, translation_base};
+use fos_frame_aarch64::mmu::{FIRST_SPACE, KERNEL_SPACE, MmuError, translation_base};
 use fos_frame_aarch64::vectors::{BROKEN_RETURNS, REFUSED_RETURN, TICK_SYNDROME};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::offset_of;
 
 const KERNEL_ROOT: u64 = translation_base(0x4100_0000, KERNEL_SPACE);
-const PROGRAM_ROOT: u64 = translation_base(0x4100_a000, PROGRAM_SPACE);
+const PROGRAM_ROOT: u64 = translation_base(0x4100_a000, FIRST_SPACE);
 /// This processor. The words of the others are not its own.
 const ME: usize = 1;
 

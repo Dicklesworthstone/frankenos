@@ -12,9 +12,9 @@ use crate::mmu::LOADED;
 use fos_frame_api::mmu::TaskLoss;
 use fos_frame_api::space::{Access, Stop};
 use fos_frame_api::trap::{
-    AddrWidth, Arm64UserContext, CallReport, DebugRegs, Isa, LoadedContext, LoadedImage,
-    LoadedStop, THREAD_YIELD_ID, TICK_NS, UserReturnPlan, UserStep, linux_exit_status,
-    linux_is_yield, loaded_call_resumes,
+    AddrWidth, Arm64UserContext, CallReport, DebugRegs, Isa, LoadedContext, LoadedImage, LoadedIsa,
+    LoadedStop, TICK_NS, UserReturnPlan, UserStep, linux_exit_status, linux_is_yield,
+    loaded_call_resumes,
 };
 
 /// `ESR_EL1` for A64 `SVC #0` from EL0: EC 0x15, IL=1, no immediate.
@@ -304,7 +304,7 @@ const FPSR_USER: u32 = 0xF800_009F;
 
 impl ThreadState {
     /// The floating-point registers as [`LoadedContext`] has them.
-    fn fp(&self) -> [u8; LoadedContext::FP] {
+    pub fn fp(&self) -> [u8; LoadedContext::FP] {
         let mut fp = [0; LoadedContext::FP];
         for (out, half) in fp
             .as_chunks_mut::<8>()
@@ -319,7 +319,7 @@ impl ThreadState {
         fp
     }
 
-    fn set_fp(&mut self, fp: &[u8; LoadedContext::FP]) {
+    pub fn set_fp(&mut self, fp: &[u8; LoadedContext::FP]) {
         let halves = fp.as_chunks::<8>().0;
         for (half, bytes) in self.q.as_flattened_mut().iter_mut().zip(halves) {
             *half = u64::from_le_bytes(*bytes);
@@ -632,6 +632,13 @@ pub const fn tick_count(frequency: u64) -> u64 {
     if ticks == 0 { 1 } else { ticks }
 }
 
+/// The timer's count for the rest of a turn, `time` ns of the [`TICK_NS`] that `tick` lasts. However
+/// little is left, the program has a chance to run.
+pub fn turn_count(tick: u64, time: u64) -> u64 {
+    let count = u128::from(tick) * u128::from(time.min(TICK_NS)) / u128::from(TICK_NS);
+    (count as u64).max(tick / 64).max(1)
+}
+
 /// The first entry of a loaded program (`fos-jotdz`): its entry and initial
 /// SP. Under `Native`, every register is zero except X0 (call gateway), X1
 /// (initial capability handle) and X2 (bootstrap service channel). Under
@@ -656,85 +663,6 @@ pub fn stray_calls(image: &LoadedImage, trap: &UserTrap, after: u64) -> CallRepo
     image.judge_calls(after - INSN, refused, |image| loaded_stop(image, trap, 0))
 }
 
-/// The return from an accepted `thread_yield`: `ERET` to the `RET` after the
-/// stub with every saved register and a zero result in X0.
-pub fn loaded_resume(image: &LoadedImage, trap: &UserTrap) -> Option<(EntryPlan, [u64; 31])> {
-    if !matches!(
-        loaded_stop(image, trap, 0),
-        LoadedStop::Call {
-            id: THREAD_YIELD_ID,
-            ..
-        }
-    ) {
-        return None;
-    }
-    let mut regs = trap.regs;
-    regs[0] = 0;
-    Some((eret_plan(trap.pc, trap.sp, &regs)?, regs))
-}
-
-/// The return from an accepted capability handle call (`HANDLE_CLOSE_ID`,
-/// `HANDLE_DUPLICATE_ID`, `HANDLE_REPLACE_ID`): `ERET` to the `RET` after the
-/// stub with `(value, status)` in `(X0, X1)` and every other saved register
-/// preserved.
-pub fn loaded_resume_call(
-    image: &LoadedImage,
-    trap: &UserTrap,
-    value: u64,
-    status: u64,
-) -> Option<(EntryPlan, [u64; 31])> {
-    if !matches!(
-        loaded_stop(image, trap, 0),
-        LoadedStop::Call { id, .. } if id != THREAD_YIELD_ID && loaded_call_resumes(id)
-    ) {
-        return None;
-    }
-    let mut regs = trap.regs;
-    regs[0] = value;
-    regs[1] = status;
-    Some((eret_plan(trap.pc, trap.sp, &regs)?, regs))
-}
-
-/// The return from an accepted `Personality::Linux` `SVC #0`: `ERET` to the
-/// instruction after `SVC #0` with `ret` in `X0` and `X1..X30` preserved.
-/// `stop` is what [`loaded_stop`] said of `trap` then. The call itself can
-/// have taken its own page away since, and it returns all the same
-/// (`fos-2fzdm`).
-pub fn loaded_resume_linux(
-    stop: &LoadedStop,
-    trap: &UserTrap,
-    ret: u64,
-) -> Option<(EntryPlan, [u64; 31])> {
-    if !matches!(
-        stop,
-        LoadedStop::LinuxSyscall {
-            exit_status: None,
-            ..
-        }
-    ) {
-        return None;
-    }
-    let mut regs = trap.regs;
-    regs[0] = ret;
-    Some((eret_plan(trap.pc, trap.sp, &regs)?, regs))
-}
-
-/// The return from a tick (`fos-3k4gv`): `ERET` to the instruction the program
-/// was at, with every register and the condition flags as they were. `ERET`
-/// takes `SP_EL0` as it is and only EL0 ever uses it, so a program that keeps
-/// something other than its stack there faults when it uses it, or not at all.
-pub fn loaded_after_tick(image: &LoadedImage, trap: &UserTrap) -> Option<(EntryPlan, [u64; 31])> {
-    if loaded_stop(image, trap, 0) != LoadedStop::Tick {
-        return None;
-    }
-    let plan = EntryPlan {
-        sp: trap.sp,
-        flags: trap.status & NZCV,
-        ..eret_plan(trap.pc, 0, &trap.regs)?
-    };
-    Some((plan, trap.regs))
-}
-
 /// The registers of a program that stopped with `trap` and left `thread`.
 pub fn loaded_context(trap: &UserTrap, thread: &ThreadState) -> LoadedContext {
     LoadedContext {
@@ -744,21 +672,6 @@ pub fn loaded_context(trap: &UserTrap, thread: &ThreadState) -> LoadedContext {
         regs: trap.regs,
         fp: thread.fp(),
     }
-}
-
-/// The entry of a Linux program with every register from `context`, its
-/// floating-point ones through `thread` (`fos-m9w0`), and the condition flags.
-/// `None` changes nothing: its next instruction or its stack is no address of
-/// a program's.
-pub fn loaded_resume_at(
-    image: &LoadedImage,
-    at: &LoadedContext,
-    thread: &mut ThreadState,
-) -> Option<(EntryPlan, [u64; 31])> {
-    let plan = eret_plan(at.pc, at.sp, &at.regs).filter(|_| image.is_linux())?;
-    thread.set_fp(&at.fp);
-    let flags = at.flags & NZCV;
-    Some((EntryPlan { flags, ..plan }, at.regs))
 }
 
 /// Classify the trap that ended a loaded entry. Under `Native`, only `SVC #0`
@@ -826,19 +739,103 @@ pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedSto
     }
 }
 
-/// Whether the CPU refused an access to a page that `image` does not have but
-/// the root does (`fos-gmu0o.3.3`). The lower half of a program's root has the
-/// program's own pages only, so then the processor was on another root.
-pub fn met_foreign_page(image: &LoadedImage, trap: &UserTrap) -> bool {
-    const ABORTS: [u8; 2] = [EC_INSTRUCTION_ABORT_LOWER_EL, EC_DATA_ABORT_LOWER_EL];
-    /// A permission fault, at whatever level.
-    const PERMISSION: u64 = 0b0011;
-    let gateway = image.gateway..image.gateway.saturating_add(4096);
-    let own = image.access(trap.far).is_some() || image.gateway != 0 && gateway.contains(&trap.far);
-    ABORTS.contains(&exception_class(trap))
-        && trap.syndrome >> 2 & 0xF == PERMISSION
-        && trap.far < 1 << 48
-        && !own
+/// A loaded program on aarch64.
+#[derive(Clone, Copy, Debug)]
+pub struct LoadedArm;
+
+pub type LoadedProgram = fos_frame_api::trap::LoadedProgram<LoadedArm>;
+
+impl LoadedIsa for LoadedArm {
+    type Trap = UserTrap;
+    type Thread = ThreadState;
+    type Plan = EntryPlan;
+    type Regs = [u64; 31];
+    const ISA: Isa = Isa::Aarch64;
+
+    fn start(image: &LoadedImage) -> Option<(EntryPlan, [u64; 31])> {
+        loaded_start(image)
+    }
+
+    fn after_call(
+        trap: &UserTrap,
+        value: u64,
+        status: Option<u64>,
+    ) -> Option<(EntryPlan, [u64; 31])> {
+        let mut regs = trap.regs;
+        regs[0] = value;
+        regs[1] = status.unwrap_or(regs[1]);
+        Some((eret_plan(trap.pc, trap.sp, &regs)?, regs))
+    }
+
+    /// `ERET` takes `SP_EL0` as it is. Only the program uses it.
+    fn same_place(trap: &UserTrap) -> Option<(EntryPlan, [u64; 31])> {
+        let plan = EntryPlan {
+            sp: trap.sp,
+            flags: trap.status & NZCV,
+            ..eret_plan(trap.pc, 0, &trap.regs)?
+        };
+        Some((plan, trap.regs))
+    }
+
+    fn at(at: &LoadedContext, thread: &mut ThreadState) -> Option<(EntryPlan, [u64; 31])> {
+        let plan = EntryPlan {
+            flags: at.flags & NZCV,
+            ..eret_plan(at.pc, at.sp, &at.regs)?
+        };
+        thread.set_fp(&at.fp);
+        Some((plan, at.regs))
+    }
+
+    fn judge(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedStop {
+        loaded_stop(image, trap, root)
+    }
+
+    fn refused(trap: &UserTrap) -> LoadedStop {
+        LoadedStop::Refused {
+            pc: trap.pc,
+            syndrome: trap.syndrome,
+        }
+    }
+
+    fn fault(trap: &UserTrap) -> Option<(u64, Access)> {
+        Some((trap.far, page_access(trap)?))
+    }
+
+    /// Only a permission fault, at whatever level, says so.
+    fn found_entry(trap: &UserTrap) -> bool {
+        const PERMISSION: u64 = 0b0011;
+        trap.syndrome >> 2 & 0xF == PERMISSION && trap.far < 1 << 48
+    }
+
+    fn interrupted(trap: &UserTrap) -> bool {
+        trap.syndrome == TICK_SYNDROME
+    }
+
+    fn context(trap: &UserTrap, thread: &ThreadState) -> LoadedContext {
+        loaded_context(trap, thread)
+    }
+
+    fn set_stack(trap: &mut UserTrap, sp: u64) -> bool {
+        let taken = eret_plan(trap.pc, sp, &trap.regs).is_some();
+        if taken {
+            trap.sp = sp;
+        }
+        taken
+    }
+
+    /// EL0 writes TPIDR_EL0 itself.
+    fn set_thread_pointer(_: &mut ThreadState, _: u64) -> Option<bool> {
+        None
+    }
+
+    fn set_gs_base(_: &mut ThreadState, _: u64) -> Option<bool> {
+        None
+    }
+
+    fn set_tls(thread: &mut ThreadState, address: u64) -> bool {
+        thread.set_thread_pointer(address);
+        true
+    }
 }
 
 impl UserImage {

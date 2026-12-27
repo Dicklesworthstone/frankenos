@@ -1,10 +1,10 @@
 //! The FrankenOS kernel, booted in a browser tab.
 //!
-//! `fos_boot::nucleus` is the kernel that boots under QEMU, compiled here without a change. Below it
-//! this program puts what a tab does not have: an Arm64 processor ([`cpu`], [`simd`]), the hardware
-//! layer that holds programs and runs them ([`frame`]) and virtio devices ([`devices`]). The kernel
-//! opens the disk, checks the program's SHA-256 against its pin, loads it and answers its Linux
-//! system calls.
+//! `fos_boot` is the kernel that boots under QEMU, compiled here without a change, with its loader and
+//! its address spaces. Below it this program puts what a tab does not have: an Arm64 processor
+//! ([`cpu`], [`simd`]), memory with page tables ([`memory`]), the layer that runs a program on them
+//! ([`frame`]) and virtio devices ([`devices`]). The kernel opens the disk, checks the program's
+//! SHA-256 against its pin, loads it and answers its Linux system calls.
 //!
 //! Standard input is one header line, `FOS <pin> <release> <files> <disk>`, those four parts at those
 //! lengths in bytes, and from then on whatever is typed at the console. Each of the files is a line
@@ -13,6 +13,7 @@
 mod cpu;
 mod devices;
 mod frame;
+mod memory;
 mod simd;
 mod trace;
 
@@ -127,7 +128,7 @@ fn boot(disk: &mut Virtio, console: &mut Virtio, setup: &Setup) -> Result<(), Re
         datagrams: DatagramSockets::default(),
     };
     install(&mut io, &setup.files)?;
-    let mut frame = frame::Frame::new();
+    let mut frame = frame::Frame::new()?;
     let (mut turns, mut marker) = ([0; 2], String::new());
     let seed = std::array::from_fn(|i| RandomState::new().hash_one(i) as u8);
     let result = run_programs(

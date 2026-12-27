@@ -47,10 +47,10 @@ This specification fixes the `FRM.05` page-table interface and TLB shootdown con
    * *Recovery path:* Any discrepancy records the exact first differing vector, both backend names, and both outcomes, failing the gate immediately.
 
 5. **Multi-CPU probe (`ProbeGate`).**
-   * *Owner:* the boot CPU, once, before Nucleus runs. The address is the first page of the loaded program's window, whose tables must be empty. It is supervisor only until the two tasks of `fos-zpsb` run there ([trap-and-user.md](trap-and-user.md)).
+   * *Owner:* the boot CPU, once, before Nucleus runs. The address is the first page of the loaded program's window, but in the kernel's own root, where no program ever has anything. So its tables must be empty. It is supervisor only until the two tasks of `fos-zpsb` run there ([trap-and-user.md](trap-and-user.md)).
    * *Precondition:* a CPU takes part if it joined before the owner began. A later one does nothing.
    * *Linearization point:* a step begins when every CPU has acknowledged the one before. No CPU uses the address while it leads nowhere, since a fault in the kernel ends the boot.
-   * *Terminal state:* the tables are empty again, or no loaded program can be mapped.
+   * *Terminal state:* the tables are empty again, or the boot ends before the first loaded program.
    * *Recovery path:* if a CPU stops acknowledging, the address stays mapped, because that CPU may still use it, and the line says `fail`.
 
 6. **Address spaces over real pages (`Spaces`, `fos-gmu0o.3.3`).** Nucleus decides what is mapped (`VmCore`, [vm.md](vm.md)). `Spaces` writes the tables and keeps the memory safe even if that decision is wrong. It is safe code in `fos-frame-api` over a small `Machine`: load and store an entry, clear and copy a page, encode an entry, drop the translations of a space. The lab and both architectures provide one.

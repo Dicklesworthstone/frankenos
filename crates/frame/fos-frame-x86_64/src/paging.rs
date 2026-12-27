@@ -23,9 +23,7 @@ pub const ADDR_MASK_2M: u64 = 0x000F_FFFF_FFE0_0000;
 
 use crate::user::UserImage;
 use fos_frame_api::mmu::Perm;
-use fos_frame_api::trap::{
-    BLOCK_PAGES, LOADED_BLOCKS, LOADED_WINDOW, LoadedFrames, LoadedImage, LoadedWindow, PageAccess,
-};
+use fos_frame_api::trap::{BLOCK_PAGES, LOADED_BLOCKS, LOADED_WINDOW, LoadedWindow};
 
 /// Where ring 3 sees a loaded program (`fos-xm6wm`, `fos-1njuo`): the pages
 /// of one leaf table for each of its blocks in the lower half's last slot, far
@@ -41,29 +39,11 @@ const LOADED_SLOT: usize = (LOADED.base >> 39) as usize;
 const _: () = assert!(
     LOADED_WINDOW + 1 == LOADED_BLOCKS * ENTRIES_PER_TABLE
         && BLOCK_PAGES == ENTRIES_PER_TABLE
-        && fos_frame_mm::USER_BYTES == PAGE_SIZE_2M
         && LoadedWindow::BLOCK_BYTES as u64 == PAGE_SIZE_2M
         && LOADED.base.trailing_zeros() >= 39
         && LOADED_SLOT == 255
-        && in_one_directory(LOADED)
-        && in_one_directory(LoadedWindow::FIXED)
+        && LoadedWindow::FIXED.base.is_multiple_of(PAGE_SIZE_2M)
 );
-
-/// Whether `window` starts on a block and lies in the first gigabyte of its
-/// top-level entry. So one directory has all of it, in [`ProgramTables`].
-const fn in_one_directory(window: LoadedWindow) -> bool {
-    let (_, first) = way_to(window);
-    window.base.is_multiple_of(PAGE_SIZE_2M)
-        && (window.base >> 30) & 511 == 0
-        && first + LOADED_BLOCKS <= ENTRIES_PER_TABLE
-}
-
-/// The way to `window`: its entry in the top-level table, and its first
-/// block's in the directory.
-const fn way_to(window: LoadedWindow) -> (usize, usize) {
-    let base = window.base;
-    (((base >> 39) & 511) as usize, ((base >> 21) & 511) as usize)
-}
 
 /// A link into this bundle. U grants nothing without a user leaf, and the CPU
 /// sets A on links it walks, so neither bit decides whether the link is ours.
@@ -223,48 +203,9 @@ pub struct EarlyPageTables {
     pub probe_pdpt: PageTable,
     pub probe_pd: PageTable,
     pub probe_pt: PageTable,
-    /// The loaded program's root and tables. No table above leads here.
-    pub program: ProgramTables,
     /// The tables that [`Self::split_blocks`] has linked. Entry `i` is for page
     /// `i` of the RAM that starts at address 0.
     pub leaves: Option<&'static [AtomicU64]>,
-}
-
-/// The root of the loaded program and the tables below it (`fos-gmu0o.3.3`).
-/// A processor is on this root while it runs the program. The lower half is
-/// the program's. The last entry is the one that the kernel's root has, for
-/// the entry part ([`crate::entry`]). Both are there only while Frame lets the
-/// program have its runs.
-#[repr(C, align(4096))]
-pub struct ProgramTables {
-    pub pml4: PageTable,
-    pub pdpt: PageTable,
-    pub pd: PageTable,
-    /// A leaf table for each block of its window.
-    pub pts: [PageTable; LOADED_BLOCKS],
-}
-
-impl ProgramTables {
-    const fn empty() -> Self {
-        Self {
-            pml4: PageTable::empty(),
-            pdpt: PageTable::empty(),
-            pd: PageTable::empty(),
-            pts: [PageTable::empty(); LOADED_BLOCKS],
-        }
-    }
-
-    /// The tables below the root.
-    fn lower(&self) -> impl Iterator<Item = &PageTable> {
-        [&self.pdpt, &self.pd].into_iter().chain(&self.pts)
-    }
-}
-
-/// Whether `table` has in each entry what `want` says, but for the bit that
-/// the CPU sets in the links it walks.
-fn has_links(table: &PageTable, want: impl Fn(usize) -> u64) -> bool {
-    let mut entries = table.entries.iter().enumerate();
-    entries.all(|(i, &entry)| entry & !PTE_ACCESSED == want(i))
 }
 
 /// Pages from the user data address: stack, control page, file window.
@@ -301,6 +242,14 @@ impl EarlyPageTables {
     /// accessed and dirty bits, which allow nothing.
     pub fn maps_boot_data(&self, root: u64, start: u64, len: u64) -> bool {
         self.maps_data(root, start, len, true)
+    }
+
+    /// Whether `root` maps this page of the image's text to itself with an entry of its own, to read and
+    /// to run and for nobody to write.
+    pub fn maps_text(&self, root: u64, page: u64) -> bool {
+        let used = PTE_ACCESSED | PTE_DIRTY;
+        page.is_multiple_of(PAGE_SIZE_4K)
+            && self.leaf(root, page).map(|leaf| leaf & !used) == Some(page | PTE_PRESENT)
     }
 
     pub fn maps_boot_info(&self, root: u64, page: u64) -> bool {
@@ -595,242 +544,19 @@ impl EarlyPageTables {
             })
     }
 
-    /// The leaves a valid loaded image needs (`fos-jotdz`, `fos-1njuo`), by
-    /// block and index in that block's table: its spans and stack on the
-    /// frames of their block's run and (for `Native` only) the call gateway
-    /// RX in the last page, all user and non-global. A page whose block has
-    /// no run has no leaf: [`Self::can_show`] refuses such frames first.
-    /// Under `Personality::Linux` (`gateway == 0`), the native gateway page is
-    /// never mapped for Ring 3 (`FOS-INV-11`).
-    fn loaded_leaves(
-        frames: LoadedFrames,
-        image: &LoadedImage,
-    ) -> impl Iterator<Item = (usize, usize, u64)> + '_ {
-        let user = PTE_PRESENT | PTE_USER;
-        let gateway = (image.gateway != 0).then_some((
-            LOADED_BLOCKS - 1,
-            BLOCK_PAGES - 1,
-            frames.gateway | user,
-        ));
-        let base = LOADED.at(image.entry).base;
-        image
-            .all_spans()
-            .flat_map(move |span| {
-                let access = match span.access {
-                    PageAccess::Read => PTE_NO_EXECUTE,
-                    PageAccess::ReadExecute => 0,
-                    PageAccess::ReadWrite => PTE_WRITABLE | PTE_NO_EXECUTE,
-                };
-                let first = (span.base.saturating_sub(base) / PAGE_SIZE_4K) as usize;
-                (first..first + span.pages).filter_map(move |page| {
-                    let (block, i) = (page / BLOCK_PAGES, page % BLOCK_PAGES);
-                    let run = frames.runs.get(block).copied().flatten()?;
-                    Some((block, i, (run + i as u64 * PAGE_SIZE_4K) | user | access))
-                })
-            })
-            .chain(gateway)
-    }
-
-    /// Where the loaded program's root is, for the bundle at `root`.
-    pub const fn program_root(root: u64) -> u64 {
-        root + core::mem::offset_of!(Self, program.pml4) as u64
-    }
-
     /// A link into the bundle at `root`, to its table at `offset`.
     fn bundle_link(root: u64, offset: usize) -> u64 {
         (root + offset as u64) | PTE_PRESENT | PTE_WRITABLE | PTE_USER
     }
 
-    /// The link to the leaf table of the program's `block`.
-    fn block_link(root: u64, block: usize) -> u64 {
-        let table = core::mem::offset_of!(Self, program.pts) + block * size_of::<PageTable>();
-        Self::bundle_link(root, table)
-    }
-
-    /// Frame's own identity block over `run`.
-    fn run_block(run: u64) -> u64 {
-        run | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | PTE_NO_EXECUTE
-    }
-
-    /// The identity entry that covers exactly `run`.
-    fn run_entry(&self, root: u64, run: u64) -> Option<u64> {
-        let (gb, pd) = self.identity_entry(root, run)?;
-        run.is_multiple_of(PAGE_SIZE_2M)
-            .then(|| self.pds[gb].entries[pd] & !(PTE_ACCESSED | PTE_DIRTY))
-    }
-
-    /// Whether Frame alone reaches `run` (`DEC-25`): its identity block is
-    /// Frame's own RW+NX leaf, the program's root leads nowhere, and the
-    /// kernel's root to no page of the multi-CPU probe.
-    pub fn holds_run(&self, root: u64, run: u64) -> bool {
-        self.pml4.entries[LOADED_SLOT] == 0
-            && has_links(&self.program.pml4, |_| 0)
-            && self.run_entry(root, run) == Some(Self::run_block(run))
-    }
-
-    /// Whether Frame holds every run and `image` can take them: a run for
-    /// each block it names, none twice.
-    fn can_show(&self, root: u64, frames: LoadedFrames, image: &LoadedImage) -> bool {
-        frames.backs(image.blocks(LOADED))
-            && frames.each().all(|(block, run)| {
-                self.holds_run(root, run)
-                    && frames.each().all(|(other, at)| other == block || at != run)
-            })
-    }
-
-    /// Map a staged program in its own root, while no processor is on that
-    /// one. The caller drops the translations of the kernel's root before the
-    /// program is entered. Frame must hold the runs and the program's tables be
-    /// empty, or nothing changes.
-    pub fn install_loaded(
-        &mut self,
-        root: u64,
-        frames: LoadedFrames,
-        image: &LoadedImage,
-    ) -> Result<(), PagingError> {
-        let hw = PTE_ACCESSED | PTE_DIRTY;
-        let gateway = image.gateway == 0
-            || self.leaf(root, frames.gateway).map(|leaf| leaf & !hw)
-                == Some(frames.gateway | PTE_PRESENT);
-        if !gateway
-            || !LOADED.holds(image)
-            || !self.can_show(root, frames, image)
-            || !self.program.lower().all(|table| has_links(table, |_| 0))
-        {
-            return Err(PagingError::OutOfEarlyIdentityRange);
-        }
-        for (block, i, leaf) in Self::loaded_leaves(frames, image) {
-            validate_leaf_pte(leaf)?;
-            self.program.pts[block].entries[i] = leaf;
-        }
-        let (_, first) = way_to(LOADED.at(image.entry));
-        let linked = image.linked_blocks(LOADED);
-        for block in (0..LOADED_BLOCKS).filter(|block| linked & (1 << block) != 0) {
-            self.program.pd.entries[first + block] = Self::block_link(root, block);
-        }
-        self.program.pdpt.entries[0] =
-            Self::bundle_link(root, core::mem::offset_of!(Self, program.pd));
-        self.show_loaded(root, frames, image)?;
-        if !self.maps_loaded(root, frames, image) {
-            return Err(PagingError::WritableAndExecutable);
-        }
-        Ok(())
-    }
-
-    /// Recheck at every entry that the program's root maps exactly the image
-    /// and the entry part: each leaf, each link and no other. The kernel's root
-    /// has nothing for ring 3, and Frame's writable view of the program's
-    /// frames is gone (`DEC-25`). The CPU may have set accessed and dirty bits.
-    pub fn maps_loaded(&self, root: u64, frames: LoadedFrames, image: &LoadedImage) -> bool {
-        let hw = PTE_ACCESSED | PTE_DIRTY;
-        let linked = image.linked_blocks(LOADED);
-        let (slot, first) = way_to(LOADED.at(image.entry));
-        let hidden = self.pml4.entries[LOADED_SLOT] == 0
-            && frames.each().all(|(block, run)| {
-                self.run_entry(root, run) == Some(0)
-                    && frames.each().all(|(other, at)| other == block || at != run)
-            });
-        let link = |offset: usize| Self::bundle_link(root, offset);
-        let links = has_links(&self.program.pml4, |i| match i {
-            crate::entry::SLOT => self.entry_part(),
-            i if i == slot => link(core::mem::offset_of!(Self, program.pdpt)),
-            _ => 0,
-        }) && has_links(&self.program.pdpt, |i| match i {
-            0 => link(core::mem::offset_of!(Self, program.pd)),
-            _ => 0,
-        }) && has_links(&self.program.pd, |i| match i.checked_sub(first) {
-            Some(block) if block < LOADED_BLOCKS && linked & (1 << block) != 0 => {
-                Self::block_link(root, block)
-            }
-            _ => 0,
-        });
-        let mut want = [0usize; LOADED_BLOCKS];
-        for (block, _, _) in Self::loaded_leaves(frames, image) {
-            want[block] += 1;
-        }
-        LOADED.holds(image)
-            && frames.backs(image.blocks(LOADED))
-            && (self.pml4.entries.iter()).all(|&entry| entry & PTE_USER == 0)
-            && hidden
-            && links
-            && (self.program.pts.iter().zip(want)).all(|(table, want)| {
-                table.entries.iter().filter(|&&entry| entry != 0).count() == want
-            })
-            && Self::loaded_leaves(frames, image)
-                .all(|(block, i, leaf)| self.program.pts[block].entries[i] & !hw == leaf)
+    /// Frame's own identity block over the 2 MiB at `start`.
+    fn whole_block(start: u64) -> u64 {
+        start | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE | PTE_NO_EXECUTE
     }
 
     /// The kernel's link to the entry part, as it was made.
     pub fn entry_part(&self) -> u64 {
         self.pml4.entries[crate::entry::SLOT] & !PTE_ACCESSED
-    }
-
-    /// Give the program its runs: Frame's blocks go first. The caller drops
-    /// the translations of the kernel's root, and rechecks
-    /// [`Self::maps_loaded`] before it enters.
-    pub fn show_loaded(
-        &mut self,
-        root: u64,
-        frames: LoadedFrames,
-        image: &LoadedImage,
-    ) -> Result<(), PagingError> {
-        if !self.can_show(root, frames, image) {
-            return Err(PagingError::OutOfEarlyIdentityRange);
-        }
-        for (_, run) in frames.each() {
-            let (gb, pd) = self
-                .identity_entry(root, run)
-                .ok_or(PagingError::OutOfEarlyIdentityRange)?;
-            self.pds[gb].entries[pd] = 0;
-        }
-        let (slot, _) = way_to(LOADED.at(image.entry));
-        self.program.pml4.entries[crate::entry::SLOT] = self.entry_part();
-        self.program.pml4.entries[slot] =
-            Self::bundle_link(root, core::mem::offset_of!(Self, program.pdpt));
-        Ok(())
-    }
-
-    /// Take the runs back for Frame's own copies; the tables below the
-    /// program's root stay for [`Self::show_loaded`]. The caller drops the
-    /// translations of the kernel's root before it copies. Those of the
-    /// program's went when the processor left it.
-    pub fn hide_loaded(
-        &mut self,
-        root: u64,
-        frames: LoadedFrames,
-        image: &LoadedImage,
-    ) -> Result<(), PagingError> {
-        if !self.maps_loaded(root, frames, image) {
-            return Err(PagingError::OutOfEarlyIdentityRange);
-        }
-        self.program.pml4.entries.fill(0);
-        for (_, run) in frames.each() {
-            let (gb, pd) = self
-                .identity_entry(root, run)
-                .ok_or(PagingError::OutOfEarlyIdentityRange)?;
-            self.pds[gb].entries[pd] = Self::run_block(run);
-        }
-        Ok(())
-    }
-
-    /// Unmap the program for good and empty its tables; the caller drops the
-    /// translations of the kernel's root before scrubbing the frames.
-    pub fn retire_loaded(
-        &mut self,
-        root: u64,
-        frames: LoadedFrames,
-        image: &LoadedImage,
-    ) -> Result<(), PagingError> {
-        self.hide_loaded(root, frames, image)?;
-        self.program.pdpt.entries.fill(0);
-        self.program.pd.entries.fill(0);
-        for table in &mut self.program.pts {
-            table.entries.fill(0);
-        }
-        if !frames.each().all(|(_, run)| self.holds_run(root, run)) {
-            return Err(PagingError::OutOfEarlyIdentityRange);
-        }
-        Ok(())
     }
 
     /// The 4 KiB leaf for `addr`, following only links into this bundle.
@@ -904,7 +630,7 @@ impl EarlyPageTables {
                 .ok_or(PagingError::OutOfEarlyIdentityRange)?;
             let entry = self.pds[gb].entries[pd];
             let old = Self::split_of(root, entry);
-            if old.is_none() && entry != Self::run_block(start) {
+            if old.is_none() && entry != Self::whole_block(start) {
                 return Err(PagingError::OutOfEarlyIdentityRange);
             }
             for (i, slot) in table.iter().enumerate() {
@@ -1062,9 +788,8 @@ impl EarlyPageTables {
     /// Lead the multi-CPU probe's address (`FRM.05`), the first page of
     /// [`LOADED`], to `leaf`, a frame with its writable, executable and user
     /// bits, or nowhere. That is in the kernel's root, where the probe's two
-    /// tasks run too. Refused without a change while a program is mapped, or
-    /// if the probe's tables hold anything else. The caller has every CPU drop
-    /// its old translation.
+    /// tasks run too. Refused without a change if the probe's tables hold
+    /// anything else. The caller has every CPU drop its old translation.
     pub fn set_probe_page(
         &mut self,
         root: u64,
@@ -1091,7 +816,7 @@ impl EarlyPageTables {
         let alone = [&self.probe_pdpt, &self.probe_pd, &self.probe_pt]
             .iter()
             .all(|table| table.entries[1..].iter().all(|&entry| entry == 0));
-        if !ours || !alone || !has_links(&self.program.pml4, |_| 0) {
+        if !ours || !alone {
             return Err(PagingError::MmioWindowInUse);
         }
         let [top, middle, low] = if leaf.is_some() { links } else { [0; 3] };
@@ -1117,7 +842,6 @@ impl EarlyPageTables {
             probe_pdpt: PageTable::empty(),
             probe_pd: PageTable::empty(),
             probe_pt: PageTable::empty(),
-            program: ProgramTables::empty(),
             leaves: None,
         }
     }
@@ -1382,12 +1106,8 @@ impl EarlyPageTables {
             &mut self.probe_pdpt,
             &mut self.probe_pd,
             &mut self.probe_pt,
-            &mut self.program.pml4,
-            &mut self.program.pdpt,
-            &mut self.program.pd,
         ]
         .into_iter()
-        .chain(&mut self.program.pts)
         .chain(&mut self.pts)
         {
             table.entries.fill(0);

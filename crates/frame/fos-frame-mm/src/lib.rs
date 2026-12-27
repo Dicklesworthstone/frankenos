@@ -18,14 +18,6 @@ pub use fos_frame_sync::{
 pub const PAGE: u64 = 4096;
 pub const HEAP_PAGES: usize = 64;
 pub const HEAP_BYTES: usize = HEAP_PAGES * PAGE as usize;
-/// The frames behind one block of a loaded program's window: one aligned
-/// 2 MiB run, so Frame's own mapping of it is exactly one block it can take
-/// away (`fos-xm6wm`).
-pub const USER_PAGES: usize = 512;
-/// How many further runs the loaded programs share, running or waiting
-/// (`fos-tak1`, `fos-1njuo`).
-pub const USER_SPARES: usize = 31;
-pub const USER_BYTES: u64 = USER_PAGES as u64 * PAGE;
 /// Dense bitmap window: 1 GiB from `base`, covering 1 GiB guests in O(1)
 /// while overflow conventional RAM extents above `base + WINDOW` are tracked in
 /// [`BootFrames`]'s extra-extent ledger.
@@ -396,10 +388,6 @@ struct BootFramesState {
     above_512m_total: AtomicUsize,
     above_512m_free: AtomicUsize,
     heap_start: AtomicUsize,
-    has_user_run: AtomicBool,
-    user_run: AtomicU64,
-    spares: [AtomicU64; USER_SPARES],
-    spares_carved: AtomicBool,
     /// Where the records of the pages are, or 0.
     records: AtomicU64,
     audited: AtomicBool,
@@ -429,10 +417,6 @@ impl BootFramesState {
             above_512m_total: AtomicUsize::new(0),
             above_512m_free: AtomicUsize::new(0),
             heap_start: AtomicUsize::new(NO_HEAP_START),
-            has_user_run: AtomicBool::new(false),
-            user_run: AtomicU64::new(0),
-            spares: [const { AtomicU64::new(0) }; USER_SPARES],
-            spares_carved: AtomicBool::new(false),
             records: AtomicU64::new(0),
             audited: AtomicBool::new(false),
             extra_extents: [const { ExtraExtent::empty() }; MAX_EXTRA_EXTENTS],
@@ -475,12 +459,6 @@ impl BootFramesState {
         self.above_512m_total.store(0, Ordering::Relaxed);
         self.above_512m_free.store(0, Ordering::Relaxed);
         self.heap_start.store(NO_HEAP_START, Ordering::Relaxed);
-        self.has_user_run.store(false, Ordering::Relaxed);
-        self.user_run.store(0, Ordering::Relaxed);
-        for s in &self.spares {
-            s.store(0, Ordering::Relaxed);
-        }
-        self.spares_carved.store(false, Ordering::Relaxed);
         self.records.store(0, Ordering::Relaxed);
         self.audited.store(false, Ordering::Relaxed);
         let prev_ext = self
@@ -508,20 +486,6 @@ impl BootFramesState {
         self.available.load(Ordering::Relaxed) == self.total.load(Ordering::Relaxed)
             && self.mapped_count.load(Ordering::Relaxed) == 0
             && self.quarantined_count.load(Ordering::Relaxed) == 0
-    }
-
-    fn bitmap_runs(&self) -> usize {
-        if self.base.load(Ordering::Relaxed).is_multiple_of(USER_BYTES) {
-            WORDS / (USER_PAGES / 64)
-        } else {
-            0
-        }
-    }
-
-    /// The words of the bitmap for one run of [`USER_PAGES`].
-    fn run_words(run: usize) -> core::ops::Range<usize> {
-        const RUN: usize = USER_PAGES / 64;
-        run * RUN..(run + 1) * RUN
     }
 
     /// Whether every page of these words is free.
@@ -1056,6 +1020,16 @@ impl BootFrames {
         state.available.load(Ordering::Relaxed)
     }
 
+    /// So many pages [`Self::alloc_numbered`] can give now. A machine with memory above the window has
+    /// more free pages than these.
+    pub fn available_numbered(&self) -> usize {
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        let words = state.active_words.load(Ordering::Relaxed).min(WORDS);
+        let free = state.free[..words].iter();
+        free.map(|word| word.load(Ordering::Relaxed).count_ones() as usize)
+            .sum()
+    }
+
     pub fn total(&self) -> usize {
         let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
         state.total.load(Ordering::Relaxed)
@@ -1081,91 +1055,6 @@ impl BootFrames {
         let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
         let stats = self.lock.stats();
         state.verify_locked(stats)
-    }
-
-    /// Set one aligned run of [`USER_PAGES`] frames aside for user memory,
-    /// for the rest of the boot: the highest whose frames are all free, so
-    /// the low run the kernel heap takes does not move. The pool never lends
-    /// these frames.
-    pub fn carve_user(&self) -> Result<(), &'static str> {
-        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
-        if state.has_user_run.load(Ordering::Relaxed) || !state.is_idle() {
-            return Err("user_run_order");
-        }
-        let base = state.base.load(Ordering::Relaxed);
-        if !base.is_multiple_of(USER_BYTES) {
-            return Err("unaligned_frame_window");
-        }
-        let first = usize::from(base == 0);
-        let max_runs = state
-            .active_words
-            .load(Ordering::Relaxed)
-            .div_ceil(USER_PAGES / 64)
-            .min(state.bitmap_runs());
-        let run = (first..max_runs)
-            .rev()
-            .find(|&run| state.words_free(BootFramesState::run_words(run)));
-        let run = run.ok_or("no_user_run")?;
-        let run_base = state.take_words_locked(BootFramesState::run_words(run));
-        state.user_run.store(run_base, Ordering::Relaxed);
-        state.has_user_run.store(true, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// The run [`Self::carve_user`] set aside.
-    pub fn user_run(&self) -> Option<u64> {
-        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
-        state
-            .has_user_run
-            .load(Ordering::Relaxed)
-            .then(|| state.user_run.load(Ordering::Relaxed))
-    }
-
-    /// After [`Self::carve_user`], set further aligned runs aside, highest
-    /// first, for the blocks of programs that run or wait (`fos-tak1`,
-    /// `fos-d7lsh`).
-    pub fn carve_spares(&self) {
-        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
-        if state.spares_carved.load(Ordering::Relaxed)
-            || !state.has_user_run.load(Ordering::Relaxed)
-            || !state.is_idle()
-        {
-            return;
-        }
-        state.spares_carved.store(true, Ordering::Relaxed);
-        let base = state.base.load(Ordering::Relaxed);
-        let first = usize::from(base == 0);
-        let max_runs = state
-            .active_words
-            .load(Ordering::Relaxed)
-            .div_ceil(USER_PAGES / 64)
-            .min(state.bitmap_runs());
-        let keep = (state.total.load(Ordering::Relaxed) / 4).max(2 * USER_PAGES);
-        for slot in 0..USER_SPARES {
-            if state.spares[slot].load(Ordering::Relaxed) != 0 {
-                continue;
-            }
-            let Some(run) = (first..max_runs)
-                .rev()
-                .find(|&run| state.words_free(BootFramesState::run_words(run)))
-            else {
-                return;
-            };
-            if state.total.load(Ordering::Relaxed) < keep + USER_PAGES {
-                return;
-            }
-            let run_base = state.take_words_locked(BootFramesState::run_words(run));
-            state.spares[slot].store(run_base, Ordering::Relaxed);
-        }
-    }
-
-    /// The runs [`Self::carve_spares`] set aside.
-    pub fn spare_runs(&self) -> [Option<u64>; USER_SPARES] {
-        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
-        core::array::from_fn(|i| {
-            let run = state.spares[i].load(Ordering::Relaxed);
-            (run != 0).then_some(run)
-        })
     }
 
     /// Set memory aside for the rest of the boot: for each page of the window a record of eight bytes, and
@@ -2304,95 +2193,6 @@ mod tests {
         assert_eq!(pool.available(), 1);
     }
 
-    /// `fos-xm6wm`: the user run is the highest whole aligned one, leaves the
-    /// pool for good, and moves neither the heap nor any other frame.
-    #[test]
-    fn carves_one_aligned_user_run_for_good() {
-        let hole = (6 << 20) + 5 * PAGE;
-        let ranges = [1 << 20..hole, hole + PAGE..9 << 20];
-        let mut pool = boxed_pool(0, ranges.clone()).unwrap();
-        let total = pool.available();
-        assert_eq!(pool.user_run(), None);
-        assert_eq!(pool.carve_user(), Ok(()));
-        let run = 4 << 20;
-        assert_eq!(pool.user_run(), Some(run));
-        assert_eq!(pool.available(), total - USER_PAGES);
-        assert!(pool.excludes_boot_span(run, USER_BYTES));
-        assert!(!pool.excludes_boot_page(run - PAGE));
-        assert!(!pool.excludes_boot_page(run + USER_BYTES));
-        assert_eq!(pool.census_twice(), Ok(total - USER_PAGES));
-        let mut whole = boxed_pool(0, ranges).unwrap();
-        whole.census_twice().unwrap();
-        whole.lock.get_mut().audited.store(false, Ordering::Relaxed);
-        pool.lock.get_mut().audited.store(false, Ordering::Relaxed);
-        assert!(whole.prepare_heap(|_, _| true) && pool.prepare_heap(|_, _| true));
-        assert_eq!(
-            pool.lock.get_mut().heap_start.load(Ordering::Relaxed),
-            whole.lock.get_mut().heap_start.load(Ordering::Relaxed)
-        );
-        while let Some(frame) = pool.allocate() {
-            assert!(!(run..run + USER_BYTES).contains(&frame.address()));
-            core::mem::forget(frame);
-        }
-        assert_eq!(pool.carve_user(), Err("user_run_order"));
-        let busy = boxed_pool(0, core::iter::once(run..3 * run)).unwrap();
-        let lent = busy.alloc_id(0, &AlreadyMaskedIrq, &NoopYield).unwrap();
-        assert_eq!(busy.carve_user(), Err("user_run_order"));
-        busy.free_id(lent, 0, &AlreadyMaskedIrq, &NoopYield)
-            .unwrap();
-        assert_eq!(busy.carve_user(), Ok(()));
-        assert_eq!(busy.user_run(), Some(3 * run - USER_BYTES));
-        let off = run + PAGE;
-        let split = boxed_pool(0, core::iter::once(off..off + USER_BYTES)).unwrap();
-        assert_eq!(split.carve_user(), Err("no_user_run"));
-        assert_eq!((split.available(), split.user_run()), (USER_PAGES, None));
-        let odd = boxed_pool(PAGE, core::iter::once(run..3 * run)).unwrap();
-        assert_eq!(odd.carve_user(), Err("unaligned_frame_window"));
-    }
-
-    #[test]
-    fn carves_spare_runs_and_keeps_half_of_the_pool() {
-        const MIB: u64 = 1 << 20;
-        let pool = Box::new(BootFrames::empty());
-        let spares = |end: u64| {
-            pool.init(0, core::iter::once(MIB..end * MIB)).unwrap();
-            pool.carve_spares();
-            assert_eq!(pool.spare_runs(), [None; USER_SPARES]);
-            pool.carve_user().unwrap();
-            let after_user = pool.available();
-            pool.carve_spares();
-            let runs = pool.spare_runs();
-            let taken = runs.iter().flatten().count();
-            let min_keep = (after_user / 4).max(2 * USER_PAGES).min(after_user);
-            assert_eq!(pool.available(), after_user - taken * USER_PAGES);
-            assert!(pool.available() >= min_keep);
-            for run in runs.into_iter().flatten().chain(pool.user_run()) {
-                assert!(pool.excludes_boot_span(run, USER_BYTES));
-            }
-            assert_eq!(pool.census_twice(), Ok(pool.available()));
-            while let Some(frame) = pool.allocate() {
-                let inside = |run: u64| (run..run + USER_BYTES).contains(&frame.address());
-                assert!(!runs.into_iter().flatten().any(inside));
-                core::mem::forget(frame);
-            }
-            runs.map(|run| run.map(|run| run / MIB))
-        };
-        let first =
-            |runs: &[u64]| core::array::from_fn::<_, USER_SPARES, _>(|i| runs.get(i).copied());
-        assert_eq!(
-            spares(33),
-            first(&[28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8])
-        );
-        assert_eq!(spares(10), first(&[6]));
-        assert_eq!(spares(6), [None; USER_SPARES]);
-        assert_eq!(spares(200).iter().flatten().count(), USER_SPARES);
-        let x86_128 = boxed_pool(0, core::iter::once(MIB..84 * MIB)).unwrap();
-        x86_128.carve_user().unwrap();
-        x86_128.carve_spares();
-        let total_runs = 1 + x86_128.spare_runs().iter().flatten().count();
-        assert_eq!((total_runs, x86_128.available()), (31, 5376));
-    }
-
     /// `fos-gmu0o.3.3`: the records have room for every page with a number, lie as high as they can,
     /// leave the pool for good and move nothing else.
     #[test]
@@ -2436,12 +2236,14 @@ mod tests {
                 assert!(!pool.numbered_mapped(|start, len| !(start..start + len).contains(&page)));
             }
             let mut given = Vec::new();
+            assert_eq!(pool.available_numbered(), asked.len());
             while let Ok(id) = pool.alloc_numbered(0, &AlreadyMaskedIrq, &NoopYield) {
                 assert_eq!(id.address, id.index as u64 * PAGE);
                 assert!(id.index < pages);
                 assert!(!(at..at + bytes).contains(&id.address));
                 given.push(id.address);
             }
+            assert_eq!(pool.available_numbered(), 0);
             given.sort_unstable();
             assert!(given == asked);
             let mut blocks = [0; WORDS / 512];
@@ -2470,11 +2272,7 @@ mod tests {
 
         let idle = || boxed_pool(0, core::iter::once(MIB..hole)).unwrap();
         let (mut whole, mut pool) = (idle(), idle());
-        pool.carve_user().unwrap();
-        pool.carve_spares();
-        let runs = pool.spare_runs();
         pool.carve_records().unwrap();
-        assert_eq!(pool.spare_runs(), runs);
         assert!(whole.prepare_heap(|_, _| true) && pool.prepare_heap(|_, _| true));
         assert_eq!(
             pool.lock.get_mut().heap_start.load(Ordering::Relaxed),

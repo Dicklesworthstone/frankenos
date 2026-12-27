@@ -7,7 +7,7 @@ LANE = "GOV.02 registries and unsafe ledger"
 TEST = "gov02_e2e_harness_passes_all_cases"
 REPLAY = "python3 -IB scripts/test_gov02_e2e.py --bin target/debug/registry-check"
 CLEAN = "invariants=57 allowlist=16 ledger_sites=0 models=22 abi_paths=4 unsafe_sites=0 edges=4"
-CLEAN_LIVE = "invariants=57 allowlist=16 ledger_sites=262 models=22 abi_paths=4 unsafe_sites=262 edges=4"
+CLEAN_LIVE = "invariants=57 allowlist=16 ledger_sites=257 models=22 abi_paths=4 unsafe_sites=257 edges=4"
 COMPILED_CASES = frozenset({
     "fn3-compiled-unsafe-control",
     "fn3-omitted-compiled-unsafe-site",
@@ -53,10 +53,10 @@ CASES = (
     ("fn3-omitted-compiled-unsafe-site", 1, "UnsafeLedger 2 SITE-MM-002:crates/frame/fos-frame-mm/src/lib.rs UnledgeredUnsafeSite"),
     ("fn3-site-without-id", 1, "UnsafeLedger 2 crates/frame/fos-frame-mm/src/lib.rs:14 MissingSiteId"),
     ("fn3-site-with-copied-id", 1, "UnsafeLedger 2 SITE-MM-001:crates/frame/fos-frame-mm/src/lib.rs:14 DuplicateId"),
-    ("fn3-freestanding-dropped-site", 1, "UnsafeLedger 219 SITE-X86-028:crates/frame/fos-frame-x86_64/src/hw.rs UnledgeredUnsafeSite"),
-    ("fn3-freestanding-orphan-ledger-row", 1, "UnsafeLedger 263 SITE-ARM-ORPHAN StaleLedgerRow"),
+    ("fn3-freestanding-dropped-site", 1, "UnsafeLedger 216 SITE-X86-028:crates/frame/fos-frame-x86_64/src/hw.rs UnledgeredUnsafeSite"),
+    ("fn3-freestanding-orphan-ledger-row", 1, "UnsafeLedger 258 SITE-ARM-ORPHAN StaleLedgerRow"),
     ("fn3-freestanding-inserted-line", 0, CLEAN_LIVE),
-    ("fn3-freestanding-moved-site", 1, "UnsafeLedger 262 SITE-X86-028:moved_here MovedUnsafeSite"),
+    ("fn3-freestanding-moved-site", 1, "UnsafeLedger 257 SITE-X86-028:moved_here MovedUnsafeSite"),
     ("fn3-forbidden-allowlist-facade", 1, "UnsafeCrates 17 fos-frame-api ForbiddenAllowlistEntry"),
     ("7nn-valid-graft-cap-control", 0, CLEAN.replace("edges=4", "edges=5")),
     ("7nn-shipped-to-lab-edge", 1, "Edges 5 fos-seam-hosted->fos-lab:normal ForbiddenCargoEdge"),

@@ -10,13 +10,13 @@ use core::fmt::Write;
 use core::sync::atomic::Ordering;
 pub use fos_frame_aarch64::vectors::{UserImage, UserTrap};
 use fos_frame_api::trap::{
-    ABI_QUERY_ID, ABI_QUERY_OFFSET, BAD_HANDLE_RESULT, BLOCK_PAGES, CHANNEL_CREATE_ID,
-    CHANNEL_CREATE_OFFSET, CHANNEL_RECEIVE_ID, CHANNEL_RECEIVE_OFFSET, CHANNEL_SEND_ID,
-    CHANNEL_SEND_OFFSET, HANDLE_CLOSE_ID, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_ID,
-    HANDLE_DUPLICATE_OFFSET, HANDLE_REPLACE_ID, HANDLE_REPLACE_OFFSET, HANDLE_REVOKE_ID,
-    HANDLE_REVOKE_OFFSET, LOADED_BLOCKS, MAILBOX_READ_MASK, MAX_LOADED_IO,
-    Personality as TrapPersonality, REGION_CLOSE_ID, REGION_CLOSE_OFFSET, REGION_OPEN_ID,
-    REGION_OPEN_OFFSET, THREAD_EXIT_ID, THREAD_EXIT_OFFSET, THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
+    ABI_QUERY_ID, ABI_QUERY_OFFSET, BAD_HANDLE_RESULT, CHANNEL_CREATE_ID, CHANNEL_CREATE_OFFSET,
+    CHANNEL_RECEIVE_ID, CHANNEL_RECEIVE_OFFSET, CHANNEL_SEND_ID, CHANNEL_SEND_OFFSET,
+    HANDLE_CLOSE_ID, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_ID, HANDLE_DUPLICATE_OFFSET,
+    HANDLE_REPLACE_ID, HANDLE_REPLACE_OFFSET, HANDLE_REVOKE_ID, HANDLE_REVOKE_OFFSET,
+    MAILBOX_READ_MASK, MAX_LOADED_IO, Personality as TrapPersonality, REGION_CLOSE_ID,
+    REGION_CLOSE_OFFSET, REGION_OPEN_ID, REGION_OPEN_OFFSET, THREAD_EXIT_ID, THREAD_EXIT_OFFSET,
+    THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
 };
 pub use fos_frame_api::trap::{
     LOADED_SPANS, LOADED_SPARES, LOADED_WINDOW, LoadedEntry, LoadedImage, LoadedSpan, LoadedStep,
@@ -8808,22 +8808,30 @@ const KILLED_THREAD: u64 = 5;
 const LOADED_ENTRIES: usize = 16;
 /// Memory units funded per loaded instance (entries + kernel objects + nested subregions).
 const LOADED_MEMORY: u64 = 48;
+/// What an address space costs its region: the object, the root's handle to it, and that
+/// processors use its tables.
+const SPACE_UNITS: u64 = 3;
+/// The most address spaces that a Linux program can have, one for each of its processes.
+const GUEST_SPACES: usize = LOADED_SPARES + 1;
+// Besides its first handle, a Linux program has nothing in the kernel but its spaces.
+const _: () = assert!(GUEST_SPACES as u64 * SPACE_UNITS < LOADED_MEMORY);
 /// Maximum nested child regions one loaded instance may carve via `region_open`.
 const MAX_LOADED_SUBREGIONS: usize = 4;
 /// Maximum `NUC.07` channel pairs one loaded instance may hold simultaneously.
 const MAX_LOADED_CHANNELS: usize = 8;
 /// Maximum in-flight transferred capability handles escrowed in channels.
 const MAX_LOADED_ESCROW: usize = 12;
-const LOADED_GRANT: Budget = loaded_grant(LOADED_CALL_COUNT);
-const GUEST_GRANT: Budget = loaded_grant(GUEST_CALL_COUNT);
+const LOADED_GRANT: Budget = loaded_grant(LOADED_CALL_COUNT, LOADED_MEMORY + SPACE_UNITS);
+/// Each `fork` and each `execve` can end a space later, and that takes a unit of its own.
+const GUEST_GRANT: Budget = loaded_grant(2 * GUEST_CALL_COUNT, LOADED_MEMORY);
 
 /// One loaded instance's budget for `calls` calls.
-const fn loaded_grant(calls: u64) -> Budget {
+const fn loaded_grant(calls: u64, memory: u64) -> Budget {
     let mut grant = Budget::cost(0);
     // One protected unit for teardown plus memory/object/subregion headroom.
-    grant.cpu = calls + 1 + LOADED_MEMORY;
-    grant.memory_guarantee = LOADED_MEMORY;
-    grant.memory_limit = LOADED_MEMORY;
+    grant.cpu = calls + 1 + memory;
+    grant.memory_guarantee = memory;
+    grant.memory_limit = memory;
     grant.priority_ceiling = 4;
     grant
 }
@@ -8862,17 +8870,26 @@ pub struct ComposedProgram<'a> {
     window: LoadedWindow,
 }
 
+/// Why the boot gives up a first program that stopped at no call.
+fn loaded_end(stop: LoadedStop) -> &'static str {
+    match stop {
+        LoadedStop::NoMemory => "reason=loaded_memory",
+        _ => "reason=loaded_refused",
+    }
+}
+
 /// Hand Frame one piece of the next program.
 fn stage_piece(enter: &mut LoadedEntry<'_>, va: u64, src: &[u8]) -> Result<(), &'static str> {
     match enter(LoadedStep::Stage { va, src })? {
         LoadedStop::MemoryOk(len) if len == src.len() => Ok(()),
+        LoadedStop::MemoryDenied => Err("reason=loaded_memory"),
         _ => Err("reason=loaded_stage"),
     }
 }
 
 impl ComposedProgram<'_> {
-    /// Hand every byte to Frame. Nothing runs until the start, and an error
-    /// here means it never does. A Linux program can start its own file
+    /// Tell Frame the layout and hand it every byte. Nothing runs until the start,
+    /// and an error here means it never does. A Linux program can start its own file
     /// again, so Frame keeps the image of one that was read and found right,
     /// and the next start of the same unchanged file takes that (`fos-atbv8`).
     /// The stack is never part of it.
@@ -8884,6 +8901,9 @@ impl ComposedProgram<'_> {
         budget: &mut AllocBudget,
     ) -> Result<(), &'static str> {
         const STAGE: &str = "reason=loaded_stage";
+        let LoadedStop::MemoryOk(_) = enter(LoadedStep::Plan(&self.image))? else {
+            return Err(STAGE);
+        };
         match &self.file {
             LoadedFile::Memory(elf) => {
                 for (va, from, to) in self.pieces.iter().flatten().copied() {
@@ -9636,6 +9656,96 @@ fn run_loaded<I: LoadedIo>(
     })
 }
 
+/// The region that pays for the address spaces of a program.
+#[derive(Clone, Copy)]
+struct Home<'a> {
+    regions: &'a Regions,
+    region: RegionKey,
+}
+
+impl Home<'_> {
+    /// Name the space of the program that starts next, or of the child in `slot`, and give it
+    /// to this region. Nobody is in it yet. A region that cannot pay leaves the space without
+    /// an owner, and then the answer is its name for [`Self::refuse`].
+    fn attach(
+        self,
+        enter: &mut LoadedEntry<'_>,
+        slot: Option<usize>,
+        budget: &mut AllocBudget,
+    ) -> Result<Result<HandleValue, u64>, &'static str> {
+        let LoadedStop::Space(name) = enter(LoadedStep::Space { slot })? else {
+            return Err("reason=loaded_space");
+        };
+        match self.regions.attach(self.region, name, budget) {
+            Ok(handle) => Ok(Ok(handle)),
+            Err(RegionError::Exhausted | RegionError::OutOfMemory) => Ok(Err(name)),
+            Err(_) => Err("reason=loaded_region"),
+        }
+    }
+
+    /// The space without an owner goes again. Its program has gone before it.
+    fn refuse(enter: &mut LoadedEntry<'_>, name: u64) -> Result<(), &'static str> {
+        if enter(LoadedStep::EndSpace(name))? == LoadedStop::Space(name) {
+            Ok(())
+        } else {
+            Err("reason=loaded_space")
+        }
+    }
+
+    /// The last program in this space has ended, and so the space ends too. If the region is
+    /// closing already, its own end takes the space along.
+    fn detach(self, enter: &mut LoadedEntry<'_>, handle: HandleValue) -> Result<(), &'static str> {
+        let mut end = LoadedEnd::new(enter, true);
+        match self.regions.detach(handle, |space| end.space(space)) {
+            Ok(()) | Err(RegionError::Closing) => Ok(()),
+            Err(_) => Err(end.failed.unwrap_or("reason=loaded_region")),
+        }
+    }
+}
+
+/// What the end of a program's region asks of the loader.
+struct LoadedEnd<'a, 'b> {
+    enter: &'a mut LoadedEntry<'b>,
+    /// Another program goes on. What belongs to no space goes with the last one.
+    beside: bool,
+    /// The loader's own reason. An error of the region has no words for it.
+    failed: Option<&'static str>,
+}
+
+impl<'a, 'b> LoadedEnd<'a, 'b> {
+    fn new(enter: &'a mut LoadedEntry<'b>, beside: bool) -> Self {
+        Self {
+            enter,
+            beside,
+            failed: None,
+        }
+    }
+
+    fn step(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, RegionError> {
+        (self.enter)(step).map_err(|reason| {
+            self.failed = self.failed.or(Some(reason));
+            RegionError::Denied
+        })
+    }
+}
+
+impl TakeDown for LoadedEnd<'_, '_> {
+    fn space(&mut self, space: u64) -> Result<u64, RegionError> {
+        match self.step(LoadedStep::EndSpace(space))? {
+            LoadedStop::Space(name) => Ok(name),
+            _ => Err(RegionError::Denied),
+        }
+    }
+
+    fn memory(&mut self, _region: RegionKey) -> Result<(), RegionError> {
+        if self.beside || self.step(LoadedStep::Unload)? == LoadedStop::MemoryOk(0) {
+            Ok(())
+        } else {
+            Err(RegionError::Denied)
+        }
+    }
+}
+
 /// A program that the boot has let in, and what the root keeps for it.
 #[derive(Clone, Copy)]
 struct Loaded {
@@ -9680,6 +9790,24 @@ impl Loaded {
             }
             _ => Err("reason=loaded_region"),
         }
+    }
+
+    fn home<'a>(&self, regions: &'a Regions) -> Home<'a> {
+        Home {
+            regions,
+            region: self.handles.child,
+        }
+    }
+
+    /// The program is loaded. Its space gets its owner before the program starts.
+    fn own_space(
+        &self,
+        regions: &Regions,
+        enter: &mut LoadedEntry<'_>,
+        budget: &mut AllocBudget,
+    ) -> Result<HandleValue, &'static str> {
+        let owned = self.home(regions).attach(enter, None, budget)?;
+        owned.map_err(|_| "reason=loaded_memory")
     }
 
     /// Its thread is ready, with time for `calls` calls.
@@ -9755,9 +9883,10 @@ impl Loaded {
         Ok(())
     }
 
-    /// Its thread has ended after `calls` calls, and it owns at most `entries` handles. Close
-    /// its region and let go of the object that it could read. Returns the processor time that
-    /// it used and what the root got back.
+    /// Its thread has ended after `calls` calls, and it owns at most `entries` handles, those
+    /// to its spaces included. Close its region, which ends the spaces, and let go of the
+    /// object that it could read. Returns the processor time that it used and what the root
+    /// got back.
     #[inline(never)]
     fn retire(
         &self,
@@ -9765,12 +9894,13 @@ impl Loaded {
         evidence: &mut EvidenceRuntime,
         (calls, entries): (u64, usize),
         killed: bool,
+        mut end: LoadedEnd<'_, '_>,
         budget: &mut AllocBudget,
     ) -> Result<(u64, u64), &'static str> {
         const REGION: &str = "reason=loaded_region";
         const EVIDENCE: &str = "reason=nucleus_evidence";
-        let retired = regions.retire(&self.handles, self.grant, entries, calls);
-        let used = retired.map_err(|_| REGION)?;
+        let retired = regions.retire(&self.handles, self.grant, entries, calls, &mut end);
+        let used = retired.map_err(|_| end.failed.unwrap_or(REGION))?;
         if killed {
             evidence
                 .emit_supervision_restart(ROOT_REGION, EVIDENCE_SVC_WITNESSD, budget)
@@ -10142,7 +10272,7 @@ fn loaded_region_close(
     let place = places.find(|place| **place == Some(region));
     let place = place.ok_or(AbiErr::AccessDenied)?;
     let refund = regions.look(region)?.cpu_free;
-    regions.close(region)?;
+    regions.close(region, &mut NoSpaces)?;
     *place = None;
     ipc.subregions_closed += 1;
     drop_handle(regions, handles.table, handle);
@@ -10959,6 +11089,7 @@ fn loaded_channel_send<I: LoadedIo>(
         })? {
             LoadedStop::MemoryOk(n) if n == len => {}
             LoadedStop::MemoryDenied => return Ok((0, abi_err_bits(AbiErr::BadAddress))),
+            LoadedStop::NoMemory => return Ok((0, abi_err_bits(AbiErr::NoMemory))),
             _ => return Err("reason=loaded_memory"),
         }
     }
@@ -11061,6 +11192,7 @@ fn loaded_channel_receive(
         })? {
             LoadedStop::MemoryOk(n) if n == payload.len() => {}
             LoadedStop::MemoryDenied => return Ok((abi_err_bits(AbiErr::BadAddress), 0)),
+            LoadedStop::NoMemory => return Ok((abi_err_bits(AbiErr::NoMemory), 0)),
             _ => return Err("reason=loaded_memory"),
         }
     }
@@ -11102,7 +11234,8 @@ fn teardown_loaded_ipc(
     };
     for region in ipc.subregions.iter_mut().rev() {
         if let Some(region) = region.take() {
-            regions.close(region).map_err(|_| "reason=loaded_region")?;
+            let closed = regions.close(region, &mut NoSpaces);
+            closed.map_err(|_| "reason=loaded_region")?;
             ipc.subregions_closed += 1;
         }
     }
@@ -11233,6 +11366,7 @@ fn run_instance<I: LoadedIo>(
     }
     composed.stage(enter, services.as_deref_mut(), budget)?;
     drop(composed);
+    loaded.own_space(regions, enter, budget)?;
     let mut stop = enter(LoadedStep::Start(&image))?;
     let mut dispatcher = GatewayDispatcher::new();
     let mut space: Option<ProcessSpace> = None;
@@ -11248,7 +11382,7 @@ fn run_instance<I: LoadedIo>(
             args,
         } = stop
         else {
-            break Err("reason=loaded_refused");
+            break Err(loaded_end(stop));
         };
         if instruction != image.gateway + 16 * u64::from(id) {
             break Err("reason=loaded_gateway");
@@ -11488,8 +11622,9 @@ fn run_instance<I: LoadedIo>(
         return Err(KILL);
     }
     loaded.stop(sched, regions, was_killed, budget)?;
-    let most = (calls, LOADED_ENTRIES + MAX_LOADED_ESCROW);
-    let (spent, refund) = loaded.retire(regions, evidence, most, was_killed, budget)?;
+    let most = (calls, LOADED_ENTRIES + MAX_LOADED_ESCROW + 1);
+    let end = LoadedEnd::new(enter, false);
+    let (spent, refund) = loaded.retire(regions, evidence, most, was_killed, end, budget)?;
     if let Some(supervisor) = supervisor {
         supervisor.closed(sched, handles.number, budget)?;
     }
@@ -11507,7 +11642,7 @@ mod regions;
 mod signal;
 mod zone_files;
 
-use regions::{Regions, UserHandles};
+use regions::{NoSpaces, Regions, TakeDown, UserHandles};
 
 use fos_nucleus_region::graft_tier0::calls;
 use fos_nucleus_region::graft_tier0::datagram_calls::{self, Datagrams};
@@ -11600,7 +11735,7 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
             SECCOMP_SET_MODE_FILTER as LINUX_SECCOMP_SET_MODE_FILTER,
         },
         seccomp_flag::SECCOMP_FILTER_FLAG_TSYNC as LINUX_SECCOMP_FILTER_FLAG_TSYNC,
-        signal::{SIGCHLD as LINUX_SIGCHLD, SIGSEGV as LINUX_SIGSEGV},
+        signal::{SIGCHLD as LINUX_SIGCHLD, SIGKILL as LINUX_SIGKILL, SIGSEGV as LINUX_SIGSEGV},
         sock::{
             SOCK_DGRAM as LINUX_SOCK_DGRAM, SOCK_SEQPACKET as LINUX_SOCK_SEQPACKET,
             SOCK_STREAM as LINUX_SOCK_STREAM,
@@ -13636,6 +13771,10 @@ struct LinuxTask {
     usage: process_calls::Usage,
     /// The program in its memory.
     image: LoadedImage,
+    /// The root of its address space, or zero until it has made a call.
+    root: u64,
+    /// The kernel's handle to that space. A process in memory that its parent lent it has none.
+    space: Option<HandleValue>,
     heap: Heap,
     /// Where `brk` and `mmap` give out pages, and how many there are.
     mmap_base: u64,
@@ -13648,8 +13787,6 @@ struct LinuxTask {
     mmap_files: [u64; LOADED_WINDOW.div_ceil(64)],
     /// Where its relative paths start.
     cwd: HeldDir,
-    /// Bitmask of 2 MiB window blocks (`0..LOADED_BLOCKS`) currently backed by a Frame run.
-    backed_blocks: u8,
     signals: signal_calls::Signals,
     /// Bytes already transferred by the suspended operation, including a
     /// receive that wrote a prefix into user memory before waiting for more.
@@ -13762,13 +13899,7 @@ impl Descriptors {
 impl LinuxTask {
     /// Give `image` the process's memory, with `mmap` for its anonymous pages
     /// and `restorer` for its kernel-supplied signal trampoline if any.
-    fn runs(
-        &mut self,
-        image: LoadedImage,
-        window: LoadedWindow,
-        mmap: (u64, u16),
-        restorer: Option<u64>,
-    ) {
+    fn runs(&mut self, image: LoadedImage, mmap: (u64, u16), restorer: Option<u64>) {
         // Without a pool the heap stays empty, at the end of the data.
         let brk = if mmap.0 != 0 {
             mmap.0
@@ -13785,12 +13916,11 @@ impl LinuxTask {
         self.restorer = restorer;
         self.mmap_used = [0; LOADED_WINDOW.div_ceil(64)];
         self.mmap_files = [0; LOADED_WINDOW.div_ceil(64)];
-        self.backed_blocks = image.blocks(window) as u8;
         (self.fs_base, self.gs_base) = (0, 0);
         self.settings = self.settings.anew();
         self.peer = None;
         self.leader_code = 0;
-        self.image = image;
+        (self.image, self.root) = (image, 0);
     }
 }
 
@@ -13848,6 +13978,8 @@ enum LinuxWake {
     /// Its call made this child and returns once that starts a program or ends.
     /// If it `lends` its memory, the child uses that until then (`vfork`).
     Vfork { child: u64, lends: bool },
+    /// It does not: the kernel has no page for what it stores in its memory first.
+    NoMemory,
 }
 
 /// A process outside the window, in Frame's spare `slot`.
@@ -13891,7 +14023,7 @@ enum LinuxTurn {
     Wait(LinuxWake),
     /// Another process took the window, and goes on like this.
     Woke(LinuxWake),
-    /// A new program started and stopped here (`execve`).
+    /// A new program started and stopped here (`execve`), or this one can't go on.
     Stopped(LoadedStop),
 }
 
@@ -14743,6 +14875,23 @@ impl LinuxProcState {
         }
     }
 
+    /// The address space of the live program, which made a call from the one with
+    /// `root`. Each memory keeps the root of its first call, and only processes that
+    /// share their memory (`vfork`) have the same.
+    fn space_of(&mut self, root: u64) -> Option<ProcessSpace> {
+        if self.task.root == 0 {
+            let is_taken = self.parked.iter().any(|parked| parked.task.root == root);
+            if !root.is_multiple_of(PAGE as u64) || is_taken {
+                return None;
+            }
+            self.task.root = root;
+        }
+        if root == 0 || self.task.root != root {
+            return None;
+        }
+        ProcessSpace::new(root, Personality::Linux, None).ok()
+    }
+
     /// The first free spare.
     fn free_slot(&self) -> Option<usize> {
         (0..LOADED_SPARES).find(|slot| {
@@ -14805,7 +14954,7 @@ impl LinuxProcState {
         match wake {
             LinuxWake::Vfork { .. } => false,
             _ if self.signals.acts(pid, signals) => true,
-            LinuxWake::Return(_) | LinuxWake::Tick => true,
+            LinuxWake::Return(_) | LinuxWake::Tick | LinuxWake::NoMemory => true,
             LinuxWake::Files(_, wait) => {
                 wait.until.is_some_and(|at| at <= self.now) || self.has_found(wait, moved)
             }
@@ -15025,6 +15174,8 @@ fn alloc_linux_proc_state(
         leader_code: 0,
         usage: process_calls::Usage::default(),
         image,
+        root: 0,
+        space: None,
         heap: Heap { start: 0, now: 0 },
         mmap_base: 0,
         mmap_pages: 0,
@@ -15032,7 +15183,6 @@ fn alloc_linux_proc_state(
         mmap_used: [0; LOADED_WINDOW.div_ceil(64)],
         mmap_files: [0; LOADED_WINDOW.div_ceil(64)],
         cwd: HeldDir::ROOT,
-        backed_blocks: 0,
         signals: signal_calls::Signals::default(),
         moved: 0,
         fs_base: 0,
@@ -15042,7 +15192,7 @@ fn alloc_linux_proc_state(
         umask: 0o022,
         settings: calls::Settings::new(BOOT_MAX_DESCRIPTORS as u64),
     };
-    task.runs(image, window, mmap, restorer);
+    task.runs(image, mmap, restorer);
     let mut kept = [0; BOOT_MAX_FDS];
     for (kept, file) in kept.iter_mut().zip(&fds) {
         *kept = file.as_ref().map_or(0, linux_access_mode) as u32;
@@ -15111,6 +15261,7 @@ fn linux_read_user(
         })? {
             LoadedStop::MemoryOk(n) if n == take => off += take,
             LoadedStop::MemoryDenied => return Ok(Err(-LINUX_EFAULT)),
+            LoadedStop::NoMemory => return Ok(Err(-LINUX_ENOMEM)),
             _ => return Err("reason=loaded_memory"),
         }
     }
@@ -15135,6 +15286,7 @@ fn linux_write_user(
         })? {
             LoadedStop::MemoryOk(n) if n == take => off += take,
             LoadedStop::MemoryDenied => return Ok(Err(-LINUX_EFAULT)),
+            LoadedStop::NoMemory => return Ok(Err(-LINUX_ENOMEM)),
             _ => return Err("reason=loaded_memory"),
         }
     }
@@ -22323,7 +22475,6 @@ fn linux_protect_where(
     match enter(LoadedStep::Remap(&image))? {
         LoadedStop::MemoryOk(_) => {
             proc.task.image = image;
-            proc.task.backed_blocks |= image.blocks(proc.window) as u8;
             Ok(Ok(()))
         }
         LoadedStop::MemoryDenied => Ok(Err(-LINUX_ENOMEM)),
@@ -22366,9 +22517,8 @@ impl<I: LoadedIo> Memory for GuestFiles<'_, '_, I> {
         self.proc.came_empty(self.proc.page_of(at))
     }
 
-    /// A page that the process does not have is mapped nowhere and all zero
-    /// (`fos-1njuo`): Frame backs a block with a zero run, and [`linux_unmap`]
-    /// zeroes what it takes back.
+    /// A page that the process does not have has no memory either: [`linux_unmap`]
+    /// gave it back. So it is zero when it is used again (`fos-1njuo`).
     fn map(
         &mut self,
         at: core::ops::Range<u64>,
@@ -22377,10 +22527,16 @@ impl<I: LoadedIo> Memory for GuestFiles<'_, '_, I> {
     ) -> Result<Result<(), i64>, Self::Stop> {
         let Self { enter, proc, .. } = self;
         let pages = proc.page_of(at.start)..proc.page_of(at.end);
+        let access = linux_access(access);
+        let is_same = |page| proc.came_empty(page) && proc.access(page) == access;
+        if !for_file && pages.clone().all(is_same) {
+            // Only the bytes go, as `MADV_DONTNEED` wants it.
+            return linux_release(enter, proc, pages).map(Ok);
+        }
         if let Err(errno) = linux_unmap(enter, proc, pages.clone())? {
             return Ok(Err(errno));
         }
-        let mapped = linux_protect(enter, proc, pages.clone(), linux_access(access))?;
+        let mapped = linux_protect(enter, proc, pages.clone(), access)?;
         if mapped.is_ok() {
             proc.mmap_mark(pages, true, for_file);
         }
@@ -22392,8 +22548,9 @@ impl<I: LoadedIo> Memory for GuestFiles<'_, '_, I> {
         linux_unmap(self.enter, self.proc, pages)
     }
 
-    /// The program's own pages always keep some access, and the stack and the
-    /// kernel's page for `sigreturn` what they have.
+    /// The program's own pages always keep some access, its code is never written
+    /// (FOS-INV-11), and the stack and the kernel's page for `sigreturn` keep what
+    /// they have.
     fn protect(
         &mut self,
         at: core::ops::Range<u64>,
@@ -22403,8 +22560,10 @@ impl<I: LoadedIo> Memory for GuestFiles<'_, '_, I> {
         let access = linux_access(access);
         let pool = self.proc.pool();
         for page in pages.clone().filter(|page| !pool.contains(page)) {
-            let fixed = self.proc.is_fixed(page) && self.proc.access(page) != access;
-            if access.is_none() || fixed {
+            let (proc, at) = (&*self.proc, self.proc.page_at(page));
+            let fixed = proc.is_fixed(page) && proc.access(page) != access;
+            let writes = access == Some(PageAccess::ReadWrite);
+            if access.is_none() || fixed || writes && proc.shown.is_code(proc.task.pid, at) {
                 let (gap, errno) = (LinuxGap::OwnPages, -LINUX_EACCES);
                 let services = self.services.as_deref_mut();
                 let told = linux_gap(self.proc, services, gap, errno, "mprotect_own");
@@ -22460,35 +22619,8 @@ fn linux_access(access: Access) -> Option<PageAccess> {
     }
 }
 
-#[inline(never)]
-fn linux_zero_user_page(
-    enter: &mut LoadedEntry<'_>,
-    page: u64,
-) -> Result<Result<(), i64>, &'static str> {
-    static ZEROS: [u8; MAX_LOADED_IO] = [0u8; MAX_LOADED_IO];
-    for at in (page..page + PAGE as u64).step_by(ZEROS.len()) {
-        if let Err(errno) = linux_write_user(enter, at, &ZEROS)? {
-            return Ok(Err(errno));
-        }
-    }
-    Ok(Ok(()))
-}
-
-/// How many spans the window takes, without the stack's, if each page has the
-/// access that `of` gives.
-fn linux_spans(of: impl Fn(usize) -> Option<PageAccess>) -> usize {
-    let mut last = None;
-    let mut spans = 0;
-    for page in 0..FIRST_STACK_PAGE {
-        let now = of(page);
-        spans += usize::from(now.is_some() && now != last);
-        last = now;
-    }
-    spans
-}
-
-/// Take away those of `pages` that the process has. One that `brk` and `mmap` can
-/// give out again is zeroed. If there is an errno, no page changed.
+/// Take away those of `pages` that the process has, and give their memory back.
+/// If there is an errno, nothing changed.
 #[inline(never)]
 fn linux_unmap(
     enter: &mut LoadedEntry<'_>,
@@ -22502,69 +22634,21 @@ fn linux_unmap(
     if pages.clone().any(|page| proc.is_fixed(page)) {
         return Ok(Err(-LINUX_EINVAL));
     }
-    // Frame scrubs and takes back a whole block that keeps no page, not even one
-    // without access (`fos-yjloe`). In the other blocks that have memory, what
-    // goes is zeroed here, and has to be writable for that.
-    let pool = proc.pool();
-    let mut emptied = 0u16;
-    let mut zeroed = [const { None }; LOADED_BLOCKS];
-    for (block, zeroed) in zeroed.iter_mut().enumerate() {
-        if proc.task.backed_blocks & (1 << block) == 0 {
-            continue;
-        }
-        let mut all = block * BLOCK_PAGES..((block + 1) * BLOCK_PAGES).min(LOADED_WINDOW);
-        let from = pages.start.max(pool.start).max(all.start);
-        let part = from..pages.end.min(pool.end).min(all.end);
-        if !all.any(|page| !pages.contains(&page) && proc.has_page(page)) {
-            emptied |= 1 << block;
-        } else if part.clone().any(|page| proc.mmap_taken(page)) {
-            *zeroed = Some(part);
-        }
-    }
-    // Every step has to fit in the spans before the first one is made.
-    let gone = |page: usize| {
-        let stays = !pages.contains(&page);
-        stays.then(|| proc.access(page)).flatten()
-    };
-    if linux_spans(gone) > LOADED_SPANS {
-        return Ok(Err(-LINUX_ENOMEM));
-    }
-    for step in (0..LOADED_BLOCKS).filter(|&step| zeroed[step].is_some()) {
-        let during = |page: usize| {
-            let mut done = zeroed[..=step].iter().flatten();
-            if done.any(|part: &core::ops::Range<usize>| part.contains(&page)) {
-                Some(PageAccess::ReadWrite)
-            } else {
-                proc.access(page)
-            }
-        };
-        if linux_spans(during) > LOADED_SPANS {
-            return Ok(Err(-LINUX_ENOMEM));
-        }
-    }
-    for part in zeroed.into_iter().flatten() {
-        if let Err(errno) = linux_protect(enter, proc, part.clone(), Some(PageAccess::ReadWrite))? {
-            return Ok(Err(errno));
-        }
-        for page in part {
-            if proc.mmap_taken(page)
-                && let Err(errno) = linux_zero_user_page(enter, proc.page_at(page))?
-            {
-                return Ok(Err(errno));
-            }
-        }
-    }
     if let Err(errno) = linux_protect(enter, proc, pages.clone(), None)? {
         return Ok(Err(errno));
     }
-    proc.mmap_mark(pages, false, false);
-    if emptied != 0 {
-        match enter(LoadedStep::Release(emptied))? {
-            LoadedStop::MemoryOk(_) => proc.task.backed_blocks &= !(emptied as u8),
-            _ => return Err("reason=loaded_process"),
-        }
-    }
-    Ok(Ok(()))
+    proc.mmap_mark(pages.clone(), false, false);
+    linux_release(enter, proc, pages).map(Ok)
+}
+
+/// Give back the memory of `pages`. Who uses one of them next finds zeros.
+fn linux_release(
+    enter: &mut LoadedEntry<'_>,
+    proc: &LinuxProcState,
+    pages: core::ops::Range<usize>,
+) -> Result<(), &'static str> {
+    let (va, pages) = (proc.page_at(pages.start), pages.len());
+    linux_move(enter, LoadedStep::Release { va, pages })
 }
 
 /// What `poll` reports of the open file `idx`, or none for one that there is nothing to wait for
@@ -23289,18 +23373,21 @@ fn linux_call<I: LoadedIo>(
 }
 
 /// A TID store is a user access after creation. A fault cannot unwind
-/// the new task. Only a successful clear wakes a waiter. Frame failures
-/// still end the instance.
+/// the new task. Only a successful clear wakes a waiter. `None`: the kernel
+/// has no page for it, and the process ends as at any page that it can't get.
+/// Frame failures still end the instance.
 fn linux_store_tid(
     enter: &mut LoadedEntry<'_>,
     address: u64,
     value: u32,
-) -> Result<bool, &'static str> {
-    match linux_write_user(enter, address, &value.to_le_bytes())? {
-        Ok(()) => Ok(true),
-        Err(errno) if errno == -LINUX_EFAULT => Ok(false),
-        Err(_) => Err("reason=loaded_memory"),
-    }
+) -> Result<Option<bool>, &'static str> {
+    Ok(
+        match linux_write_user(enter, address, &value.to_le_bytes())? {
+            Ok(()) => Some(true),
+            Err(errno) if errno == -LINUX_EFAULT => Some(false),
+            Err(_) => None,
+        },
+    )
 }
 
 /// One of Frame's steps that moves a program and has no other answer.
@@ -23422,7 +23509,9 @@ fn linux_switch_thread(
     proc.turn = 0;
     if let Some(address) = task.settings.thread.set_tid.take() {
         let tid = task.settings.thread.tid(task.pid);
-        linux_store_tid(enter, address, tid as u32)?;
+        if linux_store_tid(enter, address, tid as u32)?.is_none() {
+            next.wake = LinuxWake::NoMemory;
+        }
     }
     let Some(wake) = leaves else {
         return Ok(next.wake);
@@ -23513,6 +23602,7 @@ fn linux_go_on(
             };
             Ok((signal::linux_deliver(enter, proc, ret as u64, false)?, None))
         }
+        LinuxWake::NoMemory => Ok((LoadedStop::NoMemory, None)),
         LinuxWake::Vfork { .. } => Err("reason=loaded_process"),
     }
 }
@@ -23634,6 +23724,7 @@ fn linux_await<I: LoadedIo>(
 fn linux_clone(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
+    home: Home<'_>,
     args: [u64; 6],
     budget: &mut AllocBudget,
 ) -> Result<LinuxTurn, &'static str> {
@@ -23641,7 +23732,7 @@ fn linux_clone(
         Err(errno) => return Ok(LinuxTurn::Return(errno)),
         Ok(None) => {
             return match linux_clone_makes(args[0]) {
-                Some(how) => linux_fork(enter, proc, args[1], how, budget),
+                Some(how) => linux_fork(enter, proc, home, (args[1], how), budget),
                 None => Ok(LinuxTurn::Return(-LINUX_ENOSYS)),
             };
         }
@@ -23685,8 +23776,10 @@ fn linux_clone(
         wake: LinuxWake::Return(0),
     });
     proc.last_in_line(slot);
-    if let Some(address) = start.parent_tid {
-        linux_store_tid(enter, address, tid as u32)?;
+    if let Some(address) = start.parent_tid
+        && linux_store_tid(enter, address, tid as u32)?.is_none()
+    {
+        return Ok(LinuxTurn::Stopped(LoadedStop::NoMemory));
     }
     Ok(LinuxTurn::Return(tid as i64))
 }
@@ -23705,8 +23798,12 @@ fn linux_end_thread(
     if task.tid(pid) == pid {
         proc.task.leader_code = code;
     }
-    if task.clear_tid != 0 && linux_store_tid(enter, task.clear_tid, 0)? {
-        proc.wake_futex(&mut calls::Wake::clear(task.clear_tid));
+    if task.clear_tid != 0 {
+        match linux_store_tid(enter, task.clear_tid, 0)? {
+            Some(true) => proc.wake_futex(&mut calls::Wake::clear(task.clear_tid)),
+            Some(false) => {}
+            None => return Ok(LinuxTurn::Stopped(LoadedStop::NoMemory)),
+        }
     }
     proc.signals.end_thread(task.tid(pid));
     let at = proc
@@ -23725,31 +23822,30 @@ fn linux_end_thread(
     })
 }
 
-/// What a new process has for memory, and whether its parent waits for it.
+/// What `clone(2)` lets the caller choose about a new process.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinuxFork {
-    /// A copy, and both run on (`fork`).
+    /// The child has a copy of the memory, and both go on.
     Copy,
-    /// A copy, and the parent waits until the child starts a program or ends.
+    /// It has a copy, and its parent goes on once it starts a program or ends.
     CopyFirst,
-    /// The parent's own, for as long as the parent waits (`vfork`).
+    /// It has the very memory of its parent, which goes on only then (`vfork`).
     Lend,
 }
 
-/// `fork`, `vfork` and the `clone` forms that make a process. Frame copies the
-/// memory each time. What a child leaves in memory that its parent lends is
-/// copied back when the parent goes on, so neither can tell the difference.
+/// `fork`, `vfork` and the `clone` forms that make a process.
 #[inline(never)]
 fn linux_fork(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
-    stack: u64,
-    how: LinuxFork,
+    home: Home<'_>,
+    (stack, how): (u64, LinuxFork),
     budget: &mut AllocBudget,
 ) -> Result<LinuxTurn, &'static str> {
+    let lends = how == LinuxFork::Lend;
     let ended = proc.ended.iter().flatten().count();
-    // Copying a vfork loan back would discard writes of any other task
-    // in the lending group. The loan needs exclusive use of its memory.
+    // A child that borrows the memory gives its layout back. Another thread
+    // of the lender could have changed that. The loan needs exclusive use.
     if how == LinuxFork::Lend && proc.has_sibling() {
         return Ok(LinuxTurn::Return(-LINUX_EAGAIN));
     }
@@ -23771,7 +23867,7 @@ fn linux_fork(
         return Ok(LinuxTurn::Return(-LINUX_ENOMEM));
     }
     proc.read_clock(enter, 0)?;
-    match enter(LoadedStep::Fork { slot, stack })? {
+    match enter(LoadedStep::Fork { slot, stack, lends })? {
         LoadedStop::MemoryOk(_) => {}
         LoadedStop::MemoryDenied => {
             proc.signals.end(pid);
@@ -23779,6 +23875,19 @@ fn linux_fork(
         }
         _ => return Err("reason=loaded_process"),
     }
+    let space = if lends {
+        None
+    } else {
+        match home.attach(enter, Some(slot), budget)? {
+            Ok(space) => Some(space),
+            Err(name) => {
+                linux_move(enter, LoadedStep::Discard { slot })?;
+                Home::refuse(enter, name)?;
+                proc.signals.end(pid);
+                return Ok(LinuxTurn::Return(-LINUX_ENOMEM));
+            }
+        }
+    };
     proc.next_pid += 1;
     proc.shown.fork(pid, proc.now, proc.task.peer);
     proc.last_in_line(slot);
@@ -23788,6 +23897,8 @@ fn linux_fork(
             ppid: proc.task.pid,
             peer: None,
             leader_code: 0,
+            root: if lends { proc.task.root } else { 0 },
+            space,
             usage: process_calls::Usage::default(),
             signals: proc.task.signals.fork(),
             settings: proc.task.settings.anew(),
@@ -23801,7 +23912,6 @@ fn linux_fork(
         return Ok(LinuxTurn::Return(pid as i64));
     }
     let next = proc.parked.len() - 1;
-    let lends = how == LinuxFork::Lend;
     let wake = LinuxWake::Vfork { child: pid, lends };
     linux_switch(enter, proc, next, Some(wake)).map(LinuxTurn::Woke)
 }
@@ -23816,47 +23926,36 @@ fn linux_clone_makes(flags: u64) -> Option<LinuxFork> {
     }
 }
 
-/// Where the process is parked that lent the one in the window its memory.
-fn linux_lender(proc: &LinuxProcState) -> Option<usize> {
-    let pid = proc.task.pid;
-    proc.parked.iter().position(
-        |parked| matches!(parked.wake, LinuxWake::Vfork { child, lends: true } if child == pid),
-    )
-}
-
-/// Write the memory back to the process that lent it, if one did.
-/// Returns `Ok(false)` if Frame denied the copy (`MemoryDenied`) due to pool exhaustion.
-fn linux_share_back(
-    enter: &mut LoadedEntry<'_>,
-    proc: &mut LinuxProcState,
-) -> Result<bool, &'static str> {
-    if let Some(lender) = linux_lender(proc) {
-        let lender = &mut proc.parked[lender];
-        match enter(LoadedStep::Share { slot: lender.slot })? {
-            LoadedStop::MemoryOk(_) => {}
-            LoadedStop::MemoryDenied => return Ok(false),
-            _ => return Err("reason=loaded_process"),
+/// The child in the window starts a program or ends. A parent that waits for that
+/// goes on: its call returns the child. In memory that it lent it finds what the
+/// child mapped and unmapped there, as it finds its bytes. Beside a child with a
+/// copy the parent's other threads can run. Then the caller waits in a thread slot.
+fn linux_give_back(proc: &mut LinuxProcState) {
+    let LinuxProcState {
+        task,
+        parked,
+        siblings,
+        ..
+    } = proc;
+    for sibling in siblings {
+        if matches!(sibling.wake, LinuxWake::Vfork { child, lends: false } if child == task.pid) {
+            sibling.wake = LinuxWake::Return(task.pid);
         }
-        // Which pages there are, and how, is as much the memory's as its bytes.
-        lender.task.image = proc.task.image;
-        lender.task.heap = proc.task.heap;
-        lender.task.mmap_used = proc.task.mmap_used;
-        lender.task.mmap_files = proc.task.mmap_files;
-        lender.task.backed_blocks = proc.task.backed_blocks;
     }
-    Ok(true)
-}
-
-/// A child copied with CLONE_VFORK can run alongside the caller's
-/// siblings. If a sibling ran, the caller now waits in a thread slot.
-fn linux_release_lender(proc: &mut LinuxProcState) {
-    let pid = proc.task.pid;
-    let waits = proc.parked.iter_mut().map(|p| &mut p.wake);
-    for wake in waits.chain(proc.siblings.iter_mut().map(|s| &mut s.wake)) {
-        if matches!(*wake, LinuxWake::Vfork { child, .. } if child == pid) {
-            *wake = LinuxWake::Return(pid);
-            break;
+    for parent in parked {
+        let LinuxWake::Vfork { child, lends } = parent.wake else {
+            continue;
+        };
+        if child != task.pid {
+            continue;
         }
+        if lends {
+            parent.task.image = task.image;
+            parent.task.heap = task.heap;
+            parent.task.mmap_used = task.mmap_used;
+            parent.task.mmap_files = task.mmap_files;
+        }
+        parent.wake = LinuxWake::Return(child);
     }
 }
 
@@ -23880,19 +23979,28 @@ fn linux_wait4(
 fn linux_end_child<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
+    home: Home<'_>,
     mut services: Option<&mut I>,
     status: u32,
     budget: &mut AllocBudget,
 ) -> Result<(LoadedStop, Option<bool>), &'static str> {
+    linux_reap(enter, proc, home, services.as_deref_mut(), status, budget)?;
+    linux_after_child(enter, proc, services, budget)
+}
+
+/// End the child in the window with `status`. After that nobody has its memory, and
+/// [`linux_after_child`] has to bring in the next process.
+#[inline(never)]
+fn linux_reap<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    home: Home<'_>,
+    mut services: Option<&mut I>,
+    status: u32,
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
     const ERR: &str = "reason=loaded_process";
-    for number in 0..BOOT_MAX_DESCRIPTORS as u64 {
-        // Nobody is left to hear it, and the log has each loss.
-        let _ = linux_close(proc, services.as_deref_mut(), number, budget);
-    }
-    if !linux_share_back(enter, proc)? {
-        return Err("reason=loaded_spare");
-    }
-    linux_release_lender(proc);
+    linux_give_back(proc);
     let LinuxTask { pid, ppid, .. } = proc.task;
     for parked in &mut proc.parked {
         if parked.task.ppid == pid {
@@ -23906,6 +24014,14 @@ fn linux_end_child<I: LoadedIo>(
     }
     if enter(LoadedStep::Reap)? != LoadedStop::Retired {
         return Err(ERR);
+    }
+    if let Some(space) = proc.task.space.take() {
+        home.detach(enter, space)?;
+    }
+    // To write what its files still have takes memory, so its own had to go first.
+    for number in 0..BOOT_MAX_DESCRIPTORS as u64 {
+        // Nobody is left to hear it, and the log has each loss.
+        let _ = linux_close(proc, services.as_deref_mut(), number, budget);
     }
     // It is no one's child now, and no signal reaches it.
     proc.retire_siblings();
@@ -23924,13 +24040,24 @@ fn linux_end_child<I: LoadedIo>(
             used: proc.task.usage.total(),
         });
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn linux_after_child<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    budget: &mut AllocBudget,
+) -> Result<(LoadedStop, Option<bool>), &'static str> {
     let (next, gives_up) = linux_await(enter, proc, None, services, budget)?;
-    let woke = linux_switch(enter, proc, next.ok_or(ERR)?, None)?;
+    let next = next.ok_or("reason=loaded_process")?;
+    let woke = linux_switch(enter, proc, next, None)?;
     linux_go_on(enter, proc, woke, gives_up, budget)
 }
 
 /// End every process but the first, whatever each was doing, and leave the
-/// first in the window.
+/// first in the window. Their spaces end with the region.
 fn linux_end_others(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
@@ -24082,6 +24209,7 @@ fn linux_other_program<I: LoadedIo>(services: Option<&mut I>, path: &str) -> i64
 fn linux_execve<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
+    home: Home<'_>,
     mut services: Option<&mut I>,
     isa: TargetIsa,
     pin: &mut LoadedPin<'_>,
@@ -24159,17 +24287,10 @@ fn linux_execve<I: LoadedIo>(
     };
     drop(list);
     drop(strings);
-    if !linux_share_back(enter, proc)? {
-        return refuse(-LINUX_ENOMEM);
-    }
     let Some(slot) = proc.free_slot() else {
         return refuse(-LINUX_ENOMEM);
     };
-    match enter(LoadedStep::Swap { slot })? {
-        LoadedStop::MemoryOk(_) => {}
-        LoadedStop::MemoryDenied => return refuse(-LINUX_ENOMEM),
-        _ => return Err("reason=loaded_process"),
-    }
+    linux_move(enter, LoadedStep::Swap { slot })?;
     let errno = match composed.stage(enter, services.as_deref_mut(), budget) {
         Ok(()) => None,
         Err("reason=loaded_digest") => {
@@ -24177,20 +24298,33 @@ fn linux_execve<I: LoadedIo>(
             Some(linux_other_program(services.as_deref_mut(), path))
         }
         Err("reason=loaded_file") => Some(-LINUX_EIO),
-        Err("reason=loaded_memory") | Err("reason=loaded_spare") => Some(-LINUX_ENOMEM),
+        Err("reason=loaded_memory") => Some(-LINUX_ENOMEM),
         Err(reason) => return Err(reason),
     };
     if let Some(errno) = errno {
         linux_move(enter, LoadedStep::Swap { slot })?;
         return refuse(errno);
     }
+    let space = match home.attach(enter, None, budget)? {
+        Ok(space) => space,
+        Err(name) => {
+            linux_move(enter, LoadedStep::Swap { slot })?;
+            Home::refuse(enter, name)?;
+            return refuse(-LINUX_ENOMEM);
+        }
+    };
     linux_move(enter, LoadedStep::Replace { slot })?;
     proc.retire_siblings();
     let pid = proc.task.pid;
     proc.signals.lead(proc.task.settings.thread.tid(pid), pid);
+    // A process in lent memory leaves that to its parent.
+    if let Some(old) = proc.task.space.replace(space) {
+        home.detach(enter, old)?;
+    }
     let (image, mmap, restorer) = (composed.image, composed.mmap, composed.restorer);
     drop(composed);
-    proc.task.runs(image, window, mmap, restorer);
+    linux_give_back(proc);
+    proc.task.runs(image, mmap, restorer);
     proc.task.signals.exec();
     proc.signals.exec(proc.task.pid);
     // Its name is the last part of the path as it was given, also if that is a link.
@@ -24204,7 +24338,6 @@ fn linux_execve<I: LoadedIo>(
             let _ = linux_close(proc, services.as_deref_mut(), number as u64, budget);
         }
     }
-    linux_release_lender(proc);
     enter(LoadedStep::Start(&image)).map(LinuxTurn::Stopped)
 }
 
@@ -24294,10 +24427,11 @@ fn run_linux_instance<I: LoadedIo>(
     }
     composed.stage(enter, services.as_deref_mut(), budget)?;
     drop(composed);
+    let home = loaded.home(regions);
+    proc.task.space = Some(loaded.own_space(regions, enter, budget)?);
     proc.resume_cpu(enter)?;
     let mut stop = enter(LoadedStep::Start(&image))?;
     let mut dispatcher = GatewayDispatcher::new();
-    let mut space: Option<ProcessSpace> = None;
     let mut calls = 0u64;
     // A call to make again, and whether it must then give up its wait.
     let mut again = None;
@@ -24323,10 +24457,37 @@ fn run_linux_instance<I: LoadedIo>(
             }
         }
         let fatal = proc.fatal.take();
-        if matches!(stop, LoadedStop::Refused { .. }) && proc.task.pid != thread {
-            // A fault or a signal ends the child it is in, and no other process.
-            let status = fatal.unwrap_or(LINUX_SIGSEGV) as u32;
-            match linux_end_child(enter, proc, services.as_deref_mut(), status, budget) {
+        let ends_by = match stop {
+            LoadedStop::Refused { .. } => Some(LINUX_SIGSEGV),
+            // As Linux ends one that it finds no page for.
+            LoadedStop::NoMemory => Some(LINUX_SIGKILL),
+            _ => None,
+        };
+        // A fault or a signal ends the child it is in, and no other process.
+        let ends_by = ends_by.filter(|_| proc.task.pid != thread);
+        if let Some(signal) = ends_by {
+            let status = fatal.unwrap_or(signal) as u32;
+            let services = services.as_deref_mut();
+            if let Err(reason) = linux_reap(enter, proc, home, services, status, budget) {
+                break Err(reason);
+            }
+        }
+        if stop == LoadedStop::NoMemory {
+            // The log needs memory as well, and now it can have the child's.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the end stands, and `witness_ready` fails until the log works again"
+            )]
+            let _ = linux_witness_record(
+                services.as_deref_mut(),
+                WITNESS_KIND_POLICY_DENY,
+                WITNESS_DECISION_DENY,
+                LINUX_ENOMEM as u8,
+                "no_memory",
+            );
+        }
+        if ends_by.is_some() {
+            match linux_after_child(enter, proc, services.as_deref_mut(), budget) {
                 Ok(next) => (stop, again) = next,
                 Err(reason) => break Err(reason),
             }
@@ -24363,7 +24524,7 @@ fn run_linux_instance<I: LoadedIo>(
             is_yield,
         } = stop
         else {
-            break Err("reason=loaded_refused");
+            break Err(loaded_end(stop));
         };
         // Frame names a call that ends the program too, and has not resumed it.
         // With which code it ends is decided where the lab decides it.
@@ -24374,22 +24535,8 @@ fn run_linux_instance<I: LoadedIo>(
         if !proc.task.image.exec_contains(instruction) {
             break Err("reason=loaded_gateway");
         }
-        let bound_space = match space.as_mut() {
-            Some(s) => {
-                if s.as_id != root {
-                    break Err("reason=loaded_gateway");
-                }
-                s
-            }
-            None => {
-                if root == 0 || !root.is_multiple_of(4096) {
-                    break Err("reason=loaded_gateway");
-                }
-                let Ok(created) = ProcessSpace::new(root, Personality::Linux, None) else {
-                    break Err("reason=loaded_gateway");
-                };
-                space.insert(created)
-            }
+        let Some(mut space) = proc.space_of(root) else {
+            break Err("reason=loaded_gateway");
         };
         if calls >= GUEST_CALL_COUNT || regions.charge(&handles).is_err() {
             break Err("reason=loaded_accounting");
@@ -24411,7 +24558,7 @@ fn run_linux_instance<I: LoadedIo>(
             ring_gen_operand: None,
         };
         if !matches!(
-            dispatcher.dispatch_trap(bound_space, &request),
+            dispatcher.dispatch_trap(&mut space, &request),
             TrapDisposition::RouteToGraft {
                 raw_registers_preserved: true,
                 ..
@@ -24493,8 +24640,14 @@ fn run_linux_instance<I: LoadedIo>(
                     }
                     if code.is_some() {
                         if proc.task.pid != thread {
-                            match linux_end_child(enter, proc, services.as_deref_mut(), 31, budget)
-                            {
+                            match linux_end_child(
+                                enter,
+                                proc,
+                                home,
+                                services.as_deref_mut(),
+                                31,
+                                budget,
+                            ) {
                                 Ok(next) => (stop, again) = next,
                                 Err(reason) => break Err(reason),
                             }
@@ -24525,7 +24678,14 @@ fn run_linux_instance<I: LoadedIo>(
                         target,
                     );
                     if proc.task.pid != thread && recorded.is_ok() {
-                        match linux_end_child(enter, proc, services.as_deref_mut(), 31, budget) {
+                        match linux_end_child(
+                            enter,
+                            proc,
+                            home,
+                            services.as_deref_mut(),
+                            31,
+                            budget,
+                        ) {
                             Ok(next) => (stop, again) = next,
                             Err(reason) => break Err(reason),
                         }
@@ -24551,7 +24711,7 @@ fn run_linux_instance<I: LoadedIo>(
             && proc.task.pid != thread
         {
             let status = u32::from(code) << 8;
-            match linux_end_child(enter, proc, services.as_deref_mut(), status, budget) {
+            match linux_end_child(enter, proc, home, services.as_deref_mut(), status, budget) {
                 Ok(next) => (stop, again) = next,
                 Err(reason) => break Err(reason),
             }
@@ -24612,9 +24772,11 @@ fn run_linux_instance<I: LoadedIo>(
         }
         proc.audit_degraded = evidence.audit_degraded();
         let turn = match decode_linux_syscall(isa, nr) {
-            Some(LinuxSyscall::Fork) => linux_fork(enter, proc, 0, LinuxFork::Copy, budget),
-            Some(LinuxSyscall::Vfork) => linux_fork(enter, proc, 0, LinuxFork::Lend, budget),
-            Some(LinuxSyscall::Clone) => linux_clone(enter, proc, args, budget),
+            Some(LinuxSyscall::Fork) => linux_fork(enter, proc, home, (0, LinuxFork::Copy), budget),
+            Some(LinuxSyscall::Vfork) => {
+                linux_fork(enter, proc, home, (0, LinuxFork::Lend), budget)
+            }
+            Some(LinuxSyscall::Clone) => linux_clone(enter, proc, home, args, budget),
             Some(LinuxSyscall::Wait4) => linux_wait4(enter, proc, &args, stop),
             Some(LinuxSyscall::RtSigreturn) => {
                 signal::linux_sigreturn(enter, proc).map(LinuxTurn::Stopped)
@@ -24624,7 +24786,7 @@ fn run_linux_instance<I: LoadedIo>(
             }
             Some(LinuxSyscall::Execve) => {
                 let io = services.as_deref_mut();
-                linux_execve(enter, proc, io, isa, &mut pin, &args, budget)
+                linux_execve(enter, proc, home, io, isa, &mut pin, &args, budget)
             }
             _ => linux_call(
                 enter,
@@ -24690,8 +24852,10 @@ fn run_linux_instance<I: LoadedIo>(
         return Err(KILL);
     }
     loaded.stop(sched, regions, was_killed, budget)?;
-    let most = (calls, LOADED_ENTRIES);
-    let (spent, refund) = loaded.retire(regions, evidence, most, was_killed, budget)?;
+    // Its first handle, and one to each of its spaces.
+    let most = (calls, 1 + GUEST_SPACES);
+    let end = LoadedEnd::new(enter, false);
+    let (spent, refund) = loaded.retire(regions, evidence, most, was_killed, end, budget)?;
     if let Some(supervisor) = supervisor {
         supervisor.closed(sched, handles.number, budget)?;
     }
@@ -24711,7 +24875,7 @@ fn retire_user(
     user: &UserHandles,
 ) -> Result<(), SchedError> {
     // Both of its handles are gone. Its last unit goes to the end of the region.
-    let used = regions.retire(user, USER_GRANT, 0, USER_CALLS)?;
+    let used = regions.retire(user, USER_GRANT, 0, USER_CALLS, &mut NoSpaces)?;
     // No timer of the program outlives it, and the root has no packet left.
     if used != (USER_CALLS + 1, USER_ENTRIES)
         || sched.cancel_region_timers(user.number) != 0
@@ -25648,7 +25812,7 @@ pub fn run_bsp_smp_sched(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fos_frame_api::trap::{LOADED_BLOCKS, LoadedContext};
+    use fos_frame_api::trap::{BLOCK_PAGES, LOADED_BLOCKS, LoadedContext};
     use fos_nucleus_region::block_ring::{SimDisk, build_gpt_fixture, crc32_ieee};
     use fos_nucleus_region::graft_tier0::linux_calls;
     use fos_nucleus_region::net_proto::{
@@ -25919,6 +26083,48 @@ mod tests {
             .collect()
     }
 
+    /// The names that a stand-in for the loader has given to address spaces. A program gets
+    /// only into a space with a name, for that is how the space gets its owner. Each name ends
+    /// once, and none is left when the instance gives its memory back.
+    #[derive(Default)]
+    pub(super) struct Names {
+        last: u64,
+        open: std::collections::BTreeSet<u64>,
+        /// That of the program that starts next.
+        next: Option<u64>,
+    }
+
+    impl Names {
+        fn give(&mut self) -> u64 {
+            self.last += 1;
+            assert!(self.open.insert(self.last));
+            self.last
+        }
+
+        /// The program that starts next is loaded, and its space gets its name.
+        pub(super) fn plan(&mut self) -> LoadedStop {
+            let name = self.give();
+            assert_eq!(self.next.replace(name), None, "a second name");
+            LoadedStop::Space(name)
+        }
+
+        pub(super) fn start(&mut self) -> u64 {
+            self.next.take().expect("nobody owns the space")
+        }
+
+        /// No program is in this space.
+        pub(super) fn end(&mut self, name: u64) -> LoadedStop {
+            assert!(self.open.remove(&name), "{name} is no space");
+            self.next = self.next.filter(|next| *next != name);
+            LoadedStop::Space(name)
+        }
+
+        pub(super) fn unload(&self) -> LoadedStop {
+            assert_eq!((self.open.len(), self.next), (0, None), "a space is left");
+            LoadedStop::MemoryOk(0)
+        }
+    }
+
     /// Frame's side of staging: pieces land in a window that is zero before
     /// the first, every block of it.
     fn stage_into(
@@ -25934,6 +26140,17 @@ mod tests {
         let at = (WINDOW.at(va).offset(va, src.len())).ok_or("reason=loaded_layout")?;
         ram[at..at + src.len()].copy_from_slice(src);
         Ok(LoadedStop::MemoryOk(src.len()))
+    }
+
+    /// Whether a program can start as `image` with these bytes in its window: every page that the image
+    /// does not name is still zero.
+    fn fits(image: &LoadedImage, staged: &[u8]) -> bool {
+        let base = WINDOW.at(image.entry).base;
+        let (pages, rest) = staged.as_chunks::<PAGE>();
+        let mut addresses = (base..).step_by(PAGE).zip(pages);
+        WINDOW.takes(image)
+            && (pages.len(), rest.len()) == (LOADED_BLOCKS * LoadedWindow::BLOCK_BYTES / PAGE, 0)
+            && addresses.all(|(va, page)| image.access(va).is_some() || *page == [0; PAGE])
     }
 
     /// The image and the window's bytes once every piece is staged.
@@ -25961,6 +26178,10 @@ mod tests {
         let (mut bytes, mut staged) = (Vec::new(), false);
         program.stage(
             &mut |step| match step {
+                LoadedStep::Plan(image) => {
+                    assert_eq!(*image, program.image);
+                    Ok(LoadedStop::MemoryOk(0))
+                }
                 LoadedStep::Stage { va, src } => stage_into(&mut bytes, &mut staged, va, src),
                 LoadedStep::Keep => Ok(LoadedStop::MemoryDenied),
                 _ => Err("reason=loaded_order"),
@@ -25968,7 +26189,7 @@ mod tests {
             services,
             budget,
         )?;
-        assert_eq!(WINDOW.accepts(&program.image, &bytes), Ok(()));
+        assert!(fits(&program.image, &bytes));
         Ok((program.image, bytes))
     }
 
@@ -28054,6 +28275,7 @@ mod tests {
     impl Stager {
         fn step(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
             match step {
+                LoadedStep::Plan(_) => assert!(!self.staged),
                 LoadedStep::Stage { va, src } => {
                     return stage_into(&mut self.window, &mut self.staged, va, src);
                 }
@@ -28094,7 +28316,7 @@ mod tests {
             let file = ProgramSource::Volume(pin).open(Some(&mut *io), budget)?;
             let program = compose_loaded(file, isa, WINDOW, linux, budget, [random; 16])?;
             program.stage(&mut |step| self.step(step), Some(&mut *io), budget)?;
-            assert_eq!(WINDOW.accepts(&program.image, &self.window), Ok(()));
+            assert!(fits(&program.image, &self.window));
             Ok((self.taken, io.ext4_disk.raw.requests[0] - before))
         }
     }
@@ -28631,7 +28853,8 @@ mod tests {
         Thread(usize, u64),
         SwitchThread(usize, bool),
         EndThreads,
-        Share(usize),
+        /// The same, but the child has the very memory of its parent.
+        Lend(usize, u64),
         Swap(usize),
         Replace(usize),
         /// The image Frame kept is staged again (`fos-atbv8`).
@@ -28644,8 +28867,6 @@ mod tests {
         Back(u64, u64),
         /// A program goes on where a tick stopped it.
         GoesOn,
-        /// Empty 2 MiB blocks scrubbed and returned to Frame's pool (`fos-yjloe`).
-        Release(u16),
     }
 
     /// Where a test's handlers start, from the program's code on.
@@ -29998,7 +30219,8 @@ mod tests {
         let mut live_image: Option<LoadedImage> = None;
         let mut fallback_ram = Vec::new();
         let ram = user_ram.unwrap_or(&mut fallback_ram);
-        let mut staged = false;
+        let (mut planned, mut staged) = (None, false);
+        let mut names = Names::default();
         let has_service = services.is_some();
         let mut loaded = |step: LoadedStep<'_>| {
             log.borrow_mut().push_str(match &step {
@@ -30037,7 +30259,6 @@ mod tests {
                 | LoadedStep::Thread { .. }
                 | LoadedStep::SwitchThread { .. }
                 | LoadedStep::EndThreads
-                | LoadedStep::Share { .. }
                 | LoadedStep::Swap { .. }
                 | LoadedStep::Replace { .. }
                 | LoadedStep::Discard { .. }
@@ -30046,18 +30267,42 @@ mod tests {
                 | LoadedStep::Clock { .. }
                 | LoadedStep::CpuClock
                 | LoadedStep::Remap(_)
-                | LoadedStep::Release(_)
+                | LoadedStep::Release { .. }
                 | LoadedStep::Context(_)
                 | LoadedStep::ResumeAt(_)
                 | LoadedStep::AfterTick
                 | LoadedStep::Reap => return Err("reason=loaded_order"),
-                LoadedStep::Stage { va, src } => {
+                LoadedStep::Plan(image) => {
                     assert!(live_image.is_none());
+                    (planned, staged) = (Some(*image), false);
+                    return Ok(LoadedStop::MemoryOk(0));
+                }
+                LoadedStep::Stage { va, src } => {
+                    assert!(live_image.is_none() && planned.is_some());
                     return stage_into(ram, &mut staged, va, src);
                 }
+                LoadedStep::Space { slot } => {
+                    assert!(planned.is_some() && staged && slot.is_none());
+                    return Ok(names.plan());
+                }
+                LoadedStep::EndSpace(name) => {
+                    assert!(live_image.is_none());
+                    return Ok(names.end(name));
+                }
+                LoadedStep::Unload => {
+                    assert!(live_image.is_none());
+                    return Ok(names.unload());
+                }
                 LoadedStep::Start(image) => {
+                    names.start();
                     assert!(core::mem::take(&mut staged));
-                    assert_eq!(WINDOW.accepts(image, ram), Ok(()));
+                    let same = planned.take().map(|planned| LoadedImage {
+                        initial_handle: image.initial_handle,
+                        service_handle: image.service_handle,
+                        ..planned
+                    });
+                    assert_eq!(same, Some(*image));
+                    assert!(fits(image, ram));
                     assert_eq!(image.initial_handle, 1u64 << 32);
                     if has_service {
                         assert_eq!(image.service_handle, (1u64 << 32) | 1);
@@ -31394,6 +31639,25 @@ mod tests {
         }
     }
 
+    /// Regions whose root pays for the spaces of such processes.
+    pub(super) fn lone_regions(budget: &mut AllocBudget) -> Regions {
+        Regions::try_new(GUEST_GRANT, budget).unwrap()
+    }
+
+    pub(super) fn at_root(regions: &Regions) -> Home<'_> {
+        Home {
+            regions,
+            region: RegionKey::ROOT,
+        }
+    }
+
+    /// How many spaces the root pays for.
+    fn spaces_of(regions: &Regions) -> usize {
+        let books = regions.look(RegionKey::ROOT).unwrap();
+        assert_eq!(books.objects, books.consumers);
+        books.consumers
+    }
+
     /// Fork copies the parent's /proc entry, even with no executable on disk.
     fn show_fork_parent(proc: &mut LinuxProcState, budget: &mut AllocBudget) {
         proc.shown = zone_files::ShownAll::first(
@@ -31435,16 +31699,21 @@ mod tests {
                 clock.set(clock.get() + 87_000);
                 Ok(LoadedStop::MemoryOk(0))
             }
+            LoadedStep::Space { slot: Some(0) } => Ok(LoadedStop::Space(5)),
+            LoadedStep::EndSpace(5) => Ok(LoadedStop::Space(5)),
             _ => Err("unexpected step"),
         };
+        let regions = lone_regions(budget);
+        let home = at_root(&regions);
         let parent = proc.task.pid;
         show_fork_parent(proc, budget);
         run.set(200_000_000);
         linux_go_on(&mut enter, proc, LinuxWake::Tick, false, budget).unwrap();
-        let Ok(LinuxTurn::Return(child)) = linux_fork(&mut enter, proc, 0, LinuxFork::Copy, budget)
-        else {
+        let forked = linux_fork(&mut enter, proc, home, (0, LinuxFork::Copy), budget);
+        let Ok(LinuxTurn::Return(child)) = forked else {
             panic!("fork");
         };
+        assert_eq!(spaces_of(&regions), 1);
         assert!(child > 0, "fork returned {child}");
         let next = linux_switch(&mut enter, proc, 0, Some(LinuxWake::Tick)).unwrap();
         assert_eq!(proc.task.pid, child as u64);
@@ -31492,8 +31761,9 @@ mod tests {
         let observed = proc.sampled_usage(&mut enter).unwrap();
         assert_eq!(observed.own.user_ns, 20_000_000);
         assert_eq!(observed.own.system_ns, 116_000);
-        linux_end_child(&mut enter, proc, Some(&mut io), 0, budget).unwrap();
+        linux_end_child(&mut enter, proc, home, Some(&mut io), 0, budget).unwrap();
         assert_eq!(proc.task.pid, parent);
+        assert_eq!(spaces_of(&regions), 0);
         assert_eq!(proc.task.usage.own.user_ns, 600_000_000);
         assert_eq!(proc.task.usage.own.system_ns, 87_000);
         assert_eq!(proc.task.usage.waited, process_calls::CpuTime::default());
@@ -31507,6 +31777,203 @@ mod tests {
         let used = proc.task.usage.waited;
         assert_eq!(used.user_ns, 20_000_000);
         assert_eq!(used.system_ns, 116_000);
+    }
+
+    /// `fos-gmu0o.3.3`: a child whose space its region cannot pay for does not begin, and
+    /// nothing of it is left. Once another one has ended there is room again.
+    #[test]
+    fn fos_gmu0o_3_3_a_child_that_the_region_cannot_pay_for_does_not_begin() {
+        let budget = &mut AllocBudget::unlimited();
+        let mut io = SimLoadedIo::new(b"");
+        let proc = &mut lone_linux_proc(&io, budget)[0];
+        show_fork_parent(proc, budget);
+        // It ignores a signal, and so does its child.
+        let ignores = (LinuxSyscall::RtSigaction, [10, WINDOW.base, 0, 8, 0, 0]);
+        let mut read = |step: LoadedStep<'_>| match step {
+            LoadedStep::ReadUser { dst, .. } => {
+                dst.fill(0);
+                dst[0] = 1;
+                Ok(LoadedStop::MemoryOk(dst.len()))
+            }
+            step => socket_turn(step),
+        };
+        let set = signal::linux_signal_call(&mut read, proc, Some(&mut io), ignores, budget);
+        assert_eq!(set, Ok(Some(0)));
+        let ignored = proc.signals.shown(proc.task.pid);
+        assert_ne!(ignored, [0; 2]);
+        let regions = Regions::try_new(loaded_grant(16, SPACE_UNITS), budget).unwrap();
+        let home = at_root(&regions);
+        let mut names = Names::default();
+        let mut undone = Vec::new();
+        let mut enter = |step: LoadedStep<'_>| match step {
+            LoadedStep::Space { slot: Some(_) } => Ok(LoadedStop::Space(names.give())),
+            LoadedStep::EndSpace(name) => {
+                undone.push(("space", name));
+                Ok(names.end(name))
+            }
+            LoadedStep::Discard { slot } => {
+                undone.push(("child", slot as u64));
+                Ok(LoadedStop::MemoryOk(0))
+            }
+            step => socket_turn(step),
+        };
+        let how = (0, LinuxFork::Copy);
+        let first = linux_fork(&mut enter, proc, home, how, budget);
+        assert!(matches!(first, Ok(LinuxTurn::Return(pid)) if pid > 0));
+        let before = (proc.next_pid, proc.parked.len(), proc.processes());
+        assert_eq!(proc.signals.shown(before.0 - 1), ignored);
+        for how in [LinuxFork::Copy, LinuxFork::CopyFirst] {
+            let refused = linux_fork(&mut enter, proc, home, (0, how), budget);
+            assert!(matches!(
+                refused,
+                Ok(LinuxTurn::Return(errno)) if errno == -LINUX_ENOMEM
+            ));
+            let after = (proc.next_pid, proc.parked.len(), proc.processes());
+            assert_eq!((after, spaces_of(&regions)), (before, 1));
+            // The next child gets the same number.
+            assert_eq!(proc.signals.shown(before.0), [0; 2]);
+        }
+        // The first child ends.
+        linux_switch(&mut enter, proc, 0, Some(LinuxWake::Return(0))).unwrap();
+        linux_end_child(&mut enter, proc, home, Some(&mut io), 0, budget).unwrap();
+        assert_eq!(spaces_of(&regions), 0);
+        let again = linux_fork(&mut enter, proc, home, how, budget);
+        assert!(matches!(again, Ok(LinuxTurn::Return(pid)) if pid as u64 == before.0));
+        assert_eq!(spaces_of(&regions), 1);
+        // First the program goes, then its space.
+        let refused = |name| [("child", 1), ("space", name)];
+        let expected = [&refused(2)[..], &refused(3), &[("space", 1)]].concat();
+        assert_eq!(undone, expected);
+    }
+
+    /// `fos-gmu0o.3.3`: for a moment `execve` needs a second space. If the region cannot pay for
+    /// it, the program goes on as it was. If it can, the old space goes.
+    #[test]
+    fn fos_gmu0o_3_3_a_program_that_the_region_cannot_pay_for_replaces_nobody() {
+        let budget = &mut AllocBudget::unlimited();
+        let mut io = SimLoadedIo::new(b"");
+        let elf = three_segment_elf(62, 6);
+        io.ext4_write_sync_file("prog", &elf).unwrap();
+        io.ext4_set_mode("prog", 0o755).unwrap();
+        let mut memory = [0; PAGE];
+        memory[..10].copy_from_slice(b"/data/prog");
+        for spaces in [1, 2] {
+            let proc = &mut lone_linux_proc(&io, budget)[0];
+            show_fork_parent(proc, budget);
+            let grant = loaded_grant(16, spaces * SPACE_UNITS);
+            let regions = Regions::try_new(grant, budget).unwrap();
+            let home = at_root(&regions);
+            let (mut names, mut steps) = (Names::default(), Vec::new());
+            let mut enter = |step: LoadedStep<'_>| {
+                let (name, stop) = match step {
+                    LoadedStep::ReadUser { va, dst } => {
+                        let at = (va - WINDOW.base) as usize;
+                        dst.copy_from_slice(&memory[at..at + dst.len()]);
+                        return Ok(LoadedStop::MemoryOk(dst.len()));
+                    }
+                    LoadedStep::Stage { src, .. } => return Ok(LoadedStop::MemoryOk(src.len())),
+                    LoadedStep::Kept => return Ok(LoadedStop::MemoryDenied),
+                    LoadedStep::Keep => return Ok(LoadedStop::MemoryOk(0)),
+                    LoadedStep::Swap { .. } => ("swap", LoadedStop::MemoryOk(0)),
+                    LoadedStep::Plan(_) => ("plan", LoadedStop::MemoryOk(0)),
+                    LoadedStep::Space { slot: None } => ("name", LoadedStop::Space(names.give())),
+                    LoadedStep::Replace { .. } => ("replace", LoadedStop::MemoryOk(0)),
+                    LoadedStep::Start(_) => ("start", LoadedStop::Retired),
+                    LoadedStep::EndSpace(1) => ("end the old one", names.end(1)),
+                    LoadedStep::EndSpace(name) => ("end the new one", names.end(name)),
+                    step => return socket_turn(step),
+                };
+                steps.push(name);
+                Ok(stop)
+            };
+            let own = home.attach(&mut enter, None, budget).unwrap();
+            proc.task.space = Some(own.unwrap());
+            let image = proc.task.image;
+            let mut pin = LoadedPin::Memory(&elf);
+            let args = [WINDOW.base, 0, 0, 0, 0, 0];
+            let turn = linux_execve(
+                &mut enter,
+                proc,
+                home,
+                Some(&mut io),
+                TargetIsa::X86_64,
+                &mut pin,
+                &args,
+                budget,
+            );
+            assert_eq!(spaces_of(&regions), 1);
+            assert_eq!(proc.task.image == image, spaces == 1);
+            let last = proc.task.space.take().unwrap();
+            home.detach(&mut enter, last).unwrap();
+            assert_eq!(spaces_of(&regions), 0);
+            if spaces == 1 {
+                assert!(matches!(
+                    turn,
+                    Ok(LinuxTurn::Return(errno)) if errno == -LINUX_ENOMEM
+                ));
+                let refused = ["swap", "end the new one", "end the old one"];
+                assert_eq!(steps[4..], refused);
+            } else {
+                assert!(matches!(turn, Ok(LinuxTurn::Stopped(LoadedStop::Retired))));
+                let started = ["replace", "end the old one", "start", "end the new one"];
+                assert_eq!(steps[4..], started);
+            }
+            assert_eq!(steps[..4], ["name", "swap", "plan", "name"]);
+        }
+    }
+
+    /// `fos-gmu0o.3.3`: the region can pay for the child, but the kernel has no memory to write
+    /// that down. Whichever allocation of a `fork` fails, nobody begins.
+    #[test]
+    fn fos_gmu0o_3_3_a_child_without_memory_in_the_kernel_does_not_begin() {
+        let budget = &mut AllocBudget::unlimited();
+        let io = SimLoadedIo::new(b"");
+        let (mut fails, mut named) = (1, 0);
+        loop {
+            let proc = &mut lone_linux_proc(&io, budget)[0];
+            show_fork_parent(proc, budget);
+            let regions = Regions::try_new(loaded_grant(16, SPACE_UNITS), budget).unwrap();
+            let (home, pid) = (at_root(&regions), proc.next_pid);
+            let mut names = Names::default();
+            let mut enter = |step: LoadedStep<'_>| match step {
+                LoadedStep::Space { slot: Some(_) } => Ok(LoadedStop::Space(names.give())),
+                LoadedStep::EndSpace(name) => Ok(names.end(name)),
+                LoadedStep::Discard { .. } => Ok(LoadedStop::MemoryOk(0)),
+                step => socket_turn(step),
+            };
+            let short = &mut AllocBudget::fail_on(fails);
+            let turn = linux_fork(&mut enter, proc, home, (0, LinuxFork::Copy), short);
+            let begins = matches!(turn, Ok(LinuxTurn::Return(child)) if child as u64 == pid);
+            let refused = matches!(turn, Ok(LinuxTurn::Return(errno)) if errno == -LINUX_ENOMEM);
+            assert!(begins || refused, "allocation {fails}");
+            let left = (spaces_of(&regions), names.open.len(), proc.parked.len());
+            assert_eq!(left, [(0, 0, 0), (1, 1, 1)][usize::from(begins)]);
+            if begins {
+                break;
+            }
+            (fails, named) = (fails + 1, named + names.last);
+        }
+        assert_ne!(named, 0, "the region needed no memory");
+    }
+
+    /// `fos-gmu0o.3.3`: the boot ends with the loader's own reason, for which the region has no
+    /// word.
+    #[test]
+    fn fos_gmu0o_3_3_a_space_that_does_not_end_tells_why() {
+        let budget = &mut AllocBudget::unlimited();
+        for (answer, reason) in [
+            (Err("reason=loaded_busy"), "reason=loaded_busy"),
+            (Ok(LoadedStop::MemoryOk(0)), "reason=loaded_region"),
+        ] {
+            let regions = Regions::try_new(loaded_grant(16, SPACE_UNITS), budget).unwrap();
+            let home = at_root(&regions);
+            let mut enter = |step: LoadedStep<'_>| match step {
+                LoadedStep::EndSpace(_) => answer,
+                step => socket_turn(step),
+            };
+            let space = home.attach(&mut enter, Some(1), budget).unwrap().unwrap();
+            assert_eq!(home.detach(&mut enter, space), Err(reason));
+        }
     }
 
     #[test]
@@ -31560,6 +32027,8 @@ mod tests {
     fn socket_turn(step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
         match step {
             LoadedStep::Fork { .. } | LoadedStep::Swap { .. } => Ok(LoadedStop::MemoryOk(0)),
+            LoadedStep::Space { slot: Some(slot) } => Ok(LoadedStop::Space(1 + slot as u64)),
+            LoadedStep::EndSpace(name) => Ok(LoadedStop::Space(name)),
             LoadedStep::Clock { .. } => Ok(LoadedStop::Time(1_000_000)),
             LoadedStep::CpuClock => Ok(LoadedStop::CpuClock {
                 now: 1_000_000,
@@ -31757,13 +32226,29 @@ mod tests {
         }
     }
 
-    fn runnable_child(proc: &mut LinuxProcState, budget: &mut AllocBudget) {
+    /// The answer is the regions that own the child's space, for a test that also ends it.
+    fn runnable_child(proc: &mut LinuxProcState, budget: &mut AllocBudget) -> Regions {
         show_fork_parent(proc, budget);
+        let (regions, how) = (lone_regions(budget), (0, LinuxFork::Copy));
         assert!(matches!(
-            linux_fork(&mut socket_turn, proc, 0, LinuxFork::Copy, budget),
+            linux_fork(&mut socket_turn, proc, at_root(&regions), how, budget),
             Ok(LinuxTurn::Return(pid)) if pid > 0
         ));
+        assert_eq!(spaces_of(&regions), 1);
         assert_eq!(proc.next_ready(), Some(0));
+        regions
+    }
+
+    /// The child in the window is killed, and its space goes with it.
+    fn kill_child(
+        proc: &mut LinuxProcState,
+        regions: &Regions,
+        io: &mut SimLoadedIo,
+        budget: &mut AllocBudget,
+    ) {
+        let home = at_root(regions);
+        linux_end_child(&mut socket_turn, proc, home, Some(io), 9, budget).unwrap();
+        assert_eq!(spaces_of(regions), 0);
     }
 
     #[test]
@@ -34059,8 +34544,8 @@ mod tests {
                 let mut io = SimLoadedIo::new(b"FOS_WARDEN_NET_SINKS=10.0.2.2:7\n");
                 let proc = &mut lone_linux_proc(&io, budget)[0];
                 let parent = proc.task.pid;
+                let regions = killed.then(|| runnable_child(proc, budget));
                 if killed {
-                    runnable_child(proc, budget);
                     linux_switch(&mut socket_turn, proc, 0, Some(LinuxWake::Return(0))).unwrap();
                 }
                 let number = card_connection(proc, &mut io, 7, budget);
@@ -34078,8 +34563,8 @@ mod tests {
                 let looks = io.tcp_looks.len();
                 let calls = io.streamed;
                 proc.service_ends(&mut io, budget);
-                if killed {
-                    linux_end_child(&mut socket_turn, proc, Some(&mut io), 9, budget).unwrap();
+                if let Some(regions) = &regions {
+                    kill_child(proc, regions, &mut io, budget);
                     assert_eq!(proc.task.pid, parent);
                 } else {
                     assert_eq!(linux_close(proc, Some(&mut io), number, budget), Some(0));
@@ -34189,7 +34674,7 @@ mod tests {
         let mut io = SimLoadedIo::new(b"FOS_WARDEN_NET_SINKS=10.0.2.2:7,10.0.2.2:8\n");
         let proc = &mut lone_linux_proc(&io, budget)[0];
         let parent = proc.task.pid;
-        runnable_child(proc, budget);
+        let regions = runnable_child(proc, budget);
         linux_switch(&mut socket_turn, proc, 0, Some(LinuxWake::Return(0))).unwrap();
         for port in [7, 8] {
             proc.service_ends(&mut io, budget);
@@ -34198,7 +34683,7 @@ mod tests {
         }
         let from = io.tcp_looks.len();
         proc.service_ends(&mut io, budget);
-        linux_end_child(&mut socket_turn, proc, Some(&mut io), 9, budget).unwrap();
+        kill_child(proc, &regions, &mut io, budget);
         assert_eq!(proc.task.pid, parent);
         assert_eq!(proc.closing.len(), 2);
         assert_eq!(&io.tcp_looks[from..], &[Receive::Look]);
@@ -34698,9 +35183,7 @@ mod tests {
             let mut io = SimLoadedIo::new(b"FOS_WARDEN_NET_SINKS=10.0.2.2:7,10.0.2.2:8\n");
             let proc = &mut lone_linux_proc(&io, budget)[0];
             let parent = proc.task.pid;
-            if fork {
-                runnable_child(proc, budget);
-            }
+            let regions = fork.then(|| runnable_child(proc, budget));
             let switch = |proc: &mut LinuxProcState| {
                 if fork {
                     linux_switch(&mut socket_turn, proc, 0, Some(LinuxWake::Return(0))).unwrap();
@@ -34758,9 +35241,8 @@ mod tests {
             );
             assert!(io.peers[1].wire.is_empty());
             switch(proc);
-            if fork {
-                let killed = 9;
-                linux_end_child(&mut socket_turn, proc, Some(&mut io), killed, budget).unwrap();
+            if let Some(regions) = &regions {
+                kill_child(proc, regions, &mut io, budget);
                 assert_eq!(proc.task.pid, parent);
             } else {
                 assert_eq!(linux_close(proc, Some(&mut io), b, budget), Some(0));
@@ -36182,6 +36664,10 @@ mod tests {
         // Where the notes are of a program whose handler this machine runs by itself, and not by
         // the script.
         let notes = core::cell::Cell::new(None::<u64>);
+        // The pages that programs gave back, in the order of the steps.
+        let released = core::cell::RefCell::new(std::vec::Vec::new());
+        // A page for which this machine has no memory.
+        let starved = core::cell::Cell::new(None::<u64>);
         // What that handler does next, as `linux_calls::Calls::catching` has it: it writes down
         // what it got, asks for the other stack and for what is blocked, and returns.
         let next_of_handler = |notes: u64,
@@ -36243,10 +36729,11 @@ mod tests {
             let mut live_image: Option<LoadedImage> = None;
             let mut fallback_ram = Vec::new();
             let ram = user_ram.unwrap_or(&mut fallback_ram);
-            let mut staged = false;
+            let (mut planned, mut staged) = (None, false);
             let mut kept: Option<Vec<u8>> = None;
-            // The programs outside the window, and whether each is a child.
-            type Spare = (LoadedImage, Vec<u8>, bool, LoadedContext);
+            // The programs outside the window: the number of the memory that each
+            // has, whether it is a child, and its registers.
+            type Spare = (usize, bool, LoadedContext);
             let mut spares: [Option<Spare>; LOADED_SPARES] = [const { None }; LOADED_SPARES];
             // Keep an independent owner for each saved register file. Only
             // a process switch may move the RAM or change the active owner.
@@ -36261,6 +36748,14 @@ mod tests {
                     }
                 }
             };
+            // Every memory but that of the live program, whose bytes are in `ram`.
+            let mut memories = std::collections::BTreeMap::new();
+            // The program that each memory began with.
+            let mut began = std::collections::BTreeMap::new();
+            let mut names = Names::default();
+            // The space that has this name, by its memory.
+            let mut homes = std::collections::BTreeMap::new();
+            let (mut own, mut last) = (0usize, 0usize);
             let mut child = false;
             let arm = isa == TargetIsa::Aarch64;
             let mut regs = LoadedContext::ZERO;
@@ -36309,6 +36804,9 @@ mod tests {
                         let Some(off) = img.user_slice_offset(WINDOW, va, src.len(), true) else {
                             return Ok(LoadedStop::MemoryDenied);
                         };
+                        if starved.get() == Some(va - va % PAGE as u64) {
+                            return Ok(LoadedStop::NoMemory);
+                        }
                         if !src.is_empty() {
                             ram[off..off + src.len()].copy_from_slice(src);
                         }
@@ -36325,14 +36823,24 @@ mod tests {
                         *out = zone_files::tests::machine(isa);
                         return Ok(LoadedStop::MemoryOk(0));
                     }
-                    LoadedStep::Stage { va, src } => {
+                    LoadedStep::Plan(image) => {
                         assert!(live_image.is_none());
+                        (planned, staged) = (Some(*image), false);
+                        return Ok(LoadedStop::MemoryOk(0));
+                    }
+                    LoadedStep::Stage { va, src } => {
+                        assert!(live_image.is_none() && planned.is_some());
                         return stage_into(ram, &mut staged, va, src);
                     }
                     LoadedStep::Start(image) => {
                         // FOS-INV-11: Linux space has ZERO gateway and ZERO native handles!
                         assert!(core::mem::take(&mut staged));
-                        assert_eq!(WINDOW.accepts(image, ram), Ok(()));
+                        assert_eq!(planned.take(), Some(*image));
+                        last += 1;
+                        own = last;
+                        homes.insert(own, names.start());
+                        began.insert(own, *image);
+                        assert!(fits(image, ram));
                         assert_eq!(image.personality, TrapPersonality::Linux);
                         assert_eq!(image.gateway, 0);
                         assert_eq!(image.initial_handle, 0);
@@ -36402,63 +36910,95 @@ mod tests {
                         seen.push(Seen::EndThreads);
                         return Ok(LoadedStop::MemoryOk(0));
                     }
-                    LoadedStep::Fork { slot, stack } => {
+                    LoadedStep::Fork { slot, stack, lends } => {
                         let img = live_image.ok_or("reason=loaded_order")?;
                         assert!(spares[slot].is_none() && peers[slot].is_none());
                         serial += 1;
                         parked[slot] = serial;
                         let sp = if stack == 0 { regs.sp } else { stack };
                         let forked = LoadedContext { sp, ..regs };
-                        spares[slot] = Some((img, ram.clone(), true, forked));
-                        seen.push(Seen::Fork(slot, stack));
+                        let memory = if lends {
+                            seen.push(Seen::Lend(slot, stack));
+                            own
+                        } else {
+                            seen.push(Seen::Fork(slot, stack));
+                            last += 1;
+                            memories.insert(last, (img, ram.clone()));
+                            began.insert(last, began[&own]);
+                            last
+                        };
+                        spares[slot] = Some((memory, true, forked));
                         return Ok(LoadedStop::MemoryOk(0));
+                    }
+                    LoadedStep::Space { slot: None } => {
+                        assert!(planned.is_some() && staged);
+                        return Ok(names.plan());
+                    }
+                    LoadedStep::Space { slot: Some(slot) } => {
+                        let (memory, is_child, _) = spares[slot].as_ref().expect("a child");
+                        assert!(*is_child && *memory != own);
+                        let name = names.give();
+                        assert_eq!(homes.insert(*memory, name), None, "a second name");
+                        return Ok(LoadedStop::Space(name));
+                    }
+                    LoadedStep::EndSpace(name) => {
+                        let home = homes.iter().find(|home| *home.1 == name);
+                        if let Some(memory) = home.map(|home| *home.0) {
+                            assert!(live_image.is_none() || own != memory);
+                            assert!(spares.iter().flatten().all(|spare| spare.0 != memory));
+                            homes.remove(&memory);
+                        }
+                        return Ok(names.end(name));
+                    }
+                    LoadedStep::Unload => {
+                        assert!(live_image.is_none() && spares.iter().all(Option::is_none));
+                        return Ok(names.unload());
                     }
                     LoadedStep::Remap(image) => {
                         let img = live_image.ok_or("reason=loaded_order")?;
                         if !img.becomes(image) || !WINDOW.holds(image) {
                             return Ok(LoadedStop::MemoryDenied);
                         }
+                        // To Frame this is a want of memory. So it must not be asked.
+                        let writes = |page: usize| {
+                            let at = WINDOW.at(image.entry).base + (page * PAGE) as u64;
+                            began[&own].access(at) == Some(PageAccess::ReadExecute)
+                                && image.access(at) == Some(PageAccess::ReadWrite)
+                        };
+                        assert!(!(0..LOADED_WINDOW).any(writes));
                         live_image = Some(*image);
                         return Ok(LoadedStop::MemoryOk(0));
                     }
-                    LoadedStep::Release(blocks) => {
+                    LoadedStep::Release { va, pages } => {
                         let img = live_image.ok_or("reason=loaded_order")?;
-                        if blocks >> LOADED_BLOCKS != 0 || (blocks & img.blocks(WINDOW)) != 0 {
-                            return Err("reason=loaded_order");
-                        }
-                        for block in 0..LOADED_BLOCKS {
-                            if (blocks & (1u16 << block)) != 0 {
-                                let start = block * LoadedWindow::BLOCK_BYTES;
-                                let end = ((block + 1) * LoadedWindow::BLOCK_BYTES).min(ram.len());
-                                if start < end {
-                                    ram[start..end].fill(0);
-                                }
-                            }
-                        }
-                        seen.push(Seen::Release(blocks));
-                        return Ok(LoadedStop::MemoryOk(0));
-                    }
-                    LoadedStep::Share { slot } => {
-                        let lender = spares[slot].as_mut().ok_or("reason=loaded_order")?;
-                        let img = live_image.ok_or("reason=loaded_order")?;
-                        assert!(lender.0.becomes(&img));
-                        lender.0 = img;
-                        lender.1.clone_from(ram);
-                        seen.push(Seen::Share(slot));
+                        let at = WINDOW.at(va).offset(va, pages * PAGE);
+                        let at = at.ok_or("reason=loaded_order")?;
+                        // Frame lets nobody lose code that can still run.
+                        let runs = |page| {
+                            img.access(va + (page * PAGE) as u64) == Some(PageAccess::ReadExecute)
+                        };
+                        assert!(!(0..pages).any(runs));
+                        ram[at..at + pages * PAGE].fill(0);
+                        released.borrow_mut().push((va, pages));
                         return Ok(LoadedStop::MemoryOk(0));
                     }
                     LoadedStep::Swap { slot } => {
                         assert!(peers[slot].is_none());
                         core::mem::swap(&mut owner, &mut parked[slot]);
-                        let leaving = live_image.take();
-                        let leaving = leaving.map(|img| (img, core::mem::take(ram), child, regs));
+                        let leaving = live_image.take().map(|img| {
+                            memories.insert(own, (img, core::mem::take(ram)));
+                            (own, child, regs)
+                        });
                         assert!(leaving.is_some() || spares[slot].is_some());
-                        staged = false;
+                        (planned, staged) = (None, false);
                         ram.clear();
                         child = false;
                         if let Some(next) = core::mem::replace(&mut spares[slot], leaving) {
-                            live_image = Some(next.0);
-                            (*ram, child, regs) = (next.1, next.2, next.3);
+                            (own, child, regs) = next;
+                            assert!(homes.contains_key(&own), "nobody owns the space");
+                            let (img, bytes) = memories.remove(&own).expect("its memory");
+                            live_image = Some(img);
+                            *ram = bytes;
                         }
                         seen.push(Seen::Swap(slot));
                         return Ok(LoadedStop::MemoryOk(0));
@@ -36467,7 +37007,7 @@ mod tests {
                         assert!(live_image.is_none() && staged);
                         owner = parked[slot];
                         retire(&mut peers, owner);
-                        child = spares[slot].take().ok_or("reason=loaded_order")?.2;
+                        child = spares[slot].take().ok_or("reason=loaded_order")?.1;
                         seen.push(Seen::Replace(slot));
                         return Ok(LoadedStop::MemoryOk(0));
                     }
@@ -36477,7 +37017,7 @@ mod tests {
                         return Ok(LoadedStop::MemoryOk(0));
                     }
                     LoadedStep::Kept => {
-                        assert!(live_image.is_none() && !staged);
+                        assert!(planned.is_some() && !staged);
                         let Some(image) = &kept else {
                             return Ok(LoadedStop::MemoryDenied);
                         };
@@ -36488,15 +37028,19 @@ mod tests {
                     }
                     LoadedStep::Discard { slot } => {
                         let old = spares[slot].take().ok_or("reason=loaded_order")?;
-                        assert!(old.2);
+                        assert!(old.1);
                         retire(&mut peers, parked[slot]);
                         seen.push(Seen::Discard(slot));
                         return Ok(LoadedStop::MemoryOk(0));
                     }
                     LoadedStep::Reap => {
-                        assert!(live_image.take().is_some() && core::mem::take(&mut child));
+                        assert!(core::mem::take(&mut child));
+                        let img = live_image.take().ok_or("reason=loaded_order")?;
+                        let left = core::mem::take(ram);
+                        if spares.iter().flatten().any(|spare| spare.0 == own) {
+                            memories.insert(own, (img, left));
+                        }
                         retire(&mut peers, owner);
-                        ram.clear();
                         seen.push(Seen::Reap);
                         return Ok(LoadedStop::Retired);
                     }
@@ -36516,13 +37060,22 @@ mod tests {
                     }
                     _ => return Err("reason=loaded_order"),
                 }
+                // A program goes on, and each space that is left has one in it.
+                let used = |memory: usize| {
+                    own == memory || spares.iter().flatten().any(|spare| spare.0 == memory)
+                };
+                assert!(homes.contains_key(&own) && homes.keys().all(|home| used(*home)));
                 let handler = rx_va + HANDLER..rx_va + HANDLER + 0x20;
-                let stop = match (notes.get(), live_image) {
+                let mut stop = match (notes.get(), live_image) {
                     (Some(notes), Some(image)) if handler.contains(&regs.pc) => {
                         next_of_handler(notes, &image, ram, &regs, isa)
                     }
                     _ => next.next().copied().ok_or("reason=script_ended")?,
                 };
+                if let LoadedStop::LinuxSyscall { root, .. } = &mut stop {
+                    // The script has that of the first memory, and each has its own.
+                    *root += ((own - 1) * PAGE) as u64;
+                }
                 if stop == LoadedStop::Tick {
                     let (pc, first, flags) = TICKED;
                     (regs.pc, regs.regs[0], regs.flags) = (rx_va + pc, first, flags);
@@ -36888,7 +37441,8 @@ mod tests {
         );
         // (d) `fos-gmu0o.3.7`: no way into the native calls, also with the gateway's address. A
         // Linux call from a native stub's place, a native call, and a fault there each end the
-        // program at once. None gets an answer.
+        // program at once, and so does a call from another address space than before. None gets
+        // an answer.
         for (elf, isa) in [
             (&linux_elf, TargetIsa::X86_64),
             (&arm_elf, TargetIsa::Aarch64),
@@ -36915,7 +37469,12 @@ mod tests {
                 pc: stub,
                 syndrome: 14,
             };
+            let mut elsewhere = lsys(getpid, [0; 6], None, false);
+            if let LoadedStop::LinuxSyscall { root, .. } = &mut elsewhere {
+                *root += PAGE as u64;
+            }
             for (forged, reason) in [
+                (elsewhere, "reason=loaded_gateway"),
                 (from_the_stub, "reason=loaded_gateway"),
                 (native(stub), "reason=loaded_refused"),
                 (native(rx_va + 0x10), "reason=loaded_refused"),
@@ -37603,6 +38162,35 @@ mod tests {
             let gap = " kind=linux_gap dec=DENY out=13 target=mprotect_own ";
             assert_eq!(log.matches(gap).count(), 1, "{log}");
         }
+        // Its code is never written, not even once it can no longer run, and that is on
+        // record too (FOS-INV-11). The first page of this program is code as well.
+        {
+            let mut elf = g_lin_elf.clone();
+            elf[64 + 4] = 5;
+            let (first, text) = (WINDOW.base, WINDOW.base + page);
+            let script = [
+                (protect(first, page, anon_rw), DENIED),
+                (protect(first, page, read), 0),
+                (protect(first, page, anon_rw), DENIED),
+                (protect(first, page, read | exec), DENIED),
+                (touch(first), FAULT),
+                (protect(text, page, anon_rw), DENIED),
+            ];
+            let mut calls: std::vec::Vec<_> = script.iter().map(|&(call, _)| call).collect();
+            calls.push(lsys(231, [0; 6], Some(0), false));
+            let mut want = std::vec![Seen::Start];
+            want.extend(script.iter().map(|&(_, ret)| Seen::Linux(ret)));
+            want.push(Seen::Retire);
+            let mut io = SimLoadedIo::new(os_rel);
+            let isa = TargetIsa::X86_64;
+            let (res, seen, _) = boot_linux(&elf, isa, &calls, false, Some(&mut io), None);
+            assert_eq!((res, seen), (Ok(()), want));
+            let mut log = [0u8; 3072];
+            let (_, used) = io.witness_read(&mut log).unwrap();
+            let log = core::str::from_utf8(&log[..used]).unwrap();
+            let gap = " kind=linux_gap dec=DENY out=13 target=mprotect_own ";
+            assert_eq!(log.matches(gap).count(), 1, "{log}");
+        }
         // `madvise` (`fos-onbj`): what `MADV_DONTNEED` discards reads as zero
         // after, whatever access it had, and keeps that access. The pages round
         // it keep their bytes; round a hole they are discarded all the same, and
@@ -37667,10 +38255,9 @@ mod tests {
                 assert!(bytes[1..].iter().all(|&b| b == 0), "page {n}");
             }
         }
-        // `fos-yjloe`: `munmap` releases empty 2 MiB blocks via `LoadedStep::Release`,
-        // keeps blocks that still hold a `PROT_NONE` page intact across `PROT_NONE -> RW`,
-        // scrubs `PROT_NONE` pages inside retained backed blocks on `munmap`, and never
-        // releases unbacked `PROT_NONE` blocks.
+        // `fos-yjloe`: `munmap` gives back exactly the pages that it names, whatever
+        // access they had, and nothing if the program has none of them. A page that
+        // only lost its access keeps its bytes. `MADV_DONTNEED` gives back too.
         {
             let b1_first = WINDOW.base + (BLOCK_PAGES as u64) * page;
             let b1_rest = b1_first + page;
@@ -37698,10 +38285,19 @@ mod tests {
                 map_at(mmap_va, 1),
                 protect(b1_first, page, anon_rw),
                 unmap_call(b1_first, 1),
+                unmap_call(b1_first, 1),
                 map_prot(b1_first, 512, 0),
                 unmap_call(b1_first, 512),
+                map_at(b2_first, 3),
+                lsys(
+                    28,
+                    [b2_first + page, page, LINUX_MADV_DONTNEED, 0, 0, 0],
+                    None,
+                    false,
+                ),
                 lsys(231, [0; 6], Some(0), false),
             ];
+            released.take();
             let (rel_res, rel_seen, _) = boot_linux(
                 &g_lin_elf,
                 TargetIsa::X86_64,
@@ -37711,14 +38307,15 @@ mod tests {
                 Some(&mut rel_ram),
             );
             assert_eq!(rel_res, Ok(()));
-            let releases: std::vec::Vec<u16> = rel_seen
-                .iter()
-                .filter_map(|s| match *s {
-                    Seen::Release(mask) => Some(mask),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(releases, [1u16 << 2, 1u16 << 1]);
+            assert!(!rel_seen.contains(&Seen::Linux(NO_MEMORY)), "{rel_seen:?}");
+            let gone = [
+                (b1_rest, BLOCK_PAGES - 1 + 20),
+                (mmap_va, 1),
+                (b1_first, 1),
+                (b1_first, 512),
+                (b2_first + page, 1),
+            ];
+            assert_eq!(released.take(), gone);
             let mmap_off = (mmap_va - WINDOW.base) as usize;
             assert!(
                 rel_ram[mmap_off..mmap_off + PAGE].iter().all(|&b| b == 0),
@@ -37738,7 +38335,7 @@ mod tests {
                 protect(b1_first, page, anon_rw),
                 lsys(231, [0; 6], Some(0), false),
             ];
-            let (keep_res, keep_seen, _) = boot_linux(
+            let (keep_res, ..) = boot_linux(
                 &g_lin_elf,
                 TargetIsa::X86_64,
                 &keep_calls,
@@ -37747,14 +38344,7 @@ mod tests {
                 Some(&mut keep_ram),
             );
             assert_eq!(keep_res, Ok(()));
-            let keep_releases: std::vec::Vec<u16> = keep_seen
-                .iter()
-                .filter_map(|s| match *s {
-                    Seen::Release(mask) => Some(mask),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(keep_releases, [1u16 << 2]);
+            assert_eq!(released.take(), gone[..1]);
             assert_eq!(&keep_ram[b1_off..b1_off + 2], b"/\0");
         }
         let gl_slice = |va: u64, len: usize| {
@@ -41639,7 +42229,7 @@ mod tests {
                 ];
                 let (res, seen, _) = boot_linux(elf, isa, &script, false, None, None);
                 assert_eq!(res, Ok(()), "{isa:?}: {seen:?}");
-                assert!(!seen.contains(&Seen::Share(1)));
+                assert!(seen.contains(&Seen::Fork(1, 0)), "{isa:?}: {seen:?}");
                 assert!(
                     seen.ends_with(&[
                         Seen::Reap,
@@ -41975,20 +42565,18 @@ mod tests {
                 seen,
                 [
                     Seen::Start,
-                    Seen::Fork(0, 0),
+                    Seen::Lend(0, 0),
                     Seen::Swap(0),
                     Seen::Linux(0),
                     errno(LINUX_ENOENT),
                     errno(LINUX_EACCES),
                     errno(LINUX_ENOEXEC),
-                    Seen::Share(0),
                     Seen::Swap(1),
                     Seen::Swap(1),
                     errno(LINUX_EACCES),
                     Seen::Linux(0o022),
                     Seen::Linux(0),
                     Seen::Linux(0),
-                    Seen::Share(0),
                     Seen::Swap(1),
                     Seen::Replace(1),
                     Seen::Start,
@@ -42061,7 +42649,7 @@ mod tests {
                 seen,
                 [
                     Seen::Start,
-                    Seen::Fork(0, 0),
+                    Seen::Lend(0, 0),
                     Seen::Swap(0),
                     Seen::Linux(0),
                     Seen::Linux(pool + 8),
@@ -42069,7 +42657,6 @@ mod tests {
                     Seen::Linux(0),
                     Seen::Linux(3),
                     Seen::Linux(of_file),
-                    Seen::Share(0),
                     Seen::Reap,
                     Seen::Swap(0),
                     Seen::Linux(5),
@@ -42107,7 +42694,6 @@ mod tests {
                 Some(&mut ram),
             );
             assert_eq!(res, Ok(()));
-            assert_eq!(ram[at(b_own)], 0, "the parent has what its child wrote");
             assert_eq!(
                 seen,
                 [
@@ -42126,6 +42712,7 @@ mod tests {
                     Seen::Retire,
                 ]
             );
+            assert_eq!(ram[at(b_own)], 0, "the parent has what its child wrote");
             let (res, seen, _) = boot_linux(
                 &p_elf,
                 TargetIsa::X86_64,
@@ -42161,6 +42748,145 @@ mod tests {
                     Seen::Retire,
                 ]
             );
+
+            // A child for which there is no memory ends as by `SIGKILL`, and that is
+            // on record. The first program takes the instance with it.
+            let mut io = SimLoadedIo::new(os_rel);
+            let script = [
+                sys(57, [0; 6]),
+                sys(61, [any, b_st, 0, 0, 0, 0]), // waits
+                LoadedStop::NoMemory,
+                exit(231, 0),
+            ];
+            let isa = TargetIsa::X86_64;
+            let mut starves = |io: &mut SimLoadedIo| {
+                ram[at(b_st)] = 0;
+                let (res, seen, _) =
+                    boot_linux(&p_elf, isa, &script, false, Some(io), Some(&mut ram));
+                assert_eq!(res, Ok(()));
+                assert_eq!(
+                    seen,
+                    [
+                        Seen::Start,
+                        Seen::Fork(0, 0),
+                        Seen::Linux(5),
+                        Seen::Swap(0),
+                        Seen::Linux(0),
+                        Seen::Reap,
+                        Seen::Swap(0),
+                        Seen::Linux(5),
+                        Seen::Retire,
+                    ]
+                );
+                let status = &ram[at(b_st)..at(b_st) + 4];
+                assert_eq!(status, [LINUX_SIGKILL as u8, 0, 0, 0]);
+            };
+            starves(&mut io);
+            let mut log = [0u8; 3072];
+            let (_, used) = io.witness_read(&mut log).unwrap();
+            let log = core::str::from_utf8(&log[..used]).unwrap();
+            let end = " kind=policy_deny dec=DENY out=12 target=no_memory ";
+            assert_eq!(log.matches(end).count(), 1, "{log}");
+            // Its end stands without a record, and the others go on. What has to be recorded does not
+            // happen then, until the log takes a write again.
+            let mut io = SimLoadedIo::new(os_rel);
+            break_log(&mut io);
+            starves(&mut io);
+            assert!(io.audit_refused && io.witness_ready().is_err());
+            io.ext4_disk.raw.bad.1 = 0;
+            assert_eq!(io.witness_ready(), Ok(()));
+            let alone = [LoadedStop::NoMemory];
+            let (res, ..) = boot_linux(&p_elf, isa, &alone, false, None, None);
+            assert_eq!(res, Err("reason=loaded_memory"));
+
+            // So does a child whose page is missing when the kernel stores a TID there: for the
+            // caller of `clone`, for the new thread, and at the exit of one.
+            starved.set(Some(there));
+            {
+                use linux_abi::common::clone::{
+                    CLONE_CHILD_SETTID, CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID, CLONE_SIGHAND,
+                    CLONE_THREAD, CLONE_VM,
+                };
+                let shared = CLONE_VM | CLONE_FILES | CLONE_FS | CLONE_SIGHAND | CLONE_THREAD;
+                let stack = rw_va + 0x780;
+                let thread = |stores: u64| sys(56, [shared | stores, stack, there, there, 0, 0]);
+                let begins = Seen::Thread(1, stack);
+                let leaves = exit(60, 0);
+                let gives_way = lsys(24, [0; 6], None, true);
+                let cases: [(&[LoadedStop], &[Seen]); 4] = [
+                    (&[thread(CLONE_PARENT_SETTID)], &[begins]),
+                    (
+                        &[thread(CLONE_CHILD_SETTID), leaves],
+                        &[begins, Seen::Linux(6), Seen::SwitchThread(1, true)],
+                    ),
+                    (
+                        &[thread(CLONE_CHILD_SETTID), gives_way],
+                        &[begins, Seen::Linux(6), Seen::SwitchThread(1, false)],
+                    ),
+                    (
+                        &[sys(218, [there, 0, 0, 0, 0, 0]), thread(0), leaves],
+                        &[Seen::Linux(5), begins, Seen::Linux(6)],
+                    ),
+                ];
+                for (calls, does) in cases {
+                    let mut io = SimLoadedIo::new(os_rel);
+                    let mut script = Vec::from([
+                        sys(57, [0; 6]),
+                        sys(61, [any, b_st, 0, 0, 0, 0]), // waits
+                        anonymous(there),
+                    ]);
+                    script.extend(calls);
+                    script.push(exit(231, 0));
+                    let (res, seen, _) =
+                        boot_linux(&p_elf, isa, &script, false, Some(&mut io), Some(&mut ram));
+                    assert_eq!(res, Ok(()), "{seen:?}");
+                    let mut wanted = Vec::from([
+                        Seen::Start,
+                        Seen::Fork(0, 0),
+                        Seen::Linux(5),
+                        Seen::Swap(0),
+                        Seen::Linux(0),
+                        Seen::Linux(there),
+                    ]);
+                    wanted.extend(does);
+                    wanted.extend([Seen::Reap, Seen::Swap(0), Seen::Linux(5), Seen::Retire]);
+                    assert_eq!(seen, wanted);
+                    let status = &ram[at(b_st)..at(b_st) + 4];
+                    assert_eq!(status, [LINUX_SIGKILL as u8, 0, 0, 0]);
+                    let mut log = [0u8; 3072];
+                    let (_, used) = io.witness_read(&mut log).unwrap();
+                    let log = core::str::from_utf8(&log[..used]).unwrap();
+                    assert_eq!(log.matches(end).count(), 1, "{log}");
+                }
+                let script = [anonymous(there), thread(CLONE_PARENT_SETTID)];
+                let (res, ..) = boot_linux(&p_elf, isa, &script, false, None, None);
+                assert_eq!(res, Err("reason=loaded_memory"));
+            }
+
+            // A call that finds no memory for a page of its caller says so.
+            let script = [
+                anonymous(there),
+                sys(79, [there, 32, 0, 0, 0, 0]),
+                exit(231, 0),
+            ];
+            let (res, seen, _) = boot_linux(&p_elf, isa, &script, false, None, None);
+            starved.set(None);
+            assert_eq!(res, Ok(()));
+            let told = [Seen::Linux(there), errno(LINUX_ENOMEM)];
+            assert_eq!(seen, [Seen::Start, told[0], told[1], Seen::Retire]);
+
+            // A child calls from an address space of its own, or the boot ends.
+            let mut foreign = sys(39, [0; 6]);
+            if let LoadedStop::LinuxSyscall { root, .. } = &mut foreign {
+                *root -= page;
+            }
+            let script = [
+                sys(57, [0; 6]),
+                sys(61, [any, 0, 0, 0, 0, 0]), // waits
+                foreign,
+            ];
+            let (res, ..) = boot_linux(&p_elf, isa, &script, false, None, None);
+            assert_eq!(res, Err("reason=loaded_gateway"));
 
             // A child waits for a pipe that only its parent could write to, while
             // the parent waits for the child: the read gives up. What the child
@@ -45978,6 +46704,7 @@ mod tests {
             let mut live_image: Option<LoadedImage> = None;
             let mut ram = Vec::new();
             let mut staged = false;
+            let mut names = Names::default();
             let mut loaded = |step: LoadedStep<'_>| {
                 match step {
                     // Reading the clock does not consume a scripted stop.
@@ -46005,10 +46732,18 @@ mod tests {
                         }
                         return Ok(LoadedStop::MemoryOk(src.len()));
                     }
+                    LoadedStep::Plan(_) => {
+                        assert!(live_image.is_none());
+                        return Ok(LoadedStop::MemoryOk(0));
+                    }
                     LoadedStep::Stage { va, src } => {
                         return stage_into(&mut ram, &mut staged, va, src);
                     }
+                    LoadedStep::Space { slot: None } => return Ok(names.plan()),
+                    LoadedStep::EndSpace(name) => return Ok(names.end(name)),
+                    LoadedStep::Unload => return Ok(names.unload()),
                     LoadedStep::Start(image) => {
+                        names.start();
                         assert!(core::mem::take(&mut staged));
                         let sp_off = (image.sp - WINDOW.base) as usize;
                         let word = |idx: usize| {

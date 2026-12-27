@@ -23,6 +23,7 @@ path = "src/bin/guest/main.rs"
 
 [dependencies]
 fos-boot = { path = "../../crates/frame/fos-boot" }
+fos-frame-aarch64 = { path = "../../crates/frame/fos-frame-aarch64" }
 fos-frame-api = { path = "../../crates/frame/fos-frame-api" }
 fos-frame-pci = { path = "../../crates/frame/fos-frame-pci" }
 fos-frame-sync = { path = "../../crates/frame/fos-frame-sync" }

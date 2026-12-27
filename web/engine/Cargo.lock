@@ -135,6 +135,7 @@ name = "fos-web"
 version = "0.0.1"
 dependencies = [
  "fos-boot",
+ "fos-frame-aarch64",
  "fos-frame-api",
  "fos-frame-pci",
  "fos-frame-sync",

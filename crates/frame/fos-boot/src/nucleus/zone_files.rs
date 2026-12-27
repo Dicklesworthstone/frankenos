@@ -492,7 +492,7 @@ pub(super) const fn owner_of(ino: u32) -> u32 {
 enum State {
     Running,
     Sleeping,
-    /// It waits until its child starts a program or ends (`vfork`).
+    /// It waits until a child has started a program or ended (`vfork`).
     Vfork,
     Zombie,
 }
@@ -509,7 +509,7 @@ impl State {
 
     const fn waiting(wake: &LinuxWake) -> Self {
         match wake {
-            LinuxWake::Return(_) | LinuxWake::Tick => Self::Running,
+            LinuxWake::Return(_) | LinuxWake::Tick | LinuxWake::NoMemory => Self::Running,
             LinuxWake::Files(..) | LinuxWake::Child(..) | LinuxWake::Lock(..) => Self::Sleeping,
             LinuxWake::Vfork { .. } => Self::Vfork,
         }
@@ -1129,6 +1129,8 @@ struct Segment {
     filled: u64,
     /// Where in the file `start` is.
     offset: u64,
+    /// Whether it came to be executed.
+    is_code: bool,
 }
 
 /// What the layout of a program says about it for as long as it runs.
@@ -1168,6 +1170,7 @@ impl Program {
                 end: span.end(),
                 filled: start + bytes.next_multiple_of(PAGE as u64),
                 offset: from as u64,
+                is_code: span.access == PageAccess::ReadExecute,
             });
             let range = match span.access {
                 PageAccess::ReadExecute => &mut program.code,
@@ -1373,6 +1376,14 @@ impl ShownAll {
                 shown.comm = peer.comm;
             }
         }
+    }
+
+    /// Whether the page at `at` is of the code that `pid` started with.
+    pub(super) fn is_code(&self, pid: u64, at: u64) -> bool {
+        self.of(pid).is_some_and(|shown| {
+            let mut segments = shown.program.segments.iter().flatten();
+            segments.any(|own| own.is_code && (own.start..own.end).contains(&at))
+        })
     }
 
     /// `pid` runs another program from now on (`execve`).
@@ -1823,49 +1834,20 @@ fn write_maps(
     });
 }
 
-/// The memory of the zone in blocks of the window, for `/proc/meminfo` and
-/// `sysinfo` alike.
-#[derive(Clone, Copy)]
-struct Memory {
-    /// What the programs share.
-    runs: u16,
-    /// What of it nobody uses.
-    free: u16,
-    /// The program that Frame keeps for the next start, which is a copy of a
-    /// file and goes when somebody needs the memory.
-    kept: u16,
-}
-
-impl Memory {
-    fn new(runs: u16, held: u16, kept: u16) -> Self {
-        let kept = kept.min(runs);
-        let free = runs.saturating_sub(held).saturating_sub(kept);
-        Self { runs, free, kept }
-    }
-
-    fn of(machine: &Machine, proc: &LinuxProcState) -> Self {
-        let parked = proc.parked.iter().map(|parked| &parked.task);
-        let tasks = core::iter::once(&proc.task).chain(parked);
-        let held = tasks
-            .map(|task| task.backed_blocks.count_ones())
-            .sum::<u32>();
-        Self::new(machine.runs, held as u16, machine.spare)
-    }
-}
-
-/// `/proc/meminfo`.
-fn write_meminfo(out: &mut Lines<'_>, memory: Memory) {
-    let Memory { runs, free, kept } = memory;
-    let mut line = |name: &[u8], runs: u16| {
-        let amount = u64::from(runs) * (LoadedWindow::BLOCK_BYTES as u64 / 1024);
+/// `/proc/meminfo`. A page that a program may use and has not used yet is still
+/// free. What Frame keeps for the next start of a program is not told apart.
+fn write_meminfo(out: &mut Lines<'_>, machine: &Machine) {
+    let mut line = |name: &[u8], pages: u32| {
+        let amount = u64::from(pages) * (PAGE as u64 / 1024);
         out.put(name).put(b":");
         out.number(amount, 10, 23 - name.len(), b' ').put(b" kB\n");
     };
-    line(b"MemTotal", runs);
+    let free = machine.free.min(machine.pages);
+    line(b"MemTotal", machine.pages);
     line(b"MemFree", free);
-    line(b"MemAvailable", free + kept);
+    line(b"MemAvailable", free);
     line(b"Buffers", 0);
-    line(b"Cached", kept);
+    line(b"Cached", 0);
     line(b"SwapCached", 0);
     line(b"SwapTotal", 0);
     line(b"SwapFree", 0);
@@ -2153,10 +2135,7 @@ fn text<I: LoadedIo>(
     let mut out = Lines::new(budget);
     match text {
         Text::CpuInfo => write_cpuinfo(&mut out, &machine(enter)?),
-        Text::MemInfo => {
-            let machine = machine(enter)?;
-            write_meminfo(&mut out, Memory::of(&machine, proc));
-        }
+        Text::MemInfo => write_meminfo(&mut out, &machine(enter)?),
         Text::Release => {
             out.put(calls::RELEASE.as_bytes()).put(b"\n");
         }
@@ -3070,13 +3049,13 @@ pub(super) fn sysinfo(
     const PROCS: usize = 80;
     const MEM_UNIT: usize = 104;
     proc.read_clock(enter, 0)?;
-    let memory = Memory::of(&machine(enter)?, proc);
-    let bytes = |runs: u16| u64::from(runs) * LoadedWindow::BLOCK_BYTES as u64;
+    let Machine { pages, free, .. } = machine(enter)?;
+    let bytes = |pages: u32| u64::from(pages) * PAGE as u64;
     let mut info = [0; 112];
     let mut put = |at: usize, value: &[u8]| info[at..at + value.len()].copy_from_slice(value);
     put(UPTIME, &proc.now.div_ceil(1_000_000_000).to_le_bytes());
-    put(TOTAL_RAM, &bytes(memory.runs).to_le_bytes());
-    put(FREE_RAM, &bytes(memory.free).to_le_bytes());
+    put(TOTAL_RAM, &bytes(pages).to_le_bytes());
+    put(FREE_RAM, &bytes(free.min(pages)).to_le_bytes());
     put(PROCS, &(proc.processes().1 as u16).to_le_bytes());
     put(MEM_UNIT, &1_u32.to_le_bytes());
     Ok(linux_write_user(enter, va, &info)?.err().unwrap_or(0))
@@ -3084,7 +3063,9 @@ pub(super) fn sysinfo(
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::tests::{LabVolume, SimLoadedIo, WINDOW, three_segment_elf};
+    use super::super::tests::{
+        LabVolume, SimLoadedIo, WINDOW, at_root, lone_regions, three_segment_elf,
+    };
     use super::*;
     use std::string::{String, ToString};
 
@@ -3137,8 +3118,8 @@ pub(super) mod tests {
         Machine {
             listed: 5,
             online: 4,
-            runs: 100,
-            spare: 3,
+            pages: 51_200,
+            free: 46_080,
             processor,
         }
     }
@@ -3197,10 +3178,13 @@ pub(super) mod tests {
             let mut instance = instance(&elf(isa), isa, 4);
             let proc = &mut instance[0];
             let budget = &mut AllocBudget::unlimited();
+            let regions = lone_regions(budget);
+            let home = at_root(&regions);
             let mut enter = |step: LoadedStep<'_>| match step {
                 LoadedStep::Thread { slot: 0, .. }
                 | LoadedStep::SwitchThread { slot: 0, .. }
                 | LoadedStep::Fork { slot: 1, .. } => Ok(LoadedStop::MemoryOk(0)),
+                LoadedStep::Space { slot: Some(1) } => Ok(LoadedStop::Space(1)),
                 LoadedStep::Clock { .. } => Ok(LoadedStop::Time(907_461_000_000)),
                 LoadedStep::ReadUser { va, dst } => {
                     let name = if va == 1 {
@@ -3232,7 +3216,7 @@ pub(super) mod tests {
             let flags = CLONE_VM | CLONE_FILES | CLONE_FS | CLONE_SIGHAND | CLONE_THREAD;
             let args = [flags, WINDOW.base + PAGE as u64, 0, 0, 0, 0];
             assert!(matches!(
-                linux_clone(&mut enter, proc, args, budget),
+                linux_clone(&mut enter, proc, home, args, budget),
                 Ok(LinuxTurn::Return(5))
             ));
             assert_eq!(listing(proc, "proc/self/task"), [".", "..", "4", "5"]);
@@ -3282,7 +3266,7 @@ pub(super) mod tests {
                 assert!(stat.starts_with(&std::format!("{id} (")));
             }
             assert!(matches!(
-                linux_fork(&mut enter, proc, 0, LinuxFork::Copy, budget),
+                linux_fork(&mut enter, proc, home, (0, LinuxFork::Copy), budget),
                 Ok(LinuxTurn::Return(6))
             ));
             assert_eq!(read_of(proc, "proc/6/comm").unwrap(), "navigator\n");
@@ -3302,7 +3286,7 @@ pub(super) mod tests {
             // The leader can go first. A distinct entry for the zombie
             // stays until group exit. Only the peer can run.
             assert!(matches!(
-                linux_clone(&mut enter, proc, args, budget),
+                linux_clone(&mut enter, proc, home, args, budget),
                 Ok(LinuxTurn::Return(7))
             ));
             assert!(matches!(
@@ -3611,28 +3595,26 @@ pub(super) mod tests {
     /// all are in it.
     #[test]
     fn fos_9xdjs_2_meminfo_adds_up() {
-        let got = written(|out| write_meminfo(out, Memory::new(100, 7, 3)));
+        let isa = TargetIsa::X86_64;
+        let got = written(|out| write_meminfo(out, &machine(isa)));
         assert_eq!(
             got,
             "MemTotal:         204800 kB\nMemFree:          184320 kB\n\
-            MemAvailable:     190464 kB\nBuffers:               0 kB\n\
-            Cached:             6144 kB\nSwapCached:            0 kB\n\
+            MemAvailable:     184320 kB\nBuffers:               0 kB\n\
+            Cached:                0 kB\nSwapCached:            0 kB\n\
             SwapTotal:             0 kB\nSwapFree:              0 kB\n\
             Dirty:                 0 kB\nWriteback:             0 kB\n\
             Shmem:                 0 kB\n"
         );
-        // More in use than there is of it must not wrap around.
-        let got = written(|out| write_meminfo(out, Memory::new(4, 9, 9)));
-        assert!(got.contains("MemFree:               0 kB\n"), "{got}");
-        let isa = TargetIsa::X86_64;
-        let instance = instance(&elf(isa), isa, 4);
-        let held = instance[0].task.backed_blocks.count_ones();
-        let free = (100 - 3 - u64::from(held)) * 2048;
-        let got = read_of(&instance[0], "proc/meminfo").unwrap();
-        assert!(
-            got.contains(&std::format!("MemFree:  {free:>14} kB\n")),
-            "{got}"
-        );
+        assert_eq!(read_of(&instance_of(isa)[0], "proc/meminfo").unwrap(), got);
+        // More free than there is must not show.
+        let odd = Machine {
+            pages: 4,
+            free: 9,
+            ..machine(isa)
+        };
+        let got = written(|out| write_meminfo(out, &odd));
+        assert!(got.contains("MemFree:              16 kB\n"), "{got}");
     }
 
     #[test]
@@ -3833,12 +3815,15 @@ pub(super) mod tests {
         // together, as on the guest. A parked context alone has no task view.
         let mut enter = |step: LoadedStep<'_>| match step {
             LoadedStep::Clock { .. } => Ok(LoadedStop::Time(907_461_000_000)),
-            LoadedStep::Fork { slot: 0, stack: 0 } => Ok(LoadedStop::MemoryOk(0)),
+            LoadedStep::Fork { slot: 0, .. } => Ok(LoadedStop::MemoryOk(0)),
+            LoadedStep::Space { slot: Some(0) } => Ok(LoadedStop::Space(1)),
             _ => Err("reason=loaded_order"),
         };
         let budget = &mut AllocBudget::unlimited();
+        let regions = lone_regions(budget);
+        let how = (0, LinuxFork::Copy);
         assert!(matches!(
-            linux_fork(&mut enter, proc, 0, LinuxFork::Copy, budget),
+            linux_fork(&mut enter, proc, at_root(&regions), how, budget),
             Ok(LinuxTurn::Return(5))
         ));
         assert_eq!(
@@ -4136,7 +4121,6 @@ pub(super) mod tests {
                 // two for swap. Processes, two for high memory, and the unit.
                 let want = [908, 0, 0, 0, total, free, 0, 0, 0, 0, procs, 0, 0, 1];
                 assert_eq!(sysinfo_at(proc, SAMPLE_NS), want);
-                free
             };
             // Exercise the rounding boundaries before the later process census.
             for (now, seconds) in [
@@ -4148,21 +4132,23 @@ pub(super) mod tests {
             ] {
                 assert_eq!(sysinfo_at(proc, now)[0], seconds);
             }
-            let alone = same(proc, 1);
+            same(proc, 1);
 
-            // A child has memory of its own.
+            // A child counts at once.
             let mut enter = |step: LoadedStep<'_>| match step {
                 LoadedStep::Clock { until: 0 } => Ok(LoadedStop::Time(SAMPLE_NS)),
                 LoadedStep::Fork { .. } => Ok(LoadedStop::MemoryOk(0)),
+                LoadedStep::Space { slot: Some(0) } => Ok(LoadedStop::Space(5)),
                 _ => Err("reason=loaded_order"),
             };
+            let regions = lone_regions(budget);
+            let home = at_root(&regions);
             let Ok(LinuxTurn::Return(child)) =
-                linux_fork(&mut enter, proc, 0, LinuxFork::Copy, budget)
+                linux_fork(&mut enter, proc, home, (0, LinuxFork::Copy), budget)
             else {
                 panic!("no child");
             };
-            let held = u64::from(proc.task.backed_blocks.count_ones()) * (2 << 20);
-            assert_eq!(same(proc, 2), alone - held);
+            same(proc, 2);
             // It ends, and counts until its parent waits for it.
             let parked = proc.parked.pop().unwrap();
             assert_eq!(parked.task.pid as i64, child);
@@ -4172,12 +4158,12 @@ pub(super) mod tests {
                 used: parked.task.usage.total(),
                 status: 0,
             });
-            assert_eq!(same(proc, 2), alone);
+            same(proc, 2);
             let any = [u64::MAX, 0, 0, 0, 0, 0];
             let call = LoadedStop::MemoryOk(0);
             let waited = linux_wait4(&mut enter, proc, &any, call);
             assert!(matches!(waited, Ok(LinuxTurn::Return(pid)) if pid == child));
-            assert_eq!(same(proc, 1), alone);
+            same(proc, 1);
         }
     }
 

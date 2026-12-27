@@ -15,9 +15,9 @@ use fos_frame_api::mmu::TaskLoss;
 use fos_frame_api::space::{Access, Stop};
 use fos_frame_api::trap::{
     AddrWidth, BAD_HANDLE_RESULT, CallReport, DebugRegs, HANDLE_CLOSE_OFFSET,
-    HANDLE_DUPLICATE_OFFSET, HANDLE_REPLACE_OFFSET, Isa, LoadedContext, LoadedImage, LoadedStop,
-    THREAD_YIELD_ID, THREAD_YIELD_OFFSET, TICK_NS, UserReturnPlan, X86UserContext,
-    is_user_canonical, linux_exit_status, linux_is_yield, loaded_call_resumes,
+    HANDLE_DUPLICATE_OFFSET, HANDLE_REPLACE_OFFSET, Isa, LoadedContext, LoadedImage, LoadedIsa,
+    LoadedStop, THREAD_YIELD_OFFSET, TICK_NS, UserReturnPlan, X86UserContext, is_user_canonical,
+    linux_exit_status, linux_is_yield, loaded_call_resumes,
 };
 pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
 
@@ -115,9 +115,8 @@ pub struct UserImage {
 }
 
 /// The state captured by the first trap after an entry. `pc` is the faulting
-/// RIP for an exception and the RCX return address for `SYSCALL`. `SYSCALL`
-/// also saves every integer register in `regs`, in encoding order; an
-/// exception leaves them zero.
+/// RIP for an exception and the RCX return address for `SYSCALL`. `regs` has
+/// every integer register in encoding order but RSP, which is in `sp`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct UserTrap {
@@ -710,127 +709,6 @@ pub fn stray_calls(image: &LoadedImage, trap: &UserTrap, after: u64) -> CallRepo
     })
 }
 
-/// The return from an accepted `thread_yield`: `SYSRET` to the `RET` after
-/// the stub with every saved register and a zero result in RAX. `SYSRET`
-/// owns RCX and R11.
-pub fn loaded_resume(image: &LoadedImage, trap: &UserTrap) -> Option<(EntryPlan, [u64; 16])> {
-    if !matches!(
-        loaded_stop(image, trap, 0),
-        LoadedStop::Call {
-            id: THREAD_YIELD_ID,
-            ..
-        }
-    ) {
-        return None;
-    }
-    let mut regs = trap.regs;
-    regs[RAX] = 0;
-    regs[RCX] = trap.pc;
-    regs[R11] = USER_RFLAGS;
-    regs[RSP] = trap.sp;
-    let transfer = context(trap.pc, trap.sp, false)
-        .validate(AddrWidth::Bits48)
-        .ok()?;
-    (transfer == UserReturnPlan::Sysret).then_some((
-        EntryPlan {
-            transfer,
-            pc: trap.pc,
-            sp: trap.sp,
-            value: 0,
-            flags: USER_RFLAGS,
-        },
-        regs,
-    ))
-}
-
-/// The return from an accepted capability handle call (`HANDLE_CLOSE_ID`,
-/// `HANDLE_DUPLICATE_ID`, `HANDLE_REPLACE_ID`): `SYSRET` to the `RET` after
-/// the stub with `(value, status)` in `(RAX, RDX)` and every other saved
-/// register preserved.
-pub fn loaded_resume_call(
-    image: &LoadedImage,
-    trap: &UserTrap,
-    value: u64,
-    status: u64,
-) -> Option<(EntryPlan, [u64; 16])> {
-    if !matches!(
-        loaded_stop(image, trap, 0),
-        LoadedStop::Call { id, .. } if id != THREAD_YIELD_ID && loaded_call_resumes(id)
-    ) {
-        return None;
-    }
-    let mut regs = trap.regs;
-    regs[RAX] = value;
-    regs[RDX] = status;
-    regs[RCX] = trap.pc;
-    regs[R11] = USER_RFLAGS;
-    regs[RSP] = trap.sp;
-    let transfer = context(trap.pc, trap.sp, false)
-        .validate(AddrWidth::Bits48)
-        .ok()?;
-    (transfer == UserReturnPlan::Sysret).then_some((
-        EntryPlan {
-            transfer,
-            pc: trap.pc,
-            sp: trap.sp,
-            value,
-            flags: USER_RFLAGS,
-        },
-        regs,
-    ))
-}
-
-/// The return from an accepted `Personality::Linux` `SYSCALL`: `SYSRET` to
-/// the instruction after `SYSCALL` with `ret` in `RAX` and every other saved
-/// register preserved (`RCX`/`R11` owned by `SYSRET`). `stop` is what
-/// [`loaded_stop`] said of `trap` then. The call itself can have taken its own
-/// page away since, and it returns all the same (`fos-2fzdm`).
-pub fn loaded_resume_linux(
-    stop: &LoadedStop,
-    trap: &UserTrap,
-    ret: u64,
-) -> Option<(EntryPlan, [u64; 16])> {
-    if !matches!(
-        stop,
-        LoadedStop::LinuxSyscall {
-            exit_status: None,
-            ..
-        }
-    ) {
-        return None;
-    }
-    let mut regs = trap.regs;
-    regs[RAX] = ret;
-    regs[RCX] = trap.pc;
-    regs[R11] = USER_RFLAGS;
-    regs[RSP] = trap.sp;
-    let transfer = context(trap.pc, trap.sp, false)
-        .validate(AddrWidth::Bits48)
-        .ok()?;
-    (transfer == UserReturnPlan::Sysret).then_some((
-        EntryPlan {
-            transfer,
-            pc: trap.pc,
-            sp: trap.sp,
-            value: ret,
-            flags: USER_RFLAGS,
-        },
-        regs,
-    ))
-}
-
-/// The return from a tick (`fos-3k4gv`): the checked `IRETQ` to the instruction
-/// the program was at, with every register and the flags it computes with as
-/// they were.
-pub fn loaded_after_tick(image: &LoadedImage, trap: &UserTrap) -> Option<(EntryPlan, [u64; 16])> {
-    if loaded_stop(image, trap, 0) != LoadedStop::Tick {
-        return None;
-    }
-    let mut regs = trap.regs;
-    regs[RSP] = trap.sp;
-    Some((iretq_plan(trap.pc, trap.sp, regs[RAX], trap.status)?, regs))
-}
-
 /// The checked `IRETQ` to a Linux program at any of its instructions. `IRETQ`
 /// takes RSP as it is and only ring 3 ever uses it, so a program that keeps
 /// something other than its stack there faults when it uses it, or not at all.
@@ -861,6 +739,13 @@ pub fn tick_count(counted: u32, passed: u64) -> u32 {
         .unwrap_or((TICK_NS / 16) as u32)
 }
 
+/// The timer's count for the rest of a turn, `time` ns of the [`TICK_NS`] that `tick` lasts. However
+/// little is left, the program has a chance to run.
+pub fn turn_count(tick: u32, time: u64) -> u32 {
+    let count = u64::from(tick) * time.min(TICK_NS) / TICK_NS;
+    (count as u32).max(tick / 64).max(1)
+}
+
 /// The registers of a program that stopped with `trap` and left `thread`.
 pub fn loaded_context(trap: &UserTrap, thread: &ThreadState) -> LoadedContext {
     let mut context = LoadedContext {
@@ -873,27 +758,6 @@ pub fn loaded_context(trap: &UserTrap, thread: &ThreadState) -> LoadedContext {
     context.regs[RSP] = trap.sp;
     context.fp[..512].copy_from_slice(&thread.fx);
     context
-}
-
-/// The entry of a Linux program with every register from `context`, its
-/// floating-point ones through `thread` (`fos-m9w0`), and the flags a program
-/// computes with. It is the checked `IRETQ`, which alone can load RCX and R11.
-/// `None` changes nothing: its next instruction or its stack is no address of
-/// a program's.
-pub fn loaded_resume_at(
-    image: &LoadedImage,
-    at: &LoadedContext,
-    thread: &mut ThreadState,
-) -> Option<(EntryPlan, [u64; 16])> {
-    if !image.is_linux() || !is_user_canonical(at.sp, AddrWidth::Bits48) {
-        return None;
-    }
-    let mut regs = [0; 16];
-    regs.copy_from_slice(&at.regs[..16]);
-    regs[RSP] = at.sp;
-    let plan = iretq_plan(at.pc, at.sp, regs[RAX], at.flags)?;
-    thread.set_fx(&at.fp);
-    Some((plan, regs))
 }
 
 /// Classify the trap that ended a loaded entry. Under `Native`, only `SYSCALL`
@@ -966,17 +830,116 @@ pub fn loaded_stop(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedSto
     }
 }
 
-/// Whether the CPU refused an access to a page that `image` does not have but
-/// the root does (`fos-gmu0o.3.3`). The lower half of a program's root has the
-/// program's own pages only, so then the processor was on another root.
-pub fn met_foreign_page(image: &LoadedImage, trap: &UserTrap) -> bool {
-    const PRESENT: u64 = 1;
-    let gateway = image.gateway..image.gateway.saturating_add(4096);
-    let own = image.access(trap.far).is_some() || image.gateway != 0 && gateway.contains(&trap.far);
-    trap.syndrome & !0xFFFF_FFFF == fault_syndrome(14, 0)
-        && trap.syndrome & PRESENT != 0
-        && is_user_canonical(trap.far, AddrWidth::Bits48)
-        && !own
+/// A loaded program on x86_64.
+#[derive(Clone, Copy, Debug)]
+pub struct LoadedX86;
+
+pub type LoadedProgram = fos_frame_api::trap::LoadedProgram<LoadedX86>;
+
+impl LoadedIsa for LoadedX86 {
+    type Trap = UserTrap;
+    type Thread = ThreadState;
+    type Plan = EntryPlan;
+    type Regs = [u64; 16];
+    const ISA: Isa = Isa::X86_64;
+
+    fn start(image: &LoadedImage) -> Option<(EntryPlan, [u64; 16])> {
+        loaded_start(image)
+    }
+
+    /// `SYSRET`, which owns RCX and R11.
+    fn after_call(
+        trap: &UserTrap,
+        value: u64,
+        status: Option<u64>,
+    ) -> Option<(EntryPlan, [u64; 16])> {
+        let mut regs = trap.regs;
+        regs[RAX] = value;
+        regs[RDX] = status.unwrap_or(regs[RDX]);
+        regs[RCX] = trap.pc;
+        regs[R11] = USER_RFLAGS;
+        regs[RSP] = trap.sp;
+        let transfer = context(trap.pc, trap.sp, false)
+            .validate(AddrWidth::Bits48)
+            .ok()?;
+        let plan = EntryPlan {
+            transfer,
+            pc: trap.pc,
+            sp: trap.sp,
+            value,
+            flags: USER_RFLAGS,
+        };
+        (transfer == UserReturnPlan::Sysret).then_some((plan, regs))
+    }
+
+    /// The checked `IRETQ`, which leaves every register as it is.
+    fn same_place(trap: &UserTrap) -> Option<(EntryPlan, [u64; 16])> {
+        let mut regs = trap.regs;
+        regs[RSP] = trap.sp;
+        Some((iretq_plan(trap.pc, trap.sp, regs[RAX], trap.status)?, regs))
+    }
+
+    /// The checked `IRETQ`, which alone can load RCX and R11.
+    fn at(at: &LoadedContext, thread: &mut ThreadState) -> Option<(EntryPlan, [u64; 16])> {
+        if !is_user_canonical(at.sp, AddrWidth::Bits48) {
+            return None;
+        }
+        let mut regs = [0; 16];
+        regs.copy_from_slice(&at.regs[..16]);
+        regs[RSP] = at.sp;
+        let plan = iretq_plan(at.pc, at.sp, regs[RAX], at.flags)?;
+        thread.set_fx(&at.fp);
+        Some((plan, regs))
+    }
+
+    fn judge(image: &LoadedImage, trap: &UserTrap, root: u64) -> LoadedStop {
+        loaded_stop(image, trap, root)
+    }
+
+    fn refused(trap: &UserTrap) -> LoadedStop {
+        LoadedStop::Refused {
+            pc: trap.pc,
+            syndrome: trap.syndrome,
+        }
+    }
+
+    fn fault(trap: &UserTrap) -> Option<(u64, Access)> {
+        Some((trap.far, page_access(trap.syndrome)?))
+    }
+
+    /// The upper half has entries of the kernel's, which are no mistake.
+    fn found_entry(trap: &UserTrap) -> bool {
+        const PRESENT: u64 = 1;
+        trap.syndrome & PRESENT != 0 && is_user_canonical(trap.far, AddrWidth::Bits48)
+    }
+
+    fn interrupted(trap: &UserTrap) -> bool {
+        trap.syndrome == TICK_SYNDROME
+    }
+
+    fn context(trap: &UserTrap, thread: &ThreadState) -> LoadedContext {
+        loaded_context(trap, thread)
+    }
+
+    fn set_stack(trap: &mut UserTrap, sp: u64) -> bool {
+        let taken = sp.is_multiple_of(8) && is_user_canonical(sp, AddrWidth::Bits48);
+        if taken {
+            trap.sp = sp;
+        }
+        taken
+    }
+
+    fn set_thread_pointer(thread: &mut ThreadState, address: u64) -> Option<bool> {
+        Some(thread.set_fs_base(address))
+    }
+
+    fn set_gs_base(thread: &mut ThreadState, address: u64) -> Option<bool> {
+        Some(thread.set_gs_base(address))
+    }
+
+    fn set_tls(thread: &mut ThreadState, address: u64) -> bool {
+        thread.set_fs_base(address)
+    }
 }
 
 /// 64-bit task-state segment. Only RSP0 is used: the kernel stack the CPU
