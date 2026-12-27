@@ -14,3 +14,4 @@ pub mod query;
 pub mod replicas;
 pub mod simdisk;
 pub mod store;
+pub mod verify;

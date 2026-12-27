@@ -269,6 +269,7 @@ const CODES: &[(Class, &[&str])] = &[
     (
         Class::Unavailable,
         &[
+            "ANCHOR_NOT_REACHED",
             "ATLAS_NOT_SAVED",
             "AUTHORITY_UNAVAILABLE",
             "CHANGES_REFUSED",
@@ -295,6 +296,7 @@ const CODES: &[(Class, &[&str])] = &[
     (
         Class::Integrity,
         &[
+            "ANCHOR_HISTORY_DIVERGED",
             "ANCHOR_REFUSED",
             "CHAIN_TAMPERED",
             "DEPOT_INTEGRITY_ERROR",
@@ -552,7 +554,11 @@ pub fn refusal(meta: JsonValue, code: &str, message: &str, evidence: JsonValue) 
         _ => "none",
     };
     let soon = code == "WORKSPACE_BUSY";
-    let again = soon || matches!(code, "DEADLINE_EXCEEDED" | "SERVER_STOPPING");
+    let again = soon
+        || matches!(
+            code,
+            "ANCHOR_NOT_REACHED" | "DEADLINE_EXCEEDED" | "SERVER_STOPPING"
+        );
     let mut error = vec![
         ("code", JsonValue::str_val(code)),
         ("class", JsonValue::str_val(class.name())),
@@ -933,7 +939,11 @@ mod tests {
         assert!(used.len() > 100, "the search found only {}", used.len());
         for code in distinct {
             assert!(
-                used.contains(code) || code == "DENIED",
+                used.contains(code)
+                    || matches!(
+                        code,
+                        "DENIED" | "ANCHOR_NOT_REACHED" | "ANCHOR_HISTORY_DIVERGED"
+                    ),
                 "nobody uses {code}"
             );
         }

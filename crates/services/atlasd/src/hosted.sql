@@ -44,6 +44,7 @@ CREATE TABLE leases (
 CREATE UNIQUE INDEX one_lease ON leases (path) WHERE valid_to_seq IS NULL;
 CREATE TABLE mail (
     message_id TEXT NOT NULL,
+    event_seq INTEGER,
     sender TEXT NOT NULL,
     recipient TEXT NOT NULL,
     idempotency_key TEXT NOT NULL,
@@ -51,11 +52,24 @@ CREATE TABLE mail (
     body_digest TEXT NOT NULL,
     deliveries INTEGER NOT NULL,
     acked INTEGER NOT NULL,
+    imported TEXT,
     valid_from_seq INTEGER NOT NULL,
     valid_to_seq INTEGER,
     PRIMARY KEY (message_id, valid_from_seq)
 );
-CREATE UNIQUE INDEX one_mail ON mail (sender, idempotency_key) WHERE valid_to_seq IS NULL;
+CREATE UNIQUE INDEX one_mail ON mail (message_id) WHERE valid_to_seq IS NULL;
+CREATE TABLE mail_admissions (
+    op_id TEXT PRIMARY KEY,
+    principal TEXT NOT NULL,
+    has_session INTEGER NOT NULL CHECK (has_session IN (0, 1)),
+    sender_session TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    content_digest TEXT,
+    message_id TEXT,
+    UNIQUE (principal, has_session, sender_session, idempotency_key)
+);
+CREATE UNIQUE INDEX one_allocated_mail ON mail_admissions (message_id) WHERE message_id IS NOT NULL;
 CREATE TABLE depot_roots (
     domain TEXT NOT NULL,
     root_name TEXT NOT NULL,
@@ -81,3 +95,20 @@ CREATE TABLE operations (
     PRIMARY KEY (op_id, valid_from_seq)
 );
 CREATE UNIQUE INDEX one_operation ON operations (op_id) WHERE valid_to_seq IS NULL;
+CREATE TABLE imported_transcripts (
+    record_id TEXT NOT NULL,
+    program TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    first_time TEXT,
+    last_time TEXT,
+    line_counts TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    file_digest TEXT NOT NULL,
+    posture TEXT NOT NULL,
+    previous TEXT,
+    valid_from_seq INTEGER NOT NULL,
+    valid_to_seq INTEGER,
+    PRIMARY KEY (program, session_id, valid_from_seq)
+);
+CREATE UNIQUE INDEX one_imported_transcript ON imported_transcripts (program, session_id) WHERE valid_to_seq IS NULL;
+CREATE UNIQUE INDEX one_imported_transcript_record ON imported_transcripts (record_id);

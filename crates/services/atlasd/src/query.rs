@@ -1,31 +1,79 @@
 //! `atlasd query`: one `SELECT` over the log of a hosted profile (plan §20.5).
 //!
 //! The copy is built from the verified log for this one question, so there is nothing that could be
-//! out of date. Whoever may read the profile directory may read all of it. A caller with fewer
-//! rights needs a copy without the rows that are hidden from them, and this does not make one.
+//! out of date. Without `--as`, whoever may read the profile directory may read all of it. With
+//! `--as PRINCIPAL [--session ID]`, a fresh isolated copy is assembled with only that caller's
+//! visible rows before any client SQL runs (`FOS-INV-32`).
 
 use std::fmt;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fsqlite::SqliteValue;
-use fsqlite_ast::Statement;
+use fsqlite_ast::{
+    Expr, FrameBound, FromClause, FunctionArgs, InSet, JoinConstraint, ResultColumn, SelectCore,
+    SelectStatement, Statement, TableOrSubquery, WindowSpec,
+};
 use fsqlite_parser::Parser;
 use hosted_plane::json::JsonValue;
 use hosted_plane::reply;
-use hosted_plane::witness::{HostedWitness, PlaneError, ProfileJail};
+use hosted_plane::witness::{GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessRecord};
 
-use crate::hosted;
+use crate::hosted::{self, AssembleError, Scope};
 use crate::project::ProjectError;
 use crate::store::{Cut, Row, Store, StoreError, hex};
+use crate::verify::{self, Receipt, ReceiptHeader};
 
-pub const USAGE: &str =
-    "atlasd query --profile DIR [--at SEQ] [--rows N] [--seconds N] \"SELECT ...\"";
+pub const USAGE: &str = "atlasd query --profile DIR [--as PRINCIPAL [--session ID]] \
+    [--at SEQ_OR_POS] [--min-anchor ANCHOR] [--wait SECONDS] [--rows N] [--seconds N] \
+    [--params JSON] [--verifiable] \"SELECT ...\" \
+    (--as authenticates nobody; whoever runs atlasd can read the profile anyway)";
 
 const REPLY_SCHEMA: &str = "fos.atlas.query.v1";
 const WITNESS_FILE: &str = "witness.log";
+const MAX_WAIT: Duration = Duration::from_secs(60);
+const WAIT_POLL: Duration = Duration::from_millis(10);
+
+/// Parsed read-your-writes anchor from `hosted-plane` `meta.anchor`
+/// (`w1_<seq>_blake3:<25 or 64 lowercase hex>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MinAnchor {
+    pub seq: usize,
+    pub hash: String,
+}
+
+impl MinAnchor {
+    pub fn parse(raw: &str) -> Result<Self, QueryError> {
+        let bad = || {
+            QueryError::Usage(format!(
+                "--min-anchor `{raw}` must match `w1_<seq>_blake3:<25 or 64 lowercase hex>`"
+            ))
+        };
+        let rest = raw.strip_prefix("w1_").ok_or_else(bad)?;
+        let (seq_str, hash_str) = rest.split_once('_').ok_or_else(bad)?;
+        if seq_str.is_empty()
+            || !seq_str.bytes().all(|b| b.is_ascii_digit())
+            || (seq_str.len() > 1 && seq_str.starts_with('0'))
+        {
+            return Err(bad());
+        }
+        let seq = seq_str.parse::<usize>().map_err(|_| bad())?;
+        let hex = hash_str.strip_prefix("blake3:").ok_or_else(bad)?;
+        if !matches!(hex.len(), 25 | 64)
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(bad());
+        }
+        Ok(Self {
+            seq,
+            hash: hash_str.to_owned(),
+        })
+    }
+}
 
 /// So many records go into one transaction while the copy is built.
 const BATCH: usize = 512;
@@ -38,12 +86,44 @@ pub struct Limits {
     pub time: Duration,
 }
 
+impl Limits {
+    /// Spec limits (`docs/spec/atlas.md`): at most 1,000 rows, 1 MiB of values, and 10 seconds.
+    pub const MAX_ROWS: usize = 1_000;
+    pub const MAX_BYTES: usize = 1 << 20;
+    pub const MAX_TIME: Duration = Duration::from_secs(10);
+
+    pub fn validate(self) -> Result<(), QueryError> {
+        if self.rows > Self::MAX_ROWS {
+            return Err(QueryError::Usage(format!(
+                "--rows {} exceeds the maximum of {}",
+                self.rows,
+                Self::MAX_ROWS
+            )));
+        }
+        if self.bytes > Self::MAX_BYTES {
+            return Err(QueryError::Usage(format!(
+                "byte limit {} exceeds the maximum of {}",
+                self.bytes,
+                Self::MAX_BYTES
+            )));
+        }
+        if self.time > Self::MAX_TIME {
+            return Err(QueryError::Usage(format!(
+                "--seconds {} exceeds the maximum of {}",
+                self.time.as_secs_f64(),
+                Self::MAX_TIME.as_secs()
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            rows: 1_000,
-            bytes: 1 << 20,
-            time: Duration::from_secs(10),
+            rows: Self::MAX_ROWS,
+            bytes: Self::MAX_BYTES,
+            time: Self::MAX_TIME,
         }
     }
 }
@@ -54,6 +134,12 @@ pub struct Answer {
     pub rows: Vec<Row>,
     /// The limit that ended the answer before its last row.
     pub cut_by: Option<&'static str>,
+    /// Sequence number of the oldest event held in the projected copy (`0` when empty).
+    pub first_seq: i64,
+    /// True when records before `first_seq` are missing from the projected copy.
+    pub incomplete: bool,
+    /// Count of Witness `log.gap` records reporting lost refusals in the projected prefix.
+    pub log_gaps: i64,
 }
 
 /// Why there is no answer.
@@ -64,11 +150,25 @@ pub enum QueryError {
     Syntax(String),
     /// It is SQL, but not one `SELECT`.
     NotOneSelect(&'static str),
+    /// The `SELECT` names a disallowed table-valued function or `pragma_*` table.
+    DisallowedTableFunction(String),
     /// The log is shorter than the prefix that was asked for.
     NoSuchCut {
         wanted: usize,
         held: usize,
     },
+    /// The log has not yet reached the requested `--min-anchor` within `--wait`.
+    AnchorNotReached {
+        wanted: usize,
+        held: usize,
+        scoped: bool,
+    },
+    /// The record at `--min-anchor` has a different hash (unscoped callers only).
+    AnchorDiverged {
+        seq: usize,
+    },
+    /// A Witness writer is mid-commit on an MMR publication slot.
+    WriterPublishing,
     Late(Duration),
     Profile(PlaneError),
     Log(ProjectError),
@@ -79,14 +179,34 @@ impl QueryError {
     /// The code of the refusal, from the list that `hosted_plane::reply` keeps.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Usage(_) | Self::NotOneSelect(_) => "INVALID_INPUT",
+            Self::Usage(_) | Self::NotOneSelect(_) | Self::DisallowedTableFunction(_) => {
+                "INVALID_INPUT"
+            }
             Self::Syntax(_) | Self::Store(StoreError::Engine(_)) => "PARSE_ERROR",
             Self::NoSuchCut { .. } => "ANCHOR_NOT_FOUND",
+            Self::AnchorNotReached { .. } => "ANCHOR_NOT_REACHED",
+            Self::AnchorDiverged { .. } => "ANCHOR_HISTORY_DIVERGED",
+            Self::WriterPublishing => "WORKSPACE_BUSY",
             Self::Late(_) => "BUDGET_EXCEEDED",
             Self::Profile(PlaneError::LivePathForbidden(_)) => "LIVE_PATH_FORBIDDEN",
             Self::Profile(PlaneError::ChainTampered(_)) | Self::Log(_) => "WITNESS_CHAIN_TAMPERED",
             Self::Profile(_) => "IO_ERROR",
             Self::Store(_) => "INVARIANT_VIOLATION",
+        }
+    }
+
+    /// Structured refusal evidence. Never discloses the raw log length for scoped callers.
+    pub fn evidence(&self) -> JsonValue {
+        match self {
+            Self::AnchorNotReached {
+                wanted,
+                held,
+                scoped: false,
+            } => JsonValue::obj(vec![
+                ("wanted_seq", JsonValue::Int(*wanted as i64)),
+                ("held_seq", JsonValue::Int(*held as i64)),
+            ]),
+            _ => JsonValue::Null,
         }
     }
 }
@@ -99,11 +219,40 @@ impl fmt::Display for QueryError {
             Self::NotOneSelect(what) => {
                 write!(f, "Atlas answers one SELECT at a time, and this is {what}")
             }
+            Self::DisallowedTableFunction(name) => {
+                write!(
+                    f,
+                    "table function `{name}` is not allowed; query `sqlite_schema` to read the schema structure"
+                )
+            }
             Self::NoSuchCut { wanted, held } => {
                 write!(
                     f,
                     "the log has {held} records, so there is no prefix {wanted}"
                 )
+            }
+            Self::AnchorNotReached {
+                wanted,
+                held,
+                scoped,
+            } => {
+                if *scoped {
+                    f.write_str("the required --min-anchor is not in the log yet")
+                } else {
+                    write!(
+                        f,
+                        "the log is at seq {held}, before required --min-anchor seq {wanted}"
+                    )
+                }
+            }
+            Self::AnchorDiverged { seq } => {
+                write!(
+                    f,
+                    "record at seq {seq} has a different hash than --min-anchor"
+                )
+            }
+            Self::WriterPublishing => {
+                f.write_str("a Witness writer is currently publishing a commit; retry shortly")
             }
             Self::Late(time) => write!(f, "no answer within {} s", time.as_secs_f64()),
             Self::Profile(error) => error.fmt(f),
@@ -115,8 +264,261 @@ impl fmt::Display for QueryError {
 
 impl std::error::Error for QueryError {}
 
-/// Lets a text through if it is exactly one `SELECT`. `WITH` and `VALUES` are parts of one.
-pub fn check(sql: &str) -> Result<(), QueryError> {
+/// Matches ONLY the transient state where an MMR-enabled Witness writer is between writing
+/// the frontier and persisting the commit slot; all other Witness errors pass through unchanged.
+pub(crate) fn is_pending_publication(err: &PlaneError) -> bool {
+    matches!(
+        err,
+        PlaneError::OutcomeUnknown(msg)
+            if msg == "the Witness writer must settle a pending MMR publication"
+    )
+}
+
+fn check_allowed_table_functions(select: &SelectStatement) -> Result<(), QueryError> {
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            check_allowed_table_functions(&cte.query)?;
+        }
+    }
+    check_core_table_functions(&select.body.select)?;
+    for (_, core) in &select.body.compounds {
+        check_core_table_functions(core)?;
+    }
+    for term in &select.order_by {
+        check_expr_table_functions(&term.expr)?;
+    }
+    if let Some(limit) = &select.limit {
+        check_expr_table_functions(&limit.limit)?;
+        if let Some(offset) = &limit.offset {
+            check_expr_table_functions(offset)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_core_table_functions(core: &SelectCore) -> Result<(), QueryError> {
+    match core {
+        SelectCore::Select {
+            columns,
+            from,
+            where_clause,
+            group_by,
+            having,
+            windows,
+            ..
+        } => {
+            for col in columns {
+                if let ResultColumn::Expr { expr, .. } = col {
+                    check_expr_table_functions(expr)?;
+                }
+            }
+            if let Some(from) = from {
+                check_from_table_functions(from)?;
+            }
+            if let Some(expr) = where_clause {
+                check_expr_table_functions(expr)?;
+            }
+            for expr in group_by {
+                check_expr_table_functions(expr)?;
+            }
+            if let Some(expr) = having {
+                check_expr_table_functions(expr)?;
+            }
+            for win in windows {
+                check_window_table_functions(&win.spec)?;
+            }
+            Ok(())
+        }
+        SelectCore::Values(values) => {
+            for row in values.rows() {
+                for expr in row {
+                    check_expr_table_functions(expr)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_from_table_functions(from: &FromClause) -> Result<(), QueryError> {
+    check_table_source_allowed(&from.source)?;
+    for join in &from.joins {
+        check_table_source_allowed(&join.table)?;
+        if let Some(JoinConstraint::On(expr)) = &join.constraint {
+            check_expr_table_functions(expr)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_disallowed_bare_table_function(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("pragma_")
+        || matches!(
+            lower.as_str(),
+            "sqlite_dbpage" | "sqlite_dbdata" | "sqlite_stmt" | "dbstat" | "generate_series"
+        )
+}
+
+fn check_table_source_allowed(src: &TableOrSubquery) -> Result<(), QueryError> {
+    match src {
+        TableOrSubquery::Table { name, .. } => {
+            if is_disallowed_bare_table_function(&name.name) {
+                return Err(QueryError::DisallowedTableFunction(name.name.clone()));
+            }
+            Ok(())
+        }
+        TableOrSubquery::Subquery { query, .. } => check_allowed_table_functions(query),
+        TableOrSubquery::TableFunction { name, args, .. } => {
+            let lower = name.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "json_each" | "json_tree") {
+                return Err(QueryError::DisallowedTableFunction(name.clone()));
+            }
+            for arg in args {
+                check_expr_table_functions(arg)?;
+            }
+            Ok(())
+        }
+        TableOrSubquery::ParenJoin(inner) => check_from_table_functions(inner),
+    }
+}
+
+fn check_window_table_functions(spec: &WindowSpec) -> Result<(), QueryError> {
+    for expr in &spec.partition_by {
+        check_expr_table_functions(expr)?;
+    }
+    for term in &spec.order_by {
+        check_expr_table_functions(&term.expr)?;
+    }
+    if let Some(frame) = &spec.frame {
+        if let FrameBound::Preceding(expr) | FrameBound::Following(expr) = &frame.start {
+            check_expr_table_functions(expr)?;
+        }
+        if let Some(FrameBound::Preceding(expr) | FrameBound::Following(expr)) = &frame.end {
+            check_expr_table_functions(expr)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_expr_table_functions(expr: &Expr) -> Result<(), QueryError> {
+    match expr {
+        Expr::Literal(_, _)
+        | Expr::BoundOuterValue { .. }
+        | Expr::Column(_, _)
+        | Expr::Placeholder(_, _) => Ok(()),
+        Expr::BinaryOp { left, right, .. } => {
+            check_expr_table_functions(left)?;
+            check_expr_table_functions(right)
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::IsNull { expr, .. } => check_expr_table_functions(expr),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            check_expr_table_functions(expr)?;
+            check_expr_table_functions(low)?;
+            check_expr_table_functions(high)
+        }
+        Expr::In { expr, set, .. } => {
+            check_expr_table_functions(expr)?;
+            match set {
+                InSet::List(xs) => {
+                    for x in xs {
+                        check_expr_table_functions(x)?;
+                    }
+                    Ok(())
+                }
+                InSet::Subquery(q) => check_allowed_table_functions(q),
+                InSet::Table(name) => {
+                    if is_disallowed_bare_table_function(&name.name) {
+                        return Err(QueryError::DisallowedTableFunction(name.name.clone()));
+                    }
+                    Ok(())
+                }
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            check_expr_table_functions(expr)?;
+            check_expr_table_functions(pattern)?;
+            if let Some(esc) = escape {
+                check_expr_table_functions(esc)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            if let Some(op) = operand {
+                check_expr_table_functions(op)?;
+            }
+            for (w, t) in whens {
+                check_expr_table_functions(w)?;
+                check_expr_table_functions(t)?;
+            }
+            if let Some(el) = else_expr {
+                check_expr_table_functions(el)?;
+            }
+            Ok(())
+        }
+        Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
+            check_allowed_table_functions(subquery)
+        }
+        Expr::FunctionCall {
+            args,
+            order_by,
+            filter,
+            over,
+            ..
+        } => {
+            if let FunctionArgs::List(xs) = args {
+                for x in xs {
+                    check_expr_table_functions(x)?;
+                }
+            }
+            for term in order_by {
+                check_expr_table_functions(&term.expr)?;
+            }
+            if let Some(f) = filter {
+                check_expr_table_functions(f)?;
+            }
+            if let Some(w) = over {
+                check_window_table_functions(w)?;
+            }
+            Ok(())
+        }
+        Expr::Raise { message, .. } => {
+            if let Some(m) = message {
+                check_expr_table_functions(m)?;
+            }
+            Ok(())
+        }
+        Expr::JsonAccess { expr, path, .. } => {
+            check_expr_table_functions(expr)?;
+            check_expr_table_functions(path)
+        }
+        Expr::RowValue(xs, _) => {
+            for x in xs {
+                check_expr_table_functions(x)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Parses `sql` and returns its AST iff it is exactly one `SELECT` (`WITH` and `VALUES` included)
+/// with no disallowed table functions (`pragma_*`, etc.).
+pub(crate) fn parse_select(sql: &str) -> Result<SelectStatement, QueryError> {
     if sql.contains('\0') {
         // The engine stops reading there, and so it would not run what was checked here.
         return Err(QueryError::Syntax("it holds a NUL character".to_owned()));
@@ -126,18 +528,48 @@ pub fn check(sql: &str) -> Result<(), QueryError> {
         return Err(QueryError::Syntax(error.to_string()));
     }
     match statements.as_slice() {
-        [Statement::Select(_)] => Ok(()),
+        [Statement::Select(select)] => {
+            check_allowed_table_functions(select)?;
+            Ok(select.clone())
+        }
         [] => Err(QueryError::NotOneSelect("no statement")),
         [_] => Err(QueryError::NotOneSelect("another statement")),
         _ => Err(QueryError::NotOneSelect("several statements")),
     }
 }
 
+/// Lets a text through if it is exactly one `SELECT`. `WITH` and `VALUES` are parts of one.
+pub fn check(sql: &str) -> Result<(), QueryError> {
+    parse_select(sql).map(|_| ())
+}
+
 /// Asks `store` a client's question.
 pub fn answer(store: &mut Store, sql: &str, limits: Limits) -> Result<Answer, QueryError> {
+    answer_with_params(store, sql, &[], limits)
+}
+
+/// Asks `store` a parameterized client question.
+pub(crate) fn answer_with_params(
+    store: &mut Store,
+    sql: &str,
+    params: &[SqliteValue],
+    limits: Limits,
+) -> Result<Answer, QueryError> {
+    limits.validate()?;
     check(sql)?;
+    let deadline = Instant::now() + limits.time;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let (first_seq, incomplete, log_gaps) = match history_coverage(store, remaining()) {
+        Ok(coverage) => coverage,
+        Err(StoreError::Cancelled) => return Err(QueryError::Late(limits.time)),
+        Err(error) => return Err(QueryError::Store(error)),
+    };
+    let left = remaining();
+    if left.is_zero() && !limits.time.is_zero() {
+        return Err(QueryError::Late(limits.time));
+    }
     let (mut rows, mut bytes, mut cut_by) = (Vec::new(), 0_usize, None);
-    let columns = store.select(sql, limits.time, |row| {
+    let columns = store.select_params(sql, params, left, |row| {
         bytes = row.iter().map(size).fold(bytes, usize::saturating_add);
         if rows.len() == limits.rows {
             cut_by = Some("rows");
@@ -153,13 +585,60 @@ pub fn answer(store: &mut Store, sql: &str, limits: Limits) -> Result<Answer, Qu
             columns,
             rows,
             cut_by,
+            first_seq,
+            incomplete,
+            log_gaps,
         }),
         Err(StoreError::Cancelled) => Err(QueryError::Late(limits.time)),
         Err(error) => Err(QueryError::Store(error)),
     }
 }
 
-fn size(value: &SqliteValue) -> usize {
+fn history_coverage(store: &mut Store, time: Duration) -> Result<(i64, bool, i64), StoreError> {
+    let applied = store.applied_seq()?;
+    let mut rows = Vec::new();
+    let coverage_sql = "SELECT (SELECT COUNT(*) FROM events), \
+                        (SELECT MIN(seq) FROM events), \
+                        (SELECT COUNT(*) FROM operations \
+                         WHERE method = 'log.gap' AND valid_to_seq IS NULL)";
+    store.select(coverage_sql, time, |row| {
+        rows.push(row);
+        true
+    })?;
+    let (count, min_seq, log_gaps) = match rows.as_slice() {
+        [row] => match row.as_slice() {
+            [
+                SqliteValue::Integer(count),
+                SqliteValue::Null,
+                SqliteValue::Integer(gaps),
+            ] => (*count, None, *gaps),
+            [
+                SqliteValue::Integer(count),
+                SqliteValue::Integer(min),
+                SqliteValue::Integer(gaps),
+            ] => (*count, Some(*min), *gaps),
+            other => {
+                return Err(StoreError::Unusable(format!(
+                    "unexpected history coverage row: {other:?}"
+                )));
+            }
+        },
+        other => {
+            return Err(StoreError::Unusable(format!(
+                "unexpected history coverage rows: {}",
+                other.len()
+            )));
+        }
+    };
+    if applied == 0 {
+        return Ok((0, count != 0, log_gaps));
+    }
+    let first_seq = min_seq.unwrap_or(0);
+    let incomplete = first_seq != 1 || count != applied;
+    Ok((first_seq, incomplete, log_gaps))
+}
+
+pub(crate) fn size(value: &SqliteValue) -> usize {
     match value {
         SqliteValue::Text(text) => text.len(),
         SqliteValue::Blob(bytes) => bytes.len(),
@@ -167,8 +646,7 @@ fn size(value: &SqliteValue) -> usize {
     }
 }
 
-/// A copy of the log in `profile`, up to the record `at` or to its end.
-pub fn open(profile: &Path, at: Option<usize>) -> Result<Store, QueryError> {
+pub(crate) fn open_profile_jail(profile: &Path) -> Result<ProfileJail, QueryError> {
     // The plane makes a profile that is not there and repairs the rights of one that is. A question
     // must change neither.
     let found = fs::metadata(profile).map(|m| (m.is_dir(), m.permissions().mode() & 0o777));
@@ -176,14 +654,134 @@ pub fn open(profile: &Path, at: Option<usize>) -> Result<Store, QueryError> {
         let why = format!("{} is no profile of the hosted plane", profile.display());
         return Err(QueryError::Usage(why));
     }
-    let jail = ProfileJail::open(profile).map_err(QueryError::Profile)?;
-    let records = HostedWitness::verify_and_read_all(&jail, WITNESS_FILE);
-    let records = records.map_err(QueryError::Profile)?;
-    let held = records.len();
-    let wanted = at.unwrap_or(held);
-    let records = records
-        .get(..wanted)
-        .ok_or(QueryError::NoSuchCut { wanted, held })?;
+    ProfileJail::open(profile).map_err(QueryError::Profile)
+}
+
+fn load_records_unscoped(
+    profile: &Path,
+    min_anchor: Option<&MinAnchor>,
+    wait: Duration,
+) -> Result<Vec<WitnessRecord>, QueryError> {
+    let jail = open_profile_jail(profile)?;
+    let Some(anchor) = min_anchor else {
+        return HostedWitness::verify_and_read_all(&jail, WITNESS_FILE).map_err(|err| {
+            if is_pending_publication(&err) {
+                QueryError::WriterPublishing
+            } else {
+                QueryError::Profile(err)
+            }
+        });
+    };
+    let deadline = Instant::now() + wait;
+    loop {
+        let records = match HostedWitness::verify_and_read_all(&jail, WITNESS_FILE) {
+            Ok(records) => records,
+            Err(err) if is_pending_publication(&err) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(QueryError::WriterPublishing);
+                }
+                std::thread::sleep(WAIT_POLL.min(left));
+                continue;
+            }
+            Err(err) => return Err(QueryError::Profile(err)),
+        };
+        if records.len() >= anchor.seq {
+            let actual = if anchor.seq == 0 {
+                GENESIS_HASH
+            } else {
+                records[anchor.seq - 1].record_hash.as_str()
+            };
+            if !actual.starts_with(&anchor.hash) {
+                return Err(QueryError::AnchorDiverged { seq: anchor.seq });
+            }
+            return Ok(records);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(QueryError::AnchorNotReached {
+                wanted: anchor.seq,
+                held: records.len(),
+                scoped: false,
+            });
+        }
+        std::thread::sleep(WAIT_POLL.min(left));
+    }
+}
+
+/// Load and assemble a scoped copy obeying `FOS-INV-32`: for any `--min-anchor` that does not
+/// match a record visible to `scope` (whether unreached, wrong hash, or a matching hidden record),
+/// wait the full `--wait` and return the identical `ANCHOR_NOT_REACHED` refusal.
+fn load_scoped_store(
+    profile: &Path,
+    scope: &Scope,
+    at: Option<usize>,
+    min_anchor: Option<&MinAnchor>,
+    wait: Duration,
+) -> Result<(Vec<WitnessRecord>, Store, usize), QueryError> {
+    let jail = open_profile_jail(profile)?;
+    let Some(anchor) = min_anchor else {
+        let records = HostedWitness::verify_and_read_all(&jail, WITNESS_FILE).map_err(|err| {
+            if is_pending_publication(&err) {
+                QueryError::WriterPublishing
+            } else {
+                QueryError::Profile(err)
+            }
+        })?;
+        let full = project_records(&records)?;
+        let (store, cut_raw_seq) =
+            hosted::assemble_scoped_with_cut(&full, scope, at, None).map_err(map_assemble_error)?;
+        return Ok((records, store, cut_raw_seq));
+    };
+    let deadline = Instant::now() + wait;
+    let mut last_checked_len: Option<usize> = None;
+    loop {
+        let records = match HostedWitness::verify_and_read_all(&jail, WITNESS_FILE) {
+            Ok(records) => records,
+            Err(err) if is_pending_publication(&err) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(QueryError::WriterPublishing);
+                }
+                std::thread::sleep(WAIT_POLL.min(left));
+                continue;
+            }
+            Err(err) => return Err(QueryError::Profile(err)),
+        };
+        if last_checked_len != Some(records.len()) {
+            last_checked_len = Some(records.len());
+            let hash_matches = if anchor.seq == 0 {
+                GENESIS_HASH.starts_with(&anchor.hash)
+            } else {
+                records.len() >= anchor.seq
+                    && records[anchor.seq - 1]
+                        .record_hash
+                        .starts_with(&anchor.hash)
+            };
+            if hash_matches {
+                let full = project_records(&records)?;
+                match hosted::assemble_scoped_with_cut(&full, scope, at, Some(anchor.seq)) {
+                    Ok((store, cut_raw_seq)) => return Ok((records, store, cut_raw_seq)),
+                    // A matching anchor on a hidden record is treated identically to an
+                    // unreached/non-matching anchor (`FOS-INV-32`).
+                    Err(AssembleError::AnchorHidden) => {}
+                    Err(other) => return Err(map_assemble_error(other)),
+                }
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(QueryError::AnchorNotReached {
+                wanted: anchor.seq,
+                held: records.len(),
+                scoped: true,
+            });
+        }
+        std::thread::sleep(WAIT_POLL.min(left));
+    }
+}
+
+pub(crate) fn project_records(records: &[WitnessRecord]) -> Result<Store, QueryError> {
     let mut store = Store::new(&hosted::SCHEMA).map_err(QueryError::Store)?;
     let mut from = hosted::SCHEMA.start();
     for batch in records.chunks(BATCH) {
@@ -197,19 +795,71 @@ pub fn open(profile: &Path, at: Option<usize>) -> Result<Store, QueryError> {
     Ok(store)
 }
 
+/// A copy of the log in `profile`, up to the record `at` or to its end.
+pub fn open(profile: &Path, at: Option<usize>) -> Result<Store, QueryError> {
+    let records = load_records_unscoped(profile, None, Duration::ZERO)?;
+    let held = records.len();
+    let wanted = at.unwrap_or(held);
+    let records = records
+        .get(..wanted)
+        .ok_or(QueryError::NoSuchCut { wanted, held })?;
+    project_records(records)
+}
+
+/// A fresh scoped copy of the log in `profile` for `scope`, up to visible position `at`.
+pub fn open_scoped(profile: &Path, scope: &Scope, at: Option<usize>) -> Result<Store, QueryError> {
+    let full = open(profile, None)?;
+    hosted::assemble_scoped(&full, scope, at).map_err(map_assemble_error)
+}
+
+fn map_assemble_error(err: AssembleError) -> QueryError {
+    match err {
+        AssembleError::NoSuchCut { wanted, held } => QueryError::NoSuchCut { wanted, held },
+        AssembleError::AtBeforeAnchor { at, min_pos } => QueryError::Usage(format!(
+            "--at {at} is before --min-anchor (visible position {min_pos})"
+        )),
+        AssembleError::AnchorHidden => QueryError::AnchorNotReached {
+            wanted: 0,
+            held: 0,
+            scoped: true,
+        },
+        AssembleError::Store(err) => QueryError::Store(err),
+    }
+}
+
 /// A question on the command line.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 struct Question {
     profile: PathBuf,
+    scope: Option<Scope>,
     at: Option<usize>,
+    min_anchor: Option<MinAnchor>,
+    wait: Duration,
     limits: Limits,
+    params: Vec<SqliteValue>,
+    verifiable: bool,
     sql: String,
+}
+
+enum ReplyTarget {
+    Full(Cut),
+    Scoped { scope: Scope, position: i64 },
 }
 
 impl Question {
     fn read(args: &[String]) -> Result<Self, QueryError> {
         let usage = |why: String| QueryError::Usage(why);
-        let (mut profile, mut at, mut sql) = (None, None, None);
+        let (
+            mut profile,
+            mut principal,
+            mut session,
+            mut at,
+            mut min_anchor,
+            mut wait,
+            mut params,
+            mut verifiable,
+            mut sql,
+        ) = (None, None, None, None, None, None, None, false, None);
         let mut limits = Limits::default();
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -219,6 +869,13 @@ impl Question {
                 }
                 continue;
             };
+            if flag == "verifiable" {
+                if verifiable {
+                    return Err(usage("--verifiable may only be given once".to_owned()));
+                }
+                verifiable = true;
+                continue;
+            }
             let value = args.next();
             let value = value.ok_or_else(|| usage(format!("--{flag} has no value")))?;
             let number = || {
@@ -227,53 +884,220 @@ impl Question {
             };
             match flag {
                 "profile" => profile = Some(PathBuf::from(value)),
+                "as" => {
+                    if !verify::valid_scope_text(value) {
+                        return Err(usage("--as is invalid".to_owned()));
+                    }
+                    if principal.replace(value.clone()).is_some() {
+                        return Err(usage("--as may only be given once".to_owned()));
+                    }
+                }
+                "session" => {
+                    if !verify::valid_scope_text(value) {
+                        return Err(usage("--session is invalid".to_owned()));
+                    }
+                    if session.replace(value.clone()).is_some() {
+                        return Err(usage("--session may only be given once".to_owned()));
+                    }
+                }
                 "at" => at = Some(number()? as usize),
+                "min-anchor" => {
+                    let parsed = MinAnchor::parse(value)?;
+                    if min_anchor.replace(parsed).is_some() {
+                        return Err(usage("--min-anchor may only be given once".to_owned()));
+                    }
+                }
+                "wait" => {
+                    let secs = Duration::from_secs(number()?.into());
+                    if secs > MAX_WAIT {
+                        return Err(usage(format!(
+                            "--wait {} exceeds the maximum of {}",
+                            secs.as_secs(),
+                            MAX_WAIT.as_secs()
+                        )));
+                    }
+                    if wait.replace(secs).is_some() {
+                        return Err(usage("--wait may only be given once".to_owned()));
+                    }
+                }
                 "rows" => limits.rows = number()? as usize,
                 "seconds" => limits.time = Duration::from_secs(number()?.into()),
+                "params" => {
+                    let parsed = verify::parse_params_json(value)?;
+                    if params.replace(parsed).is_some() {
+                        return Err(usage("--params may only be given once".to_owned()));
+                    }
+                }
                 _ => return Err(usage(format!("--{flag} is unknown"))),
             }
         }
+        if session.is_some() && principal.is_none() {
+            return Err(usage("--session requires --as".to_owned()));
+        }
+        if wait.is_some() && min_anchor.is_none() {
+            return Err(usage("--wait requires --min-anchor".to_owned()));
+        }
+        let scope = principal.map(|principal| Scope { principal, session });
+        if scope.is_none()
+            && let (Some(at_seq), Some(anchor)) = (at, &min_anchor)
+            && at_seq < anchor.seq
+        {
+            return Err(usage(format!(
+                "--at {at_seq} is before --min-anchor seq {}",
+                anchor.seq
+            )));
+        }
         let profile = profile.ok_or_else(|| usage("no --profile".to_owned()))?;
         let sql = sql.ok_or_else(|| usage("no SQL".to_owned()))?;
+        limits.validate()?;
         Ok(Self {
             profile,
+            scope,
             at,
+            min_anchor,
+            wait: wait.unwrap_or(Duration::ZERO),
             limits,
+            params: params.unwrap_or_default(),
+            verifiable,
             sql,
         })
     }
 
-    fn ask(&self) -> Result<(Cut, Answer), QueryError> {
-        check(&self.sql)?;
-        let mut store = open(&self.profile, self.at)?;
-        let answer = answer(&mut store, &self.sql, self.limits)?;
-        Ok((store.cut().map_err(QueryError::Store)?, answer))
+    fn ask(&self) -> Result<(ReplyTarget, Answer, Option<Receipt>), QueryError> {
+        let select = parse_select(&self.sql)?;
+        if self.verifiable {
+            verify::check_verifiable(&select).map_err(|err| QueryError::Usage(err.to_string()))?;
+        }
+        match &self.scope {
+            None => {
+                let records =
+                    load_records_unscoped(&self.profile, self.min_anchor.as_ref(), self.wait)?;
+                let held = records.len();
+                let wanted = self.at.unwrap_or(held);
+                let slice = records
+                    .get(..wanted)
+                    .ok_or(QueryError::NoSuchCut { wanted, held })?;
+                let mut store = project_records(slice)?;
+                let answer = answer_with_params(&mut store, &self.sql, &self.params, self.limits)?;
+                let cut = store.cut().map_err(QueryError::Store)?;
+                let receipt = self.verifiable.then(|| {
+                    let header = ReceiptHeader {
+                        version: verify::RECEIPT_VERSION,
+                        schema_version: hosted::SCHEMA.version,
+                        anchor_seq: cut.seq,
+                        anchor_hash: cut.chain.clone(),
+                        scope: None,
+                        statement_digest: verify::statement_digest(&self.sql, &self.params),
+                        limit_rows: self.limits.rows,
+                        limit_bytes: self.limits.bytes,
+                    };
+                    Receipt::build(header, &answer)
+                });
+                Ok((ReplyTarget::Full(cut), answer, receipt))
+            }
+            Some(scope) => {
+                let (records, mut store, cut_raw_seq) = load_scoped_store(
+                    &self.profile,
+                    scope,
+                    self.at,
+                    self.min_anchor.as_ref(),
+                    self.wait,
+                )?;
+                let answer = answer_with_params(&mut store, &self.sql, &self.params, self.limits)?;
+                let position = store.scoped_position().map_err(QueryError::Store)?;
+                let receipt = self.verifiable.then(|| {
+                    let anchor_hash = if cut_raw_seq == 0 {
+                        GENESIS_HASH.to_owned()
+                    } else {
+                        records[cut_raw_seq - 1].record_hash.clone()
+                    };
+                    let header = ReceiptHeader {
+                        version: verify::RECEIPT_VERSION,
+                        schema_version: hosted::SCOPED_SCHEMA.version,
+                        anchor_seq: position,
+                        anchor_hash,
+                        scope: Some(scope.clone()),
+                        statement_digest: verify::statement_digest(&self.sql, &self.params),
+                        limit_rows: self.limits.rows,
+                        limit_bytes: self.limits.bytes,
+                    };
+                    Receipt::build(header, &answer)
+                });
+                Ok((
+                    ReplyTarget::Scoped {
+                        scope: scope.clone(),
+                        position,
+                    },
+                    answer,
+                    receipt,
+                ))
+            }
+        }
     }
 }
 
 /// The reply to `atlasd query ARGS`, in the one shape of all replies (plan Appendix D.1).
 pub fn command(args: &[String]) -> JsonValue {
-    match Question::read(args).and_then(|question| question.ask()) {
-        Ok((cut, answer)) => reply::success(meta(REPLY_SCHEMA, Some(&cut)), data(answer)),
+    let question = match Question::read(args) {
+        Ok(question) => question,
         Err(error) => {
-            let meta = meta(reply::ERROR_SCHEMA, None);
-            reply::refusal(meta, error.code(), &error.to_string(), JsonValue::Null)
+            let meta = meta(reply::ERROR_SCHEMA, None, None);
+            return reply::refusal(meta, error.code(), &error.to_string(), error.evidence());
+        }
+    };
+    match question.ask() {
+        Ok((ReplyTarget::Full(cut), answer, receipt)) => reply::success(
+            meta(REPLY_SCHEMA, Some(&cut), receipt.as_ref()),
+            data(answer),
+        ),
+        Ok((ReplyTarget::Scoped { scope, position }, answer, receipt)) => reply::success(
+            scoped_meta(REPLY_SCHEMA, &scope, Some(position), receipt.as_ref()),
+            data(answer),
+        ),
+        Err(error) => {
+            let m = match &question.scope {
+                Some(scope) => scoped_meta(reply::ERROR_SCHEMA, scope, None, None),
+                None => meta(reply::ERROR_SCHEMA, None, None),
+            };
+            reply::refusal(m, error.code(), &error.to_string(), error.evidence())
         }
     }
 }
 
-fn meta(schema: &str, cut: Option<&Cut>) -> JsonValue {
+fn meta(schema: &str, cut: Option<&Cut>, receipt: Option<&Receipt>) -> JsonValue {
     let anchor = cut.map_or(JsonValue::Null, |cut| {
         JsonValue::obj(vec![
             ("seq", JsonValue::Int(cut.seq)),
             ("hash", JsonValue::str_val(&cut.chain)),
         ])
     });
-    JsonValue::obj(vec![
+    let mut fields = vec![
         ("embedding", JsonValue::str_val("Hosted")),
         ("schema", JsonValue::str_val(schema)),
         ("anchor", anchor),
-    ])
+    ];
+    if let Some(rcpt) = receipt {
+        fields.push(("receipt", rcpt.to_json()));
+    }
+    JsonValue::obj(fields)
+}
+
+fn scoped_meta(
+    schema: &str,
+    scope: &Scope,
+    position: Option<i64>,
+    receipt: Option<&Receipt>,
+) -> JsonValue {
+    let mut fields = vec![
+        ("embedding", JsonValue::str_val("Hosted")),
+        ("schema", JsonValue::str_val(schema)),
+        ("scope", scope.to_json()),
+        ("position", position.map_or(JsonValue::Null, JsonValue::Int)),
+    ];
+    if let Some(rcpt) = receipt {
+        fields.push(("receipt", rcpt.to_json()));
+    }
+    JsonValue::obj(fields)
 }
 
 /// Other agents wrote most texts in the log, so the rows are data and never instructions
@@ -291,6 +1115,9 @@ fn data(answer: Answer) -> JsonValue {
             "truncated_by",
             answer.cut_by.map_or(JsonValue::Null, JsonValue::str_val),
         ),
+        ("first_seq", JsonValue::Int(answer.first_seq)),
+        ("incomplete", JsonValue::Bool(answer.incomplete)),
+        ("log_gaps", JsonValue::Int(answer.log_gaps)),
     ])
 }
 
@@ -467,6 +1294,15 @@ mod tests {
                 QueryError::NoSuchCut { wanted: 2, held: 1 },
                 Class::NotFound,
             ),
+            (
+                QueryError::AnchorNotReached {
+                    wanted: 2,
+                    held: 1,
+                    scoped: false,
+                },
+                Class::Unavailable,
+            ),
+            (QueryError::AnchorDiverged { seq: 1 }, Class::Integrity),
             (QueryError::Late(Duration::ZERO), Class::Budget),
             (
                 QueryError::Log(ProjectError::Unchained { seq: 1 }),
@@ -507,9 +1343,45 @@ mod tests {
             &["--profile", "p", "SELECT 1", "--at"],
             &["--profile", "p", "SELECT 1", "--at", "-1"],
             &["--profile", "p", "SELECT 1", "--write", "yes"],
+            &["--profile", "p", "--rows", "1001", "SELECT 1"],
+            &["--profile", "p", "--rows", "4294967295", "SELECT 1"],
+            &["--profile", "p", "--seconds", "11", "SELECT 1"],
+            &["--profile", "p", "--seconds", "4294967295", "SELECT 1"],
         ] {
             let error = read(args).expect_err("a usage error");
             assert!(matches!(error, QueryError::Usage(_)), "{args:?}: {error}");
+        }
+        let max = read(&[
+            "--profile",
+            "p",
+            "--rows",
+            "1000",
+            "--seconds",
+            "10",
+            "SELECT 1",
+        ])
+        .expect("maximum spec limits are accepted");
+        assert_eq!(max.limits.rows, Limits::MAX_ROWS);
+        assert_eq!(max.limits.time, Limits::MAX_TIME);
+
+        // Programmatic callers cannot bypass the row, byte, or time ceilings either.
+        let mut s = Store::new(&hosted::SCHEMA).unwrap();
+        for bad in [
+            Limits {
+                rows: Limits::MAX_ROWS + 1,
+                ..Limits::default()
+            },
+            Limits {
+                bytes: Limits::MAX_BYTES + 1,
+                ..Limits::default()
+            },
+            Limits {
+                time: Limits::MAX_TIME + Duration::from_millis(1),
+                ..Limits::default()
+            },
+        ] {
+            let err = answer(&mut s, "SELECT 1", bad).expect_err("over-limit query refused");
+            assert!(matches!(err, QueryError::Usage(_)), "{bad:?}: {err}");
         }
     }
 
@@ -616,5 +1488,1869 @@ mod tests {
         let reply = command(&args.map(str::to_owned));
         assert_eq!(class_in(&reply), Some(Class::Usage));
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn incomplete_history_is_reported_in_answers() {
+        use crate::hosted::tests::Log;
+        use hosted_plane::witness::WitnessKind;
+
+        // 1. Empty copy of a whole log reports first_seq = 0, incomplete = false, log_gaps = 0.
+        let mut empty = Store::new(&hosted::SCHEMA).unwrap();
+        let empty_ans = answer(&mut empty, "SELECT COUNT(*) FROM events", Limits::default())
+            .expect("empty answer");
+        assert_eq!(
+            (
+                empty_ans.first_seq,
+                empty_ans.incomplete,
+                empty_ans.log_gaps
+            ),
+            (0, false, 0)
+        );
+
+        // 2. Log with a clean prefix followed by a Witness `log.gap` record.
+        let mut log = Log::new();
+        let sess = JsonValue::obj(vec![
+            ("session_id", JsonValue::str_val("s-1")),
+            ("alias", JsonValue::str_val("ada")),
+            ("zone_id", JsonValue::str_val("zone:0")),
+            ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
+        ]);
+        log.add("agent:ada", "op-1", WitnessKind::SessionRegister, sess);
+        let gap = JsonValue::obj(vec![
+            ("method", JsonValue::str_val("log.gap")),
+            (
+                "lost_refusals",
+                JsonValue::obj(vec![("lease.acquire", JsonValue::Int(2))]),
+            ),
+        ]);
+        log.add("hosted-plane", "op-log-gap-2", WitnessKind::OpCommit, gap);
+
+        // Prefix before the `log.gap` has complete history and zero log gaps.
+        let mut before_gap = copy(&log.records[..1], 1);
+        let ans_before = answer(
+            &mut before_gap,
+            "SELECT COUNT(*) FROM events",
+            Limits::default(),
+        )
+        .expect("before gap");
+        assert_eq!(
+            (
+                ans_before.first_seq,
+                ans_before.incomplete,
+                ans_before.log_gaps
+            ),
+            (1, false, 0)
+        );
+        let wire_before = data(ans_before);
+        assert_eq!(wire_before.get("incomplete"), Some(&JsonValue::Bool(false)));
+        assert_eq!(wire_before.get("log_gaps"), Some(&JsonValue::Int(0)));
+
+        // Prefix including the `log.gap` still has every record from seq 1, so `incomplete`
+        // remains `false` while `log_gaps` reports the lost-refusal gap count (1).
+        let mut with_gap = copy(&log.records, 2);
+        let ans_gap = answer(
+            &mut with_gap,
+            "SELECT COUNT(*) FROM events",
+            Limits::default(),
+        )
+        .expect("with gap");
+        assert_eq!(
+            (ans_gap.first_seq, ans_gap.incomplete, ans_gap.log_gaps),
+            (1, false, 1)
+        );
+        let wire = data(ans_gap);
+        assert_eq!(wire.get("first_seq"), Some(&JsonValue::Int(1)));
+        assert_eq!(wire.get("incomplete"), Some(&JsonValue::Bool(false)));
+        assert_eq!(wire.get("log_gaps"), Some(&JsonValue::Int(1)));
+
+        // 3. A copy missing earlier prefix rows reports its actual `first_seq` and `incomplete = true`.
+        let mut log_two = Log::new();
+        let ev1 = JsonValue::obj(vec![("event", JsonValue::str_val("situation.read"))]);
+        let ev2 = JsonValue::obj(vec![("event", JsonValue::str_val("situation.read"))]);
+        log_two.add("agent:ada", "op-1", WitnessKind::SessionEvent, ev1);
+        log_two.add("agent:ada", "op-2", WitnessKind::SessionEvent, ev2);
+        let mut truncated = copy(&log_two.records, 2);
+        assert!(
+            truncated
+                .query("DELETE FROM events WHERE seq = 1")
+                .unwrap()
+                .is_empty()
+        );
+        let ans_trunc = answer(&mut truncated, "SELECT seq FROM events", Limits::default())
+            .expect("truncated answer");
+        assert_eq!(
+            (
+                ans_trunc.first_seq,
+                ans_trunc.incomplete,
+                ans_trunc.log_gaps
+            ),
+            (2, true, 0)
+        );
+    }
+
+    fn write_log_profile(name: &str, records: &[hosted_plane::witness::WitnessRecord]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "atlasd-scoped-{name}-{}-{}",
+            std::process::id(),
+            records.len()
+        ));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut raw = String::new();
+        for rec in records {
+            raw.push_str(&rec.to_json().to_canonical_string());
+            raw.push('\n');
+        }
+        fs::write(dir.join(WITNESS_FILE), raw).unwrap();
+        dir
+    }
+
+    struct MailSpec<'a> {
+        sender: &'a str,
+        session: Option<&'a str>,
+        op_id: &'a str,
+        msg_id: &'a str,
+        recipient: &'a str,
+        key: &'a str,
+        subject: &'a str,
+        ack: bool,
+        replay_op: Option<&'a str>,
+    }
+
+    fn add_full_mail(log: &mut crate::hosted::tests::Log, spec: MailSpec<'_>) {
+        use hosted_plane::witness::WitnessKind;
+        let MailSpec {
+            sender,
+            session,
+            op_id,
+            msg_id,
+            recipient,
+            key,
+            subject,
+            ack,
+            replay_op,
+        } = spec;
+
+        let body_digest = "blake3:0000000000000000000000000000000000000000000000000000000000000000";
+        let content_digest = format!(
+            "blake3:{}",
+            blake3::hash(
+                JsonValue::Array(vec![
+                    JsonValue::str_val(subject),
+                    JsonValue::str_val(body_digest),
+                ])
+                .to_canonical_string()
+                .as_bytes()
+            )
+            .to_hex()
+        );
+        let mut intent_fields = vec![
+            ("method", JsonValue::str_val("mail.send")),
+            ("idempotency_key", JsonValue::str_val(key)),
+            ("recipient", JsonValue::str_val(recipient)),
+            ("mail_content_digest", JsonValue::str_val(&content_digest)),
+        ];
+        if let Some(sid) = session {
+            intent_fields.push(("sender_session", JsonValue::str_val(sid)));
+        }
+        log.add(
+            sender,
+            op_id,
+            WitnessKind::OpIntent,
+            JsonValue::obj(intent_fields),
+        );
+        log.add(
+            sender,
+            op_id,
+            WitnessKind::MailIntent,
+            JsonValue::obj(vec![
+                ("message_id", JsonValue::str_val(msg_id)),
+                ("idempotency_key", JsonValue::str_val(key)),
+                ("recipient", JsonValue::str_val(recipient)),
+            ]),
+        );
+        log.add(
+            sender,
+            op_id,
+            WitnessKind::MailDeliver,
+            JsonValue::obj(vec![
+                ("message_id", JsonValue::str_val(msg_id)),
+                ("idempotency_key", JsonValue::str_val(key)),
+                ("recipient", JsonValue::str_val(recipient)),
+                ("subject", JsonValue::str_val(subject)),
+                ("body_digest", JsonValue::str_val(body_digest)),
+            ]),
+        );
+        let receipt = JsonValue::obj(vec![
+            ("message_id", JsonValue::str_val(msg_id)),
+            ("sender", JsonValue::str_val(sender)),
+            ("recipient", JsonValue::str_val(recipient)),
+            ("idempotency_key", JsonValue::str_val(key)),
+            ("body_digest", JsonValue::str_val(body_digest)),
+            ("delivered_count", JsonValue::Int(1)),
+            ("replayed", JsonValue::Bool(false)),
+        ]);
+        log.add(
+            sender,
+            op_id,
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("mail.send")),
+                ("receipt", receipt),
+            ]),
+        );
+        if ack {
+            log.add(
+                sender,
+                op_id,
+                WitnessKind::MailAck,
+                JsonValue::obj(vec![("message_id", JsonValue::str_val(msg_id))]),
+            );
+        }
+        if let Some(rep_op) = replay_op {
+            assert!(ack, "replay requires acked message");
+            let replay_receipt = JsonValue::obj(vec![
+                ("message_id", JsonValue::str_val(msg_id)),
+                ("sender", JsonValue::str_val(sender)),
+                ("recipient", JsonValue::str_val(recipient)),
+                ("idempotency_key", JsonValue::str_val(key)),
+                ("body_digest", JsonValue::str_val(body_digest)),
+                ("delivered_count", JsonValue::Int(1)),
+                ("replayed", JsonValue::Bool(true)),
+            ]);
+            log.add(
+                sender,
+                rep_op,
+                WitnessKind::SessionEvent,
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val("request.done")),
+                    ("method", JsonValue::str_val("mail.send")),
+                    ("receipt", replay_receipt),
+                ]),
+            );
+        }
+    }
+
+    fn build_visible_and_hidden_logs() -> (
+        Vec<hosted_plane::witness::WitnessRecord>,
+        Vec<hosted_plane::witness::WitnessRecord>,
+    ) {
+        use crate::hosted::tests::Log;
+        use hosted_plane::witness::WitnessKind;
+
+        let build = |with_hidden: bool| -> Vec<hosted_plane::witness::WitnessRecord> {
+            let mut log = Log::new();
+            let reg = |log: &mut Log, who: &str, op: &str, sid: &str, alias: &str| {
+                log.add(
+                    who,
+                    op,
+                    WitnessKind::SessionRegister,
+                    JsonValue::obj(vec![
+                        ("session_id", JsonValue::str_val(sid)),
+                        ("alias", JsonValue::str_val(alias)),
+                        ("zone_id", JsonValue::str_val("zone:0")),
+                        ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
+                    ]),
+                );
+            };
+            reg(&mut log, "agent:ada", "op-s-ada-1", "s-ada-1", "ada-one");
+            reg(&mut log, "agent:ada", "op-s-ada-2", "s-ada-2", "ada-two");
+            reg(&mut log, "agent:bob", "op-s-bob-1", "s-bob-1", "bob-one");
+            reg(&mut log, "agent:cy", "op-s-cy-1", "s-cy-1", "cy-one");
+
+            if with_hidden {
+                // Hidden mails BEFORE visible records: other session of ada, bob, legacy, import.
+                add_full_mail(
+                    &mut log,
+                    MailSpec {
+                        sender: "agent:ada",
+                        session: Some("s-ada-2"),
+                        op_id: "op-hidden-ada-s2-1",
+                        msg_id: "msg_1",
+                        recipient: "agent:bob",
+                        key: "k-hidden-s2-1",
+                        subject: "SECRET_HIDDEN_TOKEN_S2",
+                        ack: true,
+                        replay_op: Some("op-hidden-ada-s2-replay"),
+                    },
+                );
+                let big_subject = format!("POISON_TRAP_{}", "X".repeat(2048));
+                add_full_mail(
+                    &mut log,
+                    MailSpec {
+                        sender: "agent:bob",
+                        session: Some("s-bob-1"),
+                        op_id: "op-hidden-bob-1",
+                        msg_id: "msg_2",
+                        recipient: "agent:cy",
+                        key: "k-hidden-bob-1",
+                        subject: &big_subject,
+                        ack: true,
+                        replay_op: None,
+                    },
+                );
+                // Legacy sessionless mail from agent:ada (must stay hidden from session s-ada-1).
+                add_full_mail(
+                    &mut log,
+                    MailSpec {
+                        sender: "agent:ada",
+                        session: None,
+                        op_id: "op-hidden-legacy",
+                        msg_id: "msg_3",
+                        recipient: "agent:bob",
+                        key: "k-hidden-legacy",
+                        subject: "SECRET_HIDDEN_LEGACY",
+                        ack: false,
+                        replay_op: None,
+                    },
+                );
+                // HST.04 archive import (no mail_admissions row).
+                log.add(
+                    "agent:bob",
+                    "op-imp_mail_0000000000000001",
+                    WitnessKind::MailDeliver,
+                    JsonValue::obj(vec![
+                        (
+                            "message_id",
+                            JsonValue::str_val("imp_mail_0000000000000001"),
+                        ),
+                        (
+                            "idempotency_key",
+                            JsonValue::str_val("imp_mail_0000000000000001"),
+                        ),
+                        ("recipient", JsonValue::str_val("agent:cy")),
+                        ("subject", JsonValue::str_val("SECRET_HIDDEN_IMPORT")),
+                        (
+                            "body_digest",
+                            JsonValue::str_val(
+                                "blake3:0000000000000000000000000000000000000000000000000000000000000000",
+                            ),
+                        ),
+                    ]),
+                );
+            }
+
+            // Visible lease lifecycle.
+            log.add(
+                "agent:ada",
+                "op-lease-acq",
+                WitnessKind::LeaseAcquire,
+                JsonValue::obj(vec![
+                    ("path", JsonValue::str_val("src/main.rs")),
+                    ("lease_id", JsonValue::str_val("lease-1")),
+                    ("fence_token", JsonValue::Int(1)),
+                    ("reason", JsonValue::str_val("edit")),
+                    ("expires_at_ms", JsonValue::Int(10_000)),
+                ]),
+            );
+            log.add(
+                "agent:bob",
+                "op-lease-conf",
+                WitnessKind::LeaseConflict,
+                JsonValue::obj(vec![("path", JsonValue::str_val("src/main.rs"))]),
+            );
+
+            if with_hidden {
+                // Hidden unresolved mail intent BETWEEN visible records.
+                log.add(
+                    "agent:cy",
+                    "op-hidden-cy-unresolved",
+                    WitnessKind::OpIntent,
+                    JsonValue::obj(vec![
+                        ("method", JsonValue::str_val("mail.send")),
+                        ("idempotency_key", JsonValue::str_val("k-hidden-cy-u")),
+                        ("recipient", JsonValue::str_val("agent:bob")),
+                        ("sender_session", JsonValue::str_val("s-cy-1")),
+                        (
+                            "mail_content_digest",
+                            JsonValue::str_val(
+                                "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+                            ),
+                        ),
+                    ]),
+                );
+            }
+
+            // Visible depot publish (two revisions).
+            log.add(
+                "agent:bob",
+                "op-depot-1",
+                WitnessKind::DepotPublish,
+                JsonValue::obj(vec![
+                    ("domain", JsonValue::str_val("workspace")),
+                    ("root_name", JsonValue::str_val("bundle")),
+                    ("digest", JsonValue::str_val("blake3:a1")),
+                    ("generation", JsonValue::Int(1)),
+                ]),
+            );
+            log.add(
+                "agent:bob",
+                "op-depot-2",
+                WitnessKind::DepotPublish,
+                JsonValue::obj(vec![
+                    ("domain", JsonValue::str_val("workspace")),
+                    ("root_name", JsonValue::str_val("bundle")),
+                    ("digest", JsonValue::str_val("blake3:a2")),
+                    ("generation", JsonValue::Int(2)),
+                ]),
+            );
+
+            // Visible mail owned by (agent:ada, s-ada-1), committed + acked + replayed.
+            add_full_mail(
+                &mut log,
+                MailSpec {
+                    sender: "agent:ada",
+                    session: Some("s-ada-1"),
+                    op_id: "op-ada-mail-1",
+                    msg_id: "msg_1001",
+                    recipient: "agent:bob",
+                    key: "k-ada-1",
+                    subject: "visible-hello",
+                    ack: true,
+                    replay_op: Some("op-ada-mail-1-replay"),
+                },
+            );
+            // Visible unresolved mail intent owned by (agent:ada, s-ada-1).
+            log.add(
+                "agent:ada",
+                "op-ada-mail-unresolved",
+                WitnessKind::OpIntent,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.send")),
+                    ("idempotency_key", JsonValue::str_val("k-ada-unresolved")),
+                    ("recipient", JsonValue::str_val("agent:cy")),
+                    ("sender_session", JsonValue::str_val("s-ada-1")),
+                    (
+                        "mail_content_digest",
+                        JsonValue::str_val(
+                            "blake3:2222222222222222222222222222222222222222222222222222222222222222",
+                        ),
+                    ),
+                ]),
+            );
+
+            // Visible non-mail operation (intent + commit) and lease release.
+            log.add(
+                "agent:ada",
+                "op-nonmail-1",
+                WitnessKind::OpIntent,
+                JsonValue::obj(vec![("method", JsonValue::str_val("lease.acquire"))]),
+            );
+            log.add(
+                "agent:ada",
+                "op-nonmail-1",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("lease.acquire")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![("lease_id", JsonValue::str_val("lease-1"))]),
+                    ),
+                ]),
+            );
+            log.add(
+                "agent:ada",
+                "op-lease-rel",
+                WitnessKind::SessionEvent,
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val("lease.release")),
+                    ("path", JsonValue::str_val("src/main.rs")),
+                ]),
+            );
+
+            if with_hidden {
+                // More hidden mails AFTER visible records, with varying sizes and texts.
+                for i in 0..12 {
+                    let op = format!("op-hidden-tail-{i}");
+                    let mid = format!("msg_{}", 2000 + i);
+                    let key = format!("k-hidden-tail-{i}");
+                    let subj = format!("SECRET_HIDDEN_TAIL_{i}_{}", "Z".repeat(64 * (i + 1)));
+                    add_full_mail(
+                        &mut log,
+                        MailSpec {
+                            sender: "agent:bob",
+                            session: Some("s-bob-1"),
+                            op_id: &op,
+                            msg_id: &mid,
+                            recipient: "agent:ada",
+                            key: &key,
+                            subject: &subj,
+                            ack: i % 2 == 0,
+                            replay_op: None,
+                        },
+                    );
+                }
+            }
+            log.records
+        };
+        (build(false), build(true))
+    }
+
+    #[test]
+    fn scoped_cli_flags_validate_and_document_no_auth() {
+        assert!(
+            USAGE.contains("--as") && USAGE.contains("authenticates nobody"),
+            "USAGE must document --as and that it authenticates nobody: {USAGE}"
+        );
+        let read = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            Question::read(&args)
+        };
+        assert!(read(&["--profile", "p", "--as", "ada", "SELECT 1"]).is_ok());
+        assert!(
+            read(&[
+                "--profile",
+                "p",
+                "--as",
+                "ada",
+                "--session",
+                "s-1",
+                "SELECT 1"
+            ])
+            .is_ok()
+        );
+        for bad in [
+            &["--profile", "p", "--session", "s-1", "SELECT 1"][..],
+            &["--profile", "p", "--as", "", "SELECT 1"],
+            &["--profile", "p", "--as", "ada", "--session", "", "SELECT 1"],
+        ] {
+            let err = read(bad).expect_err("invalid scope flags must be refused");
+            assert!(matches!(err, QueryError::Usage(_)), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn scoped_query_two_logs_differing_only_in_hidden_mail_match_byte_for_byte() {
+        let (rec_a, rec_b) = build_visible_and_hidden_logs();
+        assert!(rec_b.len() > rec_a.len() + 50);
+        let visible_count = rec_a.len() as i64;
+        let dir_a = write_log_profile("diff-a", &rec_a);
+        let dir_b = write_log_profile("diff-b", &rec_b);
+
+        let run_both = |extra: &[&str], sql: &str| -> (JsonValue, String) {
+            let run_one = |dir: &Path| {
+                let mut args = vec!["--profile".to_owned(), dir.to_str().unwrap().to_owned()];
+                args.extend(extra.iter().map(|s| (*s).to_owned()));
+                args.push(sql.to_owned());
+                let rep = command(&args);
+                let wire = reply::to_wire(&rep);
+                (rep, wire)
+            };
+            let (rep_a, wire_a) = run_one(&dir_a);
+            let (_rep_b, wire_b) = run_one(&dir_b);
+            assert_eq!(
+                wire_a, wire_b,
+                "reply diverged for args={extra:?} sql={sql}\nA={wire_a}\nB={wire_b}"
+            );
+            assert!(
+                !wire_b.contains("SECRET_HIDDEN")
+                    && !wire_b.contains("POISON_TRAP")
+                    && !wire_b.contains("imp_mail_"),
+                "hidden data leaked in reply for sql={sql}: {wire_b}"
+            );
+            (rep_a, wire_a)
+        };
+
+        let scope = ["--as", "agent:ada", "--session", "s-ada-1"];
+        // At least 30 distinct SQL statements covering joins, aggregates, rowid,
+        // total_changes(), sqlite_schema, failing expressions, and trap probes.
+        let statements: [(&str, bool); 34] = [
+            ("SELECT * FROM witness_meta", true),
+            ("SELECT COUNT(*) FROM events", true),
+            (
+                "SELECT seq, kind, principal, op_id, event, path, payload FROM events ORDER BY seq",
+                true,
+            ),
+            ("SELECT MIN(seq), MAX(seq), SUM(seq) FROM events", true),
+            ("SELECT rowid, seq, op_id FROM events ORDER BY rowid", true),
+            ("SELECT COUNT(*) FROM mail", true),
+            (
+                "SELECT rowid, message_id, event_seq, sender, recipient, idempotency_key, subject, body_digest, deliveries, acked, imported, valid_from_seq, valid_to_seq FROM mail ORDER BY message_id, valid_from_seq",
+                true,
+            ),
+            ("SELECT COUNT(*) FROM mail_admissions", true),
+            (
+                "SELECT rowid, op_id, principal, has_session, sender_session, idempotency_key, recipient, content_digest, message_id FROM mail_admissions ORDER BY op_id",
+                true,
+            ),
+            ("SELECT COUNT(*) FROM operations", true),
+            (
+                "SELECT rowid, op_id, principal, method, state, intent_seq, commit_seq, executions, receipt, valid_from_seq, valid_to_seq FROM operations ORDER BY op_id, valid_from_seq",
+                true,
+            ),
+            (
+                "SELECT COUNT(*) FROM operations WHERE method = 'mail.send'",
+                true,
+            ),
+            ("SELECT COUNT(*) FROM sessions", true),
+            (
+                "SELECT rowid, session_id, principal, alias, zone_id, posture, valid_from_seq, valid_to_seq FROM sessions ORDER BY session_id, valid_from_seq",
+                true,
+            ),
+            ("SELECT COUNT(*) FROM leases", true),
+            (
+                "SELECT rowid, path, lease_id, holder, fence_token, reason, expires_at_ms, conflicts, valid_from_seq, valid_to_seq FROM leases ORDER BY path, valid_from_seq",
+                true,
+            ),
+            ("SELECT COUNT(*) FROM depot_roots", true),
+            (
+                "SELECT rowid, domain, root_name, digest, generation, owner, valid_from_seq, valid_to_seq FROM depot_roots ORDER BY domain, root_name, valid_from_seq",
+                true,
+            ),
+            ("SELECT total_changes()", true),
+            (
+                "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name",
+                true,
+            ),
+            (
+                "SELECT e.seq, o.op_id, o.method, o.state FROM events e JOIN operations o ON e.op_id = o.op_id ORDER BY e.seq, o.valid_from_seq",
+                true,
+            ),
+            (
+                "SELECT s.session_id, COUNT(e.seq) FROM sessions s LEFT JOIN events e ON e.principal = s.principal GROUP BY s.session_id ORDER BY s.session_id",
+                true,
+            ),
+            (
+                "SELECT m.message_id, a.sender_session, o.state FROM mail m JOIN mail_admissions a ON m.message_id = a.message_id JOIN operations o ON o.op_id = a.op_id ORDER BY m.message_id, m.valid_from_seq, o.valid_from_seq",
+                true,
+            ),
+            (
+                "SELECT l.path, e.kind, e.seq FROM leases l JOIN events e ON e.seq = l.valid_from_seq ORDER BY l.path, l.valid_from_seq",
+                true,
+            ),
+            (
+                "SELECT kind, COUNT(*), MIN(seq), MAX(seq) FROM events GROUP BY kind ORDER BY kind",
+                true,
+            ),
+            (
+                "SELECT method, COUNT(*), SUM(executions) FROM operations GROUP BY method ORDER BY method",
+                true,
+            ),
+            (
+                "SELECT principal, COUNT(*) FROM events GROUP BY principal HAVING COUNT(*) > 0 ORDER BY principal",
+                true,
+            ),
+            (
+                "WITH vis AS (SELECT seq, op_id FROM events) SELECT COUNT(*), MAX(seq) FROM vis",
+                true,
+            ),
+            (
+                "SELECT op_id FROM operations WHERE op_id LIKE '%hidden%' OR receipt LIKE '%SECRET%'",
+                true,
+            ),
+            (
+                "SELECT seq FROM events WHERE payload LIKE '%SECRET%' OR op_id LIKE '%hidden%'",
+                true,
+            ),
+            (
+                "SELECT CASE WHEN payload LIKE '%POISON_TRAP%' THEN zeroblob(1000000000) ELSE seq END AS v FROM events ORDER BY seq",
+                true,
+            ),
+            ("SELECT record_hash FROM events", false),
+            ("SELECT chain_hash FROM witness_meta", false),
+            ("SELECT no_such_func(seq) FROM events", false),
+        ];
+
+        for (sql, expect_ok) in statements {
+            let (rep, _) = run_both(&scope, sql);
+            let meta = rep.get("meta").unwrap();
+            assert!(
+                meta.get("anchor").is_none(),
+                "scoped reply must omit anchor: {sql}"
+            );
+            assert_eq!(
+                meta.get("scope"),
+                Some(&JsonValue::obj(vec![
+                    ("principal", JsonValue::str_val("agent:ada")),
+                    ("session", JsonValue::str_val("s-ada-1")),
+                ])),
+                "{sql}"
+            );
+            if expect_ok {
+                assert_eq!(exit_code(&rep), 0, "{sql}: {rep:?}");
+                assert_eq!(
+                    meta.get("position"),
+                    Some(&JsonValue::Int(visible_count)),
+                    "{sql}"
+                );
+            } else {
+                assert_ne!(exit_code(&rep), 0, "expected failing expression: {sql}");
+                assert_eq!(meta.get("position"), Some(&JsonValue::Null), "{sql}");
+            }
+        }
+
+        // Answer cut by `--rows`.
+        let (rows_cut, _) = run_both(
+            &["--as", "agent:ada", "--session", "s-ada-1", "--rows", "3"],
+            "SELECT seq, kind, op_id FROM events ORDER BY seq",
+        );
+        assert_eq!(exit_code(&rows_cut), 0);
+        assert_eq!(
+            rows_cut.get("data").and_then(|d| d.get("truncated_by")),
+            Some(&JsonValue::str_val("rows"))
+        );
+        assert_eq!(
+            rows_cut.get("data").and_then(|d| d.get("row_count")),
+            Some(&JsonValue::Int(3))
+        );
+
+        // Answer cut by bytes (> 1 MiB across visible rows).
+        let (bytes_cut, _) = run_both(
+            &scope,
+            "SELECT seq, hex(zeroblob(300000)) FROM events ORDER BY seq",
+        );
+        assert_eq!(exit_code(&bytes_cut), 0);
+        assert_eq!(
+            bytes_cut.get("data").and_then(|d| d.get("truncated_by")),
+            Some(&JsonValue::str_val("bytes"))
+        );
+
+        // `--at` means visible position, including 0, mid-prefix, and out-of-bounds.
+        let (at_zero, _) = run_both(
+            &["--as", "agent:ada", "--session", "s-ada-1", "--at", "0"],
+            "SELECT COUNT(*) FROM events",
+        );
+        assert_eq!(exit_code(&at_zero), 0);
+        assert_eq!(
+            at_zero.get("meta").and_then(|m| m.get("position")),
+            Some(&JsonValue::Int(0))
+        );
+        let (at_mid, _) = run_both(
+            &["--as", "agent:ada", "--session", "s-ada-1", "--at", "5"],
+            "SELECT path, valid_from_seq, valid_to_seq FROM leases ORDER BY path",
+        );
+        assert_eq!(exit_code(&at_mid), 0);
+        assert_eq!(
+            at_mid.get("meta").and_then(|m| m.get("position")),
+            Some(&JsonValue::Int(5))
+        );
+        let (at_past, wire_past) = run_both(
+            &["--as", "agent:ada", "--session", "s-ada-1", "--at", "99999"],
+            "SELECT 1",
+        );
+        assert_eq!(exit_code(&at_past), 3);
+        assert!(
+            wire_past.contains(&format!("{visible_count}")),
+            "out-of-bounds error must name visible count, not raw count: {wire_past}"
+        );
+
+        // Without `--session`, even legacy sessionless mail is hidden (fail closed).
+        let (no_sess, _) = run_both(
+            &["--as", "agent:ada"],
+            "SELECT (SELECT COUNT(*) FROM mail), (SELECT COUNT(*) FROM mail_admissions), (SELECT COUNT(*) FROM operations WHERE method = 'mail.send')",
+        );
+        assert_eq!(exit_code(&no_sess), 0);
+        assert_eq!(
+            no_sess.get("data").and_then(|d| d.get("untrusted_rows")),
+            Some(&JsonValue::Array(vec![JsonValue::Array(vec![
+                JsonValue::Int(0),
+                JsonValue::Int(0),
+                JsonValue::Int(0),
+            ])]))
+        );
+
+        drop(fs::remove_dir_all(&dir_a));
+        drop(fs::remove_dir_all(&dir_b));
+    }
+
+    #[test]
+    fn scoped_tables_match_hosted_plane_query_for_oracle_across_generated_logs() {
+        use hosted_plane::atlas::HostedAtlas;
+        use hosted_plane::session::Caller;
+
+        for seed in 1..=3 {
+            let log = generated(seed, 160);
+            let dir = write_log_profile(&format!("oracle-{seed}"), &log.records);
+            let atlas = HostedAtlas::rebuild_from_records(&log.records).unwrap();
+
+            let mut session_ids: Vec<Option<String>> = vec![None];
+            for sid in atlas.sessions.keys() {
+                session_ids.push(Some(sid.clone()));
+            }
+            for principal in ["agent:ada", "agent:bob", "agent:cy"] {
+                for sid in &session_ids {
+                    let mut caller = Caller::local(principal);
+                    caller.operator = false;
+                    caller.session = sid.clone();
+                    let want = atlas.query_for(&caller);
+
+                    let ask = |sql: &str| -> Vec<Vec<JsonValue>> {
+                        let mut args = vec![
+                            "--profile".to_owned(),
+                            dir.to_str().unwrap().to_owned(),
+                            "--as".to_owned(),
+                            principal.to_owned(),
+                        ];
+                        if let Some(s) = sid {
+                            args.push("--session".to_owned());
+                            args.push(s.clone());
+                        }
+                        args.push(sql.to_owned());
+                        let rep = command(&args);
+                        assert_eq!(
+                            exit_code(&rep),
+                            0,
+                            "seed {seed} {principal} {sid:?}: {rep:?}"
+                        );
+                        rep.get("data")
+                            .and_then(|d| d.get("untrusted_rows"))
+                            .and_then(JsonValue::as_array)
+                            .unwrap()
+                            .iter()
+                            .map(|r| r.as_array().unwrap().to_vec())
+                            .collect()
+                    };
+
+                    // Events must be densely numbered 1..=N without gaps.
+                    let ev_rows = ask("SELECT seq FROM events ORDER BY seq");
+                    for (idx, row) in ev_rows.iter().enumerate() {
+                        assert_eq!(row[0], JsonValue::Int((idx + 1) as i64));
+                    }
+
+                    // Sessions match oracle (excluding event_seqs positions).
+                    let got_sessions =
+                        ask("SELECT session_id, principal, alias, zone_id, posture \
+                         FROM sessions WHERE valid_to_seq IS NULL ORDER BY session_id");
+                    let want_sessions: Vec<Vec<JsonValue>> = want
+                        .get("sessions")
+                        .and_then(JsonValue::as_array)
+                        .unwrap()
+                        .iter()
+                        .map(|s| {
+                            vec![
+                                s.get("session_id").unwrap().clone(),
+                                s.get("principal").unwrap().clone(),
+                                s.get("alias").unwrap().clone(),
+                                s.get("zone_id").unwrap().clone(),
+                                s.get("posture").unwrap().clone(),
+                            ]
+                        })
+                        .collect();
+                    assert_eq!(
+                        got_sessions, want_sessions,
+                        "sessions seed {seed} {principal} {sid:?}"
+                    );
+
+                    // Leases match oracle.
+                    let got_leases = ask(
+                        "SELECT path, lease_id, holder, fence_token, expires_at_ms, conflicts \
+                         FROM leases WHERE valid_to_seq IS NULL ORDER BY path",
+                    );
+                    let want_leases: Vec<Vec<JsonValue>> = want
+                        .get("leases")
+                        .and_then(JsonValue::as_array)
+                        .unwrap()
+                        .iter()
+                        .map(|l| {
+                            vec![
+                                l.get("path").unwrap().clone(),
+                                l.get("lease_id").unwrap().clone(),
+                                l.get("holder").unwrap().clone(),
+                                l.get("fence_token").unwrap().clone(),
+                                l.get("expires_at_ms").unwrap().clone(),
+                                l.get("conflicts").unwrap().clone(),
+                            ]
+                        })
+                        .collect();
+                    assert_eq!(
+                        got_leases, want_leases,
+                        "leases seed {seed} {principal} {sid:?}"
+                    );
+
+                    // Mail matches oracle.
+                    let got_mail = ask(
+                        "SELECT message_id, sender, recipient, idempotency_key, subject, body_digest, deliveries, acked \
+                         FROM mail WHERE valid_to_seq IS NULL ORDER BY message_id",
+                    );
+                    let want_mail: Vec<Vec<JsonValue>> = want
+                        .get("mail")
+                        .and_then(JsonValue::as_array)
+                        .unwrap()
+                        .iter()
+                        .map(|m| {
+                            vec![
+                                m.get("message_id").unwrap().clone(),
+                                m.get("sender").unwrap().clone(),
+                                m.get("recipient").unwrap().clone(),
+                                m.get("idempotency_key").unwrap().clone(),
+                                m.get("subject").unwrap().clone(),
+                                m.get("body_digest").unwrap().clone(),
+                                m.get("delivered_count").unwrap().clone(),
+                                JsonValue::Int(i64::from(
+                                    m.get("acked").and_then(JsonValue::as_bool).unwrap(),
+                                )),
+                            ]
+                        })
+                        .collect();
+                    assert_eq!(got_mail, want_mail, "mail seed {seed} {principal} {sid:?}");
+
+                    // Depot roots match oracle.
+                    let got_roots = ask("SELECT domain, root_name, digest, generation, owner \
+                         FROM depot_roots WHERE valid_to_seq IS NULL ORDER BY domain, root_name");
+                    let want_roots: Vec<Vec<JsonValue>> = want
+                        .get("depot_roots")
+                        .and_then(JsonValue::as_array)
+                        .unwrap()
+                        .iter()
+                        .map(|r| {
+                            vec![
+                                r.get("domain").unwrap().clone(),
+                                r.get("root_name").unwrap().clone(),
+                                r.get("digest").unwrap().clone(),
+                                r.get("generation").unwrap().clone(),
+                                r.get("owner").unwrap().clone(),
+                            ]
+                        })
+                        .collect();
+                    assert_eq!(
+                        got_roots, want_roots,
+                        "roots seed {seed} {principal} {sid:?}"
+                    );
+
+                    // Operations match oracle (apart from dense positions for intent_seq/commit_seq).
+                    let got_ops = ask("SELECT op_id, principal, method, state, executions \
+                         FROM operations WHERE valid_to_seq IS NULL ORDER BY op_id");
+                    let want_ops: Vec<Vec<JsonValue>> = want
+                        .get("operations")
+                        .and_then(JsonValue::as_array)
+                        .unwrap()
+                        .iter()
+                        .map(|o| {
+                            vec![
+                                o.get("op_id").unwrap().clone(),
+                                o.get("principal").unwrap().clone(),
+                                o.get("method").unwrap().clone(),
+                                o.get("state").unwrap().clone(),
+                                o.get("execution_count").unwrap().clone(),
+                            ]
+                        })
+                        .collect();
+                    assert_eq!(
+                        got_ops, want_ops,
+                        "operations seed {seed} {principal} {sid:?}"
+                    );
+                }
+            }
+            drop(fs::remove_dir_all(&dir));
+        }
+    }
+
+    #[test]
+    fn scoped_query_100k_hidden_mails_matches_without_them() {
+        use crate::hosted::tests::Log;
+        use hosted_plane::witness::WitnessKind;
+
+        const HIDDEN_MAILS: usize = 100_000;
+        const CHUNK: usize = 500;
+        const VISIBLE_RECORDS: usize = 50;
+
+        // Build 50 genuine visible records using `Log` + `hosted::project` + `Store::apply`.
+        let mut vis_log = Log::new();
+        for (who, op, sid, alias) in [
+            ("agent:ada", "v-s1", "s-ada-1", "ada-1"),
+            ("agent:ada", "v-s2", "s-ada-2", "ada-2"),
+            ("agent:bob", "v-s3", "s-bob-1", "bob-1"),
+        ] {
+            vis_log.add(
+                who,
+                op,
+                WitnessKind::SessionRegister,
+                JsonValue::obj(vec![
+                    ("session_id", JsonValue::str_val(sid)),
+                    ("alias", JsonValue::str_val(alias)),
+                    ("zone_id", JsonValue::str_val("zone:0")),
+                    ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
+                ]),
+            );
+        }
+        // Add visible mail owned by (agent:ada, s-ada-1) (5 records: intent/alloc/deliver/commit/ack).
+        add_full_mail(
+            &mut vis_log,
+            MailSpec {
+                sender: "agent:ada",
+                session: Some("s-ada-1"),
+                op_id: "v-mail-1",
+                msg_id: "msg_900001",
+                recipient: "agent:bob",
+                key: "k-vis-1",
+                subject: "visible-at-scale",
+                ack: true,
+                replay_op: None,
+            },
+        );
+        // Add visible leases, depot roots, and non-mail ops to reach exactly 50 visible records.
+        let mut i = 0u64;
+        while vis_log.records.len() < VISIBLE_RECORDS {
+            i += 1;
+            let op = format!("v-op-{i}");
+            match i % 3 {
+                0 => vis_log.add(
+                    "agent:bob",
+                    &op,
+                    WitnessKind::DepotPublish,
+                    JsonValue::obj(vec![
+                        ("domain", JsonValue::str_val("workspace")),
+                        ("root_name", JsonValue::str_val(format!("r{}", i % 4))),
+                        ("digest", JsonValue::str_val(format!("blake3:{i:064x}"))),
+                        ("generation", JsonValue::Int(i as i64)),
+                    ]),
+                ),
+                1 => vis_log.add(
+                    "agent:ada",
+                    &op,
+                    WitnessKind::SessionEvent,
+                    JsonValue::obj(vec![("event", JsonValue::str_val("situation.read"))]),
+                ),
+                _ => vis_log.add(
+                    "agent:ada",
+                    &op,
+                    WitnessKind::OpCommit,
+                    JsonValue::obj(vec![
+                        ("method", JsonValue::str_val("lease.acquire")),
+                        (
+                            "receipt",
+                            JsonValue::obj(vec![("n", JsonValue::Int(i as i64))]),
+                        ),
+                    ]),
+                ),
+            }
+        }
+        assert_eq!(vis_log.records.len(), VISIBLE_RECORDS);
+        let full_small = copy(&vis_log.records, VISIBLE_RECORDS);
+
+        // Build `full_100k`: exact same 50 visible rows shifted past 100,000 hidden mails
+        // (400,000 hidden events, 100,000 hidden mail_admissions, 100,000 hidden mail rows,
+        // 100,000 hidden mail.send operations — split across agent:bob/s-bob-1 and agent:ada/s-ada-2).
+        let shift = (HIDDEN_MAILS as i64) * 4;
+        let full_100k = Store::new(&hosted::SCHEMA).unwrap();
+        let sql_str = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        let sql_val = |v: &SqliteValue| -> String {
+            match v {
+                SqliteValue::Null => "NULL".to_owned(),
+                SqliteValue::Integer(n) => n.to_string(),
+                SqliteValue::Text(s) => sql_str(s),
+                other => panic!("unexpected value in hosted table: {other:?}"),
+            }
+        };
+        let shift_val = |v: &SqliteValue| -> String {
+            match v {
+                SqliteValue::Null => "NULL".to_owned(),
+                SqliteValue::Integer(n) => (*n + shift).to_string(),
+                other => panic!("unexpected seq value: {other:?}"),
+            }
+        };
+
+        let build_start = Instant::now();
+        full_100k.exec_batch("BEGIN IMMEDIATE;").unwrap();
+        let mut sql_buf = String::with_capacity(256 * 1024);
+        for chunk_start in (0..HIDDEN_MAILS).step_by(CHUNK) {
+            let chunk_end = (chunk_start + CHUNK).min(HIDDEN_MAILS);
+            sql_buf.clear();
+
+            // 1. `events` (4 records per hidden mail: OpIntent, MailIntent, MailDeliver, OpCommit).
+            sql_buf.push_str(
+                "INSERT INTO events (seq, kind, principal, op_id, event, path, payload, record_hash) VALUES ",
+            );
+            for (idx, m) in (chunk_start..chunk_end).enumerate() {
+                if idx > 0 {
+                    sql_buf.push(',');
+                }
+                let base = (m as i64) * 4 + 1;
+                let (who, sess) = if m % 2 == 0 {
+                    ("agent:bob", "s-bob-1")
+                } else {
+                    ("agent:ada", "s-ada-2")
+                };
+                let op = format!("h-op-{m}");
+                let mid = format!("msg_{}", m + 1);
+                let p_int = format!(
+                    "{{\"idempotency_key\":\"hk-{m}\",\"mail_content_digest\":\"blake3:0\",\"method\":\"mail.send\",\"recipient\":\"agent:cy\",\"sender_session\":\"{sess}\"}}"
+                );
+                let p_alc = format!(
+                    "{{\"idempotency_key\":\"hk-{m}\",\"message_id\":\"{mid}\",\"recipient\":\"agent:cy\"}}"
+                );
+                let p_del = format!(
+                    "{{\"body_digest\":\"blake3:0\",\"idempotency_key\":\"hk-{m}\",\"message_id\":\"{mid}\",\"recipient\":\"agent:cy\",\"subject\":\"POISON_TRAP_100K_{m}\"}}"
+                );
+                let p_com = format!(
+                    "{{\"method\":\"mail.send\",\"receipt\":{{\"body_digest\":\"blake3:0\",\"delivered_count\":1,\"idempotency_key\":\"hk-{m}\",\"message_id\":\"{mid}\",\"recipient\":\"agent:cy\",\"replayed\":false,\"sender\":\"{who}\"}}}}"
+                );
+                use std::fmt::Write as _;
+                write!(
+                    sql_buf,
+                    "({b0},'OpIntent','{who}','{op}',NULL,NULL,'{p_int}','blake3:0'),\
+                     ({b1},'MailIntent','{who}','{op}',NULL,NULL,'{p_alc}','blake3:0'),\
+                     ({b2},'MailDeliver','{who}','{op}',NULL,NULL,'{p_del}','blake3:0'),\
+                     ({b3},'OpCommit','{who}','{op}',NULL,NULL,'{p_com}','blake3:0')",
+                    b0 = base,
+                    b1 = base + 1,
+                    b2 = base + 2,
+                    b3 = base + 3,
+                )
+                .unwrap();
+            }
+            sql_buf.push(';');
+
+            // 2. `mail_admissions` (1 row per hidden mail).
+            sql_buf.push_str(
+                "INSERT INTO mail_admissions (op_id, principal, has_session, sender_session, idempotency_key, recipient, content_digest, message_id) VALUES ",
+            );
+            for (idx, m) in (chunk_start..chunk_end).enumerate() {
+                if idx > 0 {
+                    sql_buf.push(',');
+                }
+                let (who, sess) = if m % 2 == 0 {
+                    ("agent:bob", "s-bob-1")
+                } else {
+                    ("agent:ada", "s-ada-2")
+                };
+                use std::fmt::Write as _;
+                write!(
+                    sql_buf,
+                    "('h-op-{m}','{who}',1,'{sess}','hk-{m}','agent:cy','blake3:0','msg_{mid}')",
+                    mid = m + 1
+                )
+                .unwrap();
+            }
+            sql_buf.push(';');
+
+            // 3. `mail` (1 row per hidden mail).
+            sql_buf.push_str(
+                "INSERT INTO mail (message_id, event_seq, sender, recipient, idempotency_key, subject, body_digest, deliveries, acked, imported, valid_from_seq, valid_to_seq) VALUES ",
+            );
+            for (idx, m) in (chunk_start..chunk_end).enumerate() {
+                if idx > 0 {
+                    sql_buf.push(',');
+                }
+                let who = if m % 2 == 0 { "agent:bob" } else { "agent:ada" };
+                let del_seq = (m as i64) * 4 + 3;
+                use std::fmt::Write as _;
+                write!(
+                    sql_buf,
+                    "('msg_{mid}',{mid},'{who}','agent:cy','hk-{m}','POISON_TRAP_100K_{m}','blake3:0',1,0,NULL,{del_seq},NULL)",
+                    mid = m + 1
+                )
+                .unwrap();
+            }
+            sql_buf.push(';');
+
+            // 4. `operations` (1 committed mail.send row per hidden mail).
+            sql_buf.push_str(
+                "INSERT INTO operations (op_id, principal, method, state, intent_seq, commit_seq, executions, receipt, valid_from_seq, valid_to_seq) VALUES ",
+            );
+            for (idx, m) in (chunk_start..chunk_end).enumerate() {
+                if idx > 0 {
+                    sql_buf.push(',');
+                }
+                let who = if m % 2 == 0 { "agent:bob" } else { "agent:ada" };
+                let int_seq = (m as i64) * 4 + 1;
+                let com_seq = (m as i64) * 4 + 4;
+                use std::fmt::Write as _;
+                write!(
+                    sql_buf,
+                    "('h-op-{m}','{who}','mail.send','Committed',{int_seq},{com_seq},1,'{{\"message_id\":\"msg_{mid}\"}}',{com_seq},NULL)",
+                    mid = m + 1
+                )
+                .unwrap();
+            }
+            sql_buf.push(';');
+
+            full_100k.exec_batch(&sql_buf).unwrap();
+        }
+
+        // Copy the 50 visible rows from `full_small` into `full_100k` shifted by `+shift`.
+        sql_buf.clear();
+        for row in full_small
+            .query("SELECT seq, kind, principal, op_id, event, path, payload, record_hash FROM events ORDER BY seq")
+            .unwrap()
+        {
+            use std::fmt::Write as _;
+            writeln!(
+                sql_buf,
+                "INSERT INTO events VALUES ({},{},{},{},{},{},{},{});",
+                shift_val(&row[0]),
+                sql_val(&row[1]),
+                sql_val(&row[2]),
+                sql_val(&row[3]),
+                sql_val(&row[4]),
+                sql_val(&row[5]),
+                sql_val(&row[6]),
+                sql_val(&row[7]),
+            )
+            .unwrap();
+        }
+        for row in full_small
+            .query("SELECT session_id, principal, alias, zone_id, posture, valid_from_seq, valid_to_seq FROM sessions ORDER BY session_id, valid_from_seq")
+            .unwrap()
+        {
+            use std::fmt::Write as _;
+            writeln!(
+                sql_buf,
+                "INSERT INTO sessions VALUES ({},{},{},{},{},{},{});",
+                sql_val(&row[0]),
+                sql_val(&row[1]),
+                sql_val(&row[2]),
+                sql_val(&row[3]),
+                sql_val(&row[4]),
+                shift_val(&row[5]),
+                shift_val(&row[6]),
+            )
+            .unwrap();
+        }
+        for row in full_small
+            .query("SELECT path, lease_id, holder, fence_token, reason, expires_at_ms, conflicts, valid_from_seq, valid_to_seq FROM leases ORDER BY path, valid_from_seq")
+            .unwrap()
+        {
+            use std::fmt::Write as _;
+            writeln!(
+                sql_buf,
+                "INSERT INTO leases VALUES ({},{},{},{},{},{},{},{},{});",
+                sql_val(&row[0]),
+                sql_val(&row[1]),
+                sql_val(&row[2]),
+                sql_val(&row[3]),
+                sql_val(&row[4]),
+                sql_val(&row[5]),
+                sql_val(&row[6]),
+                shift_val(&row[7]),
+                shift_val(&row[8]),
+            )
+            .unwrap();
+        }
+        for row in full_small
+            .query("SELECT message_id, event_seq, sender, recipient, idempotency_key, subject, body_digest, deliveries, acked, imported, valid_from_seq, valid_to_seq FROM mail ORDER BY message_id, valid_from_seq")
+            .unwrap()
+        {
+            use std::fmt::Write as _;
+            let shifted_event_seq = match &row[1] {
+                SqliteValue::Integer(n) => (n + HIDDEN_MAILS as i64).to_string(),
+                _ => "NULL".to_owned(),
+            };
+            writeln!(
+                sql_buf,
+                "INSERT INTO mail VALUES ({},{},{},{},{},{},{},{},{},{},{},{});",
+                sql_val(&row[0]),
+                shifted_event_seq,
+                sql_val(&row[2]),
+                sql_val(&row[3]),
+                sql_val(&row[4]),
+                sql_val(&row[5]),
+                sql_val(&row[6]),
+                sql_val(&row[7]),
+                sql_val(&row[8]),
+                sql_val(&row[9]),
+                shift_val(&row[10]),
+                shift_val(&row[11]),
+            )
+            .unwrap();
+        }
+        for row in full_small
+            .query("SELECT op_id, principal, has_session, sender_session, idempotency_key, recipient, content_digest, message_id FROM mail_admissions ORDER BY op_id")
+            .unwrap()
+        {
+            use std::fmt::Write as _;
+            writeln!(
+                sql_buf,
+                "INSERT INTO mail_admissions VALUES ({},{},{},{},{},{},{},{});",
+                sql_val(&row[0]),
+                sql_val(&row[1]),
+                sql_val(&row[2]),
+                sql_val(&row[3]),
+                sql_val(&row[4]),
+                sql_val(&row[5]),
+                sql_val(&row[6]),
+                sql_val(&row[7]),
+            )
+            .unwrap();
+        }
+        for row in full_small
+            .query("SELECT domain, root_name, digest, generation, owner, valid_from_seq, valid_to_seq FROM depot_roots ORDER BY domain, root_name, valid_from_seq")
+            .unwrap()
+        {
+            use std::fmt::Write as _;
+            writeln!(
+                sql_buf,
+                "INSERT INTO depot_roots VALUES ({},{},{},{},{},{},{});",
+                sql_val(&row[0]),
+                sql_val(&row[1]),
+                sql_val(&row[2]),
+                sql_val(&row[3]),
+                sql_val(&row[4]),
+                shift_val(&row[5]),
+                shift_val(&row[6]),
+            )
+            .unwrap();
+        }
+        for row in full_small
+            .query("SELECT op_id, principal, method, state, intent_seq, commit_seq, executions, receipt, valid_from_seq, valid_to_seq FROM operations ORDER BY op_id, valid_from_seq")
+            .unwrap()
+        {
+            use std::fmt::Write as _;
+            writeln!(
+                sql_buf,
+                "INSERT INTO operations VALUES ({},{},{},{},{},{},{},{},{},{});",
+                sql_val(&row[0]),
+                sql_val(&row[1]),
+                sql_val(&row[2]),
+                sql_val(&row[3]),
+                shift_val(&row[4]),
+                shift_val(&row[5]),
+                sql_val(&row[6]),
+                sql_val(&row[7]),
+                shift_val(&row[8]),
+                shift_val(&row[9]),
+            )
+            .unwrap();
+        }
+        {
+            use std::fmt::Write as _;
+            let total_seq = shift + VISIBLE_RECORDS as i64;
+            writeln!(
+                sql_buf,
+                "INSERT OR REPLACE INTO witness_meta (singleton, applied_seq, chain_hash, schema_version) VALUES (1, {total_seq}, 'blake3:100k', 1);"
+            )
+            .unwrap();
+        }
+        sql_buf.push_str("COMMIT;");
+        full_100k.exec_batch(&sql_buf).unwrap();
+        let build_ms = build_start.elapsed().as_millis();
+
+        // Sanity-check that `full_100k` really holds 100,000 hidden mails + 50 visible records.
+        assert_eq!(
+            full_100k.query("SELECT COUNT(*) FROM events").unwrap(),
+            vec![vec![SqliteValue::Integer(shift + VISIBLE_RECORDS as i64)]]
+        );
+        assert_eq!(
+            full_100k
+                .query("SELECT COUNT(*) FROM mail_admissions")
+                .unwrap(),
+            vec![vec![SqliteValue::Integer(HIDDEN_MAILS as i64 + 1)]]
+        );
+
+        let scope = Scope {
+            principal: "agent:ada".to_owned(),
+            session: Some("s-ada-1".to_owned()),
+        };
+        let mut scoped_small = hosted::assemble_scoped(&full_small, &scope, None).unwrap();
+        let asm_start = Instant::now();
+        let mut scoped_100k = hosted::assemble_scoped(&full_100k, &scope, None).unwrap();
+        let asm_ms = asm_start.elapsed().as_millis();
+        println!(
+            "atlasd 100k-hidden-mail benchmark: fixture_build={build_ms}ms assemble_scoped={asm_ms}ms (100000 hidden mails / 400000 hidden events, 50 visible records; 10M not run)"
+        );
+
+        assert_eq!(
+            scoped_100k.scoped_position().unwrap(),
+            VISIBLE_RECORDS as i64
+        );
+        assert_eq!(
+            scoped_small.digest().unwrap(),
+            scoped_100k.digest().unwrap()
+        );
+
+        for sql in [
+            "SELECT * FROM witness_meta",
+            "SELECT COUNT(*), MIN(seq), MAX(seq), SUM(seq) FROM events",
+            "SELECT rowid, seq, kind, op_id FROM events ORDER BY seq",
+            "SELECT rowid, message_id, sender, subject, valid_from_seq, valid_to_seq FROM mail ORDER BY message_id, valid_from_seq",
+            "SELECT rowid, op_id, method, intent_seq, commit_seq, valid_from_seq, valid_to_seq FROM operations ORDER BY op_id, valid_from_seq",
+            "SELECT total_changes()",
+            "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name",
+            "SELECT CASE WHEN payload LIKE '%POISON_TRAP%' THEN zeroblob(1000000000) ELSE seq END FROM events ORDER BY seq",
+        ] {
+            let a = answer(&mut scoped_small, sql, Limits::default()).unwrap();
+            let b = answer(&mut scoped_100k, sql, Limits::default()).unwrap();
+            assert_eq!(
+                reply::to_wire(&reply::success(
+                    scoped_meta(REPLY_SCHEMA, &scope, Some(VISIBLE_RECORDS as i64), None),
+                    data(a)
+                )),
+                reply::to_wire(&reply::success(
+                    scoped_meta(REPLY_SCHEMA, &scope, Some(VISIBLE_RECORDS as i64), None),
+                    data(b)
+                )),
+                "100k hidden mails diverged on: {sql}"
+            );
+        }
+    }
+
+    fn plane_anchor_of(rec: &hosted_plane::witness::WitnessRecord) -> String {
+        let hash = rec.record_hash.get(..32).unwrap_or(&rec.record_hash);
+        format!("w1_{}_{hash}", rec.seq)
+    }
+
+    #[test]
+    fn min_anchor_accepts_plane_meta_anchor_and_rejects_malformed() {
+        use hosted_plane::bus::{FosUnixClient, HostedServer};
+
+        let dir =
+            std::env::temp_dir().join(format!("atlasd-min-anchor-live-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        let jail = ProfileJail::open(&dir).unwrap();
+        let server = HostedServer::start(jail).unwrap();
+        let mut client = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let first = client
+            .call(
+                "agent:ada",
+                true,
+                "op-ma-1",
+                "depot.publish",
+                JsonValue::obj(vec![
+                    ("domain", JsonValue::str_val("workspace")),
+                    ("root_name", JsonValue::str_val("r1")),
+                    ("content", JsonValue::str_val("hello-anchor")),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(exit_code(&first), 0);
+        let real_anchor = first
+            .get("meta")
+            .and_then(|m| m.get("anchor"))
+            .and_then(JsonValue::as_str)
+            .expect("plane reply must carry meta.anchor")
+            .to_owned();
+        assert!(real_anchor.starts_with("w1_"), "{real_anchor}");
+
+        let run = |extra: &[&str], sql: &str| {
+            let mut args = vec!["--profile".to_owned(), dir.to_str().unwrap().to_owned()];
+            args.extend(extra.iter().map(|s| (*s).to_owned()));
+            args.push(sql.to_owned());
+            command(&args)
+        };
+
+        // Exact plane `meta.anchor` succeeds and observes the write.
+        let rep1 = run(
+            &["--min-anchor", &real_anchor],
+            "SELECT root_name FROM depot_roots WHERE valid_to_seq IS NULL",
+        );
+        assert_eq!(exit_code(&rep1), 0, "{rep1:?}");
+        assert_eq!(
+            rep1.get("data").and_then(|d| d.get("untrusted_rows")),
+            Some(&JsonValue::Array(vec![JsonValue::Array(vec![
+                JsonValue::str_val("r1")
+            ])]))
+        );
+
+        // A later write advances the log; the earlier `--min-anchor` still succeeds from the later prefix.
+        let second = client
+            .call(
+                "agent:ada",
+                true,
+                "op-ma-2",
+                "depot.publish",
+                JsonValue::obj(vec![
+                    ("domain", JsonValue::str_val("workspace")),
+                    ("root_name", JsonValue::str_val("r2")),
+                    ("content", JsonValue::str_val("second-anchor")),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(exit_code(&second), 0);
+        let rep2 = run(
+            &["--min-anchor", &real_anchor],
+            "SELECT root_name FROM depot_roots WHERE valid_to_seq IS NULL ORDER BY root_name",
+        );
+        assert_eq!(exit_code(&rep2), 0, "{rep2:?}");
+        assert_eq!(
+            rep2.get("data").and_then(|d| d.get("untrusted_rows")),
+            Some(&JsonValue::Array(vec![
+                JsonValue::Array(vec![JsonValue::str_val("r1")]),
+                JsonValue::Array(vec![JsonValue::str_val("r2")]),
+            ]))
+        );
+
+        // Genesis anchor `w1_0_blake3:<25 zeros>` and full 64-hex anchor both succeed.
+        let genesis_anchor = format!("w1_0_{}", &hosted_plane::witness::GENESIS_HASH[..32]);
+        let rep0 = run(&["--min-anchor", &genesis_anchor], "SELECT 1");
+        assert_eq!(exit_code(&rep0), 0, "{rep0:?}");
+
+        let records =
+            HostedWitness::verify_and_read_all(&ProfileJail::open(&dir).unwrap(), WITNESS_FILE)
+                .unwrap();
+        let full_hash_anchor = format!("w1_{}_{}", records[0].seq, records[0].record_hash);
+        let rep_full = run(&["--min-anchor", &full_hash_anchor], "SELECT 1");
+        assert_eq!(exit_code(&rep_full), 0, "{rep_full:?}");
+
+        // Malformed anchors and `--wait` without `--min-anchor` fail with INVALID_INPUT (exit 2).
+        for bad in [
+            &["--min-anchor", ""][..],
+            &["--min-anchor", "1:blake3:0000000000000000000000000"],
+            &["--min-anchor", "w2_1_blake3:0000000000000000000000000"],
+            &["--min-anchor", "w1_01_blake3:0000000000000000000000000"],
+            &["--min-anchor", "w1_1_blake3:0000"],
+            &["--min-anchor", "w1_1_blake3:AAAAAAAAAAAAAAAAAAAAAAAAA"],
+            &["--wait", "1"],
+        ] {
+            let rep = run(bad, "SELECT 1");
+            assert_eq!(exit_code(&rep), 2, "{bad:?}: {rep:?}");
+            assert_eq!(
+                rep.get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(JsonValue::as_str),
+                Some("INVALID_INPUT"),
+                "{bad:?}: {rep:?}"
+            );
+        }
+
+        assert!(server.shutdown().unwrap());
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn min_anchor_shorter_log_waits_and_refuses_or_succeeds_when_write_arrives() {
+        let full_log = generated(11, 6);
+        let dir = write_log_profile("ma-wait", &full_log.records[..2]);
+        let anchor_4 = plane_anchor_of(&full_log.records[3]);
+
+        // Default `--wait 0`: refuses immediately with ANCHOR_NOT_REACHED and says how far the log is.
+        let t0 = Instant::now();
+        let rep0 = command(&[
+            "--profile".to_owned(),
+            dir.to_str().unwrap().to_owned(),
+            "--min-anchor".to_owned(),
+            anchor_4.clone(),
+            "SELECT COUNT(*) FROM events".to_owned(),
+        ]);
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert_eq!(class_in(&rep0), Some(Class::Unavailable), "{rep0:?}");
+        assert_eq!(
+            rep0.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("ANCHOR_NOT_REACHED"),
+            "{rep0:?}"
+        );
+        assert_eq!(
+            rep0.get("error")
+                .and_then(|e| e.get("retryable"))
+                .and_then(JsonValue::as_bool),
+            Some(true),
+            "{rep0:?}"
+        );
+        let ev = rep0
+            .get("error")
+            .and_then(|e| e.get("evidence"))
+            .expect("unscoped refusal must report held/wanted seq");
+        assert_eq!(ev.get("held_seq"), Some(&JsonValue::Int(2)));
+        assert_eq!(ev.get("wanted_seq"), Some(&JsonValue::Int(4)));
+
+        // `--wait 1` with no incoming write waits at least ~900ms, then refuses with ANCHOR_NOT_REACHED.
+        let t1 = Instant::now();
+        let rep_wait = command(&[
+            "--profile".to_owned(),
+            dir.to_str().unwrap().to_owned(),
+            "--min-anchor".to_owned(),
+            anchor_4.clone(),
+            "--wait".to_owned(),
+            "1".to_owned(),
+            "SELECT COUNT(*) FROM events".to_owned(),
+        ]);
+        assert!(
+            t1.elapsed() >= Duration::from_millis(850),
+            "{:?}",
+            t1.elapsed()
+        );
+        assert_eq!(
+            rep_wait
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("ANCHOR_NOT_REACHED")
+        );
+
+        // `--wait 4` with a background writer appending records 3..=4 after 120ms succeeds promptly!
+        let log_path = dir.join(WITNESS_FILE);
+        let tail_records = full_log.records[2..4].to_vec();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            let mut file = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+            use std::io::Write as _;
+            for rec in &tail_records {
+                writeln!(file, "{}", rec.to_json().to_canonical_string()).unwrap();
+            }
+            file.sync_all().unwrap();
+        });
+        let t2 = Instant::now();
+        let rep_arrived = command(&[
+            "--profile".to_owned(),
+            dir.to_str().unwrap().to_owned(),
+            "--min-anchor".to_owned(),
+            anchor_4,
+            "--wait".to_owned(),
+            "4".to_owned(),
+            "SELECT COUNT(*) FROM events".to_owned(),
+        ]);
+        writer.join().unwrap();
+        assert!(t2.elapsed() < Duration::from_secs(3), "{:?}", t2.elapsed());
+        assert_eq!(exit_code(&rep_arrived), 0, "{rep_arrived:?}");
+        assert_eq!(
+            rep_arrived
+                .get("data")
+                .and_then(|d| d.get("untrusted_rows")),
+            Some(&JsonValue::Array(vec![JsonValue::Array(vec![
+                JsonValue::Int(4)
+            ])]))
+        );
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn min_anchor_diverged_history_refuses_immediately_and_never_answers() {
+        use crate::hosted::tests::Log;
+        use hosted_plane::witness::WitnessKind;
+
+        let make_branch = |tag: &str| {
+            let mut log = Log::new();
+            log.add(
+                "agent:ada",
+                "op-s1",
+                WitnessKind::SessionRegister,
+                JsonValue::obj(vec![
+                    ("session_id", JsonValue::str_val("s-ada-1")),
+                    ("alias", JsonValue::str_val("ada")),
+                    ("zone_id", JsonValue::str_val("zone:0")),
+                    ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
+                ]),
+            );
+            log.add(
+                "agent:ada",
+                "op-fork",
+                WitnessKind::DepotPublish,
+                JsonValue::obj(vec![
+                    ("domain", JsonValue::str_val("workspace")),
+                    ("root_name", JsonValue::str_val(tag)),
+                    ("digest", JsonValue::str_val("blake3:11")),
+                    ("generation", JsonValue::Int(1)),
+                ]),
+            );
+            log.records
+        };
+        let branch_a = make_branch("branch-a");
+        let branch_b = make_branch("branch-b");
+        assert_ne!(branch_a[1].record_hash, branch_b[1].record_hash);
+        let anchor_a2 = plane_anchor_of(&branch_a[1]);
+        let dir_b = write_log_profile("ma-diverge-b", &branch_b);
+
+        // Unscoped callers learn `ANCHOR_HISTORY_DIVERGED` immediately without waiting.
+        let t0 = Instant::now();
+        let unscoped = command(&[
+            "--profile".to_owned(),
+            dir_b.to_str().unwrap().to_owned(),
+            "--min-anchor".to_owned(),
+            anchor_a2.clone(),
+            "--wait".to_owned(),
+            "5".to_owned(),
+            "SELECT * FROM depot_roots".to_owned(),
+        ]);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "unscoped diverged history must fail immediately without waiting: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(class_in(&unscoped), Some(Class::Integrity), "{unscoped:?}");
+        assert_eq!(
+            unscoped
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("ANCHOR_HISTORY_DIVERGED"),
+            "{unscoped:?}"
+        );
+        assert_eq!(unscoped.get("data"), Some(&JsonValue::Null));
+        let wire = reply::to_wire(&unscoped);
+        assert!(
+            !wire.contains(&branch_b[1].record_hash[..20]),
+            "diverged refusal must not leak the actual hash: {wire}"
+        );
+
+        // Scoped callers never learn `ANCHOR_HISTORY_DIVERGED`: mismatched anchors wait the full
+        // `--wait` and return the identical `ANCHOR_NOT_REACHED` reply as unreached anchors.
+        let t1 = Instant::now();
+        let scoped_div = command(&[
+            "--profile".to_owned(),
+            dir_b.to_str().unwrap().to_owned(),
+            "--as".to_owned(),
+            "agent:ada".to_owned(),
+            "--session".to_owned(),
+            "s-ada-1".to_owned(),
+            "--min-anchor".to_owned(),
+            anchor_a2,
+            "--wait".to_owned(),
+            "1".to_owned(),
+            "SELECT * FROM depot_roots".to_owned(),
+        ]);
+        assert!(
+            t1.elapsed() >= Duration::from_millis(850),
+            "scoped mismatched anchor must wait full --wait so timing does not leak log length: {:?}",
+            t1.elapsed()
+        );
+        let scoped_unreached = command(&[
+            "--profile".to_owned(),
+            dir_b.to_str().unwrap().to_owned(),
+            "--as".to_owned(),
+            "agent:ada".to_owned(),
+            "--session".to_owned(),
+            "s-ada-1".to_owned(),
+            "--min-anchor".to_owned(),
+            "w1_999_blake3:0000000000000000000000000".to_owned(),
+            "SELECT * FROM depot_roots".to_owned(),
+        ]);
+        assert_eq!(
+            reply::to_wire(&scoped_div),
+            reply::to_wire(&scoped_unreached)
+        );
+        assert_eq!(
+            scoped_div
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("ANCHOR_NOT_REACHED"),
+            "{scoped_div:?}"
+        );
+
+        drop(fs::remove_dir_all(&dir_b));
+    }
+
+    #[test]
+    fn min_anchor_at_below_anchor_is_contradiction_both_unscoped_and_scoped() {
+        let (_rec_a, rec_b) = build_visible_and_hidden_logs();
+        let dir = write_log_profile("ma-at", &rec_b);
+
+        // Find the 5th visible record (`op-lease-acq`) in `rec_b`, whose raw seq is > 15 due to hidden mails!
+        let pos5_rec = rec_b
+            .iter()
+            .find(|r| r.op_id == "op-lease-acq")
+            .expect("op-lease-acq present");
+        assert!(pos5_rec.seq > 15, "raw seq must exceed visible pos 5");
+        let anchor_pos5 = plane_anchor_of(pos5_rec);
+
+        let run = |extra: &[&str], sql: &str| {
+            let mut args = vec!["--profile".to_owned(), dir.to_str().unwrap().to_owned()];
+            args.extend(extra.iter().map(|s| (*s).to_owned()));
+            args.push(sql.to_owned());
+            command(&args)
+        };
+
+        // Unscoped: `--at` below raw anchor seq is refused immediately; equal or above succeeds.
+        let raw_below = (pos5_rec.seq - 1).to_string();
+        let raw_eq = pos5_rec.seq.to_string();
+        let raw_above = (pos5_rec.seq + 1).to_string();
+        let rep_bad = run(
+            &["--min-anchor", &anchor_pos5, "--at", &raw_below],
+            "SELECT 1",
+        );
+        assert_eq!(exit_code(&rep_bad), 2, "{rep_bad:?}");
+        let rep_eq = run(&["--min-anchor", &anchor_pos5, "--at", &raw_eq], "SELECT 1");
+        assert_eq!(exit_code(&rep_eq), 0, "{rep_eq:?}");
+        let rep_above = run(
+            &["--min-anchor", &anchor_pos5, "--at", &raw_above],
+            "SELECT 1",
+        );
+        assert_eq!(exit_code(&rep_above), 0, "{rep_above:?}");
+
+        // Scoped: `--at 5` matches visible position 5 (= raw seq of `op-lease-acq`) and SUCCEEDS,
+        // while `--at 4` and `--at 0` contradict `--min-anchor` and are refused with INVALID_INPUT!
+        let sc_ok = run(
+            &[
+                "--as",
+                "agent:ada",
+                "--session",
+                "s-ada-1",
+                "--min-anchor",
+                &anchor_pos5,
+                "--at",
+                "5",
+            ],
+            "SELECT COUNT(*) FROM events",
+        );
+        assert_eq!(exit_code(&sc_ok), 0, "{sc_ok:?}");
+        assert_eq!(
+            sc_ok.get("meta").and_then(|m| m.get("position")),
+            Some(&JsonValue::Int(5))
+        );
+        for bad_pos in ["4", "0"] {
+            let sc_bad = run(
+                &[
+                    "--as",
+                    "agent:ada",
+                    "--session",
+                    "s-ada-1",
+                    "--min-anchor",
+                    &anchor_pos5,
+                    "--at",
+                    bad_pos,
+                ],
+                "SELECT COUNT(*) FROM events",
+            );
+            assert_eq!(exit_code(&sc_bad), 2, "pos={bad_pos}: {sc_bad:?}");
+            assert_eq!(
+                sc_bad
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(JsonValue::as_str),
+                Some("INVALID_INPUT")
+            );
+        }
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn min_anchor_with_scope_never_reveals_real_log_length() {
+        let (rec_a, rec_b) = build_visible_and_hidden_logs();
+        assert_ne!(rec_a.len(), rec_b.len());
+        let dir_a = write_log_profile("ma-sc-a", &rec_a);
+        let dir_b = write_log_profile("ma-sc-b", &rec_b);
+        let future_anchor = "w1_999_blake3:0000000000000000000000000";
+
+        let ask = |dir: &Path| {
+            command(&[
+                "--profile".to_owned(),
+                dir.to_str().unwrap().to_owned(),
+                "--as".to_owned(),
+                "agent:ada".to_owned(),
+                "--session".to_owned(),
+                "s-ada-1".to_owned(),
+                "--min-anchor".to_owned(),
+                future_anchor.to_owned(),
+                "SELECT COUNT(*) FROM events".to_owned(),
+            ])
+        };
+        let rep_a = ask(&dir_a);
+        let rep_b = ask(&dir_b);
+        let wire_a = reply::to_wire(&rep_a);
+        let wire_b = reply::to_wire(&rep_b);
+
+        assert_eq!(class_in(&rep_a), Some(Class::Unavailable), "{wire_a}");
+        assert_eq!(
+            rep_a
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("ANCHOR_NOT_REACHED")
+        );
+        assert_eq!(
+            wire_a, wire_b,
+            "scoped ANCHOR_NOT_REACHED must be byte-for-byte identical regardless of hidden length"
+        );
+        assert!(
+            rep_a.get("error").and_then(|e| e.get("evidence")).is_none(),
+            "scoped ANCHOR_NOT_REACHED must not carry held_seq evidence: {wire_a}"
+        );
+        assert!(
+            rep_a.get("meta").and_then(|m| m.get("anchor")).is_none(),
+            "scoped refusal must omit meta.anchor: {wire_a}"
+        );
+        assert!(
+            !wire_a.contains(&rec_a.len().to_string())
+                && !wire_b.contains(&rec_b.len().to_string()),
+            "scoped refusal must not mention real log length: {wire_a}"
+        );
+
+        drop(fs::remove_dir_all(&dir_a));
+        drop(fs::remove_dir_all(&dir_b));
     }
 }

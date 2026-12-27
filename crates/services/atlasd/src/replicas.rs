@@ -5,13 +5,15 @@
 //! the prefix that it wants to see. Another prefix is an error, never an older or newer answer.
 
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use fsqlite_types::cx::LocalCancelRelay;
 
+use crate::query::{self, Limits};
 use crate::store::{Cut, Row, Schema, Step, Store, StoreError};
 
 /// The stack of a copy's thread, as large as that of a main thread. The engine overflows the
@@ -20,6 +22,11 @@ const STACK: usize = 8 << 20;
 
 /// Runs ahead of each statement of a batch and may cancel it.
 pub type Watch = Box<dyn FnMut(usize, &LocalCancelRelay) + Send>;
+
+enum ReadJobError {
+    Limit(ReadError),
+    Store(StoreError),
+}
 
 enum Job {
     Apply {
@@ -31,7 +38,10 @@ enum Job {
     Read {
         at: Cut,
         sql: String,
-        done: Sender<Result<Vec<Row>, StoreError>>,
+        limits: Limits,
+        deadline: Instant,
+        started: Arc<AtomicBool>,
+        done: Sender<Result<Vec<Row>, ReadJobError>>,
     },
     /// Throw the copy away and start an empty one.
     Empty {
@@ -41,6 +51,7 @@ enum Job {
 
 struct Replica {
     jobs: Option<Sender<Job>>,
+    busy: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -51,6 +62,15 @@ pub enum ReadError {
     NotHeld(Vec<StoreError>),
     /// The query failed on a copy that does hold it.
     Query(StoreError),
+    /// The query produced more rows than `limits.rows`.
+    RowsExceeded { limit: usize },
+    /// The query produced more bytes than `limits.bytes`.
+    BytesExceeded { limit: usize },
+    /// The shared deadline expired while waiting for a free copy or while running the query.
+    TimedOut {
+        limit: Duration,
+        waiting_for_copy: bool,
+    },
 }
 
 impl fmt::Display for ReadError {
@@ -61,6 +81,28 @@ impl fmt::Display for ReadError {
                 reasons.iter().try_for_each(|why| write!(f, "; {why}"))
             }
             Self::Query(error) => error.fmt(f),
+            Self::RowsExceeded { limit } => {
+                write!(f, "row limit of {limit} exceeded")
+            }
+            Self::BytesExceeded { limit } => {
+                write!(f, "byte limit of {limit} exceeded")
+            }
+            Self::TimedOut {
+                limit,
+                waiting_for_copy: true,
+            } => write!(
+                f,
+                "timed out after {} s while waiting for a free copy",
+                limit.as_secs_f64()
+            ),
+            Self::TimedOut {
+                limit,
+                waiting_for_copy: false,
+            } => write!(
+                f,
+                "timed out after {} s while running query on copy",
+                limit.as_secs_f64()
+            ),
         }
     }
 }
@@ -135,20 +177,75 @@ impl Replicas {
         self.copies[copy].ask(Job::Empty { done }, &result)
     }
 
-    /// The rows of `sql` on the prefix `at`, from any copy that holds exactly that.
+    /// The rows of `sql` on the prefix `at`, from any copy that holds exactly that,
+    /// enforced read-only and bounded by [`Limits::default`].
     pub fn read(&self, at: &Cut, sql: &str) -> Result<Vec<Row>, ReadError> {
+        self.read_limited(at, sql, Limits::default())
+    }
+
+    /// The rows of `sql` on the prefix `at`, enforced read-only and bounded by `limits`.
+    /// One deadline governs waiting for a free copy and running the query together.
+    pub fn read_limited(&self, at: &Cut, sql: &str, limits: Limits) -> Result<Vec<Row>, ReadError> {
+        limits
+            .validate()
+            .and_then(|()| query::check(sql))
+            .map_err(|error| ReadError::Query(StoreError::Unusable(error.to_string())))?;
+        if limits.time.is_zero() {
+            return Err(ReadError::TimedOut {
+                limit: limits.time,
+                waiting_for_copy: false,
+            });
+        }
+        let deadline = Instant::now() + limits.time;
         let first = self.turn.fetch_add(1, Ordering::Relaxed);
+        let len = self.copies.len();
+        // Try copies that appear idle first, then busy copies, in round-robin order.
+        let mut order: Vec<usize> = (0..len).map(|n| (first + n) % len).collect();
+        order.sort_by_key(|&idx| self.copies[idx].busy.load(Ordering::Acquire));
         let mut reasons = Vec::new();
-        for n in 0..self.copies.len() {
+        for idx in order {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ReadError::TimedOut {
+                    limit: limits.time,
+                    waiting_for_copy: true,
+                });
+            }
             let (done, result) = channel();
-            let (at, sql) = (at.clone(), sql.to_owned());
-            let copy = &self.copies[(first + n) % self.copies.len()];
-            match copy.ask(Job::Read { at, sql, done }, &result) {
-                Ok(rows) => return Ok(rows),
-                Err(error @ (StoreError::Engine(_) | StoreError::Cancelled)) => {
+            let started = Arc::new(AtomicBool::new(false));
+            let copy = &self.copies[idx];
+            let job = Job::Read {
+                at: at.clone(),
+                sql: sql.to_owned(),
+                limits,
+                deadline,
+                started: Arc::clone(&started),
+                done,
+            };
+            let sent = copy
+                .jobs
+                .as_ref()
+                .is_some_and(|jobs| jobs.send(job).is_ok());
+            if !sent {
+                reasons.push(gone());
+                continue;
+            }
+            match result.recv_timeout(remaining) {
+                Ok(Ok(rows)) => return Ok(rows),
+                Ok(Err(ReadJobError::Limit(err))) => return Err(err),
+                Ok(Err(ReadJobError::Store(
+                    error @ (StoreError::Engine(_) | StoreError::Cancelled),
+                ))) => {
                     return Err(ReadError::Query(error));
                 }
-                Err(error) => reasons.push(error),
+                Ok(Err(ReadJobError::Store(error))) => reasons.push(error),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(ReadError::TimedOut {
+                        limit: limits.time,
+                        waiting_for_copy: !started.load(Ordering::Acquire),
+                    });
+                }
+                Err(RecvTimeoutError::Disconnected) => reasons.push(gone()),
             }
         }
         Err(ReadError::NotHeld(reasons))
@@ -159,13 +256,16 @@ impl Replica {
     fn start(schema: &'static Schema, n: usize) -> Result<Self, StoreError> {
         let (jobs, inbox) = channel();
         let (ready, started) = channel();
+        let busy = Arc::new(AtomicBool::new(false));
+        let busy_worker = Arc::clone(&busy);
         let thread = thread::Builder::new()
             .name(format!("atlas-copy-{n}"))
             .stack_size(STACK)
-            .spawn(move || serve(schema, &inbox, &ready))
+            .spawn(move || serve(schema, &inbox, &ready, &busy_worker))
             .map_err(|error| StoreError::Unusable(format!("no thread: {error}")))?;
         let copy = Self {
             jobs: Some(jobs),
+            busy,
             thread: Some(thread),
         };
         started.recv().unwrap_or_else(|_| Err(gone()))?;
@@ -199,7 +299,12 @@ fn gone() -> StoreError {
     StoreError::Unusable("its thread has ended".to_owned())
 }
 
-fn serve(schema: &'static Schema, inbox: &Receiver<Job>, ready: &Sender<Result<(), StoreError>>) {
+fn serve(
+    schema: &'static Schema,
+    inbox: &Receiver<Job>,
+    ready: &Sender<Result<(), StoreError>>,
+    busy: &AtomicBool,
+) {
     // Whoever asked may have stopped waiting, so an answer that no one takes is no error.
     let mut store = match Store::new(schema) {
         Ok(store) => store,
@@ -207,6 +312,7 @@ fn serve(schema: &'static Schema, inbox: &Receiver<Job>, ready: &Sender<Result<(
     };
     drop(ready.send(Ok(())));
     for job in inbox {
+        busy.store(true, Ordering::Release);
         match job {
             Job::Apply {
                 from,
@@ -216,14 +322,71 @@ fn serve(schema: &'static Schema, inbox: &Receiver<Job>, ready: &Sender<Result<(
             } => {
                 drop(done.send(store.apply(&from, &steps, watch)));
             }
-            Job::Read { at, sql, done } => {
-                drop(done.send(store.verify(&at).and_then(|()| store.query(&sql))));
+            Job::Read {
+                at,
+                sql,
+                limits,
+                deadline,
+                started,
+                done,
+            } => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let result = if remaining.is_zero() {
+                    Err(ReadJobError::Limit(ReadError::TimedOut {
+                        limit: limits.time,
+                        waiting_for_copy: true,
+                    }))
+                } else {
+                    started.store(true, Ordering::Release);
+                    match store.verify(&at) {
+                        Err(err) => Err(ReadJobError::Store(err)),
+                        Ok(()) => {
+                            let mut rows = Vec::new();
+                            let mut bytes = 0_usize;
+                            let mut limit_hit: Option<ReadError> = None;
+                            match store.select(&sql, remaining, |row| {
+                                bytes = row
+                                    .iter()
+                                    .map(query::size)
+                                    .fold(bytes, usize::saturating_add);
+                                if rows.len() == limits.rows {
+                                    limit_hit =
+                                        Some(ReadError::RowsExceeded { limit: limits.rows });
+                                    false
+                                } else if bytes > limits.bytes {
+                                    limit_hit = Some(ReadError::BytesExceeded {
+                                        limit: limits.bytes,
+                                    });
+                                    false
+                                } else {
+                                    rows.push(row);
+                                    true
+                                }
+                            }) {
+                                Ok(_) => match limit_hit {
+                                    Some(err) => Err(ReadJobError::Limit(err)),
+                                    None => Ok(rows),
+                                },
+                                Err(StoreError::Cancelled) => match limit_hit {
+                                    Some(err) => Err(ReadJobError::Limit(err)),
+                                    None => Err(ReadJobError::Limit(ReadError::TimedOut {
+                                        limit: limits.time,
+                                        waiting_for_copy: false,
+                                    })),
+                                },
+                                Err(error) => Err(ReadJobError::Store(error)),
+                            }
+                        }
+                    }
+                };
+                drop(done.send(result));
             }
             Job::Empty { done } => {
                 let result = Store::new(schema).map(|empty| store = empty);
                 drop(done.send(result));
             }
         }
+        busy.store(false, Ordering::Release);
     }
 }
 
@@ -304,5 +467,89 @@ mod tests {
         let copies = Replicas::start(&FIXTURE, 1).unwrap();
         let error = copies.read(&FIXTURE.start(), "SELECT nothing FROM nowhere");
         assert!(matches!(error, Err(ReadError::Query(_))), "{error:?}");
+    }
+
+    #[test]
+    fn replica_reads_are_read_only_and_bounded_in_time_and_size() {
+        use std::time::{Duration, Instant};
+
+        let copies = Replicas::start(&FIXTURE, 1).unwrap();
+        let batches = batches(5);
+        let head = head(&batches);
+        copies
+            .apply(0, &FIXTURE.start(), &batches[0], quiet())
+            .unwrap();
+
+        // Writes through `read` MUST be refused and leave the replica unchanged.
+        for write in [
+            "DELETE FROM leases",
+            "UPDATE witness_meta SET applied_seq = 999",
+            "DROP TABLE principals",
+            "SELECT 1; DELETE FROM leases",
+        ] {
+            let err = copies.read(&head, write).expect_err(write);
+            assert!(matches!(err, ReadError::Query(_)), "{write}: {err}");
+        }
+        assert_eq!(copies.read(&head, COUNT).unwrap(), [[Integer(4)]]);
+
+        // An endless query MUST stop within the time limit rather than hanging the worker.
+        let endless = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) \
+                       SELECT COUNT(*) FROM n";
+        let short = Limits {
+            time: Duration::from_millis(200),
+            ..Limits::default()
+        };
+        let started = Instant::now();
+        let err = copies
+            .read_limited(&head, endless, short)
+            .expect_err("endless query must time out");
+        assert!(
+            matches!(
+                err,
+                ReadError::TimedOut {
+                    waiting_for_copy: false,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        // Exceeding row or byte limits fails closed instead of silently truncating.
+        let tiny_rows = Limits {
+            rows: 1,
+            ..Limits::default()
+        };
+        let row_err = copies
+            .read_limited(&head, "SELECT id FROM principals", tiny_rows)
+            .expect_err("row limit must stop read");
+        assert!(
+            matches!(row_err, ReadError::RowsExceeded { limit: 1 }),
+            "{row_err}"
+        );
+        let tiny_bytes = Limits {
+            bytes: 4,
+            ..Limits::default()
+        };
+        let byte_err = copies
+            .read_limited(&head, "SELECT id FROM principals", tiny_bytes)
+            .expect_err("byte limit must stop read");
+        assert!(
+            matches!(byte_err, ReadError::BytesExceeded { limit: 4 }),
+            "{byte_err}"
+        );
+
+        // Over-ceiling limits are refused before touching a replica.
+        let unbounded = Limits {
+            time: Limits::MAX_TIME + Duration::from_secs(1),
+            ..Limits::default()
+        };
+        assert!(matches!(
+            copies.read_limited(&head, COUNT, unbounded),
+            Err(ReadError::Query(_))
+        ));
+
+        // The replica still serves valid reads afterwards.
+        assert_eq!(copies.read(&head, COUNT).unwrap(), [[Integer(4)]]);
     }
 }

@@ -6,7 +6,7 @@
 use std::io::Read as _;
 use std::process::ExitCode;
 
-use atlasd::{qualify, query};
+use atlasd::{qualify, query, verify};
 use hosted_plane::reply;
 
 fn main() -> ExitCode {
@@ -17,10 +17,16 @@ fn main() -> ExitCode {
             println!("{}", reply::to_wire(&answer));
             ExitCode::from(reply::exit_code(&answer))
         }
+        Some((command, rest)) if command == "verify" => {
+            let answer = verify::command(rest);
+            println!("{}", reply::to_wire(&answer));
+            ExitCode::from(reply::exit_code(&answer))
+        }
         Some((command, [run])) if command == "sta02" => sta02(run),
         _ => {
             let runs = "settings|project|interrupt|readers|writers|crash";
             eprintln!("usage: {}", query::USAGE);
+            eprintln!("       {}", verify::USAGE);
             eprintln!("       atlasd sta02 {runs} < input.json");
             ExitCode::from(2)
         }

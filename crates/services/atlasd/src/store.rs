@@ -167,19 +167,51 @@ impl From<FrankenError> for StoreError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoreMode {
+    Full,
+    Scoped,
+}
+
 /// One copy, and the only connection to it.
 pub struct Store {
     db: Connection,
     schema: &'static Schema,
     settings: Vec<Setting>,
+    mode: StoreMode,
     /// Why the copy can no longer be used.
     broken: Option<String>,
+}
+
+/// Handle for inserting trusted rows into a fresh scoped copy within one transaction.
+pub(crate) struct ScopedWriter<'a>(&'a Store);
+
+impl ScopedWriter<'_> {
+    pub(crate) fn insert(&self, sql: &str, params: &[SqliteValue]) -> Result<(), StoreError> {
+        self.0.run(sql, params)?;
+        Ok(())
+    }
 }
 
 impl Store {
     /// An empty copy in memory, which holds no Witness record yet.
     pub fn new(schema: &'static Schema) -> Result<Self, StoreError> {
-        Self::set_up(Connection::open_in_memory(), schema, SETTINGS.to_vec())
+        Self::set_up(
+            Connection::open_in_memory(),
+            schema,
+            SETTINGS.to_vec(),
+            StoreMode::Full,
+        )
+    }
+
+    /// An empty scoped copy in memory (`witness_meta` has no `chain_hash` column).
+    pub fn new_scoped(schema: &'static Schema) -> Result<Self, StoreError> {
+        Self::set_up(
+            Connection::open_in_memory(),
+            schema,
+            SETTINGS.to_vec(),
+            StoreMode::Scoped,
+        )
     }
 
     /// The copy in the file `path` of `disk`, which is made if it is not there.
@@ -191,19 +223,26 @@ impl Store {
         V::File: 'static,
     {
         let settings = [&SETTINGS[..], &FILE_SETTINGS].concat();
-        Self::set_up(Connection::open_with_vfs(path, disk), schema, settings)
+        Self::set_up(
+            Connection::open_with_vfs(path, disk),
+            schema,
+            settings,
+            StoreMode::Full,
+        )
     }
 
     fn set_up(
         db: Result<Connection, blocking::Error>,
         schema: &'static Schema,
         settings: Vec<Setting>,
+        mode: StoreMode,
     ) -> Result<Self, StoreError> {
         let db = db.map_err(|error| StoreError::Unusable(format!("it does not open: {error}")))?;
         let store = Self {
             db,
             schema,
             settings,
+            mode,
             broken: None,
         };
         for (name, value, _) in &store.settings {
@@ -217,10 +256,20 @@ impl Store {
         if store.query("SELECT name FROM sqlite_schema")?.is_empty() {
             store.run("BEGIN IMMEDIATE", &[])?;
             block_on(store.db.as_async().execute_batch(schema.sql))?;
-            store.record(&schema.start())?;
+            match mode {
+                StoreMode::Full => store.record(&schema.start())?,
+                StoreMode::Scoped => store.record_scoped(0)?,
+            }
             store.run("COMMIT", &[])?;
         }
-        store.cut()?;
+        match mode {
+            StoreMode::Full => {
+                store.cut()?;
+            }
+            StoreMode::Scoped => {
+                store.scoped_position()?;
+            }
+        }
         Ok(store)
     }
 
@@ -249,7 +298,7 @@ impl Store {
         }
     }
 
-    /// The prefix that the copy holds.
+    /// The prefix that a full copy holds.
     pub fn cut(&self) -> Result<Cut, StoreError> {
         let rows =
             self.query("SELECT applied_seq, chain_hash, schema_version FROM witness_meta")?;
@@ -259,16 +308,48 @@ impl Store {
                     SqliteValue::Integer(seq),
                     SqliteValue::Text(chain),
                     SqliteValue::Integer(version),
-                ] if *version == self.schema.version => Ok(Cut {
-                    seq: *seq,
-                    chain: chain.to_string(),
-                }),
+                ] if *seq >= 0
+                    && *version == self.schema.version
+                    && (*seq != 0 || chain.as_bytes() == self.schema.genesis.as_bytes()) =>
+                {
+                    Ok(Cut {
+                        seq: *seq,
+                        chain: chain.to_string(),
+                    })
+                }
                 other => Err(StoreError::Unusable(format!("its record reads {other:?}"))),
             },
             other => Err(StoreError::Unusable(format!(
                 "it has {} records of its prefix",
                 other.len()
             ))),
+        }
+    }
+
+    /// The visible position recorded in a scoped copy.
+    pub fn scoped_position(&self) -> Result<i64, StoreError> {
+        let rows = self.query("SELECT applied_seq, schema_version FROM witness_meta")?;
+        match rows.as_slice() {
+            [row] => match row.as_slice() {
+                [SqliteValue::Integer(seq), SqliteValue::Integer(version)]
+                    if *seq >= 0 && *version == self.schema.version =>
+                {
+                    Ok(*seq)
+                }
+                other => Err(StoreError::Unusable(format!("scoped meta reads {other:?}"))),
+            },
+            other => Err(StoreError::Unusable(format!(
+                "scoped copy has {} meta rows",
+                other.len()
+            ))),
+        }
+    }
+
+    /// The sequence number or visible position recorded in `witness_meta`.
+    pub fn applied_seq(&self) -> Result<i64, StoreError> {
+        match self.mode {
+            StoreMode::Full => self.cut().map(|cut| cut.seq),
+            StoreMode::Scoped => self.scoped_position(),
         }
     }
 
@@ -299,7 +380,11 @@ impl Store {
         let held = self.cut()?;
         let mut last = from;
         for step in steps {
-            if step.cut.seq != last.seq + 1 {
+            let Some(expected) = last.seq.checked_add(1) else {
+                let (held, from) = (last.clone(), step.cut.clone());
+                return Err(StoreError::Gap { held, from });
+            };
+            if step.cut.seq != expected {
                 let (held, from) = (last.clone(), step.cut.clone());
                 return Err(StoreError::Gap { held, from });
             }
@@ -369,6 +454,42 @@ impl Store {
         Ok(())
     }
 
+    fn record_scoped(&self, position: i64) -> Result<(), StoreError> {
+        let params = [
+            SqliteValue::Integer(position),
+            SqliteValue::Integer(self.schema.version),
+        ];
+        self.run(RECORD_SCOPED, &params)?;
+        Ok(())
+    }
+
+    /// Populate a fresh scoped copy in a single transaction.
+    pub(crate) fn populate_scoped(
+        &mut self,
+        position: i64,
+        write: impl FnOnce(&ScopedWriter<'_>) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        if self.mode != StoreMode::Scoped {
+            return Err(StoreError::Unusable(
+                "populate_scoped requires a scoped store".to_owned(),
+            ));
+        }
+        if let Some(why) = &self.broken {
+            return Err(StoreError::Unusable(why.clone()));
+        }
+        self.run("BEGIN IMMEDIATE", &[])?;
+        let res = write(&ScopedWriter(self))
+            .and_then(|()| self.record_scoped(position))
+            .and_then(|()| self.run("COMMIT", &[]).map(|_| ()));
+        if res.is_err()
+            && !self.db.is_autocommit()
+            && let Err(err) = self.run("ROLLBACK", &[])
+        {
+            self.broken = Some(format!("failed scoped populate rollback: {err}"));
+        }
+        res
+    }
+
     /// Runs one statement and says how many rows it changed.
     fn run(&self, sql: &str, params: &[SqliteValue]) -> Result<usize, StoreError> {
         let db = self.db.as_async();
@@ -380,6 +501,16 @@ impl Store {
         Ok(rows)
     }
 
+    /// Execute a multi-statement SQL batch in one call (used by tests).
+    #[cfg(test)]
+    pub(crate) fn exec_batch(&self, sql: &str) -> Result<(), StoreError> {
+        if let Some(why) = &self.broken {
+            return Err(StoreError::Unusable(why.clone()));
+        }
+        block_on(self.db.as_async().execute_batch(sql))?;
+        Ok(())
+    }
+
     /// The rows of one query.
     pub fn query(&self, sql: &str) -> Result<Vec<Row>, StoreError> {
         if let Some(why) = &self.broken {
@@ -387,6 +518,50 @@ impl Store {
         }
         let rows = block_on(self.db.as_async().query(sql))?;
         Ok(rows.iter().map(|row| row.values().to_vec()).collect())
+    }
+
+    /// Stream rows of a parameterized trusted query without buffering hidden rows.
+    pub(crate) fn stream(
+        &self,
+        sql: &str,
+        params: &[SqliteValue],
+        mut take: impl FnMut(&[SqliteValue]) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        if let Some(why) = &self.broken {
+            return Err(StoreError::Unusable(why.clone()));
+        }
+        let db = self.db.as_async();
+        let mut failure: Option<StoreError> = None;
+        let ended = block_on(async {
+            let statement = db.prepare(sql).await?;
+            statement
+                .query_with_params_for_each(params, |row| match take(row.values()) {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        failure = Some(err);
+                        Err(FrankenError::Abort)
+                    }
+                })
+                .await
+        });
+        if let Some(err) = failure {
+            return Err(err);
+        }
+        ended.map_err(StoreError::from)
+    }
+
+    /// Collect rows of a parameterized trusted query.
+    pub(crate) fn query_params(
+        &self,
+        sql: &str,
+        params: &[SqliteValue],
+    ) -> Result<Vec<Row>, StoreError> {
+        let mut rows = Vec::new();
+        self.stream(sql, params, |row| {
+            rows.push(row.to_vec());
+            Ok(())
+        })?;
+        Ok(rows)
     }
 
     /// Hands each row of `sql` to `take` until there is none left or `take` answers `false`, and
@@ -400,11 +575,24 @@ impl Store {
         time: Duration,
         take: impl FnMut(Row) -> bool,
     ) -> Result<Vec<String>, StoreError> {
+        self.select_params(sql, &[], time, take)
+    }
+
+    /// Parameterized variant of [`Self::select`], binding `params` without string interpolation.
+    pub fn select_params(
+        &mut self,
+        sql: &str,
+        params: &[SqliteValue],
+        time: Duration,
+        take: impl FnMut(Row) -> bool,
+    ) -> Result<Vec<String>, StoreError> {
         let name = "query_only";
         self.run("PRAGMA query_only = ON", &[])?;
         let held = self.query("PRAGMA query_only");
         let result = held.and_then(|rows| match rows.as_slice() {
-            [row] if row.as_slice() == [SqliteValue::Integer(1)] => self.timed(sql, time, take),
+            [row] if row.as_slice() == [SqliteValue::Integer(1)] => {
+                self.timed(sql, params, time, take)
+            }
             other => {
                 let got = format!("{other:?}");
                 Err(StoreError::Setting { name, got })
@@ -419,6 +607,7 @@ impl Store {
     fn timed(
         &self,
         sql: &str,
+        params: &[SqliteValue],
         time: Duration,
         mut take: impl FnMut(Row) -> bool,
     ) -> Result<Vec<String>, StoreError> {
@@ -440,7 +629,7 @@ impl Store {
             let mut full = false;
             let ended = block_on(async {
                 let statement = db.prepare(sql).await?;
-                let rows = statement.query_with_params_for_each(&[], |row| {
+                let rows = statement.query_with_params_for_each(params, |row| {
                     full = !take(row.values().to_vec());
                     if full {
                         Err(FrankenError::Abort)
@@ -454,7 +643,7 @@ impl Store {
             drop(done);
             match ended {
                 Ok((columns, Ok(()))) => Ok(columns),
-                Ok((columns, Err(_))) if full => Ok(columns),
+                Ok((columns, Err(FrankenError::Abort))) if full => Ok(columns),
                 Ok((_, Err(error))) | Err(error) => Err(StoreError::from(error)),
             }
         })
@@ -488,6 +677,10 @@ impl Store {
 /// The statement that records the prefix, last in every batch.
 pub const RECORD: &str = "INSERT OR REPLACE INTO witness_meta \
      (singleton, applied_seq, chain_hash, schema_version) VALUES (1, ?1, ?2, ?3)";
+
+/// The statement that records the visible position in a scoped copy.
+const RECORD_SCOPED: &str = "INSERT OR REPLACE INTO witness_meta \
+     (singleton, applied_seq, schema_version) VALUES (1, ?1, ?2)";
 
 /// Type, length and bytes of a value, so that no two rows have the same encoding.
 fn encode(value: &SqliteValue, hash: &mut Sha256) {
@@ -643,5 +836,44 @@ mod tests {
             )
             .unwrap();
         assert_ne!(store.digest().unwrap(), before);
+    }
+
+    #[test]
+    fn negative_seq_forged_genesis_and_max_seq_wrap_are_refused() {
+        let mut store = Store::new(&FIXTURE).unwrap();
+
+        // A forged non-genesis chain hash at seq 0 MUST fail `cut()`.
+        store
+            .run("UPDATE witness_meta SET chain_hash = 'sha256:forged'", &[])
+            .unwrap();
+        assert_eq!(store.cut().unwrap_err().kind(), "unusable");
+
+        // A negative sequence number in witness_meta MUST fail `cut()`.
+        store
+            .run("UPDATE witness_meta SET applied_seq = -1", &[])
+            .unwrap();
+        assert_eq!(store.cut().unwrap_err().kind(), "unusable");
+
+        // A record at i64::MAX cannot be followed by a wrapping step.
+        let at_max = Cut {
+            seq: i64::MAX,
+            chain: "sha256:max".to_owned(),
+        };
+        store.record(&at_max).unwrap();
+        assert_eq!(store.cut().unwrap(), at_max);
+        let wrapped = Step {
+            cut: Cut {
+                seq: i64::MIN,
+                chain: "sha256:wrap".to_owned(),
+            },
+            changes: Vec::new(),
+        };
+        assert_eq!(
+            store
+                .apply(&at_max, &[wrapped], nothing)
+                .unwrap_err()
+                .kind(),
+            "gap"
+        );
     }
 }

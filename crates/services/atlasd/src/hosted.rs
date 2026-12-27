@@ -4,14 +4,18 @@
 //! copy answers for every earlier prefix too. `hosted_plane::atlas` reads the same log without SQL,
 //! and the tests compare the two after every record.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use fsqlite::SqliteValue;
 use hosted_plane::approvals::{receipt_of_request, receipt_of_vote};
-use hosted_plane::atlas::{OpLifecycle, workspace_path};
-use hosted_plane::json::JsonValue;
+use hosted_plane::atlas::{HOSTED_SCHEMA_VER, OpLifecycle, is_authority_kind, workspace_path};
+use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::witness::{GENESIS_HASH, WitnessKind, WitnessRecord};
 
 use crate::project::ProjectError;
-use crate::store::{Change, Cut, Schema, Step};
+use crate::store::{Change, Cut, Row, Schema, Step, Store, StoreError};
+
+pub const ARCHIVE_IMPORTER_PRINCIPAL: &str = "system/archive-importer";
 
 pub const SCHEMA: Schema = Schema {
     sql: include_str!("hosted.sql"),
@@ -22,11 +26,71 @@ pub const SCHEMA: Schema = Schema {
         ("sessions", "session_id, valid_from_seq"),
         ("leases", "path, valid_from_seq"),
         ("mail", "message_id, valid_from_seq"),
+        ("mail_admissions", "op_id"),
         ("depot_roots", "domain, root_name, valid_from_seq"),
         ("operations", "op_id, valid_from_seq"),
     ],
     genesis: GENESIS_HASH,
 };
+
+pub const SCOPED_SCHEMA: Schema = Schema {
+    sql: include_str!("hosted_scoped.sql"),
+    version: 1,
+    tables: &[
+        ("witness_meta", "singleton"),
+        ("events", "seq"),
+        ("sessions", "session_id, valid_from_seq"),
+        ("leases", "path, valid_from_seq"),
+        ("mail", "message_id, valid_from_seq"),
+        ("mail_admissions", "op_id"),
+        ("depot_roots", "domain, root_name, valid_from_seq"),
+        ("operations", "op_id, valid_from_seq"),
+    ],
+    genesis: GENESIS_HASH,
+};
+
+/// Caller visibility scope for `atlasd query --as PRINCIPAL [--session ID]` (`FOS-INV-32`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scope {
+    pub principal: String,
+    pub session: Option<String>,
+}
+
+impl Scope {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("principal", JsonValue::str_val(&self.principal)),
+            (
+                "session",
+                self.session
+                    .as_deref()
+                    .map_or(JsonValue::Null, JsonValue::str_val),
+            ),
+        ])
+    }
+}
+
+/// Failure while assembling a fresh scoped copy from a verified full copy.
+#[derive(Debug)]
+pub enum AssembleError {
+    NoSuchCut {
+        wanted: usize,
+        held: usize,
+    },
+    AtBeforeAnchor {
+        at: usize,
+        min_pos: usize,
+    },
+    /// The requested `--min-anchor` points to a raw Witness record hidden from this scope.
+    AnchorHidden,
+    Store(StoreError),
+}
+
+impl From<StoreError> for AssembleError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
 
 // In every statement `?1` is the record's sequence number.
 
@@ -66,28 +130,82 @@ const CONTESTED_LEASE: &str = "INSERT INTO leases \
      SELECT path, lease_id, holder, fence_token, reason, expires_at_ms, conflicts + 1, ?1, NULL \
      FROM leases WHERE path = ?2 AND valid_to_seq = ?1";
 
-/// The sender's own key says whether this is the same message again.
-const END_MAIL: &str = "UPDATE mail SET valid_to_seq = ?1 \
-     WHERE sender = ?2 AND idempotency_key = ?3 AND valid_to_seq IS NULL";
-const MAIL_AGAIN: &str = "INSERT INTO mail \
-     (message_id, sender, recipient, idempotency_key, subject, body_digest, deliveries, acked, \
-      valid_from_seq, valid_to_seq) \
-     SELECT message_id, sender, recipient, idempotency_key, subject, body_digest, \
-            deliveries + 1, acked, ?1, NULL \
-     FROM mail WHERE sender = ?2 AND idempotency_key = ?3 AND valid_to_seq = ?1";
-const MAIL: &str = "INSERT INTO mail \
-     (message_id, sender, recipient, idempotency_key, subject, body_digest, deliveries, acked, \
-      valid_from_seq, valid_to_seq) \
-     SELECT ?4, ?2, ?5, ?3, ?6, ?7, 1, 0, ?1, NULL \
-     WHERE NOT EXISTS (SELECT 1 FROM mail \
-                       WHERE sender = ?2 AND idempotency_key = ?3 AND valid_to_seq IS NULL)";
+/// Mail admission, allocation, delivery, receipt, and acknowledgement rules mirror
+/// `hosted_plane::atlas::HostedAtlas` so SQL and in-memory projections admit the exact same logs.
+const MAIL_ADMIT: &str = "INSERT INTO mail_admissions \
+     (op_id, principal, has_session, sender_session, idempotency_key, recipient, content_digest, \
+      message_id) \
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL \
+     WHERE NOT EXISTS (SELECT 1 FROM operations WHERE op_id = ?1) \
+       AND (?3 = 0 OR EXISTS ( \
+           SELECT 1 FROM sessions \
+           WHERE session_id = ?4 AND principal = ?2 AND valid_to_seq IS NULL \
+       ))";
+const MAIL_ALLOCATE: &str = "UPDATE mail_admissions \
+     SET message_id = ?4 \
+     WHERE op_id = ?1 AND principal = ?2 AND recipient = ?3 AND idempotency_key = ?5 \
+       AND message_id IS NULL";
+const MAIL_DELIVER_ADMITTED: &str = "INSERT INTO mail \
+     (message_id, event_seq, sender, recipient, idempotency_key, subject, body_digest, \
+      deliveries, acked, imported, valid_from_seq, valid_to_seq) \
+     SELECT ?2, \
+            COALESCE((SELECT MAX(event_seq) FROM mail WHERE recipient = ?4), 0) + 1, \
+            ?3, ?4, ?5, ?6, ?7, 1, 0, NULL, ?1, NULL \
+     WHERE NOT EXISTS (SELECT 1 FROM mail WHERE message_id = ?2) \
+       AND EXISTS ( \
+           SELECT 1 FROM mail_admissions \
+           WHERE op_id = ?8 AND principal = ?3 AND recipient = ?4 AND idempotency_key = ?5 \
+             AND message_id = ?2 AND (content_digest IS NULL OR content_digest = ?9) \
+       )";
+const MAIL_DELIVER_IMPORT: &str = "INSERT INTO mail \
+     (message_id, event_seq, sender, recipient, idempotency_key, subject, body_digest, \
+      deliveries, acked, imported, valid_from_seq, valid_to_seq) \
+     SELECT ?2, NULL, ?3, ?4, ?5, ?6, ?7, 1, 0, ?9, ?1, NULL \
+     WHERE NOT EXISTS (SELECT 1 FROM mail WHERE message_id = ?2) \
+       AND NOT EXISTS (SELECT 1 FROM mail_admissions WHERE op_id = ?8)";
+const CHECK_MAIL_COMMIT: &str = "UPDATE mail_admissions \
+     SET message_id = message_id \
+     WHERE message_id = ?1 AND op_id = ?2 AND principal = ?3 \
+       AND EXISTS ( \
+           SELECT 1 FROM mail \
+           WHERE message_id = ?1 AND sender = ?3 AND recipient = ?4 \
+             AND idempotency_key = ?5 AND body_digest = ?6 AND valid_to_seq IS NULL \
+       ) \
+       AND EXISTS ( \
+           SELECT 1 FROM operations \
+           WHERE op_id = ?2 AND principal = ?3 AND state = ?7 AND valid_to_seq IS NULL \
+       )";
+const CHECK_MAIL_REPLAY: &str = "UPDATE mail_admissions \
+     SET message_id = message_id \
+     WHERE message_id = ?1 AND op_id <> ?2 AND principal = ?3 \
+       AND EXISTS ( \
+           SELECT 1 FROM mail \
+           WHERE message_id = ?1 AND sender = ?3 AND recipient = ?4 \
+             AND idempotency_key = ?5 AND body_digest = ?6 AND acked = 1 AND valid_to_seq IS NULL \
+       ) \
+       AND EXISTS ( \
+           SELECT 1 FROM operations \
+           WHERE op_id = mail_admissions.op_id AND principal = ?3 \
+             AND state = ?7 AND valid_to_seq IS NULL \
+       )";
+const CHECK_MAIL_ACK: &str = "UPDATE mail_admissions \
+     SET message_id = message_id \
+     WHERE message_id = ?1 AND principal = ?2 \
+       AND EXISTS ( \
+           SELECT 1 FROM operations \
+           WHERE op_id = mail_admissions.op_id AND principal = ?2 \
+             AND state = ?4 AND valid_to_seq IS NULL \
+       ) \
+       AND (mail_admissions.op_id = ?3 \
+            OR NOT EXISTS (SELECT 1 FROM operations WHERE op_id = ?3)) \
+       AND EXISTS (SELECT 1 FROM mail WHERE message_id = ?1 AND valid_to_seq IS NULL)";
 const END_UNREAD_MAIL: &str = "UPDATE mail SET valid_to_seq = ?1 \
      WHERE message_id = ?2 AND acked = 0 AND valid_to_seq IS NULL";
 const READ_MAIL: &str = "INSERT INTO mail \
-     (message_id, sender, recipient, idempotency_key, subject, body_digest, deliveries, acked, \
-      valid_from_seq, valid_to_seq) \
-     SELECT message_id, sender, recipient, idempotency_key, subject, body_digest, \
-            deliveries, 1, ?1, NULL \
+     (message_id, event_seq, sender, recipient, idempotency_key, subject, body_digest, \
+      deliveries, acked, imported, valid_from_seq, valid_to_seq) \
+     SELECT message_id, event_seq, sender, recipient, idempotency_key, subject, body_digest, \
+            deliveries, 1, imported, ?1, NULL \
      FROM mail WHERE message_id = ?2 AND valid_to_seq = ?1";
 
 const END_ROOT: &str = "UPDATE depot_roots SET valid_to_seq = ?1 \
@@ -130,6 +248,21 @@ const COMMIT_ALONE: &str = "INSERT INTO operations \
      SELECT ?2, ?3, ?4, ?5, ?1, ?1, 1, ?6, ?1, NULL \
      WHERE NOT EXISTS (SELECT 1 FROM operations WHERE op_id = ?2 AND valid_to_seq = ?1)";
 
+const INSERT_IMPORTED_TRANSCRIPT_FIRST: &str = "INSERT INTO imported_transcripts \
+     (record_id, program, session_id, first_time, last_time, line_counts, \
+      bytes, file_digest, posture, previous, valid_from_seq, valid_to_seq) \
+     SELECT ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?1, NULL \
+     WHERE NOT EXISTS ( \
+         SELECT 1 FROM imported_transcripts WHERE program = ?3 AND session_id = ?4 \
+     )";
+const END_IMPORTED_TRANSCRIPT: &str = "UPDATE imported_transcripts SET valid_to_seq = ?1 \
+     WHERE program = ?2 AND session_id = ?3 AND valid_to_seq IS NULL \
+       AND record_id = ?4 AND bytes = ?5 AND file_digest = ?6 AND ?7 > bytes";
+const INSERT_IMPORTED_TRANSCRIPT_NEXT: &str = "INSERT INTO imported_transcripts \
+     (record_id, program, session_id, first_time, last_time, line_counts, \
+      bytes, file_digest, posture, previous, valid_from_seq, valid_to_seq) \
+     VALUES (?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?1, NULL)";
+
 /// Projects the records that follow `from`.
 pub fn project(from: &Cut, records: &[WitnessRecord]) -> Result<Vec<Step>, ProjectError> {
     let mut steps: Vec<Step> = Vec::with_capacity(records.len());
@@ -147,9 +280,22 @@ struct Fields<'a> {
 }
 
 impl Fields<'_> {
+    fn text_str(&self, name: &'static str) -> Result<&str, ProjectError> {
+        self.payload
+            .get(name)
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| self.lacks(name))
+    }
+
     fn text(&self, name: &'static str) -> Result<SqliteValue, ProjectError> {
-        let value = self.payload.get(name).and_then(JsonValue::as_str);
-        value.map(Into::into).ok_or(self.lacks(name))
+        self.text_str(name).map(Into::into)
+    }
+
+    fn optional_str(&self, name: &'static str) -> Result<Option<&str>, ProjectError> {
+        match self.payload.get(name) {
+            None => Ok(None),
+            Some(value) => value.as_str().map(Some).ok_or_else(|| self.lacks(name)),
+        }
     }
 
     fn number(&self, name: &'static str) -> Result<SqliteValue, ProjectError> {
@@ -185,6 +331,387 @@ fn change(sql: &'static str, params: Vec<SqliteValue>) -> Change {
     Change { sql, params, one }
 }
 
+fn require_one(sql: &'static str, params: Vec<SqliteValue>) -> Change {
+    Change {
+        sql,
+        params,
+        one: true,
+    }
+}
+
+fn parse_rfc3339_utc_micros(text: &str) -> Option<u64> {
+    let numbers = |text: &str, by: char| -> Option<[i64; 3]> {
+        let parts = text.split(by).map(|part| part.parse().ok());
+        parts.collect::<Option<Vec<i64>>>()?.try_into().ok()
+    };
+    let (date, time) = text.split_once('T')?;
+    let time = time.strip_suffix('Z').or(time.strip_suffix("+00:00"))?;
+    let (clock, part) = time.split_once('.').unwrap_or((time, "0"));
+    let [year, month, day] = numbers(date, '-')?;
+    let [hour, minute, second] = numbers(clock, ':')?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    let in_range = (1970..10_000).contains(&year)
+        && (1..=max_day).contains(&day)
+        && (0..24).contains(&hour)
+        && (0..60).contains(&minute)
+        && (0..=60).contains(&second);
+    if !in_range || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (year, month) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day;
+    let seconds = ((days - 719_469) * 24 + hour) * 3600 + minute * 60 + second;
+    let part = part.bytes().chain(std::iter::repeat(b'0')).take(6);
+    let part = part.fold(0_i64, |sum, digit| sum * 10 + i64::from(digit - b'0'));
+    u64::try_from(seconds.checked_mul(1_000_000)?.checked_add(part)?).ok()
+}
+
+fn is_valid_blake3_digest(s: &str) -> bool {
+    s.strip_prefix("blake3:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+fn is_valid_transcript_session_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 160
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'\\'))
+}
+
+fn is_valid_line_type(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 48
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn imported_transcript_record_id(
+    program: &str,
+    session_id: &str,
+    bytes: u64,
+    file_digest: &str,
+) -> String {
+    let framed = format!(
+        "FOS-IMP-TRANSCRIPT-V1\0{}\0{program}\0{}\0{session_id}\0{bytes}\0{file_digest}",
+        program.len(),
+        session_id.len(),
+    );
+    let hex = blake3::hash(framed.as_bytes()).to_hex();
+    format!("imp_tr_{}", &hex.as_str()[..32])
+}
+
+/// Validate a `transcript.import` `SessionEvent` identically to
+/// `hosted_plane::atlas::HostedAtlas::import_transcript` and emit its SQL updates.
+fn project_transcript_import(
+    seq: i64,
+    record: &WitnessRecord,
+) -> Result<Vec<Change>, ProjectError> {
+    let bad = |name: &'static str| ProjectError::Field { seq, name };
+    if record.principal != ARCHIVE_IMPORTER_PRINCIPAL {
+        return Err(bad("principal"));
+    }
+    let Some(obj) = record.payload.as_object() else {
+        return Err(bad("transcript.import"));
+    };
+    // Exact 11-key allowlist prevents prompt/answer/tool/folder text fields from sneaking in.
+    if obj.len() != 11 {
+        return Err(bad("transcript.import"));
+    }
+    let req = |key: &'static str| {
+        record
+            .payload
+            .get(key)
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| bad(key))
+    };
+    if req("event")? != "transcript.import" {
+        return Err(bad("event"));
+    }
+    let posture = req("posture")?;
+    if posture != "OBSERVE_ONLY" {
+        return Err(bad("posture"));
+    }
+    let program = req("program")?;
+    if !matches!(program, "claude-code" | "codex") {
+        return Err(bad("program"));
+    }
+    let session_id = req("session_id")?;
+    if !is_valid_transcript_session_id(session_id) {
+        return Err(bad("session_id"));
+    }
+    let bytes = record
+        .payload
+        .get("bytes")
+        .and_then(JsonValue::as_i64)
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| bad("bytes"))?;
+    let file_digest = req("file_digest")?;
+    if !is_valid_blake3_digest(file_digest) {
+        return Err(bad("file_digest"));
+    }
+    let record_id = req("record_id")?;
+    let expected_id = imported_transcript_record_id(program, session_id, bytes as u64, file_digest);
+    if record_id != expected_id || record.op_id != format!("op-{record_id}") {
+        return Err(bad("record_id"));
+    }
+    let parse_opt_time = |key: &'static str| -> Result<Option<(u64, &str)>, ProjectError> {
+        match record.payload.get(key) {
+            Some(JsonValue::Null) => Ok(None),
+            Some(JsonValue::Str(s)) => {
+                let us = parse_rfc3339_utc_micros(s).ok_or_else(|| bad(key))?;
+                Ok(Some((us, s.as_str())))
+            }
+            _ => Err(bad(key)),
+        }
+    };
+    let first = parse_opt_time("first_time")?;
+    let last = parse_opt_time("last_time")?;
+    if let (Some((f_us, _)), Some((l_us, _))) = (first, last)
+        && f_us > l_us
+    {
+        return Err(bad("first_time"));
+    }
+    let Some(counts_obj) = record
+        .payload
+        .get("line_counts")
+        .and_then(JsonValue::as_object)
+        .filter(|m| !m.is_empty())
+    else {
+        return Err(bad("line_counts"));
+    };
+    let mut canonical_counts = Vec::with_capacity(counts_obj.len());
+    for (kind, count_val) in counts_obj {
+        if !is_valid_line_type(kind) {
+            return Err(bad("line_counts"));
+        }
+        let count = count_val
+            .as_i64()
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| bad("line_counts"))?;
+        canonical_counts.push((kind.as_str(), JsonValue::Int(count)));
+    }
+    let line_counts_json = JsonValue::obj(canonical_counts).to_canonical_string();
+
+    let previous = match record.payload.get("previous") {
+        Some(JsonValue::Null) => None,
+        Some(prev_val) => {
+            let Some(pobj) = prev_val.as_object() else {
+                return Err(bad("previous"));
+            };
+            if pobj.len() != 3 {
+                return Err(bad("previous"));
+            }
+            let prev_id = prev_val
+                .get("record_id")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| bad("previous"))?;
+            let prev_bytes = prev_val
+                .get("bytes")
+                .and_then(JsonValue::as_i64)
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| bad("previous"))?;
+            let prev_digest = prev_val
+                .get("file_digest")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| bad("previous"))?;
+            if !is_valid_blake3_digest(prev_digest) {
+                return Err(bad("previous"));
+            }
+            let prev_json = JsonValue::obj(vec![
+                ("record_id", JsonValue::str_val(prev_id)),
+                ("bytes", JsonValue::Int(prev_bytes)),
+                ("file_digest", JsonValue::str_val(prev_digest)),
+            ])
+            .to_canonical_string();
+            Some((prev_id, prev_bytes, prev_digest, prev_json))
+        }
+        None => return Err(bad("previous")),
+    };
+
+    let at = SqliteValue::Integer(seq);
+    let first_val = first.map_or(SqliteValue::Null, |(_, s)| SqliteValue::from(s));
+    let last_val = last.map_or(SqliteValue::Null, |(_, s)| SqliteValue::from(s));
+    match previous {
+        None => Ok(vec![require_one(
+            INSERT_IMPORTED_TRANSCRIPT_FIRST,
+            vec![
+                at,
+                record_id.into(),
+                program.into(),
+                session_id.into(),
+                first_val,
+                last_val,
+                line_counts_json.as_str().into(),
+                SqliteValue::Integer(bytes),
+                file_digest.into(),
+                posture.into(),
+            ],
+        )]),
+        Some((prev_id, prev_bytes, prev_digest, prev_json)) => Ok(vec![
+            require_one(
+                END_IMPORTED_TRANSCRIPT,
+                vec![
+                    at.clone(),
+                    program.into(),
+                    session_id.into(),
+                    prev_id.into(),
+                    SqliteValue::Integer(prev_bytes),
+                    prev_digest.into(),
+                    SqliteValue::Integer(bytes),
+                ],
+            ),
+            require_one(
+                INSERT_IMPORTED_TRANSCRIPT_NEXT,
+                vec![
+                    at,
+                    record_id.into(),
+                    program.into(),
+                    session_id.into(),
+                    first_val,
+                    last_val,
+                    line_counts_json.as_str().into(),
+                    SqliteValue::Integer(bytes),
+                    file_digest.into(),
+                    posture.into(),
+                    prev_json.as_str().into(),
+                ],
+            ),
+        ]),
+    }
+}
+
+fn parse_imported_origin(seq: i64, value: &JsonValue) -> Result<JsonValue, ProjectError> {
+    let invalid = || ProjectError::Field {
+        seq,
+        name: "imported",
+    };
+    let Some(obj) = value.as_object() else {
+        return Err(invalid());
+    };
+    if obj.len() != 12 {
+        return Err(invalid());
+    }
+    let req_str = |key: &str| {
+        value
+            .get(key)
+            .and_then(JsonValue::as_str)
+            .ok_or_else(invalid)
+    };
+    let opt_str = |key: &str| match value.get(key) {
+        Some(JsonValue::Null) => Ok(JsonValue::Null),
+        Some(JsonValue::Str(s)) => Ok(JsonValue::str_val(s)),
+        _ => Err(invalid()),
+    };
+    let archive_message_id = value
+        .get("archive_message_id")
+        .and_then(JsonValue::as_i64)
+        .filter(|&n| n >= 0)
+        .ok_or_else(invalid)?;
+    let created = req_str("created")?;
+    if parse_rfc3339_utc_micros(created).is_none() {
+        return Err(invalid());
+    }
+    let ack_required = value
+        .get("ack_required")
+        .and_then(JsonValue::as_bool)
+        .ok_or_else(invalid)?;
+    Ok(JsonValue::obj(vec![
+        ("archive_kind", JsonValue::str_val(req_str("archive_kind")?)),
+        ("project_slug", JsonValue::str_val(req_str("project_slug")?)),
+        ("archive_message_id", JsonValue::Int(archive_message_id)),
+        ("created", JsonValue::str_val(created)),
+        ("path", JsonValue::str_val(req_str("path")?)),
+        ("file_digest", JsonValue::str_val(req_str("file_digest")?)),
+        (
+            "claimed_sender",
+            JsonValue::str_val(req_str("claimed_sender")?),
+        ),
+        (
+            "recipient_kind",
+            JsonValue::str_val(req_str("recipient_kind")?),
+        ),
+        ("thread_id", opt_str("thread_id")?),
+        ("topic", opt_str("topic")?),
+        ("importance", JsonValue::str_val(req_str("importance")?)),
+        ("ack_required", JsonValue::Bool(ack_required)),
+    ]))
+}
+
+fn mail_content_digest(subject: &str, body_digest: &str) -> String {
+    let fields = JsonValue::Array(vec![
+        JsonValue::str_val(subject),
+        JsonValue::str_val(body_digest),
+    ]);
+    format!(
+        "blake3:{}",
+        blake3::hash(fields.to_canonical_string().as_bytes()).to_hex()
+    )
+}
+
+fn check_mail_receipt_change(
+    seq: i64,
+    record: &WitnessRecord,
+    replay: bool,
+) -> Result<Change, ProjectError> {
+    let receipt = record.payload.get("receipt").ok_or(ProjectError::Field {
+        seq,
+        name: "receipt",
+    })?;
+    let field = |name: &'static str| {
+        receipt
+            .get(name)
+            .and_then(JsonValue::as_str)
+            .ok_or(ProjectError::Field { seq, name })
+    };
+    let message_id = field("message_id")?;
+    let sender = field("sender")?;
+    let recipient = field("recipient")?;
+    let idempotency_key = field("idempotency_key")?;
+    let body_digest = field("body_digest")?;
+    if sender != record.principal
+        || receipt.get("delivered_count").and_then(JsonValue::as_u64) != Some(1)
+        || receipt.get("replayed").and_then(JsonValue::as_bool) != Some(replay)
+    {
+        return Err(ProjectError::Field {
+            seq,
+            name: "receipt",
+        });
+    }
+    let (sql, state) = if replay {
+        (CHECK_MAIL_REPLAY, OpLifecycle::Committed.as_str())
+    } else {
+        (CHECK_MAIL_COMMIT, OpLifecycle::IntentOnly.as_str())
+    };
+    Ok(require_one(
+        sql,
+        vec![
+            message_id.into(),
+            record.op_id.as_str().into(),
+            record.principal.as_str().into(),
+            recipient.into(),
+            idempotency_key.into(),
+            body_digest.into(),
+            state.into(),
+        ],
+    ))
+}
+
 /// The request that an operation with a name of its own belongs to: its name, principal and
 /// method.
 fn request_of(record: &WitnessRecord) -> Option<[SqliteValue; 3]> {
@@ -216,7 +743,15 @@ fn text_of(value: Option<JsonValue>) -> SqliteValue {
 }
 
 fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
-    let seq = last.seq + 1;
+    let Some(seq) = last.seq.checked_add(1) else {
+        return Err(ProjectError::SequenceOverflow { last: last.seq });
+    };
+    if seq <= 0 {
+        return Err(ProjectError::OutOfOrder {
+            wanted: 1,
+            got: Some(last.seq),
+        });
+    }
     let got = i64::try_from(record.seq).ok();
     if got != Some(seq) {
         return Err(ProjectError::OutOfOrder { wanted: seq, got });
@@ -224,7 +759,31 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
     if record.prev_hash != last.chain {
         return Err(ProjectError::Unchained { seq });
     }
+    // Verify record_hash matches the canonical record even when `hosted::project`
+    // is invoked directly without `HostedWitness::verify_and_read_all`.
+    if WitnessRecord::from_json(&record.to_json()).is_err() {
+        return Err(ProjectError::Unchained { seq });
+    }
     let payload = &record.payload;
+    if is_authority_kind(record.kind)
+        && let Some(ver) = payload.get("schema_ver")
+    {
+        match ver.as_i64() {
+            Some(v) if v == HOSTED_SCHEMA_VER => {}
+            Some(v) => {
+                return Err(ProjectError::Unknown {
+                    seq,
+                    kind: format!("schema_ver:{v}"),
+                });
+            }
+            None => {
+                return Err(ProjectError::Field {
+                    seq,
+                    name: "schema_ver",
+                });
+            }
+        }
+    }
     let fields = Fields { seq, payload };
     let (at, null) = (SqliteValue::Integer(seq), SqliteValue::Null);
     let principal: SqliteValue = record.principal.as_str().into();
@@ -243,6 +802,41 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
             record.record_hash.as_str().into(),
         ],
     )];
+    if record.kind == WitnessKind::OpIntent && optional("method") == Some("mail.send") {
+        let key = fields.text_str("idempotency_key")?;
+        let recipient = fields.text_str("recipient")?;
+        if key.is_empty() {
+            return Err(fields.lacks("idempotency_key"));
+        }
+        if recipient.is_empty() {
+            return Err(fields.lacks("recipient"));
+        }
+        let session = fields.optional_str("sender_session")?;
+        let content_digest = fields.optional_str("mail_content_digest")?;
+        if session.is_some() && content_digest.is_none() {
+            return Err(fields.lacks("mail_content_digest"));
+        }
+        let (has_session, session_val) = match session {
+            Some(sid) => (SqliteValue::Integer(1), SqliteValue::from(sid)),
+            None => (SqliteValue::Integer(0), SqliteValue::from("")),
+        };
+        let digest_val = content_digest.map_or(SqliteValue::Null, SqliteValue::from);
+        changes.push(require_one(
+            MAIL_ADMIT,
+            vec![
+                op_id.clone(),
+                principal.clone(),
+                has_session,
+                session_val,
+                key.into(),
+                recipient.into(),
+                digest_val,
+            ],
+        ));
+    }
+    if record.kind == WitnessKind::OpCommit && optional("method") == Some("mail.send") {
+        changes.push(check_mail_receipt_change(seq, record, false)?);
+    }
     if matches!(record.kind, WitnessKind::OpIntent | WitnessKind::OpCommit)
         && let Some([op_id, principal, method]) = request_of(record)
     {
@@ -299,24 +893,129 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
                 }
             }
             Some("request.done") => {
-                let this = vec![at, op_id, principal, fields.text("method")?];
+                let method = fields.text_str("method")?;
+                if method == "mail.send" {
+                    changes.push(check_mail_receipt_change(seq, record, true)?);
+                }
+                let this = vec![at, op_id, principal, method.into()];
                 changes.extend(end(ANSWER, this, payload.get("receipt").cloned()));
             }
-            _ => {}
-        },
-        WitnessKind::MailIntent => {}
-        WitnessKind::MailDeliver => {
-            let key = vec![at, principal, fields.text("idempotency_key")?];
-            let mut row = key.clone();
-            for name in ["message_id", "recipient", "subject", "body_digest"] {
-                row.push(fields.text(name)?);
+            Some("transcript.import") => {
+                changes.extend(project_transcript_import(seq, record)?);
             }
-            changes.push(change(END_MAIL, key.clone()));
-            changes.push(change(MAIL_AGAIN, key));
-            changes.push(change(MAIL, row));
+            Some(
+                "session.end"
+                | "approval.spend"
+                | "approval.return"
+                | "crash.vault_opened"
+                | "crash.vault_closed"
+                | "log.cut"
+                | "log.gap"
+                | "workspace.epoch.advance"
+                | "workspace.idem.compact"
+                | "edit.refused"
+                | "workspace.serve.ready"
+                | "workspace.serve.stopped"
+                | "vault.resealed"
+                | "situation.read",
+            ) => {}
+            Some(unknown) => {
+                return Err(ProjectError::Unknown {
+                    seq,
+                    kind: format!("session_event:{unknown}"),
+                });
+            }
+            None => {
+                return Err(fields.lacks("event"));
+            }
+        },
+        WitnessKind::MailIntent => {
+            let message_id = fields.text_str("message_id")?;
+            let valid_id = message_id
+                .strip_prefix("msg_")
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|n| n > 0 && message_id == format!("msg_{n}"));
+            if !valid_id {
+                return Err(fields.lacks("message_id"));
+            }
+            let recipient = fields.text("recipient")?;
+            let key = fields.text("idempotency_key")?;
+            changes.push(require_one(
+                MAIL_ALLOCATE,
+                vec![op_id, principal, recipient, message_id.into(), key],
+            ));
+        }
+        WitnessKind::MailDeliver => {
+            let message_id = fields.text_str("message_id")?;
+            let recipient = fields.text_str("recipient")?;
+            if recipient.is_empty() {
+                return Err(fields.lacks("recipient"));
+            }
+            let key = fields.text_str("idempotency_key")?;
+            let subject = fields.text_str("subject")?;
+            let body_digest = fields.text_str("body_digest")?;
+            let imported = payload
+                .get("imported")
+                .map(|v| parse_imported_origin(seq, v))
+                .transpose()?;
+            let has_origin = imported.is_some();
+            let is_import = message_id.strip_prefix("imp_mail_").is_some_and(|suffix| {
+                let valid = if has_origin {
+                    suffix.len() == 32 && record.principal == ARCHIVE_IMPORTER_PRINCIPAL
+                } else {
+                    suffix.len() == 16
+                };
+                valid && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            }) && key == message_id
+                && record.op_id == format!("op-{message_id}");
+            if is_import {
+                changes.push(require_one(
+                    MAIL_DELIVER_IMPORT,
+                    vec![
+                        at,
+                        message_id.into(),
+                        principal,
+                        recipient.into(),
+                        key.into(),
+                        subject.into(),
+                        body_digest.into(),
+                        op_id,
+                        text_of(imported),
+                    ],
+                ));
+            } else {
+                if has_origin {
+                    return Err(fields.lacks("imported"));
+                }
+                let digest = mail_content_digest(subject, body_digest);
+                changes.push(require_one(
+                    MAIL_DELIVER_ADMITTED,
+                    vec![
+                        at,
+                        message_id.into(),
+                        principal,
+                        recipient.into(),
+                        key.into(),
+                        subject.into(),
+                        body_digest.into(),
+                        op_id,
+                        digest.into(),
+                    ],
+                ));
+            }
         }
         WitnessKind::MailAck => {
-            let key = vec![at, fields.text("message_id")?];
+            let message_id = fields.text("message_id")?;
+            changes.push(require_one(
+                CHECK_MAIL_ACK,
+                vec![
+                    message_id.clone(),
+                    principal,
+                    op_id,
+                    OpLifecycle::Committed.as_str().into(),
+                ],
+            ));
+            let key = vec![at, message_id];
             changes.push(change(END_UNREAD_MAIL, key.clone()));
             changes.push(change(READ_MAIL, key));
         }
@@ -342,6 +1041,442 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
     let chain = record.record_hash.clone();
     let cut = Cut { seq, chain };
     Ok(Step { cut, changes })
+}
+
+const INSERT_SCOPED_EVENT: &str = "INSERT INTO events \
+     (seq, kind, principal, op_id, event, path, payload) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+const INSERT_SCOPED_SESSION: &str = "INSERT INTO sessions \
+     (session_id, principal, alias, zone_id, posture, valid_from_seq, valid_to_seq) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+const INSERT_SCOPED_LEASE: &str = "INSERT INTO leases \
+     (path, lease_id, holder, fence_token, reason, expires_at_ms, conflicts, \
+      valid_from_seq, valid_to_seq) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+const INSERT_SCOPED_MAIL: &str = "INSERT INTO mail \
+     (message_id, event_seq, sender, recipient, idempotency_key, subject, body_digest, \
+      deliveries, acked, imported, valid_from_seq, valid_to_seq) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
+const INSERT_SCOPED_ADMISSION: &str = "INSERT INTO mail_admissions \
+     (op_id, principal, has_session, sender_session, idempotency_key, recipient, \
+      content_digest, message_id) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+const INSERT_SCOPED_ROOT: &str = "INSERT INTO depot_roots \
+     (domain, root_name, digest, generation, owner, valid_from_seq, valid_to_seq) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+const INSERT_SCOPED_OPERATION: &str = "INSERT INTO operations \
+     (op_id, principal, method, state, intent_seq, commit_seq, executions, receipt, \
+      valid_from_seq, valid_to_seq) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
+
+fn col_str<'a>(val: &'a SqliteValue, name: &str) -> Result<&'a str, StoreError> {
+    match val {
+        SqliteValue::Text(s) => Ok(s),
+        other => Err(StoreError::Unusable(format!(
+            "expected text for `{name}`, got {other:?}"
+        ))),
+    }
+}
+
+fn col_i64(val: &SqliteValue, name: &str) -> Result<i64, StoreError> {
+    match val {
+        SqliteValue::Integer(n) => Ok(*n),
+        other => Err(StoreError::Unusable(format!(
+            "expected integer for `{name}`, got {other:?}"
+        ))),
+    }
+}
+
+fn json_str_field(raw: &str, field: &str) -> Option<String> {
+    parse_json(raw)
+        .ok()?
+        .get(field)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn remap_seq(
+    seq_to_pos: &HashMap<i64, i64>,
+    val: &SqliteValue,
+    label: &str,
+) -> Result<SqliteValue, StoreError> {
+    let raw = col_i64(val, label)?;
+    seq_to_pos
+        .get(&raw)
+        .copied()
+        .map(SqliteValue::Integer)
+        .ok_or_else(|| {
+            StoreError::Unusable(format!(
+                "visible {label} references hidden record seq {raw}"
+            ))
+        })
+}
+
+fn remap_opt_seq(
+    seq_to_pos: &HashMap<i64, i64>,
+    val: &SqliteValue,
+    label: &str,
+) -> Result<SqliteValue, StoreError> {
+    match val {
+        SqliteValue::Null => Ok(SqliteValue::Null),
+        other => remap_seq(seq_to_pos, other, label),
+    }
+}
+
+fn remap_end_seq(
+    seq_to_pos: &HashMap<i64, i64>,
+    val: &SqliteValue,
+    cut_raw_seq: i64,
+    label: &str,
+) -> Result<SqliteValue, StoreError> {
+    match val {
+        SqliteValue::Null => Ok(SqliteValue::Null),
+        SqliteValue::Integer(raw) if *raw > cut_raw_seq => Ok(SqliteValue::Null),
+        other => remap_seq(seq_to_pos, other, label),
+    }
+}
+
+/// Assemble a fresh, physically isolated in-memory FrankenSQLite copy containing only the rows
+/// visible to `scope`, with every sequence column densely renumbered to visible positions
+/// (`1, 2, 3, ...`) and no Witness record/chain hashes (`FOS-INV-32`, `docs/spec/atlas.md`).
+///
+/// The visibility rule is implemented directly here via trusted parameterized scans on `full`
+/// (never calling `hosted_plane::atlas::{can_read_record, can_read_operation, query_for}`).
+/// When `at` is `Some(pos)`, the scoped copy holds the prefix of the first `pos` visible records.
+pub fn assemble_scoped(
+    full: &Store,
+    scope: &Scope,
+    at: Option<usize>,
+) -> Result<Store, AssembleError> {
+    assemble_scoped_at_anchor(full, scope, at, None)
+}
+
+/// Same as [`assemble_scoped`], additionally verifying that when `at` is requested alongside a
+/// `--min-anchor` at raw Witness sequence `min_anchor_seq`, the chosen visible prefix is not
+/// earlier than the visible position reached by `min_anchor_seq`.
+pub fn assemble_scoped_at_anchor(
+    full: &Store,
+    scope: &Scope,
+    at: Option<usize>,
+    min_anchor_seq: Option<usize>,
+) -> Result<Store, AssembleError> {
+    assemble_scoped_with_cut(full, scope, at, min_anchor_seq).map(|(store, _)| store)
+}
+
+/// Same as [`assemble_scoped_at_anchor`], also returning the raw Witness sequence number of the
+/// chosen visible prefix (`0` when empty) so `--verifiable` can pin its receipt anchor.
+pub fn assemble_scoped_with_cut(
+    full: &Store,
+    scope: &Scope,
+    at: Option<usize>,
+    min_anchor_seq: Option<usize>,
+) -> Result<(Store, usize), AssembleError> {
+    // 1. Caller's visible `mail_admissions` via indexed lookup on
+    //    `UNIQUE (principal, has_session, sender_session, idempotency_key)`.
+    //    Without `--session`, no mail admission is visible (fail closed).
+    //    Records written by `system/archive-importer` are operator-only.
+    let mut visible_admissions: Vec<Row> = Vec::new();
+    let mut visible_mail_ops: BTreeSet<String> = BTreeSet::new();
+    let mut visible_mail_ids: BTreeSet<String> = BTreeSet::new();
+    if scope.principal != ARCHIVE_IMPORTER_PRINCIPAL
+        && let Some(sid) = &scope.session
+    {
+        visible_admissions = full.query_params(
+            "SELECT op_id, principal, has_session, sender_session, idempotency_key, \
+                    recipient, content_digest, message_id \
+             FROM mail_admissions \
+             WHERE principal = ?1 AND has_session = 1 AND sender_session = ?2 \
+             ORDER BY op_id",
+            &[scope.principal.as_str().into(), sid.as_str().into()],
+        )?;
+        for row in &visible_admissions {
+            visible_mail_ops.insert(col_str(&row[0], "mail_admissions.op_id")?.to_owned());
+            if let SqliteValue::Text(mid) = &row[7] {
+                visible_mail_ids.insert(mid.to_string());
+            }
+        }
+    }
+
+    // 2. Stream `operations` once; keep non-`mail.send` rows (excluding operator-only
+    //    `system/archive-importer` records) and caller-owned `mail.send` rows (both original
+    //    sends in `visible_mail_ops` and replays whose `receipt.message_id` is in
+    //    `visible_mail_ids`), skipping hidden rows without allocation.
+    let mut visible_ops: Vec<Row> = Vec::new();
+    let mut visible_mail_send_ops: HashSet<String> = HashSet::new();
+    full.stream(
+        "SELECT op_id, principal, method, state, intent_seq, commit_seq, executions, receipt, \
+                valid_from_seq, valid_to_seq \
+         FROM operations ORDER BY op_id, valid_from_seq",
+        &[],
+        |row| {
+            let principal = col_str(&row[1], "operations.principal")?;
+            if principal == ARCHIVE_IMPORTER_PRINCIPAL {
+                return Ok(());
+            }
+            let method = col_str(&row[2], "operations.method")?;
+            if method == "mail.send" {
+                if visible_mail_ops.is_empty() && visible_mail_ids.is_empty() {
+                    return Ok(());
+                }
+                let op_id = col_str(&row[0], "operations.op_id")?;
+                let owns = visible_mail_ops.contains(op_id)
+                    || match &row[7] {
+                        SqliteValue::Text(receipt) => json_str_field(receipt, "message_id")
+                            .is_some_and(|mid| visible_mail_ids.contains(&mid)),
+                        _ => false,
+                    };
+                if !owns {
+                    return Ok(());
+                }
+                visible_mail_send_ops.insert(op_id.to_owned());
+            }
+            visible_ops.push(row.to_vec());
+            Ok(())
+        },
+    )?;
+
+    // 3. Stream `events` once in `seq` order; keep only visible records and assign dense visible
+    //    positions `1, 2, 3, ...`, skipping operator-only (`system/archive-importer`) and hidden
+    //    mail records without buffering them.
+    let mut visible_raw_seqs: Vec<i64> = Vec::new();
+    let mut seq_to_pos: HashMap<i64, i64> = HashMap::new();
+    let mut visible_events: Vec<Row> = Vec::new();
+    let mut admission_intent_seq: HashMap<String, i64> = HashMap::new();
+    let mut admission_alloc_seq: HashMap<String, i64> = HashMap::new();
+    full.stream(
+        "SELECT seq, kind, principal, op_id, event, path, payload FROM events ORDER BY seq",
+        &[],
+        |row| {
+            let raw_seq = col_i64(&row[0], "events.seq")?;
+            let kind = col_str(&row[1], "events.kind")?;
+            let principal = col_str(&row[2], "events.principal")?;
+            if principal == ARCHIVE_IMPORTER_PRINCIPAL {
+                return Ok(());
+            }
+            let op_id = col_str(&row[3], "events.op_id")?;
+            let payload = col_str(&row[6], "events.payload")?;
+            let visible = match kind {
+                "MailIntent" | "MailDeliver" | "MailAck" => {
+                    !visible_mail_ids.is_empty()
+                        && principal == scope.principal
+                        && json_str_field(payload, "message_id")
+                            .is_some_and(|mid| visible_mail_ids.contains(&mid))
+                }
+                _ => {
+                    if payload.contains("\"mail.send\"")
+                        && json_str_field(payload, "method").as_deref() == Some("mail.send")
+                    {
+                        visible_mail_send_ops.contains(op_id)
+                    } else {
+                        true
+                    }
+                }
+            };
+            if !visible {
+                return Ok(());
+            }
+            let pos = (visible_raw_seqs.len() as i64) + 1;
+            visible_raw_seqs.push(raw_seq);
+            seq_to_pos.insert(raw_seq, pos);
+            if kind == "OpIntent" && visible_mail_ops.contains(op_id) {
+                admission_intent_seq.insert(op_id.to_owned(), raw_seq);
+            } else if kind == "MailIntent" && visible_mail_ops.contains(op_id) {
+                admission_alloc_seq.insert(op_id.to_owned(), raw_seq);
+            }
+            if at.is_none_or(|wanted| (pos as usize) <= wanted) {
+                let mut ev = Vec::with_capacity(7);
+                ev.push(SqliteValue::Integer(pos));
+                ev.extend_from_slice(&row[1..7]);
+                visible_events.push(ev);
+            }
+            Ok(())
+        },
+    )?;
+
+    // Check anchor visibility before `NoSuchCut`/`AtBeforeAnchor` so a matching hash of a
+    // hidden record is indistinguishable from an unreached or mismatched anchor (`FOS-INV-32`).
+    if let Some(anchor_seq) = min_anchor_seq
+        && anchor_seq > 0
+        && !seq_to_pos.contains_key(&(anchor_seq as i64))
+    {
+        return Err(AssembleError::AnchorHidden);
+    }
+
+    let total_visible = visible_raw_seqs.len();
+    let wanted = at.unwrap_or(total_visible);
+    if wanted > total_visible {
+        return Err(AssembleError::NoSuchCut {
+            wanted,
+            held: total_visible,
+        });
+    }
+    if let Some(anchor_seq) = min_anchor_seq {
+        let min_pos = visible_raw_seqs.partition_point(|&s| s <= anchor_seq as i64);
+        if wanted < min_pos {
+            return Err(AssembleError::AtBeforeAnchor {
+                at: wanted,
+                min_pos,
+            });
+        }
+    }
+    let cut_raw_seq = if wanted == 0 {
+        0
+    } else {
+        visible_raw_seqs[wanted - 1]
+    };
+
+    // 4. Fetch remaining visible tables clipped to `cut_raw_seq`, using primary-key lookups for
+    //    `mail` so hidden rows of other sessions are never scanned.
+    let mut scoped_sessions: Vec<Row> = Vec::new();
+    let mut scoped_leases: Vec<Row> = Vec::new();
+    let mut scoped_mail: Vec<Row> = Vec::new();
+    let mut scoped_roots: Vec<Row> = Vec::new();
+    let mut scoped_admissions: Vec<Row> = Vec::new();
+    let mut scoped_ops: Vec<Row> = Vec::new();
+
+    if wanted > 0 {
+        for mut row in full.query_params(
+            "SELECT session_id, principal, alias, zone_id, posture, valid_from_seq, valid_to_seq \
+             FROM sessions WHERE valid_from_seq <= ?1 AND principal <> ?2 \
+             ORDER BY session_id, valid_from_seq",
+            &[
+                SqliteValue::Integer(cut_raw_seq),
+                ARCHIVE_IMPORTER_PRINCIPAL.into(),
+            ],
+        )? {
+            row[5] = remap_seq(&seq_to_pos, &row[5], "sessions.valid_from_seq")?;
+            row[6] = remap_end_seq(&seq_to_pos, &row[6], cut_raw_seq, "sessions.valid_to_seq")?;
+            scoped_sessions.push(row);
+        }
+        for mut row in full.query_params(
+            "SELECT path, lease_id, holder, fence_token, reason, expires_at_ms, conflicts, \
+                    valid_from_seq, valid_to_seq \
+             FROM leases WHERE valid_from_seq <= ?1 AND holder <> ?2 \
+             ORDER BY path, valid_from_seq",
+            &[
+                SqliteValue::Integer(cut_raw_seq),
+                ARCHIVE_IMPORTER_PRINCIPAL.into(),
+            ],
+        )? {
+            row[7] = remap_seq(&seq_to_pos, &row[7], "leases.valid_from_seq")?;
+            row[8] = remap_end_seq(&seq_to_pos, &row[8], cut_raw_seq, "leases.valid_to_seq")?;
+            scoped_leases.push(row);
+        }
+        let mut first_delivery_by_msg: Vec<(i64, String, String)> = Vec::new();
+        for mid in &visible_mail_ids {
+            let mut recorded_first = false;
+            for mut row in full.query_params(
+                "SELECT message_id, event_seq, sender, recipient, idempotency_key, subject, \
+                        body_digest, deliveries, acked, imported, valid_from_seq, valid_to_seq \
+                 FROM mail WHERE message_id = ?1 AND valid_from_seq <= ?2 ORDER BY valid_from_seq",
+                &[mid.as_str().into(), SqliteValue::Integer(cut_raw_seq)],
+            )? {
+                row[10] = remap_seq(&seq_to_pos, &row[10], "mail.valid_from_seq")?;
+                row[11] = remap_end_seq(&seq_to_pos, &row[11], cut_raw_seq, "mail.valid_to_seq")?;
+                if !recorded_first && !matches!(row[1], SqliteValue::Null) {
+                    let pos = col_i64(&row[10], "mail.valid_from_seq")?;
+                    let recipient = col_str(&row[3], "mail.recipient")?.to_owned();
+                    first_delivery_by_msg.push((pos, recipient, mid.clone()));
+                    recorded_first = true;
+                }
+                scoped_mail.push(row);
+            }
+        }
+        first_delivery_by_msg.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        let mut scoped_recipient_seq: HashMap<String, i64> = HashMap::new();
+        let mut msg_scoped_event_seq: HashMap<String, i64> = HashMap::new();
+        for (_, recipient, mid) in first_delivery_by_msg {
+            let next = scoped_recipient_seq
+                .entry(recipient)
+                .and_modify(|n| *n += 1)
+                .or_insert(1);
+            msg_scoped_event_seq.insert(mid, *next);
+        }
+        for row in &mut scoped_mail {
+            if !matches!(row[1], SqliteValue::Null) {
+                let mid = col_str(&row[0], "mail.message_id")?;
+                if let Some(&pos) = msg_scoped_event_seq.get(mid) {
+                    row[1] = SqliteValue::Integer(pos);
+                }
+            }
+        }
+        for mut row in full.query_params(
+            "SELECT domain, root_name, digest, generation, owner, valid_from_seq, valid_to_seq \
+             FROM depot_roots WHERE valid_from_seq <= ?1 AND owner <> ?2 \
+             ORDER BY domain, root_name, valid_from_seq",
+            &[
+                SqliteValue::Integer(cut_raw_seq),
+                ARCHIVE_IMPORTER_PRINCIPAL.into(),
+            ],
+        )? {
+            row[5] = remap_seq(&seq_to_pos, &row[5], "depot_roots.valid_from_seq")?;
+            row[6] = remap_end_seq(
+                &seq_to_pos,
+                &row[6],
+                cut_raw_seq,
+                "depot_roots.valid_to_seq",
+            )?;
+            scoped_roots.push(row);
+        }
+        for mut row in visible_admissions {
+            let op_id = col_str(&row[0], "mail_admissions.op_id")?;
+            let Some(&intent_seq) = admission_intent_seq.get(op_id) else {
+                return Err(StoreError::Unusable(format!(
+                    "visible mail_admission `{op_id}` lacks a visible OpIntent event"
+                ))
+                .into());
+            };
+            if intent_seq > cut_raw_seq {
+                continue;
+            }
+            if admission_alloc_seq
+                .get(op_id)
+                .is_none_or(|&alloc_seq| alloc_seq > cut_raw_seq)
+            {
+                row[7] = SqliteValue::Null;
+            }
+            scoped_admissions.push(row);
+        }
+        for mut row in visible_ops {
+            let valid_from = col_i64(&row[8], "operations.valid_from_seq")?;
+            if valid_from > cut_raw_seq {
+                continue;
+            }
+            row[4] = remap_seq(&seq_to_pos, &row[4], "operations.intent_seq")?;
+            row[5] = remap_opt_seq(&seq_to_pos, &row[5], "operations.commit_seq")?;
+            row[8] = remap_seq(&seq_to_pos, &row[8], "operations.valid_from_seq")?;
+            row[9] = remap_end_seq(&seq_to_pos, &row[9], cut_raw_seq, "operations.valid_to_seq")?;
+            scoped_ops.push(row);
+        }
+    }
+
+    // 5. Materialize a brand-new scoped copy in one transaction; hidden rows never touch it.
+    let mut scoped = Store::new_scoped(&SCOPED_SCHEMA)?;
+    scoped.populate_scoped(wanted as i64, |w| {
+        for row in &visible_events {
+            w.insert(INSERT_SCOPED_EVENT, row)?;
+        }
+        for row in &scoped_sessions {
+            w.insert(INSERT_SCOPED_SESSION, row)?;
+        }
+        for row in &scoped_leases {
+            w.insert(INSERT_SCOPED_LEASE, row)?;
+        }
+        for row in &scoped_mail {
+            w.insert(INSERT_SCOPED_MAIL, row)?;
+        }
+        for row in &scoped_admissions {
+            w.insert(INSERT_SCOPED_ADMISSION, row)?;
+        }
+        for row in &scoped_roots {
+            w.insert(INSERT_SCOPED_ROOT, row)?;
+        }
+        for row in &scoped_ops {
+            w.insert(INSERT_SCOPED_OPERATION, row)?;
+        }
+        Ok(())
+    })?;
+    Ok((scoped, cut_raw_seq as usize))
 }
 
 #[cfg(test)]
@@ -443,6 +1578,7 @@ pub(crate) mod tests {
     pub(crate) fn generated(seed: u64, count: usize) -> Log {
         let mut dice = Dice(seed);
         let mut log = Log::new();
+        let mut next_msg = 1u64;
         while log.records.len() < count {
             let n = log.records.len();
             let who = dice.pick(&AGENTS);
@@ -510,26 +1646,81 @@ pub(crate) mod tests {
                     log.add(who, &own, WitnessKind::SessionEvent, payload);
                 }
                 8 => {
-                    let key = format!("k-{}", dice.roll(6));
-                    let payload = object(&[
-                        ("message_id", &format!("msg_{n}")),
+                    let msg_id = format!("msg_{next_msg}");
+                    let key = format!("k-{next_msg}");
+                    next_msg += 1;
+                    let subject = "; DROP TABLE mail";
+                    let body_digest = "blake3:0";
+                    let recipient = "agent:bob";
+                    let content_digest = mail_content_digest(subject, body_digest);
+                    let owned_session: Option<String> = log
+                        .atlas
+                        .sessions
+                        .values()
+                        .find(|s| s.principal == who)
+                        .map(|s| s.session_id.clone());
+                    let mut intent_payload = object(&[
+                        ("method", "mail.send"),
                         ("idempotency_key", &key),
-                        ("body_digest", "blake3:0"),
+                        ("recipient", recipient),
+                        ("mail_content_digest", &content_digest),
                     ]);
-                    let payload = with(payload, "recipient", JsonValue::str_val("agent:bob"));
-                    let payload = with(payload, "subject", JsonValue::str_val("; DROP TABLE mail"));
-                    let intent = format!("intent-{n}");
-                    log.add(who, &intent, WitnessKind::MailIntent, payload.clone());
-                    log.add(who, &own, WitnessKind::MailDeliver, payload);
+                    if let Some(ref sid) = owned_session {
+                        intent_payload =
+                            with(intent_payload, "sender_session", JsonValue::str_val(sid));
+                    }
+                    log.add(who, &own, WitnessKind::OpIntent, intent_payload);
+                    let alloc_payload = object(&[
+                        ("message_id", &msg_id),
+                        ("idempotency_key", &key),
+                        ("recipient", recipient),
+                    ]);
+                    log.add(who, &own, WitnessKind::MailIntent, alloc_payload);
+                    let deliver_payload = object(&[
+                        ("message_id", &msg_id),
+                        ("idempotency_key", &key),
+                        ("recipient", recipient),
+                        ("subject", subject),
+                        ("body_digest", body_digest),
+                    ]);
+                    log.add(who, &own, WitnessKind::MailDeliver, deliver_payload);
+                    let mut receipt = object(&[
+                        ("message_id", &msg_id),
+                        ("sender", who),
+                        ("recipient", recipient),
+                        ("idempotency_key", &key),
+                        ("body_digest", body_digest),
+                    ]);
+                    receipt = with(receipt, "delivered_count", JsonValue::Int(1));
+                    receipt = with(receipt, "replayed", JsonValue::Bool(false));
+                    let commit_payload =
+                        with(object(&[("method", "mail.send")]), "receipt", receipt);
+                    log.add(who, &own, WitnessKind::OpCommit, commit_payload);
                 }
                 9 => {
-                    let ids: Vec<String> = log.atlas.mail.keys().cloned().collect();
-                    let id = match ids.is_empty() {
-                        true => "msg_none",
-                        false => ids[dice.roll(ids.len() as u64) as usize].as_str(),
-                    };
-                    let payload = object(&[("message_id", id)]);
-                    log.add(who, &own, WitnessKind::MailAck, payload);
+                    let committed: Vec<_> = log.atlas.mail.values().cloned().collect();
+                    if committed.is_empty() {
+                        continue;
+                    }
+                    let msg = &committed[dice.roll(committed.len() as u64) as usize];
+                    if msg.acked && dice.roll(2) == 0 {
+                        let mut receipt = object(&[
+                            ("message_id", &msg.message_id),
+                            ("sender", &msg.sender),
+                            ("recipient", &msg.recipient),
+                            ("idempotency_key", &msg.idempotency_key),
+                            ("body_digest", &msg.body_digest),
+                        ]);
+                        receipt = with(receipt, "delivered_count", JsonValue::Int(1));
+                        receipt = with(receipt, "replayed", JsonValue::Bool(true));
+                        let mut done =
+                            object(&[("event", "request.done"), ("method", "mail.send")]);
+                        done = with(done, "receipt", receipt);
+                        log.add(&msg.sender, &own, WitnessKind::SessionEvent, done);
+                    } else {
+                        let payload = object(&[("message_id", &msg.message_id)]);
+                        log.add(&msg.sender, &own, WitnessKind::MailAck, payload);
+                    }
                 }
                 10 => {
                     // Operations with names of their own, and what their request was told.
@@ -683,10 +1874,31 @@ pub(crate) mod tests {
         let mut names = same(&["path", "lease_id", "holder", "fence_token"]);
         names.extend(same(&["expires_at_ms", "conflicts"]));
         let leases = rows(store, seq, "leases", "path", &names);
-        let mut names = same(&["message_id", "sender", "recipient", "idempotency_key"]);
-        names.extend(same(&["subject", "body_digest", "acked"]));
+        let mut names = same(&[
+            "message_id",
+            "event_seq",
+            "sender",
+            "recipient",
+            "idempotency_key",
+        ]);
+        names.extend(same(&["subject", "body_digest", "acked", "imported"]));
         names.push(("delivered_count", "deliveries"));
-        let mail = rows(store, seq, "mail", "message_id", &names);
+        let mail: Vec<JsonValue> = rows(store, seq, "mail", "message_id", &names)
+            .into_iter()
+            .map(|row| {
+                let JsonValue::Object(mut fields) = row else {
+                    unreachable!()
+                };
+                match fields.remove("imported") {
+                    Some(JsonValue::Str(raw)) => {
+                        fields.insert("imported".into(), parse_json(&raw).unwrap());
+                    }
+                    Some(JsonValue::Null) | None => {}
+                    other => panic!("unexpected mail.imported value: {other:?}"),
+                }
+                JsonValue::Object(fields)
+            })
+            .collect();
         let names = same(&["domain", "root_name", "digest", "generation", "owner"]);
         let roots = rows(store, seq, "depot_roots", "domain, root_name", &names);
         let mut names = same(&["op_id", "principal", "method", "state"]);
@@ -702,6 +1914,11 @@ pub(crate) mod tests {
         ])
     }
 
+    fn mail_event_seq_json(seq: impl Into<Option<u64>>) -> JsonValue {
+        seq.into()
+            .map_or(JsonValue::Null, |n| JsonValue::Int(n as i64))
+    }
+
     /// The same parts of what the plane says without SQL.
     pub(crate) fn oracle(records: &[WitnessRecord]) -> JsonValue {
         let atlas = HostedAtlas::rebuild_from_records(records).unwrap();
@@ -710,6 +1927,38 @@ pub(crate) mod tests {
         };
         for name in ["applied_seq", "witness_head_hash", "cut_digest"] {
             assert!(all.remove(name).is_some(), "{name}");
+        }
+        // Compare `mail.event_seq` too (`#59323`), compatible with both pre-`up4` (`u64`) and
+        // post-`up4` (`Option<u64>`) `MailProjection.event_seq`. Pre-`up4` `HostedAtlas` assigns
+        // legacy `imp_mail_*` a numeric `event_seq` that shifts later deliveries for the same
+        // recipient; post-`up4` gives imports `None`, so zero adjustment applies once `up4` joins.
+        let pre_up4_import_seqs: Vec<(&str, u64)> = atlas
+            .mail
+            .values()
+            .filter_map(|m| {
+                let seq: Option<u64> = m.event_seq.into();
+                (m.message_id.starts_with("imp_mail_") && seq.is_some())
+                    .then(|| (m.recipient.as_str(), seq.unwrap()))
+            })
+            .collect();
+        let Some(JsonValue::Array(mail_rows)) = all.get_mut("mail") else {
+            unreachable!()
+        };
+        for (row, mail) in mail_rows.iter_mut().zip(atlas.mail.values()) {
+            let ev_seq = if mail.message_id.starts_with("imp_mail_") {
+                JsonValue::Null
+            } else {
+                let raw: Option<u64> = mail.event_seq.into();
+                let adjusted = raw.map(|n| {
+                    let prior_imports = pre_up4_import_seqs
+                        .iter()
+                        .filter(|&&(rcpt, imp_n)| rcpt == mail.recipient && imp_n < n)
+                        .count() as u64;
+                    n - prior_imports
+                });
+                mail_event_seq_json(adjusted)
+            };
+            *row = with(row.clone(), "event_seq", ev_seq);
         }
         // The plane does not print what a request was told.
         let Some(JsonValue::Array(rows)) = all.get_mut("operations") else {
@@ -749,6 +1998,7 @@ pub(crate) mod tests {
         for sql in [
             "UPDATE leases SET conflicts = conflicts + 1 WHERE valid_to_seq IS NULL",
             "UPDATE mail SET acked = 1 - acked WHERE valid_to_seq IS NULL",
+            "UPDATE mail SET event_seq = event_seq + 1 WHERE valid_to_seq IS NULL AND event_seq IS NOT NULL",
             "UPDATE sessions SET valid_from_seq = valid_from_seq - 1",
             "UPDATE operations SET valid_to_seq = valid_from_seq",
             "UPDATE operations SET receipt = 'other' WHERE receipt IS NOT NULL",
@@ -847,5 +2097,1464 @@ pub(crate) mod tests {
         let field = project(&start, &[empty]).unwrap_err();
         let name = "message_id";
         assert_eq!(field, ProjectError::Field { seq: 1, name });
+    }
+
+    #[test]
+    fn tampered_record_hash_unknown_schema_ver_and_max_seq_overflow_are_refused() {
+        let start = SCHEMA.start();
+        let clean = Log::new().next(
+            "agent:ada",
+            "op-1",
+            WitnessKind::SessionEvent,
+            object(&[("event", "situation.read")]),
+        );
+
+        // Mutating payload without updating record_hash MUST fail in `hosted::project`.
+        let mut tampered = clean.clone();
+        tampered.payload = object(&[("event", "forged")]);
+        assert_eq!(
+            project(&start, &[tampered]).unwrap_err(),
+            ProjectError::Unchained { seq: 1 }
+        );
+
+        // An unknown `schema_ver` on an authority record MUST halt projection even with `optional_hint: true`.
+        let mut future_payload = object(&[("method", "lease.acquire")]);
+        future_payload = with(future_payload, "schema_ver", JsonValue::Int(2));
+        future_payload = with(future_payload, "optional_hint", JsonValue::Bool(true));
+        let future_rec =
+            Log::new().next("agent:ada", "op-1", WitnessKind::OpIntent, future_payload);
+        assert_eq!(
+            project(&start, &[future_rec]).unwrap_err(),
+            ProjectError::Unknown {
+                seq: 1,
+                kind: "schema_ver:2".to_owned(),
+            }
+        );
+
+        // Advancing past i64::MAX MUST fail with SequenceOverflow rather than wrapping.
+        let at_max = Cut {
+            seq: i64::MAX,
+            chain: GENESIS_HASH.to_owned(),
+        };
+        assert_eq!(
+            project(&at_max, &[clean]).unwrap_err(),
+            ProjectError::SequenceOverflow { last: i64::MAX }
+        );
+    }
+
+    fn mail_send_receipt(
+        msg_id: &str,
+        sender: &str,
+        recipient: &str,
+        key: &str,
+        body_digest: &str,
+        replayed: bool,
+    ) -> JsonValue {
+        let mut receipt = object(&[
+            ("message_id", msg_id),
+            ("sender", sender),
+            ("recipient", recipient),
+            ("idempotency_key", key),
+            ("body_digest", body_digest),
+        ]);
+        receipt = with(receipt, "delivered_count", JsonValue::Int(1));
+        with(receipt, "replayed", JsonValue::Bool(replayed))
+    }
+
+    fn register_session(log: &mut Log, who: &str, sid: &str) {
+        let sess = object(&[
+            ("session_id", sid),
+            ("alias", sid),
+            ("zone_id", "zone:0"),
+            ("posture", "COOPERATIVE_GATE"),
+        ]);
+        log.add(
+            who,
+            &format!("reg-{who}-{sid}"),
+            WitnessKind::SessionRegister,
+            sess,
+        );
+    }
+
+    fn add_committed_mail(
+        log: &mut Log,
+        who: &str,
+        sid: Option<&str>,
+        op: &str,
+        msg_id: &str,
+        key: &str,
+        body: (&str, &str, &str),
+    ) {
+        let (recipient, subject, body_digest) = body;
+        let digest = mail_content_digest(subject, body_digest);
+        let mut intent = object(&[
+            ("method", "mail.send"),
+            ("idempotency_key", key),
+            ("recipient", recipient),
+            ("mail_content_digest", &digest),
+        ]);
+        if let Some(sid) = sid {
+            intent = with(intent, "sender_session", JsonValue::str_val(sid));
+        }
+        log.add(who, op, WitnessKind::OpIntent, intent);
+        log.add(
+            who,
+            op,
+            WitnessKind::MailIntent,
+            object(&[
+                ("message_id", msg_id),
+                ("idempotency_key", key),
+                ("recipient", recipient),
+            ]),
+        );
+        log.add(
+            who,
+            op,
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", msg_id),
+                ("idempotency_key", key),
+                ("recipient", recipient),
+                ("subject", subject),
+                ("body_digest", body_digest),
+            ]),
+        );
+        let receipt = mail_send_receipt(msg_id, who, recipient, key, body_digest, false);
+        log.add(
+            who,
+            op,
+            WitnessKind::OpCommit,
+            with(object(&[("method", "mail.send")]), "receipt", receipt),
+        );
+    }
+
+    fn assert_all_refused_without_change(
+        log: &Log,
+        store: &mut Store,
+        cases: &[(&str, &str, &str, WitnessKind, JsonValue)],
+    ) {
+        let before = store.digest().unwrap();
+        let from = store.cut().unwrap();
+        let mut accepted = Vec::new();
+        for (label, who, op, kind, payload) in cases {
+            let rec = log.next(who, op, *kind, payload.clone());
+            assert!(
+                log.atlas.clone().apply(&rec).is_err(),
+                "plane accepted {label}: {rec:?}"
+            );
+            let sql_accepted = match project(&from, &[rec]) {
+                Ok(steps) => store.apply(&from, &steps, |_, _| {}).is_ok(),
+                Err(_) => false,
+            };
+            if sql_accepted {
+                accepted.push(*label);
+                // Re-anchor on a fresh copy so subsequent cases still check refusal cleanly.
+                *store = copy(&log.records, 4);
+            } else {
+                assert_eq!(store.digest().unwrap(), before, "digest moved on {label}");
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "SQL projector accepted invalid mail records: {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn mail_sessions_with_same_key_stay_separate() {
+        let mut log = Log::new();
+        register_session(&mut log, "agent:ada", "s-1");
+        register_session(&mut log, "agent:ada", "s-2");
+
+        // Two distinct sessions of the same sender may reuse the same idempotency_key
+        // and produce two distinct mail rows without colliding or merging.
+        add_committed_mail(
+            &mut log,
+            "agent:ada",
+            Some("s-1"),
+            "send-1",
+            "msg_1",
+            "shared-key",
+            ("agent:bob", "hi-1", "blake3:aa"),
+        );
+        add_committed_mail(
+            &mut log,
+            "agent:ada",
+            Some("s-2"),
+            "send-2",
+            "msg_2",
+            "shared-key",
+            ("agent:bob", "hi-2", "blake3:ab"),
+        );
+
+        // HST.04 imported mail without an admission is accepted cleanly.
+        let imp_id = "imp_mail_0123456789abcdef";
+        log.add(
+            "agent:ada",
+            &format!("op-{imp_id}"),
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", imp_id),
+                ("idempotency_key", imp_id),
+                ("recipient", "agent:bob"),
+                ("subject", "imported"),
+                ("body_digest", "blake3:bb"),
+            ]),
+        );
+
+        let store = copy(&log.records, 4);
+        assert_eq!(
+            state(&store, log.records.len() as u64),
+            oracle(&log.records)
+        );
+        assert_eq!(
+            store
+                .query("SELECT COUNT(*) FROM mail WHERE valid_to_seq IS NULL")
+                .unwrap(),
+            vec![vec![SqliteValue::Integer(3)]]
+        );
+    }
+
+    #[test]
+    fn refuses_mail_delivery_without_intent() {
+        let mut log = Log::new();
+        register_session(&mut log, "agent:ada", "s-1");
+        let mut store = copy(&log.records, 4);
+
+        assert_all_refused_without_change(
+            &log,
+            &mut store,
+            &[
+                (
+                    "unadmitted_mail_intent",
+                    "agent:ada",
+                    "orphan-intent",
+                    WitnessKind::MailIntent,
+                    object(&[
+                        ("message_id", "msg_99"),
+                        ("idempotency_key", "k99"),
+                        ("recipient", "agent:bob"),
+                    ]),
+                ),
+                (
+                    "delivery_without_intent",
+                    "agent:ada",
+                    "orphan-deliver",
+                    WitnessKind::MailDeliver,
+                    object(&[
+                        ("message_id", "msg_99"),
+                        ("idempotency_key", "k99"),
+                        ("recipient", "agent:bob"),
+                        ("subject", "hi"),
+                        ("body_digest", "blake3:aa"),
+                    ]),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn refuses_mail_delivery_differing_from_intent() {
+        let mut log = Log::new();
+        register_session(&mut log, "agent:ada", "s-1");
+        let digest = mail_content_digest("expected-subject", "blake3:aa");
+        log.add(
+            "agent:ada",
+            "send-open",
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", "mail.send"),
+                ("idempotency_key", "open-key"),
+                ("recipient", "agent:bob"),
+                ("sender_session", "s-1"),
+                ("mail_content_digest", &digest),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "send-open",
+            WitnessKind::MailIntent,
+            object(&[
+                ("message_id", "msg_1"),
+                ("idempotency_key", "open-key"),
+                ("recipient", "agent:bob"),
+            ]),
+        );
+        let mut store = copy(&log.records, 4);
+
+        assert_all_refused_without_change(
+            &log,
+            &mut store,
+            &[
+                (
+                    "delivery_wrong_body_digest",
+                    "agent:ada",
+                    "send-open",
+                    WitnessKind::MailDeliver,
+                    object(&[
+                        ("message_id", "msg_1"),
+                        ("idempotency_key", "open-key"),
+                        ("recipient", "agent:bob"),
+                        ("subject", "expected-subject"),
+                        ("body_digest", "blake3:ff"),
+                    ]),
+                ),
+                (
+                    "delivery_wrong_subject",
+                    "agent:ada",
+                    "send-open",
+                    WitnessKind::MailDeliver,
+                    object(&[
+                        ("message_id", "msg_1"),
+                        ("idempotency_key", "open-key"),
+                        ("recipient", "agent:bob"),
+                        ("subject", "tampered-subject"),
+                        ("body_digest", "blake3:aa"),
+                    ]),
+                ),
+                (
+                    "delivery_wrong_recipient",
+                    "agent:ada",
+                    "send-open",
+                    WitnessKind::MailDeliver,
+                    object(&[
+                        ("message_id", "msg_1"),
+                        ("idempotency_key", "open-key"),
+                        ("recipient", "agent:cy"),
+                        ("subject", "expected-subject"),
+                        ("body_digest", "blake3:aa"),
+                    ]),
+                ),
+                (
+                    "delivery_wrong_key",
+                    "agent:ada",
+                    "send-open",
+                    WitnessKind::MailDeliver,
+                    object(&[
+                        ("message_id", "msg_1"),
+                        ("idempotency_key", "other-key"),
+                        ("recipient", "agent:bob"),
+                        ("subject", "expected-subject"),
+                        ("body_digest", "blake3:aa"),
+                    ]),
+                ),
+                (
+                    "delivery_wrong_message_id",
+                    "agent:ada",
+                    "send-open",
+                    WitnessKind::MailDeliver,
+                    object(&[
+                        ("message_id", "msg_2"),
+                        ("idempotency_key", "open-key"),
+                        ("recipient", "agent:bob"),
+                        ("subject", "expected-subject"),
+                        ("body_digest", "blake3:aa"),
+                    ]),
+                ),
+            ],
+        );
+
+        // The matching delivery still succeeds cleanly after all refusals.
+        let valid = log.next(
+            "agent:ada",
+            "send-open",
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", "msg_1"),
+                ("idempotency_key", "open-key"),
+                ("recipient", "agent:bob"),
+                ("subject", "expected-subject"),
+                ("body_digest", "blake3:aa"),
+            ]),
+        );
+        log.atlas.apply(&valid).unwrap();
+        let from = store.cut().unwrap();
+        let steps = project(&from, std::slice::from_ref(&valid)).unwrap();
+        store.apply(&from, &steps, |_, _| {}).unwrap();
+        log.records.push(valid);
+        assert_eq!(
+            state(&store, log.records.len() as u64),
+            oracle(&log.records)
+        );
+    }
+
+    #[test]
+    fn refuses_mail_ack_without_committed_send() {
+        let mut log = Log::new();
+        register_session(&mut log, "agent:ada", "s-1");
+        let digest = mail_content_digest("pending", "blake3:cc");
+        log.add(
+            "agent:ada",
+            "send-uncommitted",
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", "mail.send"),
+                ("idempotency_key", "pending-key"),
+                ("recipient", "agent:bob"),
+                ("sender_session", "s-1"),
+                ("mail_content_digest", &digest),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "send-uncommitted",
+            WitnessKind::MailIntent,
+            object(&[
+                ("message_id", "msg_1"),
+                ("idempotency_key", "pending-key"),
+                ("recipient", "agent:bob"),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "send-uncommitted",
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", "msg_1"),
+                ("idempotency_key", "pending-key"),
+                ("recipient", "agent:bob"),
+                ("subject", "pending"),
+                ("body_digest", "blake3:cc"),
+            ]),
+        );
+        let imp_id = "imp_mail_fedcba9876543210";
+        log.add(
+            "agent:ada",
+            &format!("op-{imp_id}"),
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", imp_id),
+                ("idempotency_key", imp_id),
+                ("recipient", "agent:bob"),
+                ("subject", "imported"),
+                ("body_digest", "blake3:dd"),
+            ]),
+        );
+        let mut store = copy(&log.records, 4);
+
+        assert_all_refused_without_change(
+            &log,
+            &mut store,
+            &[
+                (
+                    "ack_before_commit",
+                    "agent:ada",
+                    "ack-early",
+                    WitnessKind::MailAck,
+                    object(&[("message_id", "msg_1")]),
+                ),
+                (
+                    "ack_unknown_message",
+                    "agent:ada",
+                    "ack-missing",
+                    WitnessKind::MailAck,
+                    object(&[("message_id", "msg_404")]),
+                ),
+                (
+                    "ack_imported_without_commit",
+                    "agent:ada",
+                    "ack-import",
+                    WitnessKind::MailAck,
+                    object(&[("message_id", imp_id)]),
+                ),
+            ],
+        );
+
+        // Once committed, sender acknowledgement succeeds and matches the plane.
+        let receipt = mail_send_receipt(
+            "msg_1",
+            "agent:ada",
+            "agent:bob",
+            "pending-key",
+            "blake3:cc",
+            false,
+        );
+        log.add(
+            "agent:ada",
+            "send-uncommitted",
+            WitnessKind::OpCommit,
+            with(object(&[("method", "mail.send")]), "receipt", receipt),
+        );
+        log.add(
+            "agent:ada",
+            "ack-after-commit",
+            WitnessKind::MailAck,
+            object(&[("message_id", "msg_1")]),
+        );
+        let from = store.cut().unwrap();
+        let tail = &log.records[from.seq as usize..];
+        let steps = project(&from, tail).unwrap();
+        store.apply(&from, &steps, |_, _| {}).unwrap();
+        assert_eq!(
+            state(&store, log.records.len() as u64),
+            oracle(&log.records)
+        );
+    }
+
+    #[test]
+    fn refuses_foreign_mail_ack_and_invalid_mail_admission() {
+        let mut log = Log::new();
+        register_session(&mut log, "agent:ada", "s-1");
+        add_committed_mail(
+            &mut log,
+            "agent:ada",
+            Some("s-1"),
+            "send-1",
+            "msg_1",
+            "k-1",
+            ("agent:bob", "hi", "blake3:aa"),
+        );
+        add_committed_mail(
+            &mut log,
+            "agent:ada",
+            Some("s-1"),
+            "send-2",
+            "msg_2",
+            "k-2",
+            ("agent:bob", "hi2", "blake3:ab"),
+        );
+        let digest = mail_content_digest("hi", "blake3:aa");
+        let mut store = copy(&log.records, 4);
+
+        let replay_before_ack =
+            mail_send_receipt("msg_1", "agent:ada", "agent:bob", "k-1", "blake3:aa", true);
+        assert_all_refused_without_change(
+            &log,
+            &mut store,
+            &[
+                // In hosted-plane::atlas, MailAck is owned by the sending principal (`op.principal`).
+                // Both the recipient and an unrelated third party must be refused.
+                (
+                    "ack_by_recipient_not_sender",
+                    "agent:bob",
+                    "foreign-ack-recipient",
+                    WitnessKind::MailAck,
+                    object(&[("message_id", "msg_1")]),
+                ),
+                (
+                    "ack_by_unrelated_third_party",
+                    "agent:cy",
+                    "foreign-ack-third-party",
+                    WitnessKind::MailAck,
+                    object(&[("message_id", "msg_1")]),
+                ),
+                (
+                    "ack_reusing_other_op_id",
+                    "agent:ada",
+                    "send-2",
+                    WitnessKind::MailAck,
+                    object(&[("message_id", "msg_1")]),
+                ),
+                (
+                    "duplicate_session_key_admission",
+                    "agent:ada",
+                    "dup-send",
+                    WitnessKind::OpIntent,
+                    object(&[
+                        ("method", "mail.send"),
+                        ("idempotency_key", "k-1"),
+                        ("recipient", "agent:bob"),
+                        ("sender_session", "s-1"),
+                        ("mail_content_digest", &digest),
+                    ]),
+                ),
+                (
+                    "unowned_session_admission",
+                    "agent:bob",
+                    "stolen-sess",
+                    WitnessKind::OpIntent,
+                    object(&[
+                        ("method", "mail.send"),
+                        ("idempotency_key", "k-bob"),
+                        ("recipient", "agent:ada"),
+                        ("sender_session", "s-1"),
+                        ("mail_content_digest", &digest),
+                    ]),
+                ),
+                (
+                    "replay_receipt_before_ack",
+                    "agent:ada",
+                    "early-replay",
+                    WitnessKind::SessionEvent,
+                    with(
+                        object(&[("event", "request.done"), ("method", "mail.send")]),
+                        "receipt",
+                        replay_before_ack,
+                    ),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn every_kind_schema_ver_parity() {
+        let mut log = Log::new();
+        register_session(&mut log, "agent:ada", "s-1");
+        add_committed_mail(
+            &mut log,
+            "agent:ada",
+            Some("s-1"),
+            "send-1",
+            "msg_1",
+            "k-1",
+            ("agent:bob", "hi", "blake3:aa"),
+        );
+        // Open admission waiting for MailIntent (`msg_2`).
+        let d2 = mail_content_digest("alloc-subj", "blake3:bb");
+        log.add(
+            "agent:ada",
+            "send-alloc",
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", "mail.send"),
+                ("idempotency_key", "k-alloc"),
+                ("recipient", "agent:bob"),
+                ("sender_session", "s-1"),
+                ("mail_content_digest", &d2),
+            ]),
+        );
+        // Open allocated admission waiting for MailDeliver (`msg_3`).
+        let d3 = mail_content_digest("deliv-subj", "blake3:cc");
+        log.add(
+            "agent:ada",
+            "send-deliv",
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", "mail.send"),
+                ("idempotency_key", "k-deliv"),
+                ("recipient", "agent:bob"),
+                ("sender_session", "s-1"),
+                ("mail_content_digest", &d3),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "send-deliv",
+            WitnessKind::MailIntent,
+            object(&[
+                ("message_id", "msg_3"),
+                ("idempotency_key", "k-deliv"),
+                ("recipient", "agent:bob"),
+            ]),
+        );
+        // Existing lease for LeaseConflict.
+        let mut lease_base = object(&[("path", "docs"), ("lease_id", "lease-1")]);
+        lease_base = with(lease_base, "fence_token", JsonValue::Int(1));
+        log.add(
+            "agent:ada",
+            "lease-base",
+            WitnessKind::LeaseAcquire,
+            lease_base,
+        );
+
+        let base_store = copy(&log.records, 4);
+        let base_digest = base_store.digest().unwrap();
+        let from = base_store.cut().unwrap();
+
+        let mut depot_payload = object(&[
+            ("domain", "oci"),
+            ("root_name", "r1"),
+            ("digest", "blake3:11"),
+        ]);
+        depot_payload = with(depot_payload, "generation", JsonValue::Int(1));
+
+        let mut lease_payload = object(&[("path", "src/a.rs"), ("lease_id", "lease-2")]);
+        lease_payload = with(lease_payload, "fence_token", JsonValue::Int(2));
+
+        let cases: Vec<(&str, bool, &str, &str, WitnessKind, JsonValue)> = vec![
+            (
+                "SessionRegister",
+                true,
+                "agent:bob",
+                "sv-sess",
+                WitnessKind::SessionRegister,
+                object(&[
+                    ("session_id", "s-new"),
+                    ("alias", "bob"),
+                    ("zone_id", "zone:0"),
+                    ("posture", "COOPERATIVE_GATE"),
+                ]),
+            ),
+            (
+                "DepotPublish",
+                true,
+                "agent:ada",
+                "sv-depot",
+                WitnessKind::DepotPublish,
+                depot_payload,
+            ),
+            (
+                "LeaseAcquire",
+                true,
+                "agent:ada",
+                "sv-lease-acq",
+                WitnessKind::LeaseAcquire,
+                lease_payload,
+            ),
+            (
+                "LeaseConflict",
+                true,
+                "agent:bob",
+                "sv-lease-conf",
+                WitnessKind::LeaseConflict,
+                object(&[("path", "docs")]),
+            ),
+            (
+                "MailIntent",
+                true,
+                "agent:ada",
+                "send-alloc",
+                WitnessKind::MailIntent,
+                object(&[
+                    ("message_id", "msg_2"),
+                    ("idempotency_key", "k-alloc"),
+                    ("recipient", "agent:bob"),
+                ]),
+            ),
+            (
+                "MailDeliver",
+                true,
+                "agent:ada",
+                "send-deliv",
+                WitnessKind::MailDeliver,
+                object(&[
+                    ("message_id", "msg_3"),
+                    ("idempotency_key", "k-deliv"),
+                    ("recipient", "agent:bob"),
+                    ("subject", "deliv-subj"),
+                    ("body_digest", "blake3:cc"),
+                ]),
+            ),
+            (
+                "MailAck",
+                true,
+                "agent:ada",
+                "sv-ack",
+                WitnessKind::MailAck,
+                object(&[("message_id", "msg_1")]),
+            ),
+            (
+                "OpIntent",
+                true,
+                "agent:ada",
+                "sv-intent",
+                WitnessKind::OpIntent,
+                object(&[("method", "lease.acquire")]),
+            ),
+            (
+                "OpCommit",
+                true,
+                "agent:ada",
+                "sv-commit",
+                WitnessKind::OpCommit,
+                object(&[("method", "lease.acquire")]),
+            ),
+            (
+                "SessionEvent",
+                false,
+                "agent:ada",
+                "sv-event",
+                WitnessKind::SessionEvent,
+                object(&[("event", "situation.read")]),
+            ),
+        ];
+
+        let mut mismatches = Vec::new();
+        for (name, is_authority, who, op, kind, base_payload) in cases {
+            assert_eq!(
+                is_authority_kind(kind),
+                is_authority,
+                "authority list for {name}"
+            );
+            for (vlabel, ver, should_accept) in [
+                ("v1", JsonValue::Int(1), true),
+                ("v2", JsonValue::Int(2), !is_authority),
+                ("text", JsonValue::str_val("1"), !is_authority),
+                ("null", JsonValue::Null, !is_authority),
+            ] {
+                let mut payload = with(base_payload.clone(), "schema_ver", ver);
+                if vlabel == "v2" {
+                    payload = with(payload, "optional_hint", JsonValue::Bool(true));
+                }
+                let rec = log.next(who, op, kind, payload);
+                let mut plane_clone = log.atlas.clone();
+                let plane_before = plane_clone.clone();
+                let plane_ok = plane_clone.apply(&rec).is_ok();
+                if !plane_ok {
+                    assert_eq!(
+                        plane_clone, plane_before,
+                        "plane mutated on refused {name}/{vlabel}"
+                    );
+                }
+
+                let mut sql_store = copy(&log.records, 4);
+                let sql_ok = match project(&from, std::slice::from_ref(&rec)) {
+                    Ok(steps) => sql_store.apply(&from, &steps, |_, _| {}).is_ok(),
+                    Err(_) => false,
+                };
+                if !sql_ok {
+                    assert_eq!(
+                        sql_store.digest().unwrap(),
+                        base_digest,
+                        "sql mutated on refused {name}/{vlabel}"
+                    );
+                }
+
+                if plane_ok != should_accept || sql_ok != should_accept {
+                    mismatches.push(format!(
+                        "{name}/{vlabel}: want={should_accept} plane={plane_ok} sql={sql_ok}"
+                    ));
+                } else if should_accept {
+                    let mut all = log.records.clone();
+                    all.push(rec);
+                    assert_eq!(
+                        state(&sql_store, all.len() as u64),
+                        oracle(&all),
+                        "state diverged on accepted {name}/{vlabel}"
+                    );
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "schema_ver mismatches: {mismatches:?}"
+        );
+    }
+
+    #[test]
+    fn u64_fields_above_i64_max_agree_between_plane_and_sql() {
+        let mut log = Log::new();
+        let mut base_lease = object(&[("path", "docs"), ("lease_id", "lease-1")]);
+        base_lease = with(base_lease, "fence_token", JsonValue::Int(1));
+        base_lease = with(base_lease, "expires_at_ms", JsonValue::Int(1000));
+        log.add(
+            "agent:ada",
+            "base-lease",
+            WitnessKind::LeaseAcquire,
+            base_lease,
+        );
+
+        let base_store = copy(&log.records, 4);
+        let base_digest = base_store.digest().unwrap();
+        let from = base_store.cut().unwrap();
+        let over_max = (i64::MAX as u64) + 1;
+
+        let check_values: [(&str, JsonValue, bool); 4] = [
+            ("i64_max", JsonValue::Int(i64::MAX), true),
+            ("i64_max_plus_1", JsonValue::Wide(over_max), false),
+            ("u64_max", JsonValue::Wide(u64::MAX), false),
+            ("neg_one", JsonValue::Int(-1), false),
+        ];
+
+        let mut mismatches = Vec::new();
+        for (vlabel, val, should_accept) in check_values {
+            let cases: [(&str, WitnessKind, JsonValue); 4] = [
+                (
+                    "DepotPublish.generation",
+                    WitnessKind::DepotPublish,
+                    with(
+                        object(&[
+                            ("domain", "oci"),
+                            ("root_name", "r1"),
+                            ("digest", "blake3:11"),
+                        ]),
+                        "generation",
+                        val.clone(),
+                    ),
+                ),
+                (
+                    "LeaseAcquire.fence_token",
+                    WitnessKind::LeaseAcquire,
+                    with(
+                        object(&[("path", "src/a.rs"), ("lease_id", "lease-2")]),
+                        "fence_token",
+                        val.clone(),
+                    ),
+                ),
+                (
+                    "LeaseAcquire.expires_at_ms",
+                    WitnessKind::LeaseAcquire,
+                    with(
+                        with(
+                            object(&[("path", "src/b.rs"), ("lease_id", "lease-3")]),
+                            "fence_token",
+                            JsonValue::Int(3),
+                        ),
+                        "expires_at_ms",
+                        val.clone(),
+                    ),
+                ),
+                (
+                    "LeaseRenew.expires_at_ms",
+                    WitnessKind::SessionEvent,
+                    with(
+                        with(
+                            object(&[
+                                ("event", "lease.renew"),
+                                ("path", "docs"),
+                                ("lease_id", "lease-1"),
+                            ]),
+                            "fence_token",
+                            JsonValue::Int(1),
+                        ),
+                        "expires_at_ms",
+                        val,
+                    ),
+                ),
+            ];
+            for (field, kind, payload) in cases {
+                let rec = log.next("agent:ada", "lim-op", kind, payload);
+                let mut plane_clone = log.atlas.clone();
+                let plane_ok = plane_clone.apply(&rec).is_ok();
+                let mut sql_store = copy(&log.records, 4);
+                let sql_ok = match project(&from, std::slice::from_ref(&rec)) {
+                    Ok(steps) => sql_store.apply(&from, &steps, |_, _| {}).is_ok(),
+                    Err(_) => false,
+                };
+                if !sql_ok {
+                    assert_eq!(sql_store.digest().unwrap(), base_digest);
+                }
+                if plane_ok != should_accept || sql_ok != should_accept {
+                    mismatches.push(format!(
+                        "{field}/{vlabel}: want={should_accept} plane={plane_ok} sql={sql_ok}"
+                    ));
+                } else if should_accept {
+                    let mut all = log.records.clone();
+                    all.push(rec);
+                    assert_eq!(state(&sql_store, all.len() as u64), oracle(&all));
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "i64 limit mismatches: {mismatches:?}"
+        );
+    }
+
+    fn sample_imported_origin(archive_message_id: i64, with_optionals: bool) -> JsonValue {
+        JsonValue::obj(vec![
+            ("archive_kind", JsonValue::str_val("agent-mail")),
+            ("project_slug", JsonValue::str_val("frankenos")),
+            ("archive_message_id", JsonValue::Int(archive_message_id)),
+            ("created", JsonValue::str_val("2026-12-26T12:00:00Z")),
+            ("path", JsonValue::str_val("messages/2026/12/42.md")),
+            ("file_digest", JsonValue::str_val("blake3:deadbeef")),
+            ("claimed_sender", JsonValue::str_val("AmberGlen")),
+            ("recipient_kind", JsonValue::str_val("to")),
+            (
+                "thread_id",
+                if with_optionals {
+                    JsonValue::str_val("fos-u8ad")
+                } else {
+                    JsonValue::Null
+                },
+            ),
+            (
+                "topic",
+                if with_optionals {
+                    JsonValue::str_val("import")
+                } else {
+                    JsonValue::Null
+                },
+            ),
+            ("importance", JsonValue::str_val("normal")),
+            ("ack_required", JsonValue::Bool(with_optionals)),
+        ])
+    }
+
+    #[test]
+    fn imported_mail_origin_and_null_inbox_number() {
+        let mut log = Log::new();
+        register_session(&mut log, "agent:ada", "s-1");
+        register_session(&mut log, "agent:bob", "s-2");
+
+        // 1. Old import (`imp_mail_` + 16 hex, no `imported`) to agent:bob.
+        let old_id = "imp_mail_0123456789abcdef";
+        log.add(
+            "agent:ada",
+            &format!("op-{old_id}"),
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", old_id),
+                ("idempotency_key", old_id),
+                ("recipient", "agent:bob"),
+                ("subject", "legacy import"),
+                ("body_digest", "blake3:11"),
+            ]),
+        );
+
+        // 2. Live letter `msg_1` to agent:bob (later acked), plus live `msg_2` to agent:bob.
+        add_committed_mail(
+            &mut log,
+            "agent:ada",
+            Some("s-1"),
+            "send-live-1",
+            "msg_1",
+            "k-live-1",
+            ("agent:bob", "live one", "blake3:22"),
+        );
+        log.add(
+            "agent:ada",
+            "ack-live-1",
+            WitnessKind::MailAck,
+            object(&[("message_id", "msg_1")]),
+        );
+
+        // Compare old-import + live-letter prefix directly with hosted-plane's view.
+        let old_and_live_store = copy(&log.records, 4);
+        assert_eq!(
+            state(&old_and_live_store, log.records.len() as u64),
+            oracle(&log.records)
+        );
+
+        // 3. New import (`imp_mail_` + 32 hex WITH `imported` origin) to agent:bob.
+        //    Constructed directly via `Log::next` because lane 3 does not edit `atlas.rs`.
+        let new_id = "imp_mail_0123456789abcdef0123456789abcdef";
+        let origin = sample_imported_origin(42, true);
+        let new_import_payload = with(
+            object(&[
+                ("message_id", new_id),
+                ("idempotency_key", new_id),
+                ("recipient", "agent:bob"),
+                ("subject", "archive import"),
+                ("body_digest", "blake3:33"),
+            ]),
+            "imported",
+            origin.clone(),
+        );
+        let mut records = log.records.clone();
+        let next_record = |records: &[WitnessRecord],
+                           who: &str,
+                           op: &str,
+                           kind: WitnessKind,
+                           payload: JsonValue| {
+            let seq = records.len() as u64 + 1;
+            let prev = records
+                .last()
+                .map_or(GENESIS_HASH, |r| r.record_hash.as_str());
+            let text = payload.to_canonical_string();
+            let hashed = format!(
+                "FOS-WITNESS-V1\0{seq}\0{prev}\0{op}\0{who}\0{}\0{text}",
+                kind.as_str()
+            );
+            let record_hash = format!("blake3:{}", blake3::hash(hashed.as_bytes()).to_hex());
+            let rec = WitnessRecord {
+                seq,
+                prev_hash: prev.to_owned(),
+                op_id: op.to_owned(),
+                principal: who.to_owned(),
+                kind,
+                payload,
+                record_hash,
+            };
+            WitnessRecord::from_json(&rec.to_json()).unwrap()
+        };
+        records.push(next_record(
+            &records,
+            ARCHIVE_IMPORTER_PRINCIPAL,
+            &format!("op-{new_id}"),
+            WitnessKind::MailDeliver,
+            new_import_payload,
+        ));
+
+        // 4. Second live letter `msg_2` to agent:bob after both imports.
+        let d2 = mail_content_digest("live two", "blake3:44");
+        records.push(next_record(
+            &records,
+            "agent:ada",
+            "send-live-2",
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", "mail.send"),
+                ("idempotency_key", "k-live-2"),
+                ("recipient", "agent:bob"),
+                ("sender_session", "s-1"),
+                ("mail_content_digest", &d2),
+            ]),
+        ));
+        records.push(next_record(
+            &records,
+            "agent:ada",
+            "send-live-2",
+            WitnessKind::MailIntent,
+            object(&[
+                ("message_id", "msg_2"),
+                ("idempotency_key", "k-live-2"),
+                ("recipient", "agent:bob"),
+            ]),
+        ));
+        records.push(next_record(
+            &records,
+            "agent:ada",
+            "send-live-2",
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", "msg_2"),
+                ("idempotency_key", "k-live-2"),
+                ("recipient", "agent:bob"),
+                ("subject", "live two"),
+                ("body_digest", "blake3:44"),
+            ]),
+        ));
+        records.push(next_record(
+            &records,
+            "agent:ada",
+            "send-live-2",
+            WitnessKind::OpCommit,
+            with(
+                object(&[("method", "mail.send")]),
+                "receipt",
+                mail_send_receipt(
+                    "msg_2",
+                    "agent:ada",
+                    "agent:bob",
+                    "k-live-2",
+                    "blake3:44",
+                    false,
+                ),
+            ),
+        ));
+
+        // 5. Hidden live letter `msg_3` from agent:bob to agent:bob (tests scoped `event_seq`).
+        let d3 = mail_content_digest("hidden bob", "blake3:55");
+        records.push(next_record(
+            &records,
+            "agent:bob",
+            "send-bob-1",
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", "mail.send"),
+                ("idempotency_key", "k-bob-1"),
+                ("recipient", "agent:bob"),
+                ("sender_session", "s-2"),
+                ("mail_content_digest", &d3),
+            ]),
+        ));
+        records.push(next_record(
+            &records,
+            "agent:bob",
+            "send-bob-1",
+            WitnessKind::MailIntent,
+            object(&[
+                ("message_id", "msg_3"),
+                ("idempotency_key", "k-bob-1"),
+                ("recipient", "agent:bob"),
+            ]),
+        ));
+        records.push(next_record(
+            &records,
+            "agent:bob",
+            "send-bob-1",
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", "msg_3"),
+                ("idempotency_key", "k-bob-1"),
+                ("recipient", "agent:bob"),
+                ("subject", "hidden bob"),
+                ("body_digest", "blake3:55"),
+            ]),
+        ));
+        records.push(next_record(
+            &records,
+            "agent:bob",
+            "send-bob-1",
+            WitnessKind::OpCommit,
+            with(
+                object(&[("method", "mail.send")]),
+                "receipt",
+                mail_send_receipt(
+                    "msg_3",
+                    "agent:bob",
+                    "agent:bob",
+                    "k-bob-1",
+                    "blake3:55",
+                    false,
+                ),
+            ),
+        ));
+
+        let mut store = copy(&records, 4);
+        let rows = store
+            .query(
+                "SELECT message_id, event_seq, imported, acked \
+                 FROM mail WHERE valid_to_seq IS NULL ORDER BY message_id",
+            )
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    SqliteValue::from(old_id),
+                    SqliteValue::Null,
+                    SqliteValue::Null,
+                    SqliteValue::Integer(0),
+                ],
+                vec![
+                    SqliteValue::from(new_id),
+                    SqliteValue::Null,
+                    SqliteValue::from(origin.to_canonical_string().as_str()),
+                    SqliteValue::Integer(0),
+                ],
+                vec![
+                    SqliteValue::from("msg_1"),
+                    SqliteValue::Integer(1),
+                    SqliteValue::Null,
+                    SqliteValue::Integer(1),
+                ],
+                vec![
+                    SqliteValue::from("msg_2"),
+                    SqliteValue::Integer(2),
+                    SqliteValue::Null,
+                    SqliteValue::Integer(0),
+                ],
+                vec![
+                    SqliteValue::from("msg_3"),
+                    SqliteValue::Integer(3),
+                    SqliteValue::Null,
+                    SqliteValue::Integer(0),
+                ],
+            ]
+        );
+        // Both version rows of acked `msg_1` keep `event_seq = 1`.
+        let msg1_versions = store
+            .query("SELECT event_seq, acked FROM mail WHERE message_id = 'msg_1' ORDER BY valid_from_seq")
+            .unwrap();
+        assert_eq!(
+            msg1_versions,
+            vec![
+                vec![SqliteValue::Integer(1), SqliteValue::Integer(0)],
+                vec![SqliteValue::Integer(1), SqliteValue::Integer(1)],
+            ]
+        );
+
+        // `state()` includes `imported` on the new import and omits it on old import + live rows.
+        let view = state(&store, records.len() as u64);
+        let mail_rows = view.get("mail").and_then(JsonValue::as_array).unwrap();
+        let by_id = |id: &str| {
+            mail_rows
+                .iter()
+                .find(|m| m.get("message_id").and_then(JsonValue::as_str) == Some(id))
+                .unwrap()
+        };
+        assert_eq!(by_id(old_id).get("imported"), None);
+        assert_eq!(by_id("msg_1").get("imported"), None);
+        assert_eq!(by_id(new_id).get("imported"), Some(&origin));
+
+        // Scoped copy for `(agent:bob, s-2)` hides both imports and `agent:ada`'s mails,
+        // and renumbers `msg_3`'s visible `event_seq` densely to `1` (never leaking `3`).
+        let scoped_bob = assemble_scoped(
+            &store,
+            &Scope {
+                principal: "agent:bob".into(),
+                session: Some("s-2".into()),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            scoped_bob
+                .query(
+                    "SELECT message_id, event_seq, imported FROM mail WHERE valid_to_seq IS NULL"
+                )
+                .unwrap(),
+            vec![vec![
+                SqliteValue::from("msg_3"),
+                SqliteValue::Integer(1),
+                SqliteValue::Null,
+            ]]
+        );
+
+        // Every invalid mix must be refused without moving the store digest.
+        let before = store.digest().unwrap();
+        let from = store.cut().unwrap();
+        let id32_b = "imp_mail_fedcba9876543210fedcba9876543210";
+        let id16_b = "imp_mail_fedcba9876543210";
+        let mut missing_field_origin = sample_imported_origin(43, false);
+        if let JsonValue::Object(ref mut m) = missing_field_origin {
+            m.remove("file_digest");
+        }
+        let invalid_cases: Vec<(&str, WitnessRecord)> = vec![
+            (
+                "32hex_wrong_principal",
+                next_record(
+                    &records,
+                    "agent:ada",
+                    &format!("op-{id32_b}"),
+                    WitnessKind::MailDeliver,
+                    with(
+                        object(&[
+                            ("message_id", id32_b),
+                            ("idempotency_key", id32_b),
+                            ("recipient", "agent:bob"),
+                            ("subject", "forged"),
+                            ("body_digest", "blake3:aa"),
+                        ]),
+                        "imported",
+                        origin.clone(),
+                    ),
+                ),
+            ),
+            (
+                "32hex_without_imported",
+                next_record(
+                    &records,
+                    "agent:ada",
+                    &format!("op-{id32_b}"),
+                    WitnessKind::MailDeliver,
+                    object(&[
+                        ("message_id", id32_b),
+                        ("idempotency_key", id32_b),
+                        ("recipient", "agent:bob"),
+                        ("subject", "bad"),
+                        ("body_digest", "blake3:aa"),
+                    ]),
+                ),
+            ),
+            (
+                "16hex_with_imported",
+                next_record(
+                    &records,
+                    "agent:ada",
+                    &format!("op-{id16_b}"),
+                    WitnessKind::MailDeliver,
+                    with(
+                        object(&[
+                            ("message_id", id16_b),
+                            ("idempotency_key", id16_b),
+                            ("recipient", "agent:bob"),
+                            ("subject", "bad"),
+                            ("body_digest", "blake3:aa"),
+                        ]),
+                        "imported",
+                        origin.clone(),
+                    ),
+                ),
+            ),
+            (
+                "32hex_with_null_imported",
+                next_record(
+                    &records,
+                    "agent:ada",
+                    &format!("op-{id32_b}"),
+                    WitnessKind::MailDeliver,
+                    with(
+                        object(&[
+                            ("message_id", id32_b),
+                            ("idempotency_key", id32_b),
+                            ("recipient", "agent:bob"),
+                            ("subject", "bad"),
+                            ("body_digest", "blake3:aa"),
+                        ]),
+                        "imported",
+                        JsonValue::Null,
+                    ),
+                ),
+            ),
+            (
+                "32hex_with_incomplete_imported",
+                next_record(
+                    &records,
+                    "agent:ada",
+                    &format!("op-{id32_b}"),
+                    WitnessKind::MailDeliver,
+                    with(
+                        object(&[
+                            ("message_id", id32_b),
+                            ("idempotency_key", id32_b),
+                            ("recipient", "agent:bob"),
+                            ("subject", "bad"),
+                            ("body_digest", "blake3:aa"),
+                        ]),
+                        "imported",
+                        missing_field_origin,
+                    ),
+                ),
+            ),
+            (
+                "32hex_with_wrong_op_id",
+                next_record(
+                    &records,
+                    "agent:ada",
+                    "op-wrong",
+                    WitnessKind::MailDeliver,
+                    with(
+                        object(&[
+                            ("message_id", id32_b),
+                            ("idempotency_key", id32_b),
+                            ("recipient", "agent:bob"),
+                            ("subject", "bad"),
+                            ("body_digest", "blake3:aa"),
+                        ]),
+                        "imported",
+                        origin.clone(),
+                    ),
+                ),
+            ),
+        ];
+        for (label, rec) in invalid_cases {
+            let ok = match project(&from, &[rec]) {
+                Ok(steps) => store.apply(&from, &steps, |_, _| {}).is_ok(),
+                Err(_) => false,
+            };
+            assert!(!ok, "SQL projector accepted invalid import mix: {label}");
+            assert_eq!(store.digest().unwrap(), before, "digest moved on {label}");
+        }
+
+        // A live admitted delivery (`msg_4`) carrying `imported` MUST be refused too.
+        let d4 = mail_content_digest("live-with-imported", "blake3:66");
+        let mut live_recs = records.clone();
+        live_recs.push(next_record(
+            &live_recs,
+            "agent:ada",
+            "send-live-4",
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", "mail.send"),
+                ("idempotency_key", "k-live-4"),
+                ("recipient", "agent:bob"),
+                ("sender_session", "s-1"),
+                ("mail_content_digest", &d4),
+            ]),
+        ));
+        live_recs.push(next_record(
+            &live_recs,
+            "agent:ada",
+            "send-live-4",
+            WitnessKind::MailIntent,
+            object(&[
+                ("message_id", "msg_4"),
+                ("idempotency_key", "k-live-4"),
+                ("recipient", "agent:bob"),
+            ]),
+        ));
+        let mut live_store = copy(&live_recs, 4);
+        let live_before = live_store.digest().unwrap();
+        let live_from = live_store.cut().unwrap();
+        let live_with_imported = next_record(
+            &live_recs,
+            "agent:ada",
+            "send-live-4",
+            WitnessKind::MailDeliver,
+            with(
+                object(&[
+                    ("message_id", "msg_4"),
+                    ("idempotency_key", "k-live-4"),
+                    ("recipient", "agent:bob"),
+                    ("subject", "live-with-imported"),
+                    ("body_digest", "blake3:66"),
+                ]),
+                "imported",
+                origin,
+            ),
+        );
+        let live_ok = match project(&live_from, &[live_with_imported]) {
+            Ok(steps) => live_store.apply(&live_from, &steps, |_, _| {}).is_ok(),
+            Err(_) => false,
+        };
+        assert!(
+            !live_ok,
+            "SQL projector accepted live delivery msg_4 carrying imported origin"
+        );
+        assert_eq!(live_store.digest().unwrap(), live_before);
     }
 }

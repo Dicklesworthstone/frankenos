@@ -32,6 +32,8 @@ pub enum ProjectError {
     Field { seq: i64, name: &'static str },
     /// The projector does not know this kind, and stops ahead of it.
     Unknown { seq: i64, kind: String },
+    /// The sequence counter reached its maximum and cannot advance.
+    SequenceOverflow { last: i64 },
 }
 
 impl fmt::Display for ProjectError {
@@ -41,6 +43,7 @@ impl fmt::Display for ProjectError {
             Self::Unchained { seq } => write!(f, "record {seq} does not follow the one before it"),
             Self::Field { seq, name } => write!(f, "record {seq} has no usable `{name}`"),
             Self::Unknown { seq, kind } => write!(f, "record {seq} is of unknown kind `{kind}`"),
+            Self::SequenceOverflow { last } => write!(f, "no sequence number follows {last}"),
         }
     }
 }
@@ -58,10 +61,35 @@ pub fn project(from: &Cut, records: &[JsonValue]) -> Result<Vec<Step>, ProjectEr
 }
 
 fn step(last: &Cut, record: &JsonValue) -> Result<Step, ProjectError> {
-    let seq = last.seq + 1;
+    let Some(seq) = last.seq.checked_add(1) else {
+        return Err(ProjectError::SequenceOverflow { last: last.seq });
+    };
+    if seq <= 0 {
+        return Err(ProjectError::OutOfOrder {
+            wanted: 1,
+            got: Some(last.seq),
+        });
+    }
     let got = record.get("seq").and_then(JsonValue::as_i64);
     if got != Some(seq) {
         return Err(ProjectError::OutOfOrder { wanted: seq, got });
+    }
+    if let Some(ver) = record.get("schema_ver") {
+        match ver.as_i64() {
+            Some(v) if v == FIXTURE.version => {}
+            Some(v) => {
+                return Err(ProjectError::Unknown {
+                    seq,
+                    kind: format!("schema_ver:{v}"),
+                });
+            }
+            None => {
+                return Err(ProjectError::Field {
+                    seq,
+                    name: "schema_ver",
+                });
+            }
+        }
     }
     let text = |name: &'static str| -> Result<SqliteValue, ProjectError> {
         let value = record.get(name).and_then(JsonValue::as_str);
@@ -176,6 +204,24 @@ pub(crate) mod tests {
         assert_eq!(
             one(r#"{"seq":1,"kind":"lease.revoke","id":7}"#),
             ProjectError::Field { seq: 1, name: "id" }
+        );
+        assert_eq!(
+            one(
+                r#"{"seq":1,"schema_ver":2,"optional_hint":true,"kind":"lease.revoke","id":"l-1"}"#
+            ),
+            ProjectError::Unknown {
+                seq: 1,
+                kind: "schema_ver:2".to_owned(),
+            }
+        );
+        let at_max = Cut {
+            seq: i64::MAX,
+            chain: FIXTURE.genesis.to_owned(),
+        };
+        let after_max = parse_json(r#"{"seq":0,"kind":"lease.revoke","id":"l-1"}"#).unwrap();
+        assert_eq!(
+            project(&at_max, &[after_max]).unwrap_err(),
+            ProjectError::SequenceOverflow { last: i64::MAX }
         );
     }
 
