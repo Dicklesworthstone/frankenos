@@ -195,6 +195,15 @@ Neither a Region object nor a revoker can be re-homed. Snapshot and restore of a
 
 The plan asks for an ancestor "of the same process". The table stands for the process: a process has one table, which belongs to its root region, so an ancestor that can own entries of the table is in the process. *Rejected:* a process number in each region. It says the same twice, and the two could differ.
 
+### The programs on the boot's processor
+
+The kernel keeps the programs that the boot's processor runs in one tree of this kind (`fos-gmu0o.3.3`). Each program has a region right below the root. The region begins with the program's one thread and has one handle table, the only one that the program's calls can reach.
+
+* **Letting a program in.** The region comes first, then its table, and only then the handle that the root moves there. A region with a guarantee has to be opened before the root's own handles use the memory for it. The object behind that handle stays at home in the root, so the end of the program does not end it.
+* **A handle call** (`RegionTree::handle_call`) closes, duplicates or replaces one handle in one step. The program gives the 64 bits of a handle and a mask. The kernel adds the thread and the table, so no program can name another one's table. A refusal has changed nothing, and there is one place that says which error of the native ABI stands for which reason.
+* **The end.** The kernel cancels the region, drains it without a cutoff, finalizes it, cleans it in slices and closes it. Before that it compares what the region has spent with the calls that it has counted, and afterwards the result with both. The table goes with all its handles in it, so the kernel does not try them one by one: a call with one of them finds no table, and once the name of the region is given up, no region. When all programs have ended, a full recount has to find nothing but the root.
+* **Numbers.** A region's identifier is a place and a generation, and both are used again. Records and lines name a program's region by a number that the kernel counts up instead. The root has 0.
+
 ### Threads
 
 A region has its threads in a list. The first one comes with the region, and others join while it is Open. A thread leaves in a step of its own, after it has booked the processor time that it used. Any thread may go while another one stays. The last one may go only in a drain with a cutoff and before that time, and then the drain waits for nobody but guests. After a drain without a cutoff the last one stays on the list, as the one member did before. Finalizing accepts that one and no other. A thread that is still exiting does not count as one that stays, or two threads that exit at once would each count the other and leave the region without any. What the rules above say about the one member of a region holds for each of its threads. Each guest frame and each permit names the thread that holds it, and a call says which thread makes it. A thread that is away as a guest cannot use the handles of its own region, but the others there can.

@@ -56,6 +56,7 @@ fn two_thread_timer_driven_preemption_and_tickless_deadlines() {
     check_yield_commit();
     check_timer_retries();
     check_reclaimed_timer_destinations();
+    check_timers_without_a_tree();
     check_timer_ports();
     check_periodic_ports();
     check_cutoff_retry();
@@ -6610,16 +6611,40 @@ fn timer_regions(budget: &mut AllocBudget) -> RegionRuntime {
     regions
 }
 
+/// The kernel can keep its regions elsewhere. Then it says itself when one closes.
+fn check_timers_without_a_tree() {
+    use fos_nucleus_sched::port::TriggerMode;
+
+    let mut b = AllocBudget::unlimited();
+    let mut regions = timer_regions(&mut b);
+    let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut b).unwrap();
+    assert_eq!(s.take_timer_packet(0, 7), Ok(None));
+    s.arm_timer(0, 7, 1, 3, 0, &mut b).unwrap();
+    s.arm_timer(0, 8, 2, 3, 0, &mut b).unwrap();
+    let later = periodic(3, 5);
+    s.arm_periodic_timer(0, 8, 3, later, &mut b).unwrap();
+    assert_eq!(s.compute_next_deadline(0), Ok(Some(3)));
+    s.on_timer_tick(0, 3, &mut b, &NoopYield).unwrap();
+    // Region 8 closes with an unread packet, a later edge and one that is already there.
+    assert_eq!(s.cancel_region_timers(8), 2);
+    assert_eq!(s.take_timer_packet(0, 8), Ok(None));
+    let packet = s.take_timer_packet(0, 7).unwrap().unwrap();
+    assert_eq!((packet.key, packet.trigger), (1, TriggerMode::OneShot));
+    assert_eq!(s.take_timer_packet(0, 7), Ok(None));
+    assert_eq!(s.compute_next_deadline(0), Ok(None));
+    s.on_timer_tick(0, u64::MAX, &mut b, &NoopYield).unwrap();
+    // A tree that comes later does not know whose timers there are.
+    let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut b).unwrap();
+    s.arm_timer(0, 1, 1, 3, 0, &mut b).unwrap();
+    assert_eq!(s.bind_regions(&mut regions), Err(SchedError::WrongState));
+}
+
 fn check_timer_ports() {
     use fos_nucleus_sched::timer::TimerError;
     let mut budget = AllocBudget::unlimited();
     let topology = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
     let mut regions = timer_regions(&mut budget);
     let mut sched = Scheduler::try_new(&topology, 8, &mut budget).unwrap();
-    assert_eq!(
-        sched.arm_timer(0, 1, 11, 3, 4, &mut budget),
-        Err(SchedError::WrongState)
-    );
     sched.bind_regions(&mut regions).unwrap();
     assert_eq!(
         sched.arm_timer(0, 3, 11, 3, 4, &mut budget),
@@ -6733,10 +6758,6 @@ fn check_periodic_ports() {
     let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut b).unwrap();
     let mut timer = periodic(3, 5);
     timer.slack_ns = 4;
-    assert_eq!(
-        s.arm_periodic_timer(0, 1, 9, timer, &mut b),
-        Err(SchedError::WrongState)
-    );
     s.bind_regions(&mut regions).unwrap();
     let original = s.arm_periodic_timer(0, 1, 9, timer, &mut b).unwrap();
     s.arm_timer(0, 1, 9, 7, 0, &mut b).unwrap();

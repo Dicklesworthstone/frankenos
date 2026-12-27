@@ -47,7 +47,6 @@ const PAIR_GRANT: Budget = {
     grant
 };
 const PAIR: &str = "reason=loaded_pair";
-const REGION: &str = "reason=loaded_region";
 const SCHED: &str = "reason=loaded_schedule";
 
 /// Prints one event of the route.
@@ -142,16 +141,26 @@ pub(super) struct PairRun {
 
 /// One native program and what the kernel keeps for it.
 struct Native {
-    handles: UserHandles,
-    /// The root's own handle to the object behind `handles.issued`.
-    held: HandleValue,
-    thread: u64,
+    loaded: Loaded,
     gateway: u64,
     space: Option<ProcessSpace>,
     dispatcher: GatewayDispatcher,
     calls: u64,
-    /// The endpoint objects in its table, which die with its region.
-    endpoints: [Option<HandleValue>; 2],
+}
+
+impl Native {
+    /// Close its region, as for a single loaded program. A run that was stopped has had its
+    /// region cancelled already.
+    fn close(
+        &self,
+        regions: &Regions,
+        evidence: &mut EvidenceRuntime,
+        stopped: bool,
+        budget: &mut AllocBudget,
+    ) -> Result<(u64, u64), &'static str> {
+        let most = (self.calls, LOADED_ENTRIES + MAX_LOADED_ESCROW);
+        self.loaded.retire(regions, evidence, most, stopped, budget)
+    }
 }
 
 /// One run of the service.
@@ -200,6 +209,7 @@ enum Call {
 #[inline(never)]
 pub(super) fn run_pair<I: LoadedIo>(
     sched: &mut Scheduler<'_>,
+    regions: &Regions,
     evidence: &mut EvidenceRuntime,
     enter: &mut LoadedEntry<'_>,
     window: LoadedWindow,
@@ -223,9 +233,10 @@ pub(super) fn run_pair<I: LoadedIo>(
     let mut route = ServiceRoute::new(LOADED_SERVICE, budget).map_err(|_| PAIR)?;
 
     // The client, with its endpoint.
-    let (handles, held) = grant_loaded(sched, MAILBOX_RIGHTS, PAIR_GRANT, budget)?;
+    let loaded = Loaded::admit(regions, LOADED_THREAD, MAILBOX_RIGHTS, PAIR_GRANT, budget)?;
+    let handles = loaded.handles;
     let mut ipc_box: Vec<LoadedIpcState> = Vec::new();
-    let ipc = ensure_loaded_ipc(&mut ipc_box, handles.child, budget).map_err(|_| PAIR)?;
+    let ipc = ensure_loaded_ipc(&mut ipc_box, handles.number, budget).map_err(|_| PAIR)?;
     let (user, kernel) = ipc
         .channels
         .create_channel(
@@ -239,10 +250,12 @@ pub(super) fn run_pair<I: LoadedIo>(
         .map_err(|_| PAIR)?;
     ipc.endpoints[CLIENT_EP] = Some(user);
     ipc.endpoints[CLIENT_EP ^ 1] = Some(kernel);
-    let client_ep = endpoint_object(sched, handles, CLIENT_EP, budget)?;
-    spawn_native(sched, LOADED_THREAD, handles.child, budget)?;
+    let client_ep = endpoint_object(regions, handles, CLIENT_EP, budget)?;
+    loaded
+        .spawn(sched, LOADED_CALL_COUNT, budget)
+        .map_err(|_| SCHED)?;
     let next = dispatch(sched, budget)?;
-    if !running(sched, LOADED_THREAD, handles.child, &next) {
+    if !loaded.runs(sched, &next) {
         return Err(SCHED);
     }
     let composed = compose_loaded(client_file, isa, window, false, budget, [0; 16])?;
@@ -251,20 +264,18 @@ pub(super) fn run_pair<I: LoadedIo>(
     composed.stage(enter, None::<&mut I>, budget)?;
     drop(composed);
     let mut client = Native {
-        handles,
-        held,
-        thread: LOADED_THREAD,
+        loaded,
         gateway: image.gateway,
         space: None,
         dispatcher: GatewayDispatcher::new(),
         calls: 0,
-        endpoints: [Some(client_ep), None],
     };
     let mut stop = enter(LoadedStep::Start(&image))?;
 
     let mut generation = 0;
     let mut run = Some(start_run(
         sched,
+        regions,
         supervisor,
         &mut route,
         &mut ipc_box,
@@ -289,10 +300,11 @@ pub(super) fn run_pair<I: LoadedIo>(
             Live::Client => &mut client,
             Live::Service => &mut current.native,
         };
-        let (handles, thread) = (program.handles, program.thread);
+        let loaded = program.loaded;
+        let (handles, thread) = (loaded.handles, loaded.thread);
         let call = match held {
             Some(call) => call,
-            None => admit(sched, evidence, program, stop, budget)?,
+            None => admit(regions, evidence, program, stop)?,
         };
         let (id, argument, mask, args) = match call {
             Call::Answered(value, status) => {
@@ -306,8 +318,7 @@ pub(super) fn run_pair<I: LoadedIo>(
                 args,
             } => (id, argument, mask, args),
         };
-        let to =
-            |sched: &Scheduler<'_>, rights| endpoint_index(sched, handles.table, argument, rights);
+        let to = |rights| endpoint_index(regions, handles.table, argument, rights);
         let stops = live == Live::Service
             && !faulted
             && match fault {
@@ -315,7 +326,7 @@ pub(super) fn run_pair<I: LoadedIo>(
                 PairFault::Received | PairFault::Suspended => {
                     id == CHANNEL_SEND_ID
                         && current.taken.is_some()
-                        && to(sched, Rights::WRITE) == Some(current.console)
+                        && to(Rights::WRITE) == Some(current.console)
                 }
                 PairFault::Dispatched => current.dispatched,
             };
@@ -330,26 +341,28 @@ pub(super) fn run_pair<I: LoadedIo>(
             if enter(LoadedStep::Reap)? != LoadedStop::Retired {
                 return Err(PAIR);
             }
-            end_run(&mut route, &mut ipc_box, &old, client.handles.child, budget)?;
+            let number = client.loaded.handles.number;
+            end_run(&mut route, &mut ipc_box, &old, number, budget)?;
             print_route(&mut route, route_sink)?;
             supervisor.yielded(sched, true, budget)?;
-            let child = old.native.handles.child;
-            if sched.region_step(RegionOp::Cancel(child), budget) != Ok(RegionReply::Done)
-                || sched.exit_current(0, budget, &NoopYield) != Ok(old.native.thread)
+            let stopped = old.native.loaded;
+            if regions.cancel(stopped.handles.child).is_err()
+                || sched.exit_current(0, budget, &NoopYield) != Ok(stopped.thread)
             {
                 return Err(SCHED);
             }
             let next = dispatch(sched, budget)?;
-            if !running(sched, client.thread, client.handles.child, &next) {
+            if !client.loaded.runs(sched, &next) {
                 return Err(SCHED);
             }
-            ended[generation] = Some(close_native(sched, evidence, &old.native, true, budget)?);
-            supervisor.closed(sched, child, budget)?;
+            ended[generation] = Some(old.native.close(regions, evidence, true, budget)?);
+            supervisor.closed(sched, stopped.handles.number, budget)?;
             let slot = supervisor.init.service_slot(LOADED_SERVICE).ok_or(PAIR)?;
             route.closed(&slot).map_err(|_| PAIR)?;
             generation += 1;
             run = Some(start_run(
                 sched,
+                regions,
                 supervisor,
                 &mut route,
                 &mut ipc_box,
@@ -374,26 +387,22 @@ pub(super) fn run_pair<I: LoadedIo>(
                         route.pause(current.route, false).map_err(|_| PAIR)?;
                         print_route(&mut route, route_sink)?;
                         sched
-                            .wake_remote(current.native.thread, &NoopYield)
+                            .wake_remote(current.native.loaded.thread, &NoopYield)
                             .map_err(|_| SCHED)?;
                     }
                 }
                 let next = sched
                     .yield_current(0, thread, budget, &NoopYield)
                     .map_err(|_| SCHED)?;
-                if running(sched, thread, handles.child, &next) {
+                if loaded.runs(sched, &next) {
                     stop = enter(LoadedStep::AfterYield)?;
                     continue;
                 }
-                let (other, home, becomes) = match live {
-                    Live::Client => (
-                        current.native.thread,
-                        current.native.handles.child,
-                        Live::Service,
-                    ),
-                    Live::Service => (client.thread, client.handles.child, Live::Client),
+                let (other, becomes) = match live {
+                    Live::Client => (&current.native.loaded, Live::Service),
+                    Live::Service => (&client.loaded, Live::Client),
                 };
-                if !running(sched, other, home, &next)
+                if !other.runs(sched, &next)
                     || enter(LoadedStep::Swap { slot: SLOT })? != LoadedStop::MemoryOk(0)
                 {
                     return Err(SCHED);
@@ -423,7 +432,7 @@ pub(super) fn run_pair<I: LoadedIo>(
             (_, CHANNEL_SEND_ID) if mask != 0 => (0, abi_err_bits(AbiErr::InvalidArgument)),
             (Live::Client, CHANNEL_SEND_ID) => {
                 let sent = loaded_channel_send(
-                    sched,
+                    regions,
                     enter,
                     handles,
                     &mut ipc_box,
@@ -435,12 +444,12 @@ pub(super) fn run_pair<I: LoadedIo>(
                     0,
                     budget,
                 )?;
-                if sent.1 != 0 || to(sched, Rights::WRITE) != Some(CLIENT_EP) {
+                if sent.1 != 0 || to(Rights::WRITE) != Some(CLIENT_EP) {
                     sent
                 } else {
                     let ipc = ipc_box.first_mut().ok_or(PAIR)?;
                     let request = take(ipc, CLIENT_EP ^ 1, budget)?;
-                    match route.submit(handles.child) {
+                    match route.submit(handles.number) {
                         Ok(_) => {
                             put(ipc, current.request ^ 1, &request, budget)?;
                             sent
@@ -452,7 +461,7 @@ pub(super) fn run_pair<I: LoadedIo>(
                 }
             }
             (Live::Service, CHANNEL_SEND_ID) => {
-                let at = to(sched, Rights::WRITE);
+                let at = to(Rights::WRITE);
                 if at == Some(current.console) {
                     // The route lets the run reach the console once, for the
                     // request it took, and never while it is suspended.
@@ -471,7 +480,7 @@ pub(super) fn run_pair<I: LoadedIo>(
                                 return Err(SCHED);
                             }
                             let next = dispatch(sched, budget)?;
-                            if !running(sched, client.thread, client.handles.child, &next)
+                            if !client.loaded.runs(sched, &next)
                                 || enter(LoadedStep::Swap { slot: SLOT })?
                                     != LoadedStop::MemoryOk(0)
                             {
@@ -484,7 +493,7 @@ pub(super) fn run_pair<I: LoadedIo>(
                         Some(Ok(())) => {
                             current.dispatched = true;
                             loaded_channel_send(
-                                sched,
+                                regions,
                                 enter,
                                 handles,
                                 &mut ipc_box,
@@ -501,7 +510,7 @@ pub(super) fn run_pair<I: LoadedIo>(
                     }
                 } else {
                     let sent = loaded_channel_send(
-                        sched,
+                        regions,
                         enter,
                         handles,
                         &mut ipc_box,
@@ -540,14 +549,13 @@ pub(super) fn run_pair<I: LoadedIo>(
                 }
             }
             (_, CHANNEL_RECEIVE_ID) => {
-                let takes =
-                    live == Live::Service && to(sched, Rights::READ) == Some(current.request);
+                let takes = live == Live::Service && to(Rights::READ) == Some(current.request);
                 if takes && current.taken.is_some() {
                     // One request at a time.
                     (abi_err_bits(AbiErr::BadState), 0)
                 } else {
                     let got = loaded_channel_receive(
-                        sched,
+                        regions,
                         enter,
                         handles,
                         &mut ipc_box,
@@ -575,21 +583,16 @@ pub(super) fn run_pair<I: LoadedIo>(
     outcome?;
 
     // The client exited, and the last run of the service never runs again.
-    if sched.exit_current(0, budget, &NoopYield) != Ok(client.thread) {
+    if sched.exit_current(0, budget, &NoopYield) != Ok(client.loaded.thread) {
         return Err(SCHED);
     }
     let last = run.take().ok_or(PAIR)?;
-    end_run(
-        &mut route,
-        &mut ipc_box,
-        &last,
-        client.handles.child,
-        budget,
-    )?;
-    let child = last.native.handles.child;
+    let number = client.loaded.handles.number;
+    end_run(&mut route, &mut ipc_box, &last, number, budget)?;
+    let service = last.native.loaded;
     let next = dispatch(sched, budget)?;
-    if !running(sched, last.native.thread, child, &next)
-        || sched.exit_current(0, budget, &NoopYield) != Ok(last.native.thread)
+    if !service.runs(sched, &next)
+        || sched.exit_current(0, budget, &NoopYield) != Ok(service.thread)
         || !matches!(
             dispatch(sched, budget)?,
             DispatchAction::Idle {
@@ -600,13 +603,13 @@ pub(super) fn run_pair<I: LoadedIo>(
     {
         return Err(SCHED);
     }
-    ended[generation] = Some(close_native(sched, evidence, &last.native, false, budget)?);
-    supervisor.closed(sched, child, budget)?;
+    ended[generation] = Some(last.native.close(regions, evidence, false, budget)?);
+    supervisor.closed(sched, service.handles.number, budget)?;
     let slot = supervisor.init.service_slot(LOADED_SERVICE).ok_or(PAIR)?;
     route.closed(&slot).map_err(|_| PAIR)?;
     print_route(&mut route, route_sink)?;
-    teardown_loaded_ipc(sched, &mut ipc_box, budget)?;
-    let spent = close_native(sched, evidence, &client, false, budget)?;
+    teardown_loaded_ipc(regions, &mut ipc_box)?;
+    let spent = client.close(regions, evidence, false, budget)?;
     if route.open_requests() != 0 {
         return Err(PAIR);
     }
@@ -637,8 +640,10 @@ fn retire_both(enter: &mut LoadedEntry<'_>, live: Live, started: bool) -> Result
 
 /// `init` starts a run of the service: its region, its endpoints and its
 /// thread. Its program starts the first time the client gives way.
+#[allow(clippy::too_many_arguments)]
 fn start_run(
     sched: &mut Scheduler<'_>,
+    regions: &Regions,
     supervisor: &mut LoadedSupervisor<'_>,
     route: &mut ServiceRoute,
     ipc_box: &mut [LoadedIpcState],
@@ -647,31 +652,31 @@ fn start_run(
     budget: &mut AllocBudget,
 ) -> Result<Run, &'static str> {
     let thread = *SERVICE_THREADS.get(generation).ok_or(PAIR)?;
-    let rights = supervisor.start(sched, idle, budget)?;
-    let (handles, held) = grant_loaded(sched, rights, PAIR_GRANT, budget)?;
-    supervisor.bind(handles.child)?;
+    let rights = supervisor.start(sched, regions, idle, budget)?;
+    let loaded = Loaded::admit(regions, thread, rights, PAIR_GRANT, budget)?;
+    let handles = loaded.handles;
+    supervisor.bind(handles.number)?;
     let slot = supervisor.init.service_slot(LOADED_SERVICE).ok_or(PAIR)?;
-    let route_run = route.start(&slot, handles.child).map_err(|_| PAIR)?;
+    let route_run = route.start(&slot, handles.number).map_err(|_| PAIR)?;
     let ipc = ipc_box.first_mut().ok_or(PAIR)?;
     let tid = ipc
         .channels
-        .spawn_thread(channel_thread(handles.child), budget)
+        .spawn_thread(channel_thread(handles.number), budget)
         .map_err(|_| PAIR)?;
     let request = open_pair(ipc, tid, None, budget)?;
     let console = open_pair(ipc, tid, Some(ServiceKind::Console), budget)?;
-    let request_object = endpoint_object(sched, handles, request, budget)?;
-    let console_object = endpoint_object(sched, handles, console, budget)?;
-    spawn_native(sched, thread, handles.child, budget)?;
+    let request_object = endpoint_object(regions, handles, request, budget)?;
+    let console_object = endpoint_object(regions, handles, console, budget)?;
+    loaded
+        .spawn(sched, LOADED_CALL_COUNT, budget)
+        .map_err(|_| SCHED)?;
     Ok(Run {
         native: Native {
-            handles,
-            held,
-            thread,
+            loaded,
             gateway: 0,
             space: None,
             dispatcher: GatewayDispatcher::new(),
             calls: 0,
-            endpoints: [Some(request_object), Some(console_object)],
         },
         route: route_run,
         request,
@@ -780,7 +785,7 @@ fn channel_thread(home_region: RegionId) -> ThreadConfig {
 /// An endpoint object for `idx` in a program's table: read and write,
 /// nothing else.
 fn endpoint_object(
-    sched: &mut Scheduler<'_>,
+    regions: &Regions,
     handles: UserHandles,
     idx: usize,
     budget: &mut AllocBudget,
@@ -788,27 +793,17 @@ fn endpoint_object(
     let mut opts = CreateOptions::value_cell(idx as u64);
     opts.kind = ObjectKind::ChannelEndpoint;
     opts.initial_rights = Rights::READ.union(Rights::WRITE);
-    let mut access = sched.process_access().map_err(|_| PAIR)?;
-    access
-        .create_object(handles.table, handles.child, opts, None, budget)
+    regions
+        .create(handles.table, &opts, budget)
         .map_err(|_| PAIR)
 }
 
 /// The endpoint that `bits` names in `table`, if it holds `rights`.
-fn endpoint_index(
-    sched: &Scheduler<'_>,
-    table: TableId,
-    bits: u64,
-    rights: Rights,
-) -> Option<usize> {
+fn endpoint_index(regions: &Regions, table: TableKey, bits: u64, rights: Rights) -> Option<usize> {
     let hv = decode_handle(bits).ok()?;
-    let root = sched.regions().ok()?;
     let kind = Some(ObjectKind::ChannelEndpoint);
-    let (_, object) = root
-        .objects
-        .authorize(&root.core, table, hv, kind, rights)
-        .ok()?;
-    usize::try_from(object.value).ok()
+    let found = regions.find(table, hv, kind, rights).ok()?;
+    usize::try_from(found.value).ok()
 }
 
 /// The message waiting at the kernel's end `idx`.
@@ -842,34 +837,6 @@ fn put(
         .map_err(|_| PAIR)
 }
 
-fn spawn_native(
-    sched: &mut Scheduler<'_>,
-    id: u64,
-    home_region: RegionId,
-    budget: &mut AllocBudget,
-) -> Result<(), &'static str> {
-    let spec = ThreadSpec {
-        id,
-        home_region,
-        group: 1,
-        base_priority: 4,
-        budget_ceiling: PAIR_GRANT.priority_ceiling,
-        lane: LaneKind::Ready,
-        deadline_ns: None,
-        cancel_severity: 0,
-        initial_cpu: 0,
-        home_node: 0,
-        pinned: true,
-        budget: BudgetMode::Own {
-            remaining_ns: LOADED_CALL_COUNT,
-            exhaustion: ExhaustionPolicy::Fail,
-        },
-    };
-    sched
-        .spawn_thread(spec, budget, &NoopYield)
-        .map_err(|_| SCHED)
-}
-
 fn dispatch(
     sched: &mut Scheduler<'_>,
     budget: &mut AllocBudget,
@@ -877,28 +844,13 @@ fn dispatch(
     sched.dispatch_cpu(0, budget, &NoopYield).map_err(|_| SCHED)
 }
 
-/// `thread`, of `home`, runs now.
-fn running(sched: &Scheduler<'_>, thread: u64, home: RegionId, action: &DispatchAction) -> bool {
-    matches!(
-        action,
-        DispatchAction::Switch {
-            to,
-            lane: LaneKind::Ready,
-            ..
-        } if *to == thread
-    ) && sched.thread(thread).is_ok_and(|t| {
-        t.home_region == home && matches!(t.state, ThreadState::Running { cpu: 0, .. })
-    })
-}
-
 /// Admit one gateway call of `program` as for a single loaded program, and
 /// charge it to its region.
 fn admit(
-    sched: &mut Scheduler<'_>,
+    regions: &Regions,
     evidence: &EvidenceRuntime,
     program: &mut Native,
     stop: LoadedStop,
-    budget: &mut AllocBudget,
 ) -> Result<Call, &'static str> {
     let LoadedStop::Call {
         root,
@@ -917,12 +869,7 @@ fn admit(
     }
     let space = bind_space(&mut program.space, root, gateway).ok_or("reason=loaded_gateway")?;
     let expected = native_call_name(id).ok_or("reason=loaded_call")?;
-    let child = program.handles.child;
-    if program.calls >= LOADED_CALL_COUNT
-        || sched
-            .region_step(RegionOp::SpendCpu(child, 1), budget)
-            .is_err()
-    {
+    if program.calls >= LOADED_CALL_COUNT || regions.charge(&program.loaded.handles).is_err() {
         return Err("reason=loaded_accounting");
     }
     program.calls += 1;
@@ -965,101 +912,6 @@ fn admit(
         mask,
         args,
     })
-}
-
-/// Close a program's region, as for a single loaded program, and check what
-/// it spent and that nothing it held still works. A stopped run's region
-/// is cancelled already.
-fn close_native(
-    sched: &mut Scheduler<'_>,
-    evidence: &mut EvidenceRuntime,
-    program: &Native,
-    stopped: bool,
-    budget: &mut AllocBudget,
-) -> Result<(u64, u64), &'static str> {
-    let child = program.handles.child;
-    let (live_entries, before_spent, before_prot, before_free) = {
-        let root = sched.regions().map_err(|_| REGION)?;
-        let acc = root.core.account(child).map_err(|_| REGION)?;
-        (
-            root.objects.owned_entry_count(child) as u64,
-            acc.cpu_spent,
-            acc.cpu_protected.unwrap_or(0),
-            acc.cpu_free,
-        )
-    };
-    if live_entries > LOADED_ENTRIES + MAX_LOADED_ESCROW as u64
-        || before_spent < program.calls
-        || before_spent
-            .checked_add(before_prot)
-            .and_then(|v| v.checked_add(before_free))
-            != Some(PAIR_GRANT.cpu)
-    {
-        return Err(REGION);
-    }
-    let ops = [
-        RegionOp::Cancel(child),
-        RegionOp::Drain(child),
-        RegionOp::Finalize(child),
-        RegionOp::Close(child),
-    ];
-    for op in &ops[usize::from(stopped)..] {
-        if sched.region_step(*op, budget) != Ok(RegionReply::Done) {
-            return Err(REGION);
-        }
-    }
-    if stopped {
-        evidence
-            .emit_supervision_restart(ROOT_REGION, EVIDENCE_SVC_WITNESSD, budget)
-            .map_err(|_| "reason=nucleus_evidence")?;
-    }
-    evidence
-        .emit_teardown_audit(
-            1,
-            child,
-            AuditKind::ForcedFinalization,
-            program.thread,
-            budget,
-        )
-        .map_err(|_| "reason=nucleus_evidence")?;
-    let root = sched.regions().map_err(|_| REGION)?;
-    let closed = root.core.account(child).map_err(|_| REGION)?;
-    let tombstone = closed.tombstone.ok_or(REGION)?;
-    let spent = tombstone.final_cpu_spent;
-    let refund = PAIR_GRANT.cpu.checked_sub(spent).ok_or(REGION)?;
-    let UserHandles { table, issued, .. } = program.handles;
-    let alive = |hv: HandleValue| {
-        root.objects
-            .authorize(&root.core, table, hv, None, Rights::NONE)
-            .is_ok()
-    };
-    if closed.phase != RegionPhase::Closed
-        || tombstone.parent != Some(ROOT_REGION)
-        || tombstone.outcome != RegionOutcome::Cancelled(CancelKind::User)
-        || tombstone.historical_grant != PAIR_GRANT
-        || spent != before_spent + before_prot
-        || refund != before_free
-        || tombstone.leaked_obligations != 0
-        || root.objects.owned_entry_count(child) != 0
-        || root.objects.read_value(&root.core, table, issued).is_ok()
-        || alive(issued)
-        || program.endpoints.into_iter().flatten().any(alive)
-    {
-        return Err(REGION);
-    }
-    // The root's own handle to the same object outlived the region. The
-    // root then releases it.
-    let own = root.table_id;
-    if root.objects.read_value(&root.core, own, program.held) != Ok(LOADED_VALUE)
-        || sched.region_step(RegionOp::Release(program.held), budget) != Ok(RegionReply::Done)
-    {
-        return Err(REGION);
-    }
-    let root = sched.regions().map_err(|_| REGION)?;
-    if root.objects.read_value(&root.core, own, program.held) != Err(ObjectError::StaleHandle) {
-        return Err(REGION);
-    }
-    Ok((spent, refund))
 }
 
 #[cfg(test)]

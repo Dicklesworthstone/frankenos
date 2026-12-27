@@ -322,8 +322,10 @@ Charge a bounded CPU grant and bind the memory limit to the frame census.
 Dispatch two equal priority kernel workers. A worker returns to the scheduler
 at a bounded checkpoint after one delivered timer interrupt, preserving its
 private stack across turns. Use the next scheduler deadline as logical time
-until FRM.06 supplies calibrated elapsed time. Bind the scheduler to the same
-region tree that owns the mailbox. Before dispatch, arm four root one-shots
+until FRM.06 supplies calibrated elapsed time. The region tree that owns the
+mailbox goes by the same clock: after each timer interrupt the kernel passes the
+scheduler's time on to it. The scheduler asks no tree, because only the root has
+timers here and it does not close. Before dispatch, arm four root one-shots
 on CPU 0, one at each successive slice end. The first deadline must be visible
 before any thread has a slice. Then arm a root periodic timer keyed by zero
 with first deadline, interval and slack each half a slice. Coalesce both

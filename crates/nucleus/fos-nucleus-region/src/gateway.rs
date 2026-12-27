@@ -11,7 +11,8 @@
 
 use crate::cx::LabelSet;
 use crate::ring::{CompletionRing, Cqe, CqeStatus, RingError, Sqe};
-use crate::{CancelKind, RegionRuntime};
+use crate::shared::{At, Host, MemberKey, RegionTree, TableKey};
+use crate::{CancelKind, RegionError, RegionRuntime};
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
 use fos_nucleus_object::{HandleValue, ObjectError, RegionId, RegionPhase, Rights, TableId};
@@ -149,6 +150,24 @@ pub fn decode_handle(bits: u64) -> Result<HandleValue, AbiErr> {
     Ok(HandleValue::new((bits as u32) as usize, bits >> 32))
 }
 
+/// What a program hears when the regions refuse its call.
+impl From<RegionError> for AbiErr {
+    fn from(error: RegionError) -> Self {
+        match error {
+            RegionError::Stale => Self::BadHandle,
+            RegionError::Revoked => Self::Revoked,
+            RegionError::Denied => Self::AccessDenied,
+            RegionError::WrongKind => Self::WrongType,
+            RegionError::Closing | RegionError::WrongPhase => Self::RegionClosing,
+            RegionError::Busy => Self::Busy,
+            RegionError::Exhausted => Self::BudgetExhausted,
+            RegionError::NoSlot | RegionError::TooDeep => Self::LimitExceeded,
+            RegionError::OutOfMemory => Self::NoMemory,
+            _ => Self::BadState,
+        }
+    }
+}
+
 fn handle_error(error: ObjectError) -> AbiErr {
     match error {
         ObjectError::StaleHandle => AbiErr::BadHandle,
@@ -169,6 +188,44 @@ pub enum HandleOperation {
     Close,
     Duplicate(Rights),
     Replace(Rights),
+}
+
+/// What a handle call has done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandleReply {
+    /// The new handle, as the program gets it.
+    New(u64),
+    /// The handle is gone. If it was the last one, its object can be gone too.
+    Closed { object_ended: bool },
+}
+
+impl RegionTree {
+    /// Execute an admitted handle operation. The kernel supplies the running thread
+    /// and its table. Only the handle and the mask are user data.
+    pub fn handle_call<H: Host>(
+        &self,
+        at: &At<'_, H>,
+        who: MemberKey,
+        table: TableKey,
+        bits: u64,
+        operation: HandleOperation,
+        budget: &mut AllocBudget,
+    ) -> Result<HandleReply, AbiErr> {
+        let handle = decode_handle(bits)?;
+        let new = match operation {
+            HandleOperation::Close => {
+                let object_ended = self.release(at, who, table, handle)?;
+                return Ok(HandleReply::Closed { object_ended });
+            }
+            HandleOperation::Duplicate(mask) => {
+                self.duplicate(at, who, table, handle, mask, budget)?
+            }
+            HandleOperation::Replace(mask) => self.replace(at, who, table, handle, mask, budget)?,
+        };
+        // This cannot refuse, or the old handle would be gone without a new one: no table
+        // has a slot or a generation beyond 32 bits (`RegionTree::make_table`).
+        encode_handle(new).map(HandleReply::New)
+    }
 }
 
 impl RegionRuntime {

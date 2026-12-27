@@ -491,6 +491,11 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   A cancelled generation cannot require more storage when its replacement
   fits alongside the remaining live entries. Preserve deadline and slot order
   for all survivors, including after an allocation refusal.
+  Whoever has timers only for regions that it closes itself needs no tree here
+  (`fos-twuo4`). It calls `cancel_region_timers` when it closes one, and arms no
+  more for it. A tree can be bound only while no processor has a timer yet, so a
+  timer never changes from the one rule to the other. The rest of this list is
+  about a scheduler with a tree.
   The scheduler borrows one NUC.02 runtime exclusively for timer ownership.
   While bound, process creation, handle transfer and handle operations must
   use that same tree. Process access cannot replace the tree, advance time

@@ -2320,7 +2320,7 @@ impl<'r> Scheduler<'r> {
             || self
                 .cpus_slice()
                 .iter()
-                .any(|rq| rq.now_ns != regions.now())
+                .any(|rq| rq.now_ns != regions.now() || rq.timers.is_some())
         {
             return Err(SchedError::WrongState);
         }
@@ -2396,13 +2396,22 @@ impl<'r> Scheduler<'r> {
         Ok(reply)
     }
 
+    /// Timers belong to a region, and a bound tree says whether it is open. Without one,
+    /// whoever closes a region calls [`Self::cancel_region_timers`] and arms no more for it.
+    fn takes_timers(&self, region: RegionId) -> Result<(), SchedError> {
+        if let Some(tree) = self.regions.as_deref() {
+            tree.core.open(region)?;
+        }
+        Ok(())
+    }
+
     fn timer_port(
         &mut self,
         cpu: CpuId,
         region: RegionId,
         budget: &mut AllocBudget,
     ) -> Result<&mut TimerPort, SchedError> {
-        self.regions()?.core.open(region)?;
+        self.takes_timers(region)?;
         let rq = self.cpu_mut(cpu)?;
         Ok(match &mut rq.timers {
             Some(timers) => timers,
@@ -2475,7 +2484,7 @@ impl<'r> Scheduler<'r> {
         cpu: CpuId,
         region: RegionId,
     ) -> Result<Option<PortPacket>, SchedError> {
-        self.regions()?.core.open(region)?;
+        self.takes_timers(region)?;
         match &mut self.cpu_mut(cpu)?.timers {
             Some(timers) => Ok(timers.take(region)?),
             None => Ok(None),
@@ -2492,12 +2501,11 @@ impl<'r> Scheduler<'r> {
         let rq = self.cpus.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
         let sample = PreparedTime::new(now_ns, self.regions.as_deref());
         if let Some(timers) = &mut rq.timers {
-            let tree = self.regions.as_deref().ok_or(SchedError::WrongState)?;
+            let tree = self.regions.as_deref();
             // Carving has already clamped each grant to its ancestors.
             let survives = |owner| {
-                tree.core
-                    .account(owner)
-                    .is_ok_and(|account| account.grant.deadline > now_ns)
+                tree.and_then(|tree| tree.core.account(owner).ok())
+                    .is_some_and(|account| account.grant.deadline > now_ns)
             };
             timers.prepare_advance(now_ns, sample.grant_expires.then_some(&survives), budget)?;
         }

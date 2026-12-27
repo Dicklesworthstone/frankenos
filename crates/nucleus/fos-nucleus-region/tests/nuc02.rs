@@ -1,12 +1,15 @@
 //! Unit and Miri suite for `NUC.02` (`fos-yvfi6` and all 8 child units).
 #![forbid(unsafe_code)]
 
-use fos_frame_sync::AllocBudget;
-use fos_nucleus_object::{HandleValue, RegionPhase, Rights};
+use fos_frame_sync::{AllocBudget, AlreadyMaskedIrq, NoopYield};
+use fos_nucleus_object::{CreateOptions, HandleValue, RegionPhase, Rights};
+use fos_nucleus_region::shared::{
+    At, Cleaned, Destination, Evidence, Host, MemberKey, RegionKey, RegionTree,
+};
 use fos_nucleus_region::{
-    Budget, CancelKind, CleanupState, ObligationDecision, ObligationKind, Payer, ROOT_REGION,
-    RegionError, RegionOp, RegionOutcome, RegionReply, RegionRuntime, SUPPORTED_PAGE_SIZES,
-    Traffic,
+    Budget, CancelKind, CancelRequest, CleanupState, ObligationDecision, ObligationKind, Payer,
+    ROOT_REGION, RegionError, RegionOp, RegionOutcome, RegionReply, RegionRuntime,
+    SUPPORTED_PAGE_SIZES, Traffic,
 };
 
 /// `fos-7t7q` + `fos-u2qg`: funded close reserves, multi-dimensional carving, attribute meet,
@@ -280,6 +283,7 @@ fn fos_8s40_5f7m_cooperative_close_cancellation_and_resurrection_refusal() {
     for page_size in SUPPORTED_PAGE_SIZES {
         verify_process_table_isolation(page_size);
     }
+    verify_handle_calls();
     let mut budget = AllocBudget::unlimited();
     let root_b = Budget {
         cost: 20,
@@ -757,6 +761,242 @@ fn verify_process_table_isolation(page_size: u32) {
         assert_eq!(rt.objects.read_value(&rt.core, table, grant), Ok(31));
         rt.verify_invariants().unwrap();
     }
+}
+
+/// A kernel in which nothing happens by itself.
+struct Quiet;
+
+impl Host for Quiet {
+    type Mask = AlreadyMaskedIrq;
+
+    fn now(&self, _cpu: usize) -> u64 {
+        0
+    }
+
+    fn wake(&self, _cpu: usize, _thread: u64) {}
+
+    fn record(&self, _cpu: usize, _evidence: &Evidence) {}
+}
+
+/// The handle calls of a program (§10.3), which has a region and a table of its own.
+fn verify_handle_calls() {
+    use fos_nucleus_region::gateway::{
+        AbiErr, HandleOperation, HandleReply, decode_handle, encode_handle,
+    };
+
+    let alloc = &mut AllocBudget::unlimited();
+    let at = &At {
+        cpu: 0,
+        host: &Quiet,
+        mask: &AlreadyMaskedIrq,
+        hook: &NoopYield,
+    };
+    let root = MemberKey::first(RegionKey::ROOT);
+    // Fail each allocation in turn. Then nothing has changed, and a retry gets through.
+    let mut nth = 0;
+    loop {
+        nth += 1;
+        let tree = &RegionTree::try_new(0, Budget::cost(20), false, alloc).unwrap();
+        let fail = &mut AllocBudget::fail_on(nth);
+        let mut refused = false;
+        // More than the first block of places holds.
+        for _ in 0..6 {
+            let before = tree.recount(at, alloc).unwrap();
+            let mut open = || tree.open(at, root, 1, Budget::cost(1), None, fail);
+            let child = open().or_else(|error| {
+                assert_eq!(error, RegionError::OutOfMemory);
+                assert_eq!(tree.recount(at, alloc), Ok(before));
+                refused = true;
+                open()
+            });
+            let child = child.unwrap();
+            let before = tree.recount(at, alloc).unwrap();
+            let mut make = || tree.make_table(at, child, 2, 9, fail);
+            let table = make().or_else(|error| {
+                assert_eq!(error, RegionError::OutOfMemory);
+                assert_eq!(tree.recount(at, alloc), Ok(before));
+                refused = true;
+                make()
+            });
+            assert_eq!(table.unwrap().region, child);
+        }
+        if !refused {
+            break;
+        }
+    }
+    assert!(nth > 3, "only {nth} allocations");
+
+    let tree = &RegionTree::try_new(0, Budget::cost(20), false, alloc).unwrap();
+    let own = tree.make_table(at, root.region, 8, 9, alloc).unwrap();
+    let child = tree.open(at, root, 1, Budget::cost(8), None, alloc);
+    let child = child.unwrap();
+    let program = MemberKey::first(child);
+    let table = tree.make_table(at, child, 2, u32::MAX, alloc).unwrap();
+    let nested = tree.open(at, program, 2, Budget::cost(1), None, alloc);
+    let nested = nested.unwrap();
+    let mut cell = |value| {
+        let options = CreateOptions::value_cell(value);
+        tree.create(at, root, own, root.region, &options, alloc)
+            .unwrap()
+    };
+    let (private, source) = (cell(17), cell(29));
+    let value = |who, table, handle| {
+        let found = tree.find(at, who, table, handle, None, Rights::READ);
+        found.map(|found| found.value)
+    };
+    let to_program = |mask| Destination {
+        table,
+        owner: child,
+        mask,
+    };
+    let to = to_program(Rights::READ.union(Rights::DUPLICATE));
+    let issued = tree.transfer(at, root, own, source, to, alloc).unwrap();
+    // Equal wire values name different objects. A user lookup never falls
+    // through to the supervisor, including after the child goes away.
+    assert_eq!(private, issued);
+    assert_eq!(value(program, table, private), Ok(29));
+    assert_eq!(
+        tree.write(at, program, table, private, 0),
+        Err(RegionError::Denied)
+    );
+    assert_eq!(value(root, own, issued), Ok(17));
+    assert_eq!(value(root, own, source), Err(RegionError::Stale));
+    let bits = encode_handle(issued).unwrap();
+    assert_eq!(bits, 1 << 32);
+    assert_eq!(decode_handle(1), Err(AbiErr::BadHandle));
+    assert_eq!(
+        decode_handle(u64::MAX).and_then(encode_handle),
+        Ok(u64::MAX)
+    );
+    assert_eq!(
+        encode_handle(HandleValue::new(0, 1 << 32)),
+        Err(AbiErr::LimitExceeded)
+    );
+
+    let mut call = |who, table, bits, what| tree.handle_call(at, who, table, bits, what, alloc);
+    let count = || tree.recount(at, &mut AllocBudget::unlimited()).unwrap();
+    let close = HandleOperation::Close;
+    let duplicate = HandleOperation::Duplicate(Rights::READ);
+    let before = count();
+    // Nobody but the program itself, and it nowhere but in its own table.
+    for (who, table) in [
+        (root, table),
+        (program, own),
+        (MemberKey::first(nested), table),
+    ] {
+        for what in [close, duplicate] {
+            assert_eq!(call(who, table, bits, what), Err(AbiErr::AccessDenied));
+        }
+    }
+    assert_eq!(count(), before);
+    // The copy uses slot one, with no DUPLICATE right. A stale retry
+    // must also fail after the same slot is recycled below.
+    let returned = bits | 1;
+    assert_eq!(
+        call(program, table, bits, duplicate),
+        Ok(HandleReply::New(returned))
+    );
+    assert_eq!(
+        call(program, table, returned, duplicate),
+        Err(AbiErr::AccessDenied)
+    );
+    assert_eq!(
+        call(program, table, bits, duplicate),
+        Err(AbiErr::LimitExceeded)
+    );
+    // A full table still permits replacement in place. A zero mask
+    // removes READ, and requesting all the original rights cannot restore it.
+    let full = count();
+    let remove = HandleOperation::Replace(Rights::NONE);
+    let successor = (2 << 32) | 1;
+    assert_eq!(
+        call(program, table, returned, remove),
+        Ok(HandleReply::New(successor))
+    );
+    for what in [remove, close, duplicate] {
+        assert_eq!(call(program, table, returned, what), Err(AbiErr::BadHandle));
+    }
+    let restore = HandleOperation::Replace(Rights::READ.union(Rights::DUPLICATE));
+    let denied = (3 << 32) | 1;
+    assert_eq!(
+        call(program, table, successor, restore),
+        Ok(HandleReply::New(denied))
+    );
+    let handle = decode_handle(denied).unwrap();
+    assert_eq!(value(program, table, handle), Err(RegionError::Denied));
+    assert_eq!(
+        call(program, table, denied, duplicate),
+        Err(AbiErr::AccessDenied)
+    );
+    assert_eq!(count(), full);
+    // Its two entries, and the name of the region that it opened without a handle.
+    let books = || tree.look(at, child).unwrap().memory_local;
+    assert_eq!(books(), 3);
+    let stays = Ok(HandleReply::Closed {
+        object_ended: false,
+    });
+    assert_eq!(call(program, table, denied, close), stays);
+    assert_eq!(count(), before);
+    let again = (4 << 32) | 1;
+    assert_eq!(
+        call(program, table, bits, duplicate),
+        Ok(HandleReply::New(again))
+    );
+    assert_eq!(
+        call(program, table, returned, close),
+        Err(AbiErr::BadHandle)
+    );
+    let copy = decode_handle(again).unwrap();
+    assert_eq!(value(program, table, copy), Ok(29));
+    assert_eq!(count(), full);
+
+    // Leave both entries to finalization. A program that is told to go gets nothing new.
+    let end = |region| {
+        let user = CancelRequest::of(CancelKind::User);
+        tree.cancel(at, region, user).unwrap();
+        tree.drain(at, region, None).unwrap();
+        tree.finalize(at, region).unwrap();
+        assert_eq!(tree.clean(at, region, 99), Ok(Cleaned::All));
+        tree.close(at, region).unwrap();
+    };
+    end(nested);
+    assert_eq!(books(), 3);
+    tree.give_up(at, nested).unwrap();
+    assert_eq!(books(), 2);
+    let user = CancelRequest::of(CancelKind::User);
+    tree.cancel(at, child, user).unwrap();
+    for what in [duplicate, remove] {
+        assert_eq!(call(program, table, bits, what), Err(AbiErr::RegionClosing));
+    }
+    end(child);
+    for handle in [issued, copy] {
+        assert_eq!(value(program, table, handle), Err(RegionError::NoTable));
+    }
+    assert_eq!(call(program, table, bits, close), Err(AbiErr::BadState));
+    tree.give_up(at, child).unwrap();
+    assert_eq!(value(program, table, issued), Err(RegionError::NoRegion));
+    let left = count();
+    assert_eq!((left.live, left.closed), (1, 0));
+    assert_eq!((left.entries, left.objects), (1, 1));
+    assert_eq!(value(root, own, private), Ok(17));
+
+    // A refused replacement must leave the only handle usable. Its close ends the object.
+    let child = tree.open(at, root, 1, Budget::cost(8), None, alloc);
+    let program = MemberKey::first(child.unwrap());
+    let table = tree.make_table(at, program.region, 1, 1, alloc).unwrap();
+    let options = CreateOptions::value_cell(31);
+    let only = tree
+        .create(at, program, table, program.region, &options, alloc)
+        .unwrap();
+    let before = count();
+    let bits = encode_handle(only).unwrap();
+    let mut call = |what| tree.handle_call(at, program, table, bits, what, alloc);
+    assert_eq!(call(remove), Err(AbiErr::LimitExceeded));
+    assert_eq!(count(), before);
+    assert_eq!(value(program, table, only), Ok(31));
+    assert_eq!(call(close), Ok(HandleReply::Closed { object_ended: true }));
+    assert_eq!(call(close), Err(AbiErr::BadHandle));
+    assert_eq!(count().objects, before.objects - 1);
 }
 
 /// `fos-vn5h`: exact two-granule (4 KiB and 16 KiB) hand-worked 12-unit cost trace replay.

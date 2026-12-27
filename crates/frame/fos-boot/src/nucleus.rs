@@ -25,10 +25,7 @@ pub use fos_frame_api::trap::{
 pub use fos_frame_mm::{BootPages, HEAP_PAGES};
 use fos_frame_pci::{Arp, Console, Device, Disk, Nic, SECTOR};
 use fos_frame_sync::{AllocBudget, NoopYield};
-use fos_nucleus_object::{
-    CreateOptions, HandleValue, ObjectError, ObjectId, ObjectKind, RegionId, RegionPhase, Rights,
-    TableId, TransferSpec,
-};
+use fos_nucleus_object::{CreateOptions, HandleValue, ObjectKind, RegionId, RegionPhase, Rights};
 use fos_nucleus_region::atlas::{
     AtlasError, AtlasLogRecord, AtlasRecordKind, AtlasReplica, CallerScope,
     SUPPORTED_SCHEMA_VERSION, StatementKind,
@@ -49,9 +46,9 @@ pub use fos_nucleus_region::elf_loader::TargetIsa;
 use fos_nucleus_region::elf_loader::{self, LoaderResourceLedger, PF_W, PF_X, ProgramStart};
 use fos_nucleus_region::evidence::{AuditKind, EvidenceError, EvidenceRuntime};
 use fos_nucleus_region::gateway::{
-    AbiErr, AbiOutcome, GatewayDispatcher, GatewayMapping, HandleOperation, NATIVE_ABI_VERSION,
-    NATIVE_CALL_TABLE, Personality, ProcessSpace, TrapDisposition, TrapRequest, decode_handle,
-    encode_handle,
+    AbiErr, AbiOutcome, GatewayDispatcher, GatewayMapping, HandleOperation, HandleReply,
+    NATIVE_ABI_VERSION, NATIVE_CALL_TABLE, Personality, ProcessSpace, TrapDisposition, TrapRequest,
+    decode_handle, encode_handle,
 };
 use fos_nucleus_region::init_supervisor::{
     AuditEventKind, AuditPool, InitError, InitSupervisor, RestartPolicy, SerialAuditLine,
@@ -77,6 +74,7 @@ use fos_nucleus_region::seccomp_landlock::{
     SECCOMP_RET_LOG, SeccompData, SockFilter, VerifiedBpfProgram, compose_seccomp_actions,
 };
 use fos_nucleus_region::sessiond::{JournalEventKind, SessionError, SessionRecord, SessionRuntime};
+use fos_nucleus_region::shared::{Census, RegionKey, TableKey};
 use fos_nucleus_region::virtio_pci;
 use fos_nucleus_region::virtio_ring_io::{
     self, BlockFrames, MAX_FRAME, NetFrames, NetLink, ProbeError, ProbeFrames, VirtioBlkBackend,
@@ -86,10 +84,7 @@ use fos_nucleus_region::warden::{
     EffectIdentity, EffectProposal, ExecutionProvenance, IndependentReceiver, MediationPosture,
     ReceiptOutcome, ResolvedTarget, RetryResolution, StandingGrant, WardenEngine, WardenError,
 };
-use fos_nucleus_region::{
-    Budget, CancelKind, ProcessAccess, ROOT_REGION, RegionClosedEvent, RegionError, RegionOp,
-    RegionOutcome, RegionReply, RegionRuntime,
-};
+use fos_nucleus_region::{Budget, ROOT_REGION, RegionError};
 use fos_nucleus_sched::port::{PortPacket, Signals, TriggerMode};
 use fos_nucleus_sched::timer::PeriodicTimer;
 use fos_nucleus_sched::{
@@ -7223,122 +7218,45 @@ const USER_GRANT: Budget = Budget {
     ..Budget::cost(0)
 };
 
-/// Kernel-owned binding for the one native process. Only slot and
-/// generation cross the gateway. The caller cannot supply a table ID.
-#[derive(Clone, Copy)]
-struct UserHandles {
-    table: TableId,
-    child: RegionId,
-    issued: HandleValue,
-}
-
-/// The workers have exited. Move their entry, keeping the object at home.
-fn grant_mailbox(
-    mut access: ProcessAccess<'_>,
-    source: HandleValue,
-    expected: u64,
-    budget: &mut AllocBudget,
-) -> Result<UserHandles, RegionError> {
-    let (child, table) = access.carve_process(
-        ROOT_REGION,
-        USER_GRANT,
-        USER_ENTRIES as usize,
-        u64::from(u32::MAX),
-        budget,
-    )?;
-    let root = access.inspect();
-    let process = root.core.account(child)?.process_id;
-    if process == root.core.account(ROOT_REGION)?.process_id
-        || root.objects.table(table)?.process_id != process
-    {
-        return Err(RegionError::Denied);
-    }
-    let src_table = root.table_id;
-    let handle = access.transfer(
-        TransferSpec {
-            src_table,
-            handle: source,
-            dst_table: table,
-            dst_region: child,
-            mask: Some(MAILBOX_RIGHTS),
-        },
-        budget,
-    )?;
-    if access.write_value(table, handle, 0) != Err(ObjectError::RightsDenied) {
-        return Err(RegionError::Denied);
-    }
-    let root = access.inspect();
-    let (entry, object) = root
-        .objects
-        .authorize(&root.core, table, handle, None, Rights::READ)?;
-    // Both fresh tables start at slot zero, generation one. The identical
-    // wire value must be stale for the workers and live only for the user.
-    if table == root.table_id
-        || handle != source
-        || entry.owner != child
-        || entry.rights != MAILBOX_RIGHTS
-        || object.home != ROOT_REGION
-        || root.objects.read_value(&root.core, table, handle) != Ok(expected)
-        || root.verify_invariants().is_err()
-    {
-        return Err(RegionError::Denied);
-    }
-    Ok(UserHandles {
-        table,
-        child,
-        issued: handle,
-    })
-}
-
 /// Check the returned value independently, without issuing another call.
 fn verify_copy(
-    mut access: ProcessAccess<'_>,
+    regions: &Regions,
     user: &UserHandles,
     expected: u64,
     returned: u64,
     replaced: Option<u64>,
+    budget: &mut AllocBudget,
 ) -> Result<(), RegionError> {
     let UserHandles {
         table,
         child,
         issued,
+        ..
     } = *user;
     let copy = decode_handle(returned).map_err(|_| RegionError::Denied)?;
-    if access.write_value(table, copy, 0) != Err(ObjectError::RightsDenied) {
-        return Err(RegionError::Denied);
-    }
-    let root = access.inspect();
-    let (original, _) = root
-        .objects
-        .authorize(&root.core, table, issued, None, MAILBOX_RIGHTS)?;
-    let (rights, read_result) = if let Some(old) = replaced {
+    let original = regions.find(table, issued, None, MAILBOX_RIGHTS)?;
+    let (rights, value) = if let Some(old) = replaced {
         let old = decode_handle(old).map_err(|_| RegionError::Denied)?;
         if copy.slot != old.slot
             || old.generation.0.checked_add(1) != Some(copy.generation.0)
-            || root.objects.read_value(&root.core, table, old) != Err(ObjectError::StaleHandle)
+            || regions.read(table, old) != Err(RegionError::Stale)
         {
             return Err(RegionError::Denied);
         }
-        (Rights::NONE, Err(ObjectError::RightsDenied))
+        (Rights::NONE, Err(RegionError::Denied))
     } else {
         (Rights::READ, Ok(expected))
     };
-    let (entry, object) = root
-        .objects
-        .authorize(&root.core, table, copy, None, rights)?;
+    let found = regions.find(table, copy, None, rights)?;
     if copy.slot == issued.slot
-        || original.owner != child
-        || original.rights != MAILBOX_RIGHTS
-        || entry.owner != child
-        || entry.object_id != original.object_id
-        || entry.object_generation != original.object_generation
-        || object.home != ROOT_REGION
-        || entry.rights != rights
-        || root.census().live_handles != 2
-        || root.core.account(child)?.memory_local != USER_ENTRIES
-        || root.objects.read_value(&root.core, table, copy) != read_result
-        || root.objects.read_value(&root.core, table, issued) != Ok(expected)
-        || root.verify_invariants().is_err()
+        || (original.owner, original.rights) != (child, MAILBOX_RIGHTS)
+        || (found.owner, found.rights) != (child, rights)
+        || (found.object, found.home) != (original.object, RegionKey::ROOT)
+        || regions.write(table, copy, 0) != Err(RegionError::Denied)
+        || regions.read(table, copy) != value
+        || regions.read(table, issued) != Ok(expected)
+        || regions.look(child)?.memory_local != USER_ENTRIES
+        || regions.count(budget)?.0.entries != 2
     {
         return Err(RegionError::Denied);
     }
@@ -8887,7 +8805,7 @@ const LOADED_THREAD: u64 = 4;
 /// The thread of the instance its supervisor kills (`fos-lbmwn`).
 const KILLED_THREAD: u64 = 5;
 /// The handle table slots each loaded instance is granted.
-const LOADED_ENTRIES: u64 = 16;
+const LOADED_ENTRIES: usize = 16;
 /// Memory units funded per loaded instance (entries + kernel objects + nested subregions).
 const LOADED_MEMORY: u64 = 48;
 /// Maximum nested child regions one loaded instance may carve via `region_open`.
@@ -9401,7 +9319,7 @@ impl<'a> LoadedSupervisor<'a> {
     }
 
     fn now(sched: &Scheduler<'_>) -> Result<u64, &'static str> {
-        Ok(sched.regions().map_err(|_| Self::REASON)?.now())
+        Ok(sched.cpu(0).map_err(|_| Self::REASON)?.now_ns)
     }
 
     /// Ask to start the next instance and return the rights it may hold. A
@@ -9410,6 +9328,7 @@ impl<'a> LoadedSupervisor<'a> {
     fn start(
         &mut self,
         sched: &mut Scheduler<'_>,
+        regions: &Regions,
         idle: &mut dyn FnMut() -> Result<(), &'static str>,
         budget: &mut AllocBudget,
     ) -> Result<Rights, &'static str> {
@@ -9419,7 +9338,7 @@ impl<'a> LoadedSupervisor<'a> {
         } else {
             match self.init.spawn_replacement(LOADED_SERVICE, now, budget) {
                 Err(InitError::BackoffNotElapsed { earliest_tick }) => {
-                    idle_until(sched, earliest_tick, idle, budget)?;
+                    idle_until(sched, regions, earliest_tick, idle, budget)?;
                     let now = Self::now(sched)?;
                     self.init.spawn_replacement(LOADED_SERVICE, now, budget)
                 }
@@ -9515,6 +9434,7 @@ impl<'a> LoadedSupervisor<'a> {
 #[inline(never)]
 fn idle_until(
     sched: &mut Scheduler<'_>,
+    regions: &Regions,
     at: u64,
     idle: &mut dyn FnMut() -> Result<(), &'static str>,
     budget: &mut AllocBudget,
@@ -9544,7 +9464,7 @@ fn idle_until(
         )
         || !matches!(&fired, Ok(Some(packet)) if expected(packet))
         || sched.take_timer_packet(0, ROOT_REGION) != Ok(None)
-        || sched.regions().map_err(|_| BACKOFF)?.now() != at
+        || regions.follow(sched) != Ok(at)
     {
         return Err(BACKOFF);
     }
@@ -9573,6 +9493,7 @@ fn consume_boot_csprng(
 
 fn run_loaded<I: LoadedIo>(
     sched: &mut Scheduler<'_>,
+    regions: &Regions,
     evidence: &mut EvidenceRuntime,
     program: LoadedProgram<'_, I>,
     idle: &mut dyn FnMut() -> Result<(), &'static str>,
@@ -9596,7 +9517,7 @@ fn run_loaded<I: LoadedIo>(
         let services = services.ok_or("reason=loaded_pair")?;
         let file = source.open(Some(&mut *services), budget)?;
         let ran = pair::run_pair(
-            sched, evidence, enter, window, file, isa, pair, services, idle, budget,
+            sched, regions, evidence, enter, window, file, isa, pair, services, idle, budget,
         )?;
         return Ok(LoadedRun {
             spent: ran.client.0,
@@ -9610,7 +9531,7 @@ fn run_loaded<I: LoadedIo>(
         None => Vec::new(),
     };
     let killed = if let Some(supervisor) = supervisor.first_mut() {
-        let rights = supervisor.start(sched, idle, budget)?;
+        let rights = supervisor.start(sched, regions, idle, budget)?;
         let file = source.open(services.as_deref_mut(), budget)?;
         let mut proc_rng = boot_csprng
             .as_mut()
@@ -9623,6 +9544,7 @@ fn run_loaded<I: LoadedIo>(
         let inst = if linux_personality {
             run_linux_instance(
                 sched,
+                regions,
                 evidence,
                 enter,
                 composed,
@@ -9638,6 +9560,7 @@ fn run_loaded<I: LoadedIo>(
             drop(proc_rng);
             run_instance(
                 sched,
+                regions,
                 evidence,
                 enter,
                 composed,
@@ -9654,7 +9577,10 @@ fn run_loaded<I: LoadedIo>(
         None
     };
     let supervised = match supervisor.first_mut() {
-        Some(supervisor) => (supervisor.start(sched, idle, budget)?, Some(supervisor)),
+        Some(supervisor) => (
+            supervisor.start(sched, regions, idle, budget)?,
+            Some(supervisor),
+        ),
         None => (MAILBOX_RIGHTS, None),
     };
     let file = source.open(services.as_deref_mut(), budget)?;
@@ -9666,13 +9592,11 @@ fn run_loaded<I: LoadedIo>(
         fos_kernel_crypto::csprng::ProcessCsprng::fill_at_random,
     );
     let composed = compose_loaded(file, isa, window, linux_personality, budget, at_random)?;
-    let dead = killed.map(|instance| DeadInstance {
-        handles: instance.handles,
-        extra_handles: instance.extra_handles,
-    });
+    let dead = killed.map(|instance| instance.handles);
     let ran = if linux_personality {
         run_linux_instance(
             sched,
+            regions,
             evidence,
             enter,
             composed,
@@ -9688,6 +9612,7 @@ fn run_loaded<I: LoadedIo>(
         drop(proc_rng);
         run_instance(
             sched,
+            regions,
             evidence,
             enter,
             composed,
@@ -9711,129 +9636,167 @@ fn run_loaded<I: LoadedIo>(
     })
 }
 
-/// Carve a funded process region for one loaded instance and move it a copy
-/// of a fresh root handle with `rights` (`READ | DUPLICATE`): the authority
-/// that must die with it. The root keeps the original, so the object
-/// outlives the instance.
-fn grant_loaded(
-    sched: &mut Scheduler<'_>,
-    rights: Rights,
-    grant: Budget,
-    budget: &mut AllocBudget,
-) -> Result<(UserHandles, HandleValue), &'static str> {
-    const REGION: &str = "reason=loaded_region";
-    // Carve first: the guarantee comes from memory the root's own entries
-    // have not taken.
-    let (child, table) = sched
-        .process_access()
-        .map_err(|_| REGION)?
-        .carve_process(
-            ROOT_REGION,
-            grant,
-            LOADED_ENTRIES as usize,
-            u64::from(u32::MAX),
-            budget,
-        )
-        .map_err(|_| REGION)?;
-    let RegionReply::Handle(held) = sched
-        .region_step(RegionOp::Create(ROOT_REGION, LOADED_VALUE), budget)
-        .map_err(|_| REGION)?
-    else {
-        return Err(REGION);
-    };
-    let RegionReply::Handle(value) = sched
-        .region_step(
-            RegionOp::Duplicate(held, MAILBOX_RIGHTS.union(Rights::TRANSFER)),
-            budget,
-        )
-        .map_err(|_| REGION)?
-    else {
-        return Err(REGION);
-    };
-    let mut access = sched.process_access().map_err(|_| REGION)?;
-    let src_table = access.inspect().table_id;
-    let issued = access
-        .transfer(
-            TransferSpec {
-                src_table,
-                handle: value,
-                dst_table: table,
-                dst_region: child,
-                mask: Some(rights),
-            },
-            budget,
-        )
-        .map_err(|_| REGION)?;
-    if access.write_value(table, issued, 0) != Err(ObjectError::RightsDenied) {
-        return Err(REGION);
-    }
-    let root = access.inspect();
-    let live = root
-        .objects
-        .authorize(&root.core, table, issued, None, Rights::READ);
-    if !live.is_ok_and(|(entry, object)| {
-        entry.owner == child && entry.rights == MAILBOX_RIGHTS && object.home == ROOT_REGION
-    }) || root.objects.read_value(&root.core, table, issued) != Ok(LOADED_VALUE)
-        || root.objects.read_value(&root.core, src_table, value) != Err(ObjectError::StaleHandle)
-        || root.objects.read_value(&root.core, src_table, held) != Ok(LOADED_VALUE)
-        || root.objects.owned_entry_count(child) != 1
-    {
-        return Err(REGION);
-    }
-    Ok((
-        UserHandles {
-            table,
-            child,
-            issued,
-        },
-        held,
-    ))
-}
-
+/// A program that the boot has let in, and what the root keeps for it.
 #[derive(Clone, Copy)]
-struct DeadInstance {
+struct Loaded {
     handles: UserHandles,
-    /// Additional bootstrap/device capability handles held by the killed
-    /// instance that must also be dead once its region closes.
-    extra_handles: [Option<HandleValue>; 4],
+    /// The root's own handle to the object that `handles.issued` leads to.
+    held: HandleValue,
+    thread: u64,
+    grant: Budget,
 }
 
+impl Loaded {
+    /// Open a funded region for one instance and move it a copy of a fresh root handle with
+    /// `rights` (`READ | DUPLICATE`): the authority that must die with it. The root keeps the
+    /// original, so the object outlives the instance.
+    #[inline(never)]
+    fn admit(
+        regions: &Regions,
+        thread: u64,
+        rights: Rights,
+        grant: Budget,
+        budget: &mut AllocBudget,
+    ) -> Result<Self, &'static str> {
+        let own = regions.own;
+        let mut held = None;
+        let who = (thread, grant, LOADED_ENTRIES);
+        let admitted = regions.admit(who, rights, budget, |budget| {
+            let kept = regions.create(own, &CreateOptions::value_cell(LOADED_VALUE), budget)?;
+            held = Some(kept);
+            let mask = MAILBOX_RIGHTS.union(Rights::TRANSFER);
+            regions.duplicate(own, kept, mask, budget)
+        });
+        match (admitted, held) {
+            (Ok(handles), Some(held))
+                if rights == MAILBOX_RIGHTS && regions.read(own, held) == Ok(LOADED_VALUE) =>
+            {
+                Ok(Self {
+                    handles,
+                    held,
+                    thread,
+                    grant,
+                })
+            }
+            _ => Err("reason=loaded_region"),
+        }
+    }
+
+    /// Its thread is ready, with time for `calls` calls.
+    fn spawn(
+        &self,
+        sched: &mut Scheduler<'_>,
+        calls: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<(), SchedError> {
+        let spec = ThreadSpec {
+            id: self.thread,
+            home_region: self.handles.number,
+            group: 1,
+            base_priority: 4,
+            budget_ceiling: self.grant.priority_ceiling,
+            lane: LaneKind::Ready,
+            deadline_ns: None,
+            cancel_severity: 0,
+            initial_cpu: 0,
+            home_node: 0,
+            pinned: true,
+            budget: BudgetMode::Own {
+                remaining_ns: calls,
+                exhaustion: ExhaustionPolicy::Fail,
+            },
+        };
+        sched.spawn_thread(spec, budget, &NoopYield)
+    }
+
+    /// Whether `action` lets its thread run.
+    fn runs(&self, sched: &Scheduler<'_>, action: &DispatchAction) -> bool {
+        matches!(
+            action,
+            DispatchAction::Switch {
+                to,
+                lane: LaneKind::Ready,
+                ..
+            } if *to == self.thread
+        ) && sched.thread(self.thread).is_ok_and(|thread| {
+            thread.home_region == self.handles.number
+                && matches!(thread.state, ThreadState::Running { cpu: 0, .. })
+        })
+    }
+
+    /// Its pages are unmapped. One that was killed is still in its last call: its region is
+    /// cancelled, and then its thread ends there. Afterwards no thread is left.
+    #[inline(never)]
+    fn stop(
+        &self,
+        sched: &mut Scheduler<'_>,
+        regions: &Regions,
+        killed: bool,
+        budget: &mut AllocBudget,
+    ) -> Result<(), &'static str> {
+        const SCHED: &str = "reason=loaded_schedule";
+        if killed
+            && (regions.cancel(self.handles.child).is_err()
+                || sched.exit_current(0, budget, &NoopYield) != Ok(self.thread))
+        {
+            return Err("reason=loaded_kill");
+        }
+        if sched.thread(self.thread).map_err(|_| SCHED)?.state != ThreadState::Exited
+            || !matches!(
+                sched.dispatch_cpu(0, budget, &NoopYield),
+                Ok(DispatchAction::Idle {
+                    next_deadline_ns: None,
+                    ..
+                })
+            )
+        {
+            return Err(SCHED);
+        }
+        Ok(())
+    }
+
+    /// Its thread has ended after `calls` calls, and it owns at most `entries` handles. Close
+    /// its region and let go of the object that it could read. Returns the processor time that
+    /// it used and what the root got back.
+    #[inline(never)]
+    fn retire(
+        &self,
+        regions: &Regions,
+        evidence: &mut EvidenceRuntime,
+        (calls, entries): (u64, usize),
+        killed: bool,
+        budget: &mut AllocBudget,
+    ) -> Result<(u64, u64), &'static str> {
+        const REGION: &str = "reason=loaded_region";
+        const EVIDENCE: &str = "reason=nucleus_evidence";
+        let retired = regions.retire(&self.handles, self.grant, entries, calls);
+        let used = retired.map_err(|_| REGION)?;
+        if killed {
+            evidence
+                .emit_supervision_restart(ROOT_REGION, EVIDENCE_SVC_WITNESSD, budget)
+                .map_err(|_| EVIDENCE)?;
+        }
+        let (region, kind) = (self.handles.number, AuditKind::ForcedFinalization);
+        evidence
+            .emit_teardown_audit(1, region, kind, self.thread, budget)
+            .map_err(|_| EVIDENCE)?;
+        let back = regions.take_back(self.held, LOADED_VALUE);
+        back.map_err(|_| REGION)?;
+        Ok(used)
+    }
+}
+
+/// What an instance has left behind.
 #[derive(Clone, Copy)]
 struct Instance {
     spent: u64,
     refund: u64,
     subregions_closed: u64,
     handles: UserHandles,
-    extra_handles: [Option<HandleValue>; 4],
 }
 
 const fn abi_err_bits(err: AbiErr) -> u64 {
     (1u64 << 32) | (err as u64)
-}
-
-const fn map_obj_err(err: ObjectError) -> AbiErr {
-    match err {
-        ObjectError::StaleHandle => AbiErr::BadHandle,
-        ObjectError::Revoked => AbiErr::Revoked,
-        ObjectError::RightsDenied | ObjectError::ExecuteDenied => AbiErr::AccessDenied,
-        ObjectError::WrongObjectKind => AbiErr::WrongType,
-        ObjectError::RegionClosing => AbiErr::RegionClosing,
-        ObjectError::Busy => AbiErr::Busy,
-        ObjectError::BudgetExhausted => AbiErr::BudgetExhausted,
-        ObjectError::SlotsExhausted => AbiErr::LimitExceeded,
-        ObjectError::OutOfMemory => AbiErr::NoMemory,
-        _ => AbiErr::BadState,
-    }
-}
-
-const fn map_region_err(err: RegionError) -> AbiErr {
-    match err {
-        RegionError::Exhausted => AbiErr::BudgetExhausted,
-        RegionError::Closing | RegionError::WrongPhase => AbiErr::RegionClosing,
-        RegionError::Busy => AbiErr::Busy,
-        RegionError::OutOfMemory => AbiErr::NoMemory,
-        _ => AbiErr::BadState,
-    }
 }
 
 const fn map_channel_err(err: ChannelError) -> AbiErr {
@@ -9858,8 +9821,8 @@ enum ServiceKind {
     Block,
 }
 
-/// `(dst_ep_idx, msg_seq, escrowed_handle, attenuated_rights, record_dead)`
-type EscrowEntry = (usize, u64, HandleValue, Rights, bool);
+/// `(dst_ep_idx, msg_seq, escrowed_handle, attenuated_rights)`
+type EscrowEntry = (usize, u64, HandleValue, Rights);
 
 /// Heap-boxed IPC + nested-region state for one live loaded process.
 /// Lazily allocated on first `region_open`, `channel_create`, or bootstrap
@@ -9871,16 +9834,13 @@ struct LoadedIpcState {
     endpoints: [Option<EndpointRef>; MAX_LOADED_CHANNELS * 2],
     closed: [bool; MAX_LOADED_CHANNELS * 2],
     service_kinds: [Option<ServiceKind>; MAX_LOADED_CHANNELS * 2],
-    /// Bootstrap + opened device capability handles minted into `handles.table`
-    /// so `supervise=restart` proves every one of them dies with its region.
-    issued_service_handles: [Option<HandleValue>; 4],
-    escrow_table: Option<TableId>,
+    escrow_table: Option<TableKey>,
     escrow_entries: [Option<EscrowEntry>; MAX_LOADED_ESCROW],
     /// Whether the message that the last `channel_receive` found carries a handle.
     carries: bool,
     /// How many channels `channel_create` has made.
     made: u32,
-    subregions: [Option<RegionId>; MAX_LOADED_SUBREGIONS],
+    subregions: [Option<RegionKey>; MAX_LOADED_SUBREGIONS],
     subregions_closed: u64,
     /// The policy for what the network and block services do for this program. It is there from
     /// the first `OPEN:NET` or `OPEN:BLK` on.
@@ -9888,10 +9848,18 @@ struct LoadedIpcState {
 }
 
 impl LoadedIpcState {
-    fn record_issued_service_handle(&mut self, hv: HandleValue) {
-        if let Some(slot) = self.issued_service_handles.iter_mut().find(|s| s.is_none()) {
-            *slot = Some(hv);
+    /// The table for handles that messages carry. It is there from the first one on.
+    fn escrow(
+        &mut self,
+        regions: &Regions,
+        child: RegionKey,
+        budget: &mut AllocBudget,
+    ) -> Result<TableKey, RegionError> {
+        if let Some(table) = self.escrow_table {
+            return Ok(table);
         }
+        let table = regions.table(child, MAX_LOADED_ESCROW, budget)?;
+        Ok(*self.escrow_table.insert(table))
     }
 
     /// Give back a place in a queue that this call has reserved and not used.
@@ -9910,49 +9878,25 @@ impl LoadedIpcState {
 }
 
 /// Let go of a handle that this call has made, moved or just found valid. The region that owns it
-/// is open, so nothing refuses that.
-fn drop_handle(
-    access: &mut ProcessAccess<'_>,
-    table: TableId,
-    handle: HandleValue,
-    budget: &mut AllocBudget,
-) {
-    let released = access.release_handle(table, handle, budget);
-    debug_assert_eq!(released, Ok(()));
+/// is open, so nothing refuses that. Returns whether it was the last one of its object.
+fn drop_handle(regions: &Regions, table: TableKey, handle: HandleValue) -> bool {
+    let released = regions.release(table, handle);
+    debug_assert!(released.is_ok(), "{released:?}");
+    released == Ok(true)
 }
 
-/// The end of a channel that `handle` names, with its object.
-fn end_named(
-    sched: &Scheduler<'_>,
-    table: TableId,
-    handle: HandleValue,
-) -> Option<(ObjectId, usize)> {
-    let root = sched.regions().ok()?;
+/// The end of a channel that `handle` names.
+fn end_named(regions: &Regions, table: TableKey, handle: HandleValue) -> Option<usize> {
     let kind = Some(ObjectKind::ChannelEndpoint);
-    let found = root
-        .objects
-        .authorize(&root.core, table, handle, kind, Rights::NONE);
-    let (entry, object) = found.ok()?;
-    Some((entry.object_id, usize::try_from(object.value).ok()?))
-}
-
-/// Whether the last handle to `object` is gone.
-fn unnamed(sched: &Scheduler<'_>, object: ObjectId) -> bool {
-    let root = sched.regions().ok();
-    root.and_then(|root| root.objects.objects().get(object))
-        .is_none_or(|object| object.refcount == 0)
+    let found = regions.find(table, handle, kind, Rights::NONE).ok()?;
+    usize::try_from(found.value).ok()
 }
 
 /// No handle names the program's end `end` of a channel any more. What was on its way to it goes
 /// too, which can take the last handle of another end. The kernel's end of a service goes with the
 /// program's. A channel with both ends closed gives its place back.
 #[inline(never)]
-fn end_closed(
-    sched: &mut Scheduler<'_>,
-    ipc: &mut LoadedIpcState,
-    end: usize,
-    budget: &mut AllocBudget,
-) {
+fn end_closed(regions: &Regions, ipc: &mut LoadedIpcState, end: usize) {
     const { assert!(MAX_LOADED_CHANNELS * 2 <= u16::BITS as usize) };
     let mut left = 1u16 << end;
     while left != 0 {
@@ -9968,8 +9912,8 @@ fn end_closed(
         }
         for slot in 0..MAX_LOADED_ESCROW {
             let carried = ipc.escrow_entries[slot].take_if(|(to, ..)| *to == end);
-            if let Some((_, _, handle, _, _)) = carried
-                && let Some(last) = release_carried(sched, ipc.escrow_table, handle, budget)
+            if let Some((_, _, handle, _)) = carried
+                && let Some(last) = release_carried(regions, ipc.escrow_table, handle)
             {
                 left |= 1 << last;
             }
@@ -9987,28 +9931,25 @@ fn end_closed(
 /// Let go of a handle that a message carried and nobody gets now. Returns the end of a channel that
 /// it was the last handle of.
 fn release_carried(
-    sched: &mut Scheduler<'_>,
-    table: Option<TableId>,
+    regions: &Regions,
+    table: Option<TableKey>,
     handle: HandleValue,
-    budget: &mut AllocBudget,
 ) -> Option<usize> {
     let table = table?;
-    let named = end_named(sched, table, handle);
-    let mut access = sched.process_access().ok()?;
-    drop_handle(&mut access, table, handle, budget);
-    let (object, end) = named?;
-    unnamed(sched, object).then_some(end)
+    let named = end_named(regions, table, handle);
+    let last = drop_handle(regions, table, handle);
+    named.filter(|_| last)
 }
 
 /// Whether `from` is the end `to`, or a message that waits at `from` carries an end that leads there.
-fn leads_to(sched: &Scheduler<'_>, ipc: &LoadedIpcState, from: usize, to: usize) -> bool {
+fn leads_to(regions: &Regions, ipc: &LoadedIpcState, from: usize, to: usize) -> bool {
     let mut met = 1u16 << from;
     loop {
         let before = met;
-        for (at, _, handle, _, _) in ipc.escrow_entries.iter().flatten() {
+        for (at, _, handle, _) in ipc.escrow_entries.iter().flatten() {
             if met & 1 << at != 0
                 && let Some(table) = ipc.escrow_table
-                && let Some((_, end)) = end_named(sched, table, *handle)
+                && let Some(end) = end_named(regions, table, *handle)
             {
                 met |= 1 << end;
             }
@@ -10099,7 +10040,6 @@ fn ensure_loaded_ipc<'a>(
             endpoints: [None; MAX_LOADED_CHANNELS * 2],
             closed: [false; MAX_LOADED_CHANNELS * 2],
             service_kinds: [None; MAX_LOADED_CHANNELS * 2],
-            issued_service_handles: [None; 4],
             escrow_table: None,
             escrow_entries: [None; MAX_LOADED_ESCROW],
             carries: false,
@@ -10114,13 +10054,13 @@ fn ensure_loaded_ipc<'a>(
 
 #[inline(never)]
 fn attach_service_channel(
-    sched: &mut Scheduler<'_>,
+    regions: &Regions,
     handles: UserHandles,
     ipc_box: &mut Vec<LoadedIpcState>,
     budget: &mut AllocBudget,
 ) -> Result<u64, &'static str> {
     const REGION: &str = "reason=loaded_region";
-    let ipc = ensure_loaded_ipc(ipc_box, handles.child, budget).map_err(|_| REGION)?;
+    let ipc = ensure_loaded_ipc(ipc_box, handles.number, budget).map_err(|_| REGION)?;
     let (user_ep, kernel_ep) = ipc
         .channels
         .create_channel(ipc.user_tid, ipc.svc_tid, 4, MAX_LOADED_IO, 1, budget)
@@ -10131,265 +10071,158 @@ fn attach_service_channel(
         .union(Rights::WRITE)
         .union(Rights::DUPLICATE)
         .union(Rights::TRANSFER);
-    let mut access = sched.process_access().map_err(|_| REGION)?;
-    let hv = access
-        .create_object(handles.table, handles.child, opts, None, budget)
+    let hv = regions
+        .create(handles.table, &opts, budget)
         .map_err(|_| REGION)?;
     ipc.endpoints[0] = Some(user_ep);
     ipc.endpoints[1] = Some(kernel_ep);
     ipc.service_kinds[0] = Some(ServiceKind::Bootstrap);
-    ipc.record_issued_service_handle(hv);
     encode_handle(hv).map_err(|_| REGION)
 }
 
-#[inline(never)]
-fn close_region_steps(
-    sched: &mut Scheduler<'_>,
-    region: RegionId,
-    budget: &mut AllocBudget,
-) -> Result<(), AbiErr> {
-    for op in [
-        RegionOp::Cancel(region),
-        RegionOp::Drain(region),
-        RegionOp::Finalize(region),
-        RegionOp::Close(region),
-    ] {
-        if sched.region_step(op, budget) != Ok(RegionReply::Done) {
-            return Err(AbiErr::BadState);
-        }
+/// The two registers of a call that has nothing to give if it refuses.
+fn answered(done: Result<(u64, u64), AbiErr>) -> (u64, u64) {
+    done.unwrap_or_else(|error| (0, abi_err_bits(error)))
+}
+
+/// What the gateway hears of a handle call.
+fn handle_outcome(reply: Result<HandleReply, AbiErr>) -> AbiOutcome {
+    match reply {
+        Ok(HandleReply::New(handle)) => AbiOutcome::Ok(handle),
+        Ok(HandleReply::Closed { .. }) => AbiOutcome::Ok(0),
+        Err(error) => AbiOutcome::Err(error),
     }
-    Ok(())
 }
 
 #[inline(never)]
 fn loaded_region_open(
-    sched: &mut Scheduler<'_>,
+    regions: &Regions,
     handles: UserHandles,
     ipc_box: &mut Vec<LoadedIpcState>,
     cpu_req: u64,
     mem_req: u64,
     budget: &mut AllocBudget,
-) -> (u64, u64) {
+) -> Result<(u64, u64), AbiErr> {
     if cpu_req < 2 {
-        return (0, abi_err_bits(AbiErr::InvalidArgument));
+        return Err(AbiErr::InvalidArgument);
     }
-    let ipc = match ensure_loaded_ipc(ipc_box, handles.child, budget) {
-        Ok(ipc) => ipc,
-        Err(e) => return (0, abi_err_bits(e)),
-    };
-    let Some(slot_idx) = ipc.subregions.iter().position(Option::is_none) else {
-        return (0, abi_err_bits(AbiErr::LimitExceeded));
-    };
-    let sub_grant = Budget {
+    let ipc = ensure_loaded_ipc(ipc_box, handles.number, budget)?;
+    let mut places = ipc.subregions.iter_mut();
+    let place = places.find(|place| place.is_none());
+    let place = place.ok_or(AbiErr::LimitExceeded)?;
+    let grant = Budget {
         cpu: cpu_req,
         memory_guarantee: mem_req,
         memory_limit: mem_req,
         priority_ceiling: LOADED_GRANT.priority_ceiling,
         ..Budget::cost(0)
     };
-    let sub_id = {
-        let Ok(mut access) = sched.process_access() else {
-            return (0, abi_err_bits(AbiErr::BadState));
-        };
-        match access.carve_subregion(handles.child, sub_grant, budget) {
-            Ok(id) => id,
-            Err(e) => return (0, abi_err_bits(map_region_err(e))),
-        }
-    };
-    let mut opts = CreateOptions::value_cell(sub_id as u64);
-    opts.kind = ObjectKind::Region;
-    opts.initial_rights = Rights::READ
+    let rights = Rights::READ
         .union(Rights::WRITE)
         .union(Rights::DUPLICATE)
         .union(Rights::REVOKE);
-    let created = {
-        let Ok(mut access) = sched.process_access() else {
-            return (0, abi_err_bits(AbiErr::BadState));
-        };
-        access.create_object(handles.table, handles.child, opts, Some(sub_id), budget)
-    };
-    match created {
-        Ok(hv) => match encode_handle(hv) {
-            Ok(bits) => {
-                ipc.subregions[slot_idx] = Some(sub_id);
-                (bits, 0)
-            }
-            Err(e) => {
-                if let Ok(mut access) = sched.process_access() {
-                    drop_handle(&mut access, handles.table, hv, budget);
-                }
-                if close_region_steps(sched, sub_id, budget).is_ok() {
-                    ipc.subregions_closed += 1;
-                }
-                (0, abi_err_bits(e))
-            }
-        },
-        Err(e) => {
-            if close_region_steps(sched, sub_id, budget).is_ok() {
-                ipc.subregions_closed += 1;
-            }
-            (0, abi_err_bits(map_obj_err(e)))
-        }
-    }
+    let (region, handle) = regions.open_below(&handles, grant, rights, budget)?;
+    *place = Some(region);
+    Ok((encode_handle(handle)?, 0))
 }
 
 #[inline(never)]
 fn loaded_region_close(
-    sched: &mut Scheduler<'_>,
+    regions: &Regions,
     handles: UserHandles,
     ipc_box: &mut [LoadedIpcState],
     bits: u64,
-    budget: &mut AllocBudget,
-) -> (u64, u64) {
-    let Ok(hv) = decode_handle(bits) else {
-        return (0, abi_err_bits(AbiErr::BadHandle));
-    };
-    let Some(ipc) = ipc_box.first_mut() else {
-        return (0, abi_err_bits(AbiErr::WrongType));
-    };
-    let (sub_id, slot_idx, refund) = {
-        let Ok(root) = sched.regions() else {
-            return (0, abi_err_bits(AbiErr::BadState));
-        };
-        let (_, obj) = match root.objects.authorize(
-            &root.core,
-            handles.table,
-            hv,
-            Some(ObjectKind::Region),
-            Rights::WRITE,
-        ) {
-            Ok(pair) => pair,
-            Err(e) => return (0, abi_err_bits(map_obj_err(e))),
-        };
-        let Some(sub_id) = obj.region_target else {
-            return (0, abi_err_bits(AbiErr::WrongType));
-        };
-        let Some(slot_idx) = ipc.subregions.iter().position(|&r| r == Some(sub_id)) else {
-            return (0, abi_err_bits(AbiErr::AccessDenied));
-        };
-        let Ok(acc) = root.core.account(sub_id) else {
-            return (0, abi_err_bits(AbiErr::BadState));
-        };
-        (sub_id, slot_idx, acc.cpu_free)
-    };
-    if let Err(e) = close_region_steps(sched, sub_id, budget) {
-        return (0, abi_err_bits(e));
-    }
-    ipc.subregions[slot_idx] = None;
+) -> Result<(u64, u64), AbiErr> {
+    let handle = decode_handle(bits)?;
+    let ipc = ipc_box.first_mut().ok_or(AbiErr::WrongType)?;
+    let kind = Some(ObjectKind::Region);
+    let found = regions.find(handles.table, handle, kind, Rights::WRITE)?;
+    let region = found.region.ok_or(AbiErr::WrongType)?;
+    let mut places = ipc.subregions.iter_mut();
+    let place = places.find(|place| **place == Some(region));
+    let place = place.ok_or(AbiErr::AccessDenied)?;
+    let refund = regions.look(region)?.cpu_free;
+    regions.close(region)?;
+    *place = None;
     ipc.subregions_closed += 1;
-    if let Ok(mut access) = sched.process_access() {
-        drop_handle(&mut access, handles.table, hv, budget);
-    }
-    (refund, 0)
+    drop_handle(regions, handles.table, handle);
+    Ok((refund, 0))
 }
 
 #[inline(never)]
 fn loaded_handle_revoke(
-    sched: &mut Scheduler<'_>,
+    regions: &Regions,
     handles: UserHandles,
     ipc_box: &mut [LoadedIpcState],
     bits: u64,
-    budget: &mut AllocBudget,
-) -> (u64, u64) {
-    let Ok(hv) = decode_handle(bits) else {
-        let c = abi_err_bits(AbiErr::BadHandle);
-        return (c, c);
-    };
-    let named = end_named(sched, handles.table, hv);
-    let Ok(mut access) = sched.process_access() else {
-        let c = abi_err_bits(AbiErr::BadState);
-        return (c, c);
-    };
-    match access.revoke_whole_object(handles.table, hv, 16, budget) {
-        Ok(_) => {
-            if let (Some((_, end)), Some(ipc)) = (named, ipc_box.first_mut()) {
-                end_closed(sched, ipc, end, budget);
-            }
-            (0, 0)
-        }
-        Err(e) => {
-            let c = abi_err_bits(map_obj_err(e));
-            (c, c)
-        }
+) -> Result<(), AbiErr> {
+    let handle = decode_handle(bits)?;
+    let named = end_named(regions, handles.table, handle);
+    regions.revoke(handles.table, handle)?;
+    if let (Some(end), Some(ipc)) = (named, ipc_box.first_mut()) {
+        end_closed(regions, ipc, end);
     }
+    Ok(())
 }
 
 #[inline(never)]
 fn loaded_channel_create(
-    sched: &mut Scheduler<'_>,
+    regions: &Regions,
     handles: UserHandles,
     ipc_box: &mut Vec<LoadedIpcState>,
     max_msgs_arg: u64,
     budget: &mut AllocBudget,
-) -> (u64, u64) {
+) -> Result<(u64, u64), AbiErr> {
     let max_msgs = if max_msgs_arg == 0 {
         4
     } else {
         usize::try_from(max_msgs_arg).unwrap_or(8).clamp(1, 8)
     };
-    let ipc = match ensure_loaded_ipc(ipc_box, handles.child, budget) {
-        Ok(ipc) => ipc,
-        Err(e) => return (0, abi_err_bits(e)),
-    };
-    let Some(pair) = (0..MAX_LOADED_CHANNELS)
+    let ipc = ensure_loaded_ipc(ipc_box, handles.number, budget)?;
+    let pair = (0..MAX_LOADED_CHANNELS)
         .find(|&p| ipc.endpoints[p * 2].is_none() && ipc.endpoints[p * 2 + 1].is_none())
-    else {
-        return (0, abi_err_bits(AbiErr::LimitExceeded));
-    };
+        .ok_or(AbiErr::LimitExceeded)?;
     let (idx_a, idx_b) = (pair * 2, pair * 2 + 1);
-    let (ep_a, ep_b) = match ipc.channels.create_channel(
-        ipc.user_tid,
-        ipc.user_tid,
-        max_msgs,
-        MAX_LOADED_IO,
-        1,
-        budget,
-    ) {
-        Ok(pair) => pair,
-        Err(e) => return (0, abi_err_bits(map_channel_err(e))),
-    };
+    let (ep_a, ep_b) = ipc
+        .channels
+        .create_channel(
+            ipc.user_tid,
+            ipc.user_tid,
+            max_msgs,
+            MAX_LOADED_IO,
+            1,
+            budget,
+        )
+        .map_err(map_channel_err)?;
     let rights = Rights::READ
         .union(Rights::WRITE)
         .union(Rights::DUPLICATE)
         .union(Rights::TRANSFER)
         .union(Rights::REVOKE);
-    let mk_opts = |idx: usize| {
+    let mut name = |idx: usize| {
         let mut opts = CreateOptions::value_cell(idx as u64);
         opts.kind = ObjectKind::ChannelEndpoint;
         opts.initial_rights = rights;
-        opts
+        regions.create(handles.table, &opts, budget)
     };
-    let Ok(mut access) = sched.process_access() else {
-        ipc.close_ends([ep_a, ep_b]);
-        return (0, abi_err_bits(AbiErr::BadState));
-    };
-    let hv_a =
-        match access.create_object(handles.table, handles.child, mk_opts(idx_a), None, budget) {
-            Ok(h) => h,
-            Err(e) => {
-                ipc.close_ends([ep_a, ep_b]);
-                return (0, abi_err_bits(map_obj_err(e)));
-            }
-        };
-    let hv_b =
-        match access.create_object(handles.table, handles.child, mk_opts(idx_b), None, budget) {
-            Ok(h) => h,
-            Err(e) => {
-                drop_handle(&mut access, handles.table, hv_a, budget);
-                ipc.close_ends([ep_a, ep_b]);
-                return (0, abi_err_bits(map_obj_err(e)));
-            }
-        };
-    let (Ok(bits_a), Ok(bits_b)) = (encode_handle(hv_a), encode_handle(hv_b)) else {
-        drop_handle(&mut access, handles.table, hv_a, budget);
-        drop_handle(&mut access, handles.table, hv_b, budget);
-        ipc.close_ends([ep_a, ep_b]);
-        return (0, abi_err_bits(AbiErr::LimitExceeded));
+    let named = name(idx_a).and_then(|hv_a| match name(idx_b) {
+        Ok(hv_b) => Ok((hv_a, hv_b)),
+        Err(error) => {
+            drop_handle(regions, handles.table, hv_a);
+            Err(error)
+        }
+    });
+    let (hv_a, hv_b) = match named {
+        Ok(both) => both,
+        Err(error) => {
+            ipc.close_ends([ep_a, ep_b]);
+            return Err(error.into());
+        }
     };
     ipc.endpoints[idx_a] = Some(ep_a);
     ipc.endpoints[idx_b] = Some(ep_b);
     ipc.made = ipc.made.saturating_add(1);
-    (bits_a, bits_b)
+    Ok((encode_handle(hv_a)?, encode_handle(hv_b)?))
 }
 
 fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
@@ -10467,7 +10300,7 @@ impl<'a> BoundedSlice<'a> {
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn open_service_endpoint(
-    sched: &mut Scheduler<'_>,
+    regions: &Regions,
     handles: UserHandles,
     ipc: &mut LoadedIpcState,
     dst_ep_idx: usize,
@@ -10502,39 +10335,25 @@ fn open_service_endpoint(
     let mut opts = CreateOptions::value_cell(idx_u as u64);
     opts.kind = ObjectKind::ChannelEndpoint;
     opts.initial_rights = rights;
-    let Ok(mut access) = sched.process_access() else {
+    let Ok(escrow_table) = ipc.escrow(regions, handles.child, budget) else {
         ipc.close_ends([user_ep, kernel_ep]);
-        answer.send(&mut ipc.channels, b"ERR:STATE", budget);
+        answer.send(&mut ipc.channels, b"ERR:NOMEM", budget);
         return;
     };
-    let escrow_table = match ipc.escrow_table {
-        Some(t) => t,
-        None => match access.create_escrow_table(handles.child, MAX_LOADED_ESCROW, budget) {
-            Ok(t) => {
-                ipc.escrow_table = Some(t);
-                t
-            }
-            Err(_) => {
-                ipc.close_ends([user_ep, kernel_ep]);
-                answer.send(&mut ipc.channels, b"ERR:NOMEM", budget);
-                return;
-            }
-        },
-    };
-    let Ok(esc_hv) = access.create_object(escrow_table, handles.child, opts, None, budget) else {
+    let Ok(esc_hv) = regions.create(escrow_table, &opts, budget) else {
         ipc.close_ends([user_ep, kernel_ep]);
         answer.send(&mut ipc.channels, b"ERR:LIMIT", budget);
         return;
     };
     let Some(reply_seq) = answer.send(&mut ipc.channels, ok_label, budget) else {
-        drop_handle(&mut access, escrow_table, esc_hv, budget);
+        drop_handle(regions, escrow_table, esc_hv);
         ipc.close_ends([user_ep, kernel_ep]);
         return;
     };
     ipc.endpoints[idx_u] = Some(user_ep);
     ipc.endpoints[idx_k] = Some(kernel_ep);
     ipc.service_kinds[idx_u] = Some(kind);
-    ipc.escrow_entries[esc_slot] = Some((dst_ep_idx, reply_seq, esc_hv, rights, true));
+    ipc.escrow_entries[esc_slot] = Some((dst_ep_idx, reply_seq, esc_hv, rights));
 }
 
 /// Fallibly allocate a zero-initialized heap buffer charged to `budget`.
@@ -10786,7 +10605,7 @@ fn loaded_date(enter: &mut LoadedEntry<'_>) -> Moment {
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn handle_service_send<I: LoadedIo>(
-    sched: &mut Scheduler<'_>,
+    regions: &Regions,
     enter: &mut LoadedEntry<'_>,
     handles: UserHandles,
     ipc: &mut LoadedIpcState,
@@ -10893,7 +10712,7 @@ fn handle_service_send<I: LoadedIo>(
             } else if body == b"OPEN:CON" {
                 if services.has_console() {
                     open_service_endpoint(
-                        sched,
+                        regions,
                         handles,
                         ipc,
                         ep_idx,
@@ -10915,14 +10734,14 @@ fn handle_service_send<I: LoadedIo>(
                 if !there {
                     reply.push_bytes(b"ERR:NO_DEV");
                 } else if ipc.warden.is_empty()
-                    && alloc_warden(services.os_release(), handles.child as u64, budget)
+                    && alloc_warden(services.os_release(), handles.number as u64, budget)
                         .map(|warden| ipc.warden = warden)
                         .is_err()
                 {
                     reply.push_bytes(b"ERR:NOMEM");
                 } else {
                     open_service_endpoint(
-                        sched, handles, ipc, ep_idx, answer, service, opened, budget,
+                        regions, handles, ipc, ep_idx, answer, service, opened, budget,
                     );
                     return;
                 }
@@ -11068,53 +10887,35 @@ fn handle_service_send<I: LoadedIo>(
 /// gets the rights that both the handle has and the program names. An error leaves it where it is.
 #[inline(never)]
 fn escrow_handle(
-    sched: &mut Scheduler<'_>,
+    regions: &Regions,
     handles: UserHandles,
     ipc: &mut LoadedIpcState,
     to: usize,
     (bits, rights): (u64, Rights),
     budget: &mut AllocBudget,
 ) -> Result<(usize, HandleValue, Rights), AbiErr> {
-    let handle = decode_handle(bits).map_err(|_| AbiErr::BadHandle)?;
+    let handle = decode_handle(bits)?;
     let mut entries = ipc.escrow_entries.iter();
     let slot = entries.position(Option::is_none);
     let slot = slot.ok_or(AbiErr::LimitExceeded)?;
-    let attenuated = {
-        let root = sched.regions().map_err(|_| AbiErr::BadState)?;
-        let found =
-            root.objects
-                .authorize(&root.core, handles.table, handle, None, Rights::TRANSFER);
-        found.map_err(map_obj_err)?.0.rights.intersect(rights)
-    };
+    let found = regions.find(handles.table, handle, None, Rights::TRANSFER)?;
+    let attenuated = found.rights.intersect(rights);
     // Messages that carry each other in a circle would wait for ever.
-    if let Some((_, end)) = end_named(sched, handles.table, handle)
-        && leads_to(sched, ipc, end, to)
+    if let Some(end) = end_named(regions, handles.table, handle)
+        && leads_to(regions, ipc, end, to)
     {
         return Err(AbiErr::InvalidArgument);
     }
-    let mut access = sched.process_access().map_err(|_| AbiErr::BadState)?;
-    let dst_table = match ipc.escrow_table {
-        Some(table) => table,
-        None => {
-            let made = access.create_escrow_table(handles.child, MAX_LOADED_ESCROW, budget);
-            *ipc.escrow_table.insert(made.map_err(map_obj_err)?)
-        }
-    };
-    let spec = TransferSpec {
-        src_table: handles.table,
-        handle,
-        dst_table,
-        dst_region: handles.child,
-        mask: Some(attenuated.union(Rights::TRANSFER)),
-    };
-    let moved = access.transfer(spec, budget).map_err(map_obj_err)?;
+    let table = ipc.escrow(regions, handles.child, budget)?;
+    let mask = attenuated.union(Rights::TRANSFER);
+    let moved = regions.transfer(handles.table, handle, (table, mask), budget)?;
     Ok((slot, moved, attenuated))
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn loaded_channel_send<I: LoadedIo>(
-    sched: &mut Scheduler<'_>,
+    regions: &Regions,
     enter: &mut LoadedEntry<'_>,
     handles: UserHandles,
     ipc_box: &mut [LoadedIpcState],
@@ -11129,20 +10930,10 @@ fn loaded_channel_send<I: LoadedIo>(
     let Ok(ep_hv) = decode_handle(ep_bits) else {
         return Ok((0, abi_err_bits(AbiErr::BadHandle)));
     };
-    let ep_idx = {
-        let Ok(root) = sched.regions() else {
-            return Ok((0, abi_err_bits(AbiErr::BadState)));
-        };
-        match root.objects.authorize(
-            &root.core,
-            handles.table,
-            ep_hv,
-            Some(ObjectKind::ChannelEndpoint),
-            Rights::WRITE,
-        ) {
-            Ok((_, obj)) => obj.value as usize,
-            Err(e) => return Ok((0, abi_err_bits(map_obj_err(e)))),
-        }
+    let end = Some(ObjectKind::ChannelEndpoint);
+    let ep_idx = match regions.find(handles.table, ep_hv, end, Rights::WRITE) {
+        Ok(found) => found.value as usize,
+        Err(e) => return Ok((0, abi_err_bits(e.into()))),
     };
     let Some(ipc) = ipc_box.first_mut() else {
         return Ok((0, abi_err_bits(AbiErr::BadHandle)));
@@ -11200,7 +10991,7 @@ fn loaded_channel_send<I: LoadedIo>(
     let mut escrowed = None;
     if xfer_bits != 0 {
         let carried = (xfer_bits, Rights::from_bits(xfer_rights_bits));
-        match escrow_handle(sched, handles, ipc, ep_idx ^ 1, carried, budget) {
+        match escrow_handle(regions, handles, ipc, ep_idx ^ 1, carried, budget) {
             Ok(taken) => escrowed = Some(taken),
             Err(e) => {
                 ipc.give_back(permit);
@@ -11212,13 +11003,13 @@ fn loaded_channel_send<I: LoadedIo>(
     let sent = (ipc.channels).channel_send_payload(Some(permit), ep_ref, message, &[], budget);
     let seq = sent.map_err(|_| "reason=loaded_channel")?;
     if let Some((esc_slot, esc_hv, attenuated)) = escrowed {
-        ipc.escrow_entries[esc_slot] = Some((ep_idx ^ 1, seq, esc_hv, attenuated, false));
+        ipc.escrow_entries[esc_slot] = Some((ep_idx ^ 1, seq, esc_hv, attenuated));
     }
     // Dispatch capability-scoped kernel service endpoints (`Bootstrap`, `Console`,
     // `Net`, `Block`) synchronously over their kernel peer endpoint.
     if let Some((kind, answer, services)) = service {
         handle_service_send(
-            sched, enter, handles, ipc, ep_idx, kind, answer, services, budget,
+            regions, enter, handles, ipc, ep_idx, kind, answer, services, budget,
         );
     }
     Ok((len as u64, 0))
@@ -11227,7 +11018,7 @@ fn loaded_channel_send<I: LoadedIo>(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn loaded_channel_receive(
-    sched: &mut Scheduler<'_>,
+    regions: &Regions,
     enter: &mut LoadedEntry<'_>,
     handles: UserHandles,
     ipc_box: &mut [LoadedIpcState],
@@ -11239,20 +11030,10 @@ fn loaded_channel_receive(
     let Ok(ep_hv) = decode_handle(ep_bits) else {
         return Ok((abi_err_bits(AbiErr::BadHandle), 0));
     };
-    let ep_idx = {
-        let Ok(root) = sched.regions() else {
-            return Ok((abi_err_bits(AbiErr::BadState), 0));
-        };
-        match root.objects.authorize(
-            &root.core,
-            handles.table,
-            ep_hv,
-            Some(ObjectKind::ChannelEndpoint),
-            Rights::READ,
-        ) {
-            Ok((_, obj)) => obj.value as usize,
-            Err(e) => return Ok((abi_err_bits(map_obj_err(e)), 0)),
-        }
+    let end = Some(ObjectKind::ChannelEndpoint);
+    let ep_idx = match regions.find(handles.table, ep_hv, end, Rights::READ) {
+        Ok(found) => found.value as usize,
+        Err(e) => return Ok((abi_err_bits(e.into()), 0)),
     };
     let Some(ipc) = ipc_box.first_mut() else {
         return Ok((abi_err_bits(AbiErr::BadHandle), 0));
@@ -11285,37 +11066,21 @@ fn loaded_channel_receive(
     }
     let mut recv_handle = 0u64;
     if let Some(entry) = carried
-        && let (Some((_, _, handle, rights, record_dead)), Some(esc_table)) =
-            (*entry, ipc.escrow_table)
+        && let (Some((_, _, handle, rights)), Some(table)) = (*entry, ipc.escrow_table)
     {
-        let Ok(mut access) = sched.process_access() else {
-            return Ok((abi_err_bits(AbiErr::BadState), 0));
-        };
-        match access.transfer(
-            TransferSpec {
-                src_table: esc_table,
-                handle,
-                dst_table: handles.table,
-                dst_region: handles.child,
-                mask: Some(rights),
-            },
-            budget,
-        ) {
+        match regions.transfer(table, handle, (handles.table, rights), budget) {
             Ok(moved) => {
                 *entry = None;
-                if record_dead {
-                    ipc.record_issued_service_handle(moved);
-                }
                 // The table ends before a slot or a generation needs more than 32 bits.
                 recv_handle = encode_handle(moved).map_err(|_| "reason=loaded_channel")?;
             }
             Err(e) => {
                 // Nobody can get a revoked one any more. The next call takes the message without it.
-                if e == ObjectError::Revoked {
+                if e == RegionError::Revoked {
                     *entry = None;
-                    drop_handle(&mut access, esc_table, handle, budget);
+                    drop_handle(regions, table, handle);
                 }
-                return Ok((abi_err_bits(map_obj_err(e)), 0));
+                return Ok((abi_err_bits(e.into()), 0));
             }
         }
     }
@@ -11325,26 +11090,26 @@ fn loaded_channel_receive(
     Ok((len, recv_handle))
 }
 
+/// The program has stopped. Close the regions that it left open, and its channels. Returns how many
+/// regions below its own there were.
 #[inline(never)]
 fn teardown_loaded_ipc(
-    sched: &mut Scheduler<'_>,
+    regions: &Regions,
     ipc_box: &mut Vec<LoadedIpcState>,
-    budget: &mut AllocBudget,
-) -> Result<(u64, [Option<HandleValue>; 4]), &'static str> {
+) -> Result<u64, &'static str> {
     let Some(mut ipc) = ipc_box.pop() else {
-        return Ok((0, [None; 4]));
+        return Ok(0);
     };
-    let issued = ipc.issued_service_handles;
-    for sub in ipc.subregions.iter_mut().rev() {
-        if let Some(sub_id) = sub.take() {
-            close_region_steps(sched, sub_id, budget).map_err(|_| "reason=loaded_region")?;
+    for region in ipc.subregions.iter_mut().rev() {
+        if let Some(region) = region.take() {
+            regions.close(region).map_err(|_| "reason=loaded_region")?;
             ipc.subregions_closed += 1;
         }
     }
     for ep in ipc.endpoints.into_iter().flatten() {
         ipc.close_ends([ep]);
     }
-    Ok((ipc.subregions_closed, issued))
+    Ok(ipc.subregions_closed)
 }
 
 /// A native program's address space as the gateway knows it, made at its
@@ -11428,12 +11193,13 @@ fn native_request(
 #[allow(clippy::too_many_arguments)]
 fn run_instance<I: LoadedIo>(
     sched: &mut Scheduler<'_>,
+    regions: &Regions,
     evidence: &mut EvidenceRuntime,
     enter: &mut LoadedEntry<'_>,
     composed: ComposedProgram<'_>,
     thread: u64,
     (rights, mut supervisor): (Rights, Option<&mut LoadedSupervisor<'_>>),
-    dead: Option<DeadInstance>,
+    dead: Option<UserHandles>,
     mut services: Option<&mut I>,
     mut refused: Option<&mut RefusedSink<'_>>,
     budget: &mut AllocBudget,
@@ -11443,77 +11209,26 @@ fn run_instance<I: LoadedIo>(
     const KILL: &str = "reason=loaded_kill";
     let mut image = composed.image;
     let kill = thread == KILLED_THREAD;
-    let (handles, held) = grant_loaded(sched, rights, LOADED_GRANT, budget)?;
-    let child = handles.child;
+    let loaded = Loaded::admit(regions, thread, rights, LOADED_GRANT, budget)?;
+    let handles = loaded.handles;
     if let Some(supervisor) = supervisor.as_deref_mut() {
-        supervisor.bind(child)?;
+        supervisor.bind(handles.number)?;
     }
     image.initial_handle = encode_handle(handles.issued).map_err(|_| REGION)?;
     let mut ipc_box: Vec<LoadedIpcState> = Vec::new();
     if services.is_some() {
-        image.service_handle = attach_service_channel(sched, handles, &mut ipc_box, budget)?;
+        image.service_handle = attach_service_channel(regions, handles, &mut ipc_box, budget)?;
     }
-    if let Some(dead_inst) = dead {
-        let old = dead_inst.handles;
-        let root = sched.regions().map_err(|_| REGION)?;
-        if old.table == handles.table
-            || old.child == child
-            || root
-                .objects
-                .read_value(&root.core, old.table, old.issued)
-                .is_ok()
-            || root
-                .objects
-                .authorize(&root.core, old.table, old.issued, None, Rights::NONE)
-                .is_ok()
-            || dead_inst.extra_handles.into_iter().flatten().any(|hv| {
-                root.objects
-                    .authorize(&root.core, old.table, hv, None, Rights::NONE)
-                    .is_ok()
-            })
-        {
-            return Err(KILL);
-        }
+    if dead.is_some_and(|old| !regions.is_gone(&old)) {
+        return Err(KILL);
     }
-    sched
-        .spawn_thread(
-            ThreadSpec {
-                id: thread,
-                home_region: child,
-                group: 1,
-                base_priority: 4,
-                budget_ceiling: LOADED_GRANT.priority_ceiling,
-                lane: LaneKind::Ready,
-                deadline_ns: None,
-                cancel_severity: 0,
-                initial_cpu: 0,
-                home_node: 0,
-                pinned: true,
-                budget: BudgetMode::Own {
-                    remaining_ns: LOADED_CALL_COUNT,
-                    exhaustion: ExhaustionPolicy::Fail,
-                },
-            },
-            budget,
-            &NoopYield,
-        )
+    loaded
+        .spawn(sched, LOADED_CALL_COUNT, budget)
         .map_err(|_| SCHED)?;
-    let running = |sched: &Scheduler, action: &DispatchAction| {
-        matches!(
-            action,
-            DispatchAction::Switch {
-                to,
-                lane: LaneKind::Ready,
-                ..
-            } if *to == thread
-        ) && sched.thread(thread).is_ok_and(|t| {
-            t.home_region == child && matches!(t.state, ThreadState::Running { cpu: 0, .. })
-        })
-    };
     let dispatch = sched
         .dispatch_cpu(0, budget, &NoopYield)
         .map_err(|_| SCHED)?;
-    if !running(sched, &dispatch) {
+    if !loaded.runs(sched, &dispatch) {
         return Err(SCHED);
     }
     composed.stage(enter, services.as_deref_mut(), budget)?;
@@ -11544,11 +11259,7 @@ fn run_instance<I: LoadedIo>(
         let Some(expected_name) = native_call_name(id) else {
             break Err("reason=loaded_call");
         };
-        if calls >= LOADED_CALL_COUNT
-            || sched
-                .region_step(RegionOp::SpendCpu(child, 1), budget)
-                .is_err()
-        {
+        if calls >= LOADED_CALL_COUNT || regions.charge(&handles).is_err() {
             break Err("reason=loaded_accounting");
         }
         calls += 1;
@@ -11578,7 +11289,7 @@ fn run_instance<I: LoadedIo>(
                     AbiOutcome::Ok(0)
                 }
                 THREAD_YIELD_ID => match sched.yield_current(0, thread, budget, &NoopYield) {
-                    Ok(next) if running(sched, &next) => AbiOutcome::Ok(0),
+                    Ok(next) if loaded.runs(sched, &next) => AbiOutcome::Ok(0),
                     _ => {
                         sched_err = Some(SCHED);
                         AbiOutcome::Err(AbiErr::BadState)
@@ -11596,25 +11307,16 @@ fn run_instance<I: LoadedIo>(
                     }
                 },
                 HANDLE_CLOSE_ID => {
+                    let table = handles.table;
                     let handle = decode_handle(argument).ok();
-                    let named = handle.and_then(|hv| end_named(sched, handles.table, hv));
-                    let Ok(mut access) = sched.process_access() else {
-                        return AbiOutcome::Err(AbiErr::BadState);
-                    };
-                    let out = access.native_handle_call(
-                        child,
-                        handles.table,
-                        argument,
-                        HandleOperation::Close,
-                        budget,
-                    );
-                    if out == AbiOutcome::Ok(0)
-                        && let (Some((object, end)), Some(ipc)) = (named, ipc_box.first_mut())
-                        && unnamed(sched, object)
+                    let named = handle.and_then(|hv| end_named(regions, table, hv));
+                    let reply = regions.call(table, argument, HandleOperation::Close, budget);
+                    if reply == Ok(HandleReply::Closed { object_ended: true })
+                        && let (Some(end), Some(ipc)) = (named, ipc_box.first_mut())
                     {
-                        end_closed(sched, ipc, end, budget);
+                        end_closed(regions, ipc, end);
                     }
-                    out
+                    handle_outcome(reply)
                 }
                 HANDLE_DUPLICATE_ID | HANDLE_REPLACE_ID => {
                     let operation = if id == HANDLE_DUPLICATE_ID {
@@ -11622,34 +11324,36 @@ fn run_instance<I: LoadedIo>(
                     } else {
                         HandleOperation::Replace(Rights::from_bits(mask))
                     };
-                    let Ok(mut access) = sched.process_access() else {
-                        return AbiOutcome::Err(AbiErr::BadState);
-                    };
-                    access.native_handle_call(child, handles.table, argument, operation, budget)
+                    handle_outcome(regions.call(handles.table, argument, operation, budget))
                 }
                 HANDLE_REVOKE_ID => {
-                    let r = loaded_handle_revoke(sched, handles, &mut ipc_box, argument, budget);
-                    pair_reply = Some(r);
-                    AbiOutcome::Ok(r.0)
+                    let done = loaded_handle_revoke(regions, handles, &mut ipc_box, argument);
+                    let code = done.map_or_else(abi_err_bits, |()| 0);
+                    pair_reply = Some((code, code));
+                    AbiOutcome::Ok(code)
                 }
                 REGION_OPEN_ID => {
-                    let r =
-                        loaded_region_open(sched, handles, &mut ipc_box, argument, mask, budget);
+                    let ipc = &mut ipc_box;
+                    let done = loaded_region_open(regions, handles, ipc, argument, mask, budget);
+                    let r = answered(done);
                     pair_reply = Some(r);
                     AbiOutcome::Ok(r.0)
                 }
                 REGION_CLOSE_ID => {
-                    let r = loaded_region_close(sched, handles, &mut ipc_box, argument, budget);
+                    let done = loaded_region_close(regions, handles, &mut ipc_box, argument);
+                    let r = answered(done);
                     pair_reply = Some(r);
                     AbiOutcome::Ok(r.0)
                 }
                 CHANNEL_CREATE_ID => {
-                    let r = loaded_channel_create(sched, handles, &mut ipc_box, argument, budget);
+                    let ipc = &mut ipc_box;
+                    let done = loaded_channel_create(regions, handles, ipc, argument, budget);
+                    let r = answered(done);
                     pair_reply = Some(r);
                     AbiOutcome::Ok(r.0)
                 }
                 CHANNEL_SEND_ID => match loaded_channel_send(
-                    sched,
+                    regions,
                     enter,
                     handles,
                     &mut ipc_box,
@@ -11671,7 +11375,7 @@ fn run_instance<I: LoadedIo>(
                     }
                 },
                 CHANNEL_RECEIVE_ID => match loaded_channel_receive(
-                    sched,
+                    regions,
                     enter,
                     handles,
                     &mut ipc_box,
@@ -11718,7 +11422,7 @@ fn run_instance<I: LoadedIo>(
         if with_handle >> 32 != 0
             && let Some(refused) = refused.as_deref_mut()
             && let Err(reason) = refused(&RefusedCarry {
-                region: child,
+                region: handles.number,
                 made,
                 call: expected_name,
                 error: with_handle & u64::from(u32::MAX),
@@ -11779,125 +11483,31 @@ fn run_instance<I: LoadedIo>(
         return Err("reason=loaded_retire");
     }
     let was_killed = outcome?;
-    let (subregions_closed, extra_handles) = teardown_loaded_ipc(sched, &mut ipc_box, budget)?;
-    if was_killed {
-        // The kill: cancel its region, then end its thread where it trapped.
-        if sched.region_step(RegionOp::Cancel(child), budget) != Ok(RegionReply::Done)
-            || sched.exit_current(0, budget, &NoopYield) != Ok(thread)
-        {
-            return Err(KILL);
-        }
-    } else if kill {
+    let subregions_closed = teardown_loaded_ipc(regions, &mut ipc_box)?;
+    if was_killed != kill {
         return Err(KILL);
     }
-    if sched.thread(thread).map_err(|_| SCHED)?.state != ThreadState::Exited
-        || !matches!(
-            sched.dispatch_cpu(0, budget, &NoopYield),
-            Ok(DispatchAction::Idle {
-                next_deadline_ns: None,
-                ..
-            })
-        )
-    {
-        return Err(SCHED);
-    }
-    let (live_entries, before_spent, before_prot, before_free) = {
-        let root = sched.regions().map_err(|_| REGION)?;
-        let acc = root.core.account(child).map_err(|_| REGION)?;
-        (
-            root.objects.owned_entry_count(child) as u64,
-            acc.cpu_spent,
-            acc.cpu_protected.unwrap_or(0),
-            acc.cpu_free,
-        )
-    };
-    if live_entries > LOADED_ENTRIES + MAX_LOADED_ESCROW as u64
-        || before_spent < calls
-        || before_spent
-            .checked_add(before_prot)
-            .and_then(|v| v.checked_add(before_free))
-            != Some(LOADED_GRANT.cpu)
-    {
-        return Err(REGION);
-    }
-    let ops = [
-        RegionOp::Cancel(child),
-        RegionOp::Drain(child),
-        RegionOp::Finalize(child),
-        RegionOp::Close(child),
-    ];
-    // A killed instance's region is already cancelled.
-    for op in &ops[usize::from(kill)..] {
-        if sched.region_step(*op, budget) != Ok(RegionReply::Done) {
-            return Err(REGION);
-        }
-    }
-    if was_killed {
-        evidence
-            .emit_supervision_restart(ROOT_REGION, EVIDENCE_SVC_WITNESSD, budget)
-            .map_err(|_| "reason=nucleus_evidence")?;
-    }
-    evidence
-        .emit_teardown_audit(1, child, AuditKind::ForcedFinalization, thread, budget)
-        .map_err(|_| "reason=nucleus_evidence")?;
-    let root = sched.regions().map_err(|_| REGION)?;
-    let closed = root.core.account(child).map_err(|_| REGION)?;
-    let tombstone = closed.tombstone.ok_or(REGION)?;
-    let spent = tombstone.final_cpu_spent;
-    let refund = LOADED_GRANT.cpu.checked_sub(spent).ok_or(REGION)?;
-    if closed.phase != RegionPhase::Closed
-        || tombstone.parent != Some(ROOT_REGION)
-        || tombstone.outcome != RegionOutcome::Cancelled(CancelKind::User)
-        || tombstone.historical_grant != LOADED_GRANT
-        || spent != before_spent + before_prot
-        || refund != before_free
-        || tombstone.leaked_obligations != 0
-        || root.objects.owned_entry_count(child) != 0
-    {
-        return Err(REGION);
-    }
-    // Its authority died with its region; the root's own handle to the same
-    // object did not. The root then releases it.
-    let UserHandles { table, issued, .. } = handles;
-    if root.objects.read_value(&root.core, table, issued).is_ok()
-        || root
-            .objects
-            .authorize(&root.core, table, issued, None, Rights::NONE)
-            .is_ok()
-        || extra_handles.into_iter().flatten().any(|hv| {
-            root.objects
-                .authorize(&root.core, table, hv, None, Rights::NONE)
-                .is_ok()
-        })
-    {
-        return Err(if kill { KILL } else { REGION });
-    }
-    let own = root.table_id;
-    if root.objects.read_value(&root.core, own, held) != Ok(LOADED_VALUE)
-        || sched.region_step(RegionOp::Release(held), budget) != Ok(RegionReply::Done)
-    {
-        return Err(REGION);
-    }
-    let root = sched.regions().map_err(|_| REGION)?;
-    if root.objects.read_value(&root.core, own, held) != Err(ObjectError::StaleHandle) {
-        return Err(REGION);
-    }
+    loaded.stop(sched, regions, was_killed, budget)?;
+    let most = (calls, LOADED_ENTRIES + MAX_LOADED_ESCROW);
+    let (spent, refund) = loaded.retire(regions, evidence, most, was_killed, budget)?;
     if let Some(supervisor) = supervisor {
-        supervisor.closed(sched, child, budget)?;
+        supervisor.closed(sched, handles.number, budget)?;
     }
     Ok(Instance {
         spent,
         refund,
         subregions_closed,
         handles,
-        extra_handles,
     })
 }
 
 mod local_streams;
 mod pair;
+mod regions;
 mod signal;
 mod zone_files;
+
+use regions::{Regions, UserHandles};
 
 use fos_nucleus_region::graft_tier0::calls;
 use fos_nucleus_region::graft_tier0::datagram_calls::{self, Datagrams};
@@ -24631,18 +24241,18 @@ fn linux_first_shown(
 #[allow(clippy::too_many_arguments)]
 fn run_linux_instance<I: LoadedIo>(
     sched: &mut Scheduler<'_>,
+    regions: &Regions,
     evidence: &mut EvidenceRuntime,
     enter: &mut LoadedEntry<'_>,
     composed: ComposedProgram<'_>,
     isa: TargetIsa,
     thread: u64,
     (rights, mut supervisor): (Rights, Option<&mut LoadedSupervisor<'_>>),
-    dead: Option<DeadInstance>,
+    dead: Option<UserHandles>,
     mut services: Option<&mut I>,
     csprng: Option<fos_kernel_crypto::csprng::ProcessCsprng>,
     budget: &mut AllocBudget,
 ) -> Result<Instance, &'static str> {
-    const REGION: &str = "reason=loaded_region";
     const SCHED: &str = "reason=loaded_schedule";
     const KILL: &str = "reason=loaded_kill";
     let image = composed.image;
@@ -24655,27 +24265,13 @@ fn run_linux_instance<I: LoadedIo>(
         return Err("reason=loaded_gateway");
     }
     let kill = thread == KILLED_THREAD;
-    let (handles, held) = grant_loaded(sched, rights, GUEST_GRANT, budget)?;
-    let child = handles.child;
+    let loaded = Loaded::admit(regions, thread, rights, GUEST_GRANT, budget)?;
+    let handles = loaded.handles;
     if let Some(supervisor) = supervisor.as_deref_mut() {
-        supervisor.bind(child)?;
+        supervisor.bind(handles.number)?;
     }
-    if let Some(dead_inst) = dead {
-        let old = dead_inst.handles;
-        let root = sched.regions().map_err(|_| REGION)?;
-        if old.table == handles.table
-            || old.child == child
-            || root
-                .objects
-                .read_value(&root.core, old.table, old.issued)
-                .is_ok()
-            || root
-                .objects
-                .authorize(&root.core, old.table, old.issued, None, Rights::NONE)
-                .is_ok()
-        {
-            return Err(KILL);
-        }
+    if dead.is_some_and(|old| !regions.is_gone(&old)) {
+        return Err(KILL);
     }
     let shown = linux_first_shown(enter, thread, &composed, budget)?;
     let mut proc_box = alloc_linux_proc_state(
@@ -24687,45 +24283,13 @@ fn run_linux_instance<I: LoadedIo>(
         budget,
     )?;
     let proc = proc_box.first_mut().ok_or("reason=loaded_memory")?;
-    sched
-        .spawn_thread(
-            ThreadSpec {
-                id: thread,
-                home_region: child,
-                group: 1,
-                base_priority: 4,
-                budget_ceiling: GUEST_GRANT.priority_ceiling,
-                lane: LaneKind::Ready,
-                deadline_ns: None,
-                cancel_severity: 0,
-                initial_cpu: 0,
-                home_node: 0,
-                pinned: true,
-                budget: BudgetMode::Own {
-                    remaining_ns: GUEST_CALL_COUNT,
-                    exhaustion: ExhaustionPolicy::Fail,
-                },
-            },
-            budget,
-            &NoopYield,
-        )
+    loaded
+        .spawn(sched, GUEST_CALL_COUNT, budget)
         .map_err(|_| SCHED)?;
-    let running = |sched: &Scheduler, action: &DispatchAction| {
-        matches!(
-            action,
-            DispatchAction::Switch {
-                to,
-                lane: LaneKind::Ready,
-                ..
-            } if *to == thread
-        ) && sched.thread(thread).is_ok_and(|t| {
-            t.home_region == child && matches!(t.state, ThreadState::Running { cpu: 0, .. })
-        })
-    };
     let dispatch = sched
         .dispatch_cpu(0, budget, &NoopYield)
         .map_err(|_| SCHED)?;
-    if !running(sched, &dispatch) {
+    if !loaded.runs(sched, &dispatch) {
         return Err(SCHED);
     }
     composed.stage(enter, services.as_deref_mut(), budget)?;
@@ -24773,11 +24337,7 @@ fn run_linux_instance<I: LoadedIo>(
         }
         if stop == LoadedStop::Tick {
             // A program that makes no call uses its region's time all the same.
-            if calls >= GUEST_CALL_COUNT
-                || sched
-                    .region_step(RegionOp::SpendCpu(child, 1), budget)
-                    .is_err()
-            {
+            if calls >= GUEST_CALL_COUNT || regions.charge(&handles).is_err() {
                 break Err("reason=loaded_accounting");
             }
             calls += 1;
@@ -24831,11 +24391,7 @@ fn run_linux_instance<I: LoadedIo>(
                 space.insert(created)
             }
         };
-        if calls >= GUEST_CALL_COUNT
-            || sched
-                .region_step(RegionOp::SpendCpu(child, 1), budget)
-                .is_err()
-        {
+        if calls >= GUEST_CALL_COUNT || regions.charge(&handles).is_err() {
             break Err("reason=loaded_accounting");
         }
         calls += 1;
@@ -25038,7 +24594,7 @@ fn run_linux_instance<I: LoadedIo>(
                 break Ok(true);
             }
             match sched.yield_current(0, thread, budget, &NoopYield) {
-                Ok(next) if running(sched, &next) => {}
+                Ok(next) if loaded.runs(sched, &next) => {}
                 _ => break Err(SCHED),
             }
             proc.turn = TURN_CALLS;
@@ -25130,108 +24686,20 @@ fn run_linux_instance<I: LoadedIo>(
     if failed_stop {
         return Err("reason=loaded_net_stop");
     }
-    if was_killed {
-        if sched.region_step(RegionOp::Cancel(child), budget) != Ok(RegionReply::Done)
-            || sched.exit_current(0, budget, &NoopYield) != Ok(thread)
-        {
-            return Err(KILL);
-        }
-    } else if kill {
+    if was_killed != kill {
         return Err(KILL);
     }
-    if sched.thread(thread).map_err(|_| SCHED)?.state != ThreadState::Exited
-        || !matches!(
-            sched.dispatch_cpu(0, budget, &NoopYield),
-            Ok(DispatchAction::Idle {
-                next_deadline_ns: None,
-                ..
-            })
-        )
-    {
-        return Err(SCHED);
-    }
-    let (live_entries, before_spent, before_prot, before_free) = {
-        let root = sched.regions().map_err(|_| REGION)?;
-        let acc = root.core.account(child).map_err(|_| REGION)?;
-        (
-            root.objects.owned_entry_count(child) as u64,
-            acc.cpu_spent,
-            acc.cpu_protected.unwrap_or(0),
-            acc.cpu_free,
-        )
-    };
-    if live_entries > LOADED_ENTRIES
-        || before_spent < calls
-        || before_spent
-            .checked_add(before_prot)
-            .and_then(|v| v.checked_add(before_free))
-            != Some(GUEST_GRANT.cpu)
-    {
-        return Err(REGION);
-    }
-    let ops = [
-        RegionOp::Cancel(child),
-        RegionOp::Drain(child),
-        RegionOp::Finalize(child),
-        RegionOp::Close(child),
-    ];
-    for op in &ops[usize::from(kill)..] {
-        if sched.region_step(*op, budget) != Ok(RegionReply::Done) {
-            return Err(REGION);
-        }
-    }
-    if was_killed {
-        evidence
-            .emit_supervision_restart(ROOT_REGION, EVIDENCE_SVC_WITNESSD, budget)
-            .map_err(|_| "reason=nucleus_evidence")?;
-    }
-    evidence
-        .emit_teardown_audit(1, child, AuditKind::ForcedFinalization, thread, budget)
-        .map_err(|_| "reason=nucleus_evidence")?;
-    let root = sched.regions().map_err(|_| REGION)?;
-    let closed = root.core.account(child).map_err(|_| REGION)?;
-    let tombstone = closed.tombstone.ok_or(REGION)?;
-    let spent = tombstone.final_cpu_spent;
-    let refund = GUEST_GRANT.cpu.checked_sub(spent).ok_or(REGION)?;
-    if closed.phase != RegionPhase::Closed
-        || tombstone.parent != Some(ROOT_REGION)
-        || tombstone.outcome != RegionOutcome::Cancelled(CancelKind::User)
-        || tombstone.historical_grant != GUEST_GRANT
-        || spent != before_spent + before_prot
-        || refund != before_free
-        || tombstone.leaked_obligations != 0
-        || root.objects.owned_entry_count(child) != 0
-    {
-        return Err(REGION);
-    }
-    let UserHandles { table, issued, .. } = handles;
-    if root.objects.read_value(&root.core, table, issued).is_ok()
-        || root
-            .objects
-            .authorize(&root.core, table, issued, None, Rights::NONE)
-            .is_ok()
-    {
-        return Err(if kill { KILL } else { REGION });
-    }
-    let own = root.table_id;
-    if root.objects.read_value(&root.core, own, held) != Ok(LOADED_VALUE)
-        || sched.region_step(RegionOp::Release(held), budget) != Ok(RegionReply::Done)
-    {
-        return Err(REGION);
-    }
-    let root = sched.regions().map_err(|_| REGION)?;
-    if root.objects.read_value(&root.core, own, held) != Err(ObjectError::StaleHandle) {
-        return Err(REGION);
-    }
+    loaded.stop(sched, regions, was_killed, budget)?;
+    let most = (calls, LOADED_ENTRIES);
+    let (spent, refund) = loaded.retire(regions, evidence, most, was_killed, budget)?;
     if let Some(supervisor) = supervisor {
-        supervisor.closed(sched, child, budget)?;
+        supervisor.closed(sched, handles.number, budget)?;
     }
     Ok(Instance {
         spent,
         refund,
         subregions_closed: 0,
         handles,
-        extra_handles: [None; 4],
     })
 }
 
@@ -25239,66 +24707,18 @@ fn run_linux_instance<I: LoadedIo>(
 /// The explicit cancellation belongs to the scope, not the thread's exit code.
 fn retire_user(
     sched: &mut Scheduler<'_>,
-    child: RegionId,
-    budget: &mut AllocBudget,
+    regions: &Regions,
+    user: &UserHandles,
 ) -> Result<(), SchedError> {
-    let root = sched.regions()?;
-    let account = root.core.account(child)?;
-    if account.cpu_spent != USER_CALLS
-        || account.cpu_free != USER_ENTRIES
-        || account.cpu_protected != Some(1)
-        || account.memory_local != 0
-        || root.census().live_handles != 0
-    {
-        return Err(RegionError::Busy.into());
-    }
-    for op in [
-        RegionOp::Cancel(child),
-        RegionOp::Drain(child),
-        RegionOp::Finalize(child),
-        RegionOp::Close(child),
-    ] {
-        if sched.region_step(op, budget)? != RegionReply::Done {
-            return Err(RegionError::WrongPhase.into());
-        }
-    }
-    // Check the live ports before dropping the scheduler. Cancellation
-    // must already have retired both armed generations and unread packets.
-    if sched.cancel_region_timers(child) != 0
-        || sched.arm_timer(0, child, 0, 0, 0, budget)
-            != Err(SchedError::Region(RegionError::Closing))
+    // Both of its handles are gone. Its last unit goes to the end of the region.
+    let used = regions.retire(user, USER_GRANT, 0, USER_CALLS)?;
+    // No timer of the program outlives it, and the root has no packet left.
+    if used != (USER_CALLS + 1, USER_ENTRIES)
+        || sched.cancel_region_timers(user.number) != 0
         || sched.compute_next_deadline(0)?.is_some()
         || sched.take_timer_packet(0, ROOT_REGION)?.is_some()
     {
         return Err(SchedError::WrongState);
-    }
-    let outcome = RegionOutcome::Cancelled(CancelKind::User);
-    let expected = RegionClosedEvent {
-        region: child,
-        parent: ROOT_REGION,
-        returned_cost: 0,
-        returned_cpu: USER_ENTRIES,
-        returned_memory_guarantee: USER_GRANT.memory_guarantee,
-        charged_cost_spent: 0,
-        charged_cpu_spent: USER_CALLS + 1,
-        outcome,
-    };
-    let closed = sched.regions()?.core.account(child)?;
-    let tombstone = closed.tombstone.ok_or(RegionError::WrongPhase)?;
-    if closed.phase != RegionPhase::Closed
-        || tombstone.region != child
-        || tombstone.parent != Some(ROOT_REGION)
-        || tombstone.outcome != outcome
-        || tombstone.historical_grant != USER_GRANT
-        || tombstone.final_cpu_spent != expected.charged_cpu_spent
-        || tombstone.leaked_obligations != 0
-        || sched.region_step(RegionOp::SpendCpu(child, 1), budget)
-            != Err(SchedError::Region(RegionError::Closing))
-        || sched.region_step(RegionOp::Close(child), budget)
-            != Err(SchedError::Region(RegionError::WrongPhase))
-        || sched.regions()?.closed_events() != [expected]
-    {
-        return Err(RegionError::WrongPhase.into());
     }
     Ok(())
 }
@@ -25658,19 +25078,15 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
         priority_ceiling: 7,
         ..Budget::cost(64)
     };
-    let mut root =
-        RegionRuntime::with_budget(grant, true, PAGE as u32, &mut budget).map_err(|_| REGION)?;
+    let regions = Regions::try_new(grant, &mut budget).map_err(|_| REGION)?;
+    let own = regions.own;
     let mut evidence_box = init_kernel_evidence(&mut budget)?;
     let evidence = evidence_box.first_mut().ok_or("reason=nucleus_evidence")?;
-    let RegionReply::Handle(mailbox) = root
-        .step(RegionOp::Create(ROOT_REGION, 0), &mut budget)
-        .map_err(|_| REGION)?
-    else {
-        return Err(REGION);
-    };
+    let mailbox = regions
+        .create(own, &CreateOptions::value_cell(0), &mut budget)
+        .map_err(|_| REGION)?;
     let mut sched =
         Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut budget).map_err(|_| SCHED)?;
-    sched.bind_regions(&mut root).map_err(|_| REGION)?;
     sched
         .add_group(1, 100, None, &mut budget)
         .map_err(|_| SCHED)?;
@@ -25755,17 +25171,11 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
         if ordinal != visits[index] || to != (turn - 1) % 2 + 1 {
             return Err("reason=nucleus_resume");
         }
-        if sched
-            .region_step(RegionOp::Read(mailbox), &mut budget)
-            .map_err(|_| REGION)?
-            != RegionReply::Value(previous)
-        {
+        if regions.read(own, mailbox) != Ok(previous) {
             return Err(REGION);
         }
         previous = (to << 32) | ordinal;
-        sched
-            .region_step(RegionOp::Write(mailbox, previous), &mut budget)
-            .map_err(|_| REGION)?;
+        regions.write(own, mailbox, previous).map_err(|_| REGION)?;
         let tick = sched
             .on_timer_tick(0, deadline, &mut budget, &NoopYield)
             .map_err(|_| SCHED)?;
@@ -25786,7 +25196,7 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
             edge_count: 1,
             trigger: TriggerMode::OneShot,
         };
-        if sched.regions().map_err(|_| REGION)?.now() != deadline
+        if regions.follow(&sched) != Ok(deadline)
             || sched.take_timer_packet(0, ROOT_REGION) != Ok(Some(edges))
             || sched.take_timer_packet(0, ROOT_REGION) != Ok(Some(expected))
             || sched.take_timer_packet(0, ROOT_REGION) != Ok(None)
@@ -25802,12 +25212,7 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
             sched.cancel_timer(periodic).map_err(|_| TIMER)?;
         }
         turns += 1;
-        sched
-            .region_step(
-                RegionOp::SpendCpu(ROOT_REGION, tick.charged_ns),
-                &mut budget,
-            )
-            .map_err(|_| ACCOUNT)?;
+        regions.charge_root(tick.charged_ns).map_err(|_| ACCOUNT)?;
         action = tick.action;
     }
     for id in 1..=2 {
@@ -25826,9 +25231,8 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
             .dispatch_cpu(0, &mut budget, &NoopYield)
             .map_err(|_| SCHED)?;
     }
-    if sched.region_step(RegionOp::Read(mailbox), &mut budget) != Ok(RegionReply::Value(previous))
-        || sched.regions().map_err(|_| REGION)?.census().live_handles != 1
-    {
+    let census = regions.count(&mut budget).map_err(|_| REGION)?.0;
+    if regions.read(own, mailbox) != Ok(previous) || census.entries != 1 {
         return Err(REGION);
     }
     if !matches!(
@@ -25846,27 +25250,29 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
     let mut other_accts: [Option<(u64, u64)>; 2] = [None; 2];
     let mut loaded_subregions = 0u64;
     if let Some(UserProgram { enter, .. }) = user {
-        let handles = grant_mailbox(
-            sched.process_access().map_err(|_| REGION)?,
-            mailbox,
-            previous,
-            &mut budget,
-        )
-        .map_err(|_| REGION)?;
-        if sched.region_step(RegionOp::Read(mailbox), &mut budget)
-            != Err(SchedError::Region(RegionError::Stale))
-        {
-            return Err(REGION);
-        }
+        // The workers have exited. Move their entry, keeping the object at home.
+        let who = (3, USER_GRANT, USER_ENTRIES as usize);
+        let handles = regions
+            .admit(who, MAILBOX_RIGHTS, &mut budget, |_| Ok(mailbox))
+            .map_err(|_| REGION)?;
         let UserHandles {
             table,
             child,
             issued,
+            ..
         } = handles;
+        // Both tables were fresh, so the first handle in there is the same number. It has to
+        // be stale for the workers and to lead the user to what they left.
+        if issued != mailbox
+            || regions.read(own, mailbox) != Err(RegionError::Stale)
+            || regions.read(table, issued) != Ok(previous)
+        {
+            return Err(REGION);
+        }
         let handle = encode_handle(issued).map_err(|_| REGION)?;
         sched
             .spawn_thread(
-                thread(3, child, USER_GRANT.priority_ceiling, USER_CALLS),
+                thread(3, handles.number, USER_GRANT.priority_ceiling, USER_CALLS),
                 &mut budget,
                 &NoopYield,
             )
@@ -25883,7 +25289,8 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
                     ..
                 }
             ) && sched.thread(3).is_ok_and(|t| {
-                t.home_region == child && matches!(t.state, ThreadState::Running { cpu: 0, .. })
+                t.home_region == handles.number
+                    && matches!(t.state, ThreadState::Running { cpu: 0, .. })
             })
         };
         if !running(&sched, &dispatch) {
@@ -25909,13 +25316,10 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
         let mut step = UserStep::Start { handle };
         loop {
             let stop = enter(step)?;
-            let before = sched.regions().map_err(|_| REGION)?.census();
+            let before = regions.count(&mut budget).map_err(|_| REGION)?.0;
             let outcome =
                 dispatch_user(&mut dispatcher, &mut space, evidence, step, stop, |call| {
-                    if sched
-                        .region_step(RegionOp::SpendCpu(child, 1), &mut budget)
-                        .is_err()
-                    {
+                    if regions.charge(&handles).is_err() {
                         return AbiOutcome::Err(AbiErr::BudgetExhausted);
                     }
                     let operation = match call {
@@ -25938,54 +25342,57 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
                         HANDLE_REPLACE_ID => HandleOperation::Replace(Rights::from_bits(stop.mask)),
                         _ => return AbiOutcome::Err(AbiErr::NotImplemented),
                     };
-                    let Ok(mut access) = sched.process_access() else {
-                        return AbiOutcome::Err(AbiErr::BadState);
-                    };
-                    access.native_handle_call(child, table, stop.handle, operation, &mut budget)
+                    handle_outcome(regions.call(table, stop.handle, operation, &mut budget))
                 })?;
-            let access = sched.process_access().map_err(|_| REGION)?;
-            let root = access.inspect();
+            let after = regions.count(&mut budget).map_err(|_| REGION)?.0;
+            let mut verify = |returned, replaced| {
+                verify_copy(
+                    &regions,
+                    &handles,
+                    previous,
+                    returned,
+                    replaced,
+                    &mut budget,
+                )
+                .map_err(|_| REGION)
+            };
             step = match (step, outcome) {
                 (UserStep::Start { .. }, AbiOutcome::Ok(0)) => UserStep::AfterYield { handle },
                 (UserStep::AfterYield { .. }, AbiOutcome::Ok(returned)) => {
-                    verify_copy(access, &handles, previous, returned, None).map_err(|_| REGION)?;
+                    verify(returned, None)?;
                     UserStep::AfterDuplicate { handle: returned }
                 }
                 (UserStep::AfterDuplicate { handle: old }, AbiOutcome::Ok(returned)) => {
-                    verify_copy(access, &handles, previous, returned, Some(old))
-                        .map_err(|_| REGION)?;
+                    verify(returned, Some(old))?;
                     UserStep::AfterReplace {
                         old,
                         handle: returned,
                     }
                 }
                 (UserStep::AfterReplace { old, handle }, AbiOutcome::Err(AbiErr::BadHandle))
-                    if root.census() == before =>
+                    if after == before =>
                 {
-                    verify_copy(access, &handles, previous, handle, Some(old))
-                        .map_err(|_| REGION)?;
+                    verify(handle, Some(old))?;
                     UserStep::AfterStaleCopy { handle }
                 }
                 (UserStep::AfterStaleCopy { .. }, AbiOutcome::Ok(0)) => {
                     let copy = decode_handle(stop.handle).map_err(|_| REGION)?;
-                    if before.live_handles != 2
-                        || root.census().live_handles != 1
-                        || root.objects.read_value(&root.core, table, copy)
-                            != Err(ObjectError::StaleHandle)
-                        || root.objects.read_value(&root.core, table, issued) != Ok(previous)
-                        || root.core.account(child).map_err(|_| ACCOUNT)?.memory_local != 1
+                    if (before.entries, after.entries) != (2, 1)
+                        || regions.read(table, copy) != Err(RegionError::Stale)
+                        || regions.read(table, issued) != Ok(previous)
+                        || regions.look(child).map_err(|_| ACCOUNT)?.memory_local != 1
                     {
                         return Err(REGION);
                     }
                     UserStep::AfterDuplicateClose { handle }
                 }
                 (UserStep::AfterDuplicateClose { .. }, AbiOutcome::Ok(0))
-                    if before.live_handles == 1 && root.census().live_handles == 0 =>
+                    if (before.entries, after.entries) == (1, 0) =>
                 {
                     UserStep::AfterClose { handle }
                 }
                 (UserStep::AfterClose { .. }, AbiOutcome::Err(AbiErr::BadHandle))
-                    if root.census() == before =>
+                    if after == before =>
                 {
                     UserStep::AfterBadHandle
                 }
@@ -26008,16 +25415,11 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
         {
             return Err(SCHED);
         }
-        retire_user(&mut sched, child, &mut budget).map_err(|_| "reason=nucleus_retire")?;
+        retire_user(&mut sched, &regions, &handles).map_err(|_| "reason=nucleus_retire")?;
+        let kind = AuditKind::ForcedFinalization;
         evidence
-            .emit_teardown_audit(1, child, AuditKind::ForcedFinalization, 3, &mut budget)
+            .emit_teardown_audit(1, handles.number, kind, 3, &mut budget)
             .map_err(|_| "reason=nucleus_evidence")?;
-        let root = sched.regions().map_err(|_| REGION)?;
-        if root.objects.read_value(&root.core, table, issued) != Err(ObjectError::StaleHandle)
-            || root.objects.owned_entry_count(child) != 0
-        {
-            return Err(REGION);
-        }
         if let Some(program) = loaded {
             // Both workers have exited. Worker 1's stack carries the idle CPU
             // through the one interrupt a supervised restart waits for.
@@ -26028,29 +25430,39 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
                 }
                 Ok(())
             };
-            let run = run_loaded(&mut sched, evidence, program, &mut idle, &mut budget)?;
+            let run = run_loaded(
+                &mut sched,
+                &regions,
+                evidence,
+                program,
+                &mut idle,
+                &mut budget,
+            )?;
             loaded_acct = Some((run.spent, run.refund));
             other_accts = run.others;
             loaded_subregions = run.subregions_closed;
         }
-    } else if sched.region_step(RegionOp::Release(mailbox), &mut budget) != Ok(RegionReply::Done) {
+    } else if regions.release(own, mailbox) != Ok(true) {
         return Err(REGION);
     }
+    if !regions.is_on_time(&sched) {
+        return Err(TIMER);
+    }
     drop(sched);
-    let census = root.census();
-    if root.step(RegionOp::Read(mailbox), &mut budget) != Err(RegionError::Stale)
-        || census.live_handles != 0
-        || census.live_regions != 1
-        || census.closed_tombstones as u64
-            != u64::from(has_user) + loaded_regions + loaded_subregions
-        || census.active_guests != 0
-        || census.reserved_obligations != 0
-        || census.leaked_obligations != 0
-        || census.active_consumers_on_revoked != 0
+    // All that is left is the root with the kernel in it.
+    let (census, closed) = regions.count(&mut budget).map_err(|_| REGION)?;
+    let bare = Census {
+        live: 1,
+        members: 1,
+        ..Census::default()
+    };
+    if regions.read(own, mailbox) != Err(RegionError::Stale)
+        || census != bare
+        || closed != u64::from(has_user) + loaded_regions + loaded_subregions
     {
         return Err(REGION);
     }
-    let parent = root.core.account(ROOT_REGION).map_err(|_| ACCOUNT)?;
+    let parent = regions.look(RegionKey::ROOT).map_err(|_| ACCOUNT)?;
     let child_spend = if has_user { USER_CALLS + 1 } else { 0 };
     // Each loaded instance spends one unit per call plus its region and
     // surviving-entry teardown units; the unused grant returns to the root.
@@ -26071,11 +25483,10 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
         || parent.cpu_protected != Some(1)
         || parent.memory_local != 0
         || parent.memory_unassigned != grant.memory_guarantee
-        || root.verify_invariants().is_err()
     {
         return Err(ACCOUNT);
     }
-    drop(root);
+    drop(regions);
     let audit_probe_drops = if let Some(mode) = audit_probe {
         Some(exercise_native_audit_degraded(
             evidence,
@@ -26094,7 +25505,7 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
     write!(
         out,
         " root={} workers={} turns={turns} resumes={} idle=1",
-        census.live_regions,
+        census.live,
         workers,
         turns - 2
     )
@@ -31481,7 +30892,7 @@ mod tests {
         // The program's table is full.
         let mut calls = two.to_vec();
         calls.extend([sends(a, c), copies(a, again)]);
-        calls.extend((5..LOADED_ENTRIES).map(|slot| copies(a, nth_handle(slot, 1))));
+        calls.extend((5..LOADED_ENTRIES as u64).map(|slot| copies(a, nth_handle(slot, 1))));
         calls.extend([refuses(takes, AbiErr::LimitExceeded); 2]);
         let later = nth_handle(5, 2);
         calls.extend([closes(copy), hears(b, Ok((8, later))), nothing]);
@@ -31568,17 +30979,20 @@ mod tests {
     #[test]
     fn fos_skwl8_a_lack_of_memory_takes_nothing() {
         let [a, b, c, d] = [1, 2, 3, 4].map(|slot| nth_handle(slot, 1));
-        let slots = [(3, 2), (5, 1), (6, 1), (7, 1), (8, 1)];
-        let entries = slots.map(|(slot, generation)| nth_handle(slot, generation));
+        let again = nth_handle(3, 2);
         let elf = three_segment_elf(62, 6);
         let mut refused = [0; 2];
-        // With four more entries, the program's table has to grow for the handle that arrives.
-        for more in [0, 4] {
-            let mut calls = std::vec![opens(a, b), opens(c, d), sends(a, c)];
+        // The program's table starts with memory for four handles. In the second case the handle that
+        // arrives is the fifth.
+        for fifth in [false, true] {
+            let another = if fifth { copies(a, c) } else { opens(c, d) };
+            let mut calls = std::vec![opens(a, b), another, sends(a, c)];
             calls.push(refuses(sends(a, c), AbiErr::BadHandle));
-            calls.extend(entries[..more].iter().map(|entry| copies(a, *entry)));
+            if fifth {
+                calls.push(copies(a, again));
+            }
             let arrives = calls.len();
-            calls.push(hears(b, Ok((8, entries[more]))));
+            calls.push(hears(b, Ok((8, if fifth { d } else { again }))));
             calls.push(hears(b, Err(AbiErr::WouldBlock)));
             let mut script: std::vec::Vec<_> = calls.iter().map(|(call, _)| *call).collect();
             script.push(call(THREAD_EXIT_ID, 0));
@@ -47391,10 +46805,9 @@ mod tests {
             memory_limit: 64,
             ..Budget::cost(64)
         };
-        let mut root = RegionRuntime::with_budget(grant, true, PAGE as u32, &mut budget).unwrap();
+        let regions = Regions::try_new(grant, &mut budget).unwrap();
         let mut sched =
             Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 8, &mut budget).unwrap();
-        sched.bind_regions(&mut root).unwrap();
         let mut log = std::string::String::new();
         let mut waits = 0;
         {
@@ -47410,26 +46823,26 @@ mod tests {
                 LoadedSupervisor::boxed(b"elf", &mut sink, backoff, &mut budget).unwrap();
             let supervisor = &mut boxed[0];
             assert_eq!(
-                supervisor.start(&mut sched, &mut idle, &mut budget),
+                supervisor.start(&mut sched, &regions, &mut idle, &mut budget),
                 Ok(MAILBOX_RIGHTS)
             );
             supervisor.bind(7).unwrap();
             supervisor.yielded(&sched, true, &mut budget).unwrap();
             assert_eq!(
-                supervisor.start(&mut sched, &mut idle, &mut budget),
+                supervisor.start(&mut sched, &regions, &mut idle, &mut budget),
                 Err(REFUSED)
             );
             assert_eq!(supervisor.closed(&sched, 8, &mut budget), Err(REFUSED));
             supervisor.closed(&sched, 7, &mut budget).unwrap();
             assert_eq!(
-                supervisor.start(&mut sched, &mut idle, &mut budget),
+                supervisor.start(&mut sched, &regions, &mut idle, &mut budget),
                 Ok(MAILBOX_RIGHTS)
             );
             supervisor.bind(9).unwrap();
             supervisor.yielded(&sched, true, &mut budget).unwrap();
             supervisor.closed(&sched, 9, &mut budget).unwrap();
             assert_eq!(
-                supervisor.start(&mut sched, &mut idle, &mut budget),
+                supervisor.start(&mut sched, &regions, &mut idle, &mut budget),
                 Err(REFUSED)
             );
         }
