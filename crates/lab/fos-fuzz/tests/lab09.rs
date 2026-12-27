@@ -545,7 +545,9 @@ fn user_grant_and_retirement_must_succeed_before_ready() {
     let (result, visits, entries, marker) = boot(2, None, false);
     assert_eq!((result, visits, entries), (Ok(()), [2, 2], 0));
     assert_eq!(marker, " root=1 workers=2 turns=4 resumes=2 idle=1");
-    for pages in [2, 3] {
+    // One page each for the mailbox, its handle and the name of the child, and the two that the
+    // child is sure of.
+    for pages in [2, 3, 4] {
         assert_eq!(
             boot(pages, None, true),
             (Err("reason=nucleus_region"), [2, 2], 0, String::new())
@@ -557,7 +559,7 @@ fn user_grant_and_retirement_must_succeed_before_ready() {
     let mut late_failure = false;
     let mut timer_admission_failed = false;
     for nth in 1..=128 {
-        let (result, visits, entries, marker) = boot(4, Some(nth), true);
+        let (result, visits, entries, marker) = boot(5, Some(nth), true);
         if result.is_ok() {
             assert_eq!((visits, entries), ([2, 2], 9));
             assert!(marker.ends_with(" exited=1 retired=1"));

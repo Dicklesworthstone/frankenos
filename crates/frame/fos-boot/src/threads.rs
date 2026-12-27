@@ -18,7 +18,7 @@ use fos_nucleus_object::{
 use fos_nucleus_region::channel::{ChannelError, EndpointRef, IpcRuntime, ThreadConfig};
 use fos_nucleus_region::cx::{LabelSet, PrincipalRef};
 use fos_nucleus_region::shared::{
-    self as regions, Census, Cleaned, Evidence, Host, MemberKey, RegionKey, RegionTree,
+    self as regions, Census, Cleaned, CountTables, Evidence, Host, MemberKey, RegionKey, RegionTree,
 };
 use fos_nucleus_region::{Budget, CancelKind, CancelRequest, ROOT_REGION, RegionError, Traffic};
 use fos_nucleus_sched::finalizers::{
@@ -1589,7 +1589,9 @@ impl<P: Platform> Kernel<P> {
     fn left_over(&self) -> usize {
         let root = RegionKey::ROOT;
         let counted = self.ask_tree(|tree, at| {
-            let census = tree.recount(at, &mut AllocBudget::unlimited()).ok();
+            let tables = &mut CountTables::default();
+            let census = tree.recount(at, tables, &mut AllocBudget::unlimited());
+            let census = census.ok();
             Ok((census, tree.look(at, root)?))
         });
         let Ok((Some(census), books)) = counted else {

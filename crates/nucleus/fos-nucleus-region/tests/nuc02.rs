@@ -4,7 +4,8 @@
 use fos_frame_sync::{AllocBudget, AlreadyMaskedIrq, NoopYield};
 use fos_nucleus_object::{CreateOptions, HandleValue, RegionPhase, Rights};
 use fos_nucleus_region::shared::{
-    At, Cleaned, Destination, Evidence, Host, MemberKey, RegionKey, RegionTree,
+    At, Cleaned, CountTables, Destination, Evidence, Host, MemberKey, RecountError, RegionKey,
+    RegionTree,
 };
 use fos_nucleus_region::{
     Budget, CancelKind, CancelRequest, CleanupState, ObligationDecision, ObligationKind, Payer,
@@ -792,6 +793,7 @@ fn verify_handle_calls() {
         hook: &NoopYield,
     };
     let root = MemberKey::first(RegionKey::ROOT);
+    let tables = &mut CountTables::default();
     // Fail each allocation in turn. Then nothing has changed, and a retry gets through.
     let mut nth = 0;
     loop {
@@ -801,20 +803,20 @@ fn verify_handle_calls() {
         let mut refused = false;
         // More than the first block of places holds.
         for _ in 0..6 {
-            let before = tree.recount(at, alloc).unwrap();
+            let before = tree.recount(at, tables, alloc).unwrap();
             let mut open = || tree.open(at, root, 1, Budget::cost(1), None, fail);
             let child = open().or_else(|error| {
                 assert_eq!(error, RegionError::OutOfMemory);
-                assert_eq!(tree.recount(at, alloc), Ok(before));
+                assert_eq!(tree.recount(at, tables, alloc), Ok(before));
                 refused = true;
                 open()
             });
             let child = child.unwrap();
-            let before = tree.recount(at, alloc).unwrap();
+            let before = tree.recount(at, tables, alloc).unwrap();
             let mut make = || tree.make_table(at, child, 2, 9, fail);
             let table = make().or_else(|error| {
                 assert_eq!(error, RegionError::OutOfMemory);
-                assert_eq!(tree.recount(at, alloc), Ok(before));
+                assert_eq!(tree.recount(at, tables, alloc), Ok(before));
                 refused = true;
                 make()
             });
@@ -874,7 +876,25 @@ fn verify_handle_calls() {
     );
 
     let mut call = |who, table, bits, what| tree.handle_call(at, who, table, bits, what, alloc);
-    let count = || tree.recount(at, &mut AllocBudget::unlimited()).unwrap();
+    // Each count with its own tables first. The one with the tables of the earlier ones says the
+    // same, and it needs no memory if there was as much to count before.
+    let recount =
+        |tables: &mut CountTables, budget: &mut AllocBudget| tree.recount(at, tables, budget);
+    let mut most = (0, 0);
+    let mut count = || {
+        let fresh = &mut CountTables::default();
+        let refused = recount(fresh, &mut AllocBudget::fail_on(1));
+        assert_eq!(refused, Err(RecountError::OutOfMemory));
+        let census = recount(fresh, &mut AllocBudget::unlimited()).unwrap();
+        let mut budget = if census.entries > most.0 || census.objects > most.1 {
+            AllocBudget::unlimited()
+        } else {
+            AllocBudget::fail_on(1)
+        };
+        assert_eq!(recount(tables, &mut budget), Ok(census));
+        most = (census.entries.max(most.0), census.objects.max(most.1));
+        census
+    };
     let close = HandleOperation::Close;
     let duplicate = HandleOperation::Duplicate(Rights::READ);
     let before = count();

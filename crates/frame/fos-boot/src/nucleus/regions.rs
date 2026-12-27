@@ -9,8 +9,8 @@ use fos_frame_sync::{AllocBudget, AlreadyMaskedIrq, NoopYield};
 use fos_nucleus_object::{CreateOptions, HandleValue, ObjectKind, RegionId, Rights};
 use fos_nucleus_region::gateway::{AbiErr, HandleOperation, HandleReply};
 use fos_nucleus_region::shared::{
-    At, Census, Cleaned, Destination, Evidence, Found, Host, MemberKey, Opening, RegionKey,
-    RegionResult, RegionTree, RegionView, TableKey,
+    At, Census, Cleaned, CountTables, Destination, Evidence, Found, Host, MemberKey, Opening,
+    RegionKey, RegionResult, RegionTree, RegionView, TableKey,
 };
 use fos_nucleus_region::{
     Budget, CancelKind, CancelRequest, ROOT_REGION, RegionError, RegionOutcome, Traffic,
@@ -67,6 +67,9 @@ pub(super) struct Regions {
     pub own: TableKey,
     watch: Watch,
     programs: Cell<RegionId>,
+    /// Kept from one count to the next. A program can have asked for the last page, and what
+    /// it leaves is counted without one more (plan §7.5).
+    tables: Cell<CountTables>,
 }
 
 /// Each table here belongs to the first thread of its region. For the root that is the
@@ -94,6 +97,7 @@ impl Regions {
             own,
             watch,
             programs: Cell::new(ROOT_REGION),
+            tables: Cell::default(),
         })
     }
 
@@ -380,7 +384,9 @@ impl Regions {
     /// regions have been closed so far. An error also stands for a leak and for a consumer
     /// that nobody made.
     pub fn count(&self, budget: &mut AllocBudget) -> Result<(Census, u64), RegionError> {
-        let counted = self.tree.recount(&self.at(), budget);
+        let mut tables = self.tables.take();
+        let counted = self.tree.recount(&self.at(), &mut tables, budget);
+        self.tables.set(tables);
         let census = counted.map_err(|_| RegionError::Denied)?;
         if self.watch.stray.get() {
             return Err(RegionError::Denied);

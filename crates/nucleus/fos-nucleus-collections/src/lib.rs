@@ -313,6 +313,11 @@ impl<K, V> FallibleMap<K, V> {
     pub fn as_slice(&self) -> &[(K, V)] {
         self.entries.as_slice()
     }
+
+    /// Forget every pair and keep the memory.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 impl<K: Ord, V> FallibleMap<K, V> {

@@ -16,10 +16,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use fos_frame_sync::{AllocBudget, AtomicIrqMask, CpuLockState, LockClass, NoopYield, YieldHook};
 use fos_lab::cpu::{self, ScheduleMode};
 use fos_nucleus_region::shared::{
-    At, Claim, Cleaned, ConsumerKey, ConsumerKind, CreateOptions, Derive, Destination, EntryFlags,
-    Evidence, Found, GuestKey, HandleValue, Host, MAX_REGION_DEPTH, MemberKey, ObjectKey,
-    ObjectKind, Opening, Payer, PermitKey, RegionKey, RegionPhase, RegionResult, RegionTree,
-    RegionView, Registration, Revoked, Rights, Step, TableKey, Taken, Use,
+    At, Claim, Cleaned, ConsumerKey, ConsumerKind, CountTables, CreateOptions, Derive, Destination,
+    EntryFlags, Evidence, Found, GuestKey, HandleValue, Host, MAX_REGION_DEPTH, MemberKey,
+    ObjectKey, ObjectKind, Opening, Payer, PermitKey, RegionKey, RegionPhase, RegionResult,
+    RegionTree, RegionView, Registration, Revoked, Rights, Step, TableKey, Taken, Use,
 };
 use fos_nucleus_region::{
     Budget, CancelKind, CancelRequest, CancelSubReason, CleanupState, ObligationKind, RegionError,
@@ -2711,7 +2711,8 @@ impl World {
 
 /// The records agree with each other, and there are as many regions as in the model.
 fn count_again(tree: &RegionTree, at: &At<'_, Board>, after: Option<What>) {
-    let counted = tree.recount(at, &mut AllocBudget::unlimited());
+    let tables = &mut CountTables::default();
+    let counted = tree.recount(at, tables, &mut AllocBudget::unlimited());
     let mut world = at.host.world();
     let regions = world.regions.values();
     let regions = regions.filter(|&&id| !world.model.is_gone(id)).count();

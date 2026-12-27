@@ -46,7 +46,7 @@ fn fos_twuo4_slots_hand_out_the_lowest_and_never_move() {
     for (round, target) in [full, 3, full, 0, 15].into_iter().enumerate() {
         while model.len() != target {
             let up = model.len() < target;
-            if up == (next(&mut state) % 4 != 0) {
+            if up != next(&mut state).is_multiple_of(4) {
                 if let Some(number) = slots.wants(1) {
                     assert_eq!((number, model.len()), (chunks, slots.len()));
                     let mut room = Room::try_new(number, budget).unwrap();
@@ -213,6 +213,16 @@ fn fos_c6l_fallible_vec_and_map_match_std_models_and_rollback_on_alloc_failure()
         assert_eq!(fmap.get(&key), model.get(&key));
     }
     let expected_pairs: Vec<(u32, u64)> = model.into_iter().collect();
+    assert_eq!(fmap.as_slice(), expected_pairs.as_slice());
+    // A map that is cleared forgets its pairs. The same pairs fit again without memory.
+    let room = fmap.capacity();
+    fmap.clear();
+    assert_eq!((fmap.len(), fmap.capacity()), (0, room));
+    assert_eq!(fmap.get(&expected_pairs[0].0), None);
+    let mut none = AllocBudget::fail_on(1);
+    for &(key, val) in expected_pairs.iter().rev() {
+        assert_eq!(fmap.try_insert(key, val, &mut none), Ok(None));
+    }
     assert_eq!(fmap.as_slice(), expected_pairs.as_slice());
 
     // 3. Exhaustive allocation-failure injection at every allocation site preserves pre-op snapshot!

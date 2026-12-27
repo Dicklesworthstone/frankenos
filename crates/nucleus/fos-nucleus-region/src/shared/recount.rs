@@ -4,6 +4,9 @@
 //! one lock at a time and copies what it needs into memory that it has taken before. It
 //! walks whole lists beneath a lock, so a system at work must not call it.
 //!
+//! The caller lends that memory ([`CountTables`]) and gets it back, so a recount asks for more
+//! only if there is more to count than ever before.
+//!
 //! Everything that lies in a list knows its place there. Each item of each list is looked
 //! up at the other end, and at the end there must be as many of them as there are items.
 //! So nothing is in a list twice, and nothing is missing from one.
@@ -157,7 +160,16 @@ const VISIT: u8 = 2;
 /// Objects that stand for a region.
 const REGION: u8 = 3;
 
+/// The memory of a recount. It grows as needed and never shrinks. What an earlier recount has
+/// left in it does not count.
+#[derive(Default)]
+pub struct CountTables {
+    lists: Lists,
+    names: FallibleMap<Name, usize>,
+}
+
 /// Copies of the lists of a region, each item with its place.
+#[derive(Default)]
 struct Lists {
     children: FallibleVec<(u32, RegionKey)>,
     kept: FallibleVec<(u32, RegionKey)>,
@@ -194,19 +206,31 @@ impl Lists {
         ]
     }
 
-    fn try_new(sizes: [usize; 6], budget: &mut AllocBudget) -> Result<Self, RecountError> {
-        Ok(Self {
-            children: FallibleVec::try_with_capacity(sizes[CHILDREN], budget)?,
-            kept: FallibleVec::try_with_capacity(sizes[KEPT], budget)?,
-            visits: FallibleVec::try_with_capacity(sizes[VISITS], budget)?,
-            owns: FallibleVec::try_with_capacity(sizes[OWNS], budget)?,
-            objects: FallibleVec::try_with_capacity(sizes[OBJECTS], budget)?,
-            consumers: FallibleVec::try_with_capacity(sizes[CONSUMERS], budget)?,
-        })
+    /// Empty, and with room for lists of these sizes.
+    fn prepare(&mut self, sizes: [usize; 6], budget: &mut AllocBudget) -> Result<(), RecountError> {
+        fn one<T>(
+            list: &mut FallibleVec<T>,
+            size: usize,
+            budget: &mut AllocBudget,
+        ) -> Result<(), CollectionError> {
+            list.clear();
+            list.try_reserve_exact(size, budget)
+        }
+        one(&mut self.children, sizes[CHILDREN], budget)?;
+        one(&mut self.kept, sizes[KEPT], budget)?;
+        one(&mut self.visits, sizes[VISITS], budget)?;
+        one(&mut self.owns, sizes[OWNS], budget)?;
+        one(&mut self.objects, sizes[OBJECTS], budget)?;
+        one(&mut self.consumers, sizes[CONSUMERS], budget)?;
+        Ok(())
     }
 
-    /// Nothing is allocated here.
-    fn fill(&mut self, region: &Region) -> Result<(), RecountError> {
+    /// Nothing is allocated here. The lists have to be as long as they were for
+    /// [`Self::prepare`]: there can be room for more from an earlier region.
+    fn fill(&mut self, region: &Region, sizes: [usize; 6]) -> Result<(), RecountError> {
+        if Self::sizes(region) != sizes {
+            return Err(RecountError::NotQuiet);
+        }
         copy(&region.children, &mut self.children, |slot, child| {
             (slot, child.region)
         })?;
@@ -270,7 +294,7 @@ impl Numbers {
 struct Recount<'a, H: Host> {
     tree: &'a RegionTree,
     at: &'a At<'a, H>,
-    names: FallibleMap<Name, usize>,
+    names: &'a mut FallibleMap<Name, usize>,
     /// The items of all lists, and what has a place in one.
     listed: [usize; 6],
     found: [usize; 6],
@@ -377,16 +401,21 @@ impl<H: Host> Recount<'_, H> {
         Ok(fresh)
     }
 
-    fn region(&mut self, place: u32, budget: &mut AllocBudget) -> Result<(), RecountError> {
+    fn region(
+        &mut self,
+        place: u32,
+        lists: &mut Lists,
+        budget: &mut AllocBudget,
+    ) -> Result<(), RecountError> {
         let sizes = self.at_place(place, |generation, region| {
             Some((RegionKey { place, generation }, Lists::sizes(region?)))
         });
         let Some((key, sizes)) = sizes.flatten() else {
             return Ok(());
         };
-        let mut lists = Lists::try_new(sizes, budget)?;
+        lists.prepare(sizes, budget)?;
         let numbers = self.at_region(key, |region| {
-            lists.fill(region)?;
+            lists.fill(region, sizes)?;
             Ok::<_, RecountError>(Numbers::of(region))
         });
         let numbers = numbers.ok_or(RecountError::NotQuiet)??;
@@ -395,10 +424,10 @@ impl<H: Host> Recount<'_, H> {
         }
         self.numbers(key, sizes, &numbers)?;
         let mut sums = own(&numbers.books);
-        self.regions_of(key, &lists, &mut sums, budget)?;
-        self.handles_of(key, &lists, budget)?;
-        let units = self.objects_of(key, &lists, budget)?;
-        self.consumers_of(key, &lists)?;
+        self.regions_of(key, lists, &mut sums, budget)?;
+        self.handles_of(key, lists, budget)?;
+        let units = self.objects_of(key, lists, budget)?;
+        self.consumers_of(key, lists)?;
 
         let name = key.pack();
         let books = &numbers.books;
@@ -656,12 +685,15 @@ impl RegionTree {
     pub fn recount<H: Host>(
         &self,
         at: &At<'_, H>,
+        tables: &mut CountTables,
         budget: &mut AllocBudget,
     ) -> Result<Census, RecountError> {
+        let CountTables { lists, names } = tables;
+        names.clear();
         let mut count = Recount {
             tree: self,
             at,
-            names: FallibleMap::new(),
+            names,
             listed: [0; 6],
             found: [0; 6],
             census: Census::default(),
@@ -677,7 +709,7 @@ impl RegionTree {
                     if names {
                         count.names_of(place(index))?;
                     } else {
-                        count.region(place(index), budget)?;
+                        count.region(place(index), lists, budget)?;
                     }
                 }
             }

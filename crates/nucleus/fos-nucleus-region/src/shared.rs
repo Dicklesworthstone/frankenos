@@ -33,7 +33,7 @@ mod recount;
 pub use consumers::{Claim, ConsumerKey, Derive, Registration, Revoked, Taken, Use};
 pub use objects::{Destination, Found, OBJECT_LOCK_BASE, ObjectKey, TableKey};
 use objects::{Home, Object, Owned, Slot, Table};
-pub use recount::{Census, Miscount, RecountError};
+pub use recount::{Census, CountTables, Miscount, RecountError};
 
 /// Levels of regions below one another. The root is at depth 0.
 pub const MAX_REGION_DEPTH: u32 = 32;
