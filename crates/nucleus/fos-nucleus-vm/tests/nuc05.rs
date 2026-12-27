@@ -5,9 +5,10 @@
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_vm::{
     AREA_BYTES, Access, AreaId, AreaRights, CensusFault, FaultEvent, FrameId, Granule, LockKind,
-    LockOracle, LockViolation, MAPPING_BYTES, MAX_AREAS, MAX_RECORDED_LOCKS, MAX_SPACE_MAPPINGS,
-    MapRequest, Mapping, ObjectHandle, ObjectId, ObjectKind, PAGE, Perm, RegionId, Resolved,
-    ReverseAction, ReverseStepOutcome, Rights, Seed, Sharing, SpaceId, Translation, Vm, VmError,
+    LockOracle, LockViolation, MAPPING_BYTES, MAX_AREAS, MAX_RECORDED_LOCKS, MAX_REGION_MAPPINGS,
+    MAX_SPACE_MAPPINGS, MapRequest, Mapping, ObjectHandle, ObjectId, ObjectKind, PAGE, Perm,
+    RegionId, Resolved, ReverseAction, ReverseStepOutcome, Rights, Seed, Sharing, SpaceId,
+    Translation, Vm, VmError,
 };
 
 const BASE: u64 = 0x1000_0000;
@@ -436,6 +437,26 @@ fn nuc05_limits_budget_and_allocation_failure() {
         Err(VmError::Limit)
     );
     assert_eq!(snapshot(&w.vm, &[w.home, w.owner]), before);
+    assert_eq!(w.vm.census(), Ok(()));
+
+    // The spaces of a region share its mappings. A space that has room gets no more of them, but it does
+    // from another region.
+    let mut w = world();
+    for space in 0..=MAX_REGION_MAPPINGS / MAX_SPACE_MAPPINGS {
+        let made = w.vm.space_create(w.home, BASE, TOP, &mut alloc());
+        let (_, root) = made.unwrap();
+        let mut map = |at: usize, region| {
+            let start = BASE + at as u64 * PAGE;
+            let request = req(start, 1, Perm::R, region);
+            w.vm.vm_map(root, w.anon, request, &mut alloc())
+        };
+        if space * MAX_SPACE_MAPPINGS == MAX_REGION_MAPPINGS {
+            assert_eq!(map(0, w.owner), Err(VmError::Limit));
+            assert!(map(0, w.home).is_ok());
+        } else {
+            assert!((0..MAX_SPACE_MAPPINGS).all(|at| map(at, w.owner).is_ok()));
+        }
+    }
     assert_eq!(w.vm.census(), Ok(()));
 
     // A region whose budget cannot pay one more record.

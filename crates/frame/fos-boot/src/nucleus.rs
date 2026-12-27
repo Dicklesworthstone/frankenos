@@ -8813,8 +8813,10 @@ const LOADED_MEMORY: u64 = 48;
 const SPACE_UNITS: u64 = 3;
 /// The most address spaces that a Linux program can have, one for each of its processes.
 const GUEST_SPACES: usize = LOADED_SPARES + 1;
-// Besides its first handle, a Linux program has nothing in the kernel but its spaces.
-const _: () = assert!(GUEST_SPACES as u64 * SPACE_UNITS < LOADED_MEMORY);
+// The lab refuses one more process or thread where this kernel does.
+const _: () = assert!(LOADED_SPARES == fos_nucleus_region::graft_tier0::LAB_SPARES);
+/// Besides its first handle, a Linux program has nothing in the kernel but its spaces.
+const GUEST_MEMORY: u64 = 1 + GUEST_SPACES as u64 * SPACE_UNITS;
 /// Maximum nested child regions one loaded instance may carve via `region_open`.
 const MAX_LOADED_SUBREGIONS: usize = 4;
 /// Maximum `NUC.07` channel pairs one loaded instance may hold simultaneously.
@@ -8822,8 +8824,12 @@ const MAX_LOADED_CHANNELS: usize = 8;
 /// Maximum in-flight transferred capability handles escrowed in channels.
 const MAX_LOADED_ESCROW: usize = 12;
 const LOADED_GRANT: Budget = loaded_grant(LOADED_CALL_COUNT, LOADED_MEMORY + SPACE_UNITS);
-/// Each `fork` and each `execve` can end a space later, and that takes a unit of its own.
-const GUEST_GRANT: Budget = loaded_grant(2 * GUEST_CALL_COUNT, LOADED_MEMORY);
+/// Each `fork` and each `execve` can end a space later, and that takes a unit of its own. What goes
+/// beyond the guarantee is there only if the root has it when a program asks.
+const GUEST_GRANT: Budget = Budget {
+    memory_guarantee: LOADED_MEMORY,
+    ..loaded_grant(2 * GUEST_CALL_COUNT, GUEST_MEMORY)
+};
 
 /// One loaded instance's budget for `calls` calls.
 const fn loaded_grant(calls: u64, memory: u64) -> Budget {
@@ -14029,8 +14035,8 @@ enum LinuxTurn {
 
 /// The parent of a process whose own has ended. Nobody waits for it.
 const INIT_PID: u64 = 1;
-/// Children that ended and were not waited for, and those that still run.
-const MAX_CHILDREN: usize = 16;
+/// The processes that an instance has at once, with those that ended and were not waited for.
+const MAX_CHILDREN: usize = 64;
 /// The calls one process makes before another that can go on gets its turn,
 /// so that none waits for one that only ever asks.
 const TURN_CALLS: u32 = 256;
@@ -14048,7 +14054,8 @@ struct LinuxProcState {
     parked: Vec<LinuxParked>,
     siblings: Vec<LinuxSibling>,
     order: [u64; LOADED_SPARES],
-    ended: [Option<LinuxEnded>; MAX_CHILDREN],
+    /// Those that nobody has waited for, the first that ended in front. `fork` keeps room for all.
+    ended: Vec<LinuxEnded>,
     /// The first process. The instance ends when it does, as a process
     /// namespace does, and every process is in its group.
     first: u64,
@@ -14905,7 +14912,7 @@ impl LinuxProcState {
         let parked = self.parked.iter().map(|parked| &parked.task);
         let running = core::iter::once(&self.task).chain(parked);
         let running = running.map(|task| (task.pid, task.ppid, None));
-        let ended = self.ended.iter().flatten();
+        let ended = self.ended.iter();
         let ended = ended.map(|child| (child.pid, child.ppid, Some(child.status)));
         let group = self.first;
         running
@@ -15205,7 +15212,7 @@ fn alloc_linux_proc_state(
         siblings: Vec::new(),
         order: [0; LOADED_SPARES],
         closing: Vec::new(),
-        ended: [None; MAX_CHILDREN],
+        ended: Vec::new(),
         first: pid,
         next_pid: pid + 1,
         turn: 0,
@@ -20582,11 +20589,9 @@ impl process_calls::Parent for GuestCaller<'_, '_> {
 
     fn reap(&mut self, pid: u64) -> Option<process_calls::CpuTime> {
         let parent = self.proc.task.pid;
-        let ended =
-            self.proc.ended.iter_mut().find(|entry| {
-                entry.is_some_and(|child| child.pid == pid && child.ppid == parent)
-            })?;
-        let used = ended.take()?.used;
+        let mut ended = self.proc.ended.iter();
+        let at = ended.position(|child| child.pid == pid && child.ppid == parent)?;
+        let used = self.proc.ended.remove(at).used;
         let usage = &mut self.proc.task.usage;
         usage.waited = usage.waited.plus(used);
         Some(used)
@@ -23761,6 +23766,7 @@ fn linux_clone(
     match enter(step)? {
         LoadedStop::MemoryOk(0) => {}
         LoadedStop::MemoryDenied => return Ok(LinuxTurn::Return(-LINUX_EFAULT)),
+        LoadedStop::NoMemory => return Ok(LinuxTurn::Return(-LINUX_ENOMEM)),
         _ => return Err("reason=loaded_process"),
     }
     proc.next_pid += 1;
@@ -23843,7 +23849,6 @@ fn linux_fork(
     budget: &mut AllocBudget,
 ) -> Result<LinuxTurn, &'static str> {
     let lends = how == LinuxFork::Lend;
-    let ended = proc.ended.iter().flatten().count();
     // A child that borrows the memory gives its layout back. Another thread
     // of the lender could have changed that. The loan needs exclusive use.
     if how == LinuxFork::Lend && proc.has_sibling() {
@@ -23853,14 +23858,18 @@ fn linux_fork(
     let slot = proc
         .free_slot()
         .filter(|_| proc.occupied() + 2 <= LOADED_SPARES)
-        .filter(|_| proc.parked.len() + 1 + ended < MAX_CHILDREN);
+        .filter(|_| proc.parked.len() + 1 + proc.ended.len() < MAX_CHILDREN);
     let Some(slot) = slot else {
         return Ok(LinuxTurn::Return(-LINUX_EAGAIN));
     };
     let (pids, count) = proc.processes();
     let (pid, live) = (proc.next_pid, proc.occupied() + 2);
+    // Each process but the first can end before anybody waits for one.
+    let can_end = proc.parked.len() + 1;
     if budget.charge().is_err()
         || proc.parked.try_reserve(1).is_err()
+        || budget.charge().is_err()
+        || proc.ended.try_reserve(can_end).is_err()
         || !proc.shown.reserve(proc.task.pid, &pids[..count], budget)
         || (proc.signals.fork(proc.task.pid, pid, live, budget)).is_err()
     {
@@ -24007,11 +24016,7 @@ fn linux_reap<I: LoadedIo>(
             parked.task.ppid = INIT_PID;
         }
     }
-    for child in &mut proc.ended {
-        if child.is_some_and(|child| child.ppid == pid) {
-            *child = None;
-        }
-    }
+    proc.ended.retain(|child| child.ppid != pid);
     if enter(LoadedStep::Reap)? != LoadedStop::Retired {
         return Err(ERR);
     }
@@ -24032,8 +24037,10 @@ fn linux_reap<I: LoadedIo>(
     proc.pause_cpu(enter)?;
     if ppid != INIT_PID && proc.child_ended(ppid, pid, status) {
         // `fork` kept this room.
-        let room = proc.ended.iter_mut().find(|child| child.is_none());
-        *room.ok_or(ERR)? = Some(LinuxEnded {
+        if proc.ended.len() == proc.ended.capacity() {
+            return Err(ERR);
+        }
+        proc.ended.push(LinuxEnded {
             pid,
             ppid,
             status,
@@ -28871,6 +28878,8 @@ mod tests {
 
     /// Where a test's handlers start, from the program's code on.
     const HANDLER: u64 = 0x20;
+    /// About as many pages as a guest has free beside its heap.
+    const GUEST_PAGES: usize = 1 << 14;
     /// Where a tick finds a test's program, and what is in its first register
     /// and its flags. Each takes 600 ms.
     const TICKED: (u64, u64, u64) = (0x44, 0x7717, 0xCD7);
@@ -30328,10 +30337,9 @@ mod tests {
             }
             next.next().copied().ok_or("reason=script_ended")
         };
-        // The heap's pages, as the loader passes them.
         let mut boot_seed = Some([0xA5u8; 32]);
         let result = run_programs(
-            HEAP_PAGES,
+            GUEST_PAGES,
             &mut |id| {
                 visits[id] += 1;
                 if visits[id] > 2 {
@@ -31954,6 +31962,138 @@ mod tests {
             (fails, named) = (fails + 1, named + names.last);
         }
         assert_ne!(named, 0, "the region needed no memory");
+    }
+
+    /// `fos-gmu0o.3.3`: Frame has no memory to keep one more thread in. Its caller goes on alone.
+    #[test]
+    fn fos_gmu0o_3_3_a_thread_without_memory_does_not_begin() {
+        use linux_abi::common::clone::{
+            CLONE_FILES, CLONE_FS, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM,
+        };
+        let budget = &mut AllocBudget::unlimited();
+        let io = SimLoadedIo::new(b"");
+        let proc = &mut lone_linux_proc(&io, budget)[0];
+        show_fork_parent(proc, budget);
+        let regions = lone_regions(budget);
+        let (home, tid) = (at_root(&regions), proc.next_pid);
+        let flags = CLONE_VM | CLONE_FILES | CLONE_FS | CLONE_SIGHAND | CLONE_THREAD;
+        let args = [flags, WINDOW.base + PAGE as u64, 0, 0, 0, 0];
+        let mut asked = 0;
+        let mut enter = |step: LoadedStep<'_>| match step {
+            LoadedStep::Thread { slot: 0, .. } => {
+                asked += 1;
+                Ok(LoadedStop::NoMemory)
+            }
+            _ => Err("reason=loaded_order"),
+        };
+        let turn = linux_clone(&mut enter, proc, home, args, budget);
+        assert!(matches!(turn, Ok(LinuxTurn::Return(errno)) if errno == -LINUX_ENOMEM));
+        assert_eq!((asked, proc.next_pid, proc.occupied()), (1, tid, 0));
+    }
+
+    /// `fos-gmu0o.3.3`: every slot but one gets a child, although each allocation on the way fails
+    /// once. A refused `fork` leaves everybody as they were.
+    #[test]
+    fn fos_gmu0o_3_3_a_crowd_of_children_begins_one_after_the_other() {
+        let budget = &mut AllocBudget::unlimited();
+        let io = SimLoadedIo::new(b"");
+        let proc = &mut lone_linux_proc(&io, budget)[0];
+        show_fork_parent(proc, budget);
+        let regions = lone_regions(budget);
+        let home = at_root(&regions);
+        let mut names = Names::default();
+        // So often the region had no memory, for each child.
+        let mut named = Vec::new();
+        for child in 0..LOADED_SPARES - 1 {
+            let before = (proc.next_pid, proc.processes());
+            let first = names.last;
+            let begun = (1..100).any(|fails| {
+                let mut enter = |step: LoadedStep<'_>| match step {
+                    LoadedStep::Space { slot: Some(_) } => Ok(LoadedStop::Space(names.give())),
+                    LoadedStep::EndSpace(name) => Ok(names.end(name)),
+                    LoadedStep::Discard { .. } => Ok(LoadedStop::MemoryOk(0)),
+                    step => socket_turn(step),
+                };
+                let short = &mut AllocBudget::fail_on(fails);
+                let turn = linux_fork(&mut enter, proc, home, (0, LinuxFork::Copy), short);
+                let Ok(LinuxTurn::Return(answer)) = turn else {
+                    panic!("child {child}, allocation {fails}");
+                };
+                let begins = answer as u64 == before.0;
+                assert!(begins || answer == -LINUX_ENOMEM, "{answer} for {child}");
+                let there = child + usize::from(begins);
+                let left = (spaces_of(&regions), names.open.len(), proc.parked.len());
+                assert_eq!(left, (there, there, there));
+                if begins {
+                    // All of them can end before anybody waits for one.
+                    assert!(proc.ended.capacity() >= there);
+                } else {
+                    assert_eq!((proc.next_pid, proc.processes()), before);
+                }
+                begins
+            });
+            assert!(begun, "child {child} never begins");
+            named.push(names.last - first - 1);
+        }
+        // Between these two the root's table of handles needs memory for more of them.
+        assert!(named[17..24].iter().max() > named[17..24].iter().min());
+        let enter = &mut |_: LoadedStep<'_>| Err("reason=asked");
+        for how in [LinuxFork::Copy, LinuxFork::CopyFirst, LinuxFork::Lend] {
+            let turn = linux_fork(enter, proc, home, (0, how), budget);
+            assert!(matches!(turn, Ok(LinuxTurn::Return(errno)) if errno == -LINUX_EAGAIN));
+        }
+    }
+
+    /// `fos-gmu0o.3.3`: whoever never waits for its children gets no more of them.
+    #[test]
+    fn fos_gmu0o_3_3_children_that_nobody_waited_for_count_too() {
+        let budget = &mut AllocBudget::unlimited();
+        let mut io = SimLoadedIo::new(b"");
+        let proc = &mut lone_linux_proc(&io, budget)[0];
+        show_fork_parent(proc, budget);
+        let regions = lone_regions(budget);
+        let home = at_root(&regions);
+        proc.ended
+            .extend((0..MAX_CHILDREN as u64 - 2).map(|child| LinuxEnded {
+                pid: 100 + child,
+                ppid: proc.task.pid,
+                used: process_calls::CpuTime::default(),
+                status: 0,
+            }));
+        let mut fork = |proc: &mut LinuxProcState| match linux_fork(
+            &mut socket_turn,
+            proc,
+            home,
+            (0, LinuxFork::Copy),
+            budget,
+        ) {
+            Ok(LinuxTurn::Return(answer)) => answer,
+            _ => panic!("a fork answers nothing"),
+        };
+        assert!(fork(proc) > 0);
+        assert_eq!(proc.processes().1, MAX_CHILDREN);
+        assert!(proc.ended.capacity() > proc.ended.len());
+        assert_eq!(fork(proc), -LINUX_EAGAIN);
+        proc.ended.pop();
+        assert!(fork(proc) > 0);
+        assert_eq!(fork(proc), -LINUX_EAGAIN);
+        // A child ends. Nobody can wait any more for those that it left, so they go with it.
+        linux_switch(&mut socket_turn, proc, 0, Some(LinuxWake::Return(0))).unwrap();
+        let (child, parent) = (proc.task.pid, proc.task.ppid);
+        let left = proc.ended.split_off(5);
+        for ended in &mut proc.ended {
+            ended.ppid = child;
+        }
+        proc.ended.extend(left.iter().copied());
+        linux_end_child(&mut socket_turn, proc, home, Some(&mut io), 9, budget).unwrap();
+        let (last, others) = proc.ended.split_last().unwrap();
+        assert_eq!((last.pid, last.ppid, last.status), (child, parent, 9));
+        assert!(
+            others
+                .iter()
+                .map(|child| child.pid)
+                .eq(left.iter().map(|child| child.pid))
+        );
     }
 
     /// `fos-gmu0o.3.3`: the boot ends with the loader's own reason, for which the region has no
@@ -37116,7 +37256,7 @@ mod tests {
             };
             let mut boot_seed = Some([0x3Cu8; 32]);
             let result = run_programs(
-                HEAP_PAGES,
+                GUEST_PAGES,
                 &mut |id| {
                     visits[id] += 1;
                     Ok(visits[id])
@@ -46789,7 +46929,7 @@ mod tests {
             };
             let mut audit = |_: &SerialAuditLine, _: Option<RegionId>| Ok(());
             let res = run_programs::<NoLoadedIo>(
-                HEAP_PAGES,
+                GUEST_PAGES,
                 &mut |id| {
                     visits[id] += 1;
                     Ok(visits[id])

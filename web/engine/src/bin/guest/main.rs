@@ -129,10 +129,11 @@ fn boot(disk: &mut Virtio, console: &mut Virtio, setup: &Setup) -> Result<(), Re
     };
     install(&mut io, &setup.files)?;
     let mut frame = frame::Frame::new()?;
+    let pages = frame.free();
     let (mut turns, mut marker) = ([0; 2], String::new());
     let seed = std::array::from_fn(|i| RandomState::new().hash_one(i) as u8);
     let result = run_programs(
-        64,
+        pages,
         &mut |id| {
             let turn: &mut u64 = turns.get_mut(id).ok_or("no such thread")?;
             *turn += 1;

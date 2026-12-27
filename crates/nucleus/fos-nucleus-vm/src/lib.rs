@@ -54,7 +54,7 @@ pub const MAPPING_BYTES: u64 = 32;
 /// G1 limits, refused with [`VmError::Limit`].
 pub const MAX_AREAS: usize = 64;
 pub const MAX_SPACE_MAPPINGS: usize = 256;
-pub const MAX_REGION_MAPPINGS: usize = 256;
+pub const MAX_REGION_MAPPINGS: usize = 4096;
 
 pub type CpuId = u16;
 

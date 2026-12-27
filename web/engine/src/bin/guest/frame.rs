@@ -211,6 +211,12 @@ impl Frame {
         })
     }
 
+    /// The pages that programs can still get. The root region has as many units of memory, and a
+    /// program's region cannot have a higher limit than the root.
+    pub fn free(&mut self) -> usize {
+        self.programs.runner().ram.free() as usize
+    }
+
     /// The loader answers the kernel. The trace says what it did.
     pub fn step(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
         // The kernel can be refused these three, and goes on.

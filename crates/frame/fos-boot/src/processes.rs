@@ -14,7 +14,7 @@ use fos_nucleus_vm::shared::{
     At, FallibleVec, Hardware, ObjectKey, Places, RegionKey, Request, Resolved, SpaceKey, Span,
     VmCore,
 };
-use fos_nucleus_vm::{Access, FaultEvent, PAGE, Perm, Rights, VmError};
+use fos_nucleus_vm::{Access, FaultEvent, MAX_REGION_MAPPINGS, PAGE, Perm, Rights, VmError};
 
 use crate::programs::access_of;
 
@@ -22,14 +22,23 @@ use crate::programs::access_of;
 const PROCESSES: usize = LOADED_SPARES + 1;
 /// Theirs, that of the planned program, and the kept one.
 const MEMORIES: usize = PROCESSES + 2;
-/// All spans of a few programs. Most have one or two with code.
-const CODES: usize = 4 * LOADED_SPANS;
+/// Most programs have one or two spans with code, and share them with their children. Who finds no place
+/// is refused as if there were no memory.
+const CODES: usize = 4 * MEMORIES;
+/// A space has one mapping more than borders between two of them. Those are both ends of each span and of
+/// the stack, where the access changes, and the places where another object begins: both ends of each span
+/// that once was code, each border of two blocks, and the gateway. Code that can only be read now may lie
+/// in the middle of a span, so none of these has to be one of the others.
+const MAPPINGS: usize = 1 + 2 * (LOADED_SPANS + 1) + 2 * LOADED_SPANS + (LOADED_BLOCKS - 1) + 1;
+const _: () = assert!(MEMORIES * MAPPINGS <= MAX_REGION_MAPPINGS);
 const PLACES: Places = Places {
     spaces: MEMORIES,
     roots: 1,
     objects: MEMORIES * LOADED_BLOCKS + CODES,
     regions: 1,
 };
+/// A table of the loader grows by so many places.
+const MORE: usize = 8;
 /// So many mappings go in one call at most.
 const FEW: usize = 8;
 /// So often a call is made again while something else is under way there. Only another CPU can have
@@ -162,7 +171,7 @@ pub struct Processes<R: Runner> {
     live: Option<usize>,
     /// Of the live program, or of the next one if none is live.
     record: LoadedRecord,
-    parked: [Option<Waiting>; LOADED_SPARES],
+    parked: FallibleVec<Option<Waiting>>,
     /// Which of them are threads, and whose.
     threads: LoadedThreads,
     /// What programs called since the first one began.
@@ -188,6 +197,13 @@ fn slots<T>(count: usize, budget: &mut AllocBudget) -> Option<FallibleVec<Option
 
 fn free<T>(slots: &FallibleVec<Option<T>>) -> Option<usize> {
     slots.as_slice().iter().position(Option::is_none)
+}
+
+/// One empty slot more, if there are less than `most` and there is memory for it.
+fn grow<T>(slots: &mut FallibleVec<Option<T>>, most: usize, budget: &mut AllocBudget) -> bool {
+    let more = MORE.min(most.saturating_sub(slots.len()));
+    let has_room = slots.len() < slots.capacity() || slots.try_reserve_exact(more, budget).is_ok();
+    more != 0 && has_room && slots.try_push(None, budget).is_ok()
 }
 
 /// What is in a slot, by a number that says so.
@@ -279,12 +295,12 @@ impl<R: Runner> Processes<R> {
             runner,
             limit,
             region: None,
-            memories: slots(MEMORIES, budget)?,
-            codes: slots(CODES, budget)?,
-            processes: slots(PROCESSES, budget)?,
+            memories: slots(0, budget)?,
+            codes: slots(0, budget)?,
+            processes: slots(0, budget)?,
             live: None,
             record: LoadedRecord::default(),
-            parked: [None; LOADED_SPARES],
+            parked: slots(LOADED_SPARES, budget)?,
             threads: LoadedThreads::default(),
             calls: LoadedCalls::default(),
             next: None,
@@ -321,7 +337,8 @@ impl<R: Runner> Processes<R> {
         if !matches!(stop, LoadedStop::MemoryDenied | LoadedStop::NoMemory) {
             self.threads = threads;
             for slot in (0..LOADED_SPARES).filter(|slot| ended & (1 << slot) != 0) {
-                let thread = self.parked[slot].take().ok_or(ORDER)?;
+                let thread = self.parked.get_mut(slot).and_then(Option::take);
+                let thread = thread.ok_or(ORDER)?;
                 self.end_process(thread.process)?;
             }
         }
@@ -439,7 +456,7 @@ impl<R: Runner> Processes<R> {
 
     /// The record of the next program that starts.
     fn beside(&self) -> LoadedRecord {
-        LoadedRecord::beside(self.parked.iter().any(Option::is_some))
+        LoadedRecord::beside(self.parked.as_slice().iter().any(Option::is_some))
     }
 
     fn window(image: &LoadedImage) -> LoadedWindow {
@@ -508,6 +525,25 @@ impl<R: Runner> Processes<R> {
             let done = self.ask(&mut call)?;
             if done.is_some() || !self.forget()? {
                 return Ok(done);
+            }
+        }
+    }
+
+    /// An empty slot of a table that has `most` at most. `gives_up`: the kept program goes before there
+    /// is none.
+    fn place<T>(
+        &mut self,
+        gives_up: bool,
+        table: impl Fn(&mut Self) -> &mut FallibleVec<Option<T>>,
+        most: usize,
+    ) -> Result<Option<usize>, &'static str> {
+        loop {
+            if let Some(index) = free(table(self)) {
+                return Ok(Some(index));
+            }
+            let mut budget = self.runner.budget();
+            if !grow(table(self), most, &mut budget) && !(gives_up && self.forget()?) {
+                return Ok(None);
             }
         }
     }
@@ -633,7 +669,7 @@ impl<R: Runner> Processes<R> {
                 continue;
             };
             let (space, pages) = (*space, span.pages as u64);
-            let Some(code) = free(&self.codes) else {
+            let Some(code) = self.place(true, |all| &mut all.codes, CODES)? else {
                 return Ok(None);
             };
             let made = self.insist(|core, _, _| core.object_create(region, pages, None))?;
@@ -665,7 +701,10 @@ impl<R: Runner> Processes<R> {
     fn make_memory(&mut self, image: &LoadedImage) -> Result<Option<usize>, &'static str> {
         let region = self.region()?;
         let (start, end) = Self::all(image);
-        let Some(memory) = free(&self.memories) else {
+        // The start has its place from now on, because it comes too late for a refusal.
+        let has_place = self.place(true, |all| &mut all.processes, PROCESSES)?;
+        let memory = self.place(true, |all| &mut all.memories, MEMORIES)?;
+        let (Some(_), Some(memory)) = (has_place, memory) else {
             return Ok(None);
         };
         let made = self.insist(|core, _, _| core.space_create(region, start, end))?;
@@ -709,7 +748,7 @@ impl<R: Runner> Processes<R> {
     ) -> Result<Option<usize>, &'static str> {
         let region = self.region()?;
         let space = at(&mut self.memories, memory)?.space;
-        let Some(copy) = free(&self.memories) else {
+        let Some(copy) = self.place(gives_up, |all| &mut all.memories, MEMORIES)? else {
             return Ok(None);
         };
         let fork = |core: &VmCore<R::Hardware>, at: At<'_, _>, alloc: &mut AllocBudget| {
@@ -992,7 +1031,13 @@ impl<R: Runner> Processes<R> {
         {
             return Ok(LoadedStop::MemoryDenied);
         }
-        let Some(memory) = self.copy_memory(kept, false)? else {
+        // The start needs its place here too.
+        let has_place = self.place(false, |all| &mut all.processes, PROCESSES)?;
+        let copy = match has_place {
+            Some(_) => self.copy_memory(kept, false)?,
+            None => None,
+        };
+        let Some(memory) = copy else {
             // The file needs the room.
             self.forget()?;
             return Ok(LoadedStop::MemoryDenied);
@@ -1093,7 +1138,7 @@ impl<R: Runner> Processes<R> {
     fn map_gateway(&mut self, memory: usize, at_page: u64) -> Result<Option<()>, &'static str> {
         let region = self.region()?;
         let space = at(&mut self.memories, memory)?.space;
-        let Some(index) = free(&self.codes) else {
+        let Some(index) = self.place(true, |all| &mut all.codes, CODES)? else {
             return Ok(None);
         };
         let made = self.insist(|core, _, _| core.code_create(region, R::GATEWAY, 1))?;
@@ -1117,7 +1162,7 @@ impl<R: Runner> Processes<R> {
     fn fork(&mut self, slot: usize, stack: u64, lends: bool) -> Result<LoadedStop, &'static str> {
         let memory = self.at_linux_call()?;
         let record = self.record.forked().ok_or(ORDER)?;
-        let (Some(None), Some(process)) = (self.parked.get(slot), free(&self.processes)) else {
+        let Some(None) = self.parked.get(slot) else {
             return Err(ORDER);
         };
         let image = &at(&mut self.memories, memory)?.image;
@@ -1125,6 +1170,9 @@ impl<R: Runner> Processes<R> {
         if stack != 0 && room.is_none() {
             return Ok(LoadedStop::MemoryDenied);
         }
+        let Some(process) = self.place(true, |all| &mut all.processes, PROCESSES)? else {
+            return Ok(LoadedStop::MemoryDenied);
+        };
         let program = self.program()?.clone();
         put(&mut self.processes, process, Process { program, memory })?;
         let child = &mut at(&mut self.processes, process)?.program;
@@ -1142,7 +1190,7 @@ impl<R: Runner> Processes<R> {
             return Ok(LoadedStop::MemoryDenied);
         };
         at(&mut self.processes, process)?.memory = memory;
-        self.parked[slot] = Some(Waiting { process, record });
+        *self.parked.get_mut(slot).ok_or(ORDER)? = Some(Waiting { process, record });
         Ok(LoadedStop::MemoryOk(0))
     }
 
@@ -1154,7 +1202,7 @@ impl<R: Runner> Processes<R> {
         tls: Option<u64>,
     ) -> Result<LoadedStop, &'static str> {
         let memory = self.at_linux_call()?;
-        let (Some(None), Some(process)) = (self.parked.get(slot), free(&self.processes)) else {
+        let Some(None) = self.parked.get(slot) else {
             return Err(ORDER);
         };
         let image = &at(&mut self.memories, memory)?.image;
@@ -1163,10 +1211,13 @@ impl<R: Runner> Processes<R> {
         let Some(program) = thread.filter(|_| room.is_some()) else {
             return Ok(LoadedStop::MemoryDenied);
         };
+        let Some(process) = self.place(true, |all| &mut all.processes, PROCESSES)? else {
+            return Ok(LoadedStop::NoMemory);
+        };
         put(&mut self.processes, process, Process { program, memory })?;
         at(&mut self.memories, memory)?.users += 1;
         let record = LoadedRecord::default();
-        self.parked[slot] = Some(Waiting { process, record });
+        *self.parked.get_mut(slot).ok_or(ORDER)? = Some(Waiting { process, record });
         Ok(LoadedStop::MemoryOk(0))
     }
 
@@ -1177,7 +1228,8 @@ impl<R: Runner> Processes<R> {
         let before = core::mem::replace(next, self.live.ok_or(ORDER)?);
         self.live = Some(before);
         if ending {
-            let ended = self.parked[slot].take().ok_or(ORDER)?;
+            let ended = self.parked.get_mut(slot).and_then(Option::take);
+            let ended = ended.ok_or(ORDER)?;
             self.end_process(ended.process)?;
         }
         Ok(LoadedStop::MemoryOk(0))
@@ -1200,7 +1252,7 @@ impl<R: Runner> Processes<R> {
             process,
             record: self.record,
         });
-        self.parked[slot] = leaving;
+        *self.parked.get_mut(slot).ok_or(ORDER)? = leaving;
         self.live = incoming.map(|waiting| waiting.process);
         self.record = incoming.map_or_else(|| self.beside(), |waiting| waiting.record);
         Ok(LoadedStop::MemoryOk(0))
@@ -1221,7 +1273,7 @@ impl<R: Runner> Processes<R> {
 
     /// The first program ends after every other.
     fn leave(&mut self) -> Result<(), &'static str> {
-        if self.parked.iter().any(Option::is_some) {
+        if self.parked.as_slice().iter().any(Option::is_some) {
             return Err(ORDER);
         }
         let first = self.live.take().ok_or(ORDER)?;
@@ -1231,7 +1283,7 @@ impl<R: Runner> Processes<R> {
 
     /// The instance ends, also one whose first program never started.
     fn unload(&mut self) -> Result<LoadedStop, &'static str> {
-        if self.live.is_some() || self.parked.iter().any(Option::is_some) {
+        if self.live.is_some() || self.parked.as_slice().iter().any(Option::is_some) {
             return Err(ORDER);
         }
         self.unplan()?;

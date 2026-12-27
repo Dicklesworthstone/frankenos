@@ -3505,9 +3505,13 @@ fn model_object(
 
 /// A machine whose CPUs have not done anything yet.
 fn machine(cpus: usize, short: bool, whole: bool, slip: Slip) -> Board {
+    machine_for(PLACES.spaces, cpus, short, whole, slip)
+}
+
+fn machine_for(places: usize, cpus: usize, short: bool, whole: bool, slip: Slip) -> Board {
     let (tables, pages) = if short { (24, 7) } else { (320, 256) };
     // A page without a holder can still wait for a flush.
-    let size = PLACES.spaces + tables + 2 * pages;
+    let size = places + tables + 2 * pages;
     let (mut model, alloc) = (Vm::new(), &mut unlimited());
     let region = model.region_open(u64::MAX, alloc);
     let region = region.expect("the reference has room");
@@ -3519,7 +3523,7 @@ fn machine(cpus: usize, short: bool, whole: bool, slip: Slip) -> Board {
         whole,
         pool: (0..size).collect(),
         taken: 0,
-        tops: vec![vec![Entry::Poison; ROOTS]; PLACES.spaces],
+        tops: vec![vec![Entry::Poison; ROOTS]; places],
         tables: vec![Vec::new(); size],
         tables_left: tables,
         early: BTreeSet::new(),
@@ -3557,8 +3561,8 @@ fn machine(cpus: usize, short: bool, whole: bool, slip: Slip) -> Board {
         sealed: Sealed::new(),
         world,
     }));
-    let places = (0..PLACES.spaces).map(|_| Space::empty()).collect();
-    let spaces = Spaces::new(port.clone(), places);
+    let empty = (0..places).map(|_| Space::empty()).collect();
+    let spaces = Spaces::new(port.clone(), empty);
     Board { spaces, port }
 }
 
@@ -3592,6 +3596,41 @@ pub fn crowded_region() -> Result<(usize, bool), VmError> {
     core.map(rest(&mask), space, &whole(object, region), alloc)?;
     let got = core.fault(rest(&mask), space, ROOT, Access::Write, alloc)?;
     Ok((objects, matches!(got, Resolved::Mapped { committed: true })))
+}
+
+/// Fill one space after the other with mappings of one region. The answer is how many there were when one
+/// was refused in a space that has room, what it was refused with, and what another region gets there.
+pub fn full_region() -> Result<(usize, [Result<(), VmError>; 2]), VmError> {
+    let (alloc, mask) = (&mut unlimited(), Nest::default());
+    let places = Places {
+        spaces: 1 + vm::MAX_REGION_MAPPINGS / vm::MAX_SPACE_MAPPINGS,
+        roots: 1,
+        objects: 1,
+        regions: 2,
+    };
+    let board = machine_for(places.spaces, 1, false, true, Slip::None);
+    let core = VmCore::try_new(board, places, alloc)?;
+    let (region, other) = (core.region_create(u64::MAX)?, core.region_create(u64::MAX)?);
+    let object = core.object_create(region, 1, None)?;
+    let mut map = |space, at: u64, region| {
+        let request = Request {
+            start: LEAF + 2 * at * PAGE,
+            len: PAGE,
+            ..whole(object, region)
+        };
+        core.map(rest(&mask), space, &request, alloc)
+    };
+    let mut mappings = 0;
+    loop {
+        let space = core.space_create(region, USER_START, ROOT)?;
+        for at in 0..vm::MAX_SPACE_MAPPINGS as u64 {
+            let got = map(space, at, region);
+            if got.is_err() {
+                return Ok((mappings, [got, map(space, at, other)]));
+            }
+            mappings += 1;
+        }
+    }
 }
 
 /// Ask a core that has a place for one space and one object for what it does not have: more places, code

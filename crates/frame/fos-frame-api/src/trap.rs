@@ -535,7 +535,7 @@ pub const LOADED_WINDOW: usize = LOADED_BLOCKS * BLOCK_PAGES - 1;
 /// Most spans of image pages one loaded program has.
 pub const LOADED_SPANS: usize = 16;
 /// How many loaded programs may wait while another one runs (`fos-tak1`).
-pub const LOADED_SPARES: usize = 6;
+pub const LOADED_SPARES: usize = 32;
 const PAGE: u64 = 4096;
 
 /// A loaded page's access. Nothing is both writable and executable.
@@ -1399,8 +1399,8 @@ impl LoadedCalls {
 /// any state, including on a refused stack or TLS address.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LoadedThreads {
-    live: u8,
-    parked: [u8; LOADED_SPARES],
+    live: u32,
+    parked: [u32; LOADED_SPARES],
 }
 
 impl LoadedThreads {
@@ -1413,8 +1413,8 @@ impl LoadedThreads {
         record: &mut LoadedRecord,
         last: Option<LoadedStop>,
         step: &LoadedStep<'_>,
-    ) -> Result<u8, &'static str> {
-        const { assert!(LOADED_SPARES <= u8::BITS as usize) };
+    ) -> Result<u32, &'static str> {
+        const { assert!(LOADED_SPARES <= u32::BITS as usize) };
         let slot = match *step {
             LoadedStep::Thread { slot, .. }
             | LoadedStep::SwitchThread { slot, .. }
@@ -1430,7 +1430,7 @@ impl LoadedThreads {
         if slot >= LOADED_SPARES {
             return Err(ORDER);
         }
-        let bit = 1u8 << slot;
+        let bit = 1u32 << slot;
         if let LoadedStep::SwitchThread { ending, .. } = *step {
             if self.live & bit == 0
                 || !record.linux

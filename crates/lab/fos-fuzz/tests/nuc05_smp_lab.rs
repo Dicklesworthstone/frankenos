@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use fos_fuzz::each;
 use fos_fuzz::nuc05::{
     Campaign, FORK_PARTS, LOAD_PARTS, PARTS, Slip, crowded_region, discards_across_borders,
-    large_program, parts_of_mappings, refused_seals, run, small_core,
+    full_region, large_program, parts_of_mappings, refused_seals, run, small_core,
 };
+use fos_nucleus_vm::VmError;
 
 /// Run a campaign without a mistake. The first broken rule stops it and names the seed. In one half of the
 /// runs a flush drops no more than it has to, and in the other all of the space, as `Spaces` does.
@@ -303,6 +304,12 @@ fn fos_i2be_lab_judge_catches_each_planted_mistake() {
 fn fos_i2be_lab_a_region_full_of_objects_still_pays_for_a_page() {
     // It is home to the space too.
     assert_eq!(crowded_region(), Ok((8190, true)));
+}
+
+/// All spaces of a region share its mappings, and a mapping counts for the region that pays for it.
+#[test]
+fn fos_gmu0o_3_3_lab_spaces_share_the_mappings_of_their_region() {
+    assert_eq!(full_region(), Ok((4096, [Err(VmError::Limit), Ok(())])));
 }
 
 /// The pages of a large object lie in more than one node, and each of them has to be there, to be sealed and to

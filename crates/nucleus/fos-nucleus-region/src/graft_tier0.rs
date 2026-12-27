@@ -577,9 +577,9 @@ impl Signalled for LabCaller<'_> {
 }
 
 /// One task suspended in the current lab address space. The processor and
-/// address space stay with the running image. The lab models the same bound
-/// as Frame's LOADED_SPARES on the one loaded window.
-const LAB_SPARES: usize = 6;
+/// address space stay with the running image. There are as many places for
+/// them as in the kernel, which compares this number with its own.
+pub const LAB_SPARES: usize = 32;
 
 struct LabSibling {
     pid: u64,

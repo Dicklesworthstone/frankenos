@@ -3931,12 +3931,13 @@ fn fos_gmu0o_3_7_a_linux_exit_code_is_the_low_byte_of_its_argument() {
 /// process record survives an individual exit and keeps its prior yields.
 fn sibling_slots(isa: Isa, [exit, exit_group]: [u64; 2]) {
     use fos_frame_api::trap::{LOADED_SPARES, LoadedRecord, LoadedStep, LoadedStop, LoadedThreads};
+    const LAST: usize = LOADED_SPARES - 1;
     let start = || LoadedStep::Thread {
-        slot: 2,
+        slot: LAST,
         stack: 0x20_1000,
         tls: None,
     };
-    let exchange = |ending| LoadedStep::SwitchThread { slot: 2, ending };
+    let exchange = |ending| LoadedStep::SwitchThread { slot: LAST, ending };
     let call = |nr, exit_status| {
         Some(LoadedStop::LinuxSyscall {
             root: 0x1000,
@@ -3967,17 +3968,17 @@ fn sibling_slots(isa: Isa, [exit, exit_group]: [u64; 2]) {
     let saved = group;
     for bad in [
         start(),
-        LoadedStep::Swap { slot: 2 },
+        LoadedStep::Swap { slot: LAST },
         LoadedStep::Swap {
             slot: LOADED_SPARES,
         },
         LoadedStep::Fork {
-            slot: 2,
+            slot: LAST,
             stack: 0,
             lends: true,
         },
-        LoadedStep::Replace { slot: 2 },
-        LoadedStep::Discard { slot: 2 },
+        LoadedStep::Replace { slot: LAST },
+        LoadedStep::Discard { slot: LAST },
         exchange(true),
     ] {
         assert_eq!(group.change(isa, &mut record, stopped, &bad), order);
@@ -4001,7 +4002,7 @@ fn sibling_slots(isa: Isa, [exit, exit_group]: [u64; 2]) {
         LoadedStep::Discard { slot: 4 },
     ] {
         let mut closing = group;
-        assert_eq!(closing.change(isa, &mut other, None, &end), Ok(1 << 2));
+        assert_eq!(closing.change(isa, &mut other, None, &end), Ok(1 << LAST));
         assert_eq!(closing, LoadedThreads::default());
     }
     assert_eq!(group.change(isa, &mut other, tick, &swap), Ok(0));

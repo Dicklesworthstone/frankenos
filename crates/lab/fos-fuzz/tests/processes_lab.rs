@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use fos_fuzz::processes::{Outcome, Supply, filled, line, run};
+use fos_frame_api::trap::LOADED_SPARES;
+use fos_fuzz::processes::{Outcome, Supply, crowd, filled, line, run};
 use fos_fuzz::programs::{Arch, Slip};
 use fos_nucleus_vm::MAX_SPACE_MAPPINGS;
 
@@ -111,6 +112,43 @@ fn fos_gmu0o_3_3_lab_a_long_line_of_children_is_never_refused() {
     let programs = MAX_SPACE_MAPPINGS / 2 + 2;
     let tally = gather("a line", 0..4, |seed, arch| line(seed, programs, arch));
     assert_eq!(tally["line of children"], 8);
+}
+
+/// The loader has room for a child in each slot, also when it gets the memory for one only later.
+#[test]
+fn fos_gmu0o_3_3_lab_there_is_a_loaded_program_in_each_slot() {
+    let mut refused = 0;
+    for (arch, seed) in ARCHS
+        .into_iter()
+        .flat_map(|arch| (0..6).map(move |seed| (arch, seed)))
+    {
+        for supply in [Supply::Ample, Supply::Short] {
+            let Outcome { tally, .. } = crowd(seed, 60, arch, supply)
+                .unwrap_or_else(|fault| panic!("seed {seed} on {arch:?}, {supply:?}: {fault}"));
+            assert_eq!(tally.get("a child in each slot"), Some(&1));
+            refused += tally.get("denied for want of memory").unwrap_or(&0);
+        }
+    }
+    println!("Simulated: 24 runs had a child in each slot, {refused} steps got no memory");
+    assert!(refused >= 12);
+}
+
+/// One failed allocation refuses no child while a program is kept: that one goes, and the loader tries
+/// again. The tables of the loader grow before some of these children.
+#[test]
+fn fos_gmu0o_3_3_lab_a_kept_program_goes_before_a_child_is_refused() {
+    let mut room = 0;
+    for (child, call) in (0..LOADED_SPARES).flat_map(|child| (0..4).map(move |call| (child, call)))
+    {
+        let arch = ARCHS[(child + call) % 2];
+        let supply = Supply::AtChild(child, call);
+        let Outcome { tally, .. } = crowd(child as u64, 0, arch, supply)
+            .unwrap_or_else(|fault| panic!("{arch:?}, {supply:?}: {fault}"));
+        assert_eq!(tally.get("a child in each slot"), Some(&1));
+        room += tally.get("a kept program made room").unwrap_or(&0);
+    }
+    println!("Simulated: in {room} of 128 runs a kept program made room for a child");
+    assert!(room >= 32);
 }
 
 /// A refusal changes nothing, and who gets no page ends alone.

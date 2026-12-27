@@ -19,8 +19,8 @@ use fos_nucleus_region::{
 };
 use fos_nucleus_sched::{SchedError, Scheduler};
 
-/// The root holds the mailbox, and two handles while it lets a program in.
-const OWN_HANDLES: usize = 16;
+/// The root holds the mailbox, two handles while it lets a program in, and one for each address space.
+const OWN_HANDLES: usize = 64;
 /// Steps in one slice of a cleanup. Nobody else waits for this processor meanwhile.
 const SLICE: usize = 64;
 

@@ -414,10 +414,15 @@ Frame enter it. The contract is `LoadedImage`:
   [Graft](graft.md) use the same instance's CPU and grant. One context
   runs at a time. Each process has an address space of its own, with its window
   at the same addresses, and its threads share that. A waiting thread keeps only
-  registers and private thread state. Of the six spares one stays free for
-  `execve`. At most six contexts, counting the one running, fit. The next
-  creation gives `EAGAIN`. A `fork` or a thread for which there is no memory gives
-  `ENOMEM`. Lending with peers gives `EAGAIN`.
+  registers and private thread state. There are `LOADED_SPARES` (32) slots for
+  those that wait. One stays free for `execve`, so at most 32 contexts, counting
+  the one running, fit. The next creation gives `EAGAIN`. So does a `fork` in an
+  instance of 64 processes, those included that have ended and that nobody has
+  waited for, and lending with peers. A `fork` or a thread for which there is no
+  memory gives `ENOMEM`: no pages, no room in the kernel's heap, or no units in
+  the budget of the region. That budget guarantees 48 units and allows 100, three
+  for each space. The root region guarantees the pages that the heap has from the
+  start and allows those that it can grow to.
 * `Thread` saves a child return on its own stack. `SwitchThread` exchanges
   registers with a peer of the same process, including the thread pointer
   and floating point state. The address space stays. A raw

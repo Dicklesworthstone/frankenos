@@ -129,7 +129,7 @@ impl Signalled for GuestCaller<'_, '_> {
     fn peers(&self) -> impl Iterator<Item = Peer> {
         let group = self.proc.first;
         let parked = self.proc.parked.iter().map(|parked| parked.task.pid);
-        let ended = self.proc.ended.iter().flatten().map(|ended| ended.pid);
+        let ended = self.proc.ended.iter().map(|ended| ended.pid);
         let all = core::iter::once(self.proc.task.pid)
             .chain(parked)
             .chain(ended);

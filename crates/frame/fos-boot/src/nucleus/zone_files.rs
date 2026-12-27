@@ -19,8 +19,6 @@ use super::*;
 
 /// The longest name of a process, as `prctl(2)` has it, without its zero byte.
 const COMM: usize = 15;
-/// The processes there can be at once, those that ended included.
-const PROCESSES: usize = 1 + LOADED_SPARES + MAX_CHILDREN;
 /// Clock ticks a second in the times of `stat`: what `AT_CLKTCK` says on
 /// every Linux of these two ISAs.
 const TICK: u64 = 1_000_000_000 / 100;
@@ -532,7 +530,7 @@ impl LinuxProcState {
         if let Some(parked) = self.parked.iter().find(|parked| parked.task.pid == pid) {
             return Some(State::waiting(&parked.wake));
         }
-        let mut ended = self.ended.iter().flatten();
+        let mut ended = self.ended.iter();
         ended.any(|ended| ended.pid == pid).then_some(State::Zombie)
     }
 
@@ -634,15 +632,15 @@ impl LinuxProcState {
 
     /// Every process of the instance by its number, the lowest first, and how
     /// many there are.
-    pub(super) fn processes(&self) -> ([u64; PROCESSES], usize) {
-        let mut pids = [0; PROCESSES];
+    pub(super) fn processes(&self) -> ([u64; MAX_CHILDREN], usize) {
+        let mut pids = [0; MAX_CHILDREN];
         let parked = self.parked.iter().map(|parked| parked.task.pid);
-        let ended = self.ended.iter().flatten().map(|ended| ended.pid);
+        let ended = self.ended.iter().map(|ended| ended.pid);
         let all = core::iter::once(self.task.pid).chain(parked).chain(ended);
         let mut count = 0;
         // Each goes to its place at once: the library's sort calls itself, and
         // a stack of the kernel has no room for that.
-        for pid in all.take(PROCESSES) {
+        for pid in all.take(MAX_CHILDREN) {
             let at = pids[..count].partition_point(|&before| before < pid);
             pids.copy_within(at..count, at + 1);
             pids[at] = pid;
@@ -1626,7 +1624,7 @@ impl<'a> About<'a> {
         let subject = proc.thread_view(pid, found.subject()).ok_or(-LINUX_ESRCH)?;
         let shown = proc.shown.of(pid).ok_or(-LINUX_ESRCH)?;
         let task = proc.task_of(pid);
-        let ended = proc.ended.iter().flatten().find(|ended| ended.pid == pid);
+        let ended = proc.ended.iter().find(|ended| ended.pid == pid);
         let [ignored, caught] = proc.signals.shown(pid);
         let [thread, process, blocked] = subject.signals;
         Ok(Self {
@@ -4152,7 +4150,7 @@ pub(super) mod tests {
             // It ends, and counts until its parent waits for it.
             let parked = proc.parked.pop().unwrap();
             assert_eq!(parked.task.pid as i64, child);
-            proc.ended[3] = Some(LinuxEnded {
+            proc.ended.push(LinuxEnded {
                 pid: parked.task.pid,
                 ppid: parked.task.ppid,
                 used: parked.task.usage.total(),

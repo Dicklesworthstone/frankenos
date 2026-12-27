@@ -35,7 +35,9 @@ use crate::minimize::DetRng;
 use crate::programs::{Arch, Port, Ram, Slip};
 
 const PAGE: u64 = 4096;
-const PLACES: usize = 16;
+const PLACES: usize = 64;
+/// So many slots a run uses that has no crowd, so that a turn often finds somebody in one.
+const FEW: usize = 6;
 /// Two pages of the image's code, as in the guest. The second one is the call gateway.
 const CODE: usize = 2;
 const GATEWAY: usize = 1;
@@ -671,6 +673,9 @@ pub enum Supply {
     Limit(u64),
     /// In this call of the core, this allocation fails.
     Once(usize, usize),
+    /// Only for [`crowd`]: the `fork` after so many children lacks the first allocation of this call.
+    /// A program is kept then.
+    AtChild(usize, usize),
 }
 
 /// What a run is about.
@@ -681,6 +686,18 @@ enum Kind {
     Filled,
     /// Each program is the child of the one before.
     Line,
+    /// The first program has a child in each slot of the loader.
+    Crowd,
+}
+
+impl Kind {
+    /// The kernel uses so many slots.
+    fn slots(self) -> usize {
+        match self {
+            Self::Usual | Self::Filled | Self::Line => FEW,
+            Self::Crowd => LOADED_SPARES,
+        }
+    }
 }
 
 /// What happened in a run, by name.
@@ -708,6 +725,8 @@ struct Play<I: Isa> {
     /// The file and its bytes, unless it may have gone for want of memory.
     kept: Option<(LoadedImage, BTreeMap<u64, Bytes>)>,
     may_have_gone: bool,
+    /// In the last step one allocation failed, and nothing else was short. A program was kept until then.
+    could_go: bool,
     /// The first program was killed, and whether it was one of Linux.
     killed: Option<bool>,
     /// In so many of the next turns a page may have lost its other holder.
@@ -716,6 +735,8 @@ struct Play<I: Isa> {
     all: Option<Access>,
     /// The second half of the run.
     late: bool,
+    /// The first program is there.
+    has_begun: bool,
     /// All names that spaces ever had.
     names: BTreeSet<u64>,
     /// A space for which nobody could pay, so that no program runs there.
@@ -789,8 +810,9 @@ impl<I: Isa> Play<I> {
             .fails
             .is_some_and(|(call, _)| (before.1..board.calls.get()).contains(&call));
         self.outcome.calls = board.calls.get();
-        let little =
-            self.ram.dry() != before.0 || failed || matches!(self.supply, Supply::Limit(_));
+        let few_pages = self.ram.dry() != before.0 || matches!(self.supply, Supply::Limit(_));
+        let little = few_pages || failed;
+        self.could_go = failed && !few_pages && self.kept.is_some() && !self.may_have_gone;
         self.may_have_gone |= little;
         let stop = stop.unwrap_or_else(|reason| self.fail(reason.to_owned()));
         self.had = self.room;
@@ -842,7 +864,7 @@ impl<I: Isa> Play<I> {
 
     /// What it must not ask for while a program is live.
     fn refusals(&mut self) {
-        let slot = Some(self.below(LOADED_SPARES as u64) as usize);
+        let slot = Some(self.below(self.kind.slots() as u64) as usize);
         let live = self.live.as_ref().expect("a program is live");
         let name = live.memory.borrow().name.expect("it has been named");
         self.refused(LoadedStep::EndSpace(name), "the end of a used space");
@@ -956,12 +978,14 @@ impl<I: Isa> Play<I> {
         match stop {
             LoadedStop::MemoryOk(_) => {
                 self.count(what);
+                if self.could_go {
+                    self.count("a kept program made room");
+                }
                 true
             }
             LoadedStop::MemoryDenied if little && self.is_tight(self.had, need) => {
                 self.count("denied for want of memory");
-                // That goes first.
-                self.kept = None;
+                self.gives_up(what);
                 false
             }
             stop => {
@@ -971,6 +995,15 @@ impl<I: Isa> Play<I> {
                 ));
             }
         }
+    }
+
+    /// This was refused, so nothing is kept any more. That goes first, and the loader tries again. Only
+    /// what is kept itself has no second try.
+    fn gives_up(&mut self, what: &'static str) {
+        if self.could_go && !["kept", "started again without a file"].contains(&what) {
+            self.fail(format!("{what}: refused, but a kept program could go"));
+        }
+        self.kept = None;
     }
 
     /// A layout with code, constants, data and a stack, near the borders of blocks or not, and bytes.
@@ -1102,7 +1135,8 @@ impl<I: Isa> Play<I> {
                     return None;
                 }
             }
-            if !pieces.is_empty() && self.one_in(2) {
+            let is_kept = self.kind == Kind::Crowd && !self.has_begun;
+            if !pieces.is_empty() && (is_kept || self.one_in(2)) {
                 let answer = self.step(LoadedStep::Keep, "keep".to_owned());
                 if self.took(answer, "kept", LOAD) {
                     self.kept = Some((image, memory.pages.clone()));
@@ -1139,7 +1173,8 @@ impl<I: Isa> Play<I> {
         let is_linux = |play: &Self, file: &usize| play.files[*file].image.is_linux();
         // After a program that was killed comes one of the same kind. Only a Linux program has children.
         let alone = self.parked.iter().all(Option::is_none);
-        let linux = (replaces.is_some() || self.kind == Kind::Line).then_some(true);
+        let with_children = matches!(self.kind, Kind::Line | Kind::Crowd) && !self.has_begun;
+        let linux = (replaces.is_some() || with_children).then_some(true);
         let kind = self.killed.filter(|_| alone).or(linux);
         let candidates: Vec<usize> = (0..self.files.len())
             .filter(|file| kind.is_none_or(|kind| is_linux(self, file) == kind))
@@ -1808,14 +1843,24 @@ impl<I: Isa> Play<I> {
         let taken = set && self.is_stack(stack);
         let free = self.ram.free();
         let what = format!("thread in {slot}, stack {stack:#x}, own data at {tls:x?}");
-        let (stop, _) = self.step(LoadedStep::Thread { slot, stack, tls }, what);
+        let (stop, little) = self.step(LoadedStep::Thread { slot, stack, tls }, what);
+        // It takes no page, only a place in a table of the loader.
+        let limited = matches!(self.supply, Supply::Limit(_));
+        if taken && little && !limited && stop == LoadedStop::NoMemory {
+            self.count("no memory for a thread");
+            self.gives_up("thread");
+            self.look();
+            return;
+        }
         let right = if taken {
             LoadedStop::MemoryOk(0)
         } else {
             LoadedStop::MemoryDenied
         };
-        if stop != right || self.ram.free() != free {
-            let now = self.ram.free();
+        // The kept program goes first when memory is short.
+        let now = self.ram.free();
+        let is_same = now == free || little && now > free;
+        if stop != right || !is_same {
             self.fail(format!(
                 "a thread: {stop:?}, {free} pages were free and {now} are"
             ));
@@ -2156,9 +2201,50 @@ impl<I: Isa> Play<I> {
         self.count("line of children");
     }
 
+    /// Fork until a child waits in each slot. Then each program writes to all its pages. Only a `fork`
+    /// can lack memory here, because a page that the first program does not get ends the run.
+    fn crowd(&mut self) {
+        let supply = std::mem::replace(&mut self.supply, Supply::Ample);
+        while self.live.is_none() {
+            self.start(None);
+        }
+        self.has_begun = true;
+        for slot in 0..self.kind.slots() {
+            while self.parked[slot].is_none() {
+                let live = self.live.as_ref().expect("a program is live");
+                match live.waits {
+                    Waits::Linux => {
+                        self.supply = match supply {
+                            Supply::AtChild(children, call) if children == slot => {
+                                let calls = self.programs.runner().calls.get();
+                                Supply::Once(calls + call, 1)
+                            }
+                            Supply::AtChild(..) => Supply::Ample,
+                            supply => supply,
+                        };
+                        self.fork(slot, false);
+                        self.supply = Supply::Ample;
+                    }
+                    Waits::Over => self.fail("the first program ended before the crowd".to_owned()),
+                    _ => self.resume(),
+                }
+            }
+        }
+        self.supply = supply;
+        self.count("a child in each slot");
+        for slot in 0..self.kind.slots() {
+            self.swap(slot);
+            let live = self.live.as_ref().expect("a program is live");
+            if live.waits != Waits::Over {
+                self.all = Some(Access::Write);
+                self.resume();
+            }
+        }
+    }
+
     /// One thing that the kernel does. False when the boot's one instance is over.
     fn turn(&mut self) -> bool {
-        let slot = self.below(LOADED_SPARES as u64) as usize;
+        let slot = self.below(self.kind.slots() as u64) as usize;
         let Some(live) = self.live.as_ref() else {
             if self.parked.iter().all(Option::is_none) {
                 if self.outcome.tally.contains_key("retired") {
@@ -2291,6 +2377,7 @@ fn play<I: Isa>(
 ) -> Outcome {
     let pages = match kind {
         Kind::Usual | Kind::Line => 1200,
+        Kind::Crowd => 6400,
         Kind::Filled => 8000,
     };
     let ram = Arc::new(Ram::new(I::ARCH, slip, 1, pages, CODE));
@@ -2329,10 +2416,12 @@ fn play<I: Isa>(
         parked: [const { None }; LOADED_SPARES],
         kept: None,
         may_have_gone: false,
+        could_go: false,
         killed: None,
         gone: 0,
         all: None,
         late: false,
+        has_begun: false,
         names: BTreeSet::new(),
         unpaid: None,
         closing: None,
@@ -2341,14 +2430,19 @@ fn play<I: Isa>(
         outcome: Outcome::default(),
         said: said.clone(),
     };
-    for linux in [!seed.is_multiple_of(4), true, true, seed.is_multiple_of(2)] {
+    let first = kind == Kind::Crowd || !seed.is_multiple_of(4);
+    for linux in [first, true, true, seed.is_multiple_of(2)] {
         let file = play.file(linux);
         play.files.push(file);
     }
     let mut turns = 0..steps;
-    if kind == Kind::Line {
-        play.line(steps as u64);
-        turns = 0..0;
+    match kind {
+        Kind::Usual | Kind::Filled => {}
+        Kind::Crowd => play.crowd(),
+        Kind::Line => {
+            play.line(steps as u64);
+            turns = 0..0;
+        }
     }
     for step in turns {
         play.late = 2 * step >= steps;
@@ -2380,6 +2474,11 @@ pub fn filled(seed: u64, steps: usize, arch: Arch) -> Result<Outcome, String> {
 /// So many programs, each the child of the one before.
 pub fn line(seed: u64, programs: usize, arch: Arch) -> Result<Outcome, String> {
     go(Kind::Line, seed, programs, arch, Supply::Ample, Slip::None)
+}
+
+/// The same as `run`, but it begins with a child in each slot that the loader has.
+pub fn crowd(seed: u64, steps: usize, arch: Arch, supply: Supply) -> Result<Outcome, String> {
+    go(Kind::Crowd, seed, steps, arch, supply, Slip::None)
 }
 
 fn go(
