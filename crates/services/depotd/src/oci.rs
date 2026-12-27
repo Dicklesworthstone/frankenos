@@ -272,7 +272,7 @@ impl Depot {
         tx: &str,
         owner: &str,
     ) -> Result<PutReceipt, DepotError> {
-        self.require_consistent_logs()?;
+        self.require_writable()?;
         validate_domain(domain)?;
         let mut import = Import::new(layers.len())?;
         let mut index = INDEX.to_vec();
@@ -280,17 +280,20 @@ impl Depot {
             import.layer(layer.archive, &layer.sha256)?;
             index.extend_from_slice(&layer.sha256);
         }
+        let _lock = self.backing.lock_store()?;
+        self.require_current_journals_for_write()?;
         let mut holds = Vec::new();
         let offer = (|| {
             let mut children = Vec::new();
             for layer in layers {
-                let blob = self.put(domain, ObjectKind::Blob, layer.archive, &[], tx, owner)?;
+                let blob =
+                    self.put_locked(domain, ObjectKind::Blob, layer.archive, &[], tx, owner)?;
                 holds.push(blob.pub_id);
                 children.push(blob.digest);
             }
-            self.put(domain, ObjectKind::OciImage, &index, &children, tx, owner)
+            self.put_locked(domain, ObjectKind::OciImage, &index, &children, tx, owner)
         })();
-        self.release_intermediate_holds(holds, offer)
+        self.release_intermediate_holds_locked(holds, offer)
     }
 
     /// Rebuild the authorized layer view from a durable root, including after restart.
@@ -298,6 +301,8 @@ impl Depot {
         self.require_consistent_logs()?;
         validate_domain(domain)?;
         validate_token("root_name", root_name)?;
+        let _lock = self.backing.lock_store()?;
+        self.require_current_journals_for_read()?;
         let root = self
             .roots
             .get(&(domain.to_string(), root_name.to_string()))

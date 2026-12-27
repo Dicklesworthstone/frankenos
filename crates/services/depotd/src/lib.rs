@@ -12,9 +12,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const DEFAULT_STORE_LOCK_WAIT: Duration = Duration::from_secs(5);
+const STORE_LOCK_POLL: Duration = Duration::from_millis(10);
 
 static NEXT_DEPOT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -103,6 +108,7 @@ pub enum DepotError {
         snapshot_gen: u64,
         live_gen: u64,
     },
+    StoreBusy(String),
     IoError(String),
 }
 
@@ -334,7 +340,61 @@ enum Backing {
         // How much of each journal this instance has replayed or written,
         // indexed by `Log`.
         known_bytes: [u64; 2],
+        lock_wait: Duration,
     },
+}
+
+struct StoreLock(File);
+
+impl StoreLock {
+    fn acquire(root_dir: &Path, limit: Duration) -> Result<Self, DepotError> {
+        let path_meta = Backing::check_store_dir(root_dir, "depot root")?;
+        let dir = File::open(root_dir).map_err(|e| DepotError::IoError(e.to_string()))?;
+        let fd_meta = dir
+            .metadata()
+            .map_err(|e| DepotError::IoError(e.to_string()))?;
+        Backing::require_dir_meta(root_dir, &fd_meta, "depot root")?;
+        #[cfg(unix)]
+        if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
+            return Err(DepotError::IoError(format!(
+                "depot root changed while opening: {}",
+                root_dir.display()
+            )));
+        }
+        #[cfg(not(unix))]
+        let _ = path_meta;
+        let deadline = Instant::now().checked_add(limit);
+        loop {
+            match dir.try_lock() {
+                Ok(()) => return Ok(Self(dir)),
+                Err(std::fs::TryLockError::WouldBlock)
+                    if deadline.is_none_or(|end| Instant::now() < end) =>
+                {
+                    thread::sleep(STORE_LOCK_POLL);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(DepotError::StoreBusy(format!(
+                        "depot store lock busy after {}ms: {}",
+                        limit.as_millis(),
+                        root_dir.display()
+                    )));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(DepotError::IoError(e.to_string()));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "closing the directory handle right after this frees the lock as well"
+        )]
+        let _ = self.0.unlock();
+    }
 }
 
 impl Backing {
@@ -345,15 +405,150 @@ impl Backing {
         }
     }
 
-    fn hosted_object_path(root_dir: &Path, domain: &str, digest: &str) -> PathBuf {
+    fn lock_store(&self) -> Result<Option<StoreLock>, DepotError> {
+        match self {
+            Self::Simulated { .. } => Ok(None),
+            Self::Hosted {
+                root_dir,
+                lock_wait,
+                ..
+            } => StoreLock::acquire(root_dir, *lock_wait).map(Some),
+        }
+    }
+
+    fn normalize_store_path(path: &Path) -> PathBuf {
+        path.components().collect()
+    }
+
+    fn require_dir_meta(dir: &Path, meta: &fs::Metadata, role: &str) -> Result<(), DepotError> {
+        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+            return Err(DepotError::IoError(format!(
+                "refusing non-directory {role}: {}",
+                dir.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_store_dir(dir: &Path, role: &str) -> Result<fs::Metadata, DepotError> {
+        let meta = fs::symlink_metadata(dir).map_err(|e| DepotError::IoError(e.to_string()))?;
+        Self::require_dir_meta(dir, &meta, role)?;
+        Ok(meta)
+    }
+
+    /// Ensure `root_dir` exists as a non-symlink directory, creating any missing
+    /// path components itself and syncing the parent of every folder it created.
+    /// Returns the parent directories synced in inner-to-outer order.
+    fn ensure_hosted_root_dir(root_dir: &Path) -> Result<Vec<PathBuf>, DepotError> {
+        if root_dir.as_os_str().is_empty() {
+            return Err(DepotError::IoError("empty depot root path".into()));
+        }
+        let mut missing: Vec<PathBuf> = Vec::new();
+        let mut cur = root_dir.to_path_buf();
+        loop {
+            match fs::symlink_metadata(&cur) {
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing.push(cur.clone());
+                    match cur.parent() {
+                        Some(parent) if !parent.as_os_str().is_empty() => {
+                            cur = parent.to_path_buf();
+                        }
+                        _ => break,
+                    }
+                }
+                Err(e) => return Err(DepotError::IoError(e.to_string())),
+            }
+        }
+        if missing.is_empty() {
+            let _ = Self::check_store_dir(root_dir, "depot root")?;
+            return Ok(Vec::new());
+        }
+        let mut created: Vec<PathBuf> = Vec::new();
+        for dir in missing.iter().rev() {
+            match fs::create_dir(dir) {
+                Ok(()) => created.push(dir.clone()),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if dir == root_dir {
+                        let _ = Self::check_store_dir(dir, "depot root")?;
+                    } else {
+                        let meta = fs::metadata(dir)
+                            .map_err(|meta_err| DepotError::IoError(meta_err.to_string()))?;
+                        if !meta.file_type().is_dir() {
+                            return Err(DepotError::IoError(format!(
+                                "refusing non-directory ancestor: {}",
+                                dir.display()
+                            )));
+                        }
+                    }
+                }
+                Err(err) => return Err(DepotError::IoError(err.to_string())),
+            }
+        }
+        let _ = Self::check_store_dir(root_dir, "depot root")?;
+        let mut synced = Vec::with_capacity(created.len());
+        for dir in created.iter().rev() {
+            let parent = match dir.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                Some(_) => PathBuf::from("."),
+                None => continue,
+            };
+            Self::sync_directory(&parent)?;
+            synced.push(parent);
+        }
+        Ok(synced)
+    }
+
+    fn hosted_object_sync_dirs(root_dir: &Path, domain: &str, digest: &str) -> [PathBuf; 5] {
         let hex = digest.strip_prefix("blake3:").unwrap_or(digest);
         let fan = &hex[..2.min(hex.len())];
-        root_dir
-            .join("domains")
-            .join(domain)
-            .join("objects")
-            .join(fan)
-            .join(hex)
+        let domains = root_dir.join("domains");
+        let dom = domains.join(domain);
+        let objects = dom.join("objects");
+        let fan_dir = objects.join(fan);
+        [fan_dir, objects, dom, domains, root_dir.to_path_buf()]
+    }
+
+    fn hosted_object_path(root_dir: &Path, domain: &str, digest: &str) -> PathBuf {
+        let hex = digest.strip_prefix("blake3:").unwrap_or(digest);
+        let [fan_dir, ..] = Self::hosted_object_sync_dirs(root_dir, domain, digest);
+        fan_dir.join(hex)
+    }
+
+    /// Validate all five store directories (`root_dir`, `domains`, `<domain>`,
+    /// `objects`, `<fan>`) outer-to-inner with `symlink_metadata`, refusing any
+    /// symlink or non-directory. When `create` is true, creates missing folders
+    /// below `root_dir`; when false, returns `Ok(None)` if a folder below
+    /// `root_dir` does not exist yet.
+    fn check_object_dirs(
+        root_dir: &Path,
+        domain: &str,
+        digest: &str,
+        create: bool,
+    ) -> Result<Option<[PathBuf; 5]>, DepotError> {
+        let dirs = Self::hosted_object_sync_dirs(root_dir, domain, digest);
+        let _ = Self::check_store_dir(&dirs[4], "depot root")?;
+        // Walk outer-to-inner (`domains` -> `<domain>` -> `objects` -> `<fan>`),
+        // refusing symlinked or non-directory ancestors before touching children.
+        for dir in dirs[..4].iter().rev() {
+            match fs::symlink_metadata(dir) {
+                Ok(meta) => Self::require_dir_meta(dir, &meta, "depot ancestor")?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if !create {
+                        return Ok(None);
+                    }
+                    match fs::create_dir(dir) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let _ = Self::check_store_dir(dir, "depot ancestor")?;
+                        }
+                        Err(err) => return Err(DepotError::IoError(err.to_string())),
+                    }
+                }
+                Err(e) => return Err(DepotError::IoError(e.to_string())),
+            }
+        }
+        Ok(Some(dirs))
     }
 
     fn write_object(&mut self, domain: &str, digest: &str, bytes: &[u8]) -> Result<(), DepotError> {
@@ -363,16 +558,26 @@ impl Backing {
                 Ok(())
             }
             Self::Hosted { root_dir, .. } => {
-                let final_path = Self::hosted_object_path(root_dir, domain, digest);
-                if fs::symlink_metadata(&final_path).is_ok_and(|m| m.file_type().is_symlink()) {
+                let Some(sync_dirs) = Self::check_object_dirs(root_dir, domain, digest, true)?
+                else {
                     return Err(DepotError::IoError(
-                        "refusing to overwrite symlink depot object".into(),
+                        "missing depot object directory after creation".into(),
                     ));
+                };
+                let parent = &sync_dirs[0];
+                let hex = digest.strip_prefix("blake3:").unwrap_or(digest);
+                let final_path = parent.join(hex);
+                match fs::symlink_metadata(&final_path) {
+                    Ok(meta) => {
+                        if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                            return Err(DepotError::IoError(format!(
+                                "refusing to overwrite non-regular depot object `{digest}`"
+                            )));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(DepotError::IoError(e.to_string())),
                 }
-                let parent = final_path
-                    .parent()
-                    .ok_or_else(|| DepotError::IoError("missing parent".into()))?;
-                fs::create_dir_all(parent).map_err(|e| DepotError::IoError(e.to_string()))?;
                 let seq = NEXT_DEPOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let tmp_name = format!(
                     "{}.tmp.{}.{seq}",
@@ -391,6 +596,9 @@ impl Backing {
                     let mut f = opts
                         .open(&tmp_path)
                         .map_err(|e| DepotError::IoError(e.to_string()))?;
+                    #[cfg(unix)]
+                    f.set_permissions(fs::Permissions::from_mode(0o600))
+                        .map_err(|e| DepotError::IoError(e.to_string()))?;
                     f.write_all(bytes)
                         .map_err(|e| DepotError::IoError(e.to_string()))?;
                     f.sync_all()
@@ -405,15 +613,6 @@ impl Backing {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(e);
                 }
-                #[cfg(unix)]
-                if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "nothing reads a stray file, and the caller gets the failure"
-                    )]
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(DepotError::IoError(e.to_string()));
-                }
                 if let Err(e) = fs::rename(&tmp_path, &final_path) {
                     #[expect(
                         clippy::let_underscore_must_use,
@@ -422,9 +621,38 @@ impl Backing {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(DepotError::IoError(e.to_string()));
                 }
-                Self::sync_directory(parent)
+                // Sync the leaf fan-out dir AND every ancestor directory inside `root_dir`
+                // so newly created directory entries (`domains`, `<domain>`, `objects`, `<fan>`)
+                // are durable before the WAL/root record exposes the object.
+                for dir in &sync_dirs {
+                    Self::sync_directory(dir)?;
+                }
+                Ok(())
             }
         }
+    }
+
+    fn ensure_regular_object_file(path: &Path, digest: &str) -> Result<fs::Metadata, DepotError> {
+        let meta = fs::symlink_metadata(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => DepotError::NotFound(digest.to_string()),
+            _ => DepotError::IoError(e.to_string()),
+        })?;
+        if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+            return Err(DepotError::IoError(format!(
+                "refusing non-regular depot object `{digest}`"
+            )));
+        }
+        Ok(meta)
+    }
+
+    fn open_regular_object(path: &Path, digest: &str) -> Result<File, DepotError> {
+        let path_meta = Self::ensure_regular_object_file(path, digest)?;
+        let file = File::open(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => DepotError::NotFound(digest.to_string()),
+            _ => DepotError::IoError(e.to_string()),
+        })?;
+        Self::verify_opened_regular(path, &file, Some(&path_meta), "depot object")?;
+        Ok(file)
     }
 
     fn read_object(&self, domain: &str, digest: &str) -> Result<Vec<u8>, DepotError> {
@@ -434,11 +662,17 @@ impl Backing {
                 .cloned()
                 .ok_or_else(|| DepotError::NotFound(digest.to_string())),
             Self::Hosted { root_dir, .. } => {
-                let path = Self::hosted_object_path(root_dir, domain, digest);
-                fs::read(&path).map_err(|e| match e.kind() {
-                    std::io::ErrorKind::NotFound => DepotError::NotFound(digest.to_string()),
-                    _ => DepotError::IoError(e.to_string()),
-                })
+                let Some([fan_dir, ..]) = Self::check_object_dirs(root_dir, domain, digest, false)?
+                else {
+                    return Err(DepotError::NotFound(digest.to_string()));
+                };
+                let hex = digest.strip_prefix("blake3:").unwrap_or(digest);
+                let path = fan_dir.join(hex);
+                let mut file = Self::open_regular_object(&path, digest)?;
+                let mut out = Vec::new();
+                file.read_to_end(&mut out)
+                    .map_err(|e| DepotError::IoError(e.to_string()))?;
+                Ok(out)
             }
         }
     }
@@ -459,11 +693,13 @@ impl Backing {
                 Ok(data[..take].to_vec())
             }
             Self::Hosted { root_dir, .. } => {
-                let path = Self::hosted_object_path(root_dir, domain, digest);
-                let file = File::open(&path).map_err(|e| match e.kind() {
-                    std::io::ErrorKind::NotFound => DepotError::NotFound(digest.to_string()),
-                    _ => DepotError::IoError(e.to_string()),
-                })?;
+                let Some([fan_dir, ..]) = Self::check_object_dirs(root_dir, domain, digest, false)?
+                else {
+                    return Err(DepotError::NotFound(digest.to_string()));
+                };
+                let hex = digest.strip_prefix("blake3:").unwrap_or(digest);
+                let path = fan_dir.join(hex);
+                let file = Self::open_regular_object(&path, digest)?;
                 let mut out = Vec::new();
                 file.take(cap)
                     .read_to_end(&mut out)
@@ -513,14 +749,22 @@ impl Backing {
                 Ok(())
             }
             Self::Hosted { root_dir, .. } => {
-                let path = Self::hosted_object_path(root_dir, domain, digest);
-                if path.exists() {
-                    // Rename to `.reclaimed` tombstones or unlink? Wait: in a real Depot GC
-                    // service reclaiming unreachable objects inside a test scratch dir, removing
-                    // the unreferenced object file is the exact §21.1 GC contract!
-                    fs::remove_file(&path).map_err(|e| DepotError::IoError(e.to_string()))?;
+                let Some([fan_dir, ..]) = Self::check_object_dirs(root_dir, domain, digest, false)?
+                else {
+                    return Ok(());
+                };
+                let hex = digest.strip_prefix("blake3:").unwrap_or(digest);
+                let path = fan_dir.join(hex);
+                match Self::ensure_regular_object_file(&path, digest) {
+                    Ok(_) => {}
+                    Err(DepotError::NotFound(_)) => return Ok(()),
+                    Err(err) => return Err(err),
                 }
-                Ok(())
+                match fs::remove_file(&path) {
+                    Ok(()) => Self::sync_directory(&fan_dir),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(DepotError::IoError(e.to_string())),
+                }
             }
         }
     }
@@ -531,12 +775,74 @@ impl Backing {
             .map_err(|e| DepotError::IoError(e.to_string()))
     }
 
-    fn append_frame(root_dir: &Path, log: &str, frame: &str) -> Result<(), DepotError> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(root_dir.join(log))
+    fn ensure_regular_journal(path: &Path) -> Result<Option<fs::Metadata>, DepotError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                    return Err(DepotError::IoError(format!(
+                        "refusing non-regular Depot journal: {}",
+                        path.display()
+                    )));
+                }
+                Ok(Some(meta))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(DepotError::IoError(e.to_string())),
+        }
+    }
+
+    fn verify_opened_regular(
+        path: &Path,
+        file: &File,
+        expected: Option<&fs::Metadata>,
+        kind: &str,
+    ) -> Result<(), DepotError> {
+        let fd_meta = file
+            .metadata()
             .map_err(|e| DepotError::IoError(e.to_string()))?;
+        if !fd_meta.file_type().is_file() {
+            return Err(DepotError::IoError(format!(
+                "refusing non-regular {kind}: {}",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        if let Some(path_meta) = expected
+            && (fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino())
+        {
+            return Err(DepotError::IoError(format!(
+                "{kind} changed while opening: {}",
+                path.display()
+            )));
+        }
+        #[cfg(not(unix))]
+        let _ = expected;
+        Ok(())
+    }
+
+    fn append_frame(root_dir: &Path, log: &str, frame: &str) -> Result<(), DepotError> {
+        let path = root_dir.join(log);
+        let mut file = match Self::ensure_regular_journal(&path)? {
+            None => {
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                opts.mode(0o600);
+                let created = opts
+                    .open(&path)
+                    .map_err(|e| DepotError::IoError(e.to_string()))?;
+                Self::verify_opened_regular(&path, &created, None, "Depot journal")?;
+                created
+            }
+            Some(path_meta) => {
+                let opened = OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .map_err(|e| DepotError::IoError(e.to_string()))?;
+                Self::verify_opened_regular(&path, &opened, Some(&path_meta), "Depot journal")?;
+                opened
+            }
+        };
         writeln!(file, "{frame}").map_err(|e| DepotError::IoError(e.to_string()))?;
         file.sync_all()
             .map_err(|e| DepotError::IoError(e.to_string()))?;
@@ -561,6 +867,7 @@ impl Backing {
             Self::Hosted {
                 root_dir,
                 known_bytes,
+                ..
             } => {
                 Self::append_frame(root_dir, log.name(), &framed)?;
                 known_bytes[log as usize] += framed.len() as u64 + 1;
@@ -580,11 +887,14 @@ impl Backing {
     }
 
     fn read_frames(path: &Path) -> Result<Vec<String>, DepotError> {
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(DepotError::IoError(e.to_string())),
+        let Some(path_meta) = Self::ensure_regular_journal(path)? else {
+            return Ok(Vec::new());
         };
+        let mut file = File::open(path).map_err(|e| DepotError::IoError(e.to_string()))?;
+        Self::verify_opened_regular(path, &file, Some(&path_meta), "Depot journal")?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .map_err(|e| DepotError::IoError(e.to_string()))?;
         if text.is_empty() {
             return Ok(Vec::new());
         }
@@ -628,6 +938,7 @@ impl Backing {
             Self::Hosted {
                 root_dir,
                 known_bytes,
+                ..
             } => Self::read_journal(root_dir, Log::Pins, known_bytes)?,
         })
     }
@@ -638,6 +949,7 @@ impl Backing {
             Self::Hosted {
                 root_dir,
                 known_bytes,
+                ..
             } => Self::read_journal(root_dir, Log::Roots, known_bytes)?,
         })
     }
@@ -669,7 +981,7 @@ enum Collector {
     ReadOnly,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Depot {
     backing: Backing,
     gc_epoch: u64,
@@ -711,21 +1023,29 @@ impl Depot {
     }
 
     pub fn open_hosted(root_dir: &Path) -> Result<Self, DepotError> {
-        fs::create_dir_all(root_dir).map_err(|e| DepotError::IoError(e.to_string()))?;
+        Self::open_hosted_with_timeout(root_dir, DEFAULT_STORE_LOCK_WAIT)
+    }
+
+    /// Open a hosted store with an explicit upper bound on waiting for the
+    /// directory lock. Returns [`DepotError::StoreBusy`] when another process
+    /// holds the lock past `lock_timeout`.
+    pub fn open_hosted_with_timeout(
+        root_dir: &Path,
+        lock_timeout: Duration,
+    ) -> Result<Self, DepotError> {
+        let root_dir = Backing::normalize_store_path(root_dir);
+        let _ = Backing::ensure_hosted_root_dir(&root_dir)?;
         let mut depot = Self::empty(Backing::Hosted {
-            root_dir: root_dir.to_path_buf(),
+            root_dir: root_dir.clone(),
             known_bytes: [0; 2],
+            lock_wait: lock_timeout,
         });
-        let has_wal = root_dir
-            .join(Log::Pins.name())
-            .try_exists()
-            .map_err(|e| DepotError::IoError(e.to_string()))?;
-        let has_roots = root_dir
-            .join(Log::Roots.name())
-            .try_exists()
-            .map_err(|e| DepotError::IoError(e.to_string()))?;
+        let _lock = depot.backing.lock_store()?;
+        let has_wal = Backing::ensure_regular_journal(&root_dir.join(Log::Pins.name()))?.is_some();
+        let has_roots =
+            Backing::ensure_regular_journal(&root_dir.join(Log::Roots.name()))?.is_some();
         if has_wal || has_roots {
-            depot.recover_collector()?;
+            depot.recover_collector_locked()?;
         }
         Ok(depot)
     }
@@ -735,11 +1055,21 @@ impl Depot {
     /// `open_hosted`, but get no opening record. Without that record this
     /// instance refuses every change and every sweep.
     pub fn read_hosted(root_dir: &Path) -> Result<Self, DepotError> {
+        let root_dir = Backing::normalize_store_path(root_dir);
         let mut depot = Self::empty(Backing::Hosted {
-            root_dir: root_dir.to_path_buf(),
+            root_dir: root_dir.clone(),
             known_bytes: [0; 2],
+            lock_wait: DEFAULT_STORE_LOCK_WAIT,
         });
-        depot.replay_durable_state()?;
+        match fs::symlink_metadata(&root_dir) {
+            Ok(meta) => {
+                Backing::require_dir_meta(&root_dir, &meta, "depot root")?;
+                let _lock = depot.backing.lock_store()?;
+                depot.replay_durable_state()?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(DepotError::IoError(e.to_string())),
+        }
         depot.collector = Collector::ReadOnly;
         Ok(depot)
     }
@@ -754,7 +1084,8 @@ impl Depot {
             next_pub_seq: self.next_pub_seq,
             ..Self::empty(self.backing.clone())
         };
-        fresh.recover_collector()?;
+        let _lock = fresh.backing.lock_store()?;
+        fresh.recover_collector_locked()?;
         Ok(fresh)
     }
 
@@ -766,14 +1097,23 @@ impl Depot {
         let Backing::Hosted {
             root_dir,
             known_bytes,
+            ..
         } = &self.backing
         else {
             return Ok(false);
         };
         let mut behind = matches!(self.collector, Collector::ReplayRequired);
         for log in [Log::Pins, Log::Roots] {
-            let len = match fs::metadata(root_dir.join(log.name())) {
-                Ok(meta) => meta.len(),
+            let len = match fs::symlink_metadata(root_dir.join(log.name())) {
+                Ok(meta) => {
+                    if !meta.is_file() {
+                        return Err(DepotError::IoError(format!(
+                            "{} is not a regular file",
+                            log.name()
+                        )));
+                    }
+                    meta.len()
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
                 Err(e) => return Err(DepotError::IoError(e.to_string())),
             };
@@ -789,7 +1129,7 @@ impl Depot {
         Ok(behind)
     }
 
-    fn recover_collector(&mut self) -> Result<(), DepotError> {
+    fn recover_collector_locked(&mut self) -> Result<(), DepotError> {
         self.collector = Collector::AwaitingCensus {
             released: BTreeSet::new(),
         };
@@ -798,7 +1138,7 @@ impl Depot {
             .collector_gen
             .checked_add(1)
             .ok_or(DepotError::InvalidManifest)?;
-        self.append(Log::Pins, &format!("COLLECTOR_GEN\t{}", self.collector_gen))
+        self.append_locked(Log::Pins, &format!("COLLECTOR_GEN\t{}", self.collector_gen))
     }
 
     fn require_consistent_logs(&self) -> Result<(), DepotError> {
@@ -817,13 +1157,47 @@ impl Depot {
         self.require_consistent_logs()
     }
 
-    fn append(&mut self, log: Log, line: &str) -> Result<(), DepotError> {
+    pub(crate) fn require_current_journals_for_write(&mut self) -> Result<(), DepotError> {
+        match self.behind_journals() {
+            Ok(false) => Ok(()),
+            Ok(true) => {
+                self.collector = Collector::ReplayRequired;
+                Err(DepotError::IoError(
+                    "Depot journals advanced on disk; reopen before mutating".into(),
+                ))
+            }
+            Err(err) => {
+                self.collector = Collector::ReplayRequired;
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn require_current_journals_for_read(&self) -> Result<(), DepotError> {
+        self.require_consistent_logs()?;
+        match self.behind_journals() {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(DepotError::IoError(
+                "Depot journals advanced on disk; reopen before reading".into(),
+            )),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn append_locked(&mut self, log: Log, line: &str) -> Result<(), DepotError> {
         self.require_writable()?;
         // A failed sync may still have committed. Do not let a conflicting
         // decision or an old sweep proceed before replay resolves the cut.
         self.backing.append(log, line).inspect_err(|_| {
             self.collector = Collector::ReplayRequired;
         })
+    }
+
+    fn append(&mut self, log: Log, line: &str) -> Result<(), DepotError> {
+        self.require_writable()?;
+        let _lock = self.backing.lock_store()?;
+        self.require_current_journals_for_write()?;
+        self.append_locked(log, line)
     }
 
     fn replay_durable_state(&mut self) -> Result<(), DepotError> {
@@ -1108,6 +1482,21 @@ impl Depot {
         owner: &str,
     ) -> Result<PutReceipt, DepotError> {
         self.require_writable()?;
+        let _lock = self.backing.lock_store()?;
+        self.require_current_journals_for_write()?;
+        self.put_locked(domain, kind, payload, children, tx_id, owner)
+    }
+
+    pub(crate) fn put_locked(
+        &mut self,
+        domain: &str,
+        kind: ObjectKind,
+        payload: &[u8],
+        children: &[String],
+        tx_id: &str,
+        owner: &str,
+    ) -> Result<PutReceipt, DepotError> {
+        self.require_writable()?;
         validate_domain(domain)?;
         validate_token("tx_id", tx_id)?;
         validate_token("owner", owner)?;
@@ -1139,8 +1528,17 @@ impl Depot {
             return Err(DepotError::ConflictingMetadata(digest));
         }
         let dedup_hit = self.objects.get(&key).is_some_and(|m| !m.quarantined)
-            && match self.backing.read_object(domain, &digest) {
-                Ok(bytes) => blake3_hex(&bytes) == digest,
+            && match self
+                .backing
+                .read_object_bounded(domain, &digest, payload.len())
+            {
+                Ok(bytes) => {
+                    bytes.len() == payload.len()
+                        && fos_kernel_crypto::sha256::ct_eq(
+                            blake3_hex(&bytes).as_bytes(),
+                            digest.as_bytes(),
+                        )
+                }
                 Err(DepotError::NotFound(_)) => false,
                 Err(err) => return Err(err),
             };
@@ -1170,7 +1568,7 @@ impl Depot {
             "PUT\t{pub_id}\t{tx_id}\t{owner}\t{domain}\t{digest}\t{}\t{new_gen}\t{epoch}\t{children_csv}",
             kind.as_str()
         );
-        self.append(Log::Pins, &wal_body)?;
+        self.append_locked(Log::Pins, &wal_body)?;
         self.gc_epoch = epoch;
         self.next_pub_seq = next_pub_seq;
         self.generations.insert(key.clone(), new_gen);
@@ -1246,8 +1644,11 @@ impl Depot {
                 page_index: None,
             });
         }
-        let payload = self.put(scope.domain, scope.kind, quarantine, &[], tx_id, owner)?;
-        let offer = self.put(
+        self.require_writable()?;
+        let _lock = self.backing.lock_store()?;
+        self.require_current_journals_for_write()?;
+        let payload = self.put_locked(scope.domain, scope.kind, quarantine, &[], tx_id, owner)?;
+        let offer = self.put_locked(
             scope.domain,
             ObjectKind::Manifest,
             &manifest,
@@ -1257,17 +1658,17 @@ impl Depot {
         );
         // Either the durable manifest pin now covers the payload, or the
         // failed import must relinquish its standalone provisional hold.
-        self.release_intermediate_holds(vec![payload.pub_id], offer)
+        self.release_intermediate_holds_locked(vec![payload.pub_id], offer)
     }
 
-    pub(crate) fn release_intermediate_holds(
+    pub(crate) fn release_intermediate_holds_locked(
         &mut self,
         holds: Vec<String>,
         offer: Result<PutReceipt, DepotError>,
     ) -> Result<PutReceipt, DepotError> {
         let mut cancel_err: Option<DepotError> = None;
         for id in holds {
-            if let Err(err) = self.cancel_publish(&id)
+            if let Err(err) = self.cancel_publish_locked(&id)
                 && cancel_err.is_none()
             {
                 cancel_err = Some(err);
@@ -1280,7 +1681,7 @@ impl Depot {
                     clippy::let_underscore_must_use,
                     reason = "the caller gets the first failure, and a hold that stays only keeps its objects"
                 )]
-                let _ = self.cancel_publish(&receipt.pub_id);
+                let _ = self.cancel_publish_locked(&receipt.pub_id);
                 Err(err)
             }
             (Ok(receipt), None) => Ok(receipt),
@@ -1297,6 +1698,8 @@ impl Depot {
         self.require_consistent_logs()?;
         validate_domain(scope.domain)?;
         validate_token("root_name", root_name)?;
+        let _lock = self.backing.lock_store()?;
+        self.require_current_journals_for_read()?;
         let domain = scope.domain.to_string();
         let root = self
             .roots
@@ -1374,11 +1777,17 @@ impl Depot {
     /// Cross-domain lookups return `NotFound` identically to missing digests so no cross-domain
     /// existence oracle exists (§21.1, §22.11).
     pub fn seal(&mut self, domain: &str, digest: &str) -> Result<SealedHandle, DepotError> {
-        self.verified_bytes(domain, digest)
+        let _lock = self.backing.lock_store()?;
+        self.require_current_journals_for_read()?;
+        self.seal_locked(domain, digest)
+    }
+
+    fn seal_locked(&mut self, domain: &str, digest: &str) -> Result<SealedHandle, DepotError> {
+        self.verified_bytes_locked(domain, digest)
             .map(|(handle, _)| handle)
     }
 
-    fn verified_bytes(
+    fn verified_bytes_locked(
         &mut self,
         domain: &str,
         digest: &str,
@@ -1504,7 +1913,9 @@ impl Depot {
 
     /// Read verified sealed bytes (used to prove exact refault content in `fos-o51`).
     pub fn read_sealed(&mut self, handle: &SealedHandle) -> Result<Vec<u8>, DepotError> {
-        let (verified, bytes) = self.verified_bytes(&handle.domain, &handle.digest)?;
+        let _lock = self.backing.lock_store()?;
+        self.require_current_journals_for_read()?;
+        let (verified, bytes) = self.verified_bytes_locked(&handle.domain, &handle.digest)?;
         if verified.generation < handle.generation {
             return Err(DepotError::GenerationMismatch {
                 expected: handle.generation,
@@ -1528,6 +1939,8 @@ impl Depot {
         self.require_writable()?;
         validate_token("root_name", root_name)?;
         validate_digest(expected_digest)?;
+        let _lock = self.backing.lock_store()?;
+        self.require_current_journals_for_write()?;
         let pin = self
             .provisional_pins
             .get(pub_id)
@@ -1543,7 +1956,7 @@ impl Depot {
             });
         }
         // Verify seal before publishing root (tampered payload leaves manifest unreachable!).
-        let live = self.seal(&pin.domain, &pin.root_digest)?;
+        let live = self.seal_locked(&pin.domain, &pin.root_digest)?;
         // A retry reads the committed decision. An intervening dedup hit
         // changes the live generation but cannot undo that decision.
         if pin.state == PinState::Transferred {
@@ -1570,7 +1983,7 @@ impl Depot {
             "ADD_ROOT\t{}\t{root_name}\t{}\t{}\t{}\t{closure_csv}",
             pin.domain, pin.root_digest, pin.generation, pin.owner
         );
-        self.append(Log::Roots, &root_line)?;
+        self.append_locked(Log::Roots, &root_line)?;
         let record = RootRecord {
             domain: pin.domain.clone(),
             root_name: root_name.to_string(),
@@ -1588,7 +2001,7 @@ impl Depot {
             p.state = PinState::Transferred;
         }
         if !simulate_crash_before_wal_drop {
-            self.append(Log::Pins, &format!("TRANSFER\t{pub_id}"))?;
+            self.append_locked(Log::Pins, &format!("TRANSFER\t{pub_id}"))?;
         }
         Ok(record)
     }
@@ -1596,6 +2009,13 @@ impl Depot {
     /// Cancel an unresolved publication (`fos-ls4`, `fos-s6s`): makes subsequent commit impossible
     /// and releases its provisional hold so collection can reclaim the orphan.
     pub fn cancel_publish(&mut self, pub_id: &str) -> Result<(), DepotError> {
+        self.require_writable()?;
+        let _lock = self.backing.lock_store()?;
+        self.require_current_journals_for_write()?;
+        self.cancel_publish_locked(pub_id)
+    }
+
+    pub(crate) fn cancel_publish_locked(&mut self, pub_id: &str) -> Result<(), DepotError> {
         self.require_writable()?;
         validate_token("pub_id", pub_id)?;
         match self.provisional_pin_state(pub_id) {
@@ -1608,7 +2028,7 @@ impl Depot {
             Some(PinState::Aborted) => return Ok(()),
             Some(PinState::Provisional) => {}
         }
-        self.append(Log::Pins, &format!("ABORT\t{pub_id}"))?;
+        self.append_locked(Log::Pins, &format!("ABORT\t{pub_id}"))?;
         if let Some(pin) = self.provisional_pins.get_mut(pub_id) {
             pin.state = PinState::Aborted;
         }
@@ -1632,7 +2052,9 @@ impl Depot {
     ) -> Result<(), DepotError> {
         self.require_consistent_logs()?;
         validate_token("mapping_id", mapping_id)?;
-        self.seal(domain, digest)?;
+        let _lock = self.backing.lock_store()?;
+        self.require_current_journals_for_read()?;
+        self.seal_locked(domain, digest)?;
         KernelPin {
             mapping_id: mapping_id.to_string(),
             domain: domain.to_string(),
@@ -1665,6 +2087,20 @@ impl Depot {
             });
         }
         self.require_consistent_logs()?;
+        let _lock = self.backing.lock_store()?;
+        match self.behind_journals() {
+            Ok(false) => {}
+            Ok(true) => {
+                self.collector = Collector::ReplayRequired;
+                return Err(DepotError::SweepFenced(
+                    "Depot journals advanced on disk; reopen before census".into(),
+                ));
+            }
+            Err(err) => {
+                self.collector = Collector::ReplayRequired;
+                return Err(err);
+            }
+        }
         let Collector::AwaitingCensus { released } = &self.collector else {
             return Err(DepotError::InvalidInput(
                 "no pending kernel pin census".into(),
@@ -1759,6 +2195,11 @@ impl Depot {
                 "collection fenced until WAL replay and ReopenDepotPins complete".into(),
             ));
         }
+        if self.behind_journals()? {
+            return Err(DepotError::SweepFenced(
+                "Depot journals advanced on disk; reopen before marking".into(),
+            ));
+        }
         let reachable = self.reachable_set(&self.kernel_pins);
         let mut candidates = Vec::new();
         for ((domain, digest), meta) in &self.objects {
@@ -1774,8 +2215,9 @@ impl Depot {
     }
 
     /// Phase 2 of mark/sweep (`fos-uuz`, `fos-ls4`, `fos-o51`, `fos-s6s`):
-    /// Rechecks collector generation, `sweep_fenced`, current `reachable_set`, AND
-    /// `last_touched_gc_epoch` / `generation` under the same barrier before unlinking!
+    /// Rechecks collector generation, `sweep_fenced`, on-disk journal currency under
+    /// the store lock, current `reachable_set`, AND `last_touched_gc_epoch` / `generation`
+    /// under the same barrier before unlinking!
     pub fn finish_sweep(&mut self, snapshot: &MarkSnapshot) -> Result<SweepReport, DepotError> {
         if self.is_sweep_fenced() {
             return Err(DepotError::SweepFenced(
@@ -1787,6 +2229,20 @@ impl Depot {
                 snapshot_gen: snapshot.collector_gen,
                 live_gen: self.collector_gen,
             });
+        }
+        let _lock = self.backing.lock_store()?;
+        match self.behind_journals() {
+            Ok(false) => {}
+            Ok(true) => {
+                self.collector = Collector::ReplayRequired;
+                return Err(DepotError::SweepFenced(
+                    "Depot journals advanced on disk; reopen before sweeping".into(),
+                ));
+            }
+            Err(err) => {
+                self.collector = Collector::ReplayRequired;
+                return Err(err);
+            }
         }
         let live_now = self.reachable_set(&self.kernel_pins);
         let mut reclaimed = Vec::new();
@@ -1822,5 +2278,45 @@ impl Depot {
     pub fn sweep(&mut self) -> Result<SweepReport, DepotError> {
         let snap = self.begin_mark()?;
         self.finish_sweep(&snap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosted_open_records_parent_sync_order_for_created_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "fos_depot_root_sync_unit_{}_{}",
+            std::process::id(),
+            NEXT_DEPOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        if base.exists() {
+            fs::remove_dir_all(&base).expect("clean stale base");
+        }
+        fs::create_dir_all(&base).expect("create base");
+
+        // Multi-level creation syncs the parent of every folder it created, inner to outer.
+        let nested = base.join("a").join("b").join("store");
+        let synced_nested =
+            Backing::ensure_hosted_root_dir(&nested).expect("create nested root dir");
+        assert_eq!(
+            synced_nested,
+            vec![base.join("a").join("b"), base.join("a"), base.clone()]
+        );
+
+        // Single-level creation syncs only its direct parent.
+        let single = base.join("single");
+        let synced_single =
+            Backing::ensure_hosted_root_dir(&single).expect("create single root dir");
+        assert_eq!(synced_single, vec![base.clone()]);
+
+        // Reopening an existing root creates nothing and syncs no parent directory.
+        let synced_existing =
+            Backing::ensure_hosted_root_dir(&single).expect("reopen existing root dir");
+        assert!(synced_existing.is_empty());
+
+        fs::remove_dir_all(&base).expect("cleanup base");
     }
 }

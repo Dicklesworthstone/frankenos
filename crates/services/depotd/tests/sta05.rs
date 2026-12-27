@@ -366,11 +366,27 @@ fn fos_7iv_only_verified_quarantine_reaches_a_signed_root() -> Result<(), DepotE
             d.open_signed(&SCOPE, "app"),
             Err(DepotError::DigestMismatch { .. })
         ));
+        let mut stale = d;
+        let mut d = stale.restart()?;
         assert!(matches!(
-            d.restart()?.open_signed(&SCOPE, "app"),
+            d.open_signed(&SCOPE, "app"),
             Err(DepotError::ManifestUnreachable(_))
         ));
+        if d.embedding() == Embedding::Hosted {
+            let roots_before = d.list_roots("dom-a");
+            assert!(roots_before.iter().any(|r| r.root_name == "app"));
+            assert!(matches!(stale.sweep(), Err(DepotError::SweepFenced(_))));
+            assert!(matches!(
+                stale.remove_root("dom-a", "app"),
+                Err(DepotError::IoError(_))
+            ));
+            assert_eq!(d.list_roots("dom-a"), roots_before);
+            assert!(d.has_object("dom-a", DIGEST));
+            assert_eq!(d.behind_journals(), Ok(false));
+        }
         d.remove_root("dom-a", "app")?;
+        let cg = d.collector_gen();
+        d.reopen_depot_pins(cg, &[])?;
         d.sweep()?;
         assert!(!d.has_object("dom-a", DIGEST));
         // Re-putting a swept digest under a conflicting ObjectKind must fail closed before
@@ -1195,4 +1211,819 @@ fn check_log_recovery() -> Result<(), std::io::Error> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn hosted_stale_handle_cannot_sweep_newly_rooted_object_or_corrupt_wal() {
+    let dir = hosted_dir("stale_hosted_sweep");
+    let payload = b"re-pinned-by-successor-instance";
+
+    // Old instance stages and cancels `payload`, then captures a mark snapshot.
+    let mut old = Depot::open_hosted(&dir).expect("open old");
+    let first = old
+        .put("dom-a", ObjectKind::Blob, payload, &[], "tx-old", "alice")
+        .expect("put old");
+    old.cancel_publish(&first.pub_id).expect("cancel old");
+    let stale_mark = old.begin_mark().expect("old begin_mark");
+    assert!(
+        stale_mark
+            .candidates
+            .iter()
+            .any(|(_, h, _)| h == &first.digest)
+    );
+
+    // Successor instance opens the same hosted store, advances collector_gen,
+    // re-puts the exact digest (dedup hit), and publishes a live root.
+    let mut current = Depot::open_hosted(&dir).expect("open successor");
+    let cg = current.collector_gen();
+    current.reopen_depot_pins(cg, &[]).expect("reopen pins");
+    let revived = current
+        .put("dom-a", ObjectKind::Blob, payload, &[], "tx-new", "bob")
+        .expect("put successor");
+    assert!(revived.dedup_hit);
+    current
+        .publish_root(
+            "live-root",
+            &revived.pub_id,
+            &revived.digest,
+            revived.generation,
+            false,
+        )
+        .expect("publish successor root");
+
+    // Stale instance MUST refuse to mark or sweep once journals advanced.
+    assert!(matches!(old.begin_mark(), Err(DepotError::SweepFenced(_))));
+    assert!(matches!(
+        old.finish_sweep(&stale_mark),
+        Err(DepotError::SweepFenced(_))
+    ));
+    // While `current` is still the latest opener, its published object verifies cleanly.
+    let handle = current
+        .seal("dom-a", &revived.digest)
+        .expect("successor object must survive stale sweep");
+    assert_eq!(
+        current.read_sealed(&handle).expect("read successor object"),
+        payload
+    );
+
+    // A separate stale handle that has not yet tripped ReplayRequired MUST also
+    // refuse mutating appends rather than writing a colliding pub_id to pin_wal.log.
+    let mut stale_writer = Depot::open_hosted(&dir).expect("open stale_writer");
+    let _newer = Depot::open_hosted(&dir).expect("advance collector_gen");
+    assert!(matches!(
+        stale_writer.put(
+            "dom-a",
+            ObjectKind::Blob,
+            b"collide",
+            &[],
+            "tx-stale",
+            "alice"
+        ),
+        Err(DepotError::IoError(_))
+    ));
+    // Once `_newer` advanced journals on disk, superseded `current` must also refuse `seal`.
+    assert!(matches!(
+        current.seal("dom-a", &revived.digest),
+        Err(DepotError::IoError(_))
+    ));
+
+    // Reopening the store MUST succeed (no duplicate pub_id WAL corruption) and verify payload.
+    let mut reopened = Depot::open_hosted(&dir).expect("reopen after stale refusal");
+    let reopened_handle = reopened
+        .seal("dom-a", &revived.digest)
+        .expect("reopened object intact");
+    assert_eq!(
+        reopened
+            .read_sealed(&reopened_handle)
+            .expect("read reopened object"),
+        payload
+    );
+
+    // Refusal check: a non-regular file at a journal path fails `behind_journals`.
+    let dir_bad = hosted_dir("journal_dir_refusal");
+    let d_bad = Depot::open_hosted(&dir_bad).expect("open bad");
+    fs::create_dir(dir_bad.join("roots.log")).expect("create roots.log dir");
+    assert!(matches!(
+        d_bad.behind_journals(),
+        Err(DepotError::IoError(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn hosted_write_object_syncs_ancestor_dirs_and_rejects_symlink_ancestors() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // 1. Ancestor directory sync check: put one object so `domains/dom-a/objects`
+    // exists, then chmod `objects` to 0o300 (wx only: mkdir/rename inside it still
+    // succeed, but File::open(objects) for fsync fails with PermissionDenied for
+    // non-root callers). Old code only synced `<fan>` and silently succeeded here.
+    let dir = hosted_dir("ancestor_sync");
+    let mut d = Depot::open_hosted(&dir).expect("open hosted");
+    d.put(
+        "dom-a",
+        ObjectKind::Blob,
+        b"seed-object",
+        &[],
+        "tx-1",
+        "alice",
+    )
+    .expect("seed put");
+    let objects_dir = dir.join("domains").join("dom-a").join("objects");
+    fs::set_permissions(&objects_dir, fs::Permissions::from_mode(0o300))
+        .expect("chmod objects 0o300");
+    let non_root_blocked = fs::File::open(&objects_dir).is_err();
+    let res = d.put(
+        "dom-a",
+        ObjectKind::Blob,
+        b"second-object-needs-ancestor-sync",
+        &[],
+        "tx-2",
+        "alice",
+    );
+    fs::set_permissions(&objects_dir, fs::Permissions::from_mode(0o700))
+        .expect("restore objects 0o700");
+    if non_root_blocked {
+        assert!(
+            matches!(res, Err(DepotError::IoError(_))),
+            "put must fail when ancestor `objects` dir cannot be opened for fsync"
+        );
+        assert!(
+            !d.has_object("dom-a", &blake3_hex(b"second-object-needs-ancestor-sync")),
+            "failed ancestor sync must not record the object in Depot metadata"
+        );
+    }
+
+    // 2. Refusal check: a symlinked ancestor directory (`domains/dom-a/objects`)
+    // MUST be rejected before creating files or writing bytes through it.
+    let dir_sym = hosted_dir("ancestor_symlink");
+    let escape_dir = hosted_dir("ancestor_escape_target");
+    fs::create_dir_all(&escape_dir).expect("create escape target");
+    let mut d_sym = Depot::open_hosted(&dir_sym).expect("open sym depot");
+    let dom_dir = dir_sym.join("domains").join("dom-a");
+    fs::create_dir_all(&dom_dir).expect("create dom-a");
+    symlink(&escape_dir, dom_dir.join("objects")).expect("symlink objects");
+    assert!(matches!(
+        d_sym.put(
+            "dom-a",
+            ObjectKind::Blob,
+            b"escaped",
+            &[],
+            "tx-sym",
+            "alice"
+        ),
+        Err(DepotError::IoError(_))
+    ));
+    assert_eq!(
+        fs::read_dir(&escape_dir)
+            .expect("read escape target")
+            .count(),
+        0,
+        "symlinked ancestor must never receive written files"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn hosted_object_reads_refuse_symlinks_and_bound_dedup_reads() {
+    use std::os::unix::fs::symlink;
+
+    let dir = hosted_dir("read_symlink_refusal");
+    let mut d = Depot::open_hosted(&dir).expect("open hosted");
+    let payload = b"domain-isolated-object-bytes";
+    let a = d
+        .put("dom-a", ObjectKind::Blob, payload, &[], "tx-a", "alice")
+        .expect("put dom-a");
+    let b = d
+        .put("dom-b", ObjectKind::Blob, payload, &[], "tx-b", "bob")
+        .expect("put dom-b");
+    let hex = a.digest.strip_prefix("blake3:").expect("blake3 prefix");
+    let a_path = dir
+        .join("domains")
+        .join("dom-a")
+        .join("objects")
+        .join(&hex[..2])
+        .join(hex);
+    let b_path = dir
+        .join("domains")
+        .join("dom-b")
+        .join("objects")
+        .join(&hex[..2])
+        .join(hex);
+
+    // Replace dom-b's object file with a symlink pointing to dom-a's object file.
+    fs::remove_file(&b_path).expect("remove dom-b file");
+    symlink(&a_path, &b_path).expect("symlink dom-b -> dom-a");
+
+    // Dedup put (while still unquarantined), sealing, and restart replay MUST all
+    // refuse the symlink.
+    assert!(matches!(
+        d.put("dom-b", ObjectKind::Blob, payload, &[], "tx-b2", "bob"),
+        Err(DepotError::IoError(_))
+    ));
+    assert!(matches!(
+        d.seal("dom-b", &b.digest),
+        Err(DepotError::IoError(_))
+    ));
+    assert!(matches!(
+        Depot::open_hosted(&dir),
+        Err(DepotError::IoError(_))
+    ));
+
+    // Oversized corrupt file on disk is caught by the bounded dedup read and repaired cleanly.
+    let mut overgrown = payload.to_vec();
+    overgrown.extend_from_slice(&[0xEEu8; 256]);
+    fs::write(&a_path, &overgrown).expect("corrupt dom-a with extra bytes");
+    let repaired = d
+        .put("dom-a", ObjectKind::Blob, payload, &[], "tx-a2", "alice")
+        .expect("repair overgrown dom-a object");
+    assert!(!repaired.dedup_hit);
+    let handle = d.seal("dom-a", &a.digest).expect("seal repaired dom-a");
+    assert_eq!(d.read_sealed(&handle).expect("read repaired"), payload);
+}
+
+#[test]
+fn hosted_store_lock_bounds_wait_and_returns_store_busy() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let dir = hosted_dir("store_lock_busy");
+    let limit = Duration::from_millis(50);
+    let mut d = Depot::open_hosted_with_timeout(&dir, limit).expect("open hosted");
+    let put = d
+        .put(
+            "dom-a",
+            ObjectKind::Blob,
+            b"before-lock",
+            &[],
+            "tx-1",
+            "alice",
+        )
+        .expect("initial put");
+    d.cancel_publish(&put.pub_id).expect("cancel initial put");
+
+    // Hold the store directory lock as a stuck peer would.
+    let stuck = fs::File::open(&dir).expect("open store dir");
+    stuck.lock().expect("hold exclusive directory lock");
+
+    let start = Instant::now();
+    assert!(matches!(
+        Depot::open_hosted_with_timeout(&dir, limit),
+        Err(DepotError::StoreBusy(_))
+    ));
+    assert!(start.elapsed() >= limit);
+
+    let start = Instant::now();
+    assert!(matches!(
+        d.put("dom-a", ObjectKind::Blob, b"blocked", &[], "tx-2", "alice"),
+        Err(DepotError::StoreBusy(_))
+    ));
+    assert!(start.elapsed() >= limit);
+
+    let start = Instant::now();
+    assert!(matches!(d.sweep(), Err(DepotError::StoreBusy(_))));
+    assert!(start.elapsed() >= limit);
+
+    // Releasing the lock lets the same instance proceed without poisoning its state.
+    stuck.unlock().expect("release exclusive directory lock");
+    drop(stuck);
+    let sw = d.sweep().expect("sweep after unlock");
+    assert!(sw.reclaimed.iter().any(|(_, h)| h == &put.digest));
+
+    // Brief contention resolves before the timeout expires.
+    let brief = fs::File::open(&dir).expect("open dir for brief hold");
+    brief.lock().expect("hold brief lock");
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        brief.unlock().expect("unlock brief hold");
+    });
+    let mut reopened = Depot::open_hosted_with_timeout(&dir, Duration::from_millis(500))
+        .expect("acquire lock after brief contention");
+    releaser.join().expect("join releaser");
+    assert!(reopened.is_sweep_fenced());
+    let _ = reopened
+        .put(
+            "dom-a",
+            ObjectKind::Blob,
+            b"after-wait",
+            &[],
+            "tx-3",
+            "alice",
+        )
+        .expect("put after brief wait");
+}
+
+#[test]
+fn hosted_stale_handle_must_not_serve_revoked_signed_root_or_clear_fence() {
+    let dir = hosted_dir("stale_signed_root_open");
+    let bytes = vec![b'X'; 8193];
+
+    let mut old = Depot::open_hosted(&dir).expect("open old");
+    let offer = old
+        .promote_signed(&SCOPE, DIGEST, &SIG, &bytes, "tx-1", "alice")
+        .expect("promote signed");
+    old.publish_root("app", &offer.pub_id, &offer.digest, offer.generation, false)
+        .expect("publish signed root");
+    let mut reader = Depot::read_hosted(&dir).expect("open read_hosted");
+
+    // Successor opens (writes COLLECTOR_GEN=2) and revokes the signed root before any sweep.
+    let mut current = Depot::open_hosted(&dir).expect("open successor");
+    current
+        .remove_root("dom-a", "app")
+        .expect("revoke signed root");
+
+    // Neither the stale writable handle nor the stale read_hosted handle may serve the revoked root.
+    assert!(
+        old.open_signed(&SCOPE, "app").is_err(),
+        "stale handle served a revoked signed root without checking behind_journals"
+    );
+    assert!(
+        reader.open_signed(&SCOPE, "app").is_err(),
+        "stale read_hosted handle served a revoked signed root"
+    );
+    assert!(
+        old.publish_root("app", &offer.pub_id, &offer.digest, offer.generation, false)
+            .is_err(),
+        "stale handle returned Ok on retry for a root removed on disk"
+    );
+
+    // A third opener advances collector_gen to 3; `current` (gen 2) must not clear its fence.
+    let _newest = Depot::open_hosted(&dir).expect("open newest");
+    let stale_cg = current.collector_gen();
+    assert!(
+        current.reopen_depot_pins(stale_cg, &[]).is_err(),
+        "superseded collector_gen must not complete ReopenDepotPins and clear sweep fence"
+    );
+    assert!(current.is_sweep_fenced());
+}
+
+#[test]
+fn hosted_promote_signed_and_publish_root_hold_store_lock_atomically() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+    use std::time::Duration;
+
+    let bytes = vec![b'X'; 8193];
+    for round in 0..8 {
+        let dir = hosted_dir(&format!("atomic_publish_{round}"));
+        let mut d = Depot::open_hosted(&dir).expect("open seed");
+        // Seed pin_wal.log so concurrent open_hosted writes COLLECTOR_GEN (pub_1 is Aborted;
+        // promote_signed will use pub_2 for payload and pub_3 for manifest).
+        let seed = d
+            .put("dom-a", ObjectKind::Blob, b"seed", &[], "tx-seed", "alice")
+            .expect("seed put");
+        d.cancel_publish(&seed.pub_id).expect("seed cancel");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_peer = Arc::clone(&stop);
+        let peer_dir = dir.clone();
+        let peer = thread::spawn(move || {
+            while !stop_peer.load(Ordering::Relaxed) {
+                let _ = Depot::open_hosted_with_timeout(&peer_dir, Duration::from_secs(2));
+                thread::yield_now();
+            }
+        });
+
+        let promote = d.promote_signed(&SCOPE, DIGEST, &SIG, &bytes, "tx-1", "alice");
+        let publish = match &promote {
+            Ok(offer) => {
+                Some(d.publish_root("app", &offer.pub_id, &offer.digest, offer.generation, false))
+            }
+            Err(_) => None,
+        };
+
+        stop.store(true, Ordering::Relaxed);
+        peer.join().expect("join peer");
+
+        let check = Depot::open_hosted(&dir).expect("reopen after race");
+        if promote.is_err() {
+            // A failed promote_signed must never leak intermediate Provisional holds on disk.
+            assert_ne!(
+                check.provisional_pin_state("pub_2"),
+                Some(PinState::Provisional),
+                "round {round}: failed promote_signed leaked payload provisional pin pub_2"
+            );
+            assert_ne!(
+                check.provisional_pin_state("pub_3"),
+                Some(PinState::Provisional),
+                "round {round}: failed promote_signed leaked manifest provisional pin pub_3"
+            );
+        }
+        if let Some(Err(DepotError::IoError(msg))) = publish
+            && msg.contains("advanced on disk")
+        {
+            // If publish_root refused because journals advanced, ADD_ROOT must not have landed.
+            assert!(
+                !check
+                    .list_roots("dom-a")
+                    .iter()
+                    .any(|r| r.root_name == "app"),
+                "round {round}: publish_root returned `{msg}` AFTER durably writing ADD_ROOT"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn hosted_open_refuses_symlinked_journal_without_writing_target() {
+    use std::os::unix::fs::symlink;
+
+    let dir = hosted_dir("journal_symlink_open");
+    let outside = hosted_dir("journal_symlink_target");
+    fs::create_dir_all(&dir).expect("create depot dir");
+    fs::create_dir_all(&outside).expect("create outside dir");
+    let target = outside.join("victim.log");
+    fs::write(&target, b"").expect("create victim file");
+    symlink(&target, dir.join("pin_wal.log")).expect("symlink pin_wal.log");
+
+    assert!(
+        matches!(Depot::open_hosted(&dir), Err(DepotError::IoError(_))),
+        "open_hosted must refuse symlinked pin_wal.log"
+    );
+    assert!(
+        matches!(Depot::read_hosted(&dir), Err(DepotError::IoError(_))),
+        "read_hosted must refuse symlinked pin_wal.log"
+    );
+    assert_eq!(
+        fs::read(&target).expect("read victim"),
+        b"",
+        "open_hosted must never append COLLECTOR_GEN through a symlinked journal"
+    );
+
+    // Dangling symlink at pin_wal.log must also fail closed on open_hosted and read_hosted.
+    let dangling_dir = hosted_dir("journal_dangling_symlink");
+    fs::create_dir_all(&dangling_dir).expect("create dangling dir");
+    symlink(
+        outside.join("does-not-exist.log"),
+        dangling_dir.join("pin_wal.log"),
+    )
+    .expect("dangling symlink");
+    assert!(matches!(
+        Depot::open_hosted(&dangling_dir),
+        Err(DepotError::IoError(_))
+    ));
+    assert!(matches!(
+        Depot::read_hosted(&dangling_dir),
+        Err(DepotError::IoError(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn hosted_object_reads_and_dedup_refuse_symlinked_store_dirs() {
+    use std::os::unix::fs::symlink;
+
+    let dir = hosted_dir("symlink_obj_dir_read");
+    let mut d = Depot::open_hosted(&dir).expect("open hosted");
+    let payload = b"cross-domain-or-outside-target-bytes";
+    let payload2 = b"second-object-for-read-sealed-symlink-check";
+    let a = d
+        .put("dom-a", ObjectKind::Blob, payload, &[], "tx-a", "alice")
+        .expect("put dom-a");
+    let _a2 = d
+        .put("dom-a", ObjectKind::Blob, payload2, &[], "tx-a2", "alice")
+        .expect("put dom-a 2");
+    let b = d
+        .put("dom-b", ObjectKind::Blob, payload, &[], "tx-b", "bob")
+        .expect("put dom-b");
+    let b2 = d
+        .put("dom-b", ObjectKind::Blob, payload2, &[], "tx-b2", "bob")
+        .expect("put dom-b 2");
+    let handle_b2 = d.seal("dom-b", &b2.digest).expect("initial seal dom-b 2");
+
+    let signed_bytes = vec![b'X'; 8193];
+    let offer = d
+        .promote_signed(&SCOPE, DIGEST, &SIG, &signed_bytes, "tx-s", "alice")
+        .expect("promote signed");
+    d.publish_root("app", &offer.pub_id, &offer.digest, offer.generation, false)
+        .expect("publish signed root");
+
+    // Replace `domains/dom-b/objects` with a symlink pointing to `domains/dom-a/objects`.
+    let dom_a_objects = dir.join("domains").join("dom-a").join("objects");
+    let dom_b_objects = dir.join("domains").join("dom-b").join("objects");
+    fs::remove_dir_all(&dom_b_objects).expect("remove dom-b/objects");
+    symlink(&dom_a_objects, &dom_b_objects).expect("symlink dom-b/objects -> dom-a/objects");
+
+    // Replace signed payload's fan-out dir in dom-a with a symlink to an outside copy.
+    let signed_hex = DIGEST.strip_prefix("blake3:").expect("blake3 prefix");
+    let outside_fan = hosted_dir("outside_signed_fan");
+    fs::create_dir_all(&outside_fan).expect("create outside_fan");
+    fs::write(outside_fan.join(signed_hex), &signed_bytes).expect("write outside signed payload");
+    let signed_fan = dom_a_objects.join(&signed_hex[..2]);
+    fs::remove_dir_all(&signed_fan).expect("remove signed fan");
+    symlink(&outside_fan, &signed_fan).expect("symlink signed fan -> outside_fan");
+
+    // Dedup put first (while `b` is still unquarantined) so `read_object_bounded` runs.
+    assert!(
+        matches!(
+            d.put("dom-b", ObjectKind::Blob, payload, &[], "tx-b3", "bob"),
+            Err(DepotError::IoError(_))
+        ),
+        "dedup put must refuse symlinked domains/dom-b/objects"
+    );
+    assert!(
+        matches!(d.seal("dom-b", &b.digest), Err(DepotError::IoError(_))),
+        "seal must refuse symlinked domains/dom-b/objects"
+    );
+    // Separate unquarantined object `b2` verifies `read_sealed` hits `check_object_dirs`.
+    assert!(
+        matches!(d.read_sealed(&handle_b2), Err(DepotError::IoError(_))),
+        "read_sealed must refuse symlinked domains/dom-b/objects"
+    );
+    assert!(
+        matches!(d.open_signed(&SCOPE, "app"), Err(DepotError::IoError(_))),
+        "open_signed must refuse symlinked fan-out directory"
+    );
+    assert!(
+        matches!(Depot::read_hosted(&dir), Err(DepotError::IoError(_))),
+        "read_hosted replay must refuse symlinked store directories"
+    );
+    assert!(
+        matches!(Depot::open_hosted(&dir), Err(DepotError::IoError(_))),
+        "open_hosted replay must refuse symlinked store directories"
+    );
+    let _ = a;
+}
+
+#[cfg(unix)]
+#[test]
+fn hosted_sweep_refuses_symlinked_object_dir_without_deleting_outside_file() {
+    use std::os::unix::fs::symlink;
+
+    let dir = hosted_dir("symlink_dir_sweep");
+    let outside = hosted_dir("outside_victim_dir");
+    fs::create_dir_all(&outside).expect("create outside dir");
+    let mut d = Depot::open_hosted(&dir).expect("open hosted");
+    let payload = b"orphan-to-sweep-via-symlink-dir";
+    let put = d
+        .put("dom-a", ObjectKind::Blob, payload, &[], "tx-1", "alice")
+        .expect("put");
+    d.cancel_publish(&put.pub_id).expect("cancel");
+
+    let hex = put.digest.strip_prefix("blake3:").expect("blake3 prefix");
+    let fan_dir = dir
+        .join("domains")
+        .join("dom-a")
+        .join("objects")
+        .join(&hex[..2]);
+    let victim = outside.join(hex);
+    fs::write(&victim, b"precious-outside-file").expect("write victim");
+    fs::remove_dir_all(&fan_dir).expect("remove fan dir");
+    symlink(&outside, &fan_dir).expect("symlink fan dir -> outside");
+
+    let sweep_res = d.sweep();
+    assert!(
+        victim.exists(),
+        "sweep followed symlinked fan-out directory and deleted file outside the store"
+    );
+    assert!(
+        matches!(sweep_res, Err(DepotError::IoError(_))),
+        "sweep must refuse symlinked fan-out directory, got {sweep_res:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn hosted_sweep_refuses_non_regular_object_and_keeps_missing_object_ok() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    // 1. Symlinked object file must be refused and left untouched.
+    let dir = hosted_dir("symlink_leaf_sweep");
+    let outside = hosted_dir("outside_leaf_target");
+    fs::create_dir_all(&outside).expect("create outside");
+    let target = outside.join("target");
+    fs::write(&target, b"keep-me").expect("write target");
+
+    let mut d = Depot::open_hosted(&dir).expect("open hosted");
+    let payload = b"orphan-symlink-leaf";
+    let put = d
+        .put("dom-a", ObjectKind::Blob, payload, &[], "tx-1", "alice")
+        .expect("put");
+    d.cancel_publish(&put.pub_id).expect("cancel");
+    let hex = put.digest.strip_prefix("blake3:").expect("blake3 prefix");
+    let obj_path = dir
+        .join("domains")
+        .join("dom-a")
+        .join("objects")
+        .join(&hex[..2])
+        .join(hex);
+    fs::remove_file(&obj_path).expect("remove obj file");
+    symlink(&target, &obj_path).expect("symlink obj -> outside target");
+
+    assert!(
+        matches!(d.sweep(), Err(DepotError::IoError(_))),
+        "sweep must refuse symlinked object file"
+    );
+    assert!(
+        fs::symlink_metadata(&obj_path)
+            .expect("symlink metadata")
+            .file_type()
+            .is_symlink(),
+        "refused symlink object must not be removed"
+    );
+
+    // 2. FIFO object file must also be refused and left untouched.
+    fs::remove_file(&obj_path).expect("remove test symlink");
+    let status = Command::new("mkfifo")
+        .arg(&obj_path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+    assert!(
+        matches!(d.sweep(), Err(DepotError::IoError(_))),
+        "sweep must refuse FIFO object file"
+    );
+    assert!(
+        fs::symlink_metadata(&obj_path).is_ok(),
+        "refused FIFO object must not be removed"
+    );
+
+    // 3. An object that is already gone keeps today's behaviour (Ok + reclaimed).
+    fs::remove_file(&obj_path).expect("remove test fifo");
+    let sw = d.sweep().expect("sweep already-missing object");
+    assert!(sw.reclaimed.iter().any(|(_, h)| h == &put.digest));
+}
+
+#[cfg(unix)]
+#[test]
+fn hosted_write_object_refuses_fifo_and_allows_regular_file_replace() {
+    use std::process::Command;
+
+    let dir = hosted_dir("fifo_object_put");
+    let mut d = Depot::open_hosted(&dir).expect("open hosted");
+    let payload = b"payload-whose-slot-is-a-fifo";
+    let digest = blake3_hex(payload);
+    let hex = digest.strip_prefix("blake3:").expect("blake3 prefix");
+    let fan_dir = dir
+        .join("domains")
+        .join("dom-a")
+        .join("objects")
+        .join(&hex[..2]);
+    fs::create_dir_all(&fan_dir).expect("create fan dir");
+    let obj_path = fan_dir.join(hex);
+    let status = Command::new("mkfifo")
+        .arg(&obj_path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let res = d.put("dom-a", ObjectKind::Blob, payload, &[], "tx-fifo", "alice");
+    assert!(
+        matches!(res, Err(DepotError::IoError(_))),
+        "put must refuse FIFO at object path, got {res:?}"
+    );
+    assert!(
+        !fs::symlink_metadata(&obj_path)
+            .expect("fifo metadata")
+            .file_type()
+            .is_file(),
+        "refused FIFO must stay untouched"
+    );
+
+    // Replacing an existing regular file at the object path stays allowed.
+    fs::remove_file(&obj_path).expect("remove test fifo");
+    fs::write(&obj_path, b"stale-regular-bytes").expect("seed regular file");
+    let ok = d
+        .put("dom-a", ObjectKind::Blob, payload, &[], "tx-reg", "alice")
+        .expect("replacing existing regular object file must succeed");
+    let handle = d.seal("dom-a", &ok.digest).expect("seal replaced object");
+    assert_eq!(d.read_sealed(&handle).expect("read replaced"), payload);
+}
+
+#[cfg(unix)]
+#[test]
+fn hosted_store_lock_refuses_symlinked_or_non_directory_root_after_open() {
+    use std::os::unix::fs::symlink;
+
+    let dir = hosted_dir("symlink_root_after_open");
+    let moved = hosted_dir("symlink_root_moved");
+    let outside = hosted_dir("symlink_root_outside");
+    fs::create_dir_all(&outside).expect("create outside");
+
+    let mut d = Depot::open_hosted(&dir).expect("open hosted");
+    let seed = d
+        .put("dom-a", ObjectKind::Blob, b"seed", &[], "tx-0", "alice")
+        .expect("seed put");
+    d.cancel_publish(&seed.pub_id).expect("seed cancel");
+
+    // 1. Replace root_dir with a symlink to an outside directory.
+    fs::rename(&dir, &moved).expect("move store dir aside");
+    symlink(&outside, &dir).expect("replace store dir with symlink to outside");
+
+    assert!(
+        matches!(
+            d.put(
+                "dom-a",
+                ObjectKind::Blob,
+                b"escaped-via-root-symlink",
+                &[],
+                "tx-escape",
+                "alice",
+            ),
+            Err(DepotError::IoError(_))
+        ),
+        "put must refuse symlinked store root_dir after open"
+    );
+    assert!(
+        matches!(d.seal("dom-a", &seed.digest), Err(DepotError::IoError(_))),
+        "seal must refuse symlinked store root_dir after open"
+    );
+    assert!(
+        matches!(d.sweep(), Err(DepotError::IoError(_))),
+        "sweep must refuse symlinked store root_dir after open"
+    );
+    assert_eq!(
+        fs::read_dir(&outside).expect("read outside").count(),
+        0,
+        "outside target directory must stay untouched"
+    );
+
+    // 2. Replace root_dir with a regular file.
+    fs::remove_file(&dir).expect("remove root symlink");
+    fs::write(&dir, b"not-a-directory").expect("write regular file at root_dir");
+    assert!(
+        matches!(
+            d.put("dom-a", ObjectKind::Blob, b"nope", &[], "tx-file", "alice"),
+            Err(DepotError::IoError(_))
+        ),
+        "put must refuse regular file at store root_dir after open"
+    );
+
+    // 3. Trailing slash on a symlinked root_dir must also be refused on open.
+    fs::remove_file(&dir).expect("remove regular file");
+    symlink(&outside, &dir).expect("recreate root symlink");
+    let with_slash = PathBuf::from(format!("{}/", dir.display()));
+    assert!(
+        matches!(Depot::open_hosted(&with_slash), Err(DepotError::IoError(_))),
+        "open_hosted must refuse symlinked root_dir even with trailing slash"
+    );
+    assert!(
+        matches!(Depot::read_hosted(&with_slash), Err(DepotError::IoError(_))),
+        "read_hosted must refuse symlinked root_dir even with trailing slash"
+    );
+}
+
+#[test]
+fn hosted_open_with_duration_max_waits_without_overflow_panic() {
+    use std::thread;
+    use std::time::Duration;
+
+    let dir = hosted_dir("duration_max");
+    let _ = Depot::open_hosted_with_timeout(&dir, Duration::MAX)
+        .expect("open_hosted_with_timeout(Duration::MAX) must succeed uncontended");
+
+    // Hold the lock briefly so the retry loop exercises the no-deadline branch.
+    let held = fs::File::open(&dir).expect("open store dir");
+    held.lock().expect("lock store dir");
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        held.unlock().expect("unlock store dir");
+    });
+    let _ = Depot::open_hosted_with_timeout(&dir, Duration::MAX)
+        .expect("open_hosted_with_timeout(Duration::MAX) must wait without panicking");
+    releaser.join().expect("join releaser");
+}
+
+#[cfg(unix)]
+#[test]
+fn hosted_open_syncs_parent_of_created_root_and_skips_sync_when_existing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = hosted_dir("open_parent_sync");
+    fs::create_dir_all(&parent).expect("create parent");
+
+    // Pre-create one existing store while parent is readable/writable.
+    let existing = parent.join("existing");
+    let _ = Depot::open_hosted(&existing).expect("create existing store");
+
+    // Mode 0o300 (wx only): non-root can mkdir inside `parent`, but File::open(&parent)
+    // for fsync fails with PermissionDenied.
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).expect("chmod parent 0o300");
+    let non_root_blocked = fs::File::open(&parent).is_err();
+
+    let single_res = Depot::open_hosted(&parent.join("new_single"));
+    let nested_res = Depot::open_hosted(&parent.join("a").join("b").join("new_nested"));
+    let existing_res = Depot::open_hosted(&existing);
+
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("restore parent 0o700");
+
+    assert!(
+        existing_res.is_ok(),
+        "reopening an already-existing root must not sync or fail on its parent: {existing_res:?}"
+    );
+    if non_root_blocked {
+        assert!(
+            matches!(single_res, Err(DepotError::IoError(_))),
+            "creating root_dir must sync its parent and fail when parent fsync fails: {single_res:?}"
+        );
+        assert!(
+            matches!(nested_res, Err(DepotError::IoError(_))),
+            "creating nested root_dir must sync parent of every created folder: {nested_res:?}"
+        );
+    }
 }

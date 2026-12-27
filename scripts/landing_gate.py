@@ -1579,12 +1579,15 @@ ISOLATED = {
     "depotd": dict(
         root="services/depotd",
         targets={
-            "src/lib.rs": ("lib", "depotd", None),
+            "src/lib.rs": ("lib", "depotd", "depotd"),
             "src/main.rs": ("bin", "depotd", None),
             "tests/sta05.rs": ("test", "sta05", "sta05"),
             "tests/sta05_e2e.rs": ("test", "sta05_e2e", "sta05_e2e"),
         },
         cases={
+            "depotd": [
+                "tests::hosted_open_records_parent_sync_order_for_created_dirs",
+            ],
             "sta05": [
                 "fos_7iv_only_verified_quarantine_reaches_a_signed_root",
                 "fos_247_writable_alias_cannot_change_a_sealed_source",
@@ -1595,6 +1598,20 @@ ISOLATED = {
                 "fos_s6s_crash_on_both_sides_of_provisional_pin_transfer",
                 "fos_uuz_paused_mark_dedup_recreate_and_restart_block_stale_sweep",
                 "sta05_fresh_eyes_hardening_reopen_monotonic_gen_pub_seq_and_input_validation",
+                "hosted_object_reads_refuse_symlinks_and_bound_dedup_reads",
+                "hosted_open_refuses_symlinked_journal_without_writing_target",
+                "hosted_promote_signed_and_publish_root_hold_store_lock_atomically",
+                "hosted_stale_handle_cannot_sweep_newly_rooted_object_or_corrupt_wal",
+                "hosted_stale_handle_must_not_serve_revoked_signed_root_or_clear_fence",
+                "hosted_store_lock_bounds_wait_and_returns_store_busy",
+                "hosted_write_object_syncs_ancestor_dirs_and_rejects_symlink_ancestors",
+                "hosted_object_reads_and_dedup_refuse_symlinked_store_dirs",
+                "hosted_sweep_refuses_symlinked_object_dir_without_deleting_outside_file",
+                "hosted_sweep_refuses_non_regular_object_and_keeps_missing_object_ok",
+                "hosted_write_object_refuses_fifo_and_allows_regular_file_replace",
+                "hosted_store_lock_refuses_symlinked_or_non_directory_root_after_open",
+                "hosted_open_with_duration_max_waits_without_overflow_panic",
+                "hosted_open_syncs_parent_of_created_root_and_skips_sync_when_existing",
             ],
             "sta05_e2e": [
                 "sta05_g1_integrated_e2e_simulated_and_hosted",
