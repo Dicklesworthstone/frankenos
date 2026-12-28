@@ -114,7 +114,7 @@ class Hst05UnitTests(unittest.TestCase):
         self.assertEqual((rc_sn, res_sn["error_code"]), (1, "EmbeddingMismatch"))
 
         # Duplicate JSON keys and non-finite JSON constants must fail closed via CLI.
-        tmp = Path(tempfile.mkdtemp(prefix="fos-hst05-json-"))
+        tmp = Path(tempfile.mkdtemp(prefix="fos-hst05-json-", dir=os.getenv("BIG_SCRATCH") or None))
         try:
             dup_file = tmp / "dup.json"
             dup_file.write_text('{"schema":1,"schema":2}', encoding="utf-8")
@@ -127,6 +127,22 @@ class Hst05UnitTests(unittest.TestCase):
             self.assertEqual((rc_nan, json.loads(out_nan)["error_code"]), (1, "MalformedJson"))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_placeholder_revision_and_non_hex_constellation_digest_rejected(self) -> None:
+        for placeholder in ("unknown", "TODO", "TBD", "none", "N/A", "dirty", "placeholder"):
+            with self.subTest(placeholder=placeholder):
+                bundle = hst05.build_matched_fixture(source_revision=placeholder)
+                rc, res = hst05.judge_parity(bundle)
+                self.assertEqual((rc, res["error_code"]), (1, "MalformedBundle"))
+
+        for bad_digest in ("not-a-digest", "a" * 63, "A" * 64, "g" * 64):
+            with self.subTest(bad_digest=bad_digest):
+                bundle = hst05.build_matched_fixture(constellation_lock_sha256=bad_digest)
+                rc, res = hst05.judge_parity(bundle)
+                self.assertEqual((rc, res["error_code"]), (1, "MalformedBundle"))
+
+        rc_ok, res_ok = hst05.judge_parity(hst05.build_matched_fixture())
+        self.assertEqual((rc_ok, res_ok["error_code"]), (0, None))
 
 
 def run_cli(input_path: Path, canary: str) -> tuple[int, str, str, int, bool]:
@@ -151,12 +167,13 @@ def run_e2e() -> int:
     run_id = f"hst05-{uuid.uuid4().hex[:10]}"
     canary = f"CANARY_HST05_{uuid.uuid4().hex[:10]}"
     events: list[dict[str, Any]] = []
+    attempt_outcomes: dict[int, dict[str, tuple[int, Any]]] = {1: {}, 2: {}}
     step = 0
     failed = False
 
     for attempt_idx in (1, 2):
         attempt = f"attempt-{attempt_idx}"
-        tmp = Path(tempfile.mkdtemp(prefix=f"fos-hst05-e2e-{attempt_idx}-"))
+        tmp = Path(tempfile.mkdtemp(prefix=f"fos-hst05-e2e-{attempt_idx}-", dir=os.getenv("BIG_SCRATCH") or None))
         try:
             for case_id, unit in FROZEN_CASES:
                 step += 1
@@ -190,9 +207,29 @@ def run_e2e() -> int:
                 inp = tmp / f"{case_id}.json"
                 inp.write_text(json.dumps(bundle, sort_keys=True), encoding="utf-8")
                 rc, out, err, ms, leaked = run_cli(inp, canary)
-                payload = json.loads(out) if out.strip() else {}
-                ok = (rc == exp_rc) and (payload.get("error_code") == exp_code) and (not leaked)
-                detail = "ok" if ok else f"expected rc={exp_rc} code={exp_code}, got rc={rc} p={payload} err={err}"
+                parse_err: str | None = None
+                payload: dict[str, Any] = {}
+                if out.strip():
+                    try:
+                        parsed = hst05._strict_json_loads(out)
+                        if isinstance(parsed, dict):
+                            payload = parsed
+                        else:
+                            parse_err = f"non-object JSON output: {type(parsed).__name__}"
+                    except ValueError as exc:
+                        parse_err = str(exc)
+                attempt_outcomes[attempt_idx][case_id] = (rc, payload if parse_err is None else parse_err)
+                ok = (
+                    parse_err is None
+                    and (rc == exp_rc)
+                    and (payload.get("error_code") == exp_code)
+                    and (not leaked)
+                )
+                detail = (
+                    "ok"
+                    if ok
+                    else f"expected rc={exp_rc} code={exp_code}, got rc={rc} p={payload} parse_err={parse_err} err={err}"
+                )
                 if not ok:
                     failed = True
 
@@ -226,7 +263,12 @@ def run_e2e() -> int:
         for cid in sorted(expected)
         if counts.get(att, Counter()).get(cid, 0) != 1
     ]
-    if missing:
+    nondeterministic = [
+        cid
+        for cid in sorted(expected)
+        if attempt_outcomes[1].get(cid) != attempt_outcomes[2].get(cid)
+    ]
+    if missing or nondeterministic:
         failed = True
 
     print(
@@ -239,6 +281,7 @@ def run_e2e() -> int:
                 "attempts": 2,
                 "total_events": len(events),
                 "missing": missing,
+                "nondeterministic": nondeterministic,
                 "events": events,
             },
             indent=2,

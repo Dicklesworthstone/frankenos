@@ -184,6 +184,21 @@ BOOTFS_MODE_READ, BOOTFS_MODE_EXEC = 1, 2
 def build_bootfs(files: dict[str, tuple[int, bytes]]) -> tuple[bytes, bytes]:
     """An STO.02 archive of sealed files {path: (mode, body)} and its root digest:
     sorted 60-byte entries, a flat table of per-page BLAKE3 hashes, 4 KiB-aligned bodies."""
+    for path, entry in files.items():
+        if not isinstance(path, str) or not path.startswith("/") or "\x00" in path:
+            raise ValueError(f"invalid bootfs path: {path!r}")
+        parts = path.split("/")[1:]
+        if not parts or any(seg in ("", ".", "..") for seg in parts):
+            raise ValueError(f"non-canonical bootfs path: {path!r}")
+        if len(path.encode("utf-8")) > 0xFFFF:
+            raise ValueError(f"bootfs path exceeds u16 length: {path!r}")
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            raise ValueError(f"bootfs entry for {path!r} must be (mode, body)")
+        mode, body = entry
+        if type(mode) is not int or mode not in (1, 2, 3):
+            raise ValueError(f"invalid bootfs mode {mode!r} for {path!r}")
+        if not isinstance(body, bytes):
+            raise ValueError(f"bootfs body for {path!r} must be bytes")
     paths = sorted(files, key=str.encode)
     pages = {p: [files[p][1][i:i + 4096].ljust(4096, b"\0") for i in range(0, len(files[p][1]), 4096)]
              for p in paths}
@@ -221,6 +236,7 @@ def linked_elfs_from_efi(efi: bytes, arch: str) -> dict[str, bytes]:
     found = []
     at = efi.find(b"\x7fELF\x02\x01\x01")
     while at >= 0:
+        next_at = at + 1
         if at + 64 <= len(efi) and efi[at + 16:at + 20] == struct.pack("<HH", 3, machine):
             phoff, = struct.unpack_from("<Q", efi, at + 32)
             phentsize, phnum = struct.unpack_from("<HH", efi, at + 54)
@@ -231,7 +247,8 @@ def linked_elfs_from_efi(efi: bytes, arch: str) -> dict[str, bytes]:
             if end < 64 or at + end > len(efi):
                 raise ValueError(f"truncated {arch} ELF PT_LOAD payload in loader image")
             found.append(efi[at:at + end])
-        at = efi.find(b"\x7fELF\x02\x01\x01", at + 1)
+            next_at = at + end
+        at = efi.find(b"\x7fELF\x02\x01\x01", next_at)
     if len(found) != len(LINKED_PROGRAMS):
         raise ValueError(f"expected {len(LINKED_PROGRAMS)} embedded {arch} ELFs "
                          f"({', '.join(LINKED_PROGRAMS)}), found {len(found)}")

@@ -71,6 +71,7 @@ def current_tree_hash() -> str:
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown-tree"
 
@@ -337,7 +338,7 @@ class Lab07UnitTests(unittest.TestCase):
     def test_standalone_cli_evaluates_published_toml_and_rejects_mutated_fixture(self) -> None:
         reg = lab07.canonical_tier0_g1_registry()
         obs = lab07.all_passing_observations(reg.cases)
-        with tempfile.TemporaryDirectory(prefix="fos-lab07-cli-") as td:
+        with tempfile.TemporaryDirectory(prefix="fos-lab07-cli-", dir=os.getenv("BIG_SCRATCH") or None) as td:
             obs_path = Path(td) / "obs.json"
             obs_path.write_text(json.dumps(obs), encoding="utf-8")
             proc_ok = subprocess.run(
@@ -354,6 +355,7 @@ class Lab07UnitTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=30,
             )
             self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
             rep_ok = json.loads(proc_ok.stdout)
@@ -384,6 +386,7 @@ class Lab07UnitTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=30,
             )
             self.assertEqual(proc_bad.returncode, 2)
             rep_bad = json.loads(proc_bad.stdout)
@@ -395,7 +398,7 @@ class Lab07UnitTests(unittest.TestCase):
             dup_obs.write_text('[{"case_id":"t0-busybox-ash-pipeline","outcome":"hard-failure","outcome":"passed"}]', encoding="utf-8")
             proc_dup = subprocess.run(
                 [sys.executable, "-IB", str(CHECKER), "--roster", str(lab07.DEFAULT_ROSTER_PATH), "--observations", str(dup_obs)],
-                cwd=str(ROOT), capture_output=True, text=True, check=False,
+                cwd=str(ROOT), capture_output=True, text=True, check=False, timeout=30,
             )
             self.assertEqual(proc_dup.returncode, 2)
 
@@ -433,6 +436,84 @@ class Lab07UnitTests(unittest.TestCase):
         self.assertFalse(
             reconcile_events(mixed, expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"]
         )
+
+    def test_placeholder_decision_ids_cannot_authorize_shrinkage_or_floor_lowering(self) -> None:
+        reg = lab07.canonical_tier0_g1_registry()
+        frozen = reg.cases
+        obs = lab07.all_passing_observations(frozen)
+
+        for placeholder in ("TODO", "TBD", "none", "later", "N/A", "DEC-", "fos-"):
+            with self.subTest(placeholder=placeholder):
+                rep_floor = lab07.evaluate_conformance_run(
+                    roster=frozen,
+                    frozen_roster=frozen,
+                    observed_results=obs,
+                    floor_pct=80.0,
+                    frozen_floor_pct=reg.floor_pct_target,
+                    floor_decision_id=placeholder,
+                    required_tier0_apps=reg.required_tier0_apps,
+                )
+                self.assertFalse(rep_floor["scored"])
+                self.assertEqual(rep_floor["reason_code"], "FLOOR_LOWERED_WITHOUT_DECISION")
+
+                downgraded = tuple(
+                    lab07.RosterRow(
+                        r.case_id, r.app_family, r.suite, r.tier, r.arch,
+                        "expected-fail" if r.case_id == "t0-busybox-ash-pipeline" else r.expected_status,
+                        r.mandatory_tier0, r.reason, r.owner,
+                        placeholder if r.case_id == "t0-busybox-ash-pipeline" else r.decision_id,
+                        r.refusal_syscall,
+                    )
+                    for r in frozen
+                )
+                rep_down = lab07.evaluate_conformance_run(
+                    roster=downgraded,
+                    frozen_roster=frozen,
+                    observed_results=lab07.all_passing_observations(downgraded),
+                    required_tier0_apps=reg.required_tier0_apps,
+                )
+                self.assertFalse(rep_down["scored"])
+                self.assertEqual(rep_down["reason_code"], "DENOMINATOR_SHRINKAGE_DETECTED")
+
+                rep_excl = lab07.evaluate_conformance_run(
+                    roster=frozen,
+                    frozen_roster=frozen,
+                    observed_results=obs,
+                    exclusions={"busybox": {"reason": "deferred", "decision_id": placeholder}},
+                    required_tier0_apps=reg.required_tier0_apps,
+                )
+                self.assertFalse(rep_excl["scored"])
+                self.assertEqual(rep_excl["reason_code"], "DENOMINATOR_SHRINKAGE_DETECTED")
+
+        # Even a non-mandatory frozen `pass` row cannot be moved to `[exclusions]` without a real decision ID.
+        non_mand_pass = lab07.RosterRow(
+            "t0-extra-pass", "extra-app", "tier0-smoke", 0, "x86_64",
+            "pass", False, "pass case", "GFT.03",
+        )
+        frozen_plus = (*frozen, non_mand_pass)
+        obs_plus = lab07.all_passing_observations(frozen_plus)
+        rep_nm = lab07.evaluate_conformance_run(
+            roster=frozen_plus,
+            frozen_roster=frozen_plus,
+            observed_results=obs_plus,
+            exclusions={"t0-extra-pass": {"reason": "deferred", "decision_id": "TODO"}},
+            required_tier0_apps=reg.required_tier0_apps,
+        )
+        self.assertFalse(rep_nm["scored"])
+        self.assertEqual(rep_nm["reason_code"], "DENOMINATOR_SHRINKAGE_DETECTED")
+
+        # Positive control: structured decision IDs (`DEC-99`, `fos-lceot`) are accepted.
+        for valid_dec in ("DEC-99", "fos-lceot", "fos-gmu0o.4"):
+            rep_ok = lab07.evaluate_conformance_run(
+                roster=frozen,
+                frozen_roster=frozen,
+                observed_results=obs,
+                floor_pct=85.0,
+                frozen_floor_pct=reg.floor_pct_target,
+                floor_decision_id=valid_dec,
+                required_tier0_apps=reg.required_tier0_apps,
+            )
+            self.assertEqual(rep_ok["verdict"], "passed", valid_dec)
 
 
 def run_case_subprocess(case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
@@ -539,11 +620,25 @@ def run_e2e(events_out: Path | None = None) -> int:
         events_out.write_text(jsonl_text, encoding="utf-8")
         retained_events_path: str | None = str(events_out)
     else:
-        with tempfile.NamedTemporaryFile(prefix="fos-lab07-events-", suffix=".jsonl", delete=True) as tf:
+        with tempfile.NamedTemporaryFile(
+            prefix="fos-lab07-events-",
+            suffix=".jsonl",
+            dir=os.getenv("BIG_SCRATCH") or None,
+            delete=True,
+        ) as tf:
             tf.write(jsonl_text.encode("utf-8"))
             tf.flush()
-            parsed_back = [json.loads(line) for line in Path(tf.name).read_text(encoding="utf-8").splitlines()]
-            assert len(parsed_back) == len(events)
+            try:
+                parsed_back = [
+                    json.loads(line)
+                    for line in Path(tf.name).read_text(encoding="utf-8").splitlines()
+                ]
+            except json.JSONDecodeError as exc:
+                parsed_back = []
+                if first_divergence is None:
+                    first_divergence = f"events_roundtrip_invalid_json:{exc}"
+            if len(parsed_back) != len(events) and first_divergence is None:
+                first_divergence = f"events_roundtrip_count_mismatch:{len(parsed_back)}!={len(events)}"
         retained_events_path = None
 
     rec = reconcile_events(

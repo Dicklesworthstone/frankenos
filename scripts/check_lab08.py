@@ -59,7 +59,20 @@ def sha256_json(obj: Any) -> str:
 def t_critical_95(df: int) -> float:
     if df in T_CRIT_95:
         return T_CRIT_95[df]
-    return 1.9600 if df > 20 else T_CRIT_95[1]
+    if df <= 0:
+        return T_CRIT_95[1]
+    # 4-term Cornish-Fisher expansion for two-sided 95% Student-t (alpha/2 = 0.025).
+    # Preserves strict monotonicity for all df > 20 with < 1e-5 error.
+    z = 1.959963984540054
+    z3 = z ** 3
+    z5 = z ** 5
+    z7 = z ** 7
+    return (
+        z
+        + (z3 + z) / (4.0 * df)
+        + (5.0 * z5 + 16.0 * z3 + 3.0 * z) / (96.0 * (df ** 2))
+        + (3.0 * z7 + 19.0 * z5 + 17.0 * z3 - 15.0 * z) / (384.0 * (df ** 3))
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -191,6 +204,16 @@ def validate_abba_blocks(bundle: dict[str, Any]) -> dict[str, Any]:
                 **entry_record,
                 "reason": "MISSING_LANE_ORDER",
                 "detail": f"block {idx} missing lane_order list",
+            })
+            continue
+        if any(
+            any(not isinstance(item, str) or not item.strip() for item in lo) or len(set(lo)) != len(lo)
+            for lo in lanes
+        ):
+            invalid_blocks.append({
+                **entry_record,
+                "reason": "INVALID_LANE_ORDER",
+                "detail": f"block {idx} lane_order must contain unique non-empty lane names",
             })
             continue
         same_all = lanes[0] == lanes[1] == lanes[2] == lanes[3]
@@ -457,7 +480,6 @@ def evaluate_paired_series(spec: dict[str, Any]) -> dict[str, Any]:
             "retained_samples": len(pairs),
         }
 
-    ratios: list[float] = []
     log_ratios: list[float] = []
     for idx, row in enumerate(pairs):
         if not isinstance(row, dict):
@@ -530,12 +552,12 @@ def evaluate_paired_series(spec: dict[str, Any]) -> dict[str, Any]:
     variance_failed = (not math.isfinite(sd_log)) or (sd_log > max_log_sd)
     numeric_overflow = geom_mean is None or ci_low is None or ci_high is None
 
-    if descriptive_only:
-        verdict = "DESCRIPTIVE_ONLY"
-    elif variance_failed:
+    if variance_failed:
         verdict = "VARIANCE_GATE_FAILED"
     elif numeric_overflow:
         verdict = "NUMERIC_OVERFLOW"
+    elif descriptive_only:
+        verdict = "DESCRIPTIVE_ONLY"
     elif polarity == "cost":
         if ci_high < 1.0:
             verdict = "WIN"
@@ -667,8 +689,12 @@ def evaluate_scaling_and_ledger(report: dict[str, Any]) -> dict[str, Any]:
             ledger_violations.append(f"MISSING_LEDGER_ROW:{cid}")
             continue
         row = ledger_by_id[cid]
-        if row.get("tag") == "[TARGET]" and claim.get("presented_as_measurement") is True:
-            ledger_violations.append(f"TARGET_NOT_MEASUREMENT:{cid}")
+        if claim.get("presented_as_measurement") is True:
+            tag = row.get("tag")
+            if tag == "[TARGET]":
+                ledger_violations.append(f"TARGET_NOT_MEASUREMENT:{cid}")
+            elif tag != "[MEASURED]":
+                ledger_violations.append(f"UNMEASURED_LEDGER_ROW:{cid}")
 
     if ledger_violations:
         status = "failed"

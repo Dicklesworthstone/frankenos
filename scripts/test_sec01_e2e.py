@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 import uuid
 
@@ -128,10 +129,8 @@ SELF_REPORT_PHRASES = (
     "self-reported denial",
     "self-reported refusal",
     "trust service return code",
-    "none",
-    "n/a",
-    "tbd",
 )
+SELF_REPORT_TOKEN_RE = re.compile(r"(?<![a-z0-9_])(?:none|n/a|tbd)(?![a-z0-9_])")
 
 ORDINARY_ZONE_MARKERS = (
     "ordinary zone",
@@ -383,7 +382,11 @@ def check_attack_and_observation_map(text: str) -> list[str]:
             )
             continue
         obs_low = observation.lower()
-        if any(phrase in obs_low for phrase in SELF_REPORT_PHRASES) or len(observation) < 16:
+        if (
+            any(phrase in obs_low for phrase in SELF_REPORT_PHRASES)
+            or SELF_REPORT_TOKEN_RE.search(obs_low) is not None
+            or len(observation) < 16
+        ):
             defects.append(
                 f"368: line {line_no}: missing independent observation for {' / '.join(key)} (self-reported denial is insufficient)"
             )
@@ -421,8 +424,20 @@ def check_invariants_coherence(spec_text: str, invariants_path: Path) -> list[st
     if not invariants_path.is_file():
         return defects + [f"unavailable: missing {invariants_path.name}"]
     inv_text = invariants_path.read_text(encoding="utf-8")
+    try:
+        inv_data = tomllib.loads(inv_text)
+    except tomllib.TOMLDecodeError as exc:
+        return defects + [f"d3g: malformed registries/invariants.toml: {exc}"]
+    raw_invariants = inv_data.get("invariants")
+    if not isinstance(raw_invariants, list):
+        return defects + ["d3g: registries/invariants.toml missing [[invariants]] list"]
+    present_ids = {
+        row.get("id")
+        for row in raw_invariants
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+    }
     for inv_id in REQUIRED_G0_SECURITY_INVARIANTS:
-        if f'id = "{inv_id}"' not in inv_text:
+        if inv_id not in present_ids:
             defects.append(f"d3g: registries/invariants.toml missing G0 security invariant {inv_id}")
     return defects
 
@@ -450,22 +465,38 @@ def evaluate_security_spec(
     return 0, [], digest
 
 
-def reconcile_events(expected_cases: tuple[str, ...], events: list[dict]) -> dict:
+def reconcile_events(
+    expected_cases: tuple[str, ...],
+    events: list[dict],
+    *,
+    expected_run: str | None = None,
+    expected_tree: str | None = None,
+) -> dict:
     """Reconcile terminal JSONL events against the frozen case inventory.
 
     Rejects zero/missing cases, duplicate case IDs, foreign/unknown case IDs,
-    and distinguishes hard failures from unrun/unavailable observations.
+    mixed run/tree bindings, canary leaks, and distinguishes hard failures
+    from unrun/unavailable observations.
     """
     expected_set = set(expected_cases)
     seen: set[str] = set()
     duplicates: list[str] = []
     foreign: list[str] = []
+    mixed_binding: list[str] = []
     failed: list[str] = []
     unrun: list[str] = []
     passed: list[str] = []
 
     for ev in events:
+        if not isinstance(ev, dict):
+            foreign.append(str(ev))
+            continue
         case = ev.get("case")
+        if (expected_run is not None and ev.get("run") != expected_run) or (
+            expected_tree is not None and ev.get("tree") != expected_tree
+        ):
+            mixed_binding.append(str(case))
+            continue
         if not isinstance(case, str) or case not in expected_set:
             foreign.append(str(case))
             continue
@@ -473,7 +504,9 @@ def reconcile_events(expected_cases: tuple[str, ...], events: list[dict]) -> dic
             duplicates.append(case)
             continue
         seen.add(case)
-        if ev.get("matched") is True:
+        if ev.get("leaked_canary") is True:
+            failed.append(case)
+        elif ev.get("matched") is True:
             passed.append(case)
         elif ev.get("observed") == 2 and ev.get("expected") != 2:
             unrun.append(case)
@@ -489,6 +522,7 @@ def reconcile_events(expected_cases: tuple[str, ...], events: list[dict]) -> dic
         "unrun": unrun,
         "duplicates": duplicates,
         "foreign": foreign,
+        "mixed_binding": mixed_binding,
     }
 
 
@@ -901,12 +935,24 @@ def run_e2e(
                 )
 
         # Read back terminal JSONL events and reconcile against frozen case inventory.
-        recorded_events = [
-            json.loads(line)
-            for line in events_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        reconciled = reconcile_events(tuple(c[0] for c in CASES), recorded_events)
+        try:
+            recorded_events = [
+                json.loads(line)
+                for line in events_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        except json.JSONDecodeError as exc:
+            print(
+                json.dumps(dict(status="failed", step="events-readback", diagnostic=str(exc))),
+                file=sys.stderr,
+            )
+            return 1
+        reconciled = reconcile_events(
+            tuple(c[0] for c in CASES),
+            recorded_events,
+            expected_run=run_id,
+            expected_tree=tree,
+        )
         summary = {
             "run": run_id,
             "attempt": attempt_id,
@@ -919,7 +965,12 @@ def run_e2e(
             **reconciled,
         }
         print(json.dumps(summary, sort_keys=True), flush=True)
-        if reconciled["failed"] or reconciled["duplicates"] or reconciled["foreign"]:
+        if (
+            reconciled["failed"]
+            or reconciled["duplicates"]
+            or reconciled["foreign"]
+            or reconciled["mixed_binding"]
+        ):
             return 1
         if reconciled["unrun"] or reconciled["expected"] == 0:
             return 2
@@ -944,7 +995,7 @@ class Sec01UnitTests(unittest.TestCase):
 
     def test_every_frozen_e2e_case_matches_focused_unit_expectations(self):
         canary = "unit-canary-secret-token"
-        with tempfile.TemporaryDirectory(prefix="fos-sec01-unit-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="fos-sec01-unit-", dir=os.getenv("BIG_SCRATCH") or None) as tmp:
             tmp_dir = Path(tmp)
             clean_digest = ""
             for case, expected_rc, _p, _d, _r, _s, req_tokens in CASES:
@@ -1024,6 +1075,68 @@ class Sec01UnitTests(unittest.TestCase):
         self.assertEqual(bad_res["duplicates"], ["case-a"])
         self.assertEqual(bad_res["foreign"], ["foreign-x"])
         self.assertEqual(bad_res["unrun"], ["case-b"])
+
+    def test_invariants_coherence_rejects_commented_out_and_malformed_toml(self):
+        with tempfile.TemporaryDirectory(prefix="fos-sec01-inv-", dir=os.getenv("BIG_SCRATCH") or None) as tmp:
+            tmp_dir = Path(tmp)
+            commented = tmp_dir / "commented.toml"
+            commented.write_text(
+                self.base_inv.replace('id = "FOS-INV-02"', '# id = "FOS-INV-02"\nid = "FOS-INV-99"', 1),
+                encoding="utf-8",
+            )
+            defects_c = check_invariants_coherence(self.base_text, commented)
+            self.assertIn("d3g: registries/invariants.toml missing G0 security invariant FOS-INV-02", defects_c)
+
+            malformed = tmp_dir / "malformed.toml"
+            malformed.write_text('schema = 1\n[[invariants]\nid = "FOS-INV-02"\n', encoding="utf-8")
+            defects_m = check_invariants_coherence(self.base_text, malformed)
+            self.assertTrue(any("malformed registries/invariants.toml" in d for d in defects_m), defects_m)
+
+    def test_self_report_word_boundaries_and_reconcile_canary_and_run_binding(self):
+        # Legitimate word containing "none" ("nonexistent") must NOT false-positive.
+        nonexistent_ok = self.base_text.replace(
+            "| Cleared control receiver gets the canary, public receiver gets no bytes |",
+            "| Public receiver observes nonexistent secret payload and zero bytes |",
+            1,
+        )
+        self.assertEqual(check_attack_and_observation_map(nonexistent_ok), [])
+
+        # Standalone placeholder tokens (`none`, `n/a`, `tbd`) must still fail closed.
+        for bad_obs in ("none", "Observation is TBD for this host", "N/A independent observer"):
+            with self.subTest(bad_obs=bad_obs):
+                mutated = self.base_text.replace(
+                    "| Cleared control receiver gets the canary, public receiver gets no bytes |",
+                    f"| {bad_obs} |",
+                    1,
+                )
+                defects = check_attack_and_observation_map(mutated)
+                self.assertTrue(any("missing independent observation" in d for d in defects), defects)
+
+        # Reconciler rejects canary leaks (even if matched=True) and mismatched run/tree bindings.
+        frozen = ("case-a", "case-b")
+        leak_res = reconcile_events(
+            frozen,
+            [
+                {"case": "case-a", "run": "r1", "tree": "t1", "matched": True, "leaked_canary": True},
+                {"case": "case-b", "run": "r1", "tree": "t1", "matched": True, "leaked_canary": False},
+            ],
+            expected_run="r1",
+            expected_tree="t1",
+        )
+        self.assertEqual(leak_res["failed"], ["case-a"])
+        self.assertEqual(leak_res["passed"], 1)
+
+        mixed_res = reconcile_events(
+            frozen,
+            [
+                {"case": "case-a", "run": "r-other", "tree": "t1", "matched": True, "leaked_canary": False},
+                {"case": "case-b", "run": "r1", "tree": "t-other", "matched": True, "leaked_canary": False},
+            ],
+            expected_run="r1",
+            expected_tree="t1",
+        )
+        self.assertEqual(mixed_res["mixed_binding"], ["case-a", "case-b"])
+        self.assertEqual(mixed_res["passed"], 0)
 
 
 def main() -> int:

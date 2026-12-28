@@ -567,6 +567,44 @@ class Frm01UnitTests(unittest.TestCase):
                 rows = events[:i] + [dict(ev, **change)] + events[i+1:]
                 self.assertFalse(reconcile_events(rows, run, tree)["ok"])
 
+    def test_build_bootfs_validation_and_linked_elfs_skip_embedded_payload_magic(self) -> None:
+        for bad_path in ("", "etc/os-release", "/", "/etc/../os-release", "/etc/./os-release",
+                         "/etc//os-release", "/etc/os\x00release", "/" + "a" * 65536):
+            with self.subTest(bad_path=bad_path[:32]):
+                with self.assertRaises(ValueError):
+                    frm01.build_bootfs({bad_path: (frm01.BOOTFS_MODE_READ, b"ok")})
+        for bad_mode in (0, 4, True, "1"):
+            with self.subTest(bad_mode=bad_mode):
+                with self.assertRaises(ValueError):
+                    frm01.build_bootfs({"/etc/os-release": (bad_mode, b"ok")})  # type: ignore[dict-item]
+        with self.assertRaises(ValueError):
+            frm01.build_bootfs({"/etc/os-release": (frm01.BOOTFS_MODE_READ, "not-bytes")})  # type: ignore[dict-item]
+
+        # Valid modes 1, 2, 3 succeed.
+        for mode in (1, 2, 3):
+            img, root = frm01.build_bootfs({"/bin/probe": (mode, b"x")})
+            self.assertEqual(len(root), 32)
+            self.assertGreaterEqual(len(img), 8192)
+
+        # Embedded ELF64 ET_DYN magic inside a linked ELF's PT_LOAD data section must not be
+        # double-parsed as an extra linked ELF or crash extraction.
+        def elf_with_payload(machine: int, payload: bytes) -> bytes:
+            header = struct.pack("<4sBBBB8xHHIQQQIHHHHHH", b"\x7fELF", 2, 1, 1, 0, 3, machine, 1, 0x1000,
+                                 64, 0, 0, 64, 56, 1, 0, 0, 0)
+            load = struct.pack("<IIQQQQQQ", 1, 6, 0x1000, 0x1000, 0x1000, len(payload), 0x2000, 4096)
+            return (header + load).ljust(0x1000, b"\x00") + payload
+
+        decoy_magic = struct.pack("<4sBBBB8xHHIQQQIHHHHHH", b"\x7fELF", 2, 1, 1, 0, 3, 62, 1, 0,
+                                  999999, 0, 0, 64, 56, 1, 0, 0, 0)
+        linked = [
+            elf_with_payload(62, b"HDR" + decoy_magic + b"END"),
+            elf_with_payload(62, b"client-body"),
+            elf_with_payload(62, b"service-body"),
+        ]
+        loader = b"MZ" + bytes(4094) + bytes(16).join(linked) + b"tail"
+        extracted = frm01.linked_elfs_from_efi(loader, "x86_64")
+        self.assertEqual(extracted, dict(zip(frm01.LINKED_PROGRAMS, linked)))
+
 
 def probe_decision(arch: str, wire: bytes) -> bool:
     try:

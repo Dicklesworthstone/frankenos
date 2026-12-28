@@ -274,6 +274,84 @@ class Lab08UnitTests(unittest.TestCase):
         })
         self.assertEqual((bool_sample["status"], bool_sample["code"]), ("failed", "NON_POSITIVE_SAMPLE"))
 
+    def test_t_critical_accuracy_above_df20_and_variance_not_hidden_by_descriptive_only(self) -> None:
+        # Strict monotonicity across df=1..50 and accurate Student-t at df=21 (~2.0796, not 1.9600).
+        for df in range(1, 50):
+            self.assertGreater(lab08.t_critical_95(df), lab08.t_critical_95(df + 1))
+        self.assertGreater(lab08.t_critical_95(21), 2.079)
+        self.assertLess(lab08.t_critical_95(21), 2.081)
+        self.assertGreater(lab08.t_critical_95(1000), 1.9599)
+
+        # Construct an n=22 (df=21) cost series that would falsely claim WIN under z=1.9600
+        # but is genuinely INCONCLUSIVE under the true Student-t critical value t_21=2.0796.
+        d = 0.08
+        se = d / math.sqrt(21.0)
+        mean_log = -2.02 * se
+        pairs = (
+            [{"incumbent": 100.0, "candidate": 100.0 * math.exp(mean_log - d)} for _ in range(11)]
+            + [{"incumbent": 100.0, "candidate": 100.0 * math.exp(mean_log + d)} for _ in range(11)]
+        )
+        res = lab08.evaluate_paired_series({
+            "polarity": "cost",
+            "predeclared_blocks": 22,
+            "block_pairs": pairs,
+            "max_log_sd": 0.25,
+        })
+        self.assertEqual(res["status"], "passed")
+        self.assertEqual(res["verdict"], "INCONCLUSIVE")
+        self.assertGreater(res["ci_95_high"], 1.0)
+
+        # A noisy n < 6 series must report VARIANCE_GATE_FAILED rather than hiding behind DESCRIPTIVE_ONLY.
+        noisy_small = lab08.evaluate_paired_series({
+            "polarity": "cost",
+            "predeclared_blocks": 4,
+            "block_pairs": [
+                {"incumbent": 100.0, "candidate": 50.0},
+                {"incumbent": 100.0, "candidate": 170.0},
+                {"incumbent": 100.0, "candidate": 45.0},
+                {"incumbent": 100.0, "candidate": 160.0},
+            ],
+            "max_log_sd": 0.25,
+        })
+        self.assertEqual(noisy_small["status"], "failed")
+        self.assertTrue(noisy_small["variance_failed"])
+        self.assertTrue(noisy_small["descriptive_only"])
+        self.assertEqual(noisy_small["verdict"], "VARIANCE_GATE_FAILED")
+
+    def test_unmeasured_ledger_tags_and_duplicate_or_non_string_lane_order_rejected(self) -> None:
+        # Claims presented as measurements require an explicit `[MEASURED]` ledger tag (C5/RH-2).
+        for bad_tag in (None, "", "TARGET", "[ESTIMATE]", "[PROJECTED]"):
+            with self.subTest(bad_tag=bad_tag):
+                row: dict[str, Any] = {"id": "PL-syscall-row", "value": 95}
+                if bad_tag is not None:
+                    row["tag"] = bad_tag
+                rep = lab08.evaluate_scaling_and_ledger({
+                    "scaling_cells": [{"cores": 1, "status": "passed", "ratio": 0.9}],
+                    "ledger_rows": [row],
+                    "claims": [{"ledger_id": "PL-syscall-row", "presented_as_measurement": True}],
+                })
+                self.assertEqual((rep["status"], rep["code"]), ("failed", "UNMEASURED_LEDGER_ROW"))
+                self.assertTrue(rep["scaling_claim_withheld"])
+                self.assertTrue(rep["magnitude_claim_withheld"])
+
+        ok_rep = lab08.evaluate_scaling_and_ledger({
+            "scaling_cells": [{"cores": 1, "status": "passed", "ratio": 0.9}],
+            "ledger_rows": [{"id": "PL-syscall-row", "tag": "[MEASURED]", "value": 95}],
+            "claims": [{"ledger_id": "PL-syscall-row", "presented_as_measurement": True}],
+        })
+        self.assertEqual((ok_rep["status"], ok_rep["code"]), ("passed", "LEDGER_VERIFIED"))
+
+        # Duplicate, whitespace, or non-string entries in ABBA lane_order fail closed while retaining blocks.
+        for bad_lanes in (["PL-syscall", "PL-syscall"], ["PL-syscall", 123], ["PL-syscall", "  "]):
+            with self.subTest(bad_lanes=bad_lanes):
+                bundle = lab08.make_valid_abba_bundle(6)
+                for b in bundle["blocks"][0]["boots"]:
+                    b["lane_order"] = list(bad_lanes)
+                res = lab08.validate_abba_blocks(bundle)
+                self.assertEqual((res["status"], res["code"]), ("failed", "INVALID_LANE_ORDER"))
+                self.assertEqual(res["retained_block_count"], 6)
+                self.assertEqual(res["invalid_block_count"], 1)
+
 
 def run_e2e(events_path: Path | None, tree: str) -> int:
     scratch = Path(tempfile.mkdtemp(prefix="lab08-e2e-", dir=os.getenv("BIG_SCRATCH")))

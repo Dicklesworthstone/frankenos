@@ -39,6 +39,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -111,6 +112,8 @@ INVARIANT_FIELDS: tuple[str, ...] = (
 
 HOSTED_ALLOWED_POSTURES = frozenset({"COOPERATIVE_GATE", "OBSERVE_ONLY", "BROKERED_EFFECTS"})
 NATIVE_ALLOWED_POSTURES = frozenset({"KERNEL_FENCED"})
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+PLACEHOLDER_REVISIONS = frozenset({"unknown", "todo", "tbd", "none", "n/a", "dirty", "placeholder"})
 
 
 def _strict_json_loads(raw: str) -> Any:
@@ -125,7 +128,10 @@ def _strict_json_loads(raw: str) -> Any:
     def _reject_constant(token: str) -> Any:
         raise ValueError(f"non-finite JSON constant: {token!r}")
 
-    return json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    try:
+        return json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"malformed JSON: {exc}") from exc
 
 
 def frozen_corpus_digest() -> str:
@@ -288,6 +294,20 @@ def judge_parity(bundle: dict[str, Any]) -> tuple[int, dict[str, Any]]:
                     "failed",
                     "MalformedBundle",
                     f"{side_name}.{rev_field} must be a string, got {type(val).__name__}",
+                )
+            elif rev_field == "source_revision" and val.strip().lower() in PLACEHOLDER_REVISIONS:
+                return verdict(
+                    1,
+                    "failed",
+                    "MalformedBundle",
+                    f"{side_name}.source_revision cannot be a placeholder ({val!r})",
+                )
+            elif rev_field == "constellation_lock_sha256" and not HEX64_RE.fullmatch(val):
+                return verdict(
+                    1,
+                    "failed",
+                    "MalformedBundle",
+                    f"{side_name}.constellation_lock_sha256 must be a 64-char lowercase hex SHA-256 digest",
                 )
             elif rev_field == "corpus_digest" and val != expected_corpus_digest:
                 return verdict(

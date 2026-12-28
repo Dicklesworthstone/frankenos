@@ -45,7 +45,9 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import tomllib
@@ -70,6 +72,11 @@ B3_REFUSAL_CODES = frozenset({
     "B.3-host-clock-or-swap",
     "OUTSIDE-TIER-0",
 })
+DECISION_ID_RE = re.compile(r"^(?:DEC-\d+|fos-[a-z0-9]+(?:\.[a-z0-9]+)*)$")
+
+
+def _is_valid_decision_id(value: object) -> bool:
+    return isinstance(value, str) and bool(DECISION_ID_RE.fullmatch(value.strip()))
 
 
 @dataclass(frozen=True)
@@ -285,7 +292,7 @@ def validate_roster_against_frozen(
         )
 
     if candidate_floor_pct is not None:
-        has_floor_decision = isinstance(floor_decision_id, str) and bool(floor_decision_id.strip())
+        has_floor_decision = _is_valid_decision_id(floor_decision_id)
         if (
             type(candidate_floor_pct) not in (int, float)
             or not math.isfinite(candidate_floor_pct)
@@ -329,10 +336,11 @@ def validate_roster_against_frozen(
         r.app_family for r in frozen if r.mandatory_tier0
     }
     for excl_key, meta in sorted(exclusions.items()):
-        decision = meta.get("decision_id")
-        has_decision = isinstance(decision, str) and bool(decision.strip())
+        has_decision = _is_valid_decision_id(meta.get("decision_id"))
+        frozen_row = frozen_by_id.get(excl_key)
         if excl_key in frozen_mandatory_apps or (
-            excl_key in frozen_by_id and frozen_by_id[excl_key].mandatory_tier0
+            frozen_row is not None
+            and (frozen_row.mandatory_tier0 or frozen_row.expected_status == "pass")
         ):
             if not has_decision:
                 return (
@@ -351,7 +359,7 @@ def validate_roster_against_frozen(
             )
         crow = cand_by_id[cid]
         if frow.expected_status == "pass" and crow.expected_status != "pass":
-            has_row_decision = isinstance(crow.decision_id, str) and bool(crow.decision_id.strip())
+            has_row_decision = _is_valid_decision_id(crow.decision_id)
             if not has_row_decision:
                 return (
                     False,
@@ -359,7 +367,7 @@ def validate_roster_against_frozen(
                     f"mandatory pass case `{cid}` downgraded to `{crow.expected_status}` without recorded decision",
                 )
         if frow.expected_status == "expected-fail" and crow.expected_status == "not-applicable":
-            has_row_decision = isinstance(crow.decision_id, str) and bool(crow.decision_id.strip())
+            has_row_decision = _is_valid_decision_id(crow.decision_id)
             if not has_row_decision:
                 return (
                     False,
@@ -665,7 +673,7 @@ def run_frozen_case(case_id: str) -> dict[str, Any]:
             '[exclusions.busybox]\nreason = "deferred in fixture"\nowner = "fixture"\n\n',
             1,
         )
-        with tempfile.TemporaryDirectory(prefix="fos-lab07-excl-") as td:
+        with tempfile.TemporaryDirectory(prefix="fos-lab07-excl-", dir=os.getenv("BIG_SCRATCH") or None) as td:
             mut_path = Path(td) / "conformance_tier0_x86_64.toml"
             mut_path.write_text(mutated_toml, encoding="utf-8")
             cand_reg = load_roster_toml(mut_path)
@@ -1018,11 +1026,14 @@ def main() -> int:
             frozen_reg = load_roster_toml(args.frozen)
             cand_reg = load_roster_toml(args.roster)
             b3_refused = load_b3_refused_syscalls(args.abi_registry)
-            obs_payload = json.loads(
-                args.observations.read_text(encoding="utf-8"),
-                object_pairs_hook=_unique,
-                parse_constant=_reject_constant,
-            )
+            try:
+                obs_payload = json.loads(
+                    args.observations.read_text(encoding="utf-8"),
+                    object_pairs_hook=_unique,
+                    parse_constant=_reject_constant,
+                )
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"malformed observations JSON: {exc}") from exc
             if not isinstance(obs_payload, list):
                 raise ValueError("observations JSON must be a list of {case_id, outcome}")
         except (ValueError, FileNotFoundError, OSError) as exc:
