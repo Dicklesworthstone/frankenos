@@ -308,4 +308,76 @@ fn pass1_event_driven_ticks_short_deadline_and_post_completion_faults() {
     let mut bad_flip = StorageScenarioPlan::default_g1();
     bad_flip.bit_flip = Some((0, 0, 0));
     assert!(run_storage_scenario(&bad_flip).is_err());
+
+    // (e) Boot fault plans must fail closed on unknown device/request targets or mismatched
+    //     completion sides (including when deadline_tick < 5), never silently ignoring rules.
+    for (label, deadline_tick, rule) in [
+        (
+            "unknown device",
+            20,
+            FaultRule {
+                device: "boot-blk".to_string(),
+                request_id: 1,
+                class: FaultClass::LostCompletion,
+                side: CompletionSide::PreCompletion,
+                delay_ticks: 0,
+            },
+        ),
+        (
+            "unknown request_id",
+            20,
+            FaultRule {
+                device: "boot-block".to_string(),
+                request_id: 2,
+                class: FaultClass::TornWrite,
+                side: CompletionSide::PostCompletion,
+                delay_ticks: 0,
+            },
+        ),
+        (
+            "mismatched side pre on post-completion fault",
+            20,
+            FaultRule {
+                device: "boot-block".to_string(),
+                request_id: 1,
+                class: FaultClass::TornWrite,
+                side: CompletionSide::PreCompletion,
+                delay_ticks: 0,
+            },
+        ),
+        (
+            "mismatched side post on pre-completion fault",
+            20,
+            FaultRule {
+                device: "boot-block".to_string(),
+                request_id: 1,
+                class: FaultClass::LostCompletion,
+                side: CompletionSide::PostCompletion,
+                delay_ticks: 0,
+            },
+        ),
+        (
+            "invalid rule under short deadline_tick < 5",
+            3,
+            FaultRule {
+                device: "wrong-dev".to_string(),
+                request_id: 9,
+                class: FaultClass::BitFlip,
+                side: CompletionSide::PostCompletion,
+                delay_ticks: 0,
+            },
+        ),
+    ] {
+        let bad_plan = FaultPlan {
+            schema: 1,
+            seed: 7,
+            entropy_hex: "00112233445566778899aabbccddeeff".to_string(),
+            deadline_tick,
+            rules: vec![rule],
+        };
+        assert!(
+            execute_boot_plan(&bad_plan).is_err(),
+            "execute_boot_plan silently accepted invalid rule ({label})"
+        );
+    }
 }

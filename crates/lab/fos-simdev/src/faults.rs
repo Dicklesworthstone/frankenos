@@ -312,6 +312,27 @@ pub struct BootTraceReport {
 /// Execute a deterministic boot device scenario governed exclusively by `plan` (`fos-8x4`, `fos-f7f`).
 pub fn execute_boot_plan(plan: &FaultPlan) -> Result<BootTraceReport, String> {
     let tape_bytes = decode_hex(&plan.entropy_hex)?;
+    for rule in &plan.rules {
+        if rule.device != "boot-block" || rule.request_id != 1 {
+            return Err(format!(
+                "unsupported boot fault rule target `{}` request_id={} (expected `boot-block` request_id=1)",
+                rule.device, rule.request_id
+            ));
+        }
+        let expected_side = FAULT_RESPONSE_TABLE
+            .iter()
+            .find(|row| row.class == rule.class)
+            .map(|row| row.side)
+            .ok_or_else(|| format!("unknown fault class {}", rule.class.as_str()))?;
+        if rule.side != expected_side {
+            return Err(format!(
+                "fault rule class {} requires side {} (got {})",
+                rule.class.as_str(),
+                expected_side.as_str(),
+                rule.side.as_str()
+            ));
+        }
+    }
     let mut clock = VirtualClock::new();
     let mut irqc = VirtualIrqController::new();
     let mut entropy = EntropyTape::new(tape_bytes);
@@ -405,9 +426,7 @@ pub fn execute_boot_plan(plan: &FaultPlan) -> Result<BootTraceReport, String> {
             }
         }
 
-        if !req1_dropped
-            && let Ok(tick) = u64::try_from(8u128.saturating_add(req1_delay))
-        {
+        if !req1_dropped && let Ok(tick) = u64::try_from(8u128.saturating_add(req1_delay)) {
             irqc.enqueue(tick, 0x31, 6, false);
         }
 
