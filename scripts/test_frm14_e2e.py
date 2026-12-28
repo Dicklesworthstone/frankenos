@@ -34,6 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -47,6 +48,7 @@ import tempfile
 import time
 import unittest
 import uuid
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -123,15 +125,46 @@ class Seen:
     elapsed_s: float = 0.0
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _strict_json_loads(raw: str) -> Any:
+    try:
+        return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_non_finite)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+
+
 def processor_seconds(pid: int) -> float | None:
     """User and system time of a process, to a hundredth of a second. None once it is gone."""
     try:
         fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rpartition(")")[2].split()
-        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
-    except FileNotFoundError:
+        if len(fields) > 12:
+            return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+        return None
+    except (OSError, ValueError):
         if sys.platform != "darwin":
             return None
-    shown = subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True, check=False)
+    try:
+        shown = subprocess.run(
+            ["ps", "-o", "time=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
     match = re.fullmatch(r"\s*(?:(\d+):)?(\d+):(\d+\.\d+)\s*", shown.stdout)
     if match is None:
         return None
@@ -162,7 +195,17 @@ class Control:
                 break
             self.rest += more
         *lines, self.rest = self.rest.split(b"\n")
-        said = [json.loads(line) for line in lines if line.strip()]
+        said: list[dict] = []
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                answer = _strict_json_loads(line.decode("utf-8", errors="replace"))
+            except (ValueError, RecursionError) as exc:
+                raise RuntimeError(f"QEMU emitted malformed QMP JSON: {exc}") from exc
+            if not isinstance(answer, dict):
+                raise RuntimeError("QEMU emitted non-object QMP frame")
+            said.append(answer)
         for answer in said:
             if "error" in answer:
                 raise RuntimeError(f"QEMU refused a command: {answer['error']}")
@@ -188,8 +231,11 @@ def disk_config(argv: list[str]) -> str:
     entries = [found.start() for found in re.finditer(b"BOOT    CFG", raw) if (found.start() - clusters) % 32 == 0]
     if len(entries) != 1 or number(entries[0] + 28, 4) > cluster:
         return ""
+    file_size = number(entries[0] + 28, 4)
     start = clusters + (number(entries[0] + 26, 2) - 2) * cluster
-    return raw[start:start + number(entries[0] + 28, 4)].decode("ascii", "replace")
+    if start < 0 or start + file_size > len(raw):
+        return ""
+    return raw[start:start + file_size].decode("ascii", "replace")
 
 
 def launched_processors(argv: list[str]) -> int | None:
@@ -207,19 +253,31 @@ def watch(argv: list[str], case: Case, quiet_s: float, cap_s: float) -> Seen:
     argv = [*argv, "-chardev", f"socket,id=qmp0,fd={theirs.fileno()}", "-mon", "chardev=qmp0,mode=control"]
     seen = Seen(argv, disk_config(argv))
     resets, resting, spent = 0, None, None
-    spinner = subprocess.Popen([sys.executable, "-IBc", REFERENCE], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               bufsize=0) if case.idle_ms else None
-    with tempfile.TemporaryFile() as serial, ours:
-        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=serial, stderr=subprocess.DEVNULL,
-                                 pass_fds=(theirs.fileno(),))
-        theirs.close()
-        control = Control(ours)
-        control.send("qmp_capabilities")
-
-        def text() -> str:
-            return lab06.serial_text(os.pread(serial.fileno(), os.fstat(serial.fileno()).st_size, 0))
-
+    spinner: subprocess.Popen[bytes] | None = None
+    child: subprocess.Popen[bytes] | None = None
+    with tempfile.TemporaryFile(dir=os.environ.get("BIG_SCRATCH") or None) as serial, ours:
         try:
+            if case.idle_ms:
+                spinner = subprocess.Popen(
+                    [sys.executable, "-IBc", REFERENCE],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    bufsize=0,
+                )
+            child = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=serial,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(theirs.fileno(),),
+            )
+            theirs.close()
+            control = Control(ours)
+            control.send("qmp_capabilities")
+
+            def text() -> str:
+                return lab06.serial_text(os.pread(serial.fileno(), os.fstat(serial.fileno()).st_size, 0))
+
             start = booted = last = time.monotonic()
             size = 0
             while seen.returncode is None:
@@ -250,26 +308,47 @@ def watch(argv: list[str], case: Case, quiet_s: float, cap_s: float) -> Seen:
                 if case.idle_ms and seen.rested_s is None:
                     if resting is None and "\nFOS_POWER:rest " in text():
                         resting = time.monotonic()
-                        spinner.stdin.write(b"!")
+                        if spinner is not None and spinner.stdin is not None:
+                            spinner.stdin.write(b"!")
                     elif resting is not None and "\nFOS_POWER:idle " in text():
                         seen.rested_s = time.monotonic() - resting
-                        spinner.stdin.close()
+                        if spinner is not None and spinner.stdin is not None:
+                            spinner.stdin.close()
                     elif used is not None:
                         # The guest still rests after this sample was taken.
                         seen.rest.append((at, used))
+            seen.events += control.events()
+            seen.elapsed_s = time.monotonic() - start
+            seen.serial = text()
         finally:
-            if child.poll() is None:
+            try:
+                theirs.close()
+            except OSError:
+                pass
+            if child is not None and child.poll() is None:
                 child.kill()
-                child.wait()
+                child.wait(timeout=5)
             if spinner is not None:
-                spinner.stdin.close()
-                said = spinner.stdout.read()
-                spinner.stdout.close()
-                spinner.wait()
-                seen.reference = float(said) if said.strip() else None
-        seen.events += control.events()
-        seen.elapsed_s = time.monotonic() - start
-        seen.serial = text()
+                if spinner.stdin is not None and not spinner.stdin.closed:
+                    try:
+                        said, _ = spinner.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        spinner.kill()
+                        said, _ = spinner.communicate(timeout=5)
+                else:
+                    said = spinner.stdout.read() if spinner.stdout is not None else b""
+                    if spinner.stdout is not None:
+                        spinner.stdout.close()
+                    try:
+                        spinner.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        spinner.kill()
+                        spinner.wait(timeout=5)
+                try:
+                    val = float(said) if said.strip() else None
+                    seen.reference = val if (val is not None and math.isfinite(val)) else None
+                except ValueError:
+                    seen.reference = None
     return seen
 
 
@@ -399,20 +478,29 @@ def judge(case: Case, arch: str, attempt: str, seen: Seen) -> tuple[str | None, 
         return "idle_lines", facts
     idle = idles[0]
     asked_s = case.idle_ms / 1000
-    facts.update(idle_method=idle["method"], halts=int(idle["halts"]), ignored=int(idle["ignored"]),
-                 guest_idle_s=int(idle["idle_us"]) / 1e6, wall_idle_s=seen.rested_s)
+    try:
+        halts = int(idle["halts"])
+        ignored = int(idle["ignored"])
+        idle_us = int(idle["idle_us"])
+    except ValueError:
+        return "idle_lines", facts
+    if halts < 0 or ignored < 0 or idle_us < 0:
+        return "idle_lines", facts
+    facts.update(idle_method=idle["method"], halts=halts, ignored=ignored,
+                 guest_idle_s=idle_us / 1e6, wall_idle_s=seen.rested_s)
     if len(seen.rest) >= 2:
         (t0, used0), (t1, used1) = seen.rest[0], seen.rest[-1]
-        facts.update(window_s=round(t1 - t0, 3), host_cpu_ms=round((used1 - used0) * 1000),
-                     idle_share=round((used1 - used0) / (t1 - t0), 4), reference_share=seen.reference)
+        if t1 > t0 and used1 >= used0:
+            facts.update(window_s=round(t1 - t0, 3), host_cpu_ms=round((used1 - used0) * 1000),
+                         idle_share=round((used1 - used0) / (t1 - t0), 4), reference_share=seen.reference)
     # From the outside first: the guest's own numbers come last.
     if seen.rested_s is None:
         return "rest_not_seen", facts
     if seen.rested_s < asked_s - WALL_SLACK_S:
         return "woke_early", facts
-    if facts.get("window_s", 0) < asked_s / 2:
+    if facts.get("window_s", 0) < asked_s / 2 or "idle_share" not in facts:
         return "too_few_samples", facts
-    if seen.reference is None or seen.reference < MIN_REFERENCE_SHARE:
+    if seen.reference is None or not math.isfinite(seen.reference) or seen.reference < MIN_REFERENCE_SHARE:
         return HOST_TOO_BUSY, facts
     if facts["idle_share"] > min(MAX_IDLE_SHARE, seen.reference * MAX_OF_REFERENCE):
         return "busy_while_idle", facts
@@ -428,7 +516,8 @@ def replay(original: Seen, attempt: str, one: Seen, one_attempt: str) -> dict[st
     boot = one.serial.partition(mark)[0].replace(one_attempt, attempt)
     other_boot = boot + mark + original.serial.partition(mark)[2]
     asked = " asked_ms=3000 ok"
-    assert original.serial.count(asked) == 1
+    if original.serial.count(asked) != 1:
+        raise ValueError(f"expected exactly one {asked!r} marker in passing smp4 serial")
     return {
         "other-boot": ("processors:1:", replace(original, serial=other_boot)),
         "other-rest": ("rest:", replace(original, serial=original.serial.replace(asked, " asked_ms=7 fail"))),
@@ -494,10 +583,35 @@ def run_case(case: Case, arch: str, guest: dict, run_id: str, work: Path, args, 
 def missing_image_is_no_pass() -> dict[str, object]:
     """Without an image this script must say that nothing ran."""
     nowhere = "/nonexistent/fos-boot.efi"
-    run = subprocess.run([sys.executable, "-IB", str(Path(__file__).resolve()), "--x86-efi", nowhere, "--arm-efi", nowhere],
-                         capture_output=True, text=True, timeout=60, check=False)
-    said = json.loads(run.stdout) if run.stdout.strip() else {}
-    honest = (run.returncode, said.get("status"), said.get("passed")) == (2, "did_not_run", 0)
+    try:
+        run = subprocess.run(
+            [sys.executable, "-IB", str(Path(__file__).resolve()), "--x86-efi", nowhere, "--arm-efi", nowhere],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"schema": "fos.frm14.e2e.v3", "case_id": "fos-uf3v8-missing-image", "embedding": "Static",
+                "expected": "exit 2", "observed": f"exec_error:{type(exc).__name__}", "status": "fail"}
+    said: dict[str, Any] = {}
+    if run.stdout.strip():
+        try:
+            parsed = _strict_json_loads(run.stdout)
+            if isinstance(parsed, dict):
+                said = parsed
+        except (ValueError, RecursionError):
+            said = {}
+    honest = (
+        run.returncode == 2
+        and said.get("status") == "did_not_run"
+        and type(said.get("passed")) is int
+        and said["passed"] == 0
+        and type(said.get("unrun")) is int
+        and said["unrun"] > 0
+        and type(said.get("exit_code")) is int
+        and said["exit_code"] == 2
+    )
     return {"schema": "fos.frm14.e2e.v3", "case_id": "fos-uf3v8-missing-image", "embedding": "Static",
             "expected": "exit 2", "observed": f"exit {run.returncode}", "status": "pass" if honest else "fail"}
 
@@ -672,7 +786,7 @@ class Judge(unittest.TestCase):
     def test_the_config_is_read_from_the_disk_that_qemu_gets(self) -> None:
         # A kernel holds such words too.
         kernel = b"MZ" + b" attempt=".rjust(1022, b"\0") + b"attempt=decoy\n".ljust(512, b"\0")
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as folder:
             for number, config in enumerate(("attempt=a\nidle=3\n", "attempt=a\n")):
                 image = Path(folder, f"disk{number}.img")
                 drive = ["-drive", f"if=virtio,format=raw,file={image}"]
@@ -688,11 +802,33 @@ class Judge(unittest.TestCase):
                 image.write_bytes(damaged)
                 self.assertEqual(disk_config(["qemu", *drive]), "")
 
+    def test_malformed_idle_fields_zero_window_nan_ref_and_bad_qmp(self) -> None:
+        arch, case, seen = self.cases("idle-off")[0]
+        self.assertEqual(self.damaged(arch, case, seen, "halts=7", "halts=abc"), "idle_lines")
+        self.assertEqual(self.damaged(arch, case, seen, "ignored=1", "ignored=-1"), "idle_lines")
+        self.assertEqual(self.refusal(case, arch, replace(seen, rest=[(1.0, 1.0), (1.0, 1.0)])), "too_few_samples")
+        self.assertEqual(self.refusal(case, arch, replace(seen, rest=[(1.0, 2.0), (5.0, 1.0)])), "too_few_samples")
+        self.assertEqual(self.refusal(case, arch, replace(seen, reference=float("nan"))), HOST_TOO_BUSY)
+        a, b = socket.socketpair()
+        try:
+            ctrl = Control(a)
+            b.sendall(b"{not-json\n")
+            with self.assertRaises(RuntimeError):
+                ctrl.events()
+        finally:
+            a.close()
+            b.close()
+        self.assertEqual(missing_image_is_no_pass()["status"], "pass")
+
 
 def unit_suite() -> dict[str, object]:
     """The judge's own tests, in a process of their own."""
-    run = subprocess.run([sys.executable, "-IB", str(Path(__file__).resolve()), "--unit"], capture_output=True, text=True,
-                         timeout=300, check=False)
+    try:
+        run = subprocess.run([sys.executable, "-IB", str(Path(__file__).resolve()), "--unit"], capture_output=True, text=True,
+                             timeout=300, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"schema": "fos.frm14.e2e.v3", "case_id": "fos-mtrye-judge-tests", "embedding": "Static",
+                "expected": "exit 0", "observed": f"exec_error:{type(exc).__name__}", "status": "fail"}
     ran = re.search(r"^Ran ([1-9][0-9]*) tests? ", run.stderr, re.MULTILINE)
     good = run.returncode == 0 and ran is not None
     return {"schema": "fos.frm14.e2e.v3", "case_id": "fos-mtrye-judge-tests", "embedding": "Static", "expected": "exit 0",
@@ -714,6 +850,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.unit:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Judge)
         return 0 if unittest.TextTestRunner().run(suite).wasSuccessful() else 1
+    if not (math.isfinite(args.quiet) and args.quiet > 0 and math.isfinite(args.cap) and args.cap > 0):
+        parser.error("quiet and cap timeouts must be positive finite numbers")
 
     run_id = uuid.uuid4().hex[:8]
     guests, missing = {}, []
@@ -736,7 +874,7 @@ def main(argv: list[str] | None = None) -> int:
         guest.update(efi=guest["image"].read_bytes(), wire=frm01.encode_boot_info(info))
         summary[f"{arch}_efi_sha256"] = hashlib.sha256(guest["efi"]).hexdigest()
 
-    work = Path(tempfile.mkdtemp(prefix=f"frm14-{run_id}-", dir=os.environ.get("BIG_SCRATCH")))
+    work = Path(tempfile.mkdtemp(prefix=f"frm14-{run_id}-", dir=os.environ.get("BIG_SCRATCH") or None))
     records: dict[tuple[str, str], Seen] = {}
     with ThreadPoolExecutor(max(args.jobs, 1)) as pool:
         events = list(pool.map(lambda job: run_case(*job, guests[job[1]], run_id, work, args, records), cases))

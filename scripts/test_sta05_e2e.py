@@ -46,6 +46,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import unittest
 import uuid
 from typing import Any
 
@@ -176,11 +177,48 @@ G2_SCENARIOS = (
 G2_CASES = ("fos-7iv-signed-quarantine", "fos-247-immutable-handoff", "fos-3dj-oci-layers")
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _strict_json_loads(raw: str) -> Any:
+    try:
+        return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_non_finite)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+
+
+def _contains_canary(obj: Any, canary: str) -> bool:
+    if not canary:
+        return False
+    if isinstance(obj, str):
+        return canary in obj
+    if isinstance(obj, dict):
+        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_canary(item, canary) for item in obj)
+    return False
+
+
 def divergence(payload: dict, expected: dict) -> str | None:
     for key, value in expected.items():
         if key not in payload:
             return f"missing {key}"
-        if json.dumps(payload[key], sort_keys=True) != json.dumps(value, sort_keys=True):
+        try:
+            obs_s = json.dumps(payload[key], sort_keys=True, allow_nan=False)
+            exp_s = json.dumps(value, sort_keys=True, allow_nan=False)
+        except ValueError:
+            return f"mismatch at {key}"
+        if obs_s != exp_s:
             return f"mismatch at {key}"
     if payload.keys() != expected.keys():
         return "unexpected field"
@@ -225,14 +263,16 @@ def make_scratch_dir() -> Path:
     raise OSError("no private scratch directory outside the source tree")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="STA.05 depotd integrated E2E harness")
-    parser.add_argument("--bin", required=True, help="Path to compiled depotd binary")
-    parser.add_argument("--g2", action="store_true", help="Exercise G2 signed import and source cases")
-    args = parser.parse_args()
-    bin_path = Path(args.bin).resolve()
-    if not bin_path.is_file():
-        print(json.dumps({"status": "did-not-run", "reason": f"missing binary {bin_path}"}))
+def run_suite(bin_path: Path, g2: bool) -> int:
+    bin_path = bin_path.resolve()
+    bin_bytes: bytes | None = None
+    if bin_path.is_file() and os.access(bin_path, os.X_OK):
+        try:
+            bin_bytes = bin_path.read_bytes()
+        except OSError:
+            bin_bytes = None
+    if bin_bytes is None:
+        print(json.dumps({"status": "did-not-run", "reason": f"missing or non-executable binary {bin_path}"}))
         return 2
 
     run_id = f"sta05-{uuid.uuid4().hex[:10]}"
@@ -248,9 +288,9 @@ def main() -> int:
         "Hosted": {"passed": 0, "failed": 0},
     }
 
-    scenarios = G2_SCENARIOS if args.g2 else SCENARIOS
-    cases = G2_CASES if args.g2 else tuple(f"{u}-{s}" for s, u, _ in SCENARIOS)
-    attempts = (1, 2) if args.g2 else (1,)
+    scenarios = G2_SCENARIOS if g2 else SCENARIOS
+    cases = G2_CASES if g2 else tuple(f"{u}-{s}" for s, u, _ in SCENARIOS)
+    attempts = (1, 2) if g2 else (1,)
     lanes = [(a, emb) for a in attempts for emb in by_embedding]
     frozen = {f"{a}-{emb.lower()}-{case}" for a, emb in lanes for case in cases}
     for attempt, emb in lanes:
@@ -286,14 +326,14 @@ def main() -> int:
                     "unit": unit,
                     "embedding": emb,
                     "fixture": (hashlib.sha256(fixture).hexdigest() if fixture else
-                                ABC if args.g2 else hashlib.sha256(replay.encode()).hexdigest()),
+                                ABC if g2 else hashlib.sha256(replay.encode()).hexdigest()),
                     "expected": expected,
                     "observed": {},
                     "first_divergence": "canary leaked" if leaked else "subject timed out",
                     "leaked_canary": leaked,
                     "elapsed_ms": elapsed_ms,
                     "replay_cmd": ("python3 -IB scripts/test_sta05_e2e.py --bin <depotd> --g2"
-                                   if args.g2 else replay),
+                                   if g2 else replay),
                 })
                 continue
             elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -307,19 +347,23 @@ def main() -> int:
                         "unit": unit, **expected_flags}
             observed = {}
             try:
-                payload = json.loads(out)
+                payload = _strict_json_loads(out)
                 if not isinstance(payload, dict):
                     raise ValueError("expected object")
+                if _contains_canary(payload, canary):
+                    leaked = True
                 if not leaked:
                     observed = {k: payload[k] for k in expected if k in payload}
                 mismatch = divergence(payload, expected)
-                if proc.returncode != 0:
+                if leaked:
+                    detail = "canary leaked"
+                elif proc.returncode != 0:
                     detail = f"exit={proc.returncode}"
                 elif mismatch:
                     detail = mismatch
                 else:
                     ok = True
-            except ValueError:
+            except (ValueError, RecursionError):
                 detail = f"invalid JSON result, exit={proc.returncode}"
 
             if ok and not leaked:
@@ -335,20 +379,20 @@ def main() -> int:
                 "unit": unit,
                 "embedding": emb,
                 "fixture": (hashlib.sha256(fixture).hexdigest() if fixture else
-                            ABC if args.g2 else hashlib.sha256(replay.encode()).hexdigest()),
+                            ABC if g2 else hashlib.sha256(replay.encode()).hexdigest()),
                 "expected": expected,
                 "observed": observed,
                 "first_divergence": "canary leaked" if leaked else (None if ok else detail),
                 "leaked_canary": leaked,
                 "elapsed_ms": elapsed_ms,
                 "replay_cmd": ("python3 -IB scripts/test_sta05_e2e.py --bin <depotd> --g2"
-                               if args.g2 else replay),
+                               if g2 else replay),
             })
 
     missing, unexpected, duplicates = gaps(frozen, [e["case"] for e in events])
     passed = sum(1 for e in events if e["first_divergence"] is None and not e["leaked_canary"])
     failed = len(events) - passed
-    detected = controls() if args.g2 else True
+    detected = controls() if g2 else True
     ok_all = (
         failed == 0
         and detected
@@ -362,10 +406,10 @@ def main() -> int:
         "run": run_id,
         "embeddings": by_embedding,
         "target": "depotd",
-        "binary_sha256": hashlib.sha256(bin_path.read_bytes()).hexdigest(),
+        "binary_sha256": hashlib.sha256(bin_bytes).hexdigest(),
         "cases_total": len(frozen),
         "cases_unrun": len(missing),
-        "judge_controls": detected if args.g2 else None,
+        "judge_controls": detected if g2 else None,
         "cases_passed": passed,
         "cases_failed": failed,
         "missing": missing,
@@ -376,8 +420,79 @@ def main() -> int:
         ),
         "events": events,
     }
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
     return 0 if ok_all else (2 if summary["status"] == "did-not-run" else 1)
+
+
+class Sta05UnitTests(unittest.TestCase):
+    def test_controls_and_strict_divergence_types(self) -> None:
+        self.assertTrue(controls())
+        expected = {"flag": True, "count": 1, "name": "ok"}
+        self.assertIsNone(divergence(dict(expected), expected))
+        self.assertEqual(divergence({**expected, "flag": 1}, expected), "mismatch at flag")
+        self.assertEqual(divergence({**expected, "count": True}, expected), "mismatch at count")
+        self.assertEqual(divergence({**expected, "count": 1.0}, expected), "mismatch at count")
+        self.assertEqual(divergence({**expected, "extra": 0}, expected), "unexpected field")
+        self.assertEqual(divergence({"flag": True, "count": 1}, expected), "missing name")
+        self.assertEqual(divergence({**expected, "count": float("nan")}, expected), "mismatch at count")
+        with self.assertRaises(ValueError):
+            _strict_json_loads('{"status":"failed","status":"passed"}')
+        with self.assertRaises(ValueError):
+            _strict_json_loads('{"generation":Infinity}')
+
+    def test_escaped_canary_and_non_executable_binary(self) -> None:
+        self.assertEqual(layer_fixture(), layer_fixture())
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
+            base = Path(td)
+            nonexec = base / "nonexec"
+            nonexec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            nonexec.chmod(0o644)
+            proc = subprocess.run(
+                [sys.executable, "-IB", str(Path(__file__).resolve()), "--bin", str(nonexec)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2)
+
+            leaker = base / "leaker.sh"
+            leaker.write_text(
+                f'#!/bin/sh\n'
+                f'"{sys.executable}" -c \'import os; c=os.environ["FOS_STA05_CANARY"]; '
+                'esc="\\\\u{:04x}".format(ord(c[0]))+c[1:]; '
+                'print("{\\"status\\":\\"passed\\",\\"embedding\\":\\"Simulated\\",\\"scenario\\":\\"tamper-at-seal\\",\\"unit\\":\\"fos-fxx\\",\\"seal_rejected_mismatch\\":true,\\"manifest_unreachable\\":true,\\"tx\\":\\"" + esc + "\\"}")\'\n',
+                encoding="utf-8",
+            )
+            leaker.chmod(0o755)
+            proc_lk = subprocess.run(
+                [sys.executable, "-IB", str(Path(__file__).resolve()), "--bin", str(leaker)],
+                env=dict(os.environ, BIG_SCRATCH=str(base)),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc_lk.returncode, 1)
+            rep = _strict_json_loads(proc_lk.stdout)
+            self.assertEqual(rep["status"], "failed")
+            self.assertTrue(all(ev["leaked_canary"] is True for ev in rep["events"]))
+            self.assertTrue(all(ev["observed"] == {} for ev in rep["events"]))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="STA.05 depotd integrated E2E harness")
+    parser.add_argument("--bin", help="Path to compiled depotd binary")
+    parser.add_argument("--g2", action="store_true", help="Exercise G2 signed import and source cases")
+    parser.add_argument("--unit", action="store_true", help="Run offline unit tests for the STA.05 verifier")
+    args = parser.parse_args(argv)
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Sta05UnitTests)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
+    if not args.bin:
+        parser.error("--bin is required unless --unit is specified")
+    return run_suite(Path(args.bin), args.g2)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 import uuid
 from pathlib import Path
 from typing import Any
@@ -34,19 +35,69 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 FRM11_MANIFEST = ROOT / "crates" / "lab" / "fos-frm11" / "Cargo.toml"
 
+_MIRI_OK_RE = re.compile(r"^test result: ok\. [1-9]\d* passed; 0 failed; 0 ignored;", re.MULTILINE)
+_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _strict_json_loads(raw: str) -> Any:
+    try:
+        return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_non_finite)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+
+
+def _contains_canary(obj: Any, canary: str) -> bool:
+    if not canary:
+        return False
+    if isinstance(obj, str):
+        return canary in obj
+    if isinstance(obj, dict):
+        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_canary(item, canary) for item in obj)
+    return False
+
+
+def _is_pos_int(val: object) -> bool:
+    return type(val) is int and val > 0
+
+
+def _decode_stream(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
 def current_git_head() -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
     return proc.stdout.strip() if proc.returncode == 0 else "unknown"
 
 
@@ -78,23 +129,36 @@ def make_scratch_dir() -> Path:
 
 def run_cli(
     bin_path: Path, args: list[str], canary: str
-) -> tuple[int, str, str, dict[str, Any] | None]:
+) -> tuple[int | None, str, str, dict[str, Any] | None, bool]:
     env = os.environ.copy()
     env["FOS_FRM11_CANARY_TOKEN"] = canary
-    proc = subprocess.run(
-        [str(bin_path), *args],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            [str(bin_path), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        out_s = _decode_stream(exc.stdout)
+        err_s = _decode_stream(exc.stderr)
+        leaked = (canary in out_s) or (canary in err_s)
+        return None, "", "subject timed out", None, leaked
+    except OSError as exc:
+        return None, "", f"exec_error:{type(exc).__name__}", None, False
+    leaked = (canary in proc.stdout) or (canary in proc.stderr)
     parsed: dict[str, Any] | None = None
     try:
-        parsed = json.loads(proc.stdout)
-    except json.JSONDecodeError:
+        raw = _strict_json_loads(proc.stdout)
+        if isinstance(raw, dict):
+            parsed = raw
+            if _contains_canary(parsed, canary):
+                leaked = True
+    except (ValueError, RecursionError):
         parsed = None
-    return proc.returncode, proc.stdout, proc.stderr, parsed
+    return proc.returncode, proc.stdout, proc.stderr, parsed, leaked
 
 
 def run_miri_cmd(
@@ -132,8 +196,14 @@ def run_miri_cmd(
             check=False,
             timeout=MIRI_TIMEOUT_S,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        out_s = _decode_stream(exc.stdout)
+        err_s = _decode_stream(exc.stderr)
+        if canary and (canary in out_s or canary in err_s):
+            return None, canary, "timeout with canary leak"
         return None, "", f"did not finish within {MIRI_TIMEOUT_S}s"
+    except OSError as exc:
+        return None, "", f"exec_error:{type(exc).__name__}"
     return proc.returncode, proc.stdout, proc.stderr
 
 
@@ -214,6 +284,72 @@ def replays_weakened_violation(choices: list[int]) -> bool:
     return False
 
 
+def _resolve_kani_bundle_tools(
+    raw_kani_home: str | None, version: str | None
+) -> tuple[Path, Path, Path] | None:
+    """Resolve and validate pinned Kani bundle tools (`rustc` and `cbmc`) inside `kani_home`."""
+    if not version or not _SEMVER_RE.fullmatch(version):
+        return None
+    try:
+        kani_home = (Path(raw_kani_home) if raw_kani_home else Path.home() / ".kani").resolve()
+        bundle = (kani_home / f"kani-{version}").resolve()
+    except OSError:
+        return None
+    if not bundle.is_relative_to(kani_home):
+        return None
+    rustc_bin = (bundle / "toolchain" / "bin" / "rustc").resolve()
+    cbmc_bin = (bundle / "bin" / "cbmc").resolve()
+    for tool in (rustc_bin, cbmc_bin):
+        if not tool.is_relative_to(bundle) or not tool.is_file() or not os.access(tool, os.X_OK):
+            return None
+    return kani_home, rustc_bin, cbmc_bin
+
+
+def _validate_miri_surface_payload(p: dict[str, Any]) -> str | None:
+    row_count = p.get("row_count")
+    rows = p.get("rows")
+    if (
+        p.get("status") == "passed"
+        and p.get("publication_ok") is True
+        and type(row_count) is int
+        and row_count >= 6
+        and isinstance(rows, list)
+        and len(rows) == row_count
+        and all(
+            isinstance(row, dict) and row.get("miri_substitutes_qualify_hardware") is False
+            for row in rows
+        )
+    ):
+        return None
+    return "unexpected miri-surface report"
+
+
+def _validate_bounded_clean_payload(p: dict[str, Any]) -> str | None:
+    if (
+        p.get("status") == "passed"
+        and p.get("evidence_class") == "Simulated"
+        and p.get("weaken_guard") is False
+        and _is_pos_int(p.get("transitions_checked"))
+        and _is_pos_int(p.get("pt_cases_checked"))
+        and _is_pos_int(p.get("ring_cases_checked"))
+        and p.get("counterexample") is None
+    ):
+        return None
+    return "unexpected clean bounded-check report"
+
+
+def _validate_bounded_weakened_payload(p: dict[str, Any]) -> str | None:
+    ce = p.get("counterexample")
+    if (
+        p.get("status") == "failed"
+        and p.get("weaken_guard") is True
+        and isinstance(ce, str)
+        and "Free --[Map]--> Mapped" in ce
+    ):
+        return None
+    return "weakened guard did not yield expected counterexample"
+
+
 def run_live_kani(
     kani_bin: Path,
     bin_path: Path,
@@ -228,7 +364,7 @@ def run_live_kani(
     def run(cmd: list[str], **kw: Any) -> tuple[int | None, str]:
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False,
-                                  timeout=KANI_TIMEOUT_S, **kw)
+                                  timeout=KANI_TIMEOUT_S, **kw)  # ubs:ignore — executable resolved and verified via shutil.which/os.X_OK with containment check
         except (OSError, subprocess.TimeoutExpired) as exc:
             return None, f"{type(exc).__name__}: {exc}"
         return proc.returncode, proc.stdout + "\n" + proc.stderr
@@ -236,12 +372,17 @@ def run_live_kani(
     # 1. Observe the tool actually installed: Kani, its rustc driver and its CBMC.
     rc, out = run([str(kani_bin), "--version"])
     version = first_match(r"(\d+\.\d+\.\d+)", out) if rc == 0 else None
-    kani_home = Path(os.environ.get("KANI_HOME") or Path.home() / ".kani")
-    bundle = kani_home / f"kani-{version}"
-    rustc_rc, rustc_out = run([str(bundle / "toolchain" / "bin" / "rustc"), "--version"])
-    cbmc_rc, cbmc_out = run([str(bundle / "bin" / "cbmc"), "--version"])
-    rustc = rustc_out.strip().splitlines()[0] if rustc_rc == 0 and rustc_out.strip() else None
-    cbmc = first_match(r"\((cbmc-[\d.]+)\)", cbmc_out) if cbmc_rc == 0 else None
+    raw_home = os.environ.get("KANI_HOME")
+    resolved = _resolve_kani_bundle_tools(raw_home, version)
+    kani_home = resolved[0] if resolved else Path(raw_home or Path.home() / ".kani")
+    rustc: str | None = None
+    cbmc: str | None = None
+    if resolved is not None:
+        _, rustc_bin, cbmc_bin = resolved
+        rustc_rc, rustc_out = run([str(rustc_bin), "--version"])
+        cbmc_rc, cbmc_out = run([str(cbmc_bin), "--version"])
+        rustc = rustc_out.strip().splitlines()[0] if rustc_rc == 0 and rustc_out.strip() else None
+        cbmc = first_match(r"\((cbmc-[\d.]+)\)", cbmc_out) if cbmc_rc == 0 else None
     if not (version and rustc and cbmc):
         events.append({"run": run_id, "step": 100, "case": "fos-tdm-live-kani-tool-probe",
                        "tree": tree, "expected": {"tool": "pinned Kani bundle"},
@@ -280,14 +421,14 @@ def run_live_kani(
         covered = re.search(r"\*\* (\d+) of (\d+) cover properties satisfied", out)
         choices: list[int] = []
         if rc is None:
-            divergence = f"did-not-run: {out[:200]}"
+            divergence = "did-not-run: kani execution unavailable or timed out"
             if status == "passed":
                 status = "did-not-run"
         elif expectation == "verified":
             # A case that `cover` names and no input reaches makes the proof empty there.
             divergence = None if (rc == 0 and verdict == "SUCCESSFUL" and failed_n == "0"
                                   and checks_n and int(checks_n) > 0
-                                  and (crate == FRM11 or covered and covered[1] == covered[2])) else (
+                                  and (crate == FRM11 or (covered and int(covered[2]) > 0 and covered[1] == covered[2]))) else (
                 f"expected a non-vacuous proof, observed rc={rc} verdict={verdict} "
                 f"failed={failed_n} checks={checks_n} covered={covered and covered[0]}")
             if divergence is None:
@@ -308,6 +449,8 @@ def run_live_kani(
                 f"expected a safety counterexample, observed rc={rc} verdict={verdict} "
                 f"choices={choices}")
         leaked = canary in out
+        if leaked:
+            divergence = "canary leaked"
         events.append({
             "run": run_id, "step": step, "case": f"fos-tdm-live-kani-{harness}", "tree": tree,
             "fixture": sha256_bytes(f"{harness}|unwind={bound}".encode())[:16],
@@ -328,14 +471,18 @@ def run_live_kani(
         pin_args = ["kani-pin-check", "--observed-kani", version, "--observed-rustc", rustc,
                     "--observed-cbmc", cbmc, "--checks", str(total_checks),
                     "--unwind", str(min(b for _, _, b, _ in KANI_HARNESSES))]
-        rc, stdout, stderr, payload = run_cli(bin_path, pin_args, canary)
+        rc, stdout, stderr, payload, pin_leaked = run_cli(bin_path, pin_args, canary)
         code = payload.get("code") if isinstance(payload, dict) else None
-        divergence = None if (rc == 0 and code == "OK") else f"pin check rc={rc} code={code}"
-        pin_leaked = canary in stdout + stderr
+        pstatus = payload.get("status") if isinstance(payload, dict) else None
+        divergence = (
+            "canary leaked"
+            if pin_leaked
+            else (None if (rc == 0 and code == "OK" and pstatus == "passed") else f"pin check rc={rc} code={code}")
+        )
         events.append({
             "run": run_id, "step": 101 + len(KANI_HARNESSES), "case": "fos-tdm-live-kani-pin", "tree": tree,
             "expected": {"code": "OK"},
-            "observed": {"exit": rc, "code": code, "kani": version, "rustc": rustc,
+            "observed": {"exit": rc, "code": None if pin_leaked else code, "kani": version, "rustc": rustc,
                          "cbmc": cbmc, "checks": total_checks},
             "first_divergence": divergence, "leaked_canary": pin_leaked,
             "elapsed_ms": 0, "replay_cmd": " ".join([str(bin_path), *pin_args]),
@@ -352,12 +499,12 @@ def run_suite(
     skip_live_miri: bool,
     lane: str = "full",
 ) -> int:
-    if not bin_path.is_file():
+    if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
         print(
             json.dumps(
                 {
                     "status": "did-not-run",
-                    "reason": f"Missing fos-frm11 binary at {bin_path}",
+                    "reason": f"Missing or non-executable fos-frm11 binary at {bin_path}",
                 },
                 indent=2,
             )
@@ -380,16 +527,23 @@ def run_suite(
         validator: Any,
     ) -> dict[str, Any] | None:
         t0 = time.monotonic()
-        rc, stdout, stderr, payload = run_cli(bin_path, args, canary)
+        rc, stdout, stderr, payload, leaked = run_cli(bin_path, args, canary)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = (canary in stdout) or (canary in stderr)
         divergence: str | None = None
-        if rc != expected_exit:
-            divergence = f"exit expected {expected_exit}, observed {rc} (stdout={stdout[:200]!r})"
+        if leaked:
+            divergence = "canary leaked"
+        elif rc is None:
+            divergence = stderr or "subject unavailable or timed out"
+        elif rc != expected_exit:
+            divergence = f"exit expected {expected_exit}, observed {rc}"
         elif payload is None:
-            divergence = f"non-JSON stdout: {stdout[:200]!r}"
+            divergence = "non-JSON or invalid stdout"
         else:
             divergence = validator(payload)
+
+        obs_status = None
+        if not leaked and isinstance(payload, dict) and payload.get("status") in ("passed", "failed", "unavailable"):
+            obs_status = payload.get("status")
 
         events.append(
             {
@@ -401,7 +555,7 @@ def run_suite(
                 "expected": {"exit": expected_exit},
                 "observed": {
                     "exit": rc,
-                    "status": payload.get("status") if isinstance(payload, dict) else None,
+                    "status": obs_status,
                 },
                 "first_divergence": divergence,
                 "leaked_canary": leaked,
@@ -420,19 +574,7 @@ def run_suite(
         ["miri-surface"],
         b"miri-surface",
         0,
-        lambda p: (
-            None
-            if (
-                p.get("status") == "passed"
-                and p.get("publication_ok") is True
-                and int(p.get("row_count", 0)) >= 6
-                and all(
-                    row.get("miri_substitutes_qualify_hardware") is False
-                    for row in p.get("rows", [])
-                )
-            )
-            else f"unexpected miri-surface report: {p}"
-        ),
+        _validate_miri_surface_payload,
     )
 
     # 2. fos-tdm: Bounded exhaustive check passes clean on good frame-metadata/page-table/ring models.
@@ -442,18 +584,7 @@ def run_suite(
         ["bounded-check", "--depth", "5"],
         b"bounded-clean",
         0,
-        lambda p: (
-            None
-            if (
-                p.get("status") == "passed"
-                and p.get("evidence_class") == "Simulated"
-                and int(p.get("transitions_checked", 0)) > 0
-                and int(p.get("pt_cases_checked", 0)) > 0
-                and int(p.get("ring_cases_checked", 0)) > 0
-                and p.get("counterexample") is None
-            )
-            else f"unexpected clean bounded-check: {p}"
-        ),
+        _validate_bounded_clean_payload,
     )
 
     # 3. fos-tdm negative control: weakened assertion admits Free -> Mapped; safety property produces counterexample!
@@ -463,14 +594,7 @@ def run_suite(
         ["bounded-check", "--depth", "5", "--weaken-guard"],
         b"bounded-weakened",
         1,
-        lambda p: (
-            None
-            if (
-                p.get("status") == "failed"
-                and "Free --[Map]--> Mapped" in str(p.get("counterexample", ""))
-            )
-            else f"weakened guard did not yield expected counterexample: {p}"
-        ),
+        _validate_bounded_weakened_payload,
     )
 
     # 4-6. fos-tdm Kani tool-pin discipline: valid pin passes; stale pin and vacuous 0-property proof fail!
@@ -480,7 +604,7 @@ def run_suite(
         ["kani-pin-check"],
         b"kani-pin-ok",
         0,
-        lambda p: None if p.get("code") == "OK" else f"expected OK pin: {p}",
+        lambda p: None if (p.get("status") == "passed" and p.get("code") == "OK") else "expected OK pin",
     )
     exec_cli_case(
         5,
@@ -488,7 +612,7 @@ def run_suite(
         ["kani-pin-check", "--stale-pin"],
         b"kani-pin-stale",
         1,
-        lambda p: None if p.get("code") == "StaleToolPin" else f"expected StaleToolPin: {p}",
+        lambda p: None if (p.get("status") == "failed" and p.get("code") == "StaleToolPin") else "expected StaleToolPin",
     )
     exec_cli_case(
         6,
@@ -496,7 +620,7 @@ def run_suite(
         ["kani-pin-check", "--vacuous"],
         b"kani-pin-vacuous",
         1,
-        lambda p: None if p.get("code") == "VacuousProof" else f"expected VacuousProof: {p}",
+        lambda p: None if (p.get("status") == "failed" and p.get("code") == "VacuousProof") else "expected VacuousProof",
     )
 
     # 7-9. §6.10 fos-frame-simd scalar KATs, clean accelerated route, mismatch fallback to scalar, and kill-switch.
@@ -509,13 +633,15 @@ def run_suite(
         lambda p: (
             None
             if (
-                p.get("kat_passed") is True
+                p.get("status") == "passed"
+                and p.get("isa") == "aarch64"
+                and p.get("kat_passed") is True
                 and p.get("differential_passed") is True
                 and p.get("cpu_supported_route") == "armv8-crc32"
                 and p.get("executed_route") == "armv8-crc32"
                 and p.get("fallback_evidence") is None
             )
-            else f"unexpected clean simd report: {p}"
+            else "unexpected clean simd report"
         ),
     )
     exec_cli_case(
@@ -527,13 +653,16 @@ def run_suite(
         lambda p: (
             None
             if (
-                p.get("kat_passed") is True
+                p.get("status") == "passed"
+                and p.get("isa") == "x86_64"
+                and p.get("kat_passed") is True
                 and p.get("differential_passed") is False
                 and p.get("cpu_supported_route") == "sse4.2-crc32"
                 and p.get("executed_route") == "scalar"
-                and str(p.get("fallback_evidence", "")).startswith("SimdRouteFallback:")
+                and isinstance(p.get("fallback_evidence"), str)
+                and p["fallback_evidence"].startswith("SimdRouteFallback:")
             )
-            else f"injected mismatch did not select scalar with evidence: {p}"
+            else "injected mismatch did not select scalar with evidence"
         ),
     )
     exec_cli_case(
@@ -545,11 +674,13 @@ def run_suite(
         lambda p: (
             None
             if (
-                p.get("cpu_supported_route") == "sse4.2-crc32"
+                p.get("status") == "passed"
+                and p.get("isa") == "x86_64"
+                and p.get("cpu_supported_route") == "sse4.2-crc32"
                 and p.get("executed_route") == "scalar"
                 and p.get("kill_switch_scalar") is True
             )
-            else f"kill switch did not force scalar: {p}"
+            else "kill switch did not force scalar"
         ),
     )
 
@@ -592,14 +723,16 @@ def run_suite(
             )
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             leaked = (canary in m_out) or (canary in m_err)
-            if m_rc is None:
+            if leaked:
+                div = "canary leaked"
+            elif m_rc is None:
                 miri_incomplete = True
                 div = f"miri positive seed={seed} did-not-run: {m_err}"
             else:
                 div = (
                     None
-                    if (m_rc == 0 and "test result: ok." in m_out)
-                    else f"miri positive seed={seed} failed rc={m_rc}: {m_err[:240]}"
+                    if (m_rc == 0 and _MIRI_OK_RE.search(m_out) is not None)
+                    else f"miri positive seed={seed} failed rc={m_rc}"
                 )
             events.append(
                 {
@@ -642,11 +775,13 @@ def run_suite(
         combined = ub_out + "\n" + ub_err
         leaked = canary in combined
         is_ub = ub_rc is not None and ub_rc != 0 and ("Undefined Behavior" in combined) and ("unsupported operation" not in combined)
-        if ub_rc is None:
+        if leaked:
+            div = "canary leaked"
+        elif ub_rc is None:
             miri_incomplete = True
             div = f"miri invalid-access did-not-run: {ub_err}"
         else:
-            div = None if is_ub else f"expected Miri Undefined Behavior diagnostic (not unsupported), rc={ub_rc}: {combined[:240]}"
+            div = None if is_ub else f"expected Miri Undefined Behavior diagnostic (not unsupported), rc={ub_rc}"
         events.append(
             {
                 "run": run_id,
@@ -687,11 +822,13 @@ def run_suite(
         combined = asm_out + "\n" + asm_err
         leaked = canary in combined
         is_unsup = asm_rc is not None and asm_rc != 0 and ("unsupported operation" in combined) and ("inline assembly" in combined)
-        if asm_rc is None:
+        if leaked:
+            div = "canary leaked"
+        elif asm_rc is None:
             miri_incomplete = True
             div = f"miri unsupported-asm did-not-run: {asm_err}"
         else:
-            div = None if is_unsup else f"expected Miri unsupported inline assembly diagnostic, rc={asm_rc}: {combined[:240]}"
+            div = None if is_unsup else f"expected Miri unsupported inline assembly diagnostic, rc={asm_rc}"
         events.append(
             {
                 "run": run_id,
@@ -723,10 +860,18 @@ def run_suite(
     # Live pinned Kani lane (fos-tdm). Every verdict comes from Kani's own output for this
     # run; a missing tool, bundle or timeout is did-not-run, never a pass.
     kani_bin = os.environ.get("FOS_CARGO_KANI") or shutil.which("cargo-kani")
+    kani_path: Path | None = None
+    if kani_bin:
+        try:
+            cand = Path(kani_bin).resolve()
+            if cand.is_file() and os.access(cand, os.X_OK):
+                kani_path = cand
+        except OSError:
+            kani_path = None
     live_kani_status = "did-not-run"
-    if lane in ("full", "kani") and kani_bin:
+    if lane in ("full", "kani") and kani_path is not None:
         live_kani_status = run_live_kani(
-            Path(kani_bin), bin_path, scratch, run_id, tree, canary, events, failures
+            kani_path, bin_path, scratch, run_id, tree, canary, events, failures
         )
 
     # C5 strict three-state verdict: the exit code IS the verdict (0=passed, 1=failed, 2=did-not-run).
@@ -773,7 +918,7 @@ def run_suite(
         "cases_unrun": cases_unrun,
         "live_miri_lane": live_miri_status,
         "live_kani_solver_lane": live_kani_status,
-        "kani_binary_detected": bool(kani_bin),
+        "kani_binary_detected": kani_path is not None,
         "missing_lanes": missing_lanes,
         "events_path": str(out_events),
         "failures": failures,
@@ -803,12 +948,91 @@ def main(argv: list[str] | None = None) -> int:
         help="Execution scope: full (requires live Miri+Kani, exit 2 if unrun), miri (requires live Miri), kani (requires live pinned Kani: cargo-kani on PATH or FOS_CARGO_KANI, bundle under KANI_HOME), or cli-controls (9 deterministic CLI/bounded/SIMD controls only; never certifies FRM.11)",
     )
     parser.add_argument(
+        "--unit",
+        action="store_true",
+        help="Run offline unit tests for the FRM.11 verifier",
+    )
+    parser.add_argument(
         "--skip-live-miri",
         action="store_true",
         help="Skip live cargo miri invocations (causes full/miri lanes to exit 2 did-not-run)",
     )
     args = parser.parse_args(argv)
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Frm11UnitTests)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
     return run_suite(args.bin, args.events, args.skip_live_miri, args.lane)
+
+
+class Frm11UnitTests(unittest.TestCase):
+    def test_miri_surface_rejects_empty_rows_and_non_bool_fields(self) -> None:
+        good_rows = [{"miri_substitutes_qualify_hardware": False} for _ in range(6)]
+        good = {"status": "passed", "publication_ok": True, "row_count": 6, "rows": good_rows}
+        self.assertIsNone(_validate_miri_surface_payload(good))
+        self.assertIsNotNone(_validate_miri_surface_payload({**good, "rows": []}))
+        self.assertIsNotNone(_validate_miri_surface_payload({**good, "row_count": True}))
+        self.assertIsNotNone(_validate_miri_surface_payload({**good, "row_count": "6"}))
+        self.assertIsNotNone(_validate_miri_surface_payload({**good, "publication_ok": "true"}))
+        bad_rows = [*good_rows[:-1], {"miri_substitutes_qualify_hardware": True}]
+        self.assertIsNotNone(_validate_miri_surface_payload({**good, "rows": bad_rows}))
+
+    def test_bounded_validators_reject_bool_as_int_and_non_string_ce(self) -> None:
+        good = {
+            "status": "passed",
+            "evidence_class": "Simulated",
+            "weaken_guard": False,
+            "transitions_checked": 10,
+            "pt_cases_checked": 4,
+            "ring_cases_checked": 8,
+            "counterexample": None,
+        }
+        self.assertIsNone(_validate_bounded_clean_payload(good))
+        self.assertIsNotNone(_validate_bounded_clean_payload({**good, "transitions_checked": True}))
+        self.assertIsNotNone(_validate_bounded_clean_payload({**good, "pt_cases_checked": "4"}))
+        self.assertIsNotNone(_validate_bounded_clean_payload({**good, "weaken_guard": True}))
+        weak = {
+            "status": "failed",
+            "weaken_guard": True,
+            "counterexample": "step 1: Free --[Map]--> Mapped",
+        }
+        self.assertIsNone(_validate_bounded_weakened_payload(weak))
+        self.assertIsNotNone(_validate_bounded_weakened_payload({**weak, "counterexample": True}))
+        self.assertIsNotNone(_validate_bounded_weakened_payload({**weak, "weaken_guard": False}))
+
+    def test_strict_json_canary_miri_zero_tests_and_kani_bundle_containment(self) -> None:
+        with self.assertRaises(ValueError):
+            _strict_json_loads('{"status":"failed","status":"passed"}')
+        with self.assertRaises(ValueError):
+            _strict_json_loads('{"x":NaN}')
+        self.assertTrue(_contains_canary({"a": ["xCANARYy"]}, "CANARY"))
+        self.assertIsNone(_MIRI_OK_RE.search("test result: ok. 0 passed; 0 failed; 0 ignored;"))
+        self.assertIsNotNone(_MIRI_OK_RE.search("test result: ok. 3 passed; 0 failed; 0 ignored;"))
+        self.assertIsNone(_resolve_kani_bundle_tools("/tmp", "../escape"))
+        self.assertIsNone(_resolve_kani_bundle_tools("/tmp", None))
+        self.assertTrue(replays_weakened_violation([1]))
+        self.assertFalse(replays_weakened_violation([]))
+
+    def test_non_executable_bin_exits_2_and_escaped_canary_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
+            base = Path(td)
+            nonexec = base / "nonexec"
+            nonexec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            nonexec.chmod(0o644)
+            rc = run_suite(nonexec, base / "ev.jsonl", skip_live_miri=True, lane="cli-controls")
+            self.assertEqual(rc, 2)
+
+            leaker = base / "leaker.sh"
+            leaker.write_text(
+                f'#!/bin/sh\n'
+                f'"{sys.executable}" -c \'import os; c=os.environ["FOS_FRM11_CANARY_TOKEN"]; '
+                'esc="\\\\u{:04x}".format(ord(c[0]))+c[1:]; '
+                'print("{\\"status\\":\\"passed\\",\\"msg\\":\\"" + esc + "\\"}")\'\n',
+                encoding="utf-8",
+            )
+            leaker.chmod(0o755)
+            _, _, _, _, leaked = run_cli(leaker, ["miri-surface"], "CANARY_FRM11_ESC")
+            self.assertTrue(leaked)
 
 
 if __name__ == "__main__":

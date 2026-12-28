@@ -26,7 +26,9 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
+import unittest
 import uuid
 from typing import Any
 
@@ -43,23 +45,57 @@ FROZEN_CASES: tuple[tuple[str, str], ...] = (
 )
 
 
-def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
+def _decode_stream(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _contains_canary(obj: Any, canary: str) -> bool:
+    if not canary:
+        return False
+    if isinstance(obj, str):
+        return canary in obj
+    if isinstance(obj, dict):
+        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_canary(item, canary) for item in obj)
+    return False
+
+
+def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int | None, str, str, int, bool, str | None]:
     env = os.environ.copy()
     env["FOS_STA03_CANARY"] = canary
     t0 = time.monotonic()
-    proc = subprocess.run(
-        [str(bin_path), "sta03", case_id],
-        cwd=str(ROOT),
-        capture_output=True,
-        env=env,
-        check=False,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            [str(bin_path), "sta03", case_id],
+            cwd=str(ROOT),
+            capture_output=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        out = _decode_stream(exc.stdout)
+        err = _decode_stream(exc.stderr)
+        leaked = canary in out or canary in err
+        return None, "", "", elapsed_ms, leaked, "subject timed out"
+    except OSError as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return None, "", "", elapsed_ms, False, f"exec_error:{type(exc).__name__}"
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     out = proc.stdout.decode("utf-8", errors="replace")
     err = proc.stderr.decode("utf-8", errors="replace")
     leaked = canary in out or canary in err
-    return proc.returncode, out, err, elapsed_ms, leaked
+    return proc.returncode, out, err, elapsed_ms, leaked, None
 
 
 def _eq_int(v: object, expected: int) -> bool:
@@ -71,6 +107,13 @@ def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     if len(result) != len(pairs):
         raise ValueError("duplicate field")
     return result
+
+
+def _strict_json_loads(raw: str) -> Any:
+    try:
+        return json.loads(raw, object_pairs_hook=unique, parse_constant=_reject_non_finite)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
 
 
 def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
@@ -156,13 +199,10 @@ def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
     return None
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="STA.03 G1 Atlas projector, transactor, and visibility E2E harness")
-    parser.add_argument("--bin", required=True, help="Path to compiled fos-nucleus-region binary")
-    args = parser.parse_args()
-    bin_path = Path(args.bin).resolve()
-    if not bin_path.is_file():
-        print(json.dumps({"status": "did-not-run", "reason": f"missing binary {bin_path}"}))
+def run_suite(bin_path: Path) -> int:
+    bin_path = bin_path.resolve()
+    if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
+        print(json.dumps({"status": "did-not-run", "reason": f"missing or non-executable binary {bin_path}"}))
         return 2
 
     run_id = f"sta03-{uuid.uuid4().hex[:10]}"
@@ -170,33 +210,41 @@ def main() -> int:
     events: list[dict[str, Any]] = []
 
     for case_id, unit in FROZEN_CASES:
-        rc1, out1, err1, ms1, lk1 = invoke(bin_path, case_id, canary)
-        rc2, out2, err2, ms2, lk2 = invoke(bin_path, case_id, canary)
+        rc1, out1, err1, ms1, lk1, ex1 = invoke(bin_path, case_id, canary)
+        rc2, out2, err2, ms2, lk2, ex2 = invoke(bin_path, case_id, canary)
         leaked = lk1 or lk2
         replay = f"fos-nucleus-region sta03 {case_id}"
         ok = False
         detail = "ok"
-        try:
-            p1 = json.loads(out1, object_pairs_hook=unique)
-            p2 = json.loads(out2, object_pairs_hook=unique)
-            if rc1 != 0 or rc2 != 0:
-                detail = f"exit codes rc1={rc1} rc2={rc2}"
-            elif err1 or err2:
-                detail = "unexpected stderr"
-            elif not isinstance(p1, dict) or not isinstance(p2, dict):
-                detail = "expected JSON object payload"
-            elif out1 != out2:
-                detail = "non-deterministic replay"
-            elif p1.get("status") != "passed" or p1.get("unit") != unit or p1.get("case") != case_id:
-                detail = "foreign or failed STA.03 case"
-            else:
-                inv_err = check_unit_invariants(unit, p1)
-                if inv_err is not None:
-                    detail = inv_err
+        if leaked:
+            detail = "canary leaked"
+        elif ex1 or ex2:
+            detail = ex1 or ex2 or "invocation failed"
+        else:
+            try:
+                p1 = _strict_json_loads(out1)
+                p2 = _strict_json_loads(out2)
+                if _contains_canary(p1, canary) or _contains_canary(p2, canary):
+                    leaked = True
+                    detail = "canary leaked"
+                elif rc1 != 0 or rc2 != 0:
+                    detail = f"exit codes rc1={rc1} rc2={rc2}"
+                elif err1 or err2:
+                    detail = "unexpected stderr"
+                elif not isinstance(p1, dict) or not isinstance(p2, dict):
+                    detail = "expected JSON object payload"
+                elif out1 != out2 or json.dumps(p1, sort_keys=True, allow_nan=False) != json.dumps(p2, sort_keys=True, allow_nan=False):
+                    detail = "non-deterministic replay"
+                elif p1.get("status") != "passed" or p1.get("unit") != unit or p1.get("case") != case_id:
+                    detail = "foreign or failed STA.03 case"
                 else:
-                    ok = True
-        except (ValueError, RecursionError):
-            detail = "invalid or duplicate STA.03 fields"
+                    inv_err = check_unit_invariants(unit, p1)
+                    if inv_err is not None:
+                        detail = inv_err
+                    else:
+                        ok = True
+            except (ValueError, RecursionError):
+                detail = "invalid or duplicate STA.03 fields"
 
         events.append({
             "run": run_id,
@@ -239,8 +287,74 @@ def main() -> int:
         "status": "passed" if ok_all else "failed",
         "events": events,
     }
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
     return 0 if ok_all else 1
+
+
+class Sta03UnitTests(unittest.TestCase):
+    def test_strict_json_bool_as_int_and_unit_invariants(self) -> None:
+        with self.assertRaises(ValueError):
+            _strict_json_loads('{"status":"failed","status":"passed"}')
+        with self.assertRaises(ValueError):
+            _strict_json_loads('{"cut":NaN}')
+        self.assertFalse(_eq_int(True, 1))
+        self.assertFalse(_eq_int(False, 0))
+        self.assertFalse(_eq_int(1.0, 1))
+        good_ho0r = {"scoped_join_count": 1, "mutant_leaked_count": 2, "visible": 1}
+        self.assertIsNone(check_unit_invariants("fos-ho0r", good_ho0r))
+        self.assertIsNotNone(check_unit_invariants("fos-ho0r", {**good_ho0r, "scoped_join_count": True}))
+        self.assertIsNotNone(check_unit_invariants("fos-unknown", {}))
+
+    def test_escaped_canary_and_non_executable_binary_controls(self) -> None:
+        self.assertTrue(_contains_canary({"extra": ["prefixCANARY_STA03_123"]}, "CANARY_STA03_123"))
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
+            base = Path(td)
+            nonexec = base / "nonexec"
+            nonexec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            nonexec.chmod(0o644)
+            proc = subprocess.run(
+                [sys.executable, "-IB", str(Path(__file__).resolve()), "--bin", str(nonexec)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2)
+
+            leaker = base / "leaker.sh"
+            leaker.write_text(
+                f'#!/bin/sh\n'
+                f'"{sys.executable}" -c \'import os; c=os.environ["FOS_STA03_CANARY"]; '
+                'esc="\\\\u{:04x}".format(ord(c[0]))+c[1:]; '
+                'print("{\\"status\\":\\"passed\\",\\"unit\\":\\"fos-ho0r\\",\\"case\\":\\"fos-ho0r-scope-precedes-join-and-aggregate-excludes-hidden-duplicate\\",\\"scoped_join_count\\":1,\\"mutant_leaked_count\\":2,\\"visible\\":1,\\"note\\":\\"" + esc + "\\"}")\'\n',
+                encoding="utf-8",
+            )
+            leaker.chmod(0o755)
+            proc_lk = subprocess.run(
+                [sys.executable, "-IB", str(Path(__file__).resolve()), "--bin", str(leaker)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc_lk.returncode, 1)
+            rep = _strict_json_loads(proc_lk.stdout)
+            self.assertEqual(rep["status"], "failed")
+            self.assertTrue(all(ev["leaked_canary"] is True for ev in rep["events"]))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="STA.03 G1 Atlas projector, transactor, and visibility E2E harness")
+    parser.add_argument("--bin", help="Path to compiled fos-nucleus-region binary")
+    parser.add_argument("--unit", action="store_true", help="Run offline unit tests for the STA.03 verifier")
+    args = parser.parse_args(argv)
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Sta03UnitTests)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
+    if not args.bin:
+        parser.error("--bin is required unless --unit is specified")
+    return run_suite(Path(args.bin))
 
 
 if __name__ == "__main__":

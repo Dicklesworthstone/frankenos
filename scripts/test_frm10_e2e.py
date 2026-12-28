@@ -42,6 +42,8 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import math
+import os
 from pathlib import Path
 import re
 import secrets
@@ -51,6 +53,7 @@ import sys
 import tempfile
 import time
 import uuid
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -153,6 +156,64 @@ U64_MAX = (1 << 64) - 1
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _strict_json_loads(raw: str) -> Any:
+    try:
+        return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_non_finite)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+
+
+def _contains_canary(obj: Any, canary: str) -> bool:
+    if not canary:
+        return False
+    if isinstance(obj, str):
+        return canary in obj
+    if isinstance(obj, dict):
+        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_canary(item, canary) for item in obj)
+    return False
+
+
+def _redact_canary(obj: Any, canary: str) -> Any:
+    if not canary:
+        return obj
+    if isinstance(obj, str):
+        return obj.replace(canary, "<REDACTED>")
+    if isinstance(obj, dict):
+        return {_redact_canary(k, canary): _redact_canary(v, canary) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact_canary(item, canary) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_redact_canary(item, canary) for item in obj)
+    return obj
+
+
+def _eq_int(val: object, expected: int) -> bool:
+    return type(val) is int and val == expected
+
+
+def _decode_stream(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
 
 
 def frozen_source_digest() -> tuple[str, list[str]]:
@@ -286,7 +347,9 @@ def reconcile_events(expected_cases: tuple[str, ...], events: list[dict[str, obj
             foreign.append(cid)
             continue
         state = ev.get("state")
-        if state == "passed":
+        if ev.get("leaked_canary") is True:
+            failed.append(cid)
+        elif state == "passed":
             passed.append(cid)
         elif state == "failed":
             failed.append(cid)
@@ -357,11 +420,12 @@ def make_event(
         "replay_cmd": replay_cmd,
         "leaked_canary": False,
     }
-    if canary in json.dumps(ev, sort_keys=True):
+    if _contains_canary(ev, canary) or canary in json.dumps(ev, sort_keys=True, allow_nan=False):
+        ev = _redact_canary(ev, canary)
         ev["leaked_canary"] = True
         ev["state"] = "failed"
         ev["reason"] = "CanaryLeakedInEvent"
-        ev["first_divergence"] = ev["first_divergence"] or "CanaryLeakedInEvent"
+        ev["first_divergence"] = "CanaryLeakedInEvent"
         ev["observed"] = {"redacted": True}
     return ev
 
@@ -612,9 +676,9 @@ def run_unit_cases(
         expected="ok",
         observed={"secret": canary},
         state="passed",
-        reason="ok",
+        reason=f"reason-{canary}",
         elapsed_ms=0,
-        first_divergence=None,
+        first_divergence=f"div-{canary}",
         isa="none",
         cpu_feature_mask="none",
         granule=4096,
@@ -624,14 +688,37 @@ def run_unit_cases(
         replay_cmd="none",
         canary=canary,
     )
+    rec_leaked = reconcile_events(
+        frozen,
+        [
+            {"case": "x", "state": "passed", "leaked_canary": True},
+            {"case": "y", "state": "passed"},
+            {"case": "z", "state": "passed"},
+        ],
+    )
+    dup_json_rejected = False
+    try:
+        _strict_json_loads('{"status":"passed","status":"failed"}')
+    except ValueError:
+        dup_json_rejected = True
+    nan_json_rejected = False
+    try:
+        _strict_json_loads('{"x":NaN}')
+    except ValueError:
+        nan_json_rejected = True
     checks5 = {
         "clean_ok": rec_clean["passed"] == 3 and rec_clean["unrun"] == 0 and not rec_clean["duplicates"] and not rec_clean["foreign"],
         "missing_caught": rec_miss["unrun"] == 2 and rec_miss["missing_cases"] == ["y", "z"],
         "duplicate_caught": rec_dup["duplicates"] == ["x"],
         "foreign_caught": rec_foreign["foreign"] == ["rogue"],
+        "leaked_canary_counted_failed": rec_leaked["passed"] == 2 and rec_leaked["failed"] == 1,
+        "dup_json_rejected": dup_json_rejected,
+        "nan_json_rejected": nan_json_rejected,
+        "bool_and_float_not_int": (not _eq_int(False, 0)) and (not _eq_int(0.0, 0)),
         "canary_redacted_and_failed": (
             leaked_probe["leaked_canary"] is True
             and leaked_probe["state"] == "failed"
+            and not _contains_canary(leaked_probe, canary)
             and canary not in json.dumps(leaked_probe)
         ),
     }
@@ -667,31 +754,47 @@ def run_unit_cases(
     # 6. fos-qjph missing EFI strict Doctrine C5 did-not-run (exit 2) control
     step += 1
     t0 = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="frm10-noefi-") as noefi_td:
-        proc = subprocess.run(
-            [
-                sys.executable,
-                "-IB",
-                str(Path(__file__).resolve()),
-                "--x86-efi",
-                str(Path(noefi_td) / "missing-x86.efi"),
-                "--arm-efi",
-                str(Path(noefi_td) / "missing-arm.efi"),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    try:
-        parsed_noefi = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        parsed_noefi = {}
+    noefi_rc: int | None = None
+    noefi_leaked = False
+    parsed_noefi: dict[str, Any] = {}
+    with tempfile.TemporaryDirectory(prefix="frm10-noefi-", dir=str(safe_scratch_base())) as noefi_td:
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-IB",
+                    str(Path(__file__).resolve()),
+                    "--x86-efi",
+                    str(Path(noefi_td) / "missing-x86.efi"),
+                    "--arm-efi",
+                    str(Path(noefi_td) / "missing-arm.efi"),
+                ],
+                env=dict(os.environ, FOS_FRM10_CANARY=canary),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            noefi_rc = proc.returncode
+            noefi_leaked = (canary in proc.stdout) or (canary in proc.stderr)
+            try:
+                raw_parsed = _strict_json_loads(proc.stdout)
+                if isinstance(raw_parsed, dict):
+                    parsed_noefi = raw_parsed
+                    if _contains_canary(parsed_noefi, canary):
+                        noefi_leaked = True
+            except (ValueError, RecursionError):
+                parsed_noefi = {}
+        except subprocess.TimeoutExpired as exc:
+            noefi_leaked = (canary in _decode_stream(exc.stdout)) or (canary in _decode_stream(exc.stderr))
+        except OSError:
+            parsed_noefi = {}
     ok6 = (
-        proc.returncode == 2
+        not noefi_leaked
+        and noefi_rc == 2
         and parsed_noefi.get("status") == "did-not-run"
-        and parsed_noefi.get("cases_passed") == 0
-        and parsed_noefi.get("cases_unrun") == len(ALL_CASES)
+        and _eq_int(parsed_noefi.get("cases_passed"), 0)
+        and _eq_int(parsed_noefi.get("cases_unrun"), len(ALL_CASES))
         and parsed_noefi.get("qualifies_frm10_qemu_pci_and_msix") is False
     )
     events.append(
@@ -705,16 +808,20 @@ def run_unit_cases(
             embedding="Static",
             fixture=source_digest,
             expected={"exit_code": 2, "status": "did-not-run", "cases_passed": 0, "cases_unrun": len(ALL_CASES)},
-            observed={
-                "exit_code": proc.returncode,
-                "status": parsed_noefi.get("status"),
-                "cases_passed": parsed_noefi.get("cases_passed"),
-                "cases_unrun": parsed_noefi.get("cases_unrun"),
-            },
+            observed=(
+                {"redacted": True}
+                if noefi_leaked
+                else {
+                    "exit_code": noefi_rc,
+                    "status": parsed_noefi.get("status"),
+                    "cases_passed": parsed_noefi.get("cases_passed"),
+                    "cases_unrun": parsed_noefi.get("cases_unrun"),
+                }
+            ),
             state="passed" if ok6 else "failed",
-            reason="ok" if ok6 else "MissingEfiDidNotReturnExit2",
+            reason="CanaryLeakedInEvent" if noefi_leaked else ("ok" if ok6 else "MissingEfiDidNotReturnExit2"),
             elapsed_ms=round((time.monotonic() - t0) * 1000),
-            first_divergence=None if ok6 else f"exit={proc.returncode}",
+            first_divergence=None if ok6 else ("CanaryLeakedInEvent" if noefi_leaked else f"exit={noefi_rc}"),
             isa="x86_64+aarch64",
             cpu_feature_mask="three_state_gate",
             granule=4096,
@@ -725,6 +832,8 @@ def run_unit_cases(
             canary=canary,
         )
     )
+    if noefi_leaked:
+        events[-1]["leaked_canary"] = True
 
     return events
 
@@ -749,28 +858,31 @@ def run_live_boot(
     base_inv = Q35_INVENTORY if arch == "x86_64" else VIRT_INVENTORY
     cfg_bytes = f"attempt={attempt}\nprobe_boot_info=1\n".encode("utf-8")
     inv = case_inventory(base_inv, extra_args)
-    with tempfile.TemporaryDirectory(prefix=f"{case_id}-", dir=str(scratch)) as ephem_td:
-        img = build_fat16_esp_image(
-            Path(ephem_td) / f"{case_id}.img",
-            efi_bytes,
-            efi_name,
-            cfg_bytes,
-            probe_inputs(arch, wire, case_id),
-            disk_signature=secrets.randbits(32),
-        )
-        res = run_qemu_case(
-            arch,
-            machine,
-            qemu_bin,
-            firmware_path,
-            img,
-            cpu_arg,
-            extra_args,
-            attempt,
-            timeout_s=timeout_s,
-        )
-        df = disk_facts(img)
-        div = case_divergence(res, arch, attempt, "pass", required_tokens, inv, df)
+    try:
+        with tempfile.TemporaryDirectory(prefix=f"{case_id}-", dir=str(scratch)) as ephem_td:
+            img = build_fat16_esp_image(
+                Path(ephem_td) / f"{case_id}.img",
+                efi_bytes,
+                efi_name,
+                cfg_bytes,
+                probe_inputs(arch, wire, case_id),
+                disk_signature=secrets.randbits(32),
+            )
+            res = run_qemu_case(
+                arch,
+                machine,
+                qemu_bin,
+                firmware_path,
+                img,
+                cpu_arg,
+                extra_args,
+                attempt,
+                timeout_s=timeout_s,
+            )
+            df = disk_facts(img)
+            div = case_divergence(res, arch, attempt, "pass", required_tokens, inv, df)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"returncode": None, "timed_out": False, "pci_lines": [], "acpi_lines": [], "judged": {}}, f"qemu_exec_error:{type(exc).__name__}", inv, ()
     return res, div, inv, df
 
 
@@ -784,6 +896,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=30.0, help="Per-guest silence timeout in seconds")
     parser.add_argument("--events", type=Path, default=None, help="Optional explicit events.jsonl output path")
     args = parser.parse_args()
+    if not (math.isfinite(args.timeout) and args.timeout > 0):
+        parser.error("timeout must be a positive finite number")
 
     run_id = f"frm10-{uuid.uuid4().hex[:8]}"
     tree = current_git_tree()
@@ -866,8 +980,29 @@ def main() -> int:
     stack_info: dict[str, object] = {}
 
     if not args.unit:
-        x86_efi_bytes = args.x86_efi.read_bytes()
-        arm_efi_bytes = args.arm_efi.read_bytes()
+        try:
+            x86_efi_bytes = args.x86_efi.read_bytes()
+            arm_efi_bytes = args.arm_efi.read_bytes()
+        except OSError as exc:
+            print(
+                json.dumps(
+                    {
+                        "run": run_id,
+                        "tree": tree,
+                        "status": "did-not-run",
+                        "cases_total": len(active_cases),
+                        "cases_passed": 0,
+                        "cases_failed": 0,
+                        "cases_unrun": len(active_cases),
+                        "missing_prerequisites": [f"unreadable EFI image: {type(exc).__name__}"],
+                        "qualifies_frm10_qemu_pci_and_msix": False,
+                        "qualifies_arm_gicv3_its_msix": False,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 2
         x86_efi_sha = sha256_bytes(x86_efi_bytes)
         arm_efi_sha = sha256_bytes(arm_efi_bytes)
         budget = frame_evidence.STACK_BUDGET
@@ -1019,7 +1154,8 @@ def main() -> int:
             wire = x86_wire if arch == "x86_64" else arm_wire
             qbin = x86_qemu if arch == "x86_64" else arm_qemu
             fw = x86_fw if arch == "x86_64" else arm_fw
-            assert qbin is not None and fw is not None and efi_sha is not None
+            if qbin is None or fw is None or efi_sha is None:
+                raise RuntimeError(f"missing verified QEMU prerequisite for {arch}")
 
             res, div, inv, df = run_live_boot(
                 arch=arch,
@@ -1114,16 +1250,22 @@ def main() -> int:
             cap_argv: list[str] = list(cap_res.get("argv", []))  # type: ignore[arg-type]
             cap_pci: list[str] = list(cap_res.get("pci_lines", []))  # type: ignore[arg-type]
             cap_con = cap_res.get("console")
-            fn_idx = next(i for i, ln in enumerate(cap_pci) if ln.startswith("FOS_PCI:function "))
-            drop_pci = cap_pci[:fn_idx] + cap_pci[fn_idx + 1 :]
-            rogue_line = f"FOS_PCI:function arch=x86_64 attempt={cap_att} at=0000:00:1e.0 id=dead:beef class=068000 ok"
-            rogue_pci = cap_pci[: fn_idx + 1] + [rogue_line] + cap_pci[fn_idx + 1 :]
-            div_drop = inventory_divergence(
-                drop_pci, "x86_64", cap_att, cap_inv, cap_df, argv_mac(cap_argv), cap_con, argv_vectors(cap_argv)
-            )
-            div_rogue = inventory_divergence(
-                rogue_pci, "x86_64", cap_att, cap_inv, cap_df, argv_mac(cap_argv), cap_con, argv_vectors(cap_argv)
-            )
+            fn_idx = next((i for i, ln in enumerate(cap_pci) if ln.startswith("FOS_PCI:function ")), None)
+            if fn_idx is None:
+                div_drop = None
+                div_rogue = None
+                drop_pci: list[str] = []
+                rogue_pci: list[str] = []
+            else:
+                drop_pci = cap_pci[:fn_idx] + cap_pci[fn_idx + 1 :]
+                rogue_line = f"FOS_PCI:function arch=x86_64 attempt={cap_att} at=0000:00:1e.0 id=dead:beef class=068000 ok"
+                rogue_pci = cap_pci[: fn_idx + 1] + [rogue_line] + cap_pci[fn_idx + 1 :]
+                div_drop = inventory_divergence(
+                    drop_pci, "x86_64", cap_att, cap_inv, cap_df, argv_mac(cap_argv), cap_con, argv_vectors(cap_argv)
+                )
+                div_rogue = inventory_divergence(
+                    rogue_pci, "x86_64", cap_att, cap_inv, cap_df, argv_mac(cap_argv), cap_con, argv_vectors(cap_argv)
+                )
             passed_neg = div_drop is not None and div_rogue is not None
             events.append(
                 make_event(

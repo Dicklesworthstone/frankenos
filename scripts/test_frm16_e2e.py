@@ -47,6 +47,7 @@ import time
 import tomllib
 import unittest
 import uuid
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -117,6 +118,27 @@ ALL_CASES: tuple[str, ...] = (
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _strict_json_loads(raw: bytes | str) -> Any:
+    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    try:
+        return json.loads(text, object_pairs_hook=_unique_pairs, parse_constant=_reject_non_finite)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
 
 
 def loader_stack(arch: str, image: bytes) -> tuple[bool, str]:
@@ -523,8 +545,8 @@ def missing_efi_control(work_dir: Path) -> tuple[str, str]:
     except (OSError, subprocess.TimeoutExpired):
         return "did_not_run", "missing_efi_probe_unavailable"
     try:
-        result = json.loads(proc.stdout)
-    except (ValueError, UnicodeError):
+        result = _strict_json_loads(proc.stdout)
+    except (ValueError, UnicodeError, RecursionError):
         return "fail", "invalid_prerequisite_summary"
     expected = dict(status="did_not_run", expected=len(ALL_CASES), passed=0, failed=0,
                     unrun=len(ALL_CASES), exit_code=2, missing=["missing x86_64 EFI", "missing aarch64 EFI"])
@@ -571,6 +593,7 @@ def reconcile(events, run_id, tree):
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="FRM.16 component retirement & user unwind E2E verifier")
+    parser.add_argument("--unit", action="store_true", help="Run offline judge regression unit tests")
     parser.add_argument("--x86-efi", type=Path, default=DEFAULT_X86_EFI)
     parser.add_argument("--arm-efi", type=Path, default=DEFAULT_ARM_EFI)
     parser.add_argument("--test-bin", type=Path, help="Compiled fos-frame-api frm16_unwind tests")
@@ -581,6 +604,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=int, default=30)
     parser.add_argument("--keep-scratch", action="store_true", help="Retain the scratch path in the summary")
     args = parser.parse_args(argv)
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Frm16Controls)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
     if args.timeout < 1:
         parser.error("timeout must be positive")
 
@@ -598,10 +625,6 @@ def main(argv: list[str] | None = None) -> int:
     canary = f"SECRET-CANARY-{secrets.token_hex(8)}"
     events: list[dict[str, object]] = []
     step = 0
-
-    scratch_parent = safe_scratch_base()
-    work_dir = Path(tempfile.mkdtemp(prefix=f"{run_id}-", dir=scratch_parent))
-    events_path = work_dir / "events.jsonl"
 
     x86_qemu = shutil.which("qemu-system-x86_64")
     arm_qemu = shutil.which("qemu-system-aarch64")
@@ -622,6 +645,18 @@ def main(argv: list[str] | None = None) -> int:
     if not aavmf:
         missing.append("missing AAVMF firmware")
 
+    x86_efi_bytes = b""
+    arm_efi_bytes = b""
+    if not missing:
+        try:
+            x86_efi_bytes = args.x86_efi.read_bytes()
+        except OSError:
+            missing.append("missing x86_64 EFI")
+        try:
+            arm_efi_bytes = args.arm_efi.read_bytes()
+        except OSError:
+            missing.append("missing aarch64 EFI")
+
     if missing:
         summary = {
             "schema": "fos.frm16.e2e.summary.v1",
@@ -638,8 +673,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, sort_keys=True))
         return 2
 
-    x86_efi_bytes = args.x86_efi.read_bytes()
-    arm_efi_bytes = args.arm_efi.read_bytes()
+    scratch_parent = safe_scratch_base()
+    work_dir = Path(tempfile.mkdtemp(prefix=f"{run_id}-", dir=scratch_parent))
+    events_path = work_dir / "events.jsonl"
     x86_sha = sha256_bytes(x86_efi_bytes)
     arm_sha = sha256_bytes(arm_efi_bytes)
     x86_info, _, _ = frm01.staging_inputs("x86_64")
@@ -941,12 +977,27 @@ class Frm16Controls(unittest.TestCase):
         invalid = subprocess.CompletedProcess([], 2, stdout=b'{"status":"PRIVATE"}')
         with patch.object(subprocess, "run", return_value=invalid):
             self.assertEqual(missing_efi_control(ROOT), ("fail", "wrong_prerequisite_outcome"))
-        proc = subprocess.run([sys.executable, "-IB", str(Path(__file__).resolve()),
-                               "--x86-efi", "absent-PRIVATE", "--arm-efi", "absent-PRIVATE"],
-                              capture_output=True, timeout=30)
-        self.assertEqual(proc.returncode, 2)
-        self.assertNotIn(b"PRIVATE", proc.stdout + proc.stderr)
-        self.assertEqual(json.loads(proc.stdout)["unrun"], len(ALL_CASES))
+        dup_json = subprocess.CompletedProcess(
+            [],
+            2,
+            stdout=b'{"status":"failed","status":"did_not_run","expected":19,"passed":0,"failed":0,"unrun":19,"exit_code":2,"missing":["missing x86_64 EFI","missing aarch64 EFI"]}',
+        )
+        with patch.object(subprocess, "run", return_value=dup_json):
+            self.assertEqual(missing_efi_control(ROOT), ("fail", "invalid_prerequisite_summary"))
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
+            base = Path(td)
+            env = dict(os.environ, BIG_SCRATCH=str(base), TMPDIR=str(base))
+            proc = subprocess.run([sys.executable, "-IB", str(Path(__file__).resolve()),
+                                   "--x86-efi", "absent-PRIVATE", "--arm-efi", "absent-PRIVATE"],
+                                  env=env, capture_output=True, timeout=30, check=False)
+            self.assertEqual(proc.returncode, 2)
+            self.assertNotIn(b"PRIVATE", proc.stdout + proc.stderr)
+            try:
+                parsed = _strict_json_loads(proc.stdout)
+            except (ValueError, UnicodeError) as exc:
+                self.fail(f"invalid JSON from missing-EFI probe: {exc}")
+            self.assertEqual(parsed["unrun"], len(ALL_CASES))
+            self.assertEqual(list(base.iterdir()), [])
 
     def test_frozen_cases_need_unique_ordered_attempts_on_this_tree(self):
         self.assertEqual(tuple(case[0] for case in BOOT_CASES), ALL_CASES[7:13])

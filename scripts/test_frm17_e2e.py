@@ -44,6 +44,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -52,6 +53,7 @@ import tempfile
 import time
 import unittest
 import uuid
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -179,25 +181,71 @@ def current_git_tree() -> str:
     return tree if tree else "unbound"
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _strict_json_loads(raw: str) -> Any:
+    try:
+        return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_non_finite)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+
+
+def _contains_canary(obj: Any, canary: str) -> bool:
+    if not canary:
+        return False
+    if isinstance(obj, str):
+        return canary in obj
+    if isinstance(obj, dict):
+        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_canary(item, canary) for item in obj)
+    return False
+
+
+def _eq_int(val: object, expected: int) -> bool:
+    return type(val) is int and val == expected
+
+
+def _decode_stream(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+_LIBTEST_OK_RE = re.compile(r"^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;")
+
+
 def parse_stage_kv(serial: str, stage: str, arch: str, attempt: str) -> dict[str, str] | None:
     prefix = f"FOS_BOOT:{stage} "
-    for raw in serial.splitlines():
-        line = raw.strip()
-        if not line.startswith(prefix):
-            continue
-        tokens = line[len(prefix) :].split()
-        kv: dict[str, str] = {}
-        ok_tail = False
-        for tok in tokens:
-            if tok == "ok":
-                ok_tail = True
-            elif "=" in tok:
-                k, v = tok.split("=", 1)
-                kv[k] = v
-        if kv.get("arch") == arch and kv.get("attempt") == attempt:
-            kv["_ok"] = "1" if ok_tail else "0"
-            return kv
-    return None
+    matched_lines = [raw.strip() for raw in serial.splitlines() if raw.strip().startswith(prefix)]
+    if len(matched_lines) != 1:
+        return None
+    tokens = matched_lines[0][len(prefix) :].split()
+    if len(tokens) < 2 or tokens[-1] != "ok":
+        return None
+    kv: dict[str, str] = {}
+    for tok in tokens[:-1]:
+        k, sep, v = tok.partition("=")
+        if not k or not sep or not v or k in kv:
+            return None
+        kv[k] = v
+    if kv.get("arch") != arch or kv.get("attempt") != attempt:
+        return None
+    kv["_ok"] = "1"
+    return kv
 
 
 def extract_guest_seam_vector(serial: str, arch: str, attempt: str) -> tuple[bool, str, dict[str, str]]:
@@ -267,6 +315,29 @@ def compare_guest_vectors(
     return True, "ok", None
 
 
+def judge_live_boot_result(
+    res: dict[str, Any], arch: str, attempt: str
+) -> tuple[bool, str, dict[str, str]]:
+    if res.get("unreached") is True:
+        return False, "firmware_handoff_unreached", {}
+    if res.get("timed_out") is True:
+        return False, "guest_shutdown_timeout", {}
+    if res.get("returncode") != 0:
+        return False, f"qemu_exit_{res.get('returncode')}", {}
+    judged = res.get("judged")
+    if not isinstance(judged, dict) or judged.get("verdict") != "passed":
+        code = judged.get("error_code") if isinstance(judged, dict) else "missing_judged"
+        return False, f"boot_contract:{code}", {}
+    markers = res.get("marker_lines")
+    if not isinstance(markers, list) or not all(isinstance(line, str) for line in markers):
+        return False, "invalid_marker_lines", {}
+    serial = "\n".join(markers)
+    ok, reason, vec = extract_guest_seam_vector(serial, arch, attempt)
+    if not ok:
+        return False, f"rc={res.get('returncode')}: {reason}", {}
+    return True, "ok", vec
+
+
 def run_live_boot(
     arch: str,
     efi_bytes: bytes,
@@ -282,31 +353,30 @@ def run_live_boot(
     machine = "q35" if arch == "x86_64" else "virt"
     cpu_arg = X86_CPU_ARGS if arch == "x86_64" else ARM_CPU_ARGS
     cfg_bytes = f"attempt={attempt}\nprobe_boot_info=1\n".encode("utf-8")
-    with tempfile.TemporaryDirectory(prefix=f"{case_id}-", dir=str(work_dir)) as ephem_td:
-        img = frm02.build_fat16_esp_image(
-            Path(ephem_td) / f"{case_id}.img",
-            efi_bytes,
-            efi_name,
-            cfg_bytes,
-            frm02.probe_inputs(arch, wire, case_id),
-            disk_signature=secrets.randbits(32),
-        )
-        res = frm02.run_qemu_case(
-            arch,
-            machine,
-            qemu_bin,
-            fw,
-            img,
-            cpu_arg,
-            [],
-            attempt,
-            timeout_s=float(timeout),
-        )
-    serial = "\n".join(res["marker_lines"])
-    ok, reason, vec = extract_guest_seam_vector(serial, arch, attempt)
-    if not ok:
-        return False, f"rc={res['returncode']}: {reason}", {}
-    return True, "ok", vec
+    try:
+        with tempfile.TemporaryDirectory(prefix=f"{case_id}-", dir=str(work_dir)) as ephem_td:
+            img = frm02.build_fat16_esp_image(
+                Path(ephem_td) / f"{case_id}.img",
+                efi_bytes,
+                efi_name,
+                cfg_bytes,
+                frm02.probe_inputs(arch, wire, case_id),
+                disk_signature=secrets.randbits(32),
+            )
+            res = frm02.run_qemu_case(
+                arch,
+                machine,
+                qemu_bin,
+                fw,
+                img,
+                cpu_arg,
+                [],
+                attempt,
+                timeout_s=float(timeout),
+            )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"qemu_exec_error:{type(exc).__name__}", {}
+    return judge_live_boot_result(res, arch, attempt)
 
 
 def emit_event(
@@ -351,29 +421,46 @@ BOOT_TEST_NAME = "fos_bufr8_frm17_three_backend_conformance_and_seeded_divergenc
 
 
 def run_rust_unit_test(
-    bin_path: Path, test_name: str, *, timeout: int = 60
+    bin_path: Path,
+    test_name: str,
+    *,
+    timeout: int = 60,
+    canary: str | None = None,
 ) -> tuple[bool, str, int, str]:
     """Execute one exact Rust integration test binary and require a nonzero 1-passed result."""
     t0 = time.monotonic()
-    sha = sha256_bytes(bin_path.read_bytes())
+    try:
+        sha = sha256_bytes(bin_path.read_bytes())
+    except OSError as exc:
+        elapsed = int((time.monotonic() - t0) * 1000)
+        return False, f"exec_error:{type(exc).__name__}", elapsed, ""
+    env = os.environ.copy()
+    if canary:
+        env["FOS_FRM17_CANARY"] = canary
     try:
         proc = subprocess.run(
             [str(bin_path), "--exact", test_name, "--nocapture"],
             capture_output=True,
             text=True,
+            env=env,
             timeout=timeout,
             check=False,
         )
+    except subprocess.TimeoutExpired as exc:
+        elapsed = int((time.monotonic() - t0) * 1000)
+        if canary and (canary in _decode_stream(exc.stdout) or canary in _decode_stream(exc.stderr)):
+            return False, "canary_leaked", elapsed, sha
+        return False, "exec_error:TimeoutExpired", elapsed, sha
     except (OSError, subprocess.SubprocessError) as exc:
         elapsed = int((time.monotonic() - t0) * 1000)
         return False, f"exec_error:{type(exc).__name__}", elapsed, sha
     elapsed = int((time.monotonic() - t0) * 1000)
-    combined = proc.stdout + "\n" + proc.stderr
-    ok = (
-        proc.returncode == 0
-        and f"test {test_name} ... ok" in combined
-        and "test result: ok. 1 passed; 0 failed;" in combined
-    )
+    if canary and (canary in proc.stdout or canary in proc.stderr):
+        return False, "canary_leaked", elapsed, sha
+    stdout_lines = [line.strip() for line in proc.stdout.splitlines()]
+    has_test_ok = f"test {test_name} ... ok" in stdout_lines
+    has_summary_ok = any(_LIBTEST_OK_RE.match(line) for line in stdout_lines)
+    ok = proc.returncode == 0 and has_test_ok and has_summary_ok
     if ok:
         return True, f"executed {test_name} (1 passed)", elapsed, sha
     return False, f"rc={proc.returncode} missing_ok_result_for_{test_name}", elapsed, sha
@@ -423,6 +510,9 @@ def main(argv: list[str] | None = None) -> int:
         res = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if res.wasSuccessful() else 1
 
+    if args.timeout < 1:
+        parser.error("timeout must be positive")
+
     run_id = f"frm17-{uuid.uuid4().hex[:8]}"
     tree = current_git_tree()
     canary = f"SECRET-CANARY-{secrets.token_hex(8)}"
@@ -439,10 +529,10 @@ def main(argv: list[str] | None = None) -> int:
     aavmf = lab06.find_edk2_firmware("aarch64")
 
     missing: list[str] = []
-    if args.sim_test_bin is None or not args.sim_test_bin.is_file():
-        missing.append(f"missing --sim-test-bin (fos-frame-api frm05_frm17): {args.sim_test_bin}")
-    if args.boot_test_bin is None or not args.boot_test_bin.is_file():
-        missing.append(f"missing --boot-test-bin (fos-boot boot): {args.boot_test_bin}")
+    if args.sim_test_bin is None or not args.sim_test_bin.is_file() or not os.access(args.sim_test_bin, os.X_OK):
+        missing.append(f"missing or non-executable --sim-test-bin (fos-frame-api frm05_frm17): {args.sim_test_bin}")
+    if args.boot_test_bin is None or not args.boot_test_bin.is_file() or not os.access(args.boot_test_bin, os.X_OK):
+        missing.append(f"missing or non-executable --boot-test-bin (fos-boot boot): {args.boot_test_bin}")
     if not args.x86_efi.is_file():
         missing.append(f"missing x86_64 EFI: {args.x86_efi}")
     if not args.arm_efi.is_file():
@@ -456,7 +546,19 @@ def main(argv: list[str] | None = None) -> int:
     if not aavmf:
         missing.append("missing AAVMF firmware")
 
-    if missing:
+    x86_efi_bytes = b""
+    arm_efi_bytes = b""
+    if not missing:
+        try:
+            x86_efi_bytes = args.x86_efi.read_bytes()
+        except OSError:
+            missing.append(f"unreadable x86_64 EFI: {args.x86_efi}")
+        try:
+            arm_efi_bytes = args.arm_efi.read_bytes()
+        except OSError:
+            missing.append(f"unreadable aarch64 EFI: {args.arm_efi}")
+
+    if missing or args.sim_test_bin is None or args.boot_test_bin is None:
         summary = {
             "schema": "fos.frm17.e2e.summary.v1",
             "run_id": run_id,
@@ -474,9 +576,6 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(work_dir, ignore_errors=True)
         return 2
 
-    assert args.sim_test_bin is not None and args.boot_test_bin is not None
-    x86_efi_bytes = args.x86_efi.read_bytes()
-    arm_efi_bytes = args.arm_efi.read_bytes()
     x86_sha = sha256_bytes(x86_efi_bytes)
     arm_sha = sha256_bytes(arm_efi_bytes)
     x86_info, _, _ = frm01.staging_inputs("x86_64")
@@ -489,7 +588,7 @@ def main(argv: list[str] | None = None) -> int:
     # 1. Execute real compiled Simulated & 3-Backend Rust seam conformance binaries!
     step += 1
     sim_ok, sim_reason, sim_ms, sim_sha = run_rust_unit_test(
-        args.sim_test_bin, SIM_TEST_NAME, timeout=args.timeout
+        args.sim_test_bin, SIM_TEST_NAME, timeout=args.timeout, canary=canary
     )
     emit_event(
         events,
@@ -505,12 +604,16 @@ def main(argv: list[str] | None = None) -> int:
         reason=sim_reason,
         elapsed_ms=sim_ms,
         first_divergence=None if sim_ok else sim_reason,
-        extra={"test_bin_sha256": sim_sha, "test_name": SIM_TEST_NAME},
+        extra={
+            "test_bin_sha256": sim_sha,
+            "test_name": SIM_TEST_NAME,
+            "leaked_canary": sim_reason == "canary_leaked",
+        },
     )
 
     step += 1
     wire_ok, wire_reason, wire_ms, boot_sha = run_rust_unit_test(
-        args.boot_test_bin, BOOT_TEST_NAME, timeout=args.timeout
+        args.boot_test_bin, BOOT_TEST_NAME, timeout=args.timeout, canary=canary
     )
     emit_event(
         events,
@@ -526,7 +629,11 @@ def main(argv: list[str] | None = None) -> int:
         reason=wire_reason,
         elapsed_ms=wire_ms,
         first_divergence=None if wire_ok else wire_reason,
-        extra={"test_bin_sha256": boot_sha, "test_name": BOOT_TEST_NAME},
+        extra={
+            "test_bin_sha256": boot_sha,
+            "test_name": BOOT_TEST_NAME,
+            "leaked_canary": wire_reason == "canary_leaked",
+        },
     )
 
     # 2. First round: live dual-ISA QEMU boots & cross-ISA comparison
@@ -773,36 +880,66 @@ def main(argv: list[str] | None = None) -> int:
     t_noefi = time.monotonic()
     bogus_x = work_dir / "nonexistent-x86-fos-boot.efi"
     bogus_a = work_dir / "nonexistent-arm-fos-boot.efi"
-    noefi_proc = subprocess.run(
-        [
-            sys.executable,
-            "-IB",
-            str(Path(__file__).resolve()),
-            "--sim-test-bin",
-            str(args.sim_test_bin),
-            "--boot-test-bin",
-            str(args.boot_test_bin),
-            "--x86-efi",
-            str(bogus_x),
-            "--arm-efi",
-            str(bogus_a),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+    noefi_env = dict(os.environ, FOS_FRM17_CANARY=canary)
+    noefi_rc: int | None = None
+    noefi_leaked = False
+    noefi_json: dict[str, Any] = {}
+    noefi_reason = ""
     try:
-        noefi_json = json.loads(noefi_proc.stdout)
-    except json.JSONDecodeError:
-        noefi_json = {}
+        noefi_proc = subprocess.run(
+            [
+                sys.executable,
+                "-IB",
+                str(Path(__file__).resolve()),
+                "--sim-test-bin",
+                str(args.sim_test_bin),
+                "--boot-test-bin",
+                str(args.boot_test_bin),
+                "--x86-efi",
+                str(bogus_x),
+                "--arm-efi",
+                str(bogus_a),
+            ],
+            capture_output=True,
+            text=True,
+            env=noefi_env,
+            timeout=30,
+            check=False,
+        )
+        noefi_rc = noefi_proc.returncode
+        noefi_leaked = (canary in noefi_proc.stdout) or (canary in noefi_proc.stderr)
+        try:
+            parsed_noefi = _strict_json_loads(noefi_proc.stdout)
+            if isinstance(parsed_noefi, dict):
+                noefi_json = parsed_noefi
+                if _contains_canary(noefi_json, canary):
+                    noefi_leaked = True
+        except (ValueError, RecursionError):
+            noefi_json = {}
+    except subprocess.TimeoutExpired as exc:
+        noefi_leaked = (canary in _decode_stream(exc.stdout)) or (canary in _decode_stream(exc.stderr))
+        noefi_reason = "canary_leaked" if noefi_leaked else "timeout"
+    except OSError as exc:
+        noefi_reason = f"exec_error:{type(exc).__name__}"
+
     missing_ok = (
-        noefi_proc.returncode == 2
+        not noefi_leaked
+        and noefi_rc == 2
         and noefi_json.get("status") == "did_not_run"
-        and noefi_json.get("passed") == 0
-        and noefi_json.get("unrun") == len(ALL_CASES)
-        and noefi_json.get("exit_code") == 2
+        and _eq_int(noefi_json.get("passed"), 0)
+        and _eq_int(noefi_json.get("unrun"), len(ALL_CASES))
+        and _eq_int(noefi_json.get("exit_code"), 2)
     )
+    if not noefi_reason:
+        noefi_reason = (
+            "canary_leaked"
+            if noefi_leaked
+            else (
+                "subprocess with missing EFI returned exit 2 did_not_run"
+                if missing_ok
+                else f"unexpected rc={noefi_rc} status={noefi_json.get('status')}"
+            )
+        )
     emit_event(
         events,
         run_id=run_id,
@@ -812,13 +949,12 @@ def main(argv: list[str] | None = None) -> int:
         embedding="Static",
         isa="both",
         expected="did_not_run_rc_2",
-        observed=f"rc={noefi_proc.returncode},status={noefi_json.get('status')}",
+        observed="canary_leaked" if noefi_leaked else f"rc={noefi_rc},status={noefi_json.get('status')}",
         status="pass" if missing_ok else "fail",
-        reason="subprocess with missing EFI returned exit 2 did_not_run"
-        if missing_ok
-        else f"unexpected rc={noefi_proc.returncode} stdout={noefi_proc.stdout[:160]}",
+        reason=noefi_reason,
         elapsed_ms=int((time.monotonic() - t_noefi) * 1000),
-        first_divergence=None if missing_ok else f"exit={noefi_proc.returncode}",
+        first_divergence=None if missing_ok else noefi_reason,
+        extra={"leaked_canary": noefi_leaked},
     )
 
     seen = Counter(str(e["case_id"]) for e in events)
@@ -827,23 +963,37 @@ def main(argv: list[str] | None = None) -> int:
     foreign_cases = sorted(set(seen) - expected_set)
     dup_cases = sorted(cid for cid, cnt in seen.items() if cnt != 1)
 
-    passed = sum(1 for e in events if e["status"] == "pass")
-    failed = sum(1 for e in events if e["status"] != "pass")
-    if missing_cases or foreign_cases or dup_cases:
-        failed += 1
+    canary_leaked_any = False
+    for ev in events:
+        if ev.get("leaked_canary") is True or _contains_canary(ev, canary):
+            canary_leaked_any = True
+            ev["leaked_canary"] = True
+            ev["status"] = "fail"
+            ev["observed"] = "redacted_canary_leak"
+            ev["reason"] = "canary_leaked"
+            ev["first_divergence"] = "canary_leaked"
 
-    events_path.parent.mkdir(parents=True, exist_ok=True)
-    with events_path.open("w", encoding="utf-8") as fh:
-        for ev in events:
-            line = json.dumps(ev, sort_keys=True)
-            assert canary not in line, "canary leaked into event log"
-            fh.write(line + "\n")
+    passed = sum(1 for e in events if e["status"] == "pass" and e.get("leaked_canary") is not True)
+    failed = sum(1 for e in events if e["status"] != "pass" or e.get("leaked_canary") is True)
+    if missing_cases or foreign_cases or dup_cases or canary_leaked_any:
+        failed = max(failed, 1)
 
     replay_cmd = (
         f"python3 -IB scripts/test_frm17_e2e.py --sim-test-bin <frm05_frm17-bin> "
         f"--boot-test-bin <boot-bin> --x86-efi <x86-efi> --arm-efi <arm-efi> --timeout {args.timeout}"
     )
-    assert canary not in replay_cmd
+    if canary in replay_cmd:
+        failed = max(failed, 1)
+        replay_cmd = "redacted"
+
+    events_path.parent.mkdir(parents=True, exist_ok=True)
+    with events_path.open("w", encoding="utf-8") as fh:
+        for ev in events:
+            line = json.dumps(ev, sort_keys=True, allow_nan=False)
+            if canary in line:
+                failed = max(failed, 1)
+                line = json.dumps({"case_id": ev.get("case_id"), "status": "fail", "reason": "canary_leaked"}, sort_keys=True)
+            fh.write(line + "\n")
 
     overall_rc = 0 if failed == 0 and passed == len(ALL_CASES) else 1
     cleanup_work_dir(work_dir, events_path, overall_rc, keep_scratch=args.keep_scratch)
@@ -926,8 +1076,35 @@ class Frm17UnitTests(unittest.TestCase):
         self.assertFalse(ok5)
         self.assertIn("MisclassifiedUnsupported", div5 or "")
 
+        # Strict stage parsing rejects mid-line ok+fail, duplicate keys, and duplicate stage lines.
+        sample_x = self._sample_serial("x86_64", "att-x")
+        for mutated in (
+            sample_x.replace("retired=1", "retired=0 retired=1"),
+            sample_x.replace("file=1 ok", "file=1 ok fail"),
+            sample_x + sample_x.splitlines()[-1] + "\n",
+        ):
+            bad_parse, _, _ = extract_guest_seam_vector(mutated, "x86_64", "att-x")
+            self.assertFalse(bad_parse)
+
+        # Live boot judge must reject timed-out, non-zero exit, unreached, or failed boot contract.
+        good_res = {
+            "unreached": False,
+            "timed_out": False,
+            "returncode": 0,
+            "judged": {"verdict": "passed"},
+            "marker_lines": sample_x.splitlines(),
+        }
+        self.assertTrue(judge_live_boot_result(good_res, "x86_64", "att-x")[0])
+        for bad_res in (
+            {**good_res, "timed_out": True},
+            {**good_res, "returncode": 1},
+            {**good_res, "unreached": True},
+            {**good_res, "judged": {"verdict": "failed", "error_code": "BadStage"}},
+        ):
+            self.assertFalse(judge_live_boot_result(bad_res, "x86_64", "att-x")[0])
+
     def test_run_rust_unit_test_accepts_one_passed_and_rejects_zero_or_failed(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
             p = Path(td)
             ok_bin = p / "ok_test.sh"
             ok_bin.write_text(
@@ -936,18 +1113,39 @@ class Frm17UnitTests(unittest.TestCase):
                 encoding="utf-8",
             )
             ok_bin.chmod(0o755)
-            ok, _, _, sha = run_rust_unit_test(ok_bin, SIM_TEST_NAME)
+            ok, _, _, sha = run_rust_unit_test(ok_bin, SIM_TEST_NAME, canary="CANARY_FRM17_UNIT")
             self.assertTrue(ok)
             self.assertEqual(len(sha), 64)
 
             zero_bin = p / "zero_test.sh"
             zero_bin.write_text(
-                "#!/bin/sh\necho 'test result: ok. 0 passed; 0 failed; 0 ignored'\n",
+                "#!/bin/sh\necho 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured'\n",
                 encoding="utf-8",
             )
             zero_bin.chmod(0o755)
             ok0, _, _, _ = run_rust_unit_test(zero_bin, SIM_TEST_NAME)
             self.assertFalse(ok0)
+
+            ignored_bin = p / "ignored_test.sh"
+            ignored_bin.write_text(
+                f"#!/bin/sh\necho 'test {SIM_TEST_NAME} ... ok'\n"
+                "echo 'test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured'\n",
+                encoding="utf-8",
+            )
+            ignored_bin.chmod(0o755)
+            ok_ign, _, _, _ = run_rust_unit_test(ignored_bin, SIM_TEST_NAME)
+            self.assertFalse(ok_ign)
+
+            leak_bin = p / "leak_test.sh"
+            leak_bin.write_text(
+                f"#!/bin/sh\necho \"leak $FOS_FRM17_CANARY\"\necho 'test {SIM_TEST_NAME} ... ok'\n"
+                "echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured'\n",
+                encoding="utf-8",
+            )
+            leak_bin.chmod(0o755)
+            ok_lk, why_lk, _, _ = run_rust_unit_test(leak_bin, SIM_TEST_NAME, canary="CANARY_FRM17_UNIT")
+            self.assertFalse(ok_lk)
+            self.assertEqual(why_lk, "canary_leaked")
 
             fail_bin = p / "fail_test.sh"
             fail_bin.write_text(
@@ -959,7 +1157,7 @@ class Frm17UnitTests(unittest.TestCase):
             self.assertFalse(okf)
 
     def test_missing_prereqs_exit_2_and_scratch_cleanup_policy(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
             base = Path(td)
             env = dict(os.environ, BIG_SCRATCH=str(base), TMPDIR=str(base))
             proc = subprocess.run(
@@ -969,11 +1167,18 @@ class Frm17UnitTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2)
             try:
-                payload = json.loads(proc.stdout)
-            except json.JSONDecodeError as exc:
+                payload = _strict_json_loads(proc.stdout)
+            except ValueError as exc:
                 self.fail(f"invalid JSON on missing prereqs: {exc}: {proc.stdout!r}")
             self.assertEqual(payload["status"], "did_not_run")
             self.assertEqual(list(base.iterdir()), [])
+
+            with self.assertRaises(ValueError):
+                _strict_json_loads('{"status":"passed","status":"failed"}')
+            with self.assertRaises(ValueError):
+                _strict_json_loads('{"x":Infinity}')
+            self.assertFalse(_eq_int(False, 0))
+            self.assertFalse(_eq_int(0.0, 0))
 
             # Pass with external events removes work_dir; pass standalone keeps only events.jsonl; fail keeps all.
             w_ext = base / "w-ext"

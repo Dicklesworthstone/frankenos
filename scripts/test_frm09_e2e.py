@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -34,6 +35,7 @@ import tempfile
 import time
 import unittest
 import uuid
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -110,29 +112,89 @@ def safe_scratch_base() -> Path:
     return Path("/tmp")
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _strict_json_loads(raw: str) -> Any:
+    try:
+        return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_non_finite)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+
+
+def _contains_canary(obj: Any, canary: str) -> bool:
+    if not canary:
+        return False
+    if isinstance(obj, str):
+        return canary in obj
+    if isinstance(obj, dict):
+        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_canary(item, canary) for item in obj)
+    return False
+
+
+def _eq_int(val: object, expected: int) -> bool:
+    return type(val) is int and val == expected
+
+
+def _decode_stream(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+_LIBTEST_OK_RE = re.compile(r"^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;")
+
+
 def run_rust_unit_test(
-    bin_path: Path, test_name: str, *, timeout: int = 60
+    bin_path: Path,
+    test_name: str,
+    *,
+    timeout: int = 60,
+    canary: str | None = None,
 ) -> tuple[bool, str, int]:
     """Execute one exact Rust integration test binary and require a nonzero 1-passed result."""
     t0 = time.monotonic()
+    env = os.environ.copy()
+    if canary:
+        env["FOS_FRM09_CANARY"] = canary
     try:
         proc = subprocess.run(
             [str(bin_path), "--exact", test_name, "--nocapture"],
             capture_output=True,
             text=True,
+            env=env,
             timeout=timeout,
             check=False,
         )
+    except subprocess.TimeoutExpired as exc:
+        elapsed = int((time.monotonic() - t0) * 1000)
+        if canary and (canary in _decode_stream(exc.stdout) or canary in _decode_stream(exc.stderr)):
+            return False, "canary_leaked", elapsed
+        return False, "exec_error:TimeoutExpired", elapsed
     except (OSError, subprocess.SubprocessError) as exc:
         elapsed = int((time.monotonic() - t0) * 1000)
         return False, f"exec_error:{type(exc).__name__}", elapsed
     elapsed = int((time.monotonic() - t0) * 1000)
-    combined = proc.stdout + "\n" + proc.stderr
-    ok = (
-        proc.returncode == 0
-        and f"test {test_name} ... ok" in combined
-        and "test result: ok. 1 passed; 0 failed;" in combined
-    )
+    if canary and (canary in proc.stdout or canary in proc.stderr):
+        return False, "canary_leaked", elapsed
+    stdout_lines = [line.strip() for line in proc.stdout.splitlines()]
+    has_test_ok = f"test {test_name} ... ok" in stdout_lines
+    has_summary_ok = any(_LIBTEST_OK_RE.match(line) for line in stdout_lines)
+    ok = proc.returncode == 0 and has_test_ok and has_summary_ok
     if ok:
         return True, f"executed {test_name} (1 passed)", elapsed
     return False, f"rc={proc.returncode} failed_or_zero_cases:{test_name}", elapsed
@@ -179,6 +241,9 @@ def main(argv: list[str] | None = None) -> int:
         res = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if res.wasSuccessful() else 1
 
+    if args.timeout < 1:
+        parser.error("timeout must be positive")
+
     run_id = f"frm09-{uuid.uuid4().hex[:8]}"
     tree = current_git_tree()
     canary = f"SECRET-CANARY-{secrets.token_hex(8)}"
@@ -186,14 +251,21 @@ def main(argv: list[str] | None = None) -> int:
     work_dir = Path(tempfile.mkdtemp(prefix=f"{run_id}-", dir=scratch_parent))
     events_path = args.events if args.events is not None else (work_dir / "events.jsonl")
 
-    if args.test_bin is None or not args.test_bin.is_file():
+    bin_bytes: bytes | None = None
+    if args.test_bin is not None and args.test_bin.is_file() and os.access(args.test_bin, os.X_OK):
+        try:
+            bin_bytes = args.test_bin.read_bytes()
+        except OSError:
+            bin_bytes = None
+
+    if bin_bytes is None:
         summary = {
             "schema": "fos.frm09.e2e.summary.v1",
             "run_id": run_id,
             "tree": tree,
             "embedding": "Simulated",
             "status": "did_not_run",
-            "missing": [f"missing --test-bin (fos-frame-api frm09_iommu): {args.test_bin}"],
+            "missing": [f"missing or non-executable --test-bin (fos-frame-api frm09_iommu): {args.test_bin}"],
             "expected": len(ALL_CASES),
             "passed": 0,
             "failed": 0,
@@ -206,7 +278,7 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(work_dir, ignore_errors=True)
         return 2
 
-    bin_sha = sha256_bytes(args.test_bin.read_bytes())
+    bin_sha = sha256_bytes(bin_bytes)
     events: list[dict[str, object]] = []
     step = 0
 
@@ -214,8 +286,9 @@ def main(argv: list[str] | None = None) -> int:
         for base_cid, unit_id, test_fn in UNIT_CASES:
             step += 1
             ok, reason, elapsed_ms = run_rust_unit_test(
-                args.test_bin, test_fn, timeout=args.timeout
+                args.test_bin, test_fn, timeout=args.timeout, canary=canary
             )
+            leaked = reason == "canary_leaked"
             events.append(
                 {
                     "schema": "fos.frm09.e2e.v1",
@@ -231,6 +304,7 @@ def main(argv: list[str] | None = None) -> int:
                     "observed": "pass" if ok else "fail",
                     "status": "pass" if ok else "fail",
                     "reason": reason,
+                    "leaked_canary": leaked,
                     "elapsed_ms": elapsed_ms,
                     "first_divergence": None if ok else reason,
                     "test_name": test_fn,
@@ -241,23 +315,50 @@ def main(argv: list[str] | None = None) -> int:
     step += 1
     t0 = time.monotonic()
     bogus_bin = work_dir / "nonexistent-frm09-bin"
-    proc = subprocess.run(
-        [sys.executable, "-IB", str(Path(__file__).resolve()), "--test-bin", str(bogus_bin)],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+    neg_env = dict(os.environ, FOS_FRM09_CANARY=canary)
+    neg_rc: int | None = None
+    neg_leaked = False
+    payload: dict[str, Any] = {}
+    neg_reason = ""
     try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        payload = {}
+        proc = subprocess.run(
+            [sys.executable, "-IB", str(Path(__file__).resolve()), "--test-bin", str(bogus_bin)],
+            capture_output=True,
+            text=True,
+            env=neg_env,
+            timeout=30,
+            check=False,
+        )
+        neg_rc = proc.returncode
+        neg_leaked = (canary in proc.stdout) or (canary in proc.stderr)
+        try:
+            parsed = _strict_json_loads(proc.stdout)
+            if isinstance(parsed, dict):
+                payload = parsed
+                if _contains_canary(payload, canary):
+                    neg_leaked = True
+        except (ValueError, RecursionError):
+            payload = {}
+    except subprocess.TimeoutExpired as exc:
+        neg_leaked = (canary in _decode_stream(exc.stdout)) or (canary in _decode_stream(exc.stderr))
+        neg_reason = "canary_leaked" if neg_leaked else "timeout"
+    except OSError as exc:
+        neg_reason = f"exec_error:{type(exc).__name__}"
+
     neg_ok = (
-        proc.returncode == 2
+        not neg_leaked
+        and neg_rc == 2
         and payload.get("status") == "did_not_run"
-        and payload.get("passed") == 0
-        and payload.get("unrun") == len(ALL_CASES)
+        and _eq_int(payload.get("passed"), 0)
+        and _eq_int(payload.get("unrun"), len(ALL_CASES))
+        and _eq_int(payload.get("exit_code"), 2)
     )
+    if not neg_reason:
+        neg_reason = (
+            "canary_leaked"
+            if neg_leaked
+            else ("missing binary exited 2 did_not_run" if neg_ok else f"unexpected rc={neg_rc}")
+        )
     events.append(
         {
             "schema": "fos.frm09.e2e.v1",
@@ -270,11 +371,12 @@ def main(argv: list[str] | None = None) -> int:
             "families": ["IntelVtd", "AmdVi", "ArmSmmuV3"],
             "fixture_digest": bin_sha,
             "expected": "did_not_run_rc_2",
-            "observed": f"rc={proc.returncode},status={payload.get('status')}",
+            "observed": "canary_leaked" if neg_leaked else f"rc={neg_rc},status={payload.get('status')}",
             "status": "pass" if neg_ok else "fail",
-            "reason": "missing binary exited 2 did_not_run" if neg_ok else f"unexpected rc={proc.returncode}",
+            "reason": neg_reason,
+            "leaked_canary": neg_leaked,
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
-            "first_divergence": None if neg_ok else f"rc={proc.returncode}",
+            "first_divergence": None if neg_ok else neg_reason,
         }
     )
 
@@ -284,20 +386,34 @@ def main(argv: list[str] | None = None) -> int:
     foreign_cases = sorted(set(seen) - expected_set)
     dup_cases = sorted(cid for cid, cnt in seen.items() if cnt != 1)
 
-    passed = sum(1 for e in events if e["status"] == "pass")
-    failed = sum(1 for e in events if e["status"] != "pass")
-    if missing_cases or foreign_cases or dup_cases:
-        failed += 1
+    canary_leaked_any = False
+    for ev in events:
+        if ev.get("leaked_canary") is True or _contains_canary(ev, canary):
+            canary_leaked_any = True
+            ev["leaked_canary"] = True
+            ev["status"] = "fail"
+            ev["observed"] = "redacted_canary_leak"
+            ev["reason"] = "canary_leaked"
+            ev["first_divergence"] = "canary_leaked"
+
+    passed = sum(1 for e in events if e["status"] == "pass" and e.get("leaked_canary") is not True)
+    failed = sum(1 for e in events if e["status"] != "pass" or e.get("leaked_canary") is True)
+    if missing_cases or foreign_cases or dup_cases or canary_leaked_any:
+        failed = max(failed, 1)
+
+    replay_cmd = f"python3 -IB scripts/test_frm09_e2e.py --test-bin <frm09_iommu-bin> --timeout {args.timeout}"
+    if canary in replay_cmd:
+        failed = max(failed, 1)
+        replay_cmd = "redacted"
 
     events_path.parent.mkdir(parents=True, exist_ok=True)
     with events_path.open("w", encoding="utf-8") as fh:
         for ev in events:
-            line = json.dumps(ev, sort_keys=True)
-            assert canary not in line, "canary leaked into event log"
+            line = json.dumps(ev, sort_keys=True, allow_nan=False)
+            if canary in line:
+                failed = max(failed, 1)
+                line = json.dumps({"case_id": ev.get("case_id"), "status": "fail", "reason": "canary_leaked"}, sort_keys=True)
             fh.write(line + "\n")
-
-    replay_cmd = f"python3 -IB scripts/test_frm09_e2e.py --test-bin <frm09_iommu-bin> --timeout {args.timeout}"
-    assert canary not in replay_cmd
 
     overall_rc = 0 if failed == 0 and passed == len(ALL_CASES) else 1
     cleanup_work_dir(work_dir, events_path, overall_rc, keep_scratch=args.keep_scratch)
@@ -328,7 +444,7 @@ def main(argv: list[str] | None = None) -> int:
 class Frm09UnitTests(unittest.TestCase):
     def test_run_rust_unit_test_accepts_one_passed_and_rejects_zero_or_failed(self) -> None:
         test_fn = UNIT_CASES[0][2]
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
             p = Path(td)
             ok_bin = p / "ok.sh"
             ok_bin.write_text(
@@ -337,17 +453,48 @@ class Frm09UnitTests(unittest.TestCase):
                 encoding="utf-8",
             )
             ok_bin.chmod(0o755)
-            ok, _, _ = run_rust_unit_test(ok_bin, test_fn)
+            ok, _, _ = run_rust_unit_test(ok_bin, test_fn, canary="CANARY_TEST_FRM09")
             self.assertTrue(ok)
 
             zero_bin = p / "zero.sh"
             zero_bin.write_text(
-                "#!/bin/sh\necho 'test result: ok. 0 passed; 0 failed; 0 ignored'\n",
+                "#!/bin/sh\necho 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured'\n",
                 encoding="utf-8",
             )
             zero_bin.chmod(0o755)
             ok0, _, _ = run_rust_unit_test(zero_bin, test_fn)
             self.assertFalse(ok0)
+
+            ignored_bin = p / "ignored.sh"
+            ignored_bin.write_text(
+                f"#!/bin/sh\necho 'test {test_fn} ... ok'\n"
+                "echo 'test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured'\n",
+                encoding="utf-8",
+            )
+            ignored_bin.chmod(0o755)
+            ok_ign, _, _ = run_rust_unit_test(ignored_bin, test_fn)
+            self.assertFalse(ok_ign)
+
+            spoof_bin = p / "spoof.sh"
+            spoof_bin.write_text(
+                f"#!/bin/sh\necho 'not test {test_fn} ... ok'\n"
+                "echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured'\n",
+                encoding="utf-8",
+            )
+            spoof_bin.chmod(0o755)
+            ok_sp, _, _ = run_rust_unit_test(spoof_bin, test_fn)
+            self.assertFalse(ok_sp)
+
+            leak_bin = p / "leak.sh"
+            leak_bin.write_text(
+                f"#!/bin/sh\necho \"leak $FOS_FRM09_CANARY\"\necho 'test {test_fn} ... ok'\n"
+                "echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured'\n",
+                encoding="utf-8",
+            )
+            leak_bin.chmod(0o755)
+            ok_lk, reason_lk, _ = run_rust_unit_test(leak_bin, test_fn, canary="CANARY_TEST_FRM09")
+            self.assertFalse(ok_lk)
+            self.assertEqual(reason_lk, "canary_leaked")
 
             fail_bin = p / "fail.sh"
             fail_bin.write_text(
@@ -359,7 +506,7 @@ class Frm09UnitTests(unittest.TestCase):
             self.assertFalse(okf)
 
     def test_missing_prereq_exits_2_and_scratch_cleanup_policy(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
             base = Path(td)
             env = dict(os.environ, BIG_SCRATCH=str(base), TMPDIR=str(base))
             proc = subprocess.run(
@@ -372,12 +519,34 @@ class Frm09UnitTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2)
             try:
-                payload = json.loads(proc.stdout)
-            except json.JSONDecodeError as exc:
+                payload = _strict_json_loads(proc.stdout)
+            except ValueError as exc:
                 self.fail(f"invalid JSON on missing prereq: {exc}: {proc.stdout!r}")
             self.assertEqual(payload["status"], "did_not_run")
             self.assertEqual(payload["native_qemu_iommu_status"], "did_not_run")
             self.assertEqual(list(base.iterdir()), [])
+
+            nonexec = base / "nonexec-bin"
+            nonexec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            nonexec.chmod(0o644)
+            proc_nx = subprocess.run(
+                [sys.executable, "-IB", str(Path(__file__).resolve()), "--test-bin", str(nonexec)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc_nx.returncode, 2)
+            self.assertEqual(sorted(x.name for x in base.iterdir()), ["nonexec-bin"])
+
+            with self.assertRaises(ValueError):
+                _strict_json_loads('{"status":"passed","status":"failed"}')
+            with self.assertRaises(ValueError):
+                _strict_json_loads('{"x":NaN}')
+            self.assertFalse(_eq_int(False, 0))
+            self.assertFalse(_eq_int(0.0, 0))
+            self.assertTrue(_contains_canary({"a": ["xSECRETy"]}, "SECRET"))
 
             w_ext = base / "w-ext"
             (w_ext / "sub").mkdir(parents=True)
