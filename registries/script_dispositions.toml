@@ -261,6 +261,12 @@ owner = "GOV.05"
 entry = "rust:crates/services/hosted-plane/tests/hst02.rs"
 
 [[scripts]]
+path = "scripts/test_bench_guests.py"
+disposition = "gated"
+owner = "LAB.08"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
 path = "scripts/test_fos_refine.py"
 disposition = "gated"
 owner = "LAB.11"

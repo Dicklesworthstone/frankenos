@@ -3503,6 +3503,50 @@ notes = "Hosted Sync two-barrier witness append with MMR frontier and dual-slot 
         let err = check_perf_ledger_text(&thin_native).expect_err("reject <6 ABBA blocks");
         assert_eq!(err.reason, RegistryReason::InvalidPerfLedgerRow);
 
+        // With six blocks a Native row passes if its ratio, interval and control agree.
+        let compared = format!(
+            "{}candidate_ps = 4200000\nincumbent_ps = 100000\nratio_milli = 42003\n\
+             ratio_low_milli = 40100\nratio_high_milli = 43900\ncontrol_milli = 1012\n",
+            thin_native.replace("ab_blocks = 3", "ab_blocks = 6")
+        );
+        let rep = check_perf_ledger_text(&compared).expect("valid comparison passes");
+        assert_eq!((rep.rows, rep.native), (1, 1));
+        for (right, wrong) in [
+            ("ab_blocks = 6", "ab_blocks = 5"),
+            ("incumbent = \"linux-6.12\"", "incumbent = \"none\""),
+            // A ratio that the two costs do not have, in either direction.
+            ("ratio_milli = 42003", "ratio_milli = 40200"),
+            ("candidate_ps = 4200000", "candidate_ps = 4100000"),
+            ("incumbent_ps = 100000", "incumbent_ps = 0"),
+            // An interval beside its ratio, and one with its ends swapped.
+            ("ratio_low_milli = 40100", "ratio_low_milli = 42500"),
+            ("ratio_high_milli = 43900", "ratio_high_milli = 41000"),
+            // Two guests that do not run at the same speed.
+            ("control_milli = 1012", "control_milli = 1051"),
+            ("control_milli = 1012", "control_milli = 949"),
+            // Each part is needed.
+            ("candidate_ps = 4200000\n", ""),
+            ("incumbent_ps = 100000\n", ""),
+            ("ratio_milli = 42003\n", ""),
+            ("ratio_low_milli = 40100\n", ""),
+            ("ratio_high_milli = 43900\n", ""),
+            ("control_milli = 1012\n", ""),
+        ] {
+            assert_eq!(compared.matches(right).count(), 1, "{right}");
+            let err = check_perf_ledger_text(&compared.replace(right, wrong))
+                .expect_err("reject a comparison that does not hold");
+            assert_eq!(
+                err.reason,
+                RegistryReason::InvalidPerfLedgerRow,
+                "{right} -> {wrong}"
+            );
+        }
+
+        // A row that claims no ratio must not carry one either.
+        let silent = format!("{valid}ratio_milli = 900\n");
+        let err = check_perf_ledger_text(&silent).expect_err("reject an unclaimed ratio");
+        assert_eq!(err.reason, RegistryReason::InvalidPerfLedgerRow);
+
         // Live registries/perf_ledger.toml in the workspace must pass.
         let live_path = repo_root().join("registries/perf_ledger.toml");
         let live_text = fs::read_to_string(&live_path).expect("registries/perf_ledger.toml exists");
@@ -3860,8 +3904,8 @@ reason = "Scheduled weekly."
         walk_rs(&root, &root.join("crates"), &mut live_rs);
         let rep = check_script_dispositions(&live_disp, &live_scripts, &live_rs, "2026-12-22")
             .expect("live workspace script dispositions must pass");
-        assert_eq!(rep.total, 169);
-        assert_eq!(rep.gated, 127);
+        assert_eq!(rep.total, 170);
+        assert_eq!(rep.gated, 128);
         assert_eq!(rep.scheduled, 34);
         assert_eq!(rep.superseded, 8);
         assert!(rep.overdue_scheduled.is_empty());

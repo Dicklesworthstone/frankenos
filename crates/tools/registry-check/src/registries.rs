@@ -4495,9 +4495,46 @@ pub fn check_genmc_record_tools(
     })
 }
 
+/// What a row states about Linux, and only a row that claims a ratio may state it (`fos-ooriy.1`):
+/// the cost of one operation on both systems in picoseconds, and in thousandths the ratio, both
+/// ends of its interval, and the ratio of the same work without a system call.
+const LINUX_RATIO_KEYS: [&str; 6] = [
+    "candidate_ps",
+    "incumbent_ps",
+    "ratio_milli",
+    "ratio_low_milli",
+    "ratio_high_milli",
+    "control_milli",
+];
+
+/// The ratio is that of the two costs, up to rounding. Its interval contains it. Work without a call
+/// took both guests the same time, or their clocks or processors differed.
+fn linux_ratio_is_consistent(table: &Table) -> bool {
+    let [
+        Some(candidate),
+        Some(incumbent),
+        Some(ratio),
+        Some(low),
+        Some(high),
+        Some(control),
+    ] = LINUX_RATIO_KEYS.map(|key| table.get_int(key).filter(|&n| n >= 1))
+    else {
+        return false;
+    };
+    let (claimed, measured) = (
+        u128::from(ratio) * u128::from(incumbent),
+        u128::from(candidate) * 1000,
+    );
+    claimed.abs_diff(measured) <= u128::from(incumbent) + measured / 500
+        && low <= ratio
+        && ratio <= high
+        && (950..=1050).contains(&control)
+}
+
 /// Parse and validate `registries/perf_ledger.toml` (Doctrine C5 / STA.01 `PL-effect`).
 /// Rejects missing durability barriers, inverted percentiles, unmeasured/fabricated Linux ratios
-/// on non-Native rows, and Native Linux ratio claims without >= 6 ABBA blocks (plan §30.1).
+/// on non-Native rows, and Native Linux ratio claims without >= 6 ABBA blocks, an interval and a
+/// matching control (plan §30.1).
 pub fn check_perf_ledger_text(text: &str) -> Result<PerfLedgerReport, RegistryFinding> {
     let doc = parse_registry(text, "perf_ledger.toml", RegistryGroup::PerfLedger)?;
     let rows = doc
@@ -4721,7 +4758,10 @@ pub fn check_perf_ledger_text(text: &str) -> Result<PerfLedgerReport, RegistryFi
                     RegistryReason::EmbeddingMismatch,
                 ));
             }
-            if incumbent == "none" || table.get_int("ab_blocks").is_none_or(|b| b < 6) {
+            if incumbent == "none"
+                || table.get_int("ab_blocks").is_none_or(|b| b < 6)
+                || !linux_ratio_is_consistent(table)
+            {
                 return Err(finding(
                     RegistryGroup::PerfLedger,
                     row,
@@ -4729,7 +4769,11 @@ pub fn check_perf_ledger_text(text: &str) -> Result<PerfLedgerReport, RegistryFi
                     RegistryReason::InvalidPerfLedgerRow,
                 ));
             }
-        } else if incumbent != "none" {
+        } else if incumbent != "none"
+            || LINUX_RATIO_KEYS
+                .iter()
+                .any(|key| table.fields.contains_key(*key))
+        {
             return Err(finding(
                 RegistryGroup::PerfLedger,
                 row,

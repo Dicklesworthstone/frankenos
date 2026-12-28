@@ -82,6 +82,7 @@ INDEPENDENT_OTHER_DUE = (
     "lab14-contracts",
     "agt14-eval",
     "sta02-atlas",
+    "bench-judge",
     "lab05-binding",
     "lab05-kept-evidence",
     gate.GOV01_LANE,
@@ -891,7 +892,7 @@ def main(only_offload_ends=False):
     )
     record_event(
         "independent-obligation-pinning",
-        dict(pending_g0=0, other_due=40, total=40, product_qualified_g0=5),
+        dict(pending_g0=0, other_due=41, total=41, product_qualified_g0=5),
         dict(pending_g0=len(gate.G0), other_due=len(gate.FROZEN_OBLIGATIONS) - len(gate.G0),
              total=len(gate.FROZEN_OBLIGATIONS), product_qualified_g0=len(gate.QUALIFIED_G0_VERIFIERS)),
         pin_ok,

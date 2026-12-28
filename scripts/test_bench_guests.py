@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Tests of how `bench_guests.py` judges its samples, with planted faults (`fos-ooriy.1`). No guest runs here."""
+import copy
+import random
+import sys
+import tomllib
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import bench_guests as bench  # noqa: E402
+
+DONE = f"bench done cells={len(bench.CELLS)} failed=0"
+
+
+def comparison(ratio=3.0, blocks=6, control=1.0, noise=0.02, drift=0.0, seed=7):
+    """What a run would leave behind if each call took `ratio` times as long on FrankenOS, on a host that gets
+    slower by `drift` from one boot to the next."""
+    chance = random.Random(seed)
+    plan = dict(blocks=blocks, order=list(bench.ORDER), cells=dict(bench.CELLS), max_log_sd=bench.MAX_LOG_SD,
+                control_band=list(bench.CONTROL_BAND), samples=bench.SAMPLES, host="test", qemu="QEMU", accel="hvf",
+                smp=1, prepared=dict(arch="aarch64", program_sha256="ab", efi_sha256="ef", commit="c" * 40,
+                                     linux=dict(release="6.12", package="linux.apk")))
+    boots = []
+    for number, system in enumerate(bench.ORDER * blocks):
+        samples = []
+        for cell in bench.CELLS:
+            slower = (control if cell == bench.CONTROL else ratio) if system == "fos" else 1.0
+            for _ in range(5):
+                took = 100_000 * slower * (1 + drift) ** number * chance.lognormvariate(0, noise)
+                samples.append([cell, 100, round(took)])
+        boots.append(dict(boot=number, system=system, stop=0, load=1.0, seconds=9.0, said=[DONE], samples=samples))
+    return plan, boots
+
+
+class Judged(unittest.TestCase):
+    def status(self, plan, boots):
+        return bench.judge(plan, boots)["status"]
+
+    def test_a_known_ratio_is_found_and_a_loss_is_a_result(self):
+        for ratio, verdict in ((3.0, "LOSS"), (0.4, "WIN")):
+            result = bench.judge(*comparison(ratio))
+            self.assertEqual((result["status"], result["embedding"]), ("measured", "Native"))
+            got = result["cells"]["getppid"]
+            self.assertLess(got["low"], ratio * 1.01)
+            self.assertGreater(got["high"], ratio * 0.99)
+            self.assertAlmostEqual(got["ratio"] / ratio, 1, delta=0.03)
+            self.assertEqual((got["verdict"], got["blocks"], len(got["samples"])), (verdict, 6, 60))
+
+    def test_the_order_of_the_boots_cancels_a_host_that_slows_down(self):
+        result = bench.judge(*comparison(1.0, noise=0.001, drift=0.02))
+        self.assertAlmostEqual(result["cells"]["stat"]["ratio"], 1, delta=0.002)
+
+    def test_a_boot_counts_with_its_median_and_not_with_its_best_sample(self):
+        plan, boots = comparison(2.0, noise=0.0)
+        for row in boots:
+            fast = {"linux": 1, "fos": 2}[row["system"]]
+            row["samples"] = [[cell, count, round(took * (0.5 if at % 5 < fast else 1.5 if at % 5 == 4 else 1))]
+                              for at, (cell, count, took) in enumerate(row["samples"])]
+        got = bench.judge(plan, boots)["cells"]["stat"]
+        self.assertEqual((got["linux_ns"], got["fos_ns"], got["ratio"]), (1000, 2000, 2))
+
+    def test_nothing_counts_when_the_control_differs(self):
+        for control in (1.2, 0.8):
+            result = bench.judge(*comparison(control=control))
+            self.assertEqual(result["status"], "did_not_run")
+            self.assertIn("compute", result["missing"][0])
+
+    def test_a_wrong_answer_fails_whatever_else_holds(self):
+        plan, boots = comparison()
+        boots[5]["said"] = ["bench failed: stat: 3 of 4 are right", DONE.replace("failed=0", "failed=1")]
+        self.assertEqual(self.status(plan, boots), "failed")
+
+    def test_a_boot_that_is_missing_late_or_swapped_gives_no_result(self):
+        plan, good = comparison()
+        late, silent, short, thin, twice, swapped = (copy.deepcopy(good) for _ in range(6))
+        late[3]["stop"] = "deadline"
+        silent[8]["said"] = []
+        # The last line of the program does not say how many samples have arrived.
+        short[8]["samples"] = [row for row in short[8]["samples"] if row[0] != "stat"]
+        del thin[8]["samples"][-1]
+        twice[8]["samples"].append(twice[8]["samples"][-1])
+        swapped[0]["system"], swapped[1]["system"] = "fos", "linux"
+        for boots in (late, silent, short, thin, twice, swapped, good[:-1], good[:-4], good + good[-4:], []):
+            self.assertEqual(self.status(plan, boots), "did_not_run")
+        for boots, said in ((short, "0 samples of stat"), (thin, "4 samples of spawn_wait")):
+            self.assertEqual(bench.judge(plan, boots)["missing"][0], f"boot 8 linux: {said}, not 5")
+
+    def test_an_imitated_processor_gives_ratios_and_no_result(self):
+        plan, boots = comparison()
+        plan["accel"] = "tcg"
+        result = bench.judge(plan, boots)
+        self.assertEqual((result["status"], result["missing"]), ("did_not_run", ["the processor was imitated"]))
+        self.assertAlmostEqual(result["cells"]["stat"]["ratio"], 3, delta=0.1)
+
+    def test_fewer_blocks_than_a_result_needs_only_describe(self):
+        result = bench.judge(*comparison(blocks=5))
+        self.assertEqual(result["status"], "did_not_run")
+        self.assertEqual(result["cells"]["stat"]["verdict"], "DESCRIPTIVE_ONLY")
+
+    def test_one_side_that_swings_fails_although_the_ratio_stands(self):
+        plan, boots = comparison(noise=0.001)
+        for row in boots:
+            swing = 3 if row["boot"] // 4 % 2 else 1
+            row["samples"] = [[cell, count, took * (swing if cell == "stat" else 1)]
+                              for cell, count, took in row["samples"]]
+        result = bench.judge(plan, boots)
+        self.assertEqual((result["status"], result["unstable"]), ("failed", ["stat"]))
+        self.assertAlmostEqual(result["cells"]["stat"]["ratio"], 3, delta=0.02)
+
+    def test_the_rows_say_what_was_measured(self):
+        plan, boots = comparison()
+        for row in boots:
+            if row["system"] == "fos":
+                row["samples"] = [[cell, count, took * 1000] for cell, count, took in row["samples"]]
+        boots[1]["samples"] = [[cell, count, took * (4 if at % 5 == 4 else 1)]
+                               for at, (cell, count, took) in enumerate(boots[1]["samples"])]
+        plan["control_band"] = [0.1, 1e6]
+        result = bench.judge(plan, boots)
+        rows = tomllib.loads(bench.ledger(plan, result, "d" * 64))["entries"]
+        self.assertEqual(len(rows), len(bench.CELLS) - 1)
+        for row in rows:
+            self.assertTrue(row["linux_ratio_claimed"])
+            self.assertAlmostEqual(row["ratio_milli"] / 1000, row["candidate_ps"] / row["incumbent_ps"], delta=5)
+            self.assertLess(row["ratio_low_milli"], row["ratio_milli"])
+            self.assertLess(row["ratio_milli"], row["ratio_high_milli"])
+            self.assertAlmostEqual(row["p50_us"], 3000, delta=150)
+            self.assertGreater(row["p99_us"], 3 * row["p50_us"])
+            self.assertEqual(row["commit"], "c" * 40)
+            self.assertEqual("Nobody has counted them" in row["notes"], row["durability_class"] == "Sync")
+        self.assertEqual({row["durability_class"] for row in rows if "write_sync" in row["id"]}, {"Sync"})
+
+
+if __name__ == "__main__":
+    unittest.main()
