@@ -1615,10 +1615,11 @@ class Landing(unittest.TestCase):
         # printed on two lines) stays MISSING under both record() and python_controls().
         graft_fixture = gate.freeze_python()["graft-spec"]
         current = graft_fixture["cases"]
-        self.assertEqual(len(current), 29)
+        self.assertEqual(len(current), 30)
         console = "test_console_settings_are_bound_to_each_isa_and_compiler"
-        self.assertIn(console, current)
-        before_console = [m for m in current if m != console]
+        later = {console, "test_strict_int_types_and_unique_json_keys"}
+        self.assertTrue(later <= set(current))
+        before_console = [m for m in current if m not in later]
         self.assertEqual(len(before_console), 28)
         self.assertTrue(set(CENSUS_GUARD_CASES) <= set(before_console))
         graft_cases = [m for m in before_console if m not in CENSUS_GUARD_CASES]
@@ -1777,7 +1778,7 @@ class Landing(unittest.TestCase):
         frozen = gate.freeze_python()["graft-spec"]
         self.assertEqual(frozen["cases"], derived)
         self.assertEqual(frozen["fixture"], gate.sha(graft_path))
-        self.assertGreaterEqual(gate.PYTHON_SUITES["graft-spec"][2], 29)
+        self.assertGreaterEqual(gate.PYTHON_SUITES["graft-spec"][2], 30)
         self.assertGreaterEqual(len(derived), 29)
 
         with tempfile.TemporaryDirectory() as td:

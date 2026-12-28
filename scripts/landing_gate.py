@@ -2691,8 +2691,8 @@ PYTHON_SUITES = {
     "format-controls": ("scripts/check_format.py", "FormatControls", 5),
     "gate-runs": ("scripts/test_gate_runs.py", "GateRuns", 5),
     "gate-runs-repository": ("scripts/test_gate_runs.py", "GateRunsOnARepository", 9),
-    "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
-    "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 29),
+    "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 6),
+    "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 30),
     # The default GOV.07 command also compiles for two targets. Keep the
     # independent generator controls runnable on a static-only preview.
     "graft-generator": ("scripts/test_gov07_e2e.py", "Gov07UnitControls", 8, "--unit"),
@@ -2702,7 +2702,7 @@ PYTHON_SUITES = {
     "lab04-integration": ("scripts/test_lab04_integration.py", "Lab04IntegrationUnitTests", 9, "--unit"),
     "lab11-integration": ("scripts/test_lab11_integration.py", "Lab11IntegrationUnitTests", 13, "--unit"),
     "divergences-registry": ("scripts/check_divergences.py", "DivergencesUnitTests", 8, "--unit"),
-    "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 21),
+    "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 22),
     # Fast (<2s each) static/contract suites promoted into the gate under fos-gmu0o.6:
     "gov08-graph": ("scripts/test_gov08_graph.py", "Gov08GraphUnitTests", 9, "--unit"),
     "gov03-constellation": ("scripts/test_gov03_e2e.py", "Gov03UnitTests", 8, "--unit"),
