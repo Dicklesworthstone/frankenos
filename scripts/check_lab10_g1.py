@@ -39,6 +39,9 @@ from typing import Any, NamedTuple
 ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = ROOT / "models"
 ENGINE_ID = "fos-lab10-g1-bounded-v2"
+# Seconds on the clock for one Lean run. It needs 3 to 4 s of CPU time, and at a load of 350 it once had not ended after
+# 60 s. A run that is cut off did not run, whatever the limit is.
+LEAN_LIMIT_S = 240
 
 G1_MODEL_META: dict[str, dict[str, Any]] = {
     "M3": {
@@ -200,7 +203,7 @@ def _run_lean_negative_control(lean_bin: str, raw_src: str, snippet: str, expect
         capture_output=True,
         text=True,
         check=False,
-        timeout=60,
+        timeout=LEAN_LIMIT_S,
     )
     out = proc.stdout + "\n" + proc.stderr
     rejected = (
@@ -233,7 +236,7 @@ def verify_m7_lean(model_path: Path = MODELS_DIR / "M7_labels.lean") -> dict[str
         version_line = (ver_proc.stdout.splitlines() or ["unknown"])[0].strip()
 
         raw_src = model_path.read_text(encoding="utf-8")
-        pos = subprocess.run([lean_bin, str(model_path)], capture_output=True, text=True, check=False, timeout=60)
+        pos = subprocess.run([lean_bin, str(model_path)], capture_output=True, text=True, check=False, timeout=LEAN_LIMIT_S)
         pos_text = pos.stdout + "\n" + pos.stderr
         sorry_free = "sorry" not in pos_text.lower()
 
@@ -256,7 +259,7 @@ def verify_m7_lean(model_path: Path = MODELS_DIR / "M7_labels.lean") -> dict[str
             capture_output=True,
             text=True,
             check=False,
-            timeout=60,
+            timeout=LEAN_LIMIT_S,
         )
         witness_text = witness.stdout + "\n" + witness.stderr
         axioms_clean = (
