@@ -115,13 +115,16 @@ def receive(proc, transcript, limit, *, initial=False, final=False):
         transcript.flush()
         buf.extend(block)
         require(len(buf) <= 65536, "oversized console response")
-        require(not final or b"\n" + PROMPT not in buf, "guest returned to prompt instead of shutting down")
+        require(not final or (not buf.startswith(PROMPT) and b"\n" + PROMPT not in buf),
+                "guest returned to prompt instead of shutting down")
     if initial:
         require(buf.count(BANNER) == 1, "missing guest banner")
-        buf = buf[buf.index(BANNER):]
+        banner_at = buf.index(BANNER)
+        require(PROMPT not in buf[:banner_at], "prompt before guest banner")
+        buf = buf[banner_at:]
     if not final:
         buf = buf[:-len(PROMPT)]
-    require(b"\n" + PROMPT not in buf, "extra guest prompt")
+    require(not buf.startswith(PROMPT) and b"\n" + PROMPT not in buf, "extra guest prompt")
     require(all(b in (9, 10) or 32 <= b <= 126 for b in buf), "non-text guest response")
     text = buf.decode("ascii")
     display(text)
@@ -152,16 +155,20 @@ def interact(proc, transcript, commands, trace, limit):
             except (EOFError, KeyboardInterrupt):
                 print()
                 command = "quit"
+            if len(command) > 96 or not command.isascii() or not command.isprintable():
+                print("Use at most 96 printable ASCII characters.")
+                continue
+            command = command.strip()
+            if not command:
+                continue
         else:
             command = next(steps, None)
             require(command is not None, "command list ended before shutdown")
+            require(len(command) <= 96 and command.isascii() and command.isprintable(),
+                    "invalid scripted command")
+            command = command.strip()
+            require(bool(command), "empty scripted command")
             print(prompt + color(command, "1"), flush=True)
-        if len(command) > 96 or not command.isascii() or not command.isprintable():
-            print("Use at most 96 printable ASCII characters.")
-            continue
-        command = command.strip()
-        if not command:
-            continue
         proc.stdin.write(command.encode("ascii") + b"\n")
         proc.stdin.flush()
         final = command in ("quit", "reboot")
@@ -170,7 +177,8 @@ def interact(proc, transcript, commands, trace, limit):
             trace.append((command, text))
         if final:
             action = "reboot" if command == "reboot" else "closed"
-            require(text.splitlines()[-1:] == [f"   {action} jobs=0"], "shutdown not observed")
+            require(text.endswith(f"   {action} jobs=0\n") and text.splitlines()[-1:] == [f"   {action} jobs=0"],
+                    "shutdown not observed")
             return command == "reboot"
 
 
@@ -204,8 +212,9 @@ def check_inspection(text, jobs, effects):
         "session": {"session_id": "1", "principal_id": "100", "exec_zone_id": "1000",
                     "budget_total": "10", "invariants": "ok"},
         "mcp": {"session_id": "1", "principal_id": "100", "core_tools": "101,102", "invariants": "ok"},
-        "warden": {"mediation": "enforce", "intent_log": "audit-volatile", "net_uses_remaining": "32",
-                   "fs_uses_remaining": "unlimited", "denied": "0", "undurable_denies": "0", "audit_degraded": "0"},
+        "warden": {"mediation": "enforce", "policy_epoch": "1", "intent_log": "audit-volatile",
+                   "net_uses_remaining": "32", "fs_uses_remaining": "unlimited", "denied": "0",
+                   "undurable_denies": "0", "audit_degraded": "0", "audit_degraded_denies": "0"},
     }
     for key in ("decisions", "permits", "intents", "receipts", "observed"):
         expected["warden"][key] = str(effects)
@@ -332,12 +341,29 @@ def verify_tour(trace, challenge, linux, sector):
     reject("damaged disk", trace, sector[:-1] + bytes([sector[-1] ^ 1]))
     for index, extra in ((3, "   reaped pid=7 signal=9 code=-1\n"),
                          (5, "   reaped pid=8 signal=9 code=-1\n"),
+                         (7, "   reaped pid=9 signal=9 code=-1\n"),
                          (9, "   service id=9 ready=true pids=[99]\n"),
-                         (12, "   tree id=4 ready=true\n")):
+                         (11, "   service id=9 ready=true pids=[99]\n"),
+                         (12, "   tree id=4 ready=true\n"),
+                         (12, live("tree", 4, [88, 89])),
+                         (17, "   service id=9 ready=true pids=[99]\n")):
         changed = trace.copy()
         q, answer = trace[index]
         changed[index] = q, answer + extra
-        reject(f"contradictory {q}", changed)
+        reject(f"contradictory {q} ({index})", changed)
+        if index in (3, 7, 9, 12, 17):
+            prefixed = trace.copy()
+            prefixed[index] = q, extra + answer
+            reject(f"prefixed contradictory {q} ({index})", prefixed)
+    # Duplicate PID across service 1 and service 2 must fail even when text formats match.
+    svc1 = re.search(r"pids=\[(\d+)\]", trace[3][1])
+    svc2 = re.search(r"pids=\[(\d+)\]", trace[5][1])
+    if svc1 and svc2 and svc1[1] != svc2[1]:
+        dup_pid = trace.copy()
+        for idx in (5, 8, 11):
+            q, answer = dup_pid[idx]
+            dup_pid[idx] = q, answer.replace(svc2[1], svc1[1])
+        reject("reused service pid", dup_pid)
     for name, index, old, new in (
             ("wrong calculation", 1, "count=", "count=9"),
             ("wrong file", 2, "bytes=", "bytes=9"),
@@ -419,7 +445,7 @@ def note_offset(volume, name, data):
         require(end - pos >= 8, "truncated DATA entry")
         ino, span, count, kind = struct.unpack_from("<IHBB", volume, pos)
         require(span >= 8 + count and span % 4 == 0 and pos + span <= end, "invalid DATA directory")
-        if volume[pos+8:pos+8+count] == name.encode("ascii"):
+        if ino != 0 and volume[pos+8:pos+8+count] == name.encode("ascii"):
             require(kind == 1, "expected a regular note")
             entries.append(ino)
         pos += span
@@ -524,6 +550,7 @@ def read_log(log):
         first, link = int.from_bytes(block[8:12], "little"), block[32:64]
         require(block[:8] == b"FOSWITS1" and not any(block[12:32]) and first % 7 == 1 and
                 first // 7 % LOG_BLOCKS == index, f"wrong head in Witness block {index}")
+        require(first not in before, f"duplicate Witness block {index}")
         before[first] = link
         for place in range(1, 8):
             record = block[place*64:(place+1)*64]
@@ -535,8 +562,11 @@ def read_log(log):
             require(magic == b"FOSWIT01" and number == first + place - 1 and record[32:] == link,
                     f"Witness record {first + place - 1} is damaged")
             found[number] = (kind, decision, outcome, target.rstrip(b"\0")), link
+        require(first in found, f"empty Witness block {index}")
+    require(found, "empty Witness log")
     require(sorted(found) == list(range(min(found), max(found) + 1)), "the Witness lacks a record")
     for first, link in before.items():
+        require(first != 1 or link == bytes(32), "non-zero genesis Witness hash")
         require(first == min(found) or link == found[first-1][1], "the Witness blocks do not join")
     return found
 
@@ -619,11 +649,19 @@ def history_steps(past, note, text):
 def check_history(trace, steps, log, past):
     """Say the first thing in which the guest differs from what must be answered."""
     require([q for q, _ in trace] == [q for q, _ in steps], "missing or reordered command")
+    views_by_state = {}
     for (query, got), (_, want) in zip(trace, steps):
         digests = re.findall(r"digest=([0-9a-f]{16})\b", got)
         masked = re.sub(r"(digest|chain_hash)=[0-9a-f]{16}\b", r"\1=" + "#" * 16, got)
         require(masked == want, f"wrong answer to {query}: {got!r}, not {want!r}")
         require(len(set(digests)) <= 1, f"{query} is not about the view it shows")
+        seq_m = re.search(r"   applied_seq=(\d+)\n   first_seq=(\d+)\n", got)
+        ch_m = re.search(r"   chain_hash=([0-9a-f]{16})\n   canonical_digest=([0-9a-f]{16})\n", got)
+        if seq_m and ch_m:
+            state = (int(seq_m[1]), int(seq_m[2]))
+            pair = (ch_m[1], ch_m[2])
+            prev = views_by_state.setdefault(state, pair)
+            require(prev == pair, f"{query} contradicted earlier Atlas hashes for state {state}")
     held = read_log(log)
     first = past.limits()[0]
     want = dict(enumerate(past.records[first-1:], first))
@@ -724,6 +762,366 @@ def launch(args, event):
             print(color("   Jobs drained. Starting a fresh VM on the same disk.", "1;32"))
 
 
+def _build_witness_sector(expected):
+    buf = bytearray(512)
+    buf[:64] = b"FOSWITS1" + (1).to_bytes(4, "little") + bytes(52)
+    link = bytes(32)
+    for seq, (kind, target) in enumerate(expected, 1):
+        body = (b"FOSWIT01" + seq.to_bytes(4, "little") + bytes([kind, 0, 1, 0]) +
+                target.encode("ascii").ljust(16, b"\0"))
+        link = hashlib.sha256(link + body).digest()
+        buf[64 * seq:64 * (seq + 1)] = body + link
+    return bytes(buf)
+
+
+def _build_witness_ring(records):
+    buf = bytearray(LOG_BLOCKS * 512)
+    link = bytes(32)
+    for idx, (kind, decision, outcome, target) in enumerate(records, 1):
+        block_idx = ((idx - 1) // 7) % LOG_BLOCKS
+        slot = (idx - 1) % 7
+        base = block_idx * 512
+        if slot == 0:
+            buf[base:base + 512] = bytes(512)
+            buf[base:base + 8] = b"FOSWITS1"
+            buf[base + 8:base + 12] = idx.to_bytes(4, "little")
+            buf[base + 32:base + 64] = link
+        body = struct.pack("<8sIHBB16s", b"FOSWIT01", idx, kind, decision, outcome, target)
+        link = hashlib.sha256(link + body).digest()
+        off = base + (slot + 1) * 64
+        buf[off:off + 64] = body + link
+    return bytes(buf)
+
+
+def _build_data_volume(name, data, *, tombstone_first=False):
+    size = 4096
+    vol = bytearray(16 * size)
+    vol[1080:1082] = b"\x53\xef"
+    struct.pack_into("<I", vol, size + 8, 4)
+
+    def write_inode(ino, kind, length, block):
+        off = 4 * size + (ino - 1) * 256
+        struct.pack_into("<H2xI", vol, off, (kind << 12) | 0o644, length)
+        struct.pack_into("<HHHHIIHHI", vol, off + 40, 0xF30A, 1, 4, 0, 0, 0, 1, 0, block)
+
+    write_inode(2, 4, size, 12)
+    write_inode(12, 8, len(data), 13)
+    raw_name = name.encode("ascii")
+    dir_pos = 12 * size
+    if tombstone_first:
+        rec_len = ((8 + len(raw_name) + 3) // 4) * 4
+        struct.pack_into("<IHBB", vol, dir_pos, 0, rec_len, len(raw_name), 1)
+        vol[dir_pos + 8:dir_pos + 8 + len(raw_name)] = raw_name
+        dir_pos += rec_len
+    rem = (12 * size + size) - dir_pos
+    struct.pack_into("<IHBB", vol, dir_pos, 12, rem, len(raw_name), 1)
+    vol[dir_pos + 8:dir_pos + 8 + len(raw_name)] = raw_name
+    vol[13 * size:13 * size + len(data)] = data
+    return bytes(vol)
+
+
+def _sample_inspect(jobs, effects):
+    return (
+        "   SHELL JOBS   reservations count worker buffers\n"
+        + "".join(jobs)
+        + f"   jobs={len(jobs)}\n"
+        + "   SESSION   /proc/self/session\n"
+        + "     session_id=1\n     principal_id=100\n     exec_zone_id=1000\n"
+        + "     budget_total=10\n     invariants=ok\n"
+        + "   MCP   /proc/self/mcp\n"
+        + "     session_id=1\n     principal_id=100\n     core_tools=101,102\n     invariants=ok\n"
+        + "   WARDEN   /proc/self/warden\n"
+        + "     mediation=enforce\n     policy_epoch=1\n     intent_log=audit-volatile\n"
+        + f"     decisions={effects}\n     permits={effects}\n     intents={effects}\n"
+        + f"     receipts={effects}\n     observed={effects}\n     denied=0\n"
+        + "     undurable_denies=0\n     net_uses_remaining=32\n     fs_uses_remaining=unlimited\n"
+        + "     audit_degraded=0\n     audit_degraded_denies=0\n"
+    )
+
+
+def _sample_atlas(seq, chain="1122334455667788", digest="aabbccddeeff0011", with_cut=False):
+    view = (
+        f"   applied_seq={seq}\n   first_seq=1\n   history=complete\n"
+        f"   chain_hash={chain}\n   canonical_digest={digest}\n"
+        f"   replay_match=1\n   zone1_pub={seq}\n   zone1_all={seq}\n   zone2_sec=0\n"
+        "   mutation_refused=1\n   invariants=ok\n"
+    )
+    if not with_cut:
+        return view
+    return view + (f"   OK atlas seq={seq} from=1 cut=2 history=complete scope=z1:l0 "
+                   f"visible=2 scanned=2 digest={digest} replay=1\n")
+
+
+def _expect_reject(fn, label):
+    try:
+        fn()
+    except ValueError:
+        return
+    raise AssertionError(f"self-test failed: accepted {label}")
+
+
+def run_self_test():
+    """Deterministic offline unit + negative-control checks for all guest_console judges."""
+    import io
+    import threading
+
+    # 1. check_tour & verify_tour (including all 3 WhiteRiver replay contradictions).
+    challenge = 1234
+    linux = b"\x7fELF" + bytes(range(256)) * 4
+    expected = [(2, name) for name in ("service-1", "stop-1", "service-2", "tree-3", "cancel-3", "stop-2")]
+    expected.append((14, "atlas:z1:l0"))
+    sector = _build_witness_sector(expected)
+    history = disk_history(sector, expected)
+    count = sum(all(n % d for d in range(2, math.isqrt(n) + 1)) for n in range(2, challenge + 1))
+    svc1 = live("service", 1, [13])
+    svc2 = live("service", 2, [14])
+    tree3 = live("tree", 3, [15, 16])
+    trace = [
+        ("inspect", _sample_inspect([], 0)),
+        (f"run primes {challenge}", f"   exec pid=11 exit=0 primes through={challenge} count={count}\n"),
+        ("run file", f"   exec pid=12 exit=0 file path=/data/bin/desk bytes={len(linux)} sum={sum(linux)}\n"),
+        ("start", svc1),
+        (f"ping {challenge}", f"   reply id/value=1 {(challenge * 32) ^ 1} input={challenge}\n"),
+        ("restart", f"   reaped pid=13 signal=9 code=-1\n   stop id=1 refunded=4096 live=0 links=0 reserved=0\n{svc2}"),
+        ("ping 42", f"   reply id/value=2 {(42 * 32) ^ 2} input=42\n"),
+        ("tree", tree3),
+        ("inspect", _sample_inspect([svc2, tree3], 4)),
+        (
+            "cancel",
+            (
+                "   reaped pid=15 signal=9 code=-1\n   reaped pid=16 signal=0 code=0\n"
+                "   cancel id=3 refunded=8192 live=0 links=0 reserved=0\n"
+            ),
+        ),
+        ("ping 7", f"   reply id/value=2 {(7 * 32) ^ 2} input=7\n"),
+        ("stop", "   reaped pid=14 signal=9 code=-1\n   stop id=2 refunded=4096 live=0 links=0 reserved=0\n"),
+        ("inspect", _sample_inspect([], 6)),
+        ("witness", witness_text(history[:6])),
+        ("atlas", _sample_atlas(6)),
+        ("atlas 2", _sample_atlas(6, with_cut=True)),
+        ("witness atlas_query", witness_text(history[6:])),
+        ("quit", "   closed jobs=0\n"),
+    ]
+    tour_controls = verify_tour(trace, challenge, linux, sector)
+    require(len(tour_controls) >= 28, f"expected >=28 tour controls, got {len(tour_controls)}")
+    # Explicitly check inspect with contradictory tree inserted before jobs=0 and bad audit_degraded_denies.
+    bad_inspect_pre = trace.copy()
+    bad_inspect_pre[12] = ("inspect", trace[12][1].replace("   jobs=0\n", f"{tree3}   jobs=0\n", 1))
+    _expect_reject(lambda: check_tour(bad_inspect_pre, challenge, linux, sector), "tree before jobs=0")
+    bad_degraded = trace.copy()
+    bad_degraded[12] = ("inspect", trace[12][1].replace("audit_degraded_denies=0", "audit_degraded_denies=1", 1))
+    _expect_reject(lambda: check_tour(bad_degraded, challenge, linux, sector), "audit_degraded_denies=1")
+
+    # 2. check_storage & note_offset across two boots (fos-uqeza.9).
+    note_name = "n1234abcd"
+    note_text = "FrankenOS  wrote 0123456789abcdef"
+    note_bytes = (note_text + "\n").encode("ascii")
+    vol_clean = _build_data_volume("note-" + note_name, note_bytes)
+    vol_tomb = _build_data_volume("note-" + note_name, note_bytes, tombstone_first=True)
+    sec1 = _build_witness_sector([(1, "note-" + note_name), (2, "service-1"), (2, "stop-1")])
+    sec2 = _build_witness_sector([
+        (1, "note-" + note_name), (2, "service-1"), (2, "stop-1"),
+        (14, "atlas:z1:l0"), (2, "service-2"), (2, "stop-2"),
+    ])
+    hist2 = disk_history(sec2, [
+        (1, "note-" + note_name), (2, "service-1"), (2, "stop-1"),
+        (14, "atlas:z1:l0"), (2, "service-2"), (2, "stop-2"),
+    ])
+    boot1_trace = [
+        (f"save {note_name} {note_text}", f"   saved name={note_name} bytes={len(note_bytes)} synced=1 readback=1\n"),
+        (f"cat {note_name}", f"   {note_text}\n"),
+        ("start", live("service", 1, [21])),
+        (
+            "reboot",
+            (
+                "   reaped pid=21 signal=9 code=-1\n"
+                "   stop id=1 refunded=4096 live=0 links=0 reserved=0\n   reboot jobs=0\n"
+            ),
+        ),
+    ]
+    boot2_trace = [
+        ("ls", f"   {note_name}\n   notes=1\n"),
+        (f"save {note_name} replaced", "   error: File exists (os error 17)\n"),
+        (f"cat {note_name}", f"   {note_text}\n"),
+        (f"wc {note_name}", f"   exec pid=31 exit=0 wc name={note_name} lines=1 words=3 bytes={len(note_bytes)}\n"),
+        ("witness", witness_text(hist2[:3])),
+        ("atlas 2", _sample_atlas(3, with_cut=True)),
+        ("start", live("service", 2, [32])),
+        ("ping 42", "   reply id/value=2 1346 input=42\n"),
+        ("stop", "   reaped pid=32 signal=9 code=-1\n   stop id=2 refunded=4096 live=0 links=0 reserved=0\n"),
+        ("witness", witness_text(hist2)),
+        ("quit", "   closed jobs=0\n"),
+    ]
+    start1 = check_storage(boot1_trace, 1, note_name, note_text, vol_clean, sec1)
+    require(note_offset(vol_tomb, "note-" + note_name, note_bytes) == start1, "tombstone dir entry broke note_offset")
+    check_storage(boot2_trace, 2, note_name, note_text, vol_clean, sec2)
+    tampered_vol = bytearray(vol_clean)
+    tampered_vol[start1] ^= 1
+    _expect_reject(lambda: check_storage(boot1_trace, 1, note_name, note_text, bytes(tampered_vol), sec1),
+                   "tampered DATA byte")
+    bad_dup_save = boot2_trace.copy()
+    bad_dup_save[1] = (bad_dup_save[1][0], f"   saved name={note_name} bytes=9 synced=1 readback=1\n")
+    _expect_reject(lambda: check_storage(bad_dup_save, 2, note_name, note_text, vol_clean, sec2),
+                   "accepted duplicate save")
+    bad_extra_boot1 = boot1_trace.copy()
+    bad_extra_boot1[2] = ("start", boot1_trace[2][1] + "   reaped pid=21 signal=9 code=-1\n")
+    _expect_reject(lambda: check_storage(bad_extra_boot1, 1, note_name, note_text, vol_clean, sec1),
+                   "extra exit on storage boot 1 start")
+
+    # 3. read_log & check_history (counts 0, 45, 441 + planted Witness & hash consistency defects).
+    for count_before in (0, 45, 441):
+        records = []
+        for number in range(1, count_before + 1):
+            records.append([(7, 2, 0, b"port-%d" % number), (10, 1, 0, b"raise-%d" % number),
+                            (2, 1, 0, b"conf=secret-%d" % number),
+                            (2, 1, 0, b"d" * (1 + number % 16))][min(number % 5, 3)])
+        past = Past(records)
+        steps = history_steps(past, "n00000001", "FrankenOS 12345678")
+        # Materialize deterministic 16-hex hashes bound to applied_seq so valid traces pass.
+        htrace = []
+        for q, want in steps:
+            seq_m = re.search(r"   applied_seq=(\d+)\n", want)
+            seq_tag = f"{int(seq_m[1]):016x}" if seq_m else "0" * 16
+            ch_tag = f"{(int(seq_m[1]) ^ 0x5a5a):016x}" if seq_m else "0" * 16
+            rendered = want.replace("chain_hash=" + "#" * 16, "chain_hash=" + ch_tag)
+            rendered = rendered.replace("digest=" + "#" * 16, "digest=" + seq_tag)
+            htrace.append((q, rendered))
+        ring = _build_witness_ring([r[0] for r in past.records])
+        check_history(htrace, steps, ring, past)
+        if count_before == 0:
+            # Planted defect: empty Witness block header with valid prev-link must be rejected!
+            empty_hdr = bytearray(ring)
+            last_link = past.records[-1][1]
+            nxt_idx = ((len(past.records) - 1) // 7 + 1) % LOG_BLOCKS
+            nxt_first = ((len(past.records) - 1) // 7 + 1) * 7 + 1
+            base = nxt_idx * 512
+            empty_hdr[base:base + 8] = b"FOSWITS1"
+            empty_hdr[base + 8:base + 12] = nxt_first.to_bytes(4, "little")
+            empty_hdr[base + 32:base + 64] = last_link
+            _expect_reject(lambda b=bytes(empty_hdr): read_log(b), "empty Witness header block")
+            # Planted defect: all-zero log rejected cleanly.
+            _expect_reject(lambda: read_log(bytes(LOG_BLOCKS * 512)), "all-zero Witness log")
+            # Planted defect: non-zero genesis hash in block 0 (with hashes recomputed) rejected!
+            bad_gen = bytearray(LOG_BLOCKS * 512)
+            gen_link = b"\x01" + bytes(31)
+            bad_gen[0:8] = b"FOSWITS1"
+            bad_gen[8:12] = (1).to_bytes(4, "little")
+            bad_gen[32:64] = gen_link
+            body = struct.pack("<8sIHBB16s", b"FOSWIT01", 1, 1, 1, 0, b"note-a")
+            bad_gen[64:128] = body + hashlib.sha256(gen_link + body).digest()
+            _expect_reject(lambda b=bytes(bad_gen): read_log(b), "non-zero genesis Witness hash")
+        # Planted defect: two atlas responses for the SAME applied_seq reporting conflicting digests!
+        seen_seq = {}
+        for idx, (q, ans) in enumerate(htrace):
+            m = re.search(r"   applied_seq=(\d+)\n   first_seq=(\d+)\n", ans)
+            if not m:
+                continue
+            key = (int(m[1]), int(m[2]))
+            if key in seen_seq:
+                bad_hist = htrace.copy()
+                bad_hist[idx] = (q, re.sub(r"chain_hash=[0-9a-f]{16}", "chain_hash=deadbeefcafebabe", ans, count=1))
+                _expect_reject(lambda h=bad_hist, s=steps, r=ring, p=past: check_history(h, s, r, p),
+                               f"conflicting chain_hash at same seq (count={count_before})")
+                break
+            seen_seq[key] = idx
+
+    # 4. receive & interact over real OS pipes (split prompt, leading prompt, missing NL, EOF, error recovery).
+    class _PipeProc:
+        def __init__(self, r_fd, w_buf):
+            self.stdout = os.fdopen(r_fd, "rb", buffering=0)
+            self.stdin = w_buf
+
+    def run_receive(chunks, **kwargs):
+        r_fd, w_fd = os.pipe()
+        def writer():
+            try:
+                for chunk in chunks:
+                    os.write(w_fd, chunk)
+            finally:
+                os.close(w_fd)
+        t = threading.Thread(target=writer)
+        t.start()
+        proc = _PipeProc(r_fd, io.BytesIO())
+        try:
+            return receive(proc, io.BytesIO(), 2.0, **kwargs)
+        finally:
+            proc.stdout.close()
+            t.join(timeout=2.0)
+
+    # Valid split-chunk initial banner + prompt.
+    got_init = run_receive([b"boot noise\n", BANNER, b" / x86_64\n", b"fos", b"> "], initial=True)
+    require(got_init == BANNER.decode("ascii") + " / x86_64\n", "split initial banner failed")
+    # Prompt before banner must fail.
+    _expect_reject(lambda: run_receive([b"fos> \n", BANNER, b"\nfos> "], initial=True), "prompt before banner")
+    # Leading extra prompt on normal response must fail.
+    _expect_reject(lambda: run_receive([b"fos> \nfos> "]), "leading extra prompt")
+    # Leading prompt on final response must fail.
+    _expect_reject(lambda: run_receive([b"fos> "], final=True), "leading prompt on final")
+    # Non-ASCII byte rejected.
+    _expect_reject(lambda: run_receive([b"   bad\x1b\nfos> "]), "escape byte in console response")
+    # Premature EOF before prompt rejected.
+    _expect_reject(lambda: run_receive([b"   partial\n"]), "premature EOF before prompt")
+
+    # Full interact() check: duplicate/error command recovery + clean shutdown + missing-newline rejection.
+    def run_interact(commands, replies):
+        c2p_r, c2p_w = os.pipe()
+        p2c_r, p2c_w = os.pipe()
+        sent = []
+        def fake_guest():
+            try:
+                os.write(c2p_w, BANNER + b"\nfos> ")
+                with os.fdopen(p2c_r, "rb", buffering=0) as r:
+                    for reply in replies:
+                        line = b""
+                        while not line.endswith(b"\n"):
+                            ch = r.read(1)
+                            if not ch:
+                                return
+                            line += ch
+                        sent.append(line.decode("ascii"))
+                        os.write(c2p_w, reply)
+            finally:
+                os.close(c2p_w)
+        t = threading.Thread(target=fake_guest)
+        t.start()
+        proc = _PipeProc(c2p_r, os.fdopen(p2c_w, "wb", buffering=0))
+        trace_out = []
+        try:
+            rebooted = interact(proc, io.BytesIO(), commands, trace_out, 2.0)
+            return rebooted, trace_out, sent
+        finally:
+            proc.stdin.close()
+            proc.stdout.close()
+            t.join(timeout=2.0)
+
+    rebooted, itrace, sent = run_interact(
+        ["start", "start", "bogus", "quit"],
+        [
+            b"   service id=1 ready=true pids=[5]\n   stages=1/2 links=0 reserved=4096/8192 bytes\nfos> ",
+            b"   error: File exists (os error 17)\nfos> ",
+            b"   error: invalid command (try help)\nfos> ",
+            b"   reaped pid=5 signal=9 code=-1\n   stop id=1 refunded=4096 live=0 links=0 reserved=0\n   closed jobs=0\n",
+        ],
+    )
+    require(not rebooted and len(itrace) == 4 and sent == ["start\n", "start\n", "bogus\n", "quit\n"],
+            "interact recovery sequence failed")
+    _expect_reject(lambda: run_interact(["quit"], [b"   closed jobs=0"]), "shutdown without trailing newline")
+    _expect_reject(lambda: run_interact(["bad\x1bcmd", "quit"], [b"   closed jobs=0\n"]),
+                   "invalid scripted command")
+    # Interactive clean EOF (fos-uqeza.8): EOFError sends quit and requires verified shutdown.
+    import builtins
+    orig_input = builtins.input
+    def _eof_input(_prompt=""):
+        raise EOFError
+    builtins.input = _eof_input
+    try:
+        eof_reboot, _, eof_sent = run_interact(None, [b"   closed jobs=0\n"])
+    finally:
+        builtins.input = orig_input
+    require(not eof_reboot and eof_sent == ["quit\n"], "interactive clean EOF did not drain with quit")
+    print(json.dumps({"status": "passed", "mode": "self-test", "tour_controls": len(tour_controls)}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=rel.GUEST_ARCHES, default="x86_64")
@@ -739,7 +1137,14 @@ def main():
     tours.add_argument("--history-tour", type=int, choices=(0, 45, 441), metavar="RECORDS",
                        help="ask Atlas about the past of a log that had 0 records, 45 (more than its text has "
                        "room for) or 441 (as many as it holds)")
+    tours.add_argument("--self-test", action="store_true",
+                       help="run deterministic offline unit and negative-control checks for the console judges")
     args = parser.parse_args()
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be a positive finite number")
+    if args.self_test:
+        run_self_test()
+        return 0
     if args.artifacts:
         if args.bin or args.efi or args.program:
             parser.error("use --artifacts alone or supply all three explicit paths")
@@ -769,7 +1174,7 @@ def main():
         code, event["reason"] = 1, str(exc)
     event["status"] = ("passed", "failed", "did_not_run")[code]
     if "root" in event:
-        with (Path(event["root"]) / "report.json").open("x") as f:
+        with (Path(event["root"]) / "report.json").open("x", encoding="utf-8") as f:
             json.dump(event, f, indent=2)
     print(json.dumps({k: v for k, v in event.items() if k in ("arch", "root", "status", "mode", "reason")}))
     return code
