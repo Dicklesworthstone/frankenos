@@ -144,7 +144,10 @@ def _decode_unique(text: str) -> dict:
     def _reject_constant(token: str):
         raise ValueError(f"non-finite JSON constant: {token!r}")
 
-    return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    try:
+        return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
 
 
 def _check_cargo_harness(log: str, rc: int | None) -> str:
@@ -206,6 +209,8 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
     base = manifest["base"]
     lane_row = manifest["subjects"][OBLIGATION]
     expected_fixture = lane_row["fixture"]
+    if not isinstance(expected_fixture, str) or not expected_fixture:
+        raise ValueError("missing lab04 expected fixture digest")
     canary = hashlib.sha256(run.encode("utf-8")).hexdigest()
     if canary in log:
         raise ValueError("unredacted lab04 canary in log")
@@ -225,6 +230,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
     count = len(CASES)
     if not lines:
         if summary is not None:
+            expected_unrun = [case_id for case_id, _, _, _ in CASES]
             if not isinstance(summary, dict) or set(summary.keys()) != SUMMARY_KEYS:
                 raise ValueError("malformed lab04 summary")
             if (
@@ -246,8 +252,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
                 or summary["failed"] != []
                 or summary["duplicates"] != []
                 or summary["foreign"] != []
-                or not isinstance(summary["unrun"], list)
-                or not all(isinstance(u, str) for u in summary["unrun"])
+                or summary["unrun"] != expected_unrun
             ):
                 raise ValueError("forged lab04 summary for zero rows")
         return False
@@ -278,6 +283,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             identity = (row["attempt"], row["tree"])
         if (
             not isinstance(identity[0], str)
+            or not isinstance(identity[1], str)
             or not re.fullmatch(r"fos-lab04-[\w-]+", identity[0])
             or (row["attempt"], row["tree"]) != identity
             or not re.fullmatch(source_re, row["tree"])
@@ -308,7 +314,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             raise ValueError(f"invalid detected_faults at step {step}")
         allowed_specs = expected_fault_specs(unit)
         if is_sens:
-            if len(faults) != len(allowed_specs):
+            if not allowed_specs or len(faults) != len(allowed_specs):
                 raise ValueError(f"sensitivity fault count mismatch at step {step}")
             for obs_f, allowed in zip(faults, allowed_specs, strict=True):
                 if obs_f not in allowed.split("|"):
@@ -488,8 +494,19 @@ class Lab04EvidenceTests(unittest.TestCase):
         # Without summary -> incomplete, NEVER passes!
         self.assertEqual(judge(self._render(harness, no_double_refund, None), 0, manifest, lane), "did not run")
 
-        # Zero executed rows -> did not run.
+        # Zero executed rows -> did not run; valid zero summary -> did not run; forged unrun -> failed.
         self.assertEqual(judge(harness, 0, manifest, lane), "did not run")
+        valid_zero_summary = dict(summary, passed=0, sensitivity_passed=0, unrun=[c for c, _, _, _ in CASES])
+        self.assertEqual(judge(self._render(harness, [], valid_zero_summary), 0, manifest, lane), "did not run")
+        forged_unrun_summary = dict(summary, passed=0, sensitivity_passed=0, unrun=[])
+        self.assertEqual(judge(self._render(harness, [], forged_unrun_summary), 0, manifest, lane), "failed")
+        bogus_unrun_summary = dict(summary, passed=0, sensitivity_passed=0, unrun=["fabricated-case"])
+        self.assertEqual(judge(self._render(harness, [], bogus_unrun_summary), 0, manifest, lane), "failed")
+        # Non-string tree in row -> raises ValueError cleanly and fails closed.
+        non_str_tree = [dict(rows[0], tree=123), *rows[1:]]
+        with self.assertRaises(ValueError):
+            complete(self._render(harness, non_str_tree, summary), manifest)
+        self.assertEqual(judge(self._render(harness, non_str_tree, summary), 0, manifest, lane), "failed")
         # Foreign run / tree -> failed.
         self.assertEqual(judge(valid_log, 0, dict(manifest, run="00000000-0000-0000-0000-00000000ffff"), lane), "failed")
         self.assertEqual(judge(valid_log, 0, dict(manifest, base="b" * 40), lane), "failed")

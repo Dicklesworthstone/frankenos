@@ -124,7 +124,7 @@ def sha256_file(path: Path) -> str:
 
 
 def is_sha256_hex(val: Any) -> bool:
-    return isinstance(val, str) and bool(re.fullmatch(r"[0-9a-f]{64}", val))
+    return isinstance(val, str) and bool(re.fullmatch(r"[0-9a-f]{64}", val)) and val != "0" * 64
 
 
 def _dict_or_empty(val: Any) -> dict[str, Any]:
@@ -158,11 +158,14 @@ def _reject_nonfinite_constant(token: str) -> Any:
 
 
 def _strict_json_loads(raw: str) -> Any:
-    return json.loads(
-        raw,
-        object_pairs_hook=_reject_duplicate_keys,
-        parse_constant=_reject_nonfinite_constant,
-    )
+    try:
+        return json.loads(
+            raw,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_nonfinite_constant,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
 
 
 def contains_canary(obj: Any, canary: str) -> bool:
@@ -746,6 +749,26 @@ def correlate_first_breath(
         rx_seq = witness.get("receive_seq")
         tx_seq = witness.get("send_seq")
         causal_witness = witness.get("causal_witness")
+        if any(ts is not None and (type(ts) is not int or ts < 0) for ts in (rx_ts, tx_ts)):
+            return _fail(
+                transition,
+                "INVALID_SEND_WITNESS",
+                f"{round_name} send_witness timestamps must be non-negative integers: rx_ts={rx_ts!r} tx_ts={tx_ts!r}",
+                step_num,
+                base_report,
+                owner_generation=expected_gens[w_svc],
+                expected="non_negative_int_timestamps",
+            )
+        if rx_ts is not None and tx_ts is not None and tx_ts < rx_ts:
+            return _fail(
+                transition,
+                "INVALID_SEND_WITNESS",
+                f"{round_name} send_witness inverted timestamps: send_ts={tx_ts} < receive_ts={rx_ts}",
+                step_num,
+                base_report,
+                owner_generation=expected_gens[w_svc],
+                expected="receive_ts<=send_ts",
+            )
         if (
             rx_ts is not None
             and tx_ts is not None
@@ -1620,15 +1643,15 @@ def correlate_first_breath(
                 expected=f"{svc_name} ready(gen={expected_r2_gens[svc_name]}) throughout round2",
             )
 
-    # If per-role generation maps are supplied on Round 2, validate every unaffected role stays gen 1!
+    # If per-role generation maps are supplied on Round 2, validate exact role inventory and every generation!
     for src_label, src_obj in (("client.round2", c2), ("peer.round2", p2), ("disk_reader.round2", d2)):
         role_gens = src_obj.get("service_generations")
         if role_gens is not None:
-            if not isinstance(role_gens, dict):
+            if not isinstance(role_gens, dict) or set(role_gens.keys()) != set(REQUIRED_SERVICES):
                 return _fail(
                     "T7_ROUND2_DISTINCT_REQUEST_AFTER_RESTART",
                     "STALE_SERVICE_GENERATION",
-                    f"{src_label}.service_generations must be a dict",
+                    f"{src_label}.service_generations must map exactly {list(REQUIRED_SERVICES)}",
                     7,
                     base_report,
                     owner_generation=2,
@@ -1636,7 +1659,7 @@ def correlate_first_breath(
                     expected=f"service_generations={expected_r2_gens}",
                 )
             for role_name, want_g in expected_r2_gens.items():
-                if role_name in role_gens and not _int_eq(role_gens[role_name], want_g):
+                if not _int_eq(role_gens[role_name], want_g):
                     return _fail(
                         "T7_ROUND2_DISTINCT_REQUEST_AFTER_RESTART",
                         "STALE_SERVICE_GENERATION",
@@ -2145,14 +2168,23 @@ def evaluate_prerequisites(
                 if not script.is_file():
                     prereqs[key] = {"status": "did_not_run", "embedding": "Simulated", "reason": f"missing harness {script.name}"}
                     continue
-                proc = subprocess.run(
-                    [sys.executable, "-IB", str(script), "--bin", str(nucleus_bin)],
-                    cwd=str(ROOT),
-                    capture_output=True,
-                    text=True,
-                    timeout=90,
-                    check=False,
-                )
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, "-IB", str(script), "--bin", str(nucleus_bin)],
+                        cwd=str(ROOT),
+                        capture_output=True,
+                        text=True,
+                        timeout=90,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    prereqs[key] = {
+                        "status": "did_not_run",
+                        "embedding": "Simulated",
+                        "reason": type(exc).__name__,
+                        "harness": script.name,
+                    }
+                    continue
                 prereqs[key] = {
                     "status": (
                         "passed"
@@ -2168,24 +2200,33 @@ def evaluate_prerequisites(
         if not ffsd_bin.is_file() or not sto_script.is_file():
             prereqs["STO.05"] = {"status": "did_not_run", "embedding": "Hosted+Simulated", "reason": "missing ffsd binary or harness"}
         else:
-            proc = subprocess.run(
-                [sys.executable, "-IB", str(sto_script), "--bin", str(ffsd_bin)],
-                cwd=str(ROOT),
-                capture_output=True,
-                text=True,
-                timeout=90,
-                check=False,
-            )
-            prereqs["STO.05"] = {
-                "status": (
-                    "passed"
-                    if proc.returncode == 0
-                    else ("did_not_run" if proc.returncode == 2 else "failed")
-                ),
-                "embedding": "Hosted+Simulated",
-                "exit_code": proc.returncode,
-                "harness": sto_script.name,
-            }
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-IB", str(sto_script), "--bin", str(ffsd_bin)],
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                prereqs["STO.05"] = {
+                    "status": "did_not_run",
+                    "embedding": "Hosted+Simulated",
+                    "reason": type(exc).__name__,
+                    "harness": sto_script.name,
+                }
+            else:
+                prereqs["STO.05"] = {
+                    "status": (
+                        "passed"
+                        if proc.returncode == 0
+                        else ("did_not_run" if proc.returncode == 2 else "failed")
+                    ),
+                    "embedding": "Hosted+Simulated",
+                    "exit_code": proc.returncode,
+                    "harness": sto_script.name,
+                }
     if native_guest_evidence is not None and not native_guest_evidence.is_file():
         prereqs["FRM.Native"]["reason"] = f"missing native evidence {native_guest_evidence}"
     return prereqs
@@ -2218,8 +2259,22 @@ def run_simulated_campaign(
 
     run_id = f"g1-fb-{uuid.uuid4().hex[:10]}"
     canary = f"CANARY_G1FB_{uuid.uuid4().hex[:10]}"
-    build_digest = sha256_file(nucleus_bin)
-    fix_digest = sha256_file(Path(__file__).resolve())
+    try:
+        build_digest = sha256_file(nucleus_bin)
+        fix_digest = sha256_file(Path(__file__).resolve())
+    except OSError as exc:
+        return 2, {
+            "status": "did_not_run",
+            "embedding": "Simulated",
+            "reason": f"unreadable binary or harness: {type(exc).__name__}",
+            "prerequisites": prereqs,
+        }
+
+    def _stream_contains_canary(part: bytes | str | None) -> bool:
+        if not part or not canary:
+            return False
+        text = part.decode("utf-8", errors="replace") if isinstance(part, bytes) else part
+        return canary in text
 
     def invoke(fault: str) -> tuple[dict[str, Any] | None, tuple[str, str], str, bool]:
         boot_id = f"sim-{run_id}-{fault}-{uuid.uuid4().hex[:6]}"
@@ -2251,6 +2306,13 @@ def run_simulated_campaign(
         if raw_canary_leaked:
             return None, (nonce1, nonce2), boot_id, True
         if proc.returncode != 0:
+            if proc.stdout.strip():
+                try:
+                    decoded_err = _strict_json_loads(proc.stdout)
+                except (ValueError, RecursionError):
+                    decoded_err = None
+                if decoded_err is not None and contains_canary(decoded_err, canary):
+                    return None, (nonce1, nonce2), boot_id, True
             raise RuntimeError(f"first-breath fault={fault} rc={proc.returncode}")
         obs = _producer_observation(
             proc.stdout, canary=canary, run=run_id, build_digest=build_digest,
@@ -2300,7 +2362,7 @@ def run_simulated_campaign(
             observation, nonces, boot_id, leaked = invoke(fault)
         except (OSError, subprocess.TimeoutExpired) as exc:
             if isinstance(exc, subprocess.TimeoutExpired) and any(
-                canary.encode() in (part or b"") for part in (exc.stdout, exc.stderr)
+                _stream_contains_canary(part) for part in (exc.stdout, exc.stderr)
             ):
                 return _raw_canary_fail_report("", fault)
             return {"verdict": "did_not_run", "ownership_proven": False,
@@ -3147,6 +3209,47 @@ class FirstBreathCorrelatorUnitTests(unittest.TestCase):
         for malformed in ("null", "[]", '{"manifest": {}, "manifest": {}}', '{"unknown": NaN}'):
             with self.assertRaises(ValueError):
                 _producer_observation(malformed, canary=marker, **trusted)
+
+    def test_35_rejects_inverted_or_non_int_send_timestamps_partial_role_maps_and_zero_digests(self) -> None:
+        obs, nonces = self._base()
+        obs["client"]["round1"]["send_witness"].update(receive_ts=2000, send_ts=1000)
+        rep = correlate_first_breath(obs, expected_nonces=nonces)
+        self.assertEqual((rep["verdict"], rep["first_mismatch_code"]), ("failed", "INVALID_SEND_WITNESS"))
+
+        for bad_ts in (True, "1000", -1):
+            obs_t, nonces = self._base()
+            obs_t["client"]["round1"]["send_witness"].update(receive_ts=bad_ts, send_ts=2000)
+            rep_t = correlate_first_breath(obs_t, expected_nonces=nonces)
+            self.assertEqual((rep_t["verdict"], rep_t["first_mismatch_code"]), ("failed", "INVALID_SEND_WITNESS"))
+
+        # Partial or rogue service_generations map must fail closed rather than silently skipping omitted roles.
+        for bad_map in ({}, {"ffsd": 2}, {"blockd": 1, "ffsd": 2, "netd": 1, "client": 1, "rogue": 1}):
+            obs_m, nonces = self._base()
+            obs_m["client"]["round2"]["service_generations"] = bad_map
+            rep_m = correlate_first_breath(obs_m, expected_nonces=nonces)
+            self.assertEqual((rep_m["verdict"], rep_m["first_mismatch_code"]), ("failed", "STALE_SERVICE_GENERATION"))
+
+        # All-zero manifest digests must fail closed as INVALID_BOOT_MANIFEST.
+        for field in ("build_digest", "fixture_digest"):
+            obs_z, nonces = self._base()
+            obs_z["manifest"][field] = "0" * 64
+            rep_z = correlate_first_breath(obs_z, expected_nonces=nonces)
+            self.assertEqual((rep_z["verdict"], rep_z["first_mismatch_code"]), ("failed", "INVALID_BOOT_MANIFEST"))
+
+    def test_36_evaluate_prerequisites_handles_timeout_without_aborting_remaining_prereqs(self) -> None:
+        from unittest import mock
+
+        def _fake_run(cmd, **_kwargs):
+            if "test_rtm07_e2e.py" in cmd[2]:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=90)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(subprocess, "run", side_effect=_fake_run):
+            prereqs = evaluate_prerequisites(nucleus_bin=Path(__file__).resolve(), ffsd_bin=None)
+        self.assertEqual(prereqs["RTM.07"]["status"], "did_not_run")
+        self.assertEqual(prereqs["RTM.07"]["reason"], "TimeoutExpired")
+        self.assertEqual(prereqs["NET.02"]["status"], "passed")
+        self.assertEqual(prereqs["GFT.07"]["status"], "passed")
 
 
 def main() -> int:

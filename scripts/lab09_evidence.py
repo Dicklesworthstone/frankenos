@@ -160,7 +160,10 @@ def _decode_unique(text: str) -> dict:
     def _reject_constant(token: str):
         raise ValueError(f"non-finite JSON constant: {token!r}")
 
-    return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    try:
+        return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
 
 
 def _check_cargo_harness(log: str, rc: int | None) -> str:
@@ -219,6 +222,8 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
     base = manifest["base"]
     lane_row = manifest["subjects"][OBLIGATION]
     expected_fixture = lane_row["fixture"]
+    if not isinstance(expected_fixture, str) or not expected_fixture:
+        raise ValueError("missing lab09 expected fixture digest")
     canary = hashlib.sha256(run.encode("utf-8")).hexdigest()
     if canary in log:
         raise ValueError("unredacted lab09 canary in log")
@@ -238,6 +243,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
     count = len(CASES)
     if not lines:
         if summary is not None:
+            expected_unrun = [case_id for case_id, _, _, _ in CASES]
             if not isinstance(summary, dict) or set(summary.keys()) != SUMMARY_KEYS:
                 raise ValueError("malformed lab09 summary")
             if (
@@ -257,8 +263,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
                 or summary["failed"] != []
                 or summary["duplicates"] != []
                 or summary["foreign"] != []
-                or not isinstance(summary["unrun"], list)
-                or not all(isinstance(u, str) for u in summary["unrun"])
+                or summary["unrun"] != expected_unrun
             ):
                 raise ValueError("forged lab09 summary for zero rows")
         return False
@@ -267,6 +272,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
     identity: tuple[str, str] | None = None
     prev_step = 0
     minimized_hashes: dict[str, str] = {}
+    minimized_replays: dict[str, str] = {}
     replay_hashes: dict[str, str] = {}
 
     for line in lines:
@@ -286,6 +292,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             identity = (row["attempt"], row["tree"])
         if (
             not isinstance(identity[0], str)
+            or not isinstance(identity[1], str)
             or not re.fullmatch(r"fos-lab09-[\w-]+", identity[0])
             or (row["attempt"], row["tree"]) != identity
             or not re.fullmatch(source_re, row["tree"])
@@ -307,32 +314,43 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         ):
             raise ValueError(f"invalid lab09 observation at step {step}")
 
-        if want_target is not None and row["parser_target"] != want_target:
+        if row["parser_target"] != want_target:
             raise ValueError(
                 f"cross-target minimized replay substitution at step {step}: "
                 f"expected target {want_target}, observed {row['parser_target']}"
             )
-        if want_err is not None and row["error_code"] != want_err:
+        if row["error_code"] != want_err:
             raise ValueError(
                 f"wrong parser defect classification at step {step}: "
                 f"expected {want_err}, observed {row['error_code']}"
             )
+        rep_dig = row["replay_digest"]
+        if want_err is not None:
+            if not isinstance(rep_dig, str) or not re.fullmatch(r"[0-9a-f]{64}", rep_dig) or rep_dig == "0" * 64:
+                raise ValueError(f"invalid or missing replay_digest at step {step}")
+        elif rep_dig is not None:
+            raise ValueError(f"unexpected replay_digest on non-defect step {step}")
 
         if case_id in MINIMIZE_CASES:
             tgt = MINIMIZE_CASES[case_id]
             min_sha = row["minimized_sha256"]
-            if not isinstance(min_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", min_sha):
+            if not isinstance(min_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", min_sha) or min_sha == "0" * 64:
                 raise ValueError(f"missing minimized_sha256 for {case_id}")
             minimized_hashes[tgt] = min_sha
+            minimized_replays[tgt] = rep_dig
         elif case_id in REPLAY_MINIMIZED_CASES:
             tgt = REPLAY_MINIMIZED_CASES[case_id]
             inp_sha = row["input_sha256"]
-            if not isinstance(inp_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", inp_sha):
+            if not isinstance(inp_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", inp_sha) or inp_sha == "0" * 64:
                 raise ValueError(f"missing input_sha256 for {case_id}")
             if tgt not in minimized_hashes or inp_sha != minimized_hashes[tgt]:
                 raise ValueError(
                     f"cross-target minimized replay substitution for {tgt}: "
                     f"input {inp_sha} != minimized {minimized_hashes.get(tgt)}"
+                )
+            if rep_dig != minimized_replays.get(tgt):
+                raise ValueError(
+                    f"replay_digest mismatch for minimized {tgt}: {rep_dig} != {minimized_replays.get(tgt)}"
                 )
             replay_hashes[tgt] = inp_sha
 
@@ -470,7 +488,9 @@ class Lab09EvidenceTests(unittest.TestCase):
                 observed=exp_rc,
                 parser_target=want_target,
                 error_code=want_err,
-                replay_digest=("3" * 64) if want_err else None,
+                replay_digest=(
+                    ("3" * 64 if want_target == "boot_info" else "4" * 64) if want_err else None
+                ),
                 input_sha256=inp_sha,
                 minimized_sha256=min_sha,
                 matched=True,
@@ -524,8 +544,33 @@ class Lab09EvidenceTests(unittest.TestCase):
             complete(self._render(harness, swapped_target, summary), manifest)
         self.assertEqual(judge(self._render(harness, swapped_target, summary), 0, manifest, lane), "failed")
 
-        # Zero executed rows -> did not run.
+        # Zero executed rows -> did not run; valid zero summary -> did not run; forged unrun -> failed.
         self.assertEqual(judge(harness, 0, manifest, lane), "did not run")
+        valid_zero_summary = dict(summary, passed=0, unrun=[c for c, _, _, _ in CASES])
+        self.assertEqual(judge(self._render(harness, [], valid_zero_summary), 0, manifest, lane), "did not run")
+        forged_unrun_summary = dict(summary, passed=0, unrun=[])
+        self.assertEqual(judge(self._render(harness, [], forged_unrun_summary), 0, manifest, lane), "failed")
+        bogus_unrun_summary = dict(summary, passed=0, unrun=["fabricated-case"])
+        self.assertEqual(judge(self._render(harness, [], bogus_unrun_summary), 0, manifest, lane), "failed")
+
+        # Missing/zero replay_digest, all-zero minimized digest, mismatched replay_digest, or unexpected defect on positive row -> failed.
+        bad_rep_none = [dict(r) for r in rows]
+        bad_rep_none[boot_replay_idx]["replay_digest"] = None
+        self.assertEqual(judge(self._render(harness, bad_rep_none, summary), 0, manifest, lane), "failed")
+        bad_rep_zero = [dict(r) for r in rows]
+        bad_rep_zero[boot_replay_idx]["replay_digest"] = "0" * 64
+        self.assertEqual(judge(self._render(harness, bad_rep_zero, summary), 0, manifest, lane), "failed")
+        bad_rep_mismatch = [dict(r) for r in rows]
+        bad_rep_mismatch[boot_replay_idx]["replay_digest"] = "9" * 64
+        self.assertEqual(judge(self._render(harness, bad_rep_mismatch, summary), 0, manifest, lane), "failed")
+        boot_min_idx = next(i for i, r in enumerate(rows) if r["case"] == "fos-2ii-minimize-padded-boot-overflow")
+        zero_min = [dict(r) for r in rows]
+        zero_min[boot_min_idx]["minimized_sha256"] = "0" * 64
+        zero_min[boot_replay_idx]["input_sha256"] = "0" * 64
+        self.assertEqual(judge(self._render(harness, zero_min, summary), 0, manifest, lane), "failed")
+        injected_err = [dict(r) for r in rows]
+        injected_err[0]["error_code"] = "ExtentOverflow"
+        self.assertEqual(judge(self._render(harness, injected_err, summary), 0, manifest, lane), "failed")
         # Omitted row with forged summary -> failed.
         self.assertEqual(judge(self._render(harness, rows[:-1], summary), 0, manifest, lane), "failed")
         # Foreign run / tree -> failed.

@@ -190,6 +190,9 @@ def complete(log, manifest, decode, interrupted):
         if identity is None:
             identity = row["attempt"], row["tree"]
         if ((row["attempt"], row["tree"]) != identity or row["run"] != run
+                or not isinstance(row["attempt"], str)
+                or not isinstance(row["tree"], str)
+                or not isinstance(row["reason"], str)
                 or not re.fullmatch(r"fos-gov09-e2e-[\w-]+", row["attempt"])
                 or not re.fullmatch(source, row["tree"]) or row["case"] != case
                 or row["embedding"] != "Static" or row["target"] != "fos-mir-gate"
@@ -277,7 +280,7 @@ def _extract_hex_token(output, key):
         return None
     prefix = f"{key}="
     vals = [f[len(prefix):] for f in output.split() if f.startswith(prefix)]
-    if len(vals) != 1 or not re.fullmatch("[a-f0-9]{64}", vals[0]):
+    if len(vals) != 1 or not re.fullmatch("[a-f0-9]{64}", vals[0]) or vals[0] == "0" * 64:
         return None
     return vals[0]
 
@@ -451,12 +454,18 @@ def complete_g1(log, manifest, decode, interrupted):
     return exact
 
 
-def _g2_tokens_ok(output, required):
+def _g2_tokens_ok(output, required, code=None):
+    if not isinstance(output, str):
+        return False
     fields = set(output.split())
+    if code is not None:
+        if code != 0 and "status=passed" in fields:
+            return False
+        if code == 0 and ("status=failed" in fields or "status=unavailable" in fields):
+            return False
     for tok in required:
         if tok == "record=":
-            vals = [f[len("record="):] for f in output.split() if f.startswith("record=")]
-            if len(vals) != 1 or not re.fullmatch("[a-f0-9]{64}", vals[0]):
+            if _extract_hex_token(output, "record") is None:
                 return False
         elif tok not in fields:
             return False
@@ -468,7 +477,7 @@ def judge_g2(log, rc, manifest, decode, interrupted):
     run, tree = manifest["run"], manifest["tree"]
     if hashlib.sha256(run.encode()).hexdigest() in log:
         return "failed"
-    if rc not in (0, 1, 2) and not interrupted:
+    if isinstance(rc, bool) or (rc not in (0, 1, 2) and not interrupted):
         return "failed"
     lines = [line for line in log.splitlines()
              if line.startswith(("row=gov09-g2 ", "row=gov09-g2-summary "))]
@@ -483,8 +492,13 @@ def judge_g2(log, rc, manifest, decode, interrupted):
         if not isinstance(summary, dict):
             return "failed"
     # The replay names the binary this lane actually ran (fos-486xw).
-    command = manifest["commands"][G2_LANE]
-    binary = command[command.index("--bin") + 1]
+    command = manifest.get("commands", {}).get(G2_LANE)
+    if not isinstance(command, (list, tuple)) or "--bin" not in command:
+        return "failed"
+    bin_idx = command.index("--bin") + 1
+    if bin_idx >= len(command) or not isinstance(command[bin_idx], str) or not command[bin_idx]:
+        return "failed"
+    binary = command[bin_idx]
     replay = f"FOS_GENMC_RUN={run} python3 -IB scripts/test_gov09_g2_e2e.py --bin {binary}"
     count = len(G2_CASES)
     if not lines:
@@ -562,7 +576,7 @@ def judge_g2(log, rc, manifest, decode, interrupted):
                     or not isinstance(row.get("fixture"), str)
                     or not re.fullmatch("[a-f0-9]{64}", row["fixture"])
                     or not isinstance(row.get("diagnostic"), str)
-                    or not _g2_tokens_ok(row["diagnostic"], tokens)):
+                    or not _g2_tokens_ok(row["diagnostic"], tokens, code)):
                 return "failed"
             if case == "control-bounded-clean":
                 control_record = _extract_hex_token(row["diagnostic"], "record")
@@ -593,3 +607,99 @@ def judge_g2(log, rc, manifest, decode, interrupted):
             return "passed"
         return "failed"
     return "did not run"
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+    import sys
+    import unittest
+
+    def _strict_decode(text):
+        def _unique(pairs):
+            if len(pairs) != len(dict(pairs)):
+                raise ValueError("duplicate JSON key")
+            return dict(pairs)
+
+        def _reject(tok):
+            raise ValueError(f"non-finite JSON constant: {tok!r}")
+
+        try:
+            return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON: {exc}") from exc
+
+    class MirEvidenceTests(unittest.TestCase):
+        def test_g2_rejects_contradictory_status_zero_record_bool_rc_and_missing_bin(self):
+            run = str(uuid.uuid4())
+            tree = "c" * 40
+            binary = "target/fos-mir-gate"
+            replay = f"FOS_GENMC_RUN={run} python3 -IB scripts/test_gov09_g2_e2e.py --bin {binary}"
+            manifest = dict(
+                run=run,
+                tree=tree,
+                base=tree,
+                mode="committed",
+                commands={G2_LANE: ["python3", "-IB", "scripts/test_gov09_g2_e2e.py", "--bin", binary]},
+            )
+            lines = []
+            for step, (case, code, tokens) in enumerate(G2_CASES, 1):
+                diag = " ".join((t + "a" * 64 if t == "record=" else t) for t in tokens)
+                ev = dict(
+                    run=run, attempt="fos-gov09-g2-e2e-unit", case=case, step=step,
+                    tree=tree, target="fos-mir-gate", embedding="Static",
+                    expected=code, reason=",".join(tokens), units=[], replay_cmd=replay,
+                    status="matched", observed=code, matched=True, fixture="e" * 64,
+                    diagnostic=diag, leaked_canary=False, elapsed_ms=1, first_divergence=None,
+                )
+                lines.append("row=gov09-g2 " + json.dumps(ev, sort_keys=True, separators=(",", ":")))
+            summary = dict(
+                run=run, attempt="fos-gov09-g2-e2e-unit", tree=tree, embedding="Static",
+                expected=len(G2_CASES), passed=len(G2_CASES), failed=[], unrun=[],
+                duplicates=[], foreign=[], events="events.jsonl", replay_cmd=replay,
+            )
+            lines.append("row=gov09-g2-summary " + json.dumps(summary, sort_keys=True))
+            full_log = "\n".join(lines)
+
+            self.assertEqual(judge_g2(full_log, 0, manifest, _strict_decode, False), "passed")
+            # Bool rc=False must NOT pass as rc=0!
+            self.assertEqual(judge_g2(full_log, False, manifest, _strict_decode, False), "failed")
+            # Missing or trailing --bin in command fails closed instead of raising ValueError/IndexError!
+            for bad_cmd in (["python3", "scripts/test_gov09_g2_e2e.py"], ["python3", "--bin"]):
+                bad_m = dict(manifest, commands={G2_LANE: bad_cmd})
+                self.assertEqual(judge_g2(full_log, 0, bad_m, _strict_decode, False), "failed")
+            # All-zero record digest must be rejected!
+            zero_log = full_log.replace("a" * 64, "0" * 64)
+            self.assertEqual(judge_g2(zero_log, 0, manifest, _strict_decode, False), "failed")
+            # Contradictory status=passed on non-zero failure case must be rejected!
+            contradictory = full_log.replace("status=failed rule=GENMC_VIOLATION", "status=passed status=failed rule=GENMC_VIOLATION", 1)
+            self.assertEqual(judge_g2(contradictory, 0, manifest, _strict_decode, False), "failed")
+            # Contradictory status=failed on rc=0 case must be rejected!
+            contradictory0 = full_log.replace("status=passed mode=genmc", "status=passed status=failed mode=genmc", 1)
+            self.assertEqual(judge_g2(contradictory0, 0, manifest, _strict_decode, False), "failed")
+
+        def test_g0_non_string_fields_raise_value_error(self):
+            run = str(uuid.uuid4())
+            manifest = dict(
+                run=run, base="a" * 40, mode="committed",
+                commands={LANE: ["--no-overlay"]},
+                mir_inputs={case: "f" * 64 for case, _, _ in CASES},
+            )
+            bad_row = dict(
+                run=run, attempt=123, tree="a" * 40, step=1, case=CASES[0][0],
+                target="fos-mir-gate", embedding="Static", fixture="f" * 64,
+                expected=0, observed=0, reason=123, diagnostic="status=passed",
+                matched=True, leaked_canary=False, elapsed_ms=1, first_divergence=None,
+                replay_cmd=REPLAY,
+            )
+            with self.assertRaises(ValueError):
+                complete("row=gov09 " + json.dumps(bad_row), manifest, _strict_decode, False)
+
+    parser = argparse.ArgumentParser(description="GOV.09 MIR verification contract self-test.")
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+    if args.self_test:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(MirEvidenceTests)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        sys.exit(0 if res.wasSuccessful() else 1)
+    parser.error("use --self-test")

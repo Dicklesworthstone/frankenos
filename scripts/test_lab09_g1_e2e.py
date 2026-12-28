@@ -337,9 +337,72 @@ def expected_corpus_result(omit: str | None = None) -> dict[str, object]:
 
 
 def git_tree() -> str:
-    proc = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD^{tree}"], capture_output=True, text=True, timeout=15)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD^{tree}"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unbound"
     t = proc.stdout.strip()
     return t if proc.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", t) else "unbound"
+
+
+def _contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    if isinstance(obj, str):
+        return canary in obj
+    if isinstance(obj, dict):
+        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_canary(item, canary) for item in obj)
+    return False
+
+
+def _validate_minimized_payload(payload: dict, out_path: Path, orig_len: int) -> str | None:
+    if not out_path.is_file():
+        return "missing minimized output"
+    data = out_path.read_bytes()
+    if not 0 < len(data) < orig_len:
+        return "minimized file did not shrink"
+    min_len = payload.get("minimized_len")
+    min_sha = payload.get("minimized_sha256")
+    if (
+        type(min_len) is not int
+        or min_len != len(data)
+        or not isinstance(min_sha, str)
+        or min_sha == "0" * 64
+        or min_sha != sha256_bytes(data)
+    ):
+        return "minimized metadata mismatch"
+    return None
+
+
+def _validate_campaign_payload(payload: dict, first_camp: dict | None) -> tuple[str | None, dict | None]:
+    dig = payload.get("campaign_digest")
+    if not isinstance(dig, str) or not re.fullmatch(r"[0-9a-f]{64}", dig) or dig == "0" * 64:
+        return "invalid campaign_digest", first_camp
+    for tgt, floor in (("ipc_abi", 260), ("storage_extent", 258), ("net_frame", 258)):
+        row = payload.get(tgt)
+        if (
+            not isinstance(row, dict)
+            or type(row.get("inputs")) is not int
+            or row["inputs"] != floor
+            or type(row.get("branches_hit")) is not int
+            or type(row.get("branches_total")) is not int
+            or row["branches_total"] != 12
+            or not 0 < row["branches_hit"] <= 12
+        ):
+            return f"invalid {tgt} coverage: {row}", first_camp
+    if first_camp is None:
+        return None, payload
+    if json.dumps(first_camp, sort_keys=True, allow_nan=False) != json.dumps(payload, sort_keys=True, allow_nan=False):
+        return "seeded campaign diverged on repeat", first_camp
+    return None, first_camp
 
 
 def run_e2e(bin_path: Path, tree: str, events_out: Path | None) -> int:
@@ -361,16 +424,31 @@ def run_e2e(bin_path: Path, tree: str, events_out: Path | None) -> int:
         return 2
 
     binary = bin_path.resolve()
-    scratch_base = os.getenv("BIG_SCRATCH") or tempfile.gettempdir()
-    scratch = Path(tempfile.mkdtemp(prefix="lab09-g1-e2e-", dir=scratch_base))
-    meta = {
-        "run": run_id,
-        "tree": tree,
-        "runner_sha256": sha256_bytes(Path(__file__).read_bytes()),
-        "subject_sha256": sha256_bytes(binary.read_bytes()),
-        "target": f"{platform.machine()}-{platform.system()}",
-        "embedding": "Simulated",
-    }
+    try:
+        scratch = Path(tempfile.mkdtemp(prefix="lab09-g1-e2e-", dir=os.getenv("BIG_SCRATCH") or None))
+        meta = {
+            "run": run_id,
+            "tree": tree,
+            "runner_sha256": sha256_bytes(Path(__file__).read_bytes()),
+            "subject_sha256": sha256_bytes(binary.read_bytes()),
+            "target": f"{platform.machine()}-{platform.system()}",
+            "embedding": "Simulated",
+        }
+    except OSError as exc:
+        print(
+            json.dumps(
+                dict(
+                    status="did-not-run",
+                    run=run_id,
+                    tree=tree,
+                    embedding="Simulated",
+                    error=f"unavailable binary or scratch: {type(exc).__name__}",
+                ),
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
     events: list[dict[str, object]] = []
 
     def exec_case(
@@ -406,6 +484,9 @@ def run_e2e(bin_path: Path, tree: str, events_out: Path | None) -> int:
                     raise Unavailable("subject unavailable")
                 raise Invalid(f"expected exit {expected_exit}, observed {proc.returncode}")
             payload = decode(proc.stdout)
+            if _contains_canary(payload, canary):
+                leaked = True
+                raise Invalid("canary leaked")
             if not isinstance(payload, dict):
                 raise Invalid("expected JSON object")
             if payload.get("status") in ("passed", "failed", "unavailable"):
@@ -678,14 +759,7 @@ def run_e2e(bin_path: Path, tree: str, events_out: Path | None) -> int:
         expected_sig = sig(target, code, "version=99")
 
         def check_min(payload: dict, out_path: Path = dst, orig_len: int = len(orig)) -> str | None:
-            if not out_path.is_file():
-                return "missing minimized output"
-            data = out_path.read_bytes()
-            if not 0 < len(data) < orig_len:
-                return "minimized file did not shrink"
-            if payload.get("minimized_len") != len(data) or payload.get("minimized_sha256") != sha256_bytes(data):
-                return "minimized metadata mismatch"
-            return None
+            return _validate_minimized_payload(payload, out_path, orig_len)
 
         exec_case(
             f"g1-minimize-padded-{short}-version",
@@ -720,25 +794,8 @@ def run_e2e(bin_path: Path, tree: str, events_out: Path | None) -> int:
 
     def check_campaign(payload: dict) -> str | None:
         nonlocal first_camp
-        dig = payload.get("campaign_digest")
-        if not isinstance(dig, str) or not re.fullmatch(r"[0-9a-f]{64}", dig):
-            return "invalid campaign_digest"
-        for tgt, floor in (("ipc_abi", 260), ("storage_extent", 258), ("net_frame", 258)):
-            row = payload.get(tgt)
-            if (
-                not isinstance(row, dict)
-                or type(row.get("inputs")) is not int
-                or row["inputs"] != floor
-                or type(row.get("branches_hit")) is not int
-                or row.get("branches_total") != 12
-                or not 0 < row["branches_hit"] <= 12
-            ):
-                return f"invalid {tgt} coverage: {row}"
-        if first_camp is None:
-            first_camp = payload
-        elif first_camp != payload:
-            return "seeded campaign diverged on repeat"
-        return None
+        err, first_camp = _validate_campaign_payload(payload, first_camp)
+        return err
 
     for attempt, cname in enumerate(("g1-seeded-campaign-run-a", "g1-seeded-campaign-determinism-b"), start=1):
         exec_case(
@@ -769,10 +826,18 @@ def run_e2e(bin_path: Path, tree: str, events_out: Path | None) -> int:
 
     code, summary = reconcile(CASES, events)
     out_path = events_out or (scratch / "events.jsonl")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("x", encoding="utf-8") as fh:
-        for ev in events:
-            fh.write(json.dumps(ev, sort_keys=True) + "\n")
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("x", encoding="utf-8") as fh:
+            for ev in events:
+                fh.write(json.dumps(ev, sort_keys=True) + "\n")
+    except OSError:
+        summary.update(meta, events_path=str(out_path), qualifies_product_integration=False, write_error="output unavailable")
+        if code != 1:
+            summary["status"] = "did-not-run"
+            code = 2
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return code
     summary.update(meta, events_path=str(out_path), qualifies_product_integration=False)
     print(json.dumps(summary, indent=2, sort_keys=True))
     return code
@@ -791,6 +856,8 @@ def main(argv: list[str] | None = None) -> int:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Lab09G1UnitTests)
         return 0 if unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite).wasSuccessful() else 1
 
+    if args.tree is not None and not re.fullmatch(r"unbound|[0-9a-f]{40}|[0-9a-f]{64}", args.tree):
+        parser.error("expected a valid tree ID")
     tree = args.tree or git_tree()
     return run_e2e(args.bin, tree, args.events)
 
@@ -856,6 +923,33 @@ class Lab09G1UnitTests(unittest.TestCase):
         bad[0] = dict(case=CASES[0], status="failed", first_divergence="unexpected success")
         c_fail, s_fail = reconcile(CASES, bad)
         self.assertEqual((c_fail, s_fail["status"], s_fail["cases_failed"]), (1, "failed", 1))
+
+        # Minimized & campaign validators reject bool/float coercion, zero digests, and subtle type drift.
+        with tempfile.TemporaryDirectory(prefix="fos-lab09-g1-unit-", dir=os.getenv("BIG_SCRATCH") or None) as tmp:
+            out_p = Path(tmp) / "min.bin"
+            out_p.write_bytes(b"\x01")
+            good_min = {"minimized_len": 1, "minimized_sha256": sha256_bytes(b"\x01")}
+            self.assertIsNone(_validate_minimized_payload(good_min, out_p, 10))
+            self.assertIsNotNone(_validate_minimized_payload(dict(good_min, minimized_len=True), out_p, 10))
+            self.assertIsNotNone(_validate_minimized_payload(dict(good_min, minimized_len=1.0), out_p, 10))
+            self.assertIsNotNone(_validate_minimized_payload(dict(good_min, minimized_sha256="0" * 64), out_p, 10))
+
+        camp = {
+            "campaign_digest": "a" * 64,
+            "ipc_abi": {"inputs": 260, "branches_hit": 5, "branches_total": 12},
+            "storage_extent": {"inputs": 258, "branches_hit": 4, "branches_total": 12},
+            "net_frame": {"inputs": 258, "branches_hit": 4, "branches_total": 12},
+            "extra": 1,
+        }
+        err1, saved = _validate_campaign_payload(camp, None)
+        self.assertIsNone(err1)
+        self.assertIsNone(_validate_campaign_payload(dict(camp), saved)[0])
+        self.assertIsNotNone(_validate_campaign_payload(dict(camp, extra=True), saved)[0])
+        self.assertIsNotNone(_validate_campaign_payload(dict(camp, campaign_digest="0" * 64), None)[0])
+        float_branches = dict(camp, ipc_abi={"inputs": 260, "branches_hit": 5, "branches_total": 12.0})
+        self.assertIsNotNone(_validate_campaign_payload(float_branches, None)[0])
+        self.assertTrue(_contains_canary({"nested": ["ok", "CANARY_SECRET"]}, "CANARY_SECRET"))
+        self.assertFalse(_contains_canary({"nested": ["ok"]}, "CANARY_SECRET"))
 
 
 if __name__ == "__main__":

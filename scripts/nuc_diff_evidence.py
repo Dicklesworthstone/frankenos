@@ -361,24 +361,34 @@ def _decode_unique(text: str) -> dict:
     def _reject_constant(token: str):
         raise ValueError(f"non-finite JSON constant: {token!r}")
 
-    return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    try:
+        return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
 
 
 def _run_bin(binary: Path, args: list[str], canary: str, timeout: int = 300) -> tuple[int, dict | None, bool, str]:
+    resolved = binary.resolve()
+    bin_str = str(resolved)
+    if "\x00" in bin_str or not resolved.is_file() or not os.access(resolved, os.X_OK):
+        return 2, None, False, "binary_unavailable"
     env = {**os.environ, "FOS_NUC_DIFF_CANARY": canary}
     try:
-        proc = subprocess.run(
-            [str(binary), *args],
+        proc = subprocess.run(  # ubs:ignore — resolved executable verified regular+X_OK, argv list without shell
+            [bin_str, *args],
             capture_output=True,
             text=True,
             env=env,
             timeout=timeout,
+            check=False,
         )
     except subprocess.TimeoutExpired as exc:
         out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         combined = out_s + "\n" + err_s
         return 124, None, (canary in combined), combined
+    except OSError as exc:
+        return 2, None, False, type(exc).__name__
     combined = proc.stdout + "\n" + proc.stderr
     leaked = canary in combined
     payload = None
@@ -437,36 +447,48 @@ def evaluate_granule_verdicts(rows: list[dict], manifest: dict) -> dict[int, str
     """Evaluate 4 KiB and 16 KiB campaign rows independently so a short 16 KiB run preserves 4 KiB."""
     run = manifest["run"]
     expected_fixture = manifest["subjects"][OBLIGATION]["fixture"]
-    by_case = {r.get("case"): r for r in rows if isinstance(r, dict)}
+    by_case: dict[str, list[dict]] = {}
+    for r in rows:
+        if isinstance(r, dict) and isinstance(r.get("case"), str):
+            by_case.setdefault(r["case"], []).append(r)
     out: dict[int, str] = {}
     cov_by_page: dict[int, str] = {}
     for page, primary, repeat, seeds in (
         (4096, "objects-v1-4k-16384-seeds", "objects-v1-4k-repeat-determinism", SEEDS_4K),
         (16384, "objects-v1-16k-16384-seeds", "objects-v1-16k-repeat-determinism", SEEDS_16K),
     ):
-        r1, r2 = by_case.get(primary), by_case.get(repeat)
-        if r1 is None and r2 is None:
+        l1, l2 = by_case.get(primary, []), by_case.get(repeat, [])
+        if not l1 and not l2:
             out[page] = "did not run"
             continue
-        if r1 is None or r2 is None:
+        if len(l1) != 1 or len(l2) != 1:
             out[page] = "failed"
             continue
+        r1, r2 = l1[0], l2[0]
         want_ops = seeds * STEPS_PER_SEED
         want_diag = objects_diagnostic(page, seeds)
         ok = True
         for r in (r1, r2):
             cov = r.get("coverage_sha256")
+            dig = r.get("result_digest")
             if (
                 r.get("run") != run
                 or r.get("fixture") != expected_fixture
+                or type(r.get("expected")) is not int
                 or r.get("expected") != 0
+                or type(r.get("observed")) is not int
                 or r.get("observed") != 0
+                or type(r.get("expected_ops")) is not int
                 or r.get("expected_ops") != want_ops
+                or type(r.get("observed_ops")) is not int
                 or r.get("observed_ops") != want_ops
                 or r.get("diagnostic") != want_diag
                 or r.get("matched") is not True
                 or r.get("first_divergence") is not None
                 or r.get("leaked_canary") is not False
+                or not isinstance(dig, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", dig)
+                or dig == "0" * 64
                 or not isinstance(cov, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", cov)
                 or cov == "0" * 64
@@ -521,6 +543,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
     count = len(CASES)
     if not lines:
         if summary is not None:
+            expected_unrun = [case_id for case_id, _, _ in CASES]
             if not isinstance(summary, dict) or set(summary.keys()) != SUMMARY_KEYS:
                 raise ValueError("malformed nuc-diff summary")
             if (
@@ -540,8 +563,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
                 or summary["failed"] != []
                 or summary["duplicates"] != []
                 or summary["foreign"] != []
-                or not isinstance(summary["unrun"], list)
-                or any(not isinstance(x, str) for x in summary["unrun"])
+                or summary["unrun"] != expected_unrun
             ):
                 raise ValueError("forged nuc-diff summary for zero rows")
         return False
@@ -726,8 +748,8 @@ def run_cli(binary: Path, root: Path = ROOT, *, seeds: int = SEEDS_4K) -> int:
     (`promotion_eligible=false`) whose rows can never satisfy `complete()` or G0.
     """
     binary = binary.resolve()
-    if not binary.is_file():
-        print(json.dumps(dict(status="unavailable", error="fos-refine binary not found")), file=sys.stderr)
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        print(json.dumps(dict(status="unavailable", error="fos-refine binary not found or not executable")), file=sys.stderr)
         return 2
     if type(seeds) is not int or seeds < 1:
         print(json.dumps(dict(status="failed", error="seeds must be a positive integer")), file=sys.stderr)
@@ -735,7 +757,11 @@ def run_cli(binary: Path, root: Path = ROOT, *, seeds: int = SEEDS_4K) -> int:
 
     developer_diagnostic = seeds != SEEDS_4K
     raw_run = os.getenv("FOS_NUC_DIFF_RUN")
-    run_id = str(uuid.UUID(raw_run)) if raw_run else str(uuid.uuid4())
+    try:
+        run_id = str(uuid.UUID(raw_run)) if raw_run else str(uuid.uuid4())
+    except ValueError:
+        print(json.dumps(dict(status="failed", error="invalid FOS_NUC_DIFF_RUN UUID")), file=sys.stderr)
+        return 1
     tree = tree_identity(root)
     fixture = fixture_digest(root)
     attempt = (
@@ -912,51 +938,57 @@ def run_cli(binary: Path, root: Path = ROOT, *, seeds: int = SEEDS_4K) -> int:
                 diag = "missing_divergence_inputs"
                 div = "missing campaign payloads, registry, or divergences.rs"
             else:
-                reg_toml = reg_path.read_text(encoding="utf-8")
-                div_src = test_file.read_text(encoding="utf-8")
-                div_tests = div_check.discover_rust_tests(div_src)
-                reg_res = div_check.validate_registry(reg_toml, {"divergences": div_tests})
-                indep_errs = div_check.check_fos_reference_independence(ref_crate)
-                camp_res = div_check.validate_differential_campaign(
-                    [first_4k_payload, first_16k_payload], expected_seeds=seeds
-                )
-                ctrls = div_check.run_seeded_controls(reg_toml, div_src, [first_4k_payload, first_16k_payload])
-                all_ok = (
-                    reg_res["status"] == "passed"
-                    and reg_res["row_count"] == len(div_check.EXPECTED_IDS)
-                    and not indep_errs
-                    and camp_res["status"] == "passed"
-                    and len(ctrls) == 4
-                    and all(c["caught"] for c in ctrls)
-                )
-                joined_obj = dict(
-                    registry_rows=reg_res["ids"],
-                    independence_errors=indep_errs,
-                    campaign=camp_res,
-                    controls=ctrls,
-                    cov_4k=first_4k_cov,
-                    cov_16k=first_16k_cov,
-                )
-                res_digest = hashlib.sha256(
-                    json.dumps(joined_obj, sort_keys=True).encode("utf-8")
-                ).hexdigest()
-                if all_ok:
-                    observed_rc = 0
-                    observed_ops = len(div_check.EXPECTED_IDS)
-                    diag = (
-                        f"rows={reg_res['row_count']}/{len(div_check.EXPECTED_IDS)} "
-                        f"independence=ok controls={len(ctrls)}/{len(ctrls)} "
-                        f"pages=4096,16384 steps={seeds * STEPS_PER_SEED}"
-                    )
-                    div = None
+                try:
+                    reg_toml = reg_path.read_text(encoding="utf-8")
+                    div_src = test_file.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    observed_rc = 2
+                    diag = "divergence_input_read_error"
+                    div = f"failed reading divergence inputs: {type(exc).__name__}"
                 else:
-                    observed_rc = 1
-                    observed_ops = 0
-                    diag = "divergence_check_failed"
-                    div = (
-                        f"reg={reg_res['status']} indep={len(indep_errs)} "
-                        f"camp={camp_res['status']} ctrls={ctrls}"
+                    div_tests = div_check.discover_rust_tests(div_src)
+                    reg_res = div_check.validate_registry(reg_toml, {"divergences": div_tests})
+                    indep_errs = div_check.check_fos_reference_independence(ref_crate)
+                    camp_res = div_check.validate_differential_campaign(
+                        [first_4k_payload, first_16k_payload], expected_seeds=seeds
                     )
+                    ctrls = div_check.run_seeded_controls(reg_toml, div_src, [first_4k_payload, first_16k_payload])
+                    all_ok = (
+                        reg_res["status"] == "passed"
+                        and reg_res["row_count"] == len(div_check.EXPECTED_IDS)
+                        and not indep_errs
+                        and camp_res["status"] == "passed"
+                        and len(ctrls) == 4
+                        and all(c["caught"] for c in ctrls)
+                    )
+                    joined_obj = dict(
+                        registry_rows=reg_res["ids"],
+                        independence_errors=indep_errs,
+                        campaign=camp_res,
+                        controls=ctrls,
+                        cov_4k=first_4k_cov,
+                        cov_16k=first_16k_cov,
+                    )
+                    res_digest = hashlib.sha256(
+                        json.dumps(joined_obj, sort_keys=True).encode("utf-8")
+                    ).hexdigest()
+                    if all_ok:
+                        observed_rc = 0
+                        observed_ops = len(div_check.EXPECTED_IDS)
+                        diag = (
+                            f"rows={reg_res['row_count']}/{len(div_check.EXPECTED_IDS)} "
+                            f"independence=ok controls={len(ctrls)}/{len(ctrls)} "
+                            f"pages=4096,16384 steps={seeds * STEPS_PER_SEED}"
+                        )
+                        div = None
+                    else:
+                        observed_rc = 1
+                        observed_ops = 0
+                        diag = "divergence_check_failed"
+                        div = (
+                            f"reg={reg_res['status']} indep={len(indep_errs)} "
+                            f"camp={camp_res['status']} ctrls={ctrls}"
+                        )
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         if leaked:
@@ -1282,8 +1314,34 @@ class NucDiffEvidenceTests(unittest.TestCase):
         self.assertFalse(ok_short)
         self.assertIn("ShortOperationCount", diag_short)
 
-        # Zero executed rows -> did not run; bool-as-int zero summary -> failed.
+        # Duplicate campaign row masking a failure, bool/float coercion, and zero result_digest must fail.
+        dup_masked = [dict(rows[2], observed_ops=1, matched=False), *rows]
+        self.assertEqual(evaluate_granule_verdicts(dup_masked, manifest), {4096: "failed", 16384: "passed"})
+        for bad_4k in (
+            dict(expected=False),
+            dict(observed=False),
+            dict(expected_ops=float(SEEDS_4K * 64)),
+            dict(observed_ops=float(SEEDS_4K * 64)),
+            dict(result_digest="0" * 64),
+            dict(result_digest=None),
+        ):
+            mutated = [dict(r) for r in rows]
+            mutated[2] = dict(mutated[2], **bad_4k)
+            mutated[5] = dict(mutated[5], **bad_4k)
+            self.assertEqual(
+                evaluate_granule_verdicts(mutated, manifest),
+                {4096: "failed", 16384: "passed"},
+                bad_4k,
+            )
+
+        # Zero executed rows -> did not run; valid zero summary -> did not run; forged unrun or bool -> failed.
         self.assertEqual(judge(harness, 0, manifest, lane), "did not run")
+        valid_zero_summary = dict(summary, passed=0, unrun=[c for c, _, _ in CASES])
+        self.assertEqual(judge(self._render(harness, [], valid_zero_summary), 0, manifest, lane), "did not run")
+        forged_unrun_summary = dict(summary, passed=0, unrun=[])
+        self.assertEqual(judge(self._render(harness, [], forged_unrun_summary), 0, manifest, lane), "failed")
+        bogus_unrun_summary = dict(summary, passed=0, unrun=["fabricated-case"])
+        self.assertEqual(judge(self._render(harness, [], bogus_unrun_summary), 0, manifest, lane), "failed")
         bool_zero_summary = dict(summary, passed=False)
         self.assertEqual(judge(self._render(harness, [], bool_zero_summary), 0, manifest, lane), "failed")
         # Omitted row with forged summary -> failed.
@@ -1298,7 +1356,7 @@ class NucDiffEvidenceTests(unittest.TestCase):
         # Canary leak paired with child exit code 2 must record failure (exit 1), never unrun (exit 2).
         import contextlib
         import io
-        with tempfile.TemporaryDirectory(prefix="fos-nuc-diff-leak-", dir=os.environ.get("BIG_SCRATCH")) as tmp:
+        with tempfile.TemporaryDirectory(prefix="fos-nuc-diff-leak-", dir=os.getenv("BIG_SCRATCH") or None) as tmp:
             leaky_bin = Path(tmp) / "leaky_refine.py"
             leaky_bin.write_text(
                 f"#!{sys.executable}\n"
@@ -1312,11 +1370,29 @@ class NucDiffEvidenceTests(unittest.TestCase):
             with contextlib.redirect_stdout(buf):
                 leak_rc = run_cli(leaky_bin, ROOT)
             self.assertEqual(leak_rc, 1)
-            leak_summary = json.loads(
+            leak_summary = _decode_unique(
                 next(ln for ln in buf.getvalue().splitlines() if ln.startswith(SUMMARY_PREFIX))[len(SUMMARY_PREFIX):]
             )
             self.assertIn("hand-worked-two-granule-and-7-faults", leak_summary["failed"])
             self.assertNotIn("hand-worked-two-granule-and-7-faults", leak_summary["unrun"])
+
+            # Non-executable binary returns 2 (unavailable) without crashing; malformed FOS_NUC_DIFF_RUN returns 1.
+            non_exec = Path(tmp) / "not_exec.bin"
+            non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            non_exec.chmod(0o644)
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                self.assertEqual(run_cli(non_exec, ROOT), 2)
+            old_env = os.environ.get("FOS_NUC_DIFF_RUN")
+            os.environ["FOS_NUC_DIFF_RUN"] = "not-a-uuid"
+            try:
+                with contextlib.redirect_stderr(err_buf):
+                    self.assertEqual(run_cli(leaky_bin, ROOT), 1)
+            finally:
+                if old_env is None:
+                    os.environ.pop("FOS_NUC_DIFF_RUN", None)
+                else:
+                    os.environ["FOS_NUC_DIFF_RUN"] = old_env
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -32,6 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -52,6 +53,26 @@ VALID_ARCHES = frozenset({"x86_64", "aarch64"})
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+
+
+def _strict_json_loads(raw: str | bytes) -> Any:
+    def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant: {token!r}")
+
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+    try:
+        return json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
 
 
 def observer_enabled_from_env(env: dict[str, str] | None = None) -> bool:
@@ -409,7 +430,11 @@ def _collect(path: Path, binding: AttemptBinding) -> None:
     reader = ConsoleSampleRecorder(path, binding, enabled=True)
     ticks = 0
     while snapshot := sys.stdin.buffer.read(_TICK.size):
+        if len(snapshot) != _TICK.size:
+            raise ValueError("truncated watchdog tick")
         start, now, last, limit, quiet, size = _TICK.unpack(snapshot)
+        if not all(math.isfinite(v) for v in (start, now, last, limit)):
+            raise ValueError("non-finite watchdog tick timestamp")
         if ticks == 0:
             # A slow interpreter start must not buy a new 120-second interval.
             reader._start_ns = int(start * 1_000_000_000)
@@ -484,16 +509,33 @@ class LiveObserver:
                     if child.returncode:
                         self.loss = "ReaderFailed"
                         return
-                body = json.loads(raw)
-                records = body["records"]
-                if (not isinstance(body["meta"], dict) or len(records) > MAX_OBSERVATIONS
-                        or body["ticks"] != self.ticks or not self.ticks):
+                body = _strict_json_loads(raw)
+                if not isinstance(body, dict):
+                    self.loss = self.loss or "ReaderOutputUnavailable"
+                    return
+                records = body.get("records")
+                meta_obj = body.get("meta")
+                ticks_val = body.get("ticks")
+                if (
+                    not isinstance(records, list)
+                    or not isinstance(meta_obj, dict)
+                    or type(ticks_val) is not int
+                    or len(records) > MAX_OBSERVATIONS
+                    or ticks_val != self.ticks
+                    or not self.ticks
+                ):
                     self.loss = self.loss or "ReaderIncomplete"
                     return
-                self.samples = [ConsoleSample(**dict(row, data=bytes.fromhex(row["data"]))) for row in records]
-                self.meta = body["meta"]
+                parsed_samples: list[ConsoleSample] = []
+                for row in records:
+                    if not isinstance(row, dict) or not isinstance(row.get("data"), str):
+                        self.loss = self.loss or "ReaderOutputUnavailable"
+                        return
+                    parsed_samples.append(ConsoleSample(**dict(row, data=bytes.fromhex(row["data"]))))
+                self.samples = parsed_samples
+                self.meta = meta_obj
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-            self.loss = "ReaderOutputUnavailable"
+            self.loss = self.loss or "ReaderOutputUnavailable"
         finally:
             if self.loss:
                 self.meta.update(truncated=True, capture_status="did-not-run", capture_reason=self.loss)
@@ -647,8 +689,20 @@ def decode_milestone_samples(
             note_contradiction("MixedBuildOrForeignSample")
             diverged = True
             break
+        if type(sample.seq) is not int or sample.seq < 1:
+            note_contradiction("InvalidSampleSeq")
+            diverged = True
+            break
+        if not isinstance(sample.data, (bytes, bytearray)):
+            note_contradiction("InvalidSampleData")
+            diverged = True
+            break
         if len(sample.data) > MAX_SAMPLE_BYTES:
             note_contradiction("SampleExceedsMaxBytes")
+            diverged = True
+            break
+        if type(sample.offset) is not int or sample.offset < 0:
+            note_contradiction("InvalidSampleOffset")
             diverged = True
             break
         if sample.offset < abs_cursor:
@@ -660,6 +714,12 @@ def decode_milestone_samples(
             stopped_on_gap = True
             break
 
+        if isinstance(sample.watchdog_state, dict):
+            wd_state = dict(sample.watchdog_state)
+        else:
+            note_unresolved("InvalidWatchdogState")
+            wd_state = {}
+
         # Validate per-attempt host monotonic interval.
         ts_ok = (
             sample.timestamp_available is True
@@ -668,7 +728,7 @@ def decode_milestone_samples(
         )
         if ts_ok:
             assert sample.lower_ns is not None and sample.upper_ns is not None
-            if sample.lower_ns > sample.upper_ns:
+            if sample.lower_ns < 0 or sample.upper_ns < 0 or sample.lower_ns > sample.upper_ns:
                 note_contradiction("InvertedSampleInterval")
                 ts_ok = False
             elif prev_upper_ns is not None and sample.upper_ns < prev_upper_ns:
@@ -677,12 +737,11 @@ def decode_milestone_samples(
             else:
                 prev_upper_ns = sample.upper_ns
                 result["last_verified_interval_ns"] = [sample.lower_ns, sample.upper_ns]
-                result["last_verified_watchdog_state"] = dict(sample.watchdog_state)
+                result["last_verified_watchdog_state"] = wd_state
         else:
             note_unresolved("TimestampUnavailable")
 
         interval = [sample.lower_ns, sample.upper_ns] if ts_ok else None
-        wd_state = dict(sample.watchdog_state)
 
         for idx, b in enumerate(sample.data):
             abs_off = sample.offset + idx
@@ -921,7 +980,7 @@ class DevLinuxMilestoneObserverTests(unittest.TestCase):
             now[0] += 100
             return now[0]
 
-        with tempfile.TemporaryDirectory(prefix="fos-55nt7-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="fos-55nt7-", dir=os.getenv("BIG_SCRATCH") or None) as tmp:
             con = Path(tmp) / "console.log"
             rec = ConsoleSampleRecorder(con, binding, enabled=True, clock_ns=clock)
             # 300 polls before file even exists.
@@ -1236,7 +1295,7 @@ class DevLinuxMilestoneObserverTests(unittest.TestCase):
         self.assertTrue(d_corr["correlation"]["completed_transcript_alone_insufficient"])
 
         # 10. File vanishes mid-run, non-monotonic clock, 1,024-record cap, and off switch.
-        with tempfile.TemporaryDirectory(prefix="fos-55nt7-neg-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="fos-55nt7-neg-", dir=os.getenv("BIG_SCRATCH") or None) as tmp:
             con = Path(tmp) / "vanish.log"
             t = [1000]
             rec_v = ConsoleSampleRecorder(con, binding, enabled=True, clock_ns=lambda: t[0])
@@ -1336,10 +1395,47 @@ class DevLinuxMilestoneObserverTests(unittest.TestCase):
             self.assertIn("ConsoleFileVanished", dmask["unresolved_reasons"])
             self.assertEqual(dmask["complete_lines"], 1)
 
+            # Bool offset/seq spoofing, negative timestamps, and non-dict watchdog_state must never silently pass or crash!
+            bad_off = ConsoleSample(1, False, binding.expected_handoff + expected, 10, 20, True, {}, binding.binding_digest)  # type: ignore[arg-type]
+            self.assertEqual(decode_milestone_samples(binding, expected, [bad_off])["reason"], "InvalidSampleOffset")
+            bad_seq = ConsoleSample(False, 0, binding.expected_handoff + expected, 10, 20, True, {}, binding.binding_digest)  # type: ignore[arg-type]
+            self.assertEqual(decode_milestone_samples(binding, expected, [bad_seq])["reason"], "InvalidSampleSeq")
+            neg_ts = ConsoleSample(1, 0, binding.expected_handoff + expected, -1, 20, True, {}, binding.binding_digest)
+            self.assertEqual(decode_milestone_samples(binding, expected, [neg_ts])["reason"], "InvertedSampleInterval")
+            bad_wd = ConsoleSample(1, 0, binding.expected_handoff + expected, 10, 20, True, "bad", binding.binding_digest)  # type: ignore[arg-type]
+            d_wd = decode_milestone_samples(binding, expected, [bad_wd])
+            self.assertEqual(d_wd["diagnosis_status"], "did-not-run")
+            self.assertIn("InvalidWatchdogState", d_wd["unresolved_reasons"])
+
+            # LiveObserver must reject string-typed `records` or bool-typed `ticks` from a faulty reader!
+            for bad_payload in (
+                '{"ticks": 1, "meta": {}, "records": ""}',
+                '{"ticks": true, "meta": {}, "records": []}',
+                '{"ticks": 1, "ticks": 1, "meta": {}, "records": []}',
+            ):
+                stub = Path(tmp) / f"stub_{abs(hash(bad_payload))}.py"
+                stub.write_text(
+                    f"import sys\nsys.stdin.buffer.read()\nsys.stdout.write({bad_payload!r})\n",
+                    encoding="utf-8",
+                )
+                obs = LiveObserver(con_mask, binding)
+                obs.command = lambda s=stub: [sys.executable, "-IB", str(s)]  # type: ignore[method-assign]
+                with obs:
+                    obs.publish(1.0, 1.1, 1.0, 10.0, "quiet", 0)
+                self.assertIsNotNone(obs.loss, bad_payload)
+                self.assertEqual(obs.meta.get("capture_status"), "did-not-run", bad_payload)
+
 
 def main() -> int:
     if len(sys.argv) == 4 and sys.argv[1] == "--sample":
-        _collect(Path(sys.argv[2]), AttemptBinding(**json.loads(sys.argv[3])))
+        try:
+            raw_binding = _strict_json_loads(sys.argv[3])
+            if not isinstance(raw_binding, dict):
+                raise ValueError("binding must be a JSON object")
+            _collect(Path(sys.argv[2]), AttemptBinding(**raw_binding))
+        except (ValueError, TypeError) as exc:
+            print(f"invalid --sample arguments: {exc}", file=sys.stderr)
+            return 1
         return 0
     if "--unit" in sys.argv[1:]:
         argv = [sys.argv[0], *[a for a in sys.argv[1:] if a != "--unit"]]
