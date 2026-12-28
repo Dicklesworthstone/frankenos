@@ -28,6 +28,24 @@ import check_sec09 as sec09  # noqa: E402
 
 CHECKER = ROOT / "scripts" / "check_sec09.py"
 
+
+def _strict_json_loads(raw: str) -> Any:
+    def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant: {token!r}")
+
+    try:
+        return json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"malformed JSON: {exc}") from exc
+
 FROZEN_CASES: tuple[tuple[str, str, int, str, bool], ...] = (
     ("fos-4chd2-clean-two-phase-sealed-admission", "none", 0, "SealedExecutableAdmitted", True),
     ("fos-xzlj-changed-interpreter-digest-refused", "changed-interpreter-digest", 1, "InterpreterDigestMismatch", False),
@@ -117,6 +135,43 @@ class Sec09UnitTests(unittest.TestCase):
         dbg["debug_authority_granted"] = True
         self.assertEqual(sec09.evaluate_admission_fixture(dbg)["code"], "DebugAuthorityRefused")
 
+    def test_non_finite_payload_omitted_debug_flag_and_strict_json_controls(self) -> None:
+        # Omitted debug_authority_granted must fail closed instead of defaulting to False.
+        no_dbg = sec09.build_clean_fixture()
+        del no_dbg["debug_authority_granted"]
+        res_dbg = sec09.evaluate_admission_fixture(no_dbg)
+        self.assertEqual((res_dbg["status"], res_dbg["code"], res_dbg["execute_granted"]),
+                         ("failed", "MalformedFixture", False))
+
+        # Non-finite floats in channel_cert or manifest body fail closed cleanly (no uncaught ValueError).
+        nan_cert = sec09.build_clean_fixture()
+        nan_cert["channel_cert"]["body"]["probe"] = float("nan")
+        res_nc = sec09.evaluate_admission_fixture(nan_cert)
+        self.assertEqual((res_nc["status"], res_nc["code"], res_nc["execute_granted"]),
+                         ("failed", "MalformedFixture", False))
+
+        inf_man = sec09.build_clean_fixture()
+        inf_man["manifest"]["body"]["probe"] = float("inf")
+        res_im = sec09.evaluate_admission_fixture(inf_man)
+        self.assertEqual((res_im["status"], res_im["code"], res_im["execute_granted"]),
+                         ("failed", "MalformedFixture", False))
+
+        # Negative expires_epoch must fail closed.
+        neg_exp = sec09.build_clean_fixture()
+        neg_exp["now_epoch"] = 0
+        neg_exp["channel_cert"]["body"]["expires_epoch"] = -1
+        neg_exp["channel_cert"]["root_sig"] = sec09.sign_mac(
+            bytes.fromhex(neg_exp["root_key_hex"]), "FOS-ROOT-CERT-V1", neg_exp["channel_cert"]["body"]
+        )
+        self.assertEqual(sec09.evaluate_admission_fixture(neg_exp)["code"], "MalformedFixture")
+
+        # Strict JSON helper rejects duplicate keys and non-finite constants while accepting valid JSON.
+        self.assertEqual(_strict_json_loads('{"code":"ok","execute_granted":true}')["code"], "ok")
+        for bad_raw in ('{"code":"A","code":"B"}', '{"x":NaN}', '{"x":Infinity}', "{bad"):
+            with self.subTest(bad_raw=bad_raw):
+                with self.assertRaises(ValueError):
+                    _strict_json_loads(bad_raw)
+
 
 def run_e2e() -> int:
     run_id = f"sec09-{uuid.uuid4().hex[:10]}"
@@ -130,30 +185,46 @@ def run_e2e() -> int:
             env = os.environ.copy()
             env["FOS_SEC09_CANARY"] = canary
             t0 = time.monotonic()
-            proc = subprocess.run(
-                [sys.executable, "-IB", str(CHECKER), "--mutate", mutate],
-                cwd=str(ROOT),
-                capture_output=True,
-                env=env,
-                check=False,
-                timeout=20,
-            )
-            elapsed_ms = int((time.monotonic() - t0) * 1000)
-            leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
+            obs_rc: int | None = None
+            leaked = False
             divergence: str | None = None
             obs_code = None
             obs_exec = None
+            payload: dict[str, Any] | None = None
             try:
-                payload = json.loads(proc.stdout.decode("utf-8"))
-                obs_code = payload.get("code")
-                obs_exec = payload.get("execute_granted")
-            except (ValueError, UnicodeDecodeError):
-                payload = None
+                proc = subprocess.run(
+                    [sys.executable, "-IB", str(CHECKER), "--mutate", mutate],
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    env=env,
+                    check=False,
+                    timeout=20,
+                )
+                obs_rc = proc.returncode
+                leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
+                try:
+                    parsed = _strict_json_loads(proc.stdout.decode("utf-8"))
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                        obs_code = payload.get("code")
+                        obs_exec = payload.get("execute_granted")
+                except (ValueError, UnicodeDecodeError, RecursionError):
+                    payload = None
+            except subprocess.TimeoutExpired as exc:
+                out_b = exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout or "").encode("utf-8", errors="replace")
+                err_b = exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8", errors="replace")
+                leaked = canary.encode() in out_b or canary.encode() in err_b
+                divergence = "canary leaked" if leaked else "checker timed out"
+            except OSError as exc:
+                divergence = f"checker unavailable: {exc}"
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
 
-            if leaked:
+            if divergence is not None:
+                pass
+            elif leaked:
                 divergence = "canary leaked"
-            elif proc.returncode != exp_rc:
-                divergence = f"expected exit {exp_rc}, observed {proc.returncode}"
+            elif obs_rc != exp_rc:
+                divergence = f"expected exit {exp_rc}, observed {obs_rc}"
             elif payload is None:
                 divergence = "invalid JSON payload"
             elif obs_code != exp_code:
@@ -163,7 +234,7 @@ def run_e2e() -> int:
             elif payload.get("evidence_class") != "FixtureReadiness" or payload.get("qualifies_g2_integration") is not False:
                 divergence = "honest FixtureReadiness label violated"
 
-            step_digests.append(hashlib.sha256(f"{case_id}:{proc.returncode}:{obs_code}:{obs_exec}".encode()).hexdigest())
+            step_digests.append(hashlib.sha256(f"{case_id}:{obs_rc}:{obs_code}:{obs_exec}".encode()).hexdigest())
             events.append({
                 "run": run_id,
                 "attempt": f"attempt-{attempt}",
@@ -171,7 +242,7 @@ def run_e2e() -> int:
                 "case": case_id,
                 "evidence_class": "FixtureReadiness",
                 "expected": {"exit": exp_rc, "code": exp_code, "execute_granted": exp_exec},
-                "observed": {"exit": proc.returncode, "code": obs_code, "execute_granted": obs_exec},
+                "observed": {"exit": obs_rc, "code": obs_code, "execute_granted": obs_exec},
                 "first_divergence": divergence,
                 "leaked_canary": leaked,
                 "elapsed_ms": elapsed_ms,

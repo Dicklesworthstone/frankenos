@@ -40,6 +40,32 @@ def unique(pairs):
     return dict(pairs)
 
 
+def _reject_constant(token):
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _loads_strict(raw):
+    try:
+        return json.loads(raw, object_pairs_hook=unique, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"malformed JSON: {exc}") from exc
+
+
+def _local_file(root: Path, rel: object) -> bool:
+    if not isinstance(rel, str) or not rel.strip():
+        return False
+    p = Path(rel)
+    if p.is_absolute() or ".." in p.parts:
+        return False
+    base = Path(root).resolve()
+    cur = base
+    for part in p.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    return cur.is_file() and cur.resolve().is_relative_to(base)
+
+
 def inventory(plan, registry, tracker):
     """Read all three from the same export. Never open the disposable br database."""
     expected = {}
@@ -67,7 +93,9 @@ def inventory(plan, registry, tracker):
 
     issues = {}
     for line in tracker.splitlines():
-        task = json.loads(line, object_pairs_hook=unique)
+        task = _loads_strict(line)
+        if type(task) is not dict or "id" not in task:
+            raise ValueError("malformed tracker issue")
         if task["id"] in issues:
             raise ValueError("duplicate tracker issue")
         issues[task["id"]] = task
@@ -83,9 +111,15 @@ def inventory(plan, registry, tracker):
     errors = {}
     for n in sorted(G1):
         row = rows[number(n)]
-        if row["checker"] != "missing":
-            if (row.get("seeded_violation_pass") is not False or not row.get("checker_source")
-                    or "#" not in row.get("seeded_violation", "")):
+        checker = row.get("checker")
+        if checker != "missing":
+            src = row.get("checker_source")
+            seed = row.get("seeded_violation")
+            seed_path, sep, seed_sym = seed.partition("#") if isinstance(seed, str) else ("", "", "")
+            if (not isinstance(checker, str) or not checker.strip()
+                    or row.get("seeded_violation_pass") is not False
+                    or not isinstance(src, str) or not src.strip()
+                    or not sep or not seed_path.strip() or not seed_sym.strip()):
                 errors[n] = "unbound declaration"
             continue
         owner = row.get("bead")
@@ -214,6 +248,11 @@ def teardown_samples(payload):
     if type(payload) is not dict or payload.get("check") != "fos-5danj":
         raise ValueError("foreign teardown")
     steps = payload.get("steps", [])
+    if not isinstance(steps, list) or not all(
+        isinstance(item, list) and len(item) == 2 and all(isinstance(x, str) for x in item)
+        for item in steps
+    ):
+        raise ValueError("malformed teardown steps")
     if not steps:
         return {}
 
@@ -268,7 +307,7 @@ def run_region(binary, run):
             continue
         if len(outputs) == 2 and outputs[0] != outputs[1]:
             raise ValueError(f"unstable {group} {case}")
-        row = json.loads(outputs[0], object_pairs_hook=unique)
+        row = _loads_strict(outputs[0])
         samples = teardown_samples(row) if name == "teardown" else {name: project_region(name, row)}
         for key, fields in samples.items():
             label = "region-" + key
@@ -592,7 +631,11 @@ def observed(index, run, isolated):
 
 
 def verdict(states):
-    return FAIL if FAIL in states else MISSING if not states or MISSING in states else PASS
+    if not states:
+        return MISSING
+    if any(s not in (PASS, FAIL, MISSING) for s in states):
+        raise ValueError("invalid verdict state")
+    return FAIL if FAIL in states else MISSING if MISSING in states else PASS
 
 
 def check_probe(probe, seen, terminal, suite, binding):
@@ -612,6 +655,8 @@ def check_probe(probe, seen, terminal, suite, binding):
                 differences.append(name)
             continue
         if not got[0]:
+            if got[1] not in (0, expected[1]) or got[2] != expected[2]:
+                differences.append(name)
             continue
         ran += 1
         if expected != got:
@@ -660,7 +705,10 @@ def audit(root: Path, manifest, index, results, g0, terminal):
             state = verdict([results.get(k, MISSING) for k in (probe.fixture, probe.target)])
             checks.append(check_probe(probe, seen, raw.get(probe.case, []), state, rec.get("binding")))
         states = [check["verdict"] for check in checks]
-        if n in errors:
+        owner_error = errors.get(n)
+        if row.get("checker") != "missing" and owner_error is None and not _local_file(root, row.get("checker_source")):
+            owner_error = "missing checker source"
+        if owner_error is not None:
             states.append(FAIL)
         if n in REMAINING or row["checker"] == "missing":
             states.append(MISSING)
@@ -675,7 +723,7 @@ def audit(root: Path, manifest, index, results, g0, terminal):
         decisions[key] = verdict(states)
         joined[key] = dict(owner=row["owner"], issue=row.get("bead"), checker=row["checker"],
                            embedding=row["embedding"], subject=row["first_subject"], checks=checks,
-                           owner_error=errors.get(n), remaining=REMAINING.get(n) or
+                           owner_error=owner_error, remaining=REMAINING.get(n) or
                            ("no observed checker" if not checks else None))
     counts = Counter(decisions.values())
     overall = verdict([*decisions.values(), g0["overall_verdict"]])
@@ -689,7 +737,79 @@ def audit(root: Path, manifest, index, results, g0, terminal):
                        f'--g1-invariants --verify {manifest["run"]}.json')
 
 
+def _run_self_test() -> int:
+    import unittest
+
+    root = Path(__file__).resolve().parents[1]
+
+    class G1InvariantsUnitTests(unittest.TestCase):
+        def test_verdict_rejects_unknown_states_and_preserves_precedence(self):
+            self.assertEqual(verdict([PASS, PASS]), PASS)
+            self.assertEqual(verdict([PASS, MISSING]), MISSING)
+            self.assertEqual(verdict([PASS, MISSING, FAIL]), FAIL)
+            self.assertEqual(verdict([]), MISSING)
+            for bad in ("withheld", "error", "", None, True):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        verdict([PASS, bad])
+
+        def test_check_probe_retains_zero_count_counterexamples_and_compat_missing(self):
+            # Counterexample with count=0 and wrong step or value must FAIL (never downgraded to MISSING).
+            res_wx = check_probe(PROBES[11][0], {"wx-sealed": (0, 1, "WritableExecutable")}, [], MISSING, None)
+            self.assertEqual((res_wx["verdict"], res_wx["first_difference"]), (FAIL, "wx-sealed"))
+            res_spend = check_probe(
+                PROBES[29][0],
+                {"region-spend": (0, 0, "Confirmed,true,ConflictingRetry,PermitAlreadySpent,2,1")},
+                [],
+                MISSING,
+                None,
+            )
+            self.assertEqual((res_spend["verdict"], res_spend["first_difference"]), (FAIL, "region-spend"))
+            # Compatible zero-count unrun observations (matching expected value and step in (0, expected_step)) stay MISSING.
+            res_unrun = check_probe(PROBES[11][0], {"wx-alias": (0, 1, "WritableExecutable")}, [], MISSING, None)
+            self.assertEqual((res_unrun["verdict"], res_unrun["first_difference"]), (MISSING, None))
+
+        def test_inventory_strict_declarations_local_file_and_teardown_validation(self):
+            plan = (root / PLAN).read_text("utf-8")
+            reg = tomllib.loads((root / REGISTRY).read_text("utf-8"))
+            tracker = (root / TRACKER).read_text("utf-8")
+            _, clean_errors = inventory(plan, reg, tracker)
+            self.assertEqual(clean_errors, {})
+
+            # Non-finite JSON constant in tracker rejected.
+            with self.assertRaises(ValueError):
+                inventory(plan, reg, tracker + '\n{"id":"fos-nan","score":NaN}')
+
+            # Empty checker / whitespace checker_source / empty seeded_violation halves fail closed.
+            for field, bad_val in (("checker", ""), ("checker_source", "   "), ("seeded_violation", "#")):
+                with self.subTest(field=field, bad_val=bad_val):
+                    mut_reg = tomllib.loads((root / REGISTRY).read_text("utf-8"))
+                    for r in mut_reg["invariants"]:
+                        if r["id"] == "FOS-INV-08":
+                            r[field] = bad_val
+                            break
+                    _, errs = inventory(plan, mut_reg, tracker)
+                    self.assertEqual(errs.get(8), "unbound declaration")
+
+            # _local_file accepts real repo files and rejects missing or escaping paths.
+            self.assertTrue(_local_file(root, REGISTRY))
+            self.assertFalse(_local_file(root, "crates/nonexistent/phantom.rs"))
+            self.assertFalse(_local_file(root, "../outside.rs"))
+
+            # teardown_samples rejects malformed steps cleanly with ValueError.
+            with self.assertRaises(ValueError):
+                teardown_samples({"check": "fos-5danj", "steps": "not-a-list"})
+            with self.assertRaises(ValueError):
+                teardown_samples({"check": "fos-5danj", "steps": [["only-one"]]})
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(G1InvariantsUnitTests)
+    return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-test"]:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        sys.exit(_run_self_test())
     if sys.argv[1:] != ["--region"]:
         raise SystemExit("run the nuc02_e2e Cargo test with FOS_G1_RUN set")
     sys.path.insert(0, str(Path(__file__).resolve().parent))

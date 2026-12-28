@@ -37,6 +37,13 @@ def sign_mac(key: bytes, domain: str, payload: dict[str, Any]) -> str:
     return "mac256:" + hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
+def _safe_sign_mac(key: bytes, domain: str, payload: dict[str, Any]) -> str | None:
+    try:
+        return sign_mac(key, domain, payload)
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return None
+
+
 def build_clean_fixture() -> dict[str, Any]:
     """Construct an independent, self-consistent sealed executable admission fixture."""
     root_key = b"FOS-SEC09-FIXTURE-ROOT-KEY-V1"
@@ -175,21 +182,24 @@ def evaluate_admission_fixture(fixture: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_revoked, list) or not all(isinstance(x, str) for x in raw_revoked):
         return _refuse("MalformedFixture", "revoked_key_ids must be a list of strings")
     revoked = set(raw_revoked)
-    if "debug_authority_granted" in fixture:
-        debug_auth = fixture["debug_authority_granted"]
-        if type(debug_auth) is not bool:
-            return _refuse("MalformedFixture", "debug_authority_granted must be a boolean")
-        if debug_auth:
-            return _refuse(
-                "DebugAuthorityRefused",
-                "FOS-INV-11 forbids unapproved debug code-modification authority on sealed executable admission",
-            )
+    if "debug_authority_granted" not in fixture:
+        return _refuse("MalformedFixture", "debug_authority_granted must be explicitly present")
+    debug_auth = fixture["debug_authority_granted"]
+    if type(debug_auth) is not bool:
+        return _refuse("MalformedFixture", "debug_authority_granted must be a boolean")
+    if debug_auth:
+        return _refuse(
+            "DebugAuthorityRefused",
+            "FOS-INV-11 forbids unapproved debug code-modification authority on sealed executable admission",
+        )
 
     cert = fixture["channel_cert"]
     cert_body = cert.get("body") if isinstance(cert, dict) else None
     if not isinstance(cert, dict) or not isinstance(cert_body, dict):
         return _refuse("MalformedFixture", "channel_cert and body must be objects")
-    expected_root_sig = sign_mac(root_key, "FOS-ROOT-CERT-V1", cert_body)
+    expected_root_sig = _safe_sign_mac(root_key, "FOS-ROOT-CERT-V1", cert_body)
+    if expected_root_sig is None:
+        return _refuse("MalformedFixture", "channel_cert body is not canonical JSON")
     if not _const_eq(cert.get("root_sig"), expected_root_sig):
         return _refuse("InvalidChannelCertSignature", "root signature mismatch")
     cert_key_id = cert_body.get("key_id")
@@ -198,8 +208,8 @@ def evaluate_admission_fixture(fixture: dict[str, Any]) -> dict[str, Any]:
     if cert_key_id in revoked:
         return _refuse("RevokedSigningKey", f"key {cert_key_id} is revoked")
     expires_epoch = _strict_int(cert_body.get("expires_epoch"))
-    if expires_epoch is None:
-        return _refuse("MalformedFixture", "expires_epoch must be an integer")
+    if expires_epoch is None or expires_epoch < 0:
+        return _refuse("MalformedFixture", "expires_epoch must be a non-negative integer")
     if now_epoch > expires_epoch:
         return _refuse("ExpiredReleaseKey", f"expired at {expires_epoch}")
     if not _const_eq(cert_body.get("key_digest"), sha256_bytes(release_key)):
@@ -211,7 +221,9 @@ def evaluate_admission_fixture(fixture: dict[str, Any]) -> dict[str, Any]:
         return _refuse("MalformedFixture", "manifest and body must be objects")
     if m_body.get("channel_key_id") != cert_key_id:
         return _refuse("ManifestKeyIdMismatch", "manifest channel_key_id mismatch")
-    expected_rel_sig = sign_mac(release_key, "FOS-EXEC-MANIFEST-V1", m_body)
+    expected_rel_sig = _safe_sign_mac(release_key, "FOS-EXEC-MANIFEST-V1", m_body)
+    if expected_rel_sig is None:
+        return _refuse("MalformedFixture", "manifest body is not canonical JSON")
     if not _const_eq(manifest.get("release_sig"), expected_rel_sig):
         return _refuse("InvalidManifestSignature", "manifest release signature mismatch")
     manifest_version = _strict_int(m_body.get("manifest_version"))

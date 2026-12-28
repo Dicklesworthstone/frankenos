@@ -176,7 +176,7 @@ def parse_and_judge_markers(
             "first_bad_line": None,
             "stages_passed": [],
         }
-    if not expected_attempt or not re.fullmatch(r"[A-Za-z0-9._:/-]+", expected_attempt):
+    if not isinstance(expected_attempt, str) or not expected_attempt or not re.fullmatch(r"[A-Za-z0-9._:/-]+", expected_attempt):
         return {
             "unit": "fos-bf8",
             "status": "failed",
@@ -500,6 +500,10 @@ def capture_qemu_serial(argv: list[str], timeout_sec: float) -> tuple[int | None
     return rc, raw
 
 
+def _valid_timeout(value: object) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
 def watch_qemu_serial(argv: list[str], cap_sec: float, quiet_sec: float | None,
                       still=None, *, observer=None,
                       disk: DiskTrace | None = None) -> tuple[int | None, bytes, str | None]:
@@ -514,6 +518,10 @@ def watch_qemu_serial(argv: list[str], cap_sec: float, quiet_sec: float | None,
     inspect the serial stream synchronously when a guest disk request arrives.
     A REL.01 observer can copy the existing clock state to a nonblocking pipe.
     The watchdog never reads the other console or waits for the reader."""
+    if not _valid_timeout(cap_sec):
+        raise ValueError(f"cap_sec must be finite and positive, got {cap_sec!r}")
+    if quiet_sec is not None and not _valid_timeout(quiet_sec):
+        raise ValueError(f"quiet_sec must be finite and positive, got {quiet_sec!r}")
     # QEMU's stdio backend can drop bytes if a pipe fills while the host
     # reader is descheduled. Give it a private seekable stream instead. The
     # child shares its file offset, so watch the size and never seek until
@@ -552,13 +560,17 @@ def watch_qemu_serial(argv: list[str], cap_sec: float, quiet_sec: float | None,
                 except subprocess.TimeoutExpired:
                     pass
         finally:
-            if disk is not None:
-                disk.end()
-            if rc is None:
-                child.kill()
-                child.wait()
-            if still is not None:
-                still.stop()
+            try:
+                if disk is not None:
+                    disk.end()
+            finally:
+                try:
+                    if rc is None:
+                        child.kill()
+                        child.wait()
+                finally:
+                    if still is not None:
+                        still.stop()
         serial.seek(0)
         return rc, serial.read(), stop
 
@@ -590,7 +602,7 @@ def run_qemu_boot_attempt(
             "error_code": "UnsupportedArch",
             "detail": f"unsupported arch `{arch}`",
         }
-    if not attempt or not re.fullmatch(r"[A-Za-z0-9._:/-]+", attempt):
+    if not isinstance(attempt, str) or not attempt or not re.fullmatch(r"[A-Za-z0-9._:/-]+", attempt):
         return {
             "unit": "fos-8cs",
             "arch": arch,
@@ -600,7 +612,7 @@ def run_qemu_boot_attempt(
             "error_code": "InvalidAttemptId",
             "detail": f"invalid attempt `{attempt!r}`",
         }
-    if not math.isfinite(timeout_sec) or timeout_sec <= 0:
+    if not _valid_timeout(timeout_sec):
         return {
             "unit": "fos-8cs",
             "arch": arch,
@@ -761,7 +773,7 @@ def classify_boot_outcome(
             "error_code": "UnsupportedArch",
             "detail": f"unsupported arch `{arch}`",
         }
-    if not math.isfinite(timeout_sec) or timeout_sec <= 0:
+    if not _valid_timeout(timeout_sec):
         return {
             "unit": "fos-8cs",
             "arch": arch,
@@ -771,6 +783,9 @@ def classify_boot_outcome(
             "error_code": "InvalidTimeout",
             "detail": f"timeout_sec must be finite and positive, got {timeout_sec}",
         }
+    if not isinstance(attempt, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]+", attempt):
+        return dict(unit="fos-8cs", arch=arch, attempt=attempt, verdict="failed",
+                    exit_code=1, error_code="InvalidAttemptId")
     if not runner_available:
         return {
             "unit": "fos-8cs",
@@ -792,9 +807,6 @@ def classify_boot_outcome(
             "detail": f"boot image for {arch} does not exist (never launched)",
         }
 
-    if not re.fullmatch(r"[A-Za-z0-9._:/-]+", attempt):
-        return dict(unit="fos-8cs", arch=arch, attempt=attempt, verdict="failed",
-                    exit_code=1, error_code="InvalidAttemptId")
     if scenario == "hang":
         # Python startup isn't part of the simulated guest's hang deadline.
         # Require actual child output before starting that clock. A launcher
@@ -813,7 +825,10 @@ def classify_boot_outcome(
                     output, _ = child.communicate(timeout=timeout_sec)
                 except subprocess.TimeoutExpired:
                     child.kill()
-                    output, _ = child.communicate()
+                    try:
+                        output, _ = child.communicate(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        output = b""
                     return judge_serial(arch, attempt, output, timed_out=True)
                 finally:
                     if child.poll() is None:
@@ -871,8 +886,10 @@ def aggregate_arch_verdicts(per_arch: dict[str, dict[str, object]]) -> dict[str,
             failed.append(arch)
         elif row.get("verdict") == "passed":
             if (row["exit_code"] == 0 and row.get("stages_passed") == list(REQUIRED_STAGES)
-                    and row.get("stage_count") == len(REQUIRED_STAGES)
-                    and row.get("error_code") is None and row.get("attempt")):
+                    and type(row.get("stage_count")) is int and row["stage_count"] == len(REQUIRED_STAGES)
+                    and row.get("error_code") is None
+                    and isinstance(row.get("attempt"), str)
+                    and bool(re.fullmatch(r"[A-Za-z0-9._:/-]+", row["attempt"]))):
                 passed.append(arch)
             else:
                 failed.append(arch)
@@ -1465,17 +1482,28 @@ class QmpClient:
                 time.sleep(0.05)
         self.sock.settimeout(timeout)
         self.stream = self.sock.makefile("rwb", buffering=0)
-        greeting = self._read_msg()
-        if "QMP" not in greeting:
+        try:
+            greeting = self._read_msg()
+            if not isinstance(greeting, dict) or "QMP" not in greeting:
+                raise RuntimeError(f"unexpected QMP greeting: {greeting!r}")
+            cap = self.cmd("qmp_capabilities")
+            if not isinstance(cap, dict) or "error" in cap:
+                raise RuntimeError(f"qmp_capabilities failed: {cap!r}")
+        except Exception:
             self.close()
-            raise RuntimeError(f"unexpected QMP greeting: {greeting!r}")
-        self.cmd("qmp_capabilities")
+            raise
 
     def _read_msg(self) -> dict[str, object]:
         line = self.stream.readline()
         if not line:
             raise EOFError("QMP connection closed")
-        return json.loads(line.decode("utf-8"))
+        try:
+            msg = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"malformed QMP JSON: {exc}") from exc
+        if not isinstance(msg, dict):
+            raise RuntimeError(f"unexpected non-object QMP message: {type(msg).__name__}")
+        return msg
 
     def cmd(self, execute: str, arguments: dict[str, object] | None = None) -> dict[str, object]:
         req: dict[str, object] = {"execute": execute}
@@ -1846,6 +1874,38 @@ def _record_qemu_tcg_capture_impl(
             error_code="UnsupportedArch",
             raw_context=f"unsupported arch {arch}",
         )
+    if not _valid_timeout(timeout_sec):
+        return _fail_record(
+            status="failed",
+            exit_code=1,
+            stage="prerequisites",
+            error_code="InvalidTimeout",
+            raw_context=f"timeout_sec must be finite and positive, got {timeout_sec!r}",
+        )
+    if not isinstance(attempt_id, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]+", attempt_id):
+        return _fail_record(
+            status="failed",
+            exit_code=1,
+            stage="prerequisites",
+            error_code="InvalidAttemptId",
+            raw_context=f"invalid attempt_id {attempt_id!r}",
+        )
+    if not isinstance(checkpoint_tag, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", checkpoint_tag):
+        return _fail_record(
+            status="failed",
+            exit_code=1,
+            stage="prerequisites",
+            error_code="InvalidCheckpointTag",
+            raw_context=f"invalid checkpoint_tag {checkpoint_tag!r}",
+        )
+    if checkpoint_stage not in REQUIRED_STAGES:
+        return _fail_record(
+            status="failed",
+            exit_code=1,
+            stage="prerequisites",
+            error_code="InvalidCheckpointStage",
+            raw_context=f"invalid checkpoint_stage {checkpoint_stage!r}",
+        )
     probe = probe_host_qemu(arch)
     qemu_bin = shutil.which(QEMU_BINARIES[arch])
     qemu_img = shutil.which("qemu-img")
@@ -1869,7 +1929,20 @@ def _record_qemu_tcg_capture_impl(
             missing_prerequisites=missing,
         )
 
-    assert qemu_bin is not None and qemu_img is not None and fw_path is not None
+    if qemu_bin is None or qemu_img is None or fw_path is None:
+        return _fail_record(
+            status="did-not-run",
+            exit_code=2,
+            stage="prerequisites",
+            error_code="UnavailableRecordReplay",
+            raw_context="missing QEMU executable or firmware prerequisite",
+            missing_prerequisites=missing,
+        )
+    if any("," in str(path) for path in (capture_dir, fw_path)):
+        return _fail_record(
+            status="did-not-run", exit_code=2, stage="prerequisites", error_code="InvalidQmpPath",
+            raw_context="QEMU requires comma-free capture and firmware paths",
+        )
     try:
         capture_dir.mkdir(mode=0o700, parents=True)
     except FileExistsError:
@@ -1881,14 +1954,16 @@ def _record_qemu_tcg_capture_impl(
     # sockets need a short private path. Check the longest name in bytes before
     # launching QEMU, and keep commas out of its option lists.
     sockets = None
-    for parent in (os.getenv("BIG_SCRATCH"), "/tmp"):
+    scratch_parent = os.getenv("BIG_SCRATCH") or None
+    parents = (scratch_parent, "/tmp") if scratch_parent is not None else ("/tmp",)
+    for parent in parents:
         try:
             candidate = Path(tempfile.mkdtemp(prefix="qmp-", dir=parent))
         except OSError:
-            break
+            continue
         _sockets_box.append(candidate)
-        if any("," in str(path) for path in (candidate, capture_dir, fw_path)):
-            break
+        if "," in str(candidate):
+            continue
         if len(os.fsencode(candidate / "qmp_load.sock")) < 104:
             sockets = candidate
             break
@@ -1948,7 +2023,8 @@ def _record_qemu_tcg_capture_impl(
             qmp = QmpClient(qmp_sock, timeout=min(15.0, timeout_sec))
             qmp.cmd("cont")
             sel = selectors.DefaultSelector()
-            assert proc.stdout is not None
+            if proc.stdout is None:
+                raise RuntimeError("QEMU stdout pipe unavailable")
             sel.register(proc.stdout, selectors.EVENT_READ)
             deadline = time.monotonic() + timeout_sec
             marker_trigger = f"FOS_BOOT:{checkpoint_stage}".encode("ascii")
@@ -1979,7 +2055,7 @@ def _record_qemu_tcg_capture_impl(
                             saved_stage = non_terminal[-1]
                     qr = qmp.cmd("query-replay")
                     ic = qr.get("return", {}).get("icount") if isinstance(qr.get("return"), dict) else None
-                    if isinstance(ic, int) and ic > 0:
+                    if type(ic) is int and ic > 0:
                         saved_icount = ic
                     sv = qmp.cmd("human-monitor-command", {"command-line": f"savevm {checkpoint_tag}"})
                     if "error" in sv:
@@ -2042,7 +2118,10 @@ def _record_qemu_tcg_capture_impl(
             )
         except Exception as exc:
             proc.kill()
-            tail_out, err_b = proc.communicate()
+            try:
+                tail_out, err_b = proc.communicate(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                tail_out, err_b = b"", b""
             if tail_out:
                 buf.extend(tail_out)
             err_detail = f"{type(exc).__name__}: {exc} stderr={err_b.decode('utf-8', 'replace').strip()}"
@@ -2062,7 +2141,7 @@ def _record_qemu_tcg_capture_impl(
             if qmp is not None:
                 try:
                     qmp.close()
-                except Exception:
+                except OSError:
                     pass
 
     # 1. Cold record (`rr=record,rrsnapshot=init`) and 2. Cold repeat replay (`rr=replay,rrsnapshot=init`).
@@ -2261,8 +2340,9 @@ def _record_qemu_tcg_capture_impl(
 
     # 3. Restore directly from the verified mid-boot checkpoint (`checkpoint_tag`)!
     t2 = time.monotonic()
-    restored_icount = ckpt_icount
+    restored_icount: int | None = None
     if arch == "aarch64":
+        restored_icount = ckpt_icount
         ckpt_argv, _, _, _ = build_qemu_tcg_icount_argv(
             arch, qemu_bin, fw_path, overlay_qcow2, "replay", rr_log, rrsnapshot=checkpoint_tag,
         )
@@ -2307,17 +2387,23 @@ def _record_qemu_tcg_capture_impl(
             lv = q2.cmd("human-monitor-command", {"command-line": f"loadvm {checkpoint_tag}"})
             if "error" in lv:
                 raise RuntimeError(f"loadvm_error: {lv.get('error')}")
+            if isinstance(lv.get("return"), str) and lv["return"].strip():
+                raise RuntimeError(f"loadvm_hmp: {lv['return'].strip()}")
             qr2 = q2.cmd("query-replay")
             ic2 = qr2.get("return", {}).get("icount") if isinstance(qr2.get("return"), dict) else None
-            if isinstance(ic2, int):
+            if type(ic2) is int and ic2 > 0:
                 restored_icount = ic2
-            assert p_ck.stdout is not None
+            if p_ck.stdout is None:
+                raise RuntimeError("QEMU stdout pipe unavailable")
             _drain_fd_nonblocking(p_ck.stdout.fileno())
             q2.cmd("cont")
             ck_out, ck_err = p_ck.communicate(timeout=timeout_sec)
         except Exception as exc:
             p_ck.kill()
-            ck_out_exc, ck_err_exc = p_ck.communicate()
+            try:
+                ck_out_exc, ck_err_exc = p_ck.communicate(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                ck_out_exc, ck_err_exc = b"", b""
             serial_ckpt_raw = ck_out_exc or b""
             ckpt_ms = int((time.monotonic() - t2) * 1000)
             is_to = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
@@ -2333,7 +2419,7 @@ def _record_qemu_tcg_capture_impl(
             if q2 is not None:
                 try:
                     q2.close()
-                except Exception:
+                except OSError:
                     pass
         ckpt_ms = int((time.monotonic() - t2) * 1000)
         serial_ckpt_raw = ck_out or b""
@@ -2527,6 +2613,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     sub.add_parser("probe-qemu")
+    sub.add_parser("self-test")
 
     p_qs = sub.add_parser("qemu-smoke")
     p_qs.add_argument("--arch", choices=("x86_64", "aarch64"), required=True)
@@ -2574,6 +2661,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res, indent=2, sort_keys=True))
         return int(res["exit_code"])
+
+    if args.cmd == "self-test":
+        return _run_self_test()
 
     if args.cmd == "probe-qemu":
         probes = {arch: probe_host_qemu(arch) for arch in ("x86_64", "aarch64")}
@@ -2657,6 +2747,74 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["status"] == "passed" else 1
 
     return 2
+
+
+def _run_self_test() -> int:
+    import unittest
+
+    class Lab06HardeningTests(unittest.TestCase):
+        def test_timeout_and_attempt_id_validation_and_precedence(self) -> None:
+            for bad_t in (True, False, float("nan"), float("inf"), 0, -1.0, "3"):
+                with self.subTest(bad_t=bad_t):
+                    self.assertEqual(run_qemu_boot_attempt("x86_64", "att-1", timeout_sec=bad_t, require_image=False)["error_code"], "InvalidTimeout")  # type: ignore[arg-type]
+                    self.assertEqual(classify_boot_outcome("x86_64", "att-1", "valid-fixture", timeout_sec=bad_t)["error_code"], "InvalidTimeout")  # type: ignore[arg-type]
+                    with self.assertRaises(ValueError):
+                        watch_qemu_serial([sys.executable, "-c", "pass"], bad_t, None)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                watch_qemu_serial([sys.executable, "-c", "pass"], 1.0, float("nan"))
+            # InvalidAttemptId must fail closed BEFORE missing image / runner unavailable.
+            r_inv = classify_boot_outcome("x86_64", "bad attempt!", "valid-fixture", image_exists=False, runner_available=False)
+            self.assertEqual((r_inv["verdict"], r_inv["exit_code"], r_inv["error_code"]), ("failed", 1, "InvalidAttemptId"))
+            r_nonstr = parse_and_judge_markers("", "x86_64", 123)  # type: ignore[arg-type]
+            self.assertEqual(r_nonstr["error_code"], "InvalidAttemptId")
+
+        def test_aggregate_rejects_bool_attempt_and_float_stage_count(self) -> None:
+            good_x86 = classify_boot_outcome("x86_64", "att-1", "valid-fixture")
+            good_arm = classify_boot_outcome("aarch64", "att-1", "valid-fixture")
+            self.assertEqual(aggregate_arch_verdicts({"x86_64": good_x86, "aarch64": good_arm})["verdict"], "passed")
+            for mut in ({"attempt": True}, {"attempt": "bad id!"}, {"stage_count": 6.0}):
+                bad_x86 = {**good_x86, **mut}
+                self.assertEqual(aggregate_arch_verdicts({"x86_64": bad_x86, "aarch64": good_arm})["verdict"], "failed")
+
+        def test_record_capture_rejects_bad_inputs_and_loadvm_hmp_or_missing_icount(self) -> None:
+            with tempfile.TemporaryDirectory(prefix="fos-lab06-st-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+                td_p = Path(td)
+                efi = td_p / "guest.efi"
+                efi.write_bytes(b"MZ" + b"\x00" * 64)
+                self.assertEqual(record_qemu_tcg_capture(td_p / "c1", "x86_64", efi, "att-1", candidate_tree="a" * 40, run_id="run-st", timeout_sec=float("nan"))["error_code"], "InvalidTimeout")
+                self.assertEqual(record_qemu_tcg_capture(td_p / "c2", "x86_64", efi, "att-1\ninject=1", candidate_tree="a" * 40, run_id="run-st")["error_code"], "InvalidAttemptId")
+                self.assertEqual(record_qemu_tcg_capture(td_p / "c3", "x86_64", efi, "att-1", candidate_tree="a" * 40, run_id="run-st", checkpoint_tag="ckpt,rr=off")["error_code"], "InvalidCheckpointTag")
+                self.assertEqual(record_qemu_tcg_capture(td_p / "c4", "x86_64", efi, "att-1", candidate_tree="a" * 40, run_id="run-st", checkpoint_stage="bogus")["error_code"], "InvalidCheckpointStage")
+
+            # Verify QmpClient closes socket on handshake failure without leaking.
+            sock_dir = Path(tempfile.mkdtemp(prefix="qmp-st-", dir="/tmp"))
+            srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                spath = sock_dir / "s.sock"
+                srv_sock.bind(str(spath))
+                srv_sock.listen(1)
+                import threading
+
+                def _bad_server() -> None:
+                    conn, _ = srv_sock.accept()
+                    try:
+                        conn.sendall(b'{"QMP": {}}\n')
+                        conn.recv(4096)
+                        conn.sendall(b'{"error": {"class": "GenericError"}}\n')
+                    finally:
+                        conn.close()
+
+                t = threading.Thread(target=_bad_server, daemon=True)
+                t.start()
+                with self.assertRaises(RuntimeError):
+                    QmpClient(spath, timeout=2.0)
+                t.join(timeout=2.0)
+            finally:
+                srv_sock.close()
+                shutil.rmtree(sock_dir, ignore_errors=True)
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(Lab06HardeningTests)
+    return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
 
 if __name__ == "__main__":

@@ -45,9 +45,34 @@ FROZEN_CASES: tuple[tuple[str, str], ...] = (
 )
 
 
+def _parse_strict_json(text: str) -> Any:
+    def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant {token!r}")
+
+    return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
+
+
+def _normalize_tmp_for_digest(value: Any, tmp_str: str) -> Any:
+    if isinstance(value, str):
+        return value.replace(tmp_str, "<TMP>")
+    if isinstance(value, list):
+        return [_normalize_tmp_for_digest(v, tmp_str) for v in value]
+    if isinstance(value, dict):
+        return {k: _normalize_tmp_for_digest(v, tmp_str) for k, v in value.items()}
+    return value
+
+
 class Rel03UnitTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="fos-rel03-unit-"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="fos-rel03-unit-", dir=os.getenv("BIG_SCRATCH") or None))
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -1329,6 +1354,157 @@ class Rel03UnitTests(unittest.TestCase):
         self.assertEqual(res_int["status"], "failed")
         self.assertEqual(res_int["error_code"], "InterruptedCandidateAssembly")
 
+    def test_wave4_rel03_hardening_controls(self) -> None:
+        # R1: Partial single-arch release_records / compiler_settings map must fail closed (no denominator shrinkage).
+        recs = self._default_release_records()
+        one_arch = {"guest-x86_64.img": recs["guest-x86_64.img"]}
+        ok_one, _, err_one = rel03.extract_compiler_settings_from_records(one_arch)
+        self.assertFalse(ok_one)
+        self.assertIn("guest-aarch64.img", err_one)
+        asm_one = rel03.assemble_dsr_release(
+            self.tmp / "one-arch", build_id="dsr-one", source_commit="abc123", release_records=one_arch
+        )
+        self.assertEqual(asm_one["status"], "failed")
+        self.assertEqual(asm_one["error_code"], "MissingCompilerSettings")
+
+        # R2: Authorized signing boundary without signing key fails closed; unsigned bundle with key fails closed.
+        commit, tree, dsr_inv, inputs, ledgers = self._candidate_fixture_inputs()
+        tc = {"rustc": "rustc 1.90.0-nightly", "host": "aarch64-apple-darwin"}
+        targets = ["x86_64-unknown-uefi", "aarch64-unknown-uefi", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+        res_nokey = rel03.assemble_candidate_release(
+            self.tmp / "auth-no-key", build_id="dsr-nokey", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inputs, ledger_paths=ledgers, signing_boundary="authorized", signing_key=None,
+            release_records=recs,
+        )
+        self.assertEqual(res_nokey["status"], "failed")
+        self.assertEqual(res_nokey["error_code"], "MissingAuthorizedSigningKey")
+
+        out_unsigned = self.tmp / "unsigned-vs-key"
+        asm_u = rel03.assemble_candidate_release(
+            out_unsigned, build_id="dsr-u-key", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inputs, ledger_paths=ledgers, signing_boundary="unavailable",
+            release_records=recs,
+        )
+        self.assertEqual(asm_u["status"], "passed")
+        ver_u_with_key = rel03.verify_candidate_release(out_unsigned, signing_key=b"NON-FIXTURE-AUTH-KEY-V2")
+        self.assertEqual(ver_u_with_key["status"], "failed")
+        self.assertEqual(ver_u_with_key["error_code"], "UnsignedBundleWithVerificationKey")
+
+        # R3: Symlinked --consumers file and NaN/duplicate keys fail closed; --release-record forwarded to consumers.
+        bad_cons = self.tmp / "bad-cons.json"
+        bad_cons.write_text('[{"role":"guest-x86_64.img","role":"guest-x86_64.img"}]', encoding="utf-8")
+        rc_dup, out_dup, _, _, _ = run_cli(
+            ["verify-candidate", "--bundle", str(out_unsigned), "--consumers", str(bad_cons)], "CANARY"
+        )
+        self.assertEqual(rc_dup, 1)
+        self.assertEqual(_parse_strict_json(out_dup)["error_code"], "MalformedConsumerReceipts")
+        sym_cons = self.tmp / "sym-cons.json"
+        sym_cons.symlink_to(bad_cons)
+        rc_sym, out_sym, _, _, _ = run_cli(
+            ["verify-candidate", "--bundle", str(out_unsigned), "--consumers", str(sym_cons)], "CANARY"
+        )
+        self.assertEqual(rc_sym, 1)
+        self.assertEqual(_parse_strict_json(out_sym)["error_code"], "SymlinkNotPermitted")
+        mismatch_recs = self._default_release_records(lto="thin")
+        ver_cons_mismatch = rel03.verify_candidate_consumers(out_unsigned, [], release_records=mismatch_recs)
+        self.assertEqual(ver_cons_mismatch["status"], "failed")
+        self.assertEqual(ver_cons_mismatch["error_code"], "CompilerSettingsMismatch")
+
+        # R5: Zero digests, case-varied "Not Set", malformed remap_path_prefix, relative source_dir, corrupted EFI.
+        zero_recs = self._default_release_records()
+        zero_recs["guest-x86_64.img"]["kernel"]["sha256"] = "0" * 64
+        self.assertFalse(rel03.extract_compiler_settings_from_records(zero_recs)[0])
+        bad_commit = rel03.assemble_candidate_release(
+            self.tmp / "zero-commit", build_id="dsr-zero", source_commit="0" * 40, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inputs, ledger_paths=ledgers, release_records=recs,
+        )
+        self.assertEqual(bad_commit["status"], "failed")
+        self.assertEqual(bad_commit["error_code"], "InvalidSourceIdentity")
+        for bad_ov, expected_field in (
+            ({"opt_level": "Not Set"}, "opt_level"),
+            ({"remap_path_prefix": "  NOT SET  "}, "remap_path_prefix"),
+            ({"remap_path_prefix": "/no-equals-sign"}, "remap_path_prefix"),
+            ({"remap_path_prefix": "=/rhs-only"}, "remap_path_prefix"),
+            ({"link_args": "NOT SET"}, "link_args"),
+        ):
+            _, obs_bad, _ = rel03.extract_compiler_settings_from_records(self._default_release_records(**bad_ov))
+            ok_flags, fnds = rel03.check_reproducible_compiler_settings(obs_bad)
+            self.assertFalse(ok_flags, bad_ov)
+            self.assertTrue(any(f["field"] == expected_field for f in fnds), (bad_ov, fnds))
+        rel_rec = self._make_release_record("x86_64", source_dir="relative/path/fos-boot")
+        cmp_rel = rel03.compare_release_records(rel_rec, rel_rec)
+        self.assertEqual(cmp_rel["status"], "failed")
+        self.assertEqual(cmp_rel["error_code"], "MissingSourceFolder")
+        corrupt_efi = b"NOT-A-PE-BINARY" * 16
+        corrupt_rec = self._make_release_record("x86_64", source_dir="/abs/fos-boot", efi_bytes=corrupt_efi)
+        cmp_corrupt = rel03.compare_release_records(corrupt_rec, corrupt_rec, efi_a=corrupt_efi, efi_b=corrupt_efi)
+        self.assertEqual(cmp_corrupt["status"], "failed")
+        self.assertEqual(cmp_corrupt["error_code"], "InvalidEfiBinary")
+
+        # R6: Interrupted assembly marker fails verify_candidate_release even without candidate_manifest.json;
+        #     Java .class (0xCAFEBABE) rejected by _validate_macos_macho; valid universal Mach-O accepted;
+        #     _dsr_outputs rejects --dry-run=true, -nq, and empty host.
+        int_only = self.tmp / "interrupted-only"
+        int_only.mkdir()
+        (int_only / ".assembling.in_progress").write_text("partial\n", encoding="utf-8")
+        ver_int = rel03.verify_candidate_release(int_only)
+        self.assertEqual(ver_int["status"], "failed")
+        self.assertEqual(ver_int["error_code"], "InterruptedCandidateAssembly")
+
+        java_class = self.tmp / "Fake.class"
+        jbuf = bytearray(8192)
+        struct.pack_into(">II", jbuf, 0, 0xCAFEBABE, 2)
+        java_class.write_bytes(bytes(jbuf))
+        os.chmod(java_class, 0o755)
+        ok_java, _, _ = rel03._validate_macos_macho(java_class)
+        self.assertFalse(ok_java)
+
+        uni_macho = self.tmp / "universal-macho"
+        ubuf = bytearray(8192)
+        struct.pack_into(">II", ubuf, 0, 0xCAFEBABE, 1)
+        struct.pack_into(">IIIII", ubuf, 8, 0x0100000C, 0, 4096, 4096, 12)
+        struct.pack_into("<IIIII", ubuf, 4096, 0xFEEDFACF, 0x0100000C, 0, 2, 3)
+        uni_macho.write_bytes(bytes(ubuf))
+        os.chmod(uni_macho, 0o755)
+        ok_uni, uni_meta, uni_err = rel03._validate_macos_macho(uni_macho)
+        self.assertTrue(ok_uni, uni_err)
+        self.assertEqual(uni_meta["format"], "macho-universal")
+
+        base_manifest = {
+            "schema_version": "1.0.0", "tool": "frankenos", "status": "success",
+            "run_id": "r1", "build_purpose": "release", "source": {"git_sha": commit},
+            "summary": {"total": 1, "success": 1, "failed": 0},
+            "build_environments": [{"target": "linux/amd64", "target_triple": "x86_64-unknown-linux-gnu",
+                                    "method": "native", "host": "   ", "build_influence_env": {}}],
+            "artifacts": [],
+        }
+        for bad_cmd in ("dsr build frankenos --dry-run=true", "dsr build frankenos -nq"):
+            with self.assertRaises(ValueError):
+                rel03._dsr_outputs(base_manifest, {"build_id": "r1", "source_commit": commit,
+                                                   "dsr_invocation": {"command": bad_cmd}})
+        with self.assertRaises(ValueError):
+            rel03._dsr_outputs(base_manifest, {"build_id": "r1", "source_commit": commit,
+                                               "dsr_invocation": {"command": "dsr build frankenos"}})
+        # Positive control: non-empty host + clean command passes _dsr_outputs!
+        good_manifest = dict(base_manifest, build_environments=[
+            dict(base_manifest["build_environments"][0], host="builder-1")
+        ])
+        self.assertEqual(
+            rel03._dsr_outputs(good_manifest, {"build_id": "r1", "source_commit": commit,
+                                               "dsr_invocation": {"command": "dsr build frankenos"}}),
+            {},
+        )
+
+        # T1: Strict JSON parser rejects NaN and duplicate keys.
+        with self.assertRaises(ValueError):
+            _parse_strict_json('{"a": 1, "a": 2}')
+        with self.assertRaises(ValueError):
+            _parse_strict_json('{"a": NaN}')
+        self.assertEqual(_parse_strict_json('{"a": 1}'), {"a": 1})
+
 
 def run_cli(args: list[str], canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()
@@ -1358,7 +1534,7 @@ def run_e2e(fos_image_bin: Path | None) -> int:
 
     for attempt_idx in (1, 2):
         attempt = f"attempt-{attempt_idx}"
-        tmp = Path(tempfile.mkdtemp(prefix=f"fos-rel03-e2e-{attempt_idx}-"))
+        tmp = Path(tempfile.mkdtemp(prefix=f"fos-rel03-e2e-{attempt_idx}-", dir=os.getenv("BIG_SCRATCH") or None))
         try:
             rec_args: list[str] = []
             for role, arch in rel03.RELEASE_IMAGE_ROLES.items():
@@ -1413,135 +1589,154 @@ def run_e2e(fos_image_bin: Path | None) -> int:
                 ms = 0
                 leaked = False
 
-                if case_id == "fos-fyhu-clean-local-dsr-release-and-verify":
-                    bdir = tmp / "clean"
-                    rc1, out1, err1, m1, l1 = run_cli(
-                        ["assemble", "--out", str(bdir), "--build-id", "dsr-clean-1", *rec_args, *img_args], canary
-                    )
-                    rc2, out2, err2, m2, l2 = run_cli(
-                        ["verify", "--bundle", str(bdir), *rec_args, *img_args], canary
-                    )
-                    ms = m1 + m2
-                    leaked = l1 or l2
-                    if rc1 == 0 and rc2 == 0:
-                        payload = json.loads(out2)
-                        ok = (
-                            payload.get("status") == "passed" and payload.get("fixture_complete") is True
-                            and payload.get("verified_artifacts") == list(rel03.REQUIRED_ARTIFACTS)
-                            and payload.get("published") is False and payload.get("qualified_g2") is False
+                try:
+                    if case_id == "fos-fyhu-clean-local-dsr-release-and-verify":
+                        bdir = tmp / "clean"
+                        rc1, out1, err1, m1, l1 = run_cli(
+                            ["assemble", "--out", str(bdir), "--build-id", "dsr-clean-1", *rec_args, *img_args], canary
                         )
-                    else:
-                        detail = f"rc1={rc1} err1={err1} rc2={rc2} err2={err2}"
+                        rc2, out2, err2, m2, l2 = run_cli(
+                            ["verify", "--bundle", str(bdir), *rec_args, *img_args], canary
+                        )
+                        ms = m1 + m2
+                        leaked = l1 or l2
+                        if rc1 == 0 and rc2 == 0:
+                            payload = _parse_strict_json(out2)
+                            ok = (
+                                payload.get("status") == "passed" and payload.get("fixture_complete") is True
+                                and payload.get("verified_artifacts") == list(rel03.REQUIRED_ARTIFACTS)
+                                and payload.get("published") is False and payload.get("qualified_g2") is False
+                            )
+                        else:
+                            detail = f"rc1={rc1} err1={err1} rc2={rc2} err2={err2}"
 
-                elif case_id == "fos-fyhu-omitted-required-artifact-blocks-publication":
-                    bdir = tmp / "omit"
-                    rc1, out1, _, m1, l1 = run_cli(
-                        ["assemble", "--out", str(bdir), "--build-id", "dsr-omit-1", "--omit", "hosted-plane-linux", *rec_args],
-                        canary,
-                    )
-                    rc2, out2, _, m2, l2 = run_cli(["verify", "--bundle", str(bdir)], canary)
-                    ms = m1 + m2
-                    leaked = l1 or l2
-                    p1 = json.loads(out1)
-                    p2 = json.loads(out2)
-                    payload = p2
-                    ok = (
-                        rc1 == 1
-                        and p1.get("published") is False
-                        and rc2 == 1
-                        and p2.get("error_code") == "MissingRequiredArtifact"
-                        and "hosted-plane-linux" in p2.get("missing_artifacts", [])
-                    )
-                    if not ok:
-                        detail = f"unexpected omit outcome rc1={rc1} p1={p1} rc2={rc2} p2={p2}"
+                    elif case_id == "fos-fyhu-omitted-required-artifact-blocks-publication":
+                        bdir = tmp / "omit"
+                        rc1, out1, _, m1, l1 = run_cli(
+                            ["assemble", "--out", str(bdir), "--build-id", "dsr-omit-1", "--omit", "hosted-plane-linux", *rec_args],
+                            canary,
+                        )
+                        rc2, out2, _, m2, l2 = run_cli(["verify", "--bundle", str(bdir)], canary)
+                        ms = m1 + m2
+                        leaked = l1 or l2
+                        p1 = _parse_strict_json(out1)
+                        p2 = _parse_strict_json(out2)
+                        payload = p2
+                        ok = (
+                            rc1 == 1
+                            and p1.get("published") is False
+                            and rc2 == 1
+                            and p2.get("error_code") == "MissingRequiredArtifact"
+                            and "hosted-plane-linux" in p2.get("missing_artifacts", [])
+                        )
+                        if not ok:
+                            detail = f"unexpected omit outcome rc1={rc1} p1={p1} rc2={rc2} p2={p2}"
 
-                elif case_id == "fos-xbbp-cross-build-signature-paired-with-valid-checksum-rejected":
-                    ba = tmp / "ba"
-                    bb = tmp / "bb"
-                    rc1, _, _, m1, l1 = run_cli(["assemble", "--out", str(ba), "--build-id", "dsr-A", *rec_args], canary)
-                    rc2, _, _, m2, l2 = run_cli(["assemble", "--out", str(bb), "--build-id", "dsr-B", *rec_args], canary)
-                    # Transplant build B's signature with build A's valid artifact checksum!
-                    a_sha = rel03.sha256_file(ba / "fos-sdk.tar")
-                    bw_b = json.loads((bb / "build_witness.json").read_text(encoding="utf-8"))
-                    sig_b = json.loads((bb / "fos-sdk.tar.sig.json").read_text(encoding="utf-8"))
-                    sig_b["sha256"] = a_sha
-                    sig_b["signature"] = rel03.sign_artifact_record(
-                        rel03.FIXTURE_DSR_SIGNING_KEY,
-                        build_id=bw_b["build_id"],
-                        candidate_digest=bw_b["candidate_digest"],
-                        artifact_name="fos-sdk.tar",
-                        artifact_sha256=a_sha,
-                        build_witness_root=bw_b["build_witness_root"],
-                    )
-                    (ba / "fos-sdk.tar.sig.json").write_text(json.dumps(sig_b), encoding="utf-8")
-                    rc3, out3, _, m3, l3 = run_cli(["verify", "--bundle", str(ba)], canary)
-                    ms = m1 + m2 + m3
-                    leaked = l1 or l2 or l3
-                    payload = json.loads(out3)
-                    ok = rc1 == 0 and rc2 == 0 and rc3 == 1 and payload.get("error_code") == "CrossBuildSignatureMismatch"
-                    if not ok:
-                        detail = f"cross-build sig not rejected rc3={rc3} p={payload}"
+                    elif case_id == "fos-xbbp-cross-build-signature-paired-with-valid-checksum-rejected":
+                        ba = tmp / "ba"
+                        bb = tmp / "bb"
+                        rc1, _, err1, m1, l1 = run_cli(["assemble", "--out", str(ba), "--build-id", "dsr-A", *rec_args], canary)
+                        rc2, _, err2, m2, l2 = run_cli(["assemble", "--out", str(bb), "--build-id", "dsr-B", *rec_args], canary)
+                        if rc1 != 0 or rc2 != 0:
+                            ms = m1 + m2
+                            leaked = l1 or l2
+                            detail = f"assemble failed rc1={rc1} err1={err1} rc2={rc2} err2={err2}"
+                        else:
+                            # Transplant build B's signature with build A's valid artifact checksum!
+                            a_sha = rel03.sha256_file(ba / "fos-sdk.tar")
+                            bw_b = _parse_strict_json((bb / "build_witness.json").read_text(encoding="utf-8"))
+                            sig_b = _parse_strict_json((bb / "fos-sdk.tar.sig.json").read_text(encoding="utf-8"))
+                            sig_b["sha256"] = a_sha
+                            sig_b["signature"] = rel03.sign_artifact_record(
+                                rel03.FIXTURE_DSR_SIGNING_KEY,
+                                build_id=bw_b["build_id"],
+                                candidate_digest=bw_b["candidate_digest"],
+                                artifact_name="fos-sdk.tar",
+                                artifact_sha256=a_sha,
+                                build_witness_root=bw_b["build_witness_root"],
+                            )
+                            (ba / "fos-sdk.tar.sig.json").write_text(json.dumps(sig_b), encoding="utf-8")
+                            rc3, out3, _, m3, l3 = run_cli(["verify", "--bundle", str(ba)], canary)
+                            ms = m1 + m2 + m3
+                            leaked = l1 or l2 or l3
+                            payload = _parse_strict_json(out3)
+                            ok = rc3 == 1 and payload.get("error_code") == "CrossBuildSignatureMismatch"
+                            if not ok:
+                                detail = f"cross-build sig not rejected rc3={rc3} p={payload}"
 
-                elif case_id == "fos-xbbp-github-actions-provenance-rejected":
-                    bdir = tmp / "gha"
-                    rc1, out1, _, m1, l1 = run_cli(
-                        ["assemble", "--out", str(bdir), "--build-id", "dsr-gha", "--provenance", "github-actions", *rec_args],
-                        canary,
-                    )
-                    rc2, out2, _, m2, l2 = run_cli(["verify", "--bundle", str(bdir)], canary)
-                    ms = m1 + m2
-                    leaked = l1 or l2
-                    payload = json.loads(out2)
-                    ok = rc1 == 1 and rc2 == 1 and payload.get("error_code") == "PolicyViolation"
-                    if not ok:
-                        detail = f"gha provenance not rejected rc1={rc1} rc2={rc2} p={payload}"
+                    elif case_id == "fos-xbbp-github-actions-provenance-rejected":
+                        bdir = tmp / "gha"
+                        rc1, out1, _, m1, l1 = run_cli(
+                            ["assemble", "--out", str(bdir), "--build-id", "dsr-gha", "--provenance", "github-actions", *rec_args],
+                            canary,
+                        )
+                        rc2, out2, _, m2, l2 = run_cli(["verify", "--bundle", str(bdir)], canary)
+                        ms = m1 + m2
+                        leaked = l1 or l2
+                        payload = _parse_strict_json(out2)
+                        ok = rc1 == 1 and rc2 == 1 and payload.get("error_code") == "PolicyViolation"
+                        if not ok:
+                            detail = f"gha provenance not rejected rc1={rc1} rc2={rc2} p={payload}"
 
-                elif case_id == "fos-xbbp-tampered-build-witness-provenance-rejected":
-                    bdir = tmp / "bw-prov"
-                    rc1, _, _, m1, l1 = run_cli(["assemble", "--out", str(bdir), "--build-id", "dsr-bw", *rec_args], canary)
-                    bw_path = bdir / "build_witness.json"
-                    bw_doc = json.loads(bw_path.read_text(encoding="utf-8"))
-                    bw_doc["provenance_tool"] = "github-actions"
-                    bw_path.write_text(json.dumps(bw_doc), encoding="utf-8")
-                    rc2, out2, _, m2, l2 = run_cli(["verify", "--bundle", str(bdir)], canary)
-                    ms = m1 + m2
-                    leaked = l1 or l2
-                    payload = json.loads(out2)
-                    ok = rc1 == 0 and rc2 == 1 and payload.get("error_code") == "PolicyViolation"
-                    if not ok:
-                        detail = f"tampered build_witness provenance not rejected rc1={rc1} rc2={rc2} p={payload}"
+                    elif case_id == "fos-xbbp-tampered-build-witness-provenance-rejected":
+                        bdir = tmp / "bw-prov"
+                        rc1, _, err1, m1, l1 = run_cli(["assemble", "--out", str(bdir), "--build-id", "dsr-bw", *rec_args], canary)
+                        if rc1 != 0:
+                            ms = m1
+                            leaked = l1
+                            detail = f"assemble failed rc1={rc1} err1={err1}"
+                        else:
+                            bw_path = bdir / "build_witness.json"
+                            bw_doc = _parse_strict_json(bw_path.read_text(encoding="utf-8"))
+                            bw_doc["provenance_tool"] = "github-actions"
+                            bw_path.write_text(json.dumps(bw_doc), encoding="utf-8")
+                            rc2, out2, _, m2, l2 = run_cli(["verify", "--bundle", str(bdir)], canary)
+                            ms = m1 + m2
+                            leaked = l1 or l2
+                            payload = _parse_strict_json(out2)
+                            ok = rc2 == 1 and payload.get("error_code") == "PolicyViolation"
+                            if not ok:
+                                detail = f"tampered build_witness provenance not rejected rc1={rc1} rc2={rc2} p={payload}"
 
-                elif case_id == "fos-xbbp-empty-qualification-table-rejected":
-                    bdir = tmp / "qual-empty"
-                    rc1, _, _, m1, l1 = run_cli(["assemble", "--out", str(bdir), "--build-id", "dsr-qe", *rec_args], canary)
-                    qpath = bdir / "qualification_table.json"
-                    qdoc = json.loads(qpath.read_text(encoding="utf-8"))
-                    qdoc["rows"] = []
-                    qbytes = (json.dumps(qdoc, indent=2, sort_keys=True) + "\n").encode("utf-8")
-                    qpath.write_bytes(qbytes)
-                    mpath = bdir / "release_manifest.json"
-                    mdoc = json.loads(mpath.read_text(encoding="utf-8"))
-                    mdoc["envelope"]["evidence_files"]["qualification_table.json"] = rel03.sha256_bytes(qbytes)
-                    mdoc["signature"] = rel03.sign_bundle_envelope(rel03.FIXTURE_DSR_SIGNING_KEY, mdoc["envelope"])
-                    mpath.write_text(json.dumps(mdoc), encoding="utf-8")
-                    rc2, out2, _, m2, l2 = run_cli(["verify", "--bundle", str(bdir)], canary)
-                    ms = m1 + m2
-                    leaked = l1 or l2
-                    payload = json.loads(out2)
-                    ok = rc1 == 0 and rc2 == 1 and payload.get("error_code") == "IncompleteQualificationTable"
-                    if not ok:
-                        detail = f"empty qualification table not rejected rc1={rc1} rc2={rc2} p={payload}"
+                    elif case_id == "fos-xbbp-empty-qualification-table-rejected":
+                        bdir = tmp / "qual-empty"
+                        rc1, _, err1, m1, l1 = run_cli(["assemble", "--out", str(bdir), "--build-id", "dsr-qe", *rec_args], canary)
+                        if rc1 != 0:
+                            ms = m1
+                            leaked = l1
+                            detail = f"assemble failed rc1={rc1} err1={err1}"
+                        else:
+                            qpath = bdir / "qualification_table.json"
+                            qdoc = _parse_strict_json(qpath.read_text(encoding="utf-8"))
+                            qdoc["rows"] = []
+                            qbytes = (json.dumps(qdoc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                            qpath.write_bytes(qbytes)
+                            mpath = bdir / "release_manifest.json"
+                            mdoc = _parse_strict_json(mpath.read_text(encoding="utf-8"))
+                            mdoc["envelope"]["evidence_files"]["qualification_table.json"] = rel03.sha256_bytes(qbytes)
+                            mdoc["signature"] = rel03.sign_bundle_envelope(rel03.FIXTURE_DSR_SIGNING_KEY, mdoc["envelope"])
+                            mpath.write_text(json.dumps(mdoc), encoding="utf-8")
+                            rc2, out2, _, m2, l2 = run_cli(["verify", "--bundle", str(bdir)], canary)
+                            ms = m1 + m2
+                            leaked = l1 or l2
+                            payload = _parse_strict_json(out2)
+                            ok = rc2 == 1 and payload.get("error_code") == "IncompleteQualificationTable"
+                            if not ok:
+                                detail = f"empty qualification table not rejected rc1={rc1} rc2={rc2} p={payload}"
 
-                elif case_id == "fos-uugx-missing-manifest-returns-did-not-run-exit2":
-                    empty_dir = tmp / "empty"
-                    empty_dir.mkdir()
-                    rc, out, _, m1, l1 = run_cli(["verify", "--bundle", str(empty_dir)], canary)
-                    ms = m1
-                    leaked = l1
-                    payload = json.loads(out)
-                    ok = rc == 2 and payload.get("status") == "did-not-run"
-                    if not ok:
-                        detail = f"expected exit 2 did-not-run, got rc={rc} p={payload}"
+                    elif case_id == "fos-uugx-missing-manifest-returns-did-not-run-exit2":
+                        empty_dir = tmp / "empty"
+                        empty_dir.mkdir()
+                        rc, out, _, m1, l1 = run_cli(["verify", "--bundle", str(empty_dir)], canary)
+                        ms = m1
+                        leaked = l1
+                        payload = _parse_strict_json(out)
+                        ok = rc == 2 and payload.get("status") == "did-not-run"
+                        if not ok:
+                            detail = f"expected exit 2 did-not-run, got rc={rc} p={payload}"
+                except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+                    ok = False
+                    detail = f"{type(exc).__name__}: {exc}"
 
                 if leaked:
                     ok = False
@@ -1549,6 +1744,7 @@ def run_e2e(fos_image_bin: Path | None) -> int:
                 if not ok:
                     failed = True
 
+                norm_payload = _normalize_tmp_for_digest(payload, str(tmp))
                 events.append(
                     {
                         "run": run_id,
@@ -1561,7 +1757,7 @@ def run_e2e(fos_image_bin: Path | None) -> int:
                         "elapsed_ms": ms,
                         "leaked_canary": leaked,
                         "fixture_digest": hashlib.sha256(
-                            json.dumps(payload, sort_keys=True).encode("utf-8")
+                            json.dumps(norm_payload, sort_keys=True, allow_nan=False).encode("utf-8")
                         ).hexdigest()[:16],
                         "evidence_class": "Hosted",
                         "qualifies_production_release": False,
@@ -1573,15 +1769,23 @@ def run_e2e(fos_image_bin: Path | None) -> int:
 
     expected = {c for c, _ in FROZEN_CASES}
     counts: dict[str, Counter[str]] = {}
+    digests_by_attempt: dict[str, dict[str, str]] = {}
     for ev in events:
         counts.setdefault(ev["attempt"], Counter())[ev["case"]] += 1
+        digests_by_attempt.setdefault(ev["attempt"], {})[ev["case"]] = ev["fixture_digest"]
     missing = [
         f"{att}:{cid}(count={counts.get(att, Counter()).get(cid, 0)})"
         for att in ("attempt-1", "attempt-2")
         for cid in sorted(expected)
         if counts.get(att, Counter()).get(cid, 0) != 1
     ]
-    if missing:
+    determinism_mismatches = [
+        cid
+        for cid in sorted(expected)
+        if digests_by_attempt.get("attempt-1", {}).get(cid)
+        != digests_by_attempt.get("attempt-2", {}).get(cid)
+    ]
+    if missing or determinism_mismatches:
         failed = True
 
     print(
@@ -1595,6 +1799,7 @@ def run_e2e(fos_image_bin: Path | None) -> int:
                 "attempts": 2,
                 "total_events": len(events),
                 "missing": missing,
+                "determinism_mismatches": determinism_mismatches,
                 "events": events,
             },
             indent=2,
@@ -1619,7 +1824,9 @@ def observe_role(bundle: Path, role: str, digest: str, scratch: Path, image_tool
         subject = scratch / role
         source = bundle / role
         raw = source.read_bytes()
-        pc = json.loads((bundle / "payload_commitment.json").read_bytes())
+        pc, pc_err = rel03._load_json_object(bundle / "payload_commitment.json")
+        if pc is None:
+            raise ValueError(pc_err or "invalid payload_commitment.json")
         if (rel03.sha256_file(bundle / "payload_commitment.json") != base["payload_commitment_sha256"]
                 or rel03.sha256_bytes(raw) != pc["artifacts"][role]["sha256"]):
             raise ValueError("candidate changed before use")
@@ -1632,12 +1839,20 @@ def observe_role(bundle: Path, role: str, digest: str, scratch: Path, image_tool
         }
 
         def invoke(executable: Path, *arguments: str) -> dict[str, Any]:
-            proc = subprocess.run([str(executable), *arguments], cwd=scratch, capture_output=True, timeout=60,
-                                  env={"PATH": os.defpath, "HOME": str(scratch), "TMPDIR": str(scratch)})
+            try:
+                proc = subprocess.run(
+                    [str(executable), *arguments], cwd=scratch, capture_output=True, timeout=60,
+                    env={"PATH": os.defpath, "HOME": str(scratch), "TMPDIR": str(scratch)},
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError(f"{executable.name} {arguments[0]} timed out") from exc
             row["exit"] = proc.returncode
             if proc.returncode:
                 raise ValueError(f"{executable.name} {arguments[0]} exit {proc.returncode}")
-            return json.loads(proc.stdout)
+            parsed = _parse_strict_json(proc.stdout.decode("utf-8", errors="strict"))
+            if not isinstance(parsed, dict):
+                raise ValueError(f"{executable.name} {arguments[0]} returned non-object JSON")
+            return parsed
 
         if role.startswith("hosted-"):
             platform_id = {"Linux": "linux", "Darwin": "macos"}.get(platform.system())
@@ -1692,7 +1907,7 @@ def observe_role(bundle: Path, role: str, digest: str, scratch: Path, image_tool
                                           markers=guest["marker_lines"], firmware_sha256=rel03.sha256_file(Path(firmware)))
         row["after_sha256"] = rel03.sha256_file(subject)
         with (scratch / "observation.json").open("x", encoding="utf-8") as file:
-            json.dump(row, file, sort_keys=True)
+            json.dump(row, file, sort_keys=True, allow_nan=False)
         rel03._check_use(role, bundle, row, base)
         return 0, dict(result, status="passed", passed=1, candidate_digest=digest,
                        embedding="Native" if role.startswith("guest-") else "Hosted",
@@ -1747,9 +1962,9 @@ def exercise_sdk(commit: str, scratch: Path) -> tuple[int, dict[str, Any]]:
             raise ValueError("source or package graph changed after extraction")
         observation = rel03.verify_sdk_run(archive, observed)
         return 0, dict(report, status="passed", cases_passed=1, observation=observation, first_mismatch=None)
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
         return 2, dict(report, first_mismatch=str(exc)[:320])
-    except (ValueError, KeyError, TypeError, tarfile.TarError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         return 1, dict(report, status="failed", first_mismatch=str(exc)[:320])
 
 

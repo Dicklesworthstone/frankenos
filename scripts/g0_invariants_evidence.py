@@ -311,13 +311,13 @@ def checker_symbol_exists(root: Path, meta: dict) -> bool:
         body = _enum_block(cleaned, meta["enum_name"])
         if body is None:
             return False
-        # Top-level variant inside the enum body (brace depth 0 inside enum).
+        # Top-level variant inside the enum body (depth 0 across {}, (), and []).
         top_chars: list[str] = []
         depth = 0
         for ch in body:
-            if ch == "{":
+            if ch in "{([":
                 depth += 1
-            elif ch == "}":
+            elif ch in "})]":
                 depth = max(0, depth - 1)
             elif depth == 0:
                 top_chars.append(ch)
@@ -326,8 +326,49 @@ def checker_symbol_exists(root: Path, meta: dict) -> bool:
     return False
 
 
+_RUST_TEST_ATTR_RE = re.compile(r"^#\[\s*(?:(?:core|std)::prelude::v1::)?test\s*\]$")
+_RUST_IGNORE_ATTR_RE = re.compile(r"^#\[\s*(?:(?:core|std)::prelude::v1::)?ignore\b")
+_RUST_CFG_IGNORE_RE = re.compile(r"^#\[\s*cfg_attr\s*\([^]]*\bignore\b")
+_RUST_CFG_DISABLED_RE = re.compile(r"^#\[\s*cfg\s*\(\s*(?:any\s*\(\s*\)|false)\s*\)\s*\]$")
+
+
+def _has_active_rust_test_attr(cleaned_src: str, fn_start: int) -> bool:
+    """Verify immediately preceding outer attributes mark an active, unignored #[test]."""
+    attrs: list[str] = []
+    pos = fn_start
+    while True:
+        while pos > 0 and cleaned_src[pos - 1].isspace():
+            pos -= 1
+        if pos <= 0 or cleaned_src[pos - 1] != "]":
+            break
+        depth = 0
+        end = pos
+        i = pos - 1
+        while i >= 0:
+            ch = cleaned_src[i]
+            if ch == "]":
+                depth += 1
+            elif ch == "[":
+                depth -= 1
+                if depth == 0:
+                    break
+            i -= 1
+        if depth != 0 or i <= 0 or cleaned_src[i - 1] != "#":
+            break
+        attrs.append(cleaned_src[i - 1 : end])
+        pos = i - 1
+    has_test = any(_RUST_TEST_ATTR_RE.match(a) for a in attrs)
+    is_disabled = any(
+        _RUST_IGNORE_ATTR_RE.match(a)
+        or _RUST_CFG_IGNORE_RE.match(a)
+        or _RUST_CFG_DISABLED_RE.match(a)
+        for a in attrs
+    )
+    return has_test and not is_disabled
+
+
 def count_live_checks(root: Path, checks: tuple[tuple[str, str], ...]) -> int:
-    """Count how many bound Rust test functions exist in the candidate tree."""
+    """Count how many active, unignored #[test] Rust functions exist in the candidate tree."""
     root = Path(root).resolve()
     count = 0
     cache: dict[str, str] = {}
@@ -337,7 +378,9 @@ def count_live_checks(root: Path, checks: tuple[tuple[str, str], ...]) -> int:
             continue
         if rel_file not in cache:
             cache[rel_file] = spec_tpl.strip_rust_comments_and_strings(path.read_text("utf-8"))
-        if re.search(rf"\bfn\s+{re.escape(fn_name)}\s*\(", cache[rel_file]):
+        cleaned = cache[rel_file]
+        pat = rf"\b(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+{re.escape(fn_name)}\s*\("
+        if any(_has_active_rust_test_attr(cleaned, m.start()) for m in re.finditer(pat, cleaned)):
             count += 1
     return count
 
@@ -446,6 +489,29 @@ def evaluate_invariants(
             rows_out[inv_id] = dict(status="failed", executed_checks=0, diagnostic=msg, reason=reason)
             continue
 
+        if entry.get("checker_source") != meta["source_file"]:
+            reason = "WrongCheckerSource"
+            msg = f"invariant={inv_id} reason={reason}"
+            defects.append(msg)
+            rows_out[inv_id] = dict(status="failed", executed_checks=0, diagnostic=msg, reason=reason)
+            continue
+
+        if entry.get("seeded_violation_pass") is not False:
+            reason = "SeededViolationPassed"
+            msg = f"invariant={inv_id} reason={reason}"
+            defects.append(msg)
+            rows_out[inv_id] = dict(status="failed", executed_checks=0, diagnostic=msg, reason=reason)
+            continue
+
+        sv = entry.get("seeded_violation")
+        sv_path, sv_sep, sv_sym = sv.partition("#") if isinstance(sv, str) else ("", "", "")
+        if not sv_sep or not sv_path.strip() or not sv_sym.strip():
+            reason = "MissingSeededViolation"
+            msg = f"invariant={inv_id} reason={reason}"
+            defects.append(msg)
+            rows_out[inv_id] = dict(status="failed", executed_checks=0, diagnostic=msg, reason=reason)
+            continue
+
         if not checker_symbol_exists(root, meta):
             reason = "MissingCheckerSymbol"
             msg = f"invariant={inv_id} reason={reason}"
@@ -504,6 +570,8 @@ def evaluate_proof_manifest(root: Path) -> tuple[int, str, str | None]:
         type(pm.get("schema")) is not int
         or pm.get("schema") != 1
         or not isinstance(pm.get("models"), list)
+        or type(inv_raw.get("schema")) is not int
+        or inv_raw.get("schema") != 1
         or not isinstance(inv_raw.get("invariants"), list)
     ):
         return 1, "model=manifest reason=MalformedManifest", "malformed proof_manifest.toml or invariants.toml schema"
@@ -512,13 +580,15 @@ def evaluate_proof_manifest(root: Path) -> tuple[int, str, str | None]:
         for row in inv_raw["invariants"]
         if isinstance(row, dict) and isinstance(row.get("id"), str)
     }
+    seen_ids: set[str] = set()
     models: dict[str, dict] = {}
     for m in pm["models"]:
         if not isinstance(m, dict) or not isinstance(m.get("id"), str) or not m["id"]:
             return 1, "model=manifest reason=MalformedModelEntry", "malformed model entry in proof_manifest.toml"
         mid = m["id"]
-        if mid in models:
+        if mid in seen_ids:
             return 1, f"model={mid} reason=DuplicateModel", f"duplicate model {mid} in proof_manifest.toml"
+        seen_ids.add(mid)
         if m.get("due_gate") != "G0":
             continue
         if mid not in G0_MODELS:
@@ -532,6 +602,12 @@ def evaluate_proof_manifest(root: Path) -> tuple[int, str, str | None]:
             return 1, f"model={mid} reason=MissingModelOwner", f"model {mid} missing or wrong owner"
         if row.get("task") != want["task"] or row.get("due_gate") != want["due_gate"]:
             return 1, f"model={mid} reason=WrongModelScope", f"model {mid} task/due_gate mismatch"
+        if row.get("tool") != want["tool"]:
+            return 1, f"model={mid} reason=WrongModelTool", f"model {mid} tool mismatch"
+        if row.get("receipt_gate") != want["due_gate"]:
+            return 1, f"model={mid} reason=WrongModelScope", f"model {mid} receipt_gate mismatch"
+        if row.get("receipt_status") not in ("pending", "passed"):
+            return 1, f"model={mid} reason=InvalidReceiptStatus", f"model {mid} invalid receipt_status"
         if not spec_tpl.local_file(root, root / want["file"]):
             return 1, f"model={mid} reason=MissingModelFile", f"missing {want['file']}"
         raw_invs = row.get("invariants")
@@ -692,7 +768,23 @@ def _decode_unique(text: str) -> dict:
     def _reject_constant(token: str):
         raise ValueError(f"non-finite JSON constant: {token!r}")
 
-    return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    try:
+        return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"malformed JSON: {exc}") from exc
+
+
+def _expected_case_checks(case_id: str) -> int:
+    if case_id in LIVE_INVARIANT_CASES:
+        return len(G0_INVARIANTS[case_id.removeprefix("inv-")]["checks"])
+    if case_id == "proof-manifest-g0-models":
+        return len(G0_MODELS)
+    if case_id == "repeat-clean-g0-invariants":
+        return len(G0_INVARIANTS)
+    return 1
+
+
+CASE_IDS = frozenset(case_id for case_id, _, _ in CASES)
 
 
 def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool = False) -> str:
@@ -744,9 +836,11 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
                 or summary["duplicates"] != []
                 or summary["foreign"] != []
                 or not isinstance(summary["unrun"], list)
-                or any(not isinstance(x, str) for x in summary["unrun"])
+                or any(not isinstance(x, str) or x not in CASE_IDS for x in summary["unrun"])
+                or len(set(summary["unrun"])) != len(summary["unrun"])
                 or not isinstance(summary["withheld_invariants"], list)
-                or any(not isinstance(x, str) for x in summary["withheld_invariants"])
+                or any(not isinstance(x, str) or x not in G0_INVARIANTS for x in summary["withheld_invariants"])
+                or len(set(summary["withheld_invariants"])) != len(summary["withheld_invariants"])
                 or not isinstance(inv_hash, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", inv_hash)
             ):
@@ -842,6 +936,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             continue
 
         expected_verdict = {0: "passed", 1: "failed", 2: "withheld"}[expected_rc]
+        expected_checks = _expected_case_checks(case_id)
         if (
             type(row["expected"]) is not int
             or row["expected"] != expected_rc
@@ -851,7 +946,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             or row["diagnostic"] != expected_diag
             or row["matched"] is not True
             or row["first_divergence"] is not None
-            or row["executed_checks"] < 1
+            or row["executed_checks"] != expected_checks
         ):
             raise ValueError(f"invalid g0-invariants result at step {step}")
 
@@ -879,15 +974,17 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             or summary["duplicates"] != []
             or summary["foreign"] != []
             or not isinstance(summary["unrun"], list)
-            or any(not isinstance(x, str) for x in summary["unrun"])
+            or any(not isinstance(x, str) or x not in CASE_IDS for x in summary["unrun"])
+            or len(set(summary["unrun"])) != len(summary["unrun"])
             or not isinstance(summary["withheld_invariants"], list)
-            or any(not isinstance(x, str) for x in summary["withheld_invariants"])
+            or any(not isinstance(x, str) or x not in G0_INVARIANTS for x in summary["withheld_invariants"])
+            or len(set(summary["withheld_invariants"])) != len(summary["withheld_invariants"])
         ):
             raise ValueError("invalid g0-invariants summary")
+        if inv_hash == "0" * 64:
+            raise ValueError("zero sentinel invariants digest on summary")
         if withheld_live or summary["withheld_invariants"]:
             return "did not run"
-        if inv_hash == "0" * 64:
-            raise ValueError("zero sentinel invariants digest on passing summary")
         want_summary = dict(
             run=run,
             attempt=attempt,
@@ -920,11 +1017,14 @@ def judge(log: str, rc: int | None, expected: dict, lane_row: dict) -> str:
     """Three-state landing-gate verifier callable for `Appendix C G0 checkers`."""
     if lane_row.get("embedding") != EMBEDDING or lane_row.get("target") != TARGET:
         return "failed"
-    interrupted = rc is None or rc in (2, 102, 103, 120, 124) or rc < 0
-    if rc != 0 and not interrupted:
+    if rc is not None and type(rc) is not int:
+        return "failed"
+    allow_incomplete = rc is None or rc in (2, 102, 103, 120, 124) or rc < 0
+    truncated = rc is None or rc in (102, 103, 120, 124) or rc < 0
+    if rc != 0 and not allow_incomplete:
         return "failed"
     try:
-        status = complete(log, expected, _decode_unique, interrupted)
+        status = complete(log, expected, _decode_unique, truncated)
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return "failed"
     if status == "passed" and rc == 0:
@@ -952,7 +1052,7 @@ def run_cli(root: Path, tree: str, run_id: str) -> int:
     unrun: list[str] = []
     withheld_live = list(live_eval.get("withheld_invariants", []))
 
-    scratch_base = os.environ.get("BIG_SCRATCH")
+    scratch_base = os.environ.get("BIG_SCRATCH") or None
     with tempfile.TemporaryDirectory(prefix="fos-g0-inv-", dir=scratch_base) as tmp:
         scratch = Path(tmp).resolve()
         for step, (case_id, expected_rc, expected_diag) in enumerate(CASES, 1):
@@ -1168,7 +1268,7 @@ class G0InvariantsEvidenceTests(unittest.TestCase):
 
         # 8. Running the CLI against a live sandbox missing FOS-INV-09 or Fault::Budget
         # must record the broken live invariant in `failed` (not `unrun`) and exit 1.
-        scratch_base = os.environ.get("BIG_SCRATCH")
+        scratch_base = os.environ.get("BIG_SCRATCH") or None
         with tempfile.TemporaryDirectory(prefix="fos-g0-inv-test-", dir=scratch_base) as tmp:
             box = Path(tmp) / "broken"
             _copy_invariants_sandbox(ROOT, box)
@@ -1237,6 +1337,121 @@ class G0InvariantsEvidenceTests(unittest.TestCase):
             dict(base_sum, withheld_invariants=["FOS-INV-05"]), sort_keys=True
         )
         self.assertEqual(judge("\n".join(lines[:-1] + [honest_withheld]), 0, manifest, lane_row), "did not run")
+
+    def test_wave4_hardening_controls(self):
+        # 1. Bool-as-int rc=False must fail closed (never treated as rc == 0).
+        run_id = "00000000-0000-0000-0000-000000002904"
+        tree = "e" * 40
+        rc, log, manifest = self._run_live(tree, run_id)
+        self.assertEqual(rc, 0, log)
+        lane_row = manifest["subjects"][OBLIGATION]
+        self.assertEqual(judge(log, False, manifest, lane_row), "failed")  # type: ignore[arg-type]
+
+        # 2. Trailing corrupted row on orderly rc=2 must fail (never silently popped as truncated).
+        self.assertEqual(judge(log + "\nrow=g0-invariants GARBAGE", 2, manifest, lane_row), "failed")
+
+        # 3. Exact executed_checks mismatch and bogus withheld/unrun IDs or zero-hash summary fail closed.
+        lines = log.splitlines()
+        under_checked = []
+        for line in lines:
+            if line.startswith(ROW_PREFIX):
+                row = json.loads(line[len(ROW_PREFIX):])
+                if row["case"] == "inv-FOS-INV-02":
+                    row["executed_checks"] = 1
+                under_checked.append(ROW_PREFIX + json.dumps(row, sort_keys=True))
+            else:
+                under_checked.append(line)
+        self.assertEqual(judge("\n".join(under_checked), 0, manifest, lane_row), "failed")
+
+        base_sum = json.loads(lines[-1][len(SUMMARY_PREFIX):])
+        for bad_sum in (
+            dict(base_sum, withheld_invariants=["FOS-INV-99"]),
+            dict(base_sum, unrun=["nonexistent-case"]),
+            dict(base_sum, withheld_invariants=["FOS-INV-05"], invariants_sha256="0" * 64),
+        ):
+            bad_line = SUMMARY_PREFIX + json.dumps(bad_sum, sort_keys=True)
+            self.assertEqual(judge("\n".join(lines[:-1] + [bad_line]), 0, manifest, lane_row), "failed")
+
+        # 4. Sandbox controls: #[ignore], missing #[test], #[cfg(any())], tuple-nested enum type,
+        #    seeded_violation_pass=true, wrong checker_source, and proof_manifest tool/status/dup checks.
+        scratch_base = os.environ.get("BIG_SCRATCH") or None
+        with tempfile.TemporaryDirectory(prefix="fos-g0-inv-w4-", dir=scratch_base) as tmp:
+            # 4a. #[ignore] on a bound test drops live check count -> MissingBoundCheck.
+            box_ign = Path(tmp) / "ign"
+            _copy_invariants_sandbox(ROOT, box_ign)
+            tfile = box_ign / "crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs"
+            orig_t = tfile.read_text("utf-8")
+            tfile.write_text(
+                orig_t.replace(
+                    "#[test]\nfn fos_vfw_live_census_and_foreign_reference_survival()",
+                    "#[test]\n#[ignore]\nfn fos_vfw_live_census_and_foreign_reference_survival()",
+                    1,
+                ),
+                "utf-8",
+            )
+            self.assertEqual(count_live_checks(box_ign, G0_INVARIANTS["FOS-INV-05"]["checks"]), 1)
+            self.assertEqual(evaluate_invariants(box_ign)["rows"]["FOS-INV-05"]["reason"], "MissingBoundCheck")
+
+            # 4b. Removing #[test] (plain helper fn) or adding #[cfg(any())] also drops check count.
+            tfile.write_text(
+                orig_t.replace(
+                    "#[test]\nfn fos_vfw_live_census_and_foreign_reference_survival()",
+                    "fn fos_vfw_live_census_and_foreign_reference_survival()",
+                    1,
+                ),
+                "utf-8",
+            )
+            self.assertEqual(count_live_checks(box_ign, G0_INVARIANTS["FOS-INV-05"]["checks"]), 1)
+            tfile.write_text(
+                orig_t.replace(
+                    "#[test]\nfn fos_vfw_live_census_and_foreign_reference_survival()",
+                    "#[cfg(any())]\n#[test]\nfn fos_vfw_live_census_and_foreign_reference_survival()",
+                    1,
+                ),
+                "utf-8",
+            )
+            self.assertEqual(count_live_checks(box_ign, G0_INVARIANTS["FOS-INV-05"]["checks"]), 1)
+
+            # 4c. Tuple-nested enum type Other(Budget) must NOT pass as top-level variant Budget.
+            box_enum = Path(tmp) / "enum"
+            _copy_invariants_sandbox(ROOT, box_enum)
+            oracle_rs = box_enum / "crates/lab/fos-lab/src/oracle.rs"
+            oracle_rs.write_text(
+                re.sub(r"(?m)^(\s*)Budget,\s*$", r"\1Other(Budget),", oracle_rs.read_text("utf-8"), count=1),
+                "utf-8",
+            )
+            self.assertFalse(checker_symbol_exists(box_enum, G0_INVARIANTS["FOS-INV-07"]))
+
+            # 4d. seeded_violation_pass = true and wrong checker_source fail closed.
+            box_inv = Path(tmp) / "inv"
+            _copy_invariants_sandbox(ROOT, box_inv)
+            inv_path = box_inv / "registries/invariants.toml"
+            inv_orig = inv_path.read_text("utf-8")
+            inv_path.write_text(inv_orig.replace("\nseeded_violation_pass = false\n", "\nseeded_violation_pass = true\n", 1), "utf-8")
+            self.assertEqual(evaluate_invariants(box_inv)["rows"]["FOS-INV-01"]["reason"], "SeededViolationPassed")
+            inv_path.write_text(inv_orig.replace('checker_source = "crates/tools/registry-check/src/registries.rs"',
+                                                 'checker_source = "crates/fake/missing.rs"', 1), "utf-8")
+            self.assertEqual(evaluate_invariants(box_inv)["rows"]["FOS-INV-01"]["reason"], "WrongCheckerSource")
+
+            # 4e. proof_manifest.toml tool, receipt_gate, receipt_status, and cross-gate duplicate M1 fail closed.
+            box_pm = Path(tmp) / "pm"
+            _copy_invariants_sandbox(ROOT, box_pm)
+            pm_path = box_pm / "registries/proof_manifest.toml"
+            pm_orig = pm_path.read_text("utf-8")
+            for needle, repl, want_reason in (
+                ('tool = "TLA+"', 'tool = "BOGUS"', "WrongModelTool"),
+                ('receipt_gate = "G0"', 'receipt_gate = "G5"', "WrongModelScope"),
+                ('receipt_status = "pending"', 'receipt_status = "failed"', "InvalidReceiptStatus"),
+            ):
+                pm_path.write_text(pm_orig.replace(needle, repl, 1), "utf-8")
+                rc_pm, diag_pm, _ = evaluate_proof_manifest(box_pm)
+                self.assertEqual(rc_pm, 1, diag_pm)
+                self.assertIn(f"reason={want_reason}", diag_pm)
+            dup_m1 = '[[models]]\nid = "M1"\ntask = "NUC.02"\ndue_gate = "G1"\nowner = "NUC.02"\ntool = "TLA+"\ninvariants = ["FOS-INV-04"]\nreceipt_gate = "G1"\nreceipt_status = "pending"\n\n'
+            pm_path.write_text(pm_orig.replace('[[models]]\nid = "M1"', dup_m1 + '[[models]]\nid = "M1"', 1), "utf-8")
+            rc_dup, diag_dup, _ = evaluate_proof_manifest(box_pm)
+            self.assertEqual(rc_dup, 1)
+            self.assertIn("reason=DuplicateModel", diag_dup)
 
 
 def main(argv: list[str] | None = None) -> int:

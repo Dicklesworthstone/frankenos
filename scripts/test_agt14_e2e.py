@@ -172,29 +172,42 @@ def run_e2e(fos_bin: Path | None = None, *, g2: bool = False) -> int:
         env = os.environ.copy()
         env["FOS_AGT14_CANARY"] = canary
         t0 = time.monotonic()
-        proc = subprocess.run(
-            [sys.executable, "-IB", str(CHECKER), *cli_args],
-            cwd=str(ROOT),
-            capture_output=True,
-            env=env,
-            check=False,
-            timeout=30,
-        )
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
+        obs_rc: int | None = None
+        leaked = False
         payload: dict[str, Any] | None = None
-        try:
-            parsed = json.loads(proc.stdout.decode("utf-8"))
-            if isinstance(parsed, dict):
-                payload = parsed
-        except (ValueError, UnicodeDecodeError):
-            payload = None
-
         divergence: str | None = None
-        if leaked:
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-IB", str(CHECKER), *cli_args],
+                cwd=str(ROOT),
+                capture_output=True,
+                env=env,
+                check=False,
+                timeout=30,
+            )
+            obs_rc = proc.returncode
+            leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
+            try:
+                parsed = agt14._strict_json(proc.stdout.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                payload = None
+        except subprocess.TimeoutExpired as exc:
+            out_b = exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout or "").encode("utf-8", errors="replace")
+            err_b = exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8", errors="replace")
+            leaked = canary.encode() in out_b or canary.encode() in err_b
+            divergence = "canary leaked" if leaked else "checker timed out"
+        except OSError as exc:
+            divergence = f"checker unavailable: {exc}"
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+
+        if divergence is not None:
+            pass
+        elif leaked:
             divergence = "canary leaked"
-        elif proc.returncode != expected_exit:
-            divergence = f"exit expected {expected_exit}, observed {proc.returncode}"
+        elif obs_rc != expected_exit:
+            divergence = f"exit expected {expected_exit}, observed {obs_rc}"
         elif payload is None:
             divergence = "missing or invalid JSON"
         elif case_id == "fos-20i-orientation-fixture-replay-live-fos-bin":
@@ -224,7 +237,7 @@ def run_e2e(fos_bin: Path | None = None, *, g2: bool = False) -> int:
             "fixture": hashlib.sha256(f"{case_id}:{' '.join(cli_args)}".encode()).hexdigest()[:16],
             "schedule_sha256": agt14.SCHEDULE_DIGEST,
             "expected": {"exit": expected_exit},
-            "observed": {"exit": proc.returncode, "status": payload.get("status") if payload and not divergence else None,
+            "observed": {"exit": obs_rc, "status": payload.get("status") if payload and not divergence else None,
                          **proof},
             "first_divergence": divergence,
             "leaked_canary": leaked,
@@ -939,6 +952,19 @@ class Agt14UnitTests(unittest.TestCase):
         self.assertTrue(len(res_adv["retained_failures"]) >= 1)
         self.assertEqual(res_adv["retained_exposures"], 24)
 
+        # Missing lineage cannot downgrade MATCHED_RESET_VIOLATION or RESET_ID_MISMATCH to did-not-run!
+        reset_bad = [mk_abba24(i, f"s-{i}", f"c-{i}") for i in range(6)]
+        reset_bad[0]["session_id"] = None
+        reset_bad[0]["reset_evidence"]["candidate_start_digest"] = "f" * 64
+        res_rb = agt14.evaluate_abba_block_independence(reset_bad)
+        self.assertEqual((res_rb["status"], res_rb["code"]), ("failed", "MATCHED_RESET_VIOLATION"))
+
+        id_bad = [mk_abba24(i, f"s-{i}", f"c-{i}") for i in range(6)]
+        id_bad[0]["session_id"] = None
+        id_bad[0]["reset_id"] = "wrong-reset-id"
+        res_ib = agt14.evaluate_abba_block_independence(id_bad)
+        self.assertEqual((res_ib["status"], res_ib["code"]), ("failed", "RESET_ID_MISMATCH"))
+
     def test_fos_78ntp_ta6j0_observed_g1_judge_attacks_and_g3_receipt_handoff(self) -> None:
         # A complete fabricated campaign exercises the observed-input protocol.
         good = make_g1_bundle()
@@ -1004,7 +1030,7 @@ class Agt14UnitTests(unittest.TestCase):
         self.assertFalse(res_reuse["qualifies_g1_baseline"])
 
         # 5. CLI evaluate-g1 exit codes (0 pass, 2 unrun/correlated, 1 attack failed)!
-        with tempfile.TemporaryDirectory(prefix="fos-78ntp-cli-") as td:
+        with tempfile.TemporaryDirectory(prefix="fos-78ntp-cli-", dir=os.getenv("BIG_SCRATCH") or None) as td:
             p_ok = Path(td) / "ok.json"
             p_reuse = Path(td) / "reuse.json"
             p_bad = Path(td) / "bad.json"

@@ -89,6 +89,8 @@ FORBIDDEN_PROVENANCE_TOKENS = (
     ".github/workflows",
 )
 NOT_SET = "not set"
+ZERO_HEX40 = "0" * 40
+ZERO_HEX64 = "0" * 64
 COMPILER_SETTING_KEYS: tuple[str, ...] = (
     "target",
     "opt_level",
@@ -102,6 +104,18 @@ RELEASE_IMAGE_ROLES: dict[str, str] = {
     "guest-x86_64.img": "x86_64",
     "guest-aarch64.img": "aarch64",
 }
+
+
+def _is_not_set(val: Any) -> bool:
+    return isinstance(val, str) and val.strip().lower() == NOT_SET
+
+
+def _is_nonzero_hex64(val: Any) -> bool:
+    return isinstance(val, str) and bool(HEX64_RE.fullmatch(val)) and val != ZERO_HEX64
+
+
+def _is_nonzero_hex40(val: Any) -> bool:
+    return isinstance(val, str) and bool(HEX40_RE.fullmatch(val)) and val != ZERO_HEX40
 
 
 def validate_release_record(
@@ -136,7 +150,7 @@ def validate_release_record(
         or type(kernel.get("bytes")) is not int
         or kernel["bytes"] <= 0
         or not all(
-            isinstance(kernel.get(k), str) and HEX64_RE.fullmatch(kernel[k])
+            _is_nonzero_hex64(kernel.get(k))
             for k in ("sha256", "esp_a_sha256", "esp_b_sha256")
         )
     ):
@@ -147,8 +161,7 @@ def validate_release_record(
         not isinstance(slot_elf, dict)
         or slot_elf.get("executed") is not False
         or slot_elf.get("status") != "placeholder_not_started"
-        or not isinstance(slot_elf.get("sha256"), str)
-        or not HEX64_RE.fullmatch(slot_elf["sha256"])
+        or not _is_nonzero_hex64(slot_elf.get("sha256"))
         or slot_elf["sha256"] == kernel["sha256"]
     ):
         return False, {}, "release record slot_elf must be explicitly unexecuted and distinct from kernel"
@@ -161,8 +174,8 @@ def validate_release_record(
     if cs.get("crate_name") != "fos_boot":
         return False, {}, f"compiler_settings.crate_name={cs.get('crate_name')!r} must be 'fos_boot'"
     log_sha = cs.get("build_log_sha256")
-    if not isinstance(log_sha, str) or not HEX64_RE.fullmatch(log_sha):
-        return False, {}, "compiler_settings missing 64-hex build_log_sha256"
+    if not _is_nonzero_hex64(log_sha):
+        return False, {}, "compiler_settings missing non-zero 64-hex build_log_sha256"
     total_lines = cs.get("rustc_lines_total")
     boot_lines = cs.get("fos_boot_rustc_lines")
     if (
@@ -196,12 +209,15 @@ def validate_release_record(
 def validate_observed_compiler_settings_map(
     observed: Any,
 ) -> tuple[bool, dict[str, dict[str, Any]], str]:
-    """Validate a role -> observed compiler_settings mapping (rejects empty/constant dicts)."""
+    """Validate a role -> observed compiler_settings mapping (rejects empty/constant/partial dicts)."""
     if not isinstance(observed, dict) or not observed:
         return False, {}, "missing or empty compiler_settings (no observed build records)"
     bad_roles = sorted(set(observed.keys()) - set(RELEASE_IMAGE_ROLES.keys()))
     if bad_roles:
         return False, {}, f"unexpected compiler_settings roles: {bad_roles}"
+    missing_roles = sorted(set(RELEASE_IMAGE_ROLES.keys()) - set(observed.keys()))
+    if missing_roles:
+        return False, {}, f"missing required compiler_settings roles: {missing_roles}"
     out: dict[str, dict[str, Any]] = {}
     for role, entry in sorted(observed.items()):
         arch = RELEASE_IMAGE_ROLES[role]
@@ -211,8 +227,8 @@ def validate_observed_compiler_settings_map(
         if entry.get("source") != "cargo_build_verbose_rustc" or entry.get("crate_name") != "fos_boot":
             return False, {}, f"compiler_settings[{role}] must come from cargo_build_verbose_rustc for fos_boot"
         log_sha = entry.get("build_log_sha256")
-        if not isinstance(log_sha, str) or not HEX64_RE.fullmatch(log_sha):
-            return False, {}, f"compiler_settings[{role}] missing 64-hex build_log_sha256"
+        if not _is_nonzero_hex64(log_sha):
+            return False, {}, f"compiler_settings[{role}] missing non-zero 64-hex build_log_sha256"
         total_lines = entry.get("rustc_lines_total")
         boot_lines = entry.get("fos_boot_rustc_lines")
         if (
@@ -223,8 +239,8 @@ def validate_observed_compiler_settings_map(
         ):
             return False, {}, f"compiler_settings[{role}] invalid rustc line counts"
         for k in ("kernel_efi_sha256", "slot_elf_sha256"):
-            if not isinstance(entry.get(k), str) or not HEX64_RE.fullmatch(entry[k]):
-                return False, {}, f"compiler_settings[{role}] missing 64-hex {k}"
+            if not _is_nonzero_hex64(entry.get(k)):
+                return False, {}, f"compiler_settings[{role}] missing non-zero 64-hex {k}"
         if entry.get("slot_elf_executed") is not False or entry["slot_elf_sha256"] == entry["kernel_efi_sha256"]:
             return False, {}, f"compiler_settings[{role}] conflates unexecuted slot_elf with kernel"
         clean: dict[str, Any] = {
@@ -260,6 +276,9 @@ def extract_compiler_settings_from_records(
     bad_roles = sorted(set(release_records.keys()) - set(RELEASE_IMAGE_ROLES.keys()))
     if bad_roles:
         return False, {}, f"unknown release record roles: {bad_roles}"
+    missing_roles = sorted(set(RELEASE_IMAGE_ROLES.keys()) - set(release_records.keys()))
+    if missing_roles:
+        return False, {}, f"missing required release record roles: {missing_roles}"
     out: dict[str, dict[str, Any]] = {}
     for role, item in sorted(release_records.items()):
         arch = RELEASE_IMAGE_ROLES[role]
@@ -279,7 +298,7 @@ def extract_compiler_settings_from_records(
 
 
 def _has_debug_none_link_arg(link_args: str) -> bool:
-    if link_args == NOT_SET:
+    if _is_not_set(link_args):
         return False
     return any(tok.strip().upper() == "/DEBUG:NONE" for tok in link_args.split(";"))
 
@@ -307,14 +326,16 @@ def check_reproducible_compiler_settings(
                 "observed": entry["codegen_units"],
                 "expected": "1",
             })
-        if entry["remap_path_prefix"] == NOT_SET:
+        remap = entry["remap_path_prefix"]
+        remap_parts = remap.split("=", 1) if isinstance(remap, str) and "=" in remap else []
+        if _is_not_set(remap) or len(remap_parts) != 2 or not remap_parts[0].strip() or not remap_parts[1].strip():
             findings.append({
                 "role": role,
                 "field": "remap_path_prefix",
                 "observed": entry["remap_path_prefix"],
-                "expected": "explicit --remap-path-prefix",
+                "expected": "explicit --remap-path-prefix (FROM=TO)",
             })
-        if entry["opt_level"] == NOT_SET:
+        if _is_not_set(entry["opt_level"]):
             findings.append({
                 "role": role,
                 "field": "opt_level",
@@ -458,10 +479,15 @@ def compare_release_records(
         }
     role = f"guest-{arch_a}.img"
 
-    # Two release records can only be compared if their source folders are equal.
+    # Two release records can only be compared if both have absolute equal source folders.
     src_a = cs_a["source_dir"]
     src_b = cs_b["source_dir"]
-    if src_a == NOT_SET or src_b == NOT_SET:
+    if (
+        _is_not_set(src_a)
+        or _is_not_set(src_b)
+        or not Path(src_a).is_absolute()
+        or not Path(src_b).is_absolute()
+    ):
         return {
             "status": "failed",
             "error_code": "MissingSourceFolder",
@@ -495,13 +521,22 @@ def compare_release_records(
     if efi_a is not None or efi_b is not None:
         if efi_a is None or efi_b is None:
             return {"status": "failed", "error_code": "IncompleteEfiPair", "detail": "provide both efi_a and efi_b"}
-        bytes_a = efi_a.read_bytes() if isinstance(efi_a, Path) else efi_a
-        bytes_b = efi_b.read_bytes() if isinstance(efi_b, Path) else efi_b
+        for label, item in (("efi_a", efi_a), ("efi_b", efi_b)):
+            if isinstance(item, Path) and item.is_symlink():
+                return {"status": "failed", "error_code": "SymlinkNotPermitted", "detail": f"{label} symlink not permitted"}
+        try:
+            bytes_a = efi_a.read_bytes() if isinstance(efi_a, Path) else efi_a
+            bytes_b = efi_b.read_bytes() if isinstance(efi_b, Path) else efi_b
+        except OSError as exc:
+            return {"status": "failed", "error_code": "InvalidEfiBinary", "detail": f"unable to read EFI binary: {exc}"}
         if sha256_bytes(bytes_a) != cs_a["kernel_efi_sha256"]:
             return {"status": "failed", "error_code": "EfiDigestMismatch", "detail": "efi_a bytes do not match record_a kernel.sha256"}
         if sha256_bytes(bytes_b) != cs_b["kernel_efi_sha256"]:
             return {"status": "failed", "error_code": "EfiDigestMismatch", "detail": "efi_b bytes do not match record_b kernel.sha256"}
-        efi_diff = diff_pe32_plus_sections(bytes_a, bytes_b)
+        try:
+            efi_diff = diff_pe32_plus_sections(bytes_a, bytes_b)
+        except (ValueError, struct.error) as exc:
+            return {"status": "failed", "error_code": "InvalidEfiBinary", "detail": f"malformed PE32+ binary: {exc}"}
 
     digests_equal = cs_a["kernel_efi_sha256"] == cs_b["kernel_efi_sha256"]
     if efi_diff is not None and efi_diff["identical"] != digests_equal:
@@ -944,7 +979,7 @@ def _default_source_commit() -> str:
     return commit if proc.returncode == 0 and len(commit) == 40 else "unbound"
 
 
-def _load_json_object(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+def _load_json_value(path: Path) -> tuple[Any, str | None]:
     if path.is_symlink():
         return None, f"{path.name}: symlink not permitted"
 
@@ -967,6 +1002,13 @@ def _load_json_object(path: Path) -> tuple[dict[str, Any] | None, str | None]:
         )
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         return None, f"{path.name}: {exc}"
+    return parsed, None
+
+
+def _load_json_object(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    parsed, err = _load_json_value(path)
+    if err is not None:
+        return None, err
     if not isinstance(parsed, dict):
         return None, f"{path.name}: expected JSON object"
     return parsed, None
@@ -1024,6 +1066,8 @@ def verify_dsr_release(
             out["compiler_settings_findings"] = findings
         return out
 
+    if bundle_dir.is_symlink():
+        return fail("SymlinkNotPermitted", f"symlink bundle directory not permitted: {bundle_dir}", "preflight")
     manifest_path = bundle_dir / "release_manifest.json"
     if manifest_path.is_symlink():
         return fail("SymlinkNotPermitted", f"symlink release manifest not permitted: {manifest_path}", "manifest")
@@ -1482,8 +1526,21 @@ def _validate_macos_macho(path: Path) -> tuple[bool, dict[str, Any], str]:
         }, "ok"
     if magic_be == 0xCAFEBABE:
         nfat = struct.unpack_from(">I", data, 4)[0]
-        if nfat == 0 or nfat > 8:
+        if nfat == 0 or nfat > 8 or 8 + nfat * 20 > len(data):
             return False, {}, f"hosted-plane-macos: invalid universal Mach-O slice count {nfat}"
+        cpu_map = {0x0100000C: "aarch64-apple-darwin", 0x01000007: "x86_64-apple-darwin"}
+        header_end = 8 + nfat * 20
+        seen_cpus: set[int] = set()
+        for idx in range(nfat):
+            cputype, _cpusub, offset, size, _align = struct.unpack_from(">IIIII", data, 8 + idx * 20)
+            if cputype not in cpu_map or cputype in seen_cpus:
+                return False, {}, f"hosted-plane-macos: invalid or duplicate fat slice cputype=0x{cputype:x}"
+            if offset < header_end or size < 32 or offset + size > len(data):
+                return False, {}, f"hosted-plane-macos: fat slice {idx} out of bounds (offset={offset}, size={size})"
+            s_magic, s_cputype, _s_cpusub, s_filetype, s_ncmds = struct.unpack_from("<IIIII", data, offset)
+            if s_magic != 0xFEEDFACF or s_cputype != cputype or s_filetype != 2 or s_ncmds == 0:
+                return False, {}, f"hosted-plane-macos: fat slice {idx} is not a valid 64-bit MH_EXECUTE Mach-O"
+            seen_cpus.add(cputype)
         return True, {
             "format": "macho-universal",
             "target": "universal-apple-darwin",
@@ -1576,8 +1633,8 @@ def check_hosted_sdk(root: Path, home: Path) -> dict[str, list[str]]:
 
 def pack_hosted_sdk(output: Path, commit: str) -> dict[str, Any]:
     """Reproduce the Hosted SDK from the selected Git objects, never a dirty checkout."""
-    if not HEX40_RE.fullmatch(commit):
-        raise ValueError("expected a full source commit")
+    if not _is_nonzero_hex40(commit):
+        raise ValueError("expected a non-zero full source commit")
     tree = subprocess.check_output(["git", "rev-parse", f"{commit}^{{tree}}"], cwd=ROOT, text=True, timeout=30).strip()
     paths = ["Cargo.toml", "Cargo.lock", "LICENSE", "rust-toolchain.toml", "abi/native.toml",
              "nerve/*.nerve", "crates/lab/fos-seam-hosted/tests/services.rs"]
@@ -1589,34 +1646,35 @@ def pack_hosted_sdk(output: Path, commit: str) -> dict[str, Any]:
     paths.extend(["crates/lab/fos-seam/CONTRACT.md", "crates/lab/fos-seam-hosted/CONTRACT.md"])
     objects = subprocess.check_output(["git", "archive", "--format=tar", commit, "--", *paths],
                                       cwd=ROOT, timeout=120)
-    stage = Path(tempfile.mkdtemp(prefix="fos-sdk-", dir=output.parent)).resolve()
-    root = stage / "package"
-    root.mkdir()
-    with tarfile.open(fileobj=io.BytesIO(objects)) as archive:
-        if any(not (m.isfile() or m.isdir()) for m in archive):
-            raise ValueError("SDK sources must be regular files")
-        archive.extractall(root, filter="data")
-    sample = root / "sdk/sample"
-    (sample / "src").mkdir(parents=True)
-    (sample / "Cargo.toml").write_bytes(SDK_SAMPLE_MANIFEST)
-    (sample / "src/main.rs").write_bytes(SDK_SAMPLE_SOURCE)
-    metadata = {
-        "schema": "fos.sdk.manifest.v1", "abi": "abi/native.toml", "source_commit": commit,
-        "source_tree": tree, "crates": ["fos-seam", "fos-seam-hosted"], "sample": "sdk/sample",
-    }
-    (root / "sdk-manifest.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
-    home = stage / "home"
-    home.mkdir()
-    # Cargo creates the standalone lock once in the packaging directory.
-    _sdk_metadata(root, "sdk/sample", home, locked=False)
-    graphs = check_hosted_sdk(root, home)
-    files = sorted(p for p in root.rglob("*") if p.is_file())
-    with output.open("xb") as stream, tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as tar:
-        for file in files:
-            info = tarfile.TarInfo(file.relative_to(root).as_posix())
-            info.size = file.stat().st_size
-            with file.open("rb") as content:
-                tar.addfile(info, content)
+    with tempfile.TemporaryDirectory(prefix="fos-sdk-", dir=os.getenv("BIG_SCRATCH") or str(output.parent)) as stage_str:
+        stage = Path(stage_str).resolve()
+        root = stage / "package"
+        root.mkdir()
+        with tarfile.open(fileobj=io.BytesIO(objects)) as archive:
+            if any(not (m.isfile() or m.isdir()) for m in archive):
+                raise ValueError("SDK sources must be regular files")
+            archive.extractall(root, filter="data")
+        sample = root / "sdk/sample"
+        (sample / "src").mkdir(parents=True)
+        (sample / "Cargo.toml").write_bytes(SDK_SAMPLE_MANIFEST)
+        (sample / "src/main.rs").write_bytes(SDK_SAMPLE_SOURCE)
+        metadata = {
+            "schema": "fos.sdk.manifest.v1", "abi": "abi/native.toml", "source_commit": commit,
+            "source_tree": tree, "crates": ["fos-seam", "fos-seam-hosted"], "sample": "sdk/sample",
+        }
+        (root / "sdk-manifest.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
+        home = stage / "home"
+        home.mkdir()
+        # Cargo creates the standalone lock once in the packaging directory.
+        _sdk_metadata(root, "sdk/sample", home, locked=False)
+        graphs = check_hosted_sdk(root, home)
+        files = sorted(p for p in root.rglob("*") if p.is_file())
+        with output.open("xb") as stream, tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+            for file in files:
+                info = tarfile.TarInfo(file.relative_to(root).as_posix())
+                info.size = file.stat().st_size
+                with file.open("rb") as content:
+                    tar.addfile(info, content)
     return {**metadata, "status": "passed", "graphs": graphs, "sha256": sha256_file(output),
             "files": len(files), "evidence_class": "artifact-integrity", "qualified_g2": False,
             "published": False, "qualified_production_release": False}
@@ -1646,9 +1704,12 @@ def sdk_sources(archive: Path) -> tuple[dict[str, list[Any]], dict[str, str]]:
     _require_fields(manifest, {"schema": "fos.sdk.manifest.v1", "abi": "abi/native.toml",
                                "crates": ["fos-seam", "fos-seam-hosted"], "sample": "sdk/sample"})
     source = {k: manifest.get(k) for k in ("source_commit", "source_tree")}
-    if not all(isinstance(v, str) and HEX40_RE.fullmatch(v) for v in source.values()):
+    if not all(_is_nonzero_hex40(v) for v in source.values()):
         raise ValueError("invalid SDK source identity")
-    if any(".cargo" in Path(n).parts or Path(n).name == "build.rs" for n in files):
+    if any(
+        any(part.lower() == ".cargo" for part in Path(n).parts) or Path(n).name.lower() == "build.rs"
+        for n in files
+    ):
         raise ValueError("unexpected SDK build override")
     for path in ("Cargo.toml", "Cargo.lock", "crates/lab/fos-lab/Cargo.toml",
                  "crates/lab/fos-seam-hosted/Cargo.toml", "sdk/sample/Cargo.lock", "abi/native.toml"):
@@ -1686,9 +1747,11 @@ def verify_sdk_run(archive: Path, observed: dict[str, Any]) -> dict[str, Any]:
     for line in log.splitlines():
         if line.startswith("fos-sdk-sample") and not finished:
             raise ValueError("sample output before build completion")
-        if not line.startswith('{"reason"'):
+        if not (line.startswith("{") and '"reason"' in line):
             continue
         event = gate.decode(line)
+        if not isinstance(event, dict) or "reason" not in event:
+            continue
         if event["reason"] == "build-finished":
             if finished or expected or event.get("success") is not True:
                 raise ValueError("missing or failed SDK build")
@@ -1708,8 +1771,18 @@ def verify_sdk_run(archive: Path, observed: dict[str, Any]) -> dict[str, Any]:
                     or target.get("kind") != ["bin" if binary else "lib"]):
                 raise ValueError("SDK artifact was not built from the extracted sources")
             exe = event.get("executable")
-            if ((binary and (not isinstance(exe, str) or Path(exe).name != name))
-                    or (not binary and exe is not None)):
+            if binary:
+                if not isinstance(exe, str):
+                    raise ValueError("unexpected SDK executable")
+                exe_p = Path(exe)
+                if (
+                    not exe_p.is_absolute()
+                    or ".." in exe_p.parts
+                    or not exe_p.is_relative_to(Path(remote))
+                    or exe_p.name != name
+                ):
+                    raise ValueError("unexpected SDK executable")
+            elif exe is not None:
                 raise ValueError("unexpected SDK executable")
         elif event["reason"] != "compiler-message" or event["message"]["level"] == "error":
             raise ValueError("unexpected SDK build event")
@@ -1841,7 +1914,7 @@ def validate_candidate_ledgers(
 
 def _same_json(left: Any, right: Any) -> bool:
     # In particular an exit status of false is not an integer zero.
-    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+    return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
 
 
 def _valid_toolchain(value: Any) -> bool:
@@ -1924,11 +1997,11 @@ def assemble_candidate_release(
     `did not run` (exit 2), and never claims `published=true`, `signed=true` without an
     authorized non-fixture signer, or `qualified_production_release=true`.
     """
-    if not all(isinstance(v, str) and HEX40_RE.fullmatch(v) for v in (source_commit, source_tree)) or not isinstance(build_id, str) or not build_id.strip():
+    if not all(_is_nonzero_hex40(v) for v in (source_commit, source_tree)) or not isinstance(build_id, str) or not build_id.strip():
         return {
             "status": "failed",
             "error_code": "InvalidSourceIdentity",
-            "detail": "candidate release requires explicit 40-hex source_commit and source_tree",
+            "detail": "candidate release requires explicit non-zero 40-hex source_commit and source_tree",
             "local": True,
             "signed": False,
             "published": False,
@@ -1978,6 +2051,17 @@ def assemble_candidate_release(
             "status": "failed",
             "error_code": "FixtureSignerForbiddenForCandidate",
             "detail": "fixture signing key cannot attest a G2 candidate bundle",
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
+    if signing_boundary == "authorized" and not (isinstance(signing_key, bytes) and signing_key):
+        return {
+            "status": "failed",
+            "error_code": "MissingAuthorizedSigningKey",
+            "detail": "authorized candidate signing boundary requires a non-empty non-fixture signing key",
             "local": True,
             "signed": False,
             "published": False,
@@ -2328,7 +2412,15 @@ def verify_candidate_release(
             "qualified_production_release": False,
         }
 
+    if (bundle_dir / ".assembling.in_progress").exists() or (bundle_dir / ".assembling.in_progress").is_symlink():
+        return fail(
+            "InterruptedCandidateAssembly",
+            "partial candidate assembly marker .assembling.in_progress present; candidate isolated",
+            "preflight",
+        )
     manifest_path = bundle_dir / "candidate_manifest.json"
+    if manifest_path.is_symlink():
+        return fail("SymlinkNotPermitted", f"symlink candidate manifest not permitted: {manifest_path}", "manifest")
     if not manifest_path.is_file():
         return {
             "status": "did-not-run",
@@ -2389,7 +2481,7 @@ def verify_candidate_release(
     source_commit = pc_doc.get("source_commit", "")
     source_tree = pc_doc.get("source_tree", "")
     build_id = pc_doc.get("build_id", "")
-    if not all(isinstance(v, str) and HEX40_RE.fullmatch(v) for v in (source_commit, source_tree)) or not isinstance(build_id, str) or not build_id.strip():
+    if not all(_is_nonzero_hex40(v) for v in (source_commit, source_tree)) or not isinstance(build_id, str) or not build_id.strip():
         return fail("InvalidSourceIdentity", "invalid source_commit/source_tree/build_id", "commitment")
     if not _valid_toolchain(pc_doc.get("toolchain")) or not _valid_configuration(pc_doc.get("targets"), pc_doc.get("features")):
         return fail("InvalidConfiguration", "invalid tools, features or targets", "commitment")
@@ -2558,6 +2650,12 @@ def verify_candidate_release(
             return fail("OrphanSidecar", role, "sidecar")
     if att_signed and unrun_producers:
         return fail("SignedIncompleteBundle", f"signed candidate cannot omit required producers: {unrun_producers}", "attestation")
+    if signing_key is not None and not att_signed:
+        return fail(
+            "UnsignedBundleWithVerificationKey",
+            "candidate bundle is unsigned while an explicit verification key was supplied",
+            "attestation",
+        )
     if att_signed:
         if (not isinstance(signing_key, bytes) or not signing_key
                 or hmac.compare_digest(signing_key, FIXTURE_DSR_SIGNING_KEY)):
@@ -2669,9 +2767,13 @@ def _require_fields(document: Any, expected: dict[str, Any]) -> None:
 def _dsr_outputs(manifest: dict[str, Any], commitment: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Only dsr build's collected manifest identifies the final output, including any renaming."""
     command = shlex.split(commitment["dsr_invocation"]["command"])
-    if (command[:3] != ["dsr", "build", "frankenos"] or any(
-        x in command for x in ("--dry-run", "-n", "--allow-dirty", "--sync-only", "--diagnostic-native")
-    )):
+    forbidden_long = ("--dry-run", "--allow-dirty", "--sync-only", "--diagnostic-native")
+    if command[:3] != ["dsr", "build", "frankenos"] or any(
+        x in forbidden_long
+        or any(x.startswith(flag + "=") for flag in forbidden_long)
+        or (x.startswith("-") and not x.startswith("--") and "n" in x[1:])
+        for x in command[3:]
+    ):
         raise ValueError("expected a clean DSR build of frankenos")
     _require_fields(manifest, {"schema_version": "1.0.0", "tool": "frankenos", "status": "success",
                                "run_id": commitment["build_id"], "build_purpose": "release"})
@@ -2689,7 +2791,8 @@ def _dsr_outputs(manifest: dict[str, Any], commitment: dict[str, Any]) -> dict[s
         target = env["target"]
         triple = env.get("target_triple")
         if (not isinstance(target, str) or not target or env["method"] not in ("act", "native")
-                or not isinstance(env["host"], str) or not isinstance(env["build_influence_env"], dict)
+                or not isinstance(env["host"], str) or not env["host"].strip()
+                or not isinstance(env["build_influence_env"], dict)
                 or not all(isinstance(v, str) for v in env["build_influence_env"].values())
                 or (triple is not None and (not isinstance(triple, str) or not triple))
                 or (target, triple) in platforms):
@@ -2761,8 +2864,8 @@ def assemble_from_dsr(manifest: Path, inputs: Path, artifacts: Path, census: Pat
     dsr, raw = _candidate_input(manifest)
     config, _ = _candidate_input(inputs)
     commit = config["source_commit"]
-    if not isinstance(commit, str) or not HEX40_RE.fullmatch(commit):
-        raise ValueError("expected a full source commit")
+    if not _is_nonzero_hex40(commit):
+        raise ValueError("expected a non-zero full source commit")
     tree = subprocess.check_output(["git", "rev-parse", "--verify", f"{commit}^{{tree}}"],
                                    cwd=ROOT, text=True, timeout=30).strip()
     params = dict(build_id=dsr["run_id"], source_commit=commit, source_tree=tree,
@@ -2778,49 +2881,52 @@ def assemble_from_dsr(manifest: Path, inputs: Path, artifacts: Path, census: Pat
     if not _valid_configuration(targets, config["features"]):
         raise ValueError("invalid DSR target or feature list")
     params.update(targets=targets, features=sorted(config["features"]))
-    stage = Path(tempfile.mkdtemp(prefix="fos-dsr-ledgers-", dir=out.parent))
-    paths = {"c_census.toml": census}
-    for path in ("constellation.lock", "Cargo.lock", "registries/unsafe_ledger.toml", "registries/unsafe-crates.toml"):
-        file = stage / Path(path).name
-        data = subprocess.check_output(["git", "show", f"{tree}:{path}"], cwd=ROOT, timeout=30)
-        with file.open("xb") as stream:
-            stream.write(data)
-        paths[file.name] = file
+    if census.is_symlink():
+        raise ValueError(f"symlink census {census.name}")
     if not census.is_file():
         raise FileNotFoundError(census.name)
-    valid, digests, error = validate_candidate_ledgers(paths, tree)
-    if not valid:
-        raise ValueError(error)
-    raw_records = config.get("release_records")
-    if not isinstance(raw_records, dict) or not raw_records:
-        raise ValueError("MissingCompilerSettings: inputs config missing release_records")
-    resolved_records: dict[str, Any] = {}
-    for role, val in raw_records.items():
-        if isinstance(val, str):
-            p = Path(val)
-            resolved_records[role] = p if p.is_absolute() else (inputs.parent / p)
-        else:
-            resolved_records[role] = val
-    cs_valid, compiler_settings, cs_err = extract_compiler_settings_from_records(resolved_records)
-    if not cs_valid:
-        raise ValueError(f"MissingCompilerSettings: {cs_err}")
+    with tempfile.TemporaryDirectory(prefix="fos-dsr-ledgers-", dir=os.getenv("BIG_SCRATCH") or str(out.parent)) as stage_str:
+        stage = Path(stage_str)
+        paths = {"c_census.toml": census}
+        for path in ("constellation.lock", "Cargo.lock", "registries/unsafe_ledger.toml", "registries/unsafe-crates.toml"):
+            file = stage / Path(path).name
+            data = subprocess.check_output(["git", "show", f"{tree}:{path}"], cwd=ROOT, timeout=30)
+            with file.open("xb") as stream:
+                stream.write(data)
+            paths[file.name] = file
+        valid, digests, error = validate_candidate_ledgers(paths, tree)
+        if not valid:
+            raise ValueError(error)
+        raw_records = config.get("release_records")
+        if not isinstance(raw_records, dict) or not raw_records:
+            raise ValueError("MissingCompilerSettings: inputs config missing release_records")
+        resolved_records: dict[str, Any] = {}
+        for role, val in raw_records.items():
+            if isinstance(val, str):
+                p = Path(val)
+                resolved_records[role] = p if p.is_absolute() else (inputs.parent / p)
+            else:
+                resolved_records[role] = val
+        cs_valid, compiler_settings, cs_err = extract_compiler_settings_from_records(resolved_records)
+        if not cs_valid:
+            raise ValueError(f"MissingCompilerSettings: {cs_err}")
 
-    files, committed = {}, {}
-    subject = dict(params, compiler_settings=compiler_settings, ledgers=digests, artifacts=committed)
-    for role, name in names.items():
-        path = artifacts / name
-        if path.is_symlink():
-            raise ValueError(f"symlink artifact {role}")
-        if not path.is_file():
-            raise FileNotFoundError(role)
-        producer = _producer_record(subject, role, outputs[name], sha256_bytes(raw))
-        digest = _digest_record(producer)
-        files[role] = dict(path=path, source_commit=commit, source_tree=tree, producer_receipt_sha256=digest)
-        committed[role] = dict(sha256=sha256_file(path), size_bytes=path.stat().st_size, producer_receipt_sha256=digest)
-        _verify_producer(subject, sha256_bytes(raw), outputs, role, producer)
-    result = assemble_candidate_release(
-        out, **params, artifact_inputs=files, ledger_paths=paths, release_records=resolved_records
-    )
+        files, committed = {}, {}
+        subject = dict(params, compiler_settings=compiler_settings, ledgers=digests, artifacts=committed)
+        for role, name in names.items():
+            path = artifacts / name
+            if path.is_symlink():
+                raise ValueError(f"symlink artifact {role}")
+            if not path.is_file():
+                raise FileNotFoundError(role)
+            producer = _producer_record(subject, role, outputs[name], sha256_bytes(raw))
+            digest = _digest_record(producer)
+            files[role] = dict(path=path, source_commit=commit, source_tree=tree, producer_receipt_sha256=digest)
+            committed[role] = dict(sha256=sha256_file(path), size_bytes=path.stat().st_size, producer_receipt_sha256=digest)
+            _verify_producer(subject, sha256_bytes(raw), outputs, role, producer)
+        result = assemble_candidate_release(
+            out, **params, artifact_inputs=files, ledger_paths=paths, release_records=resolved_records
+        )
     if result["status"] == "passed":
         packed, _ = _candidate_input(out / "payload_commitment.json")
         _require_fields(packed, {**params, "compiler_settings": compiler_settings, "ledgers": digests})
@@ -2950,6 +3056,8 @@ def _check_use(role: str, candidate: Path, row: dict[str, Any], base: dict[str, 
             f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 "
             "authority=validate init=withheld ok",
         ]})
+        if not _is_nonzero_hex64(observed.get("firmware_sha256")):
+            raise ValueError("missing guest firmware digest")
         frame.marker_stream(observed["markers"], arch, machine, cpu, attempt, None, 128)
     elif role == "installer.img":
         from test_rel01_e2e import cold_partition_start
@@ -2985,12 +3093,13 @@ def _check_use(role: str, candidate: Path, row: dict[str, Any], base: dict[str, 
 
 def _verify_detached(data: bytes, signature: bytes, key: Path) -> None:
     """Use only the operator's independent DSR public key and private snapshots of the signed bytes."""
-    work = Path(tempfile.mkdtemp(prefix="fos-dsr-verify-", dir=os.environ.get("BIG_SCRATCH")))
-    signed = work / "subject"
-    signed.write_bytes(data)
-    (work / "subject.minisig").write_bytes(signature)
-    result = subprocess.run(["dsr", "signing", "verify", str(signed), "--public-key", str(key)],
-                            check=False, capture_output=True, timeout=30)
+    with tempfile.TemporaryDirectory(prefix="fos-dsr-verify-", dir=os.getenv("BIG_SCRATCH") or None) as work_str:
+        work = Path(work_str)
+        signed = work / "subject"
+        signed.write_bytes(data)
+        (work / "subject.minisig").write_bytes(signature)
+        result = subprocess.run(["dsr", "signing", "verify", str(signed), "--public-key", str(key)],
+                                check=False, capture_output=True, timeout=30)
     if result.returncode == 3:
         raise FileNotFoundError("DSR public verifier unavailable")
     if result.returncode:
@@ -2998,10 +3107,15 @@ def _verify_detached(data: bytes, signature: bytes, key: Path) -> None:
 
 
 def verify_candidate_execution(
-    bundle: Path, evidence: Path, *, trusted_public_key: Path | None = None, signing_key: bytes | None = None,
+    bundle: Path,
+    evidence: Path,
+    *,
+    trusted_public_key: Path | None = None,
+    signing_key: bytes | None = None,
+    release_records: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Portable replay. No path or executable in the retained documents is followed."""
-    base = verify_candidate_release(bundle, signing_key=signing_key)
+    base = verify_candidate_release(bundle, signing_key=signing_key, release_records=release_records)
     if base["status"] != "passed":
         return base
     report = dict(base, evidence_class="local-dsr-execution", status="did-not-run",
@@ -3049,6 +3163,8 @@ def verify_candidate_execution(
             key = trusted_public_key.resolve()
             if (trusted_public_key.is_symlink() or any(key.is_relative_to(p.resolve()) for p in (bundle, evidence))):
                 raise ValueError("the bundle cannot choose its own trust root")
+            if key.exists() and not key.is_file():
+                raise ValueError("invalid independent DSR public key")
             if not key.is_file():
                 raise FileNotFoundError("independent DSR public key")
             subject = "execution.json.minisig"
@@ -3086,9 +3202,9 @@ def verify_candidate_execution(
                                 raise ValueError("changed artifact")
                             _verify_detached(data, retained(role + ".minisig"), key)
                         report["verified_" + group].append(role)
-                except FileNotFoundError:
+                except (FileNotFoundError, subprocess.TimeoutExpired):
                     report["unavailable"].append(subject)
-                except (ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+                except (ValueError, KeyError, TypeError, AttributeError, IndexError, tarfile.TarError, struct.error) as exc:
                     mismatch(str(exc))
         if report["status"] == "failed":
             return report
@@ -3102,10 +3218,11 @@ def verify_candidate_execution(
         return dict(report, status="passed", signed=True, signing_status="passed", qualified_g2=True)
     except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
         report["unavailable"].append(subject)
-        report["error_code"] = "ExecutionEvidenceUnavailable"
+        if report["status"] != "failed":
+            report["error_code"] = "ExecutionEvidenceUnavailable"
         if report["first_mismatch"] is None:
             report["first_mismatch"] = {"subject": subject, "detail": type(exc).__name__}
-    except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError, struct.error) as exc:
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError, tarfile.TarError, struct.error) as exc:
         mismatch(str(exc))
     return report
 
@@ -3116,6 +3233,7 @@ def verify_candidate_consumers(
     *,
     signing_key: bytes | None = None,
     fos_image_bin: Path | None = None,
+    release_records: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Check local role and path bindings. Supplied statuses cannot establish execution.
 
@@ -3127,8 +3245,19 @@ def verify_candidate_consumers(
       - Per-platform unavailability kept strictly separate (`did-not-run`, exit 2) from proven mismatches (`failed`, exit 1)
       - Interrupted assembly (missing manifest/marker) isolated without granting signing or publication.
     """
+    if bundle_dir.is_symlink():
+        return {
+            "status": "failed",
+            "error_code": "SymlinkNotPermitted",
+            "detail": "candidate directory is a symlink",
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
     bundle_resolved = bundle_dir.resolve()
-    if (bundle_resolved / ".assembling.in_progress").exists():
+    if (bundle_resolved / ".assembling.in_progress").exists() or (bundle_resolved / ".assembling.in_progress").is_symlink():
         return {
             "status": "failed",
             "error_code": "InterruptedCandidateAssembly",
@@ -3140,7 +3269,9 @@ def verify_candidate_consumers(
             "qualified_production_release": False,
         }
 
-    base = verify_candidate_release(bundle_dir, signing_key=signing_key, fos_image_bin=fos_image_bin)
+    base = verify_candidate_release(
+        bundle_dir, signing_key=signing_key, fos_image_bin=fos_image_bin, release_records=release_records
+    )
     if base.get("status") == "failed" or "build_id" not in base:
         return base
 
@@ -3471,21 +3602,33 @@ def main() -> int:
         if args.evidence is not None:
             if args.fos_image_bin:
                 parser.error("portable replay cannot invoke a supplied image tool")
-            res = verify_candidate_execution(Path(args.bundle), args.evidence, trusted_public_key=args.trusted_public_key)
+            res = verify_candidate_execution(
+                Path(args.bundle),
+                args.evidence,
+                trusted_public_key=args.trusted_public_key,
+                release_records=rel_records,
+            )
         elif args.trusted_public_key:
             parser.error("--trusted-public-key requires --evidence")
         elif args.consumers:
             cpath = Path(args.consumers)
-            if not cpath.is_file():
+            if cpath.is_symlink():
+                res = {
+                    "status": "failed",
+                    "error_code": "SymlinkNotPermitted",
+                    "detail": f"{cpath.name}: symlink not permitted",
+                    "published": False,
+                    "qualified_production_release": False,
+                }
+            elif not cpath.is_file():
                 res = {"status": "did-not-run", "error_code": "MissingConsumerReceiptsFile", "published": False, "qualified_production_release": False}
             else:
-                try:
-                    c_payload = json.loads(cpath.read_text(encoding="utf-8"))
-                except (OSError, UnicodeDecodeError, ValueError) as exc:
+                c_payload, cerr = _load_json_value(cpath)
+                if cerr is not None:
                     res = {
                         "status": "failed",
                         "error_code": "MalformedConsumerReceipts",
-                        "detail": str(exc),
+                        "detail": cerr,
                         "published": False,
                         "qualified_production_release": False,
                     }
@@ -3494,6 +3637,7 @@ def main() -> int:
                         Path(args.bundle),
                         c_payload,
                         fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
+                        release_records=rel_records,
                     )
         else:
             res = verify_candidate_release(

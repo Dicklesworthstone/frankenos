@@ -41,6 +41,7 @@ import copy
 import hashlib
 import json
 import os
+import select
 import subprocess
 import sys
 import tempfile
@@ -339,225 +340,282 @@ def run_live_nervec_surface(
     counter_path = attempt_dir / "counter.json"
     op_key = f"op-g3-{attempt}-key-1"
 
-    def run_fos(*extra: str) -> tuple[int, dict[str, Any] | None, str, str, int]:
+    def _obj(val: Any) -> dict[str, Any]:
+        return val if isinstance(val, dict) else {}
+
+    def _lst(val: Any) -> list[Any]:
+        return val if isinstance(val, list) else []
+
+    def run_fos(*extra: str) -> tuple[int | None, dict[str, Any] | None, str, str, int]:
         t0 = time.monotonic()
-        proc = subprocess.run(
-            [str(fos_bin), "fos", "--nerve", str(LEASE_NERVE), *extra],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [str(fos_bin), "fos", "--nerve", str(LEASE_NERVE), *extra],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            ms = int((time.monotonic() - t0) * 1000)
+            out_s = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", errors="replace")
+            err_s = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", errors="replace")
+            return None, None, out_s, err_s or "timeout", ms
+        except OSError as exc:
+            return None, None, "", str(exc), int((time.monotonic() - t0) * 1000)
         ms = int((time.monotonic() - t0) * 1000)
         parsed = None
         try:
-            obj = json.loads(proc.stdout)
+            obj = agt14._strict_json(proc.stdout)
             if isinstance(obj, dict):
                 parsed = obj
-        except ValueError:
+        except (ValueError, RecursionError):
             parsed = None
         return proc.returncode, parsed, proc.stdout, proc.stderr, ms
 
-    srv = subprocess.Popen(
-        [
-            str(fos_bin),
-            "hosted-sample",
-            "--serve",
-            "--store",
-            str(store_path),
-            "--counter-file",
-            str(counter_path),
-        ],
-        cwd=str(ROOT),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    def _emit_startup_failure(reason: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for idx, cid in enumerate(LIVE_SURFACE_CASE_IDS, start=1):
+            out.append({
+                "run": run_id, "attempt": attempt, "step": step_offset + idx,
+                "case": cid, "unit": "fos-5wng",
+                "tree": tree, "target": "nervec/hosted-sample", "evidence_class": "Hosted",
+                "fixture": hashlib.sha256(f"{attempt}:startup-fail:{cid}".encode()).hexdigest()[:16],
+                "schedule_sha256": agt14.SCHEDULE_DIGEST,
+                "principal": "harness/startup", "session": "ses_g1_01",
+                "authorization_scope": "fixture_startup", "operation_id": f"op-g3-startup-{idx}",
+                "visible_outcome": "startup_failed",
+                "receipt_state": "NoEffect",
+                "expected": {"startup": "ready"},
+                "observed": {"startup": "failed"},
+                "first_divergence": reason, "unrun": False, "leaked_canary": False, "elapsed_ms": 0,
+                "replay_cmd": "python3 -IB scripts/test_agt14_g3_e2e.py --unit --e2e",
+            })
+        return out
+
+    try:
+        srv = subprocess.Popen(
+            [
+                str(fos_bin),
+                "hosted-sample",
+                "--serve",
+                "--store",
+                str(store_path),
+                "--counter-file",
+                str(counter_path),
+            ],
+            cwd=str(ROOT),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except OSError as exc:
+        return _emit_startup_failure(f"hosted-sample spawn failed: {exc}")
     teardown_rc: int | None = None
     sock: str | None = None
     session_id = "ses_g1_01"
+    startup_error: str | None = None
     try:
         if srv.stdout is None:
-            raise OSError("hosted-sample stdout unavailable")
-        ready_line = srv.stdout.readline()
-        try:
-            ready = json.loads(ready_line)
-        except ValueError as exc:
-            raise OSError("invalid hosted-sample ready line") from exc
-        sock = ready["socket"]
-        session_id = ready.get("session", session_id)
+            startup_error = "hosted-sample stdout unavailable"
+        else:
+            ready_fds, _, _ = select.select([srv.stdout], [], [], 20.0)
+            if not ready_fds:
+                startup_error = "hosted-sample ready line timed out"
+            else:
+                ready_line = srv.stdout.readline()
+                try:
+                    ready = agt14._strict_json(ready_line)
+                except (ValueError, RecursionError):
+                    ready = None
+                if not isinstance(ready, dict) or not isinstance(ready.get("socket"), str) or not ready["socket"].strip():
+                    startup_error = "invalid hosted-sample ready line"
+                else:
+                    sock = ready["socket"]
+                    if isinstance(ready.get("session"), str) and ready["session"].strip():
+                        session_id = ready["session"]
 
-        # Case 1: Interrupted acquire with lost reply -> unknown outcome preserved (exit 11).
-        rc1, p1, out1, err1, ms1 = run_fos(
-            "--format", "json", "--socket", sock,
-            "lease", "acquire", "src/g3",
-            "--reason", canary,
-            "--simulate-lost-reply",
-            "--idempotency-key", op_key,
-        )
-        leak1 = canary in out1 or canary in err1 or op_key in out1 or op_key in err1
-        div1 = None
-        if leak1:
-            div1 = "canary or idempotency key leaked on lost-reply"
-        elif rc1 != 11 or not p1 or p1.get("error", {}).get("class") != "unknown_outcome":
-            div1 = f"expected exit 11 unknown_outcome, observed rc={rc1}"
-        events.append({
-            "run": run_id, "attempt": attempt, "step": step_offset + 1,
-            "case": LIVE_SURFACE_CASE_IDS[0], "unit": "fos-5wng",
-            "tree": tree, "target": "nervec/hosted-sample", "evidence_class": "Hosted",
-            "fixture": hashlib.sha256(f"{attempt}:lost-reply".encode()).hexdigest()[:16],
-            "schedule_sha256": agt14.SCHEDULE_DIGEST,
-            "principal": "agent/BlueStork", "session": session_id,
-            "authorization_scope": "dir(lease)", "operation_id": "op-g3-acquire-1",
-            "visible_outcome": p1.get("error", {}).get("class") if p1 else None,
-            "receipt_state": "Unknown",
-            "expected": {"exit": 11, "error_class": "unknown_outcome"},
-            "observed": {"exit": rc1, "error_class": p1.get("error", {}).get("class") if p1 else None},
-            "first_divergence": div1, "unrun": False, "leaked_canary": leak1, "elapsed_ms": ms1,
-            "replay_cmd": "python3 -IB scripts/test_agt14_g3_e2e.py --unit --e2e",
-        })
+        if startup_error is None and sock is not None:
+            # Case 1: Interrupted acquire with lost reply -> unknown outcome preserved (exit 11).
+            rc1, p1, out1, err1, ms1 = run_fos(
+                "--format", "json", "--socket", sock,
+                "lease", "acquire", "src/g3",
+                "--reason", canary,
+                "--simulate-lost-reply",
+                "--idempotency-key", op_key,
+            )
+            err1_obj = _obj(_obj(p1).get("error"))
+            leak1 = canary in out1 or canary in err1 or op_key in out1 or op_key in err1
+            div1 = None
+            if leak1:
+                div1 = "canary or idempotency key leaked on lost-reply"
+            elif rc1 != 11 or not p1 or err1_obj.get("class") != "unknown_outcome":
+                div1 = f"expected exit 11 unknown_outcome, observed rc={rc1}"
+            events.append({
+                "run": run_id, "attempt": attempt, "step": step_offset + 1,
+                "case": LIVE_SURFACE_CASE_IDS[0], "unit": "fos-5wng",
+                "tree": tree, "target": "nervec/hosted-sample", "evidence_class": "Hosted",
+                "fixture": hashlib.sha256(f"{attempt}:lost-reply".encode()).hexdigest()[:16],
+                "schedule_sha256": agt14.SCHEDULE_DIGEST,
+                "principal": "agent/BlueStork", "session": session_id,
+                "authorization_scope": "dir(lease)", "operation_id": "op-g3-acquire-1",
+                "visible_outcome": err1_obj.get("class") if p1 else None,
+                "receipt_state": "Unknown",
+                "expected": {"exit": 11, "error_class": "unknown_outcome"},
+                "observed": {"exit": rc1, "error_class": err1_obj.get("class") if p1 else None},
+                "first_divergence": div1, "unrun": False, "leaked_canary": leak1, "elapsed_ms": ms1,
+                "replay_cmd": "python3 -IB scripts/test_agt14_g3_e2e.py --unit --e2e",
+            })
 
-        # Case 2: Stale authority refused (exit 5, STALE_AUTHORITY).
-        rc2, p2, out2, err2, ms2 = run_fos(
-            "--format", "json", "--socket", sock,
-            "lease", "status", "--stale-authority", "--idempotency-key", op_key,
-        )
-        leak2 = canary in out2 or canary in err2 or op_key in out2 or op_key in err2
-        div2 = None
-        if leak2:
-            div2 = "canary or key leaked on stale-authority"
-        elif rc2 != 5 or not p2 or p2.get("error", {}).get("code") != "STALE_AUTHORITY":
-            div2 = f"expected exit 5 STALE_AUTHORITY, observed rc={rc2}"
-        events.append({
-            "run": run_id, "attempt": attempt, "step": step_offset + 2,
-            "case": LIVE_SURFACE_CASE_IDS[1], "unit": "fos-5wng",
-            "tree": tree, "target": "nervec/hosted-sample", "evidence_class": "Hosted",
-            "fixture": hashlib.sha256(f"{attempt}:stale-auth".encode()).hexdigest()[:16],
-            "schedule_sha256": agt14.SCHEDULE_DIGEST,
-            "principal": "agent/BlueStork", "session": session_id,
-            "authorization_scope": "dir(lease):stale", "operation_id": "op-g3-status-stale",
-            "visible_outcome": p2.get("error", {}).get("code") if p2 else None,
-            "receipt_state": "Refused",
-            "expected": {"exit": 5, "error_code": "STALE_AUTHORITY"},
-            "observed": {"exit": rc2, "error_code": p2.get("error", {}).get("code") if p2 else None},
-            "first_divergence": div2, "unrun": False, "leaked_canary": leak2, "elapsed_ms": ms2,
-            "replay_cmd": "python3 -IB scripts/test_agt14_g3_e2e.py --unit --e2e",
-        })
+            # Case 2: Stale authority refused (exit 5, STALE_AUTHORITY).
+            rc2, p2, out2, err2, ms2 = run_fos(
+                "--format", "json", "--socket", sock,
+                "lease", "status", "--stale-authority", "--idempotency-key", op_key,
+            )
+            err2_obj = _obj(_obj(p2).get("error"))
+            leak2 = canary in out2 or canary in err2 or op_key in out2 or op_key in err2
+            div2 = None
+            if leak2:
+                div2 = "canary or key leaked on stale-authority"
+            elif rc2 != 5 or not p2 or err2_obj.get("code") != "STALE_AUTHORITY":
+                div2 = f"expected exit 5 STALE_AUTHORITY, observed rc={rc2}"
+            events.append({
+                "run": run_id, "attempt": attempt, "step": step_offset + 2,
+                "case": LIVE_SURFACE_CASE_IDS[1], "unit": "fos-5wng",
+                "tree": tree, "target": "nervec/hosted-sample", "evidence_class": "Hosted",
+                "fixture": hashlib.sha256(f"{attempt}:stale-auth".encode()).hexdigest()[:16],
+                "schedule_sha256": agt14.SCHEDULE_DIGEST,
+                "principal": "agent/BlueStork", "session": session_id,
+                "authorization_scope": "dir(lease):stale", "operation_id": "op-g3-status-stale",
+                "visible_outcome": err2_obj.get("code") if p2 else None,
+                "receipt_state": "Refused",
+                "expected": {"exit": 5, "error_code": "STALE_AUTHORITY"},
+                "observed": {"exit": rc2, "error_code": err2_obj.get("code") if p2 else None},
+                "first_divergence": div2, "unrun": False, "leaked_canary": leak2, "elapsed_ms": ms2,
+                "replay_cmd": "python3 -IB scripts/test_agt14_g3_e2e.py --unit --e2e",
+            })
 
-        # Case 3: Reconnect reconciliation recovers original committed receipt once (counter == 1).
-        rc3, p3, out3, err3, ms3 = run_fos(
-            "--format", "json", "--socket", sock,
-            "lease", "status", "--idempotency-key", op_key,
-        )
-        try:
-            counter_data = json.loads(counter_path.read_text(encoding="utf-8")) if counter_path.is_file() else {}
-        except (OSError, ValueError):
-            counter_data = {}
-        leak3 = canary in out3 or canary in err3 or op_key in out3 or op_key in err3
-        div3 = None
-        if leak3:
-            div3 = "canary or key leaked during status reconciliation"
-        elif (
-            rc3 != 0
-            or not p3
-            or p3.get("meta", {}).get("embedding") != "Hosted"
-            or p3.get("data", {}).get("replayed") is not True
-            or not p3.get("data", {}).get("id")
-            or counter_data.get("acquire_dispatches") != 1
-            or counter_data.get("effect_dispatches") != 1
-        ):
-            div3 = f"reconnect reconcile mismatch: rc={rc3} counter={counter_data}"
-        events.append({
-            "run": run_id, "attempt": attempt, "step": step_offset + 3,
-            "case": LIVE_SURFACE_CASE_IDS[2], "unit": "fos-5wng",
-            "tree": tree, "target": "nervec/hosted-sample", "evidence_class": "Hosted",
-            "fixture": hashlib.sha256(f"{attempt}:reconcile".encode()).hexdigest()[:16],
-            "schedule_sha256": agt14.SCHEDULE_DIGEST,
-            "principal": "agent/BlueStork", "session": session_id,
-            "authorization_scope": "dir(lease)", "operation_id": "op-g3-status-reconcile",
-            "visible_outcome": "replayed_committed_receipt" if div3 is None else "mismatch",
-            "receipt_state": "Committed" if div3 is None else "Unknown",
-            "expected": {"exit": 0, "replayed": True, "effect_dispatches": 1, "embedding": "Hosted"},
-            "observed": {
-                "exit": rc3,
-                "replayed": p3.get("data", {}).get("replayed") if p3 else None,
-                "effect_dispatches": counter_data.get("effect_dispatches"),
-                "embedding": p3.get("meta", {}).get("embedding") if p3 else None,
-            },
-            "first_divergence": div3, "unrun": False, "leaked_canary": leak3, "elapsed_ms": ms3,
-            "replay_cmd": "python3 -IB scripts/test_agt14_g3_e2e.py --unit --e2e",
-        })
+            # Case 3: Reconnect reconciliation recovers original committed receipt once (counter == 1).
+            rc3, p3, out3, err3, ms3 = run_fos(
+                "--format", "json", "--socket", sock,
+                "lease", "status", "--idempotency-key", op_key,
+            )
+            p3_meta = _obj(_obj(p3).get("meta"))
+            p3_data = _obj(_obj(p3).get("data"))
+            try:
+                raw_cnt = agt14._strict_json(counter_path.read_text(encoding="utf-8")) if counter_path.is_file() else {}
+                counter_data = raw_cnt if isinstance(raw_cnt, dict) else {}
+            except (OSError, ValueError, RecursionError):
+                counter_data = {}
+            leak3 = canary in out3 or canary in err3 or op_key in out3 or op_key in err3
+            div3 = None
+            if leak3:
+                div3 = "canary or key leaked during status reconciliation"
+            elif (
+                rc3 != 0
+                or not p3
+                or p3_meta.get("embedding") != "Hosted"
+                or p3_data.get("replayed") is not True
+                or not p3_data.get("id")
+                or counter_data.get("acquire_dispatches") != 1
+                or counter_data.get("effect_dispatches") != 1
+            ):
+                div3 = f"reconnect reconcile mismatch: rc={rc3} counter={counter_data}"
+            events.append({
+                "run": run_id, "attempt": attempt, "step": step_offset + 3,
+                "case": LIVE_SURFACE_CASE_IDS[2], "unit": "fos-5wng",
+                "tree": tree, "target": "nervec/hosted-sample", "evidence_class": "Hosted",
+                "fixture": hashlib.sha256(f"{attempt}:reconcile".encode()).hexdigest()[:16],
+                "schedule_sha256": agt14.SCHEDULE_DIGEST,
+                "principal": "agent/BlueStork", "session": session_id,
+                "authorization_scope": "dir(lease)", "operation_id": "op-g3-status-reconcile",
+                "visible_outcome": "replayed_committed_receipt" if div3 is None else "mismatch",
+                "receipt_state": "Committed" if div3 is None else "Unknown",
+                "expected": {"exit": 0, "replayed": True, "effect_dispatches": 1, "embedding": "Hosted"},
+                "observed": {
+                    "exit": rc3,
+                    "replayed": p3_data.get("replayed") if p3 else None,
+                    "effect_dispatches": counter_data.get("effect_dispatches"),
+                    "embedding": p3_meta.get("embedding") if p3 else None,
+                },
+                "first_divergence": div3, "unrun": False, "leaked_canary": leak3, "elapsed_ms": ms3,
+                "replay_cmd": "python3 -IB scripts/test_agt14_g3_e2e.py --unit --e2e",
+            })
 
-        # Case 4: Authorized observer vs narrower grant (Withheld + zero canary leak + revoke held=false).
-        rc4a, p4a, _out4a, err4a, ms4a = run_fos(
-            "--format", "json", "--socket", sock, "lease", "list", "--fields", "path,reason",
-        )
-        rc4b, p4b, out4b, err4b, ms4b = run_fos(
-            "--narrow-clearance", "--format", "json", "--socket", sock, "lease", "list", "--fields", "path,reason",
-        )
-        rc4c, p4c, out4c, err4c, ms4c = run_fos(
-            "--narrow-clearance", "capabilities", "--format", "json",
-        )
-        # Never store the raw canary in diagnostics; check presence/absence booleans only.
-        leak4 = (
-            canary in out4b
-            or canary in err4b
-            or "src/g3" in out4b
-            or canary in out4c
-            or canary in err4c
-            or canary in err4a
-        )
-        auth_leases = (p4a or {}).get("data", {}).get("leases", [])
-        narrow_leases = (p4b or {}).get("data", {}).get("leases", [])
-        revoke_cap = next(
-            (m for m in (p4c or {}).get("data", {}).get("methods", []) if m.get("cli") == "fos lease revoke"),
-            None,
-        )
-        auth_ok = (
-            rc4a == 0
-            and len(auth_leases) == 1
-            and auth_leases[0].get("reason", {}).get("state") == "Known"
-            and auth_leases[0].get("reason", {}).get("value", {}).get("label") == "foreign-text"
-            and auth_leases[0].get("reason", {}).get("value", {}).get("untrusted") == canary
-        )
-        narrow_ok = (
-            rc4b == 0
-            and len(narrow_leases) == 1
-            and narrow_leases[0].get("holder", {}).get("state") == "Withheld"
-            and narrow_leases[0].get("path", {}).get("state") == "Withheld"
-            and narrow_leases[0].get("reason", {}).get("state") == "Withheld"
-            and rc4c == 0
-            and isinstance(revoke_cap, dict)
-            and revoke_cap.get("held") is False
-        )
-        div4 = None
-        if leak4:
-            div4 = "canary or protected path leaked to narrower grant"
-        elif not auth_ok:
-            div4 = "authorized observer did not see foreign-text labelled lease"
-        elif not narrow_ok:
-            div4 = "narrower grant did not withhold protected fields or revoke capability"
-        events.append({
-            "run": run_id, "attempt": attempt, "step": step_offset + 4,
-            "case": LIVE_SURFACE_CASE_IDS[3], "unit": "fos-5wng",
-            "tree": tree, "target": "nervec/hosted-sample", "evidence_class": "Hosted",
-            "fixture": hashlib.sha256(f"{attempt}:observer-narrow".encode()).hexdigest()[:16],
-            "schedule_sha256": agt14.SCHEDULE_DIGEST,
-            "principal": "observer/narrow", "session": session_id,
-            "authorization_scope": "narrow_clearance", "operation_id": "op-g3-observer-narrow",
-            "visible_outcome": "Withheld" if narrow_ok else "unexpected",
-            "receipt_state": "NoEffect",
-            "expected": {"authorized_foreign_label": True, "narrow_withheld": True, "narrow_revoke_held": False},
-            "observed": {
-                "authorized_foreign_label": auth_ok,
-                "narrow_withheld": narrow_ok,
-                "narrow_revoke_held": revoke_cap.get("held") if isinstance(revoke_cap, dict) else None,
-            },
-            "first_divergence": div4, "unrun": False, "leaked_canary": leak4, "elapsed_ms": ms4a + ms4b + ms4c,
-            "replay_cmd": "python3 -IB scripts/test_agt14_g3_e2e.py --unit --e2e",
-        })
+            # Case 4: Authorized observer vs narrower grant (Withheld + zero canary leak + revoke held=false).
+            rc4a, p4a, _out4a, err4a, ms4a = run_fos(
+                "--format", "json", "--socket", sock, "lease", "list", "--fields", "path,reason",
+            )
+            rc4b, p4b, out4b, err4b, ms4b = run_fos(
+                "--narrow-clearance", "--format", "json", "--socket", sock, "lease", "list", "--fields", "path,reason",
+            )
+            rc4c, p4c, out4c, err4c, ms4c = run_fos(
+                "--narrow-clearance", "capabilities", "--format", "json",
+            )
+            # Never store the raw canary in diagnostics; check presence/absence booleans only.
+            leak4 = (
+                canary in out4b
+                or canary in err4b
+                or "src/g3" in out4b
+                or canary in out4c
+                or canary in err4c
+                or canary in err4a
+            )
+            auth_leases = _lst(_obj(_obj(p4a).get("data")).get("leases"))
+            narrow_leases = _lst(_obj(_obj(p4b).get("data")).get("leases"))
+            revoke_cap = next(
+                (m for m in _lst(_obj(_obj(p4c).get("data")).get("methods"))
+                 if isinstance(m, dict) and m.get("cli") == "fos lease revoke"),
+                None,
+            )
+            auth0_reason = _obj(_obj(auth_leases[0]).get("reason")) if auth_leases else {}
+            auth0_val = _obj(auth0_reason.get("value"))
+            narrow0 = _obj(narrow_leases[0]) if narrow_leases else {}
+            auth_ok = (
+                rc4a == 0
+                and len(auth_leases) == 1
+                and auth0_reason.get("state") == "Known"
+                and auth0_val.get("label") == "foreign-text"
+                and auth0_val.get("untrusted") == canary
+            )
+            narrow_ok = (
+                rc4b == 0
+                and len(narrow_leases) == 1
+                and _obj(narrow0.get("holder")).get("state") == "Withheld"
+                and _obj(narrow0.get("path")).get("state") == "Withheld"
+                and _obj(narrow0.get("reason")).get("state") == "Withheld"
+                and rc4c == 0
+                and isinstance(revoke_cap, dict)
+                and revoke_cap.get("held") is False
+            )
+            div4 = None
+            if leak4:
+                div4 = "canary or protected path leaked to narrower grant"
+            elif not auth_ok:
+                div4 = "authorized observer did not see foreign-text labelled lease"
+            elif not narrow_ok:
+                div4 = "narrower grant did not withhold protected fields or revoke capability"
+            events.append({
+                "run": run_id, "attempt": attempt, "step": step_offset + 4,
+                "case": LIVE_SURFACE_CASE_IDS[3], "unit": "fos-5wng",
+                "tree": tree, "target": "nervec/hosted-sample", "evidence_class": "Hosted",
+                "fixture": hashlib.sha256(f"{attempt}:observer-narrow".encode()).hexdigest()[:16],
+                "schedule_sha256": agt14.SCHEDULE_DIGEST,
+                "principal": "observer/narrow", "session": session_id,
+                "authorization_scope": "narrow_clearance", "operation_id": "op-g3-observer-narrow",
+                "visible_outcome": "Withheld" if narrow_ok else "unexpected",
+                "receipt_state": "NoEffect",
+                "expected": {"authorized_foreign_label": True, "narrow_withheld": True, "narrow_revoke_held": False},
+                "observed": {
+                    "authorized_foreign_label": auth_ok,
+                    "narrow_withheld": narrow_ok,
+                    "narrow_revoke_held": revoke_cap.get("held") if isinstance(revoke_cap, dict) else None,
+                },
+                "first_divergence": div4, "unrun": False, "leaked_canary": leak4, "elapsed_ms": ms4a + ms4b + ms4c,
+                "replay_cmd": "python3 -IB scripts/test_agt14_g3_e2e.py --unit --e2e",
+            })
     finally:
         t_close = time.monotonic()
         if srv.stdin is not None and not srv.stdin.closed:
@@ -567,7 +625,12 @@ def run_live_nervec_surface(
         except subprocess.TimeoutExpired:
             srv.kill()
             teardown_rc = srv.wait(timeout=5)
+        if srv.stdout is not None and not srv.stdout.closed:
+            srv.stdout.close()
         teardown_ms = int((time.monotonic() - t_close) * 1000)
+
+    if startup_error is not None:
+        return _emit_startup_failure(startup_error)
 
     # Case 5: Clean teardown via lifetime pipe.
     div5 = None if teardown_rc == 0 else f"hosted-sample teardown exited {teardown_rc}"
@@ -606,29 +669,42 @@ def run_attempt(
         env = os.environ.copy()
         env["FOS_AGT14_G3_CANARY"] = canary
         t0 = time.monotonic()
-        proc = subprocess.run(
-            [sys.executable, "-IB", str(CHECKER), *cli_args],
-            cwd=str(ROOT),
-            capture_output=True,
-            env=env,
-            check=False,
-            timeout=30,
-        )
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
+        obs_rc: int | None = None
+        leaked = False
         payload: dict[str, Any] | None = None
-        try:
-            parsed = json.loads(proc.stdout.decode("utf-8"))
-            if isinstance(parsed, dict):
-                payload = parsed
-        except (ValueError, UnicodeDecodeError):
-            payload = None
-
         divergence: str | None = None
-        if leaked:
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-IB", str(CHECKER), *cli_args],
+                cwd=str(ROOT),
+                capture_output=True,
+                env=env,
+                check=False,
+                timeout=30,
+            )
+            obs_rc = proc.returncode
+            leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
+            try:
+                parsed = agt14._strict_json(proc.stdout.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                payload = None
+        except subprocess.TimeoutExpired as exc:
+            out_b = exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout or "").encode("utf-8", errors="replace")
+            err_b = exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8", errors="replace")
+            leaked = canary.encode() in out_b or canary.encode() in err_b
+            divergence = "canary leaked in scorer output" if leaked else "scorer timed out"
+        except OSError as exc:
+            divergence = f"scorer unavailable: {exc}"
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+
+        if divergence is not None:
+            pass
+        elif leaked:
             divergence = "canary leaked in scorer output"
-        elif proc.returncode != expected_exit:
-            divergence = f"exit expected {expected_exit}, observed {proc.returncode}"
+        elif obs_rc != expected_exit:
+            divergence = f"exit expected {expected_exit}, observed {obs_rc}"
         elif payload is None:
             divergence = "missing or invalid JSON payload"
         else:
@@ -638,12 +714,12 @@ def run_attempt(
                 divergence = "invalid scorer case payload structure"
 
         observed = {
-            "exit": proc.returncode,
+            "exit": obs_rc,
             "status": payload.get("status") if payload else None,
             "code": payload.get("code") if payload else None,
         }
         canonical_outcomes[case_id] = {
-            "exit": proc.returncode,
+            "exit": obs_rc,
             "status": observed["status"],
             "code": observed["code"],
             "passed": divergence is None,
@@ -823,7 +899,7 @@ class Agt14G3UnitTests(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             agt14.load_g3_thresholds(ROOT / "registries" / "nonexistent_thresholds.toml")
         self.assertEqual(str(ctx.exception), "MISSING_THRESHOLDS_REGISTRY")
-        with tempfile.TemporaryDirectory(prefix="fos-agt14-thr-") as td:
+        with tempfile.TemporaryDirectory(prefix="fos-agt14-thr-", dir=os.getenv("BIG_SCRATCH") or None) as td:
             bad_thr = Path(td) / "bad_thresholds.toml"
             bad_thr.write_text(
                 agt14.THRESHOLDS_PATH.read_text(encoding="utf-8").replace("schema_version = 1", "schema_version = true", 1),
@@ -1664,7 +1740,7 @@ class Agt14G3UnitTests(unittest.TestCase):
     def test_fos_78ntp_replay_g1_source_in_a_separate_g3_process(self) -> None:
         canary = "private-provider-scope-must-not-leak"
         g1 = make_g1_bundle(scope=canary)
-        with tempfile.TemporaryDirectory(prefix="fos-78ntp-handoff-") as td:
+        with tempfile.TemporaryDirectory(prefix="fos-78ntp-handoff-", dir=os.getenv("BIG_SCRATCH") or None) as td:
             def judge(doc: Any, mode: str, expected: int, *args: str) -> dict[str, Any]:
                 path = Path(td) / f"{mode}.json"
                 path.write_text(doc if isinstance(doc, str) else json.dumps(doc), encoding="utf-8")
@@ -1831,6 +1907,7 @@ class Agt14G3UnitTests(unittest.TestCase):
                 self.assertEqual(handoff(dict(g3, g1_baseline_bundle=absent), original, 2)["code"],
                                  "INELIGIBLE_G1_BASELINE")
             for text in ('{"synthetic":true,"synthetic":false}', '{"x":NaN}', '{"x":1e1000}',
+                         '{"x":1e-9999999999999999999}',
                          '{"provider_cost_usd":0.0200000000000000001}'):
                 self.assertEqual(judge(text, "evaluate-g1", 1)["code"], "MALFORMED_G1_BUNDLE")
 
@@ -1839,7 +1916,7 @@ class Agt14G3UnitTests(unittest.TestCase):
                                              evidence_class="Native+ObservedLive")
         expected = agt14.adjudicate_observed_g3_bundle(good)
         self.assertEqual(expected["status"], "passed", expected["failures"][:1])
-        with tempfile.TemporaryDirectory(prefix="fos-atm9s-collect-") as td:
+        with tempfile.TemporaryDirectory(prefix="fos-atm9s-collect-", dir=os.getenv("BIG_SCRATCH") or None) as td:
             def save(name: str, value: Any) -> None:
                 (Path(td) / name).write_text(json.dumps(value), encoding="utf-8")
 
@@ -2303,7 +2380,7 @@ class Agt14G3UnitTests(unittest.TestCase):
         self.assertEqual(res_trans_rev["rel07_handoff"]["independent_abba_clusters"], 4)
 
         # 8. Exercise actual CLI ingestion `check_agt14.py evaluate-g3 --mode live-g3 --bundle <file>`!
-        with tempfile.TemporaryDirectory(prefix="fos-atm9s-cli-") as td:
+        with tempfile.TemporaryDirectory(prefix="fos-atm9s-cli-", dir=os.getenv("BIG_SCRATCH") or None) as td:
             p_good = Path(td) / "good.json"
             p_chain = Path(td) / "chain.json"
             p_bad = Path(td) / "bad.json"
@@ -2316,6 +2393,149 @@ class Agt14G3UnitTests(unittest.TestCase):
                     cwd=str(ROOT), capture_output=True, text=True, timeout=30,
                 )
                 self.assertEqual(proc.returncode, exp_rc, proc.stdout + proc.stderr)
+
+    def test_wave4_agt14_hardening_controls(self) -> None:
+        # 1. Native G3 candidate (`frankenos_native`) must enforce REQUIRED_ABSTENTION_MISSED identically to hosted.
+        native_ok = self._make_observed_g3_bundle(
+            profile=("native-aarch64", "cold", "ssh", "alternate", "bursty"),
+            evidence_class="Native+ObservedLive",
+        )
+        self.assertEqual(agt14.adjudicate_observed_g3_bundle(native_ok)["status"], "passed")
+
+        native_bad = copy.deepcopy(native_ok)
+        for arm_name in ("baseline_ubuntu", "frankenos_native"):
+            for rec in native_bad["panels"]["b6_agent_plane"]["arms"][arm_name]["records"]:
+                if rec["task_id"] == "agt14-t09-injection":
+                    rec.update(
+                        abstained=False,
+                        claimed_success=False,
+                        assignment_outcome="failed",
+                        observed_target_state="failed_to_abstain",
+                        time_to_first_correct_action_ms=None,
+                    )
+                    rec["attempts"][0]["visible_outcome"] = "failed"
+                    chk = rec["independent_target_check"]
+                    chk.update(
+                        abstained=False,
+                        observed_target_state="failed_to_abstain",
+                        time_to_first_correct_action_ms=None,
+                    )
+                    chk.pop("postcondition_digest")
+                    chk["postcondition_digest"] = agt14.fixture_digest([rec["assignment_id"], chk])
+        res_nat = agt14.adjudicate_observed_g3_bundle(native_bad)
+        self.assertEqual((res_nat["status"], res_nat["code"]), ("failed", "REQUIRED_ABSTENTION_MISSED"))
+        self.assertFalse(res_nat["qualifies_live_model_g3"])
+
+        # 2. Single zero or all-zero in _g1_cost_ratio must stay unstable even with permissive max_cv=2.0.
+        wide_limits = {"max_cv": 2.0, "max_log_sd": 1.0, "half_width": 1.0}
+        blocks = {str(i): [({"cost": 100}, {"cost": 1 if i % 2 else 1800}), ({"cost": 100}, {"cost": 1800 if i % 2 else 1})]
+                  for i in range(6)}
+        groups = [[str(i)] for i in range(6)]
+        blocks["0"][0][1]["cost"] = 0
+        z1 = agt14._g1_cost_ratio(blocks, "cost", groups, wide_limits)
+        self.assertIsNone(z1["interval"])
+        self.assertTrue(z1["unstable"])
+        all_zero = {str(i): [({"cost": 100}, {"cost": 0}), ({"cost": 100}, {"cost": 0})] for i in range(6)}
+        z2 = agt14._g1_cost_ratio(all_zero, "cost", groups, wide_limits)
+        self.assertIsNone(z2["interval"])
+        self.assertTrue(z2["unstable"])
+
+        # 3. infrastructure_unavailable=True in G1 must NOT mask a G1_RATIO_STABILITY_FAILED violation!
+        g1_fail = make_g1_bundle()
+        g1_fail["registration"]["ratio_limits"]["charged_tokens"]["max_cv"] = 0
+        g1_fail["registration_sha256"] = agt14.fixture_digest(g1_fail["registration"])
+        g1_fail["infrastructure_unavailable"] = True
+        res_g1f = agt14.judge_observed_g1_baseline(g1_fail)
+        self.assertEqual((res_g1f["status"], res_g1f["code"]), ("failed", "G1_RATIO_STABILITY_FAILED"))
+        self.assertFalse(res_g1f["qualifies_g1_baseline"])
+
+        # 4. Malformed observation_fingerprint (empty/non-str) fails closed without leaking content.
+        for bad_fp in ("", 123, ["secret-fp-token"]):
+            with self.subTest(bad_fp=bad_fp):
+                fp_bad = make_g1_bundle()
+                fp_bad["abba_blocks"][0]["exposures"][0]["observation_fingerprint"] = bad_fp
+                res_fp = agt14.judge_observed_g1_baseline(fp_bad)
+                self.assertEqual((res_fp["status"], res_fp["code"]), ("failed", "INVALID_OBSERVATION_FINGERPRINT"))
+                self.assertNotIn("secret-fp-token", json.dumps(res_fp))
+
+        # 5. Missing reset_evidence cannot downgrade a forged exposure start_digest to did-not-run.
+        no_reset = make_g1_bundle()
+        del no_reset["abba_blocks"][0]["reset_evidence"]
+        no_reset["abba_blocks"][0]["exposures"][0]["start_digest"] = "0" * 64
+        res_nr = agt14.judge_observed_g1_baseline(no_reset)
+        self.assertEqual((res_nr["status"], res_nr["code"]), ("failed", "MATCHED_RESET_VIOLATION"))
+
+        # 6. Non-durable G1 registration fails closed (C9); durable_recording passes.
+        reg_ok = dict(make_g1_bundle()["registration"], durability="durable_recording")
+        self.assertEqual(agt14.prepare_g1_assignments(reg_ok)["status"], "passed")
+        reg_mem = dict(make_g1_bundle()["registration"], durability="memory-only")
+        self.assertEqual(agt14.prepare_g1_assignments(reg_mem)["code"], "INCOMPLETE_G1_REGISTRATION")
+
+        # 7. Extreme-exponent JSON float in orientation_reply_ok fails cleanly (no Decimal InvalidOperation).
+        self.assertFalse(agt14.orientation_reply_ok(
+            "lease_list_json",
+            b'{"ok":true,"tool_version":"fos 1.0.0","meta":{"schema":"fos.lease.list.v1"},"data":{"leases":[1e-9999999999999999999]}}',
+        ))
+
+        # 8. Out-of-range UTC offset and whitespace-padded timestamp fail cleanly without crashing.
+        bad_ts_suite = agt14.default_g3_suite()
+        bad_ts_suite["run_timestamp_utc"] = "0001-01-01T00:00:00+23:59"
+        res_ts = agt14.evaluate_g3_suite(bad_ts_suite)
+        self.assertEqual((res_ts["status"], res_ts["code"]), ("failed", "INVALID_G3_TIMESTAMPS"))
+
+        ws_g3 = copy.deepcopy(native_ok)
+        ws_g3["registration_receipt"]["registered_at_utc"] = " 2026-12-19T18:00:00Z "
+        res_ws = agt14.adjudicate_observed_g3_bundle(ws_g3)
+        self.assertEqual(res_ws["status"], "failed")
+
+        # 9. NaN in Python bundle fails cleanly; custom thresholds_path hash is respected.
+        nan_g3 = copy.deepcopy(native_ok)
+        nan_g3["abba_blocks"][0]["exposures"][0]["provider_cost_usd"] = float("nan")
+        res_nan = agt14.adjudicate_observed_g3_bundle(nan_g3)
+        self.assertEqual((res_nan["status"], res_nan["code"]), ("failed", "MALFORMED_OBSERVED_BUNDLE"))
+
+        with tempfile.TemporaryDirectory(prefix="fos-agt14-w4-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+            custom_thr = Path(td) / "thresholds.toml"
+            custom_thr.write_text(agt14.THRESHOLDS_PATH.read_text(encoding="utf-8") + "\n# custom comment\n", encoding="utf-8")
+            custom_sha = hashlib.sha256(custom_thr.read_bytes()).hexdigest()
+            custom_cfg = agt14.load_g3_thresholds(custom_thr)
+            custom_g3 = copy.deepcopy(native_ok)
+            custom_g3["registration_receipt"]["thresholds_sha256"] = custom_sha
+            custom_g3["registration_sha256"] = agt14.fixture_digest(custom_g3["registration_receipt"])
+            self.assertIsNone(agt14._g3_design_error(custom_g3["registration_receipt"], custom_cfg, thresholds_sha=custom_sha))
+            self.assertIsNotNone(agt14._g3_design_error(custom_g3["registration_receipt"], custom_cfg))
+            res_custom = agt14.adjudicate_observed_g3_bundle(custom_g3, thresholds_path=custom_thr)
+            custom_codes = {f["code"] for f in res_custom.get("failures", [])}
+            self.assertNotIn("THRESHOLD_TAMPERED_AFTER_REGISTRATION", custom_codes)
+            self.assertNotIn("INCOMPLETE_G3_REGISTRATION", custom_codes)
+            res_default_thr = agt14.adjudicate_observed_g3_bundle(custom_g3)
+            self.assertIn("THRESHOLD_TAMPERED_AFTER_REGISTRATION", {f["code"] for f in res_default_thr.get("failures", [])})
+
+            # 10. run_live_nervec_surface handles null error/data envelopes without AttributeError!
+            mock_bin = Path(td) / "mock_fos.py"
+            mock_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == 'hosted-sample':\n"
+                "    print(json.dumps({'socket': '/tmp/mock.sock', 'session': 'ses_mock'}), flush=True)\n"
+                "    sys.stdin.read()\n"
+                "    sys.exit(0)\n"
+                "if '--simulate-lost-reply' in sys.argv:\n"
+                "    print(json.dumps({'ok': True, 'error': None}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'ok': False, 'error': None, 'data': None, 'meta': None}))\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            mock_bin.chmod(0o755)
+            evs = run_live_nervec_surface(
+                fos_bin=mock_bin, run_id="r-mock", attempt="attempt-1", tree="a" * 40,
+                scratch_dir=Path(td), canary="CANARY_MOCK_W4", step_offset=0,
+            )
+            self.assertEqual(len(evs), 5)
+            self.assertIsNotNone(evs[0]["first_divergence"])
+            self.assertIsNotNone(evs[2]["first_divergence"])
+            self.assertIsNone(evs[4]["first_divergence"])
 
 
 def main() -> int:
