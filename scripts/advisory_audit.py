@@ -276,6 +276,7 @@ def _validate_exception_row(
     bead = row.get("bead")
     crate = row.get("crate")
     lock = row.get("lock")
+    expires_raw = row.get("expires")
 
     if not isinstance(advisory_id, str) or not ADVISORY_ID_RE.fullmatch(advisory_id.strip()):
         return None, {
@@ -323,11 +324,33 @@ def _validate_exception_row(
             "message": f"{location} ({advisory_id}) has invalid lock path {lock!r}",
         }
 
+    expires: str | None = None
+    if expires_raw is not None:
+        if not isinstance(expires_raw, str):
+            return None, {
+                "code": "InvalidException",
+                "source": source,
+                "location": location,
+                "id": advisory_id,
+                "message": f"{location} ({advisory_id}) has non-string expires {expires_raw!r} (expected YYYY-MM-DD)",
+            }
+        try:
+            expires = datetime.date.fromisoformat(expires_raw.strip()).isoformat()
+        except ValueError:
+            return None, {
+                "code": "InvalidException",
+                "source": source,
+                "location": location,
+                "id": advisory_id,
+                "message": f"{location} ({advisory_id}) has invalid expires date {expires_raw!r} (expected YYYY-MM-DD)",
+            }
+
     return (
         {
             "id": advisory_id.strip(),
             "crate": crate.strip() if isinstance(crate, str) else None,
             "lock": lock.strip() if isinstance(lock, str) else None,
+            "expires": expires,
             "reason": reason.strip(),
             "bead": bead.strip(),
             "source": source,
@@ -627,6 +650,24 @@ def audit_repository(
     exceptions, invalid_exceptions = load_exceptions(
         repo, deps_toml=deps_toml, constellation_lock=constellation_lock
     )
+    active_exceptions: list[dict[str, Any]] = []
+    for exc in exceptions:
+        exp_str = exc.get("expires")
+        if exp_str is not None and today > datetime.date.fromisoformat(exp_str):
+            invalid_exceptions.append(
+                {
+                    "code": "ExpiredException",
+                    "source": exc["source"],
+                    "location": exc["location"],
+                    "id": exc["id"],
+                    "bead": exc["bead"],
+                    "expires": exp_str,
+                    "message": f"exception {exc['id']} at {exc['location']} expired on {exp_str} (today={today.isoformat()})",
+                }
+            )
+        else:
+            active_exceptions.append(exc)
+    exceptions = active_exceptions
     matched_exception_indices: set[int] = set()
     unexcused_findings: list[dict[str, Any]] = []
     excused_findings: list[dict[str, Any]] = []
@@ -1061,10 +1102,11 @@ class AdvisoryAuditUnitTests(unittest.TestCase):
         self.assertEqual(r_stale["verdict"], FAIL, r_stale)
         self.assertEqual([s["id"] for s in r_stale["stale_exceptions"]], ["RUSTSEC-2026-0620"])
 
-        # Placeholder reason or missing bead -> invalid exception MUST fail.
+        # Placeholder reason, bad bead, or malformed expires -> invalid exception MUST fail.
         for bad_row in (
             'id = "RUSTSEC-2026-0620"\nreason = "TODO"\nbead = "fos-h114l"\n',
             'id = "RUSTSEC-2026-0620"\nreason = "not reached by caller"\nbead = "not-a-bead"\n',
+            'id = "RUSTSEC-2026-0620"\nreason = "not reached by caller"\nbead = "fos-h114l"\nexpires = "2026-02-31"\n',
         ):
             self._commit_files(
                 {
@@ -1075,6 +1117,42 @@ class AdvisoryAuditUnitTests(unittest.TestCase):
             r_bad = audit_repository(self.repo, db, today)
             self.assertEqual(r_bad["verdict"], FAIL, r_bad)
             self.assertTrue(r_bad["invalid_exceptions"], r_bad)
+
+        # Future expires passes today, but past expires fails closed with ExpiredException + unexcused finding.
+        self._commit_files(
+            {
+                "Cargo.lock": VULNERABLE_CURVE_LOCK,
+                "registries/deps.toml": (
+                    'schema = 1\n\n[[advisory_exceptions]]\n'
+                    'id = "RUSTSEC-2026-0620"\n'
+                    'crate = "curve25519-dalek"\n'
+                    'reason = "not reached by caller"\n'
+                    'bead = "fos-h114l"\n'
+                    'expires = "2027-01-28"\n'
+                ),
+            }
+        )
+        r_valid_exp = audit_repository(self.repo, db, today)
+        self.assertEqual(r_valid_exp["verdict"], PASS, r_valid_exp)
+        self.assertEqual([f["id"] for f in r_valid_exp["excused_findings"]], ["RUSTSEC-2026-0620"])
+
+        self._commit_files(
+            {
+                "Cargo.lock": VULNERABLE_CURVE_LOCK,
+                "registries/deps.toml": (
+                    'schema = 1\n\n[[advisory_exceptions]]\n'
+                    'id = "RUSTSEC-2026-0620"\n'
+                    'crate = "curve25519-dalek"\n'
+                    'reason = "not reached by caller"\n'
+                    'bead = "fos-h114l"\n'
+                    'expires = "2026-12-27"\n'
+                ),
+            }
+        )
+        r_expired = audit_repository(self.repo, db, today)
+        self.assertEqual(r_expired["verdict"], FAIL, r_expired)
+        self.assertEqual([e["code"] for e in r_expired["invalid_exceptions"]], ["ExpiredException"])
+        self.assertEqual([f["id"] for f in r_expired["unexcused_findings"]], ["RUSTSEC-2026-0620"])
 
     def test_missing_old_unfetched_db_zero_locks_and_missing_tool_return_did_not_run(self) -> None:
         today = datetime.date(2026, 12, 28)
