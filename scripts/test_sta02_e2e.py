@@ -9,6 +9,7 @@ Prerequisites:
   - Python 3.11+ with its `sqlite3`, the oracle
   - `atlasd`, linked with FrankenSQLite as `crates/services/atlasd/Cargo.toml` pins it:
       rch exec -- cargo build --locked --manifest-path crates/services/atlasd/Cargo.toml
+  - for `--e2e`, `cargo` and the packages of its `Cargo.lock` on this machine, for `cargo metadata --offline`
 Nothing is left behind: the cases keep their databases in memory.
 
 Invocation:
@@ -21,16 +22,20 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -124,11 +129,13 @@ class Sta02UnitTests(unittest.TestCase):
                 with ThreadPoolExecutor(max_workers=5) as pool:
                     return set(pool.map(verdict, UNITS))
 
-        def with_psm(lock: str) -> str:
-            """FrankenSQLite's core depends on `psm` again, whose build script calls a C compiler."""
-            before, core, after = lock.partition('name = "fsqlite-core"\n')
-            psm = '\n[[package]]\nname = "psm"\nversion = "0.1.28"\ndependencies = [\n "cc",\n]\n'
-            return before + core + after.replace("dependencies = [\n", 'dependencies = [\n "psm",\n', 1) + psm
+        def core_needs(name: str, version: str, more: str = "") -> Callable[[str], str]:
+            """FrankenSQLite's core depends on this package too."""
+            def change(lock: str) -> str:
+                before, core, after = lock.partition('name = "fsqlite-core"\n')
+                return (before + core + after.replace("dependencies = [\n", f'dependencies = [\n "{name} {version}",\n', 1)
+                        + f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n{more}')
+            return change
 
         lock_file, manifest = atlasd / "Cargo.lock", atlasd / "Cargo.toml"
         # The good copy gets as far as the engine, which is missing here.
@@ -138,7 +145,10 @@ class Sta02UnitTests(unittest.TestCase):
 
         plants: dict[str, tuple[Path, Callable[[str], str | None]]] = {
             "CBuildPath: crates/services/atlasd/Cargo.toml would need a C compiler: "
-            "atlasd -> fsqlite -> fsqlite-core -> psm -> cc": (lock_file, with_psm),
+            "atlasd -> fsqlite -> fsqlite-core -> psm -> cc": (
+                lock_file, core_needs("psm", "0.1.28", 'dependencies = [\n "cc",\n]\n')),
+            "MultipleAsupersyncLines": (lock_file, core_needs("asupersync", "0.6.2")),
+            "MultipleRaptorqSources": (lock_file, core_needs("raptorq", "2.0.0")),
             "atlasd -> blake3 -> cc": (manifest, lambda text: text.replace(', features = ["pure"]', "")),
             "LinkedRevisionMismatch": (lock_file, lambda text: text.replace(f"#{self.pinned()}", "#" + "0" * 40)),
             "UnresolvedLinkedClosure": (lock_file, lambda text: None),
@@ -154,22 +164,30 @@ class Sta02UnitTests(unittest.TestCase):
         commit = "c" * 40
 
         def judged(tool: str = "cc", user: str = "blake3", pure: bool = True, kind: str | None = "build",
-                   links: str | None = None, revision: str = commit, script: str = "blake3",
-                   version: str = "1.8.7") -> list[str]:
-            """`atlasd` uses FrankenSQLite, which uses BLAKE3 and `psm`. `script` has a build script, `user` needs `tool`."""
+                   links: str | None = None, revision: str = commit, other: str = "fsqlite", script: str = "blake3",
+                   version: str = "1.8.7", source: str = sta02.CRATES_IO, asks: dict[str, Any] | None = None) -> list[str]:
+            """`atlasd` uses FrankenSQLite, which uses BLAKE3 and `psm`. `script` has a build script, `user` needs `tool`,
+            also for its tests.
+
+            `other` has the `revision`, and `asks` changes how `atlasd` asks for `pure`.
+            """
+            wants = {"name": "blake3", "kind": None, "target": None, "optional": False, "features": ["pure"], **(asks or {})}
+            sources = {"blake3": source, "psm": sta02.CRATES_IO}
             uses: dict[str, list[str]] = {
                 "atlasd": ["fsqlite"], "fsqlite": ["blake3", "psm"], "blake3": [], "psm": [], tool: []}
             uses[user].append(tool)
-            kinds = {name: [{"kind": kind if name == tool else None}] for name in uses}
+            kinds = {name: [{"kind": "dev"}, {"kind": kind if name == tool else None}] for name in uses}
             problems, summary = sta02.judge_graph({
                 "packages": [
                     {"id": name, "name": name, "version": version if name == "blake3" else "1.0.0",
                      "links": links if name == "psm" else None,
                      "targets": [{"kind": ["lib"]}, *([{"kind": ["custom-build"]}] if name == script else [])],
-                     "source": f"git+https://host/{name}#{revision}" if name == "fsqlite" else None}
+                     "source": f"git+https://host/sql#{revision if name == other else commit}" if name.startswith("fsqlite")
+                     else sources.get(name),
+                     "dependencies": [wants] if name == "atlasd" else []}
                     for name in uses],
                 "resolve": {"root": "atlasd", "nodes": [
-                    {"id": name, "features": ["pure"] if pure and name == "blake3" else [],
+                    {"id": name, "features": ["pure"] if pure and name in ("blake3", "psm") else [],
                      "deps": [{"pkg": dep, "dep_kinds": kinds[dep]} for dep in deps]}
                     for name, deps in uses.items()]},
             }, commit)
@@ -180,16 +198,98 @@ class Sta02UnitTests(unittest.TestCase):
         self.assertEqual(judged(user="psm", kind="dev"), [])
         for tool in ("autotools", "bindgen", "cc", "cmake", "cxx-build", "nasm-rs", "pkg-config", "vcpkg"):
             self.assertEqual(judged(tool, "psm"), [f"needs a C compiler: atlasd -> fsqlite -> psm -> {tool}"])
-        # `pure` only counts if it is in force, and only for BLAKE3.
-        self.assertEqual(judged(pure=False), ["needs a C compiler: atlasd -> fsqlite -> blake3 -> cc"])
+        # `pure` only counts if it is in force, for the program too, and only for BLAKE3.
+        for ways in ({"pure": False}, *({"asks": change} for change in (
+                {"kind": "dev"}, {"kind": "build"}, {"target": "cfg(windows)"}, {"optional": True}, {"features": []}))):
+            self.assertEqual(judged(**ways), ["needs a C compiler: atlasd -> fsqlite -> blake3 -> cc"], ways)
         self.assertEqual(judged(links="z"), ["links the library z: atlasd -> fsqlite -> psm"])
-        (other,) = judged(revision="d" * 40)
-        self.assertIn("another FrankenSQLite", other)
-        # A build script needs no tool that we know of. So each one has to be known, in its version, also that of `atlasd`.
+        for crate, way in (("fsqlite", "fsqlite"), ("fsqlite-core", "fsqlite -> psm -> fsqlite-core")):
+            self.assertEqual(judged("fsqlite-core", "psm", revision="d" * 40, other=crate),
+                             [f"another FrankenSQLite, git+https://host/sql#{'d' * 40}: atlasd -> {way}"])
+        # A build script needs no tool that we know of. So each one has to be known, in its version and from crates.io.
         unknown = "has a build script that is not known"
-        self.assertEqual(judged(version="1.8.8"), [f"{unknown}, blake3 1.8.8: atlasd -> fsqlite -> blake3"])
-        self.assertEqual(judged(script="psm"), [f"{unknown}, psm 1.0.0: atlasd -> fsqlite -> psm"])
-        self.assertEqual(judged(script="atlasd"), [f"{unknown}, atlasd 1.0.0: atlasd"])
+        for change, script in (
+            ({"version": "1.8.8"}, f"blake3 1.8.8 ({sta02.CRATES_IO}): atlasd -> fsqlite -> blake3"),
+            ({"source": "git+https://host/blake3#1"}, "blake3 1.8.7 (git+https://host/blake3#1): atlasd -> fsqlite -> blake3"),
+            ({"script": "psm"}, f"psm 1.0.0 ({sta02.CRATES_IO}): atlasd -> fsqlite -> psm"),
+            ({"script": "atlasd"}, "atlasd 1.0.0 (path): atlasd"),
+        ):
+            self.assertEqual(judged(**change), [f"{unknown}, {script}"])
+
+    def test_a_refused_graph_withholds_the_whole_run(self) -> None:
+        """`fos-y2bn3`: with a `cargo` that says what the test wants. No case may start, and there is always a record."""
+        commit = self.pinned()
+
+        def graph(tool: list[str]) -> str:
+            names = ["atlasd", "fsqlite", *tool]
+            return json.dumps({
+                "packages": [
+                    {"id": name, "name": name, "version": "1.0.0", "links": None, "targets": [], "dependencies": [],
+                     "source": f"git+https://host/sql#{commit}" if name == "fsqlite" else None} for name in names],
+                "resolve": {"root": "atlasd", "nodes": [
+                    {"id": name, "features": [], "deps": [{"pkg": dep, "dep_kinds": [{"kind": None}]} for dep in names[at + 1:at + 2]]}
+                    for at, name in enumerate(names)]},
+            })
+
+        program = f"""#!{sys.executable} -IB
+import pathlib, sys
+here = pathlib.Path(__file__).parent
+target = sys.argv[sys.argv.index("--filter-platform") + 1]
+if not {{"--locked", "--offline"}} <= set(sys.argv):
+    sys.exit("the lock file could change")
+(here / "asked" / target).touch()
+print((here / (target if (here / target).exists() else "any")).read_text())
+sys.exit((here / "exit").read_text() or 0)
+"""
+        with tempfile.TemporaryDirectory(prefix="fos-sta02-") as td:
+            here = Path(td)
+            (here / "asked").mkdir()
+            (here / "cargo").write_text(program, encoding="utf-8")
+            (here / "cargo").chmod(0o755)
+            (here / "any").write_text(graph([]), encoding="utf-8")
+            musl = here / "aarch64-unknown-linux-musl"
+            started: list[str] = []
+
+            def no_engine(_run: str, _canary: str, case: str, number: int) -> dict[str, Any]:
+                started.append(case)
+                return {"case": case, "attempt": number, "outcome": "did_not_run", "exit": 2, "report": {"reason": "no engine"}}
+
+            def run(why: str = "", lock: Path = sta02.CONSTELLATION_LOCK, planted: str = PLANTED_STACK) -> tuple[int, dict[str, Any]]:
+                """The run's exit code and record. `why` is what this `cargo` says when it fails."""
+                (here / "exit").write_text(why, encoding="utf-8")
+                started.clear()
+                said = io.StringIO()
+                with (mock.patch.dict(os.environ, {"PATH": f"{here}{os.pathsep}{os.environ['PATH']}"}),
+                      mock.patch.object(sta02, "CONSTELLATION_LOCK", lock),
+                      mock.patch.dict(globals(), {"attempt": no_engine, "planted_stack": lambda: planted}),
+                      contextlib.redirect_stdout(said)):
+                    code = run_e2e()
+                return code, json.loads(said.getvalue().splitlines()[-1])
+
+            # Without a defect the cases start. They find no engine, and that is no pass.
+            code, record = run()
+            self.assertEqual((code, record["verdict"], record["did_not_run"]), (2, "did_not_run", 2 * len(UNITS)))
+            self.assertEqual(set(started), {*UNITS, "unknown-foreign-sta02-case"})
+            self.assertEqual({each.name for each in (here / "asked").iterdir()}, {
+                "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-musl",
+                "aarch64-unknown-linux-musl", "aarch64-apple-darwin"})
+            code, record = run(planted="nothing")
+            self.assertEqual((code, record["verdict"]), (1, "failed"))
+
+            refused = {"FileNotFoundError": (2, "did_not_run", {"lock": here / "missing"}),
+                       "no registry": (2, "did_not_run", {"why": "no registry"}),
+                       "Cargo.lock does not fit": (1, "failed", {"why": "error: because --locked was passed"}),
+                       "aarch64-unknown-linux-musl: needs a C compiler: atlasd -> fsqlite -> psm -> cc": (1, "failed", {})}
+            for reason, (code, verdict, change) in refused.items():
+                with self.subTest(reason):
+                    if not change:
+                        musl.write_text(graph(["psm", "cc"]), encoding="utf-8")
+                    seen, record = run(**change)
+                    self.assertEqual((seen, record["verdict"], started), (code, verdict, []))
+                    self.assertIn(reason, record["first_divergence"])
+                    self.assertEqual((record["expected"], record["passed"], record["failed"], record["did_not_run"]),
+                                     (2 * len(UNITS), 0, 0, 2 * len(UNITS)))
+                    self.assertTrue({"run", "target", "embedding", "inputs", "elapsed_ms", "replay_cmd"} <= set(record))
 
     @staticmethod
     def pinned() -> str:
@@ -266,24 +366,76 @@ def attempt(run_id: str, canary: str, case_id: str, number: int) -> dict[str, An
     }
 
 
+PLANTED_STACK = "needs a C compiler: atlasd -> stacker -> psm -> cc"
+
+
+def planted_stack() -> str:
+    """What the check says of a copy in which `atlasd` uses `stacker` again, which uses `psm`, which calls `cc`."""
+    with tempfile.TemporaryDirectory(prefix="fos-sta02-") as td:
+        services = Path(td) / "crates" / "services"
+        services.mkdir(parents=True)
+        # The crates next to it are only read.
+        for folder, copy in ((ROOT / "crates", services.parent), (ROOT / "crates" / "services", services)):
+            for each in folder.iterdir():
+                if each.name not in ("services", "atlasd"):
+                    (copy / each.name).symlink_to(each)
+        atlasd = services / "atlasd"
+        shutil.copytree(sta02.ATLASD, atlasd, ignore=shutil.ignore_patterns("target"))
+        for name, needs in (("stacker", '[dependencies]\npsm = { path = "../psm" }'), ("psm", '[build-dependencies]\ncc = "1"')):
+            (atlasd / name / "src").mkdir(parents=True)
+            (atlasd / name / "src" / "lib.rs").touch()
+            (atlasd / name / "Cargo.toml").write_text(
+                f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\n\n{needs}\n', encoding="utf-8")
+        manifest = atlasd / "Cargo.toml"
+        text = manifest.read_text(encoding="utf-8")
+        manifest.write_text(text.replace("[dependencies]\n", '[dependencies]\nstacker = { path = "stacker" }\n', 1), encoding="utf-8")
+        # Cargo itself adds the two to the lock file of the copy.
+        done = subprocess.run(["cargo", "metadata", "--offline", "--format-version", "1", "--manifest-path", str(manifest)],
+                              capture_output=True, check=False, timeout=240)
+        if done.returncode != 0:
+            raise sta02.GraphMissingError(f"cargo metadata for the planted copy: {done.stderr.decode(errors='replace')[-600:]}")
+        try:
+            sta02.resolved_graphs(atlasd)
+        except ValueError as exc:
+            return str(exc)
+    return "nothing"
+
+
 def run_e2e() -> int:
+    started = time.monotonic()
     run_id = f"sta02-{uuid.uuid4().hex[:10]}"
     canary = f"CANARY_STA02_{uuid.uuid4().hex[:10]}"
-    program = Path(os.environ.get("FOS_ATLASD", ""))
+
+    def digest(path: Path) -> str | None:
+        try:
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return None
+
     inputs = {
         "tree": os.environ.get("FOS_SOURCE_TREE"),
         "host": f"{platform.machine()} {platform.system()}",
         # The file that was started. Nothing says that it was built from this tree.
-        "atlasd_sha256": hashlib.sha256(program.read_bytes()).hexdigest() if program.is_file() else None,
-        "cargo_lock_sha256": hashlib.sha256((sta02.ATLASD / "Cargo.lock").read_bytes()).hexdigest(),
+        "atlasd_sha256": digest(Path(os.environ.get("FOS_ATLASD", ""))),
+        "cargo_lock_sha256": digest(sta02.ATLASD / "Cargo.lock"),
+        "constellation_lock_sha256": digest(sta02.CONSTELLATION_LOCK),
+    }
+    record = {
+        "run": run_id,
+        "target": "STA.02 G1 FrankenSQLite qualification",
+        "embedding": "Hosted",
+        "inputs": inputs,
+        "expected": 2 * len(UNITS),
+        "replay_cmd": "python3 -IB scripts/test_sta02_e2e.py --unit --e2e --atlasd PATH",
     }
     try:
         inputs["graphs"] = sta02.resolved_graphs()
-    except (sta02.GraphMissingError, ValueError) as exc:
+        planted = planted_stack()
+    except (sta02.GraphMissingError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
         # The qualification is withheld: no case runs.
-        verdict = "failed" if isinstance(exc, ValueError) else "did_not_run"
-        print(json.dumps({"run": run_id, "verdict": verdict, "first_divergence": str(exc), "expected": 2 * len(UNITS),
-                          "passed": 0, "did_not_run": 2 * len(UNITS), "inputs": inputs}, sort_keys=True))
+        verdict = "failed" if isinstance(exc, (ValueError, KeyError, TypeError)) else "did_not_run"
+        print(json.dumps({**record, "verdict": verdict, "first_divergence": f"{type(exc).__name__}: {exc}", "passed": 0, "failed": 0,
+                          "did_not_run": 2 * len(UNITS), "elapsed_ms": int((time.monotonic() - started) * 1000)}, sort_keys=True))
         return {"failed": 1, "did_not_run": 2}[verdict]
     with ThreadPoolExecutor(max_workers=3) as pool:
         jobs = [pool.submit(attempt, run_id, canary, case, n) for case in UNITS for n in (1, 2)]
@@ -293,6 +445,9 @@ def run_e2e() -> int:
         print(json.dumps(event, sort_keys=True))
 
     divergences = []
+    caught = PLANTED_STACK in planted
+    if not caught:
+        divergences.append(f"a planted C stack got through; the check said: {planted}")
     if unknown.result()["exit"] != 2:
         divergences.append("an unknown case did not end with exit 2")
     for first, second in zip(events[::2], events[1::2]):
@@ -307,23 +462,21 @@ def run_e2e() -> int:
     if memory.get("profile_selection", {}).get("selected_profile") != "memory_fallback_checkpoint_replay":
         divergences.append("the memory profile was not selected")
     outcomes = [event["outcome"] for event in events]
-    did_not_run = "did_not_run" in outcomes and "failed" not in outcomes
+    did_not_run = "did_not_run" in outcomes and "failed" not in outcomes and caught
     summary = {
-        "run": run_id,
-        "target": "STA.02 G1 FrankenSQLite qualification",
+        **record,
         "oracle_version": sta02.ORACLE_VERSION,
-        "inputs": inputs,
+        "planted_c_stack": planted,
         "frankensqlite_pin": sta02.load_frankensqlite_pin()["observed_commit"],
         "six_durable_verdicts": memory.get("six_durable_verdicts"),
         "memory_profile": memory.get("memory_profile"),
         "profile_selection": memory.get("profile_selection"),
-        "expected": len(events),
         "passed": outcomes.count("passed"),
         "failed": outcomes.count("failed"),
         "did_not_run": outcomes.count("did_not_run"),
         "first_divergence": next(iter(divergences), None),
         "verdict": "passed" if not divergences else "did_not_run" if did_not_run else "failed",
-        "replay_cmd": "python3 -IB scripts/test_sta02_e2e.py --unit --e2e --atlasd PATH",
+        "elapsed_ms": int((time.monotonic() - started) * 1000),
     }
     print(json.dumps(summary, sort_keys=True))
     return {"passed": 0, "failed": 1, "did_not_run": 2}[summary["verdict"]]

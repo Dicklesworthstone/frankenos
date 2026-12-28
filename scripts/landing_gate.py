@@ -2668,7 +2668,7 @@ PYTHON_SUITES = {
     "lab14-contracts": ("scripts/test_lab14_e2e.py", "Lab14UnitTests", 7, "--unit"),
     "agt14-eval": ("scripts/test_agt14_e2e.py", "Agt14UnitTests", 10, "--unit"),
     # Without an engine. The weekly run has one and judges the whole qualification.
-    "sta02-atlas": ("scripts/test_sta02_e2e.py", "Sta02UnitTests", 8, "--unit"),
+    "sta02-atlas": ("scripts/test_sta02_e2e.py", "Sta02UnitTests", 9, "--unit"),
     # What a kept QEMU replay still proves (fos-mtuui). Slower: they write captures to a disk directory.
     "lab05-binding": ("scripts/lab05_qemu_replay.py", "Lab05BindingAndRetentionTests", 12),
     "lab05-kept-evidence": ("scripts/lab05_qemu_replay.py", "Lab05KeptEvidenceTests", 16),

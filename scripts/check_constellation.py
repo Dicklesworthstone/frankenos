@@ -1021,7 +1021,7 @@ def check_linked_closure(
     own = tomllib.loads(manifest.read_text(encoding="utf-8"))
     name = own.get("package", {}).get("name")
     blake3 = own.get("dependencies", {}).get("blake3")
-    # With `pure`, which holds for the whole build, its build script compiles nothing.
+    # With `pure`, which holds for the whole build, its build script links nothing that it compiled.
     blake3_features = blake3.get("features", []) if isinstance(blake3, dict) else []
     folder = manifest.parent
     while not (folder / "Cargo.lock").is_file() and folder != workspace_root:

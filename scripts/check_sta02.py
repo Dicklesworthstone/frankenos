@@ -44,10 +44,16 @@ ROOT = Path(__file__).resolve().parent.parent
 CONSTELLATION_LOCK = ROOT / "constellation.lock"
 ATLASD = ROOT / "crates" / "services" / "atlasd"
 ORACLE_VERSION = "sta02-frankensqlite-qual-v2"
-TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin")
-# The build scripts of these graphs. Each was searched, in this version, for what it tells Cargo and which programs
-# it starts. None names a library to link. Three can compile C, and only with a package of `C_BUILD_TOOLS`: `blake3`
-# without `pure`, and `io-uring` and `signal-hook` with a feature.
+# On Linux with both C libraries: hybrid services link musl (DEC-38).
+TARGETS = (
+    "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+)
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+# The build scripts of these graphs, all from crates.io. Each was searched, in this version, for what it tells Cargo
+# and which programs it starts. None names a library to link. Three can bring C into the program, and only with a
+# package of `C_BUILD_TOOLS`: `blake3` without `pure`, and `io-uring` and `signal-hook` with a feature. For x86-64 the
+# script of `blake3` also tries out the C compiler, if there is one, even with `pure`. It links nothing of that.
 KNOWN_BUILD_SCRIPTS = frozenset({
     "anyhow 1.0.104", "asupersync 0.7.0", "bincode-next 3.2.0", "blake3 1.8.7", "crc32c 0.6.9", "crc32fast 1.5.5",
     "crossbeam-deque 0.8.8", "crossbeam-epoch 0.9.21", "crossbeam-utils 0.8.23", "curve25519-dalek 4.1.3",
@@ -209,11 +215,15 @@ def admitted_closure() -> dict[str, Any]:
 def judge_graph(metadata: dict[str, Any], commit: str) -> tuple[list[str], dict[str, Any]]:
     """What is wrong with the packages that Cargo would build for `atlasd` on one target (`fos-y2bn3`).
 
-    The lock file lists what any target or feature could need. Only this graph has the features in force.
+    The lock file lists what any target or feature could need. This graph has the features in force, and also those
+    that only the tests ask for.
     """
     packages = {package["id"]: package for package in metadata["packages"]}
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     root = metadata["resolve"]["root"]
+    # So `pure` counts only if `atlasd` itself always asks a crate of this name for it.
+    pure = any(dep["name"] == "blake3" and dep["kind"] is dep["target"] is None and not dep["optional"]
+               and "pure" in dep["features"] for dep in packages[root]["dependencies"])
     ways = {root: packages[root]["name"]}
     built = [root]
     problems = []
@@ -224,8 +234,9 @@ def judge_graph(metadata: dict[str, Any], commit: str) -> tuple[list[str], dict[
             problems.append(f"links the library {package['links']}: {ways[one]}")
         # A build script can compile and link whatever it likes, with a tool that no list of ours has.
         script = f"{name} {package['version']}"
-        if any("custom-build" in target["kind"] for target in package["targets"]) and script not in KNOWN_BUILD_SCRIPTS:
-            problems.append(f"has a build script that is not known, {script}: {ways[one]}")
+        known = source == CRATES_IO and script in KNOWN_BUILD_SCRIPTS
+        if any("custom-build" in target["kind"] for target in package["targets"]) and not known:
+            problems.append(f"has a build script that is not known, {script} ({source}): {ways[one]}")
         if name.startswith("fsqlite") and not source.endswith(f"#{commit}"):
             problems.append(f"another FrankenSQLite, {source}: {ways[one]}")
         for dep in nodes[one]["deps"]:
@@ -233,8 +244,8 @@ def judge_graph(metadata: dict[str, Any], commit: str) -> tuple[list[str], dict[
                 continue
             tool = packages[dep["pkg"]]["name"]
             way = f"{ways[one]} -> {tool}"
-            # With `pure` the build script of BLAKE3 compiles nothing.
-            if tool in C_BUILD_TOOLS and not (name == "blake3" and "pure" in features):
+            # With `pure` the build script of BLAKE3 links nothing that it compiled.
+            if tool in C_BUILD_TOOLS and not (name == "blake3" and "pure" in features and pure):
                 problems.append(f"needs a C compiler: {way}")
             if dep["pkg"] not in ways:
                 ways[dep["pkg"]] = way
@@ -247,15 +258,15 @@ def judge_graph(metadata: dict[str, Any], commit: str) -> tuple[list[str], dict[
     }
 
 
-def resolved_graphs() -> dict[str, Any]:
+def resolved_graphs(atlasd: Path = ATLASD) -> dict[str, Any]:
     """The graph for each target. Raises if one is refused, and names the way to each crate that is to blame."""
-    commit = load_frankensqlite_pin()["observed_commit"]
+    commit = load_frankensqlite_pin(CONSTELLATION_LOCK)["observed_commit"]
 
     def graph(target: str) -> tuple[list[str], dict[str, Any]]:
         command = ["cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", target]
         try:
             done = subprocess.run(
-                [*command, "--manifest-path", str(ATLASD / "Cargo.toml")], capture_output=True, check=False, timeout=240
+                [*command, "--manifest-path", str(atlasd / "Cargo.toml")], capture_output=True, check=False, timeout=240
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise GraphMissingError(f"cargo metadata for {target}: {exc}") from exc
