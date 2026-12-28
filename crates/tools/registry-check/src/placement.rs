@@ -71,6 +71,7 @@ pub fn classify_layer(name: &str) -> PlacementLayer {
     match pkg.as_str() {
         "fos-reference" => PlacementLayer::Reference,
         "fos-lab"
+        | "fos-lab-asupersync"
         | "fos-vlab"
         | "fos-refine"
         | "fos-mir-gate"

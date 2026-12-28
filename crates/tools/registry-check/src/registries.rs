@@ -1903,6 +1903,7 @@ fn classify_package(name: &str) -> CrateFamily {
     match name {
         "fos-reference" => CrateFamily::Reference,
         "fos-lab"
+        | "fos-lab-asupersync"
         | "fos-vlab"
         | "fos-refine"
         | "fos-mir-gate"

@@ -1,0 +1,20 @@
+[package]
+name = "fos-lab-asupersync"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# A workspace of its own, so that the kernel crates never see asupersync's closure.
+[workspace]
+
+[dependencies]
+fos-lab = { path = "../fos-lab" }
+# The release that was built from the commit that `constellation.lock` admits.
+asupersync = { version = "=0.7.0", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"

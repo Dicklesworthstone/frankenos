@@ -53,6 +53,7 @@ LAB_MANIFESTS = (
     ("crates/lab/fos-refine/Cargo.toml", "Simulated", "host"),
     ("crates/lab/fos-mir-gate/Cargo.toml", "Static", "host"),
     ("crates/lab/fos-frm11/Cargo.toml", "Simulated", "host"),
+    ("crates/lab/fos-lab-asupersync/Cargo.toml", "Simulated", "host"),
     ("crates/lab/fos-simdev/Cargo.toml", "Simulated", "host"),
     ("crates/lab/fos-oracle-readiness/Cargo.toml", "Simulated", "host"),
 )

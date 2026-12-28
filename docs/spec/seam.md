@@ -109,8 +109,24 @@ events. Replay in another process, checking the tree, seed, ready identities
 and choice before each dispatch, plus every boundary, log, readback and EOF.
 In `unified-io-v2` each turn's log immediately follows its boundary so
 an earlier observation mismatch takes precedence over a later bad choice.
-This exercises `LabTurn` in the simulator. The asupersync LabRuntime binding
-still requires an admitted pin.
+This exercises `LabTurn` in the simulator.
+
+`crates/lab/fos-lab-asupersync` binds asupersync's `LabRuntime` to the same
+scheduler (`fos-tdc8x`). It is a workspace of its own, so that `fos-lab` and the
+kernel crates keep a closure without external crates. The next timer, an I/O
+event and a task that may run are entries in the one ready set, beside the
+virtual CPUs. Each entry polls at most one task. A wake from a host thread that
+does not hold the turn ends the run with `ForeignRunner`. One tick is one
+millisecond of the runtime's clock, which stops just before a deadline until
+that timer has had its turn. The case `tied` makes a timer, an I/O event and a
+task wake due at tick 50. Require all six orders over seeds 0 through 63, a
+replay of each in a fresh process, and the refusal of a planted wake from a
+foreign thread.
+
+The lab orders every step as long as no task starts another one through its own
+`Cx` and none is cancelled. The runtime queues those two by itself. Such tasks
+get turns too, but the runtime then picks among the ready ones, and a foreign
+wake of a started task is not noticed.
 
 ### LAB.02 shared input and conflict histories
 

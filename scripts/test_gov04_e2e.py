@@ -55,6 +55,7 @@ INDEPENDENT_PACKAGES_BY_LAYER = {
         "fos-fuzz",
         "fos-kernel-crypto",
         "fos-lab",
+        "fos-lab-asupersync",
         "fos-mir-gate",
         "fos-oracle-readiness",
         "fos-reference",

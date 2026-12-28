@@ -1,0 +1,378 @@
+//! asupersync's `LabRuntime` under the lab's one seeded scheduler (`LAB.02` at G1, plan §29.2, `fos-tdc8x`).
+//!
+//! `LabRuntime` simulates tasks, timers and I/O, and orders them with random numbers of its own. Here `fos-lab` decides
+//! that order. The next timer, an I/O event and a task that may run are entries in the same ready set as the virtual
+//! CPUs, and the seeded scheduler picks one per tick. Each entry polls at most one task. As long as no task starts
+//! another one and none is cancelled, the runtime never has two ready tasks to choose from. Timers with one deadline
+//! fire in one turn.
+//!
+//! Whoever wakes such a task has to hold the lab's turn. A wake from any other host thread is refused and ends the run
+//! with [`SchedulerStop::ForeignRunner`].
+//!
+//! One tick is one millisecond of the runtime's clock. While a timer is due but its turn has not come, the clock waits
+//! one nanosecond before its deadline: a task must not see that the time is up before the timer has fired.
+//!
+//! Two things pass the lab's scheduler by, because asupersync gives no hook for them: a task that another task starts
+//! through its `Cx`, and a cancellation. The runtime queues both by itself. They get turns, but then the runtime picks
+//! among the ready tasks. A started task that is woken has to wait until something else gets a turn, and a foreign wake
+//! of it is not noticed.
+#![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
+
+use std::collections::BTreeSet;
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::Duration;
+
+use asupersync::cx::Cx;
+use asupersync::lab::{LabConfig, LabRuntime};
+use asupersync::runtime::reactor::{Event, Interest, LabReactor, Token};
+use asupersync::types::{Budget, RegionId, Time};
+use fos_lab::cpu::Stop;
+use fos_lab::cpu::scheduler::{SchedulerHandle, SchedulerStop, UnifiedRun, explore_unified};
+
+const NANOS_PER_TICK: u64 = 1_000_000;
+
+/// The entry for work that the runtime has queued by itself: a task that a task started, or a cancellation.
+const RUNTIME_TURN: u64 = 0;
+
+/// A `LabRuntime` that does nothing by itself: each of its steps is a turn that `fos-lab` hands out.
+///
+/// The numbers of all task wakes and timers of a run are its own, so a run can have only one.
+#[derive(Clone)]
+pub struct Runtime(Arc<Shared>);
+
+struct Shared {
+    lab: Mutex<LabRuntime>,
+    root: RegionId,
+    turns: SchedulerHandle,
+    next_task: AtomicU64,
+    /// The tasks of [`Runtime::spawn`] that have not come to their end.
+    running: Mutex<BTreeSet<u64>>,
+}
+
+impl Runtime {
+    /// Call it from the setup of a run, whose `turns` it is given.
+    pub fn new(turns: &SchedulerHandle, seed: u64) -> Self {
+        let mut lab = LabRuntime::new(LabConfig::new(seed));
+        let root = lab.state.create_root_region(Budget::INFINITE);
+        Self(Arc::new(Shared {
+            lab: Mutex::new(lab),
+            root,
+            turns: turns.clone(),
+            next_task: AtomicU64::new(RUNTIME_TURN + 1),
+            running: Mutex::new(BTreeSet::new()),
+        }))
+    }
+
+    /// Adds a task. Its first poll is an entry in the ready set like every later one.
+    /// Refused from within a task, whose turn has the runtime already.
+    pub fn spawn<F>(&self, future: F) -> Result<(), SchedulerStop>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let number = self.0.next_task.fetch_add(1, Ordering::Relaxed);
+        let bound = Bound {
+            shared: Arc::downgrade(&self.0),
+            number,
+            future: Box::pin(future),
+        };
+        let mut lab = self.0.lab.try_lock().map_err(|_| Stop::Incomplete)?;
+        // The handle could cancel the task from any thread, without a turn. It stays here, and dropping it cancels nothing.
+        let (task, _handle) = lab
+            .state
+            .create_task(self.0.root, Budget::INFINITE, bound)
+            .map_err(|_| Stop::SpawnFailed)?;
+        let queue = Arc::clone(&lab.scheduler);
+        drop(lab);
+        self.0
+            .running
+            .lock()
+            .map_err(|_| Stop::Disconnected)?
+            .insert(number);
+        self.0
+            .may_run(number, move || queue.lock().schedule(task, 0))
+    }
+
+    /// Lets something happen to the runtime's I/O at `tick`, for example `LabReactor::inject_event`.
+    pub fn io(
+        &self,
+        id: u64,
+        tick: u64,
+        happens: impl FnOnce(&LabReactor) + Send + 'static,
+    ) -> Result<(), SchedulerStop> {
+        let shared = Arc::clone(&self.0);
+        self.0.turns.schedule_io(id, tick, move |tick, _| {
+            shared.turn(tick, |lab| {
+                happens(lab.lab_reactor());
+                // Hands the event to the tasks that wait for it. It polls none, unless the runtime has queued one itself.
+                lab.step_for_test();
+            })
+        })
+    }
+
+    /// What is wrong with the runtime after a run: asupersync's own invariants, or a task of [`Runtime::spawn`] that never
+    /// ended or panicked. A panic of a task that another one started only shows in that task's handle.
+    /// Refused from within a task.
+    pub fn faults(&self) -> Result<Vec<String>, SchedulerStop> {
+        let mut lab = self.0.lab.try_lock().map_err(|_| Stop::Incomplete)?;
+        let mut faults: Vec<_> = lab
+            .check_invariants()
+            .iter()
+            .map(|fault| format!("{fault:?}"))
+            .collect();
+        let running = self.0.running.lock().map_err(|_| Stop::Disconnected)?;
+        faults.extend(
+            running
+                .iter()
+                .map(|task| format!("task {task} did not come to its end")),
+        );
+        if !lab.is_quiescent() {
+            faults.push("the runtime still has work".into());
+        }
+        Ok(faults)
+    }
+}
+
+impl Shared {
+    /// Makes the poll of task `number` an entry in the ready set. While it is there, further wakes are the same entry.
+    fn may_run(
+        self: &Arc<Self>,
+        number: u64,
+        queue: impl FnOnce() + Send + 'static,
+    ) -> Result<(), SchedulerStop> {
+        let shared = Arc::clone(self);
+        let entry = self.turns.schedule_task_wake(number, 0, move |tick, _| {
+            shared.turn(tick, |lab| {
+                queue();
+                lab.step_for_test();
+            })
+        });
+        match entry {
+            Err(SchedulerStop::DuplicateEvent(_)) => Ok(()),
+            entry => entry,
+        }
+    }
+
+    /// One turn of the runtime. Afterwards its next timer is an entry in the ready set.
+    fn turn(
+        self: &Arc<Self>,
+        tick: u64,
+        what: impl FnOnce(&mut LabRuntime),
+    ) -> Result<(), SchedulerStop> {
+        let mut lab = self.lab.lock().map_err(|_| Stop::Disconnected)?;
+        let before_timer = lab
+            .next_timer_deadline()
+            .map_or(u64::MAX, |due| due.as_nanos().saturating_sub(1));
+        let now = tick.saturating_mul(NANOS_PER_TICK).min(before_timer);
+        if now > lab.now().as_nanos() {
+            lab.advance_time_to(Time::from_nanos(now));
+        }
+        what(&mut lab);
+        let timer = lab.next_timer_deadline();
+        let more = !lab.scheduler.lock().is_empty() || !lab.spawn_mailbox().is_empty();
+        drop(lab);
+        if let Some(due) = timer {
+            self.await_timer(due)?;
+        }
+        if more {
+            // A closure here would have a type that contains that of `what`, and so on without an end.
+            self.may_run(RUNTIME_TURN, nothing)?;
+        }
+        Ok(())
+    }
+
+    fn await_timer(self: &Arc<Self>, due: Time) -> Result<(), SchedulerStop> {
+        let shared = Arc::clone(self);
+        let tick = due.as_nanos().div_ceil(NANOS_PER_TICK);
+        let entry = self
+            .turns
+            .schedule_timer(due.as_nanos(), tick, move |tick, _| {
+                shared.turn(tick, |lab| {
+                    // It may have been cancelled since, and another one may be next.
+                    if lab.next_timer_deadline().is_some_and(|next| next <= due) {
+                        lab.advance_to_next_timer();
+                    }
+                })
+            });
+        match entry {
+            Err(SchedulerStop::DuplicateEvent(_)) => Ok(()),
+            entry => entry,
+        }
+    }
+}
+
+fn nothing() {}
+
+/// A task's future, which sees [`TaskWaker`] in place of the runtime's waker.
+struct Bound<F> {
+    shared: Weak<Shared>,
+    number: u64,
+    future: Pin<Box<F>>,
+}
+
+impl<F: Future<Output = ()>> Future for Bound<F> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let waker = Waker::from(Arc::new(TaskWaker {
+            shared: Weak::clone(&self.shared),
+            number: self.number,
+            runtime: cx.waker().clone(),
+        }));
+        let polled = self.future.as_mut().poll(&mut Context::from_waker(&waker));
+        if polled.is_ready()
+            && let Some(shared) = self.shared.upgrade()
+            && let Ok(mut running) = shared.running.lock()
+        {
+            running.remove(&self.number);
+        }
+        polled
+    }
+}
+
+/// Wakes a task by a turn of its own. The runtime's waker is called in that turn.
+struct TaskWaker {
+    shared: Weak<Shared>,
+    number: u64,
+    runtime: Waker,
+}
+
+impl Wake for TaskWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let runtime = self.runtime.clone();
+        if let Some(shared) = self.shared.upgrade()
+            && let Err(stop) = shared.may_run(self.number, move || runtime.wake())
+        {
+            // The probe of the run keeps the first refusal, and the run ends with it.
+            debug_assert!(
+                shared.turns.runner_probe().violation().is_some(),
+                "{stop:?}"
+            );
+        }
+    }
+}
+
+/// The tick at which everything in [`tied`] is due.
+pub const DUE: u64 = 50;
+
+/// Who wakes the task that waits for virtual CPU 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WokenBy {
+    Cpu,
+    /// The planted mistake: a host thread that CPU 0 starts, and that never has the turn.
+    ForeignThread,
+}
+
+#[derive(Default)]
+struct Slot {
+    woken: bool,
+    waker: Option<Waker>,
+}
+
+/// Three tasks. One waits for a timer, one for I/O and one for virtual CPU 0, all at tick [`DUE`].
+/// The notes `timer`, `io` and `wake` of the run say in which order the three went on, and at what time of the runtime.
+pub fn tied(seed: u64, by: WokenBy) -> Result<UnifiedRun, SchedulerStop> {
+    let slot = Arc::new(Mutex::new(Slot::default()));
+    let runtime = Mutex::new(None);
+    let run = explore_unified(
+        1,
+        seed,
+        1_000,
+        |turns| {
+            let lab = Runtime::new(turns, seed);
+            let note = |turns: &SchedulerHandle, what: &'static str| {
+                let turns = turns.clone();
+                move || {
+                    let now = Cx::current().map_or(0, |cx| cx.now().as_nanos());
+                    // A refusal is kept by the probe, which ends the run.
+                    let kept = turns.note(format!("{what} at {now}"));
+                    debug_assert!(kept.is_ok(), "{kept:?}");
+                }
+            };
+
+            let done = note(turns, "timer");
+            lab.spawn(async move {
+                asupersync::time::sleep_until(Time::from_millis(DUE)).await;
+                done();
+            })?;
+
+            let (done, token) = (note(turns, "io"), Arc::new(Mutex::new(None)));
+            let ready = Arc::clone(&token);
+            lab.spawn(async move {
+                read_once(token).await;
+                done();
+            })?;
+            lab.io(1, DUE, move |reactor| {
+                if let Some(token) = ready.lock().ok().and_then(|token| *token) {
+                    reactor.inject_event(token, Event::readable(token), Duration::ZERO);
+                }
+            })?;
+
+            let (done, waits) = (note(turns, "wake"), Arc::clone(&slot));
+            lab.spawn(async move {
+                poll_fn(|cx| match waits.lock() {
+                    Ok(slot) if slot.woken => Poll::Ready(()),
+                    Ok(mut slot) => {
+                        slot.waker = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                    Err(_) => Poll::Pending,
+                })
+                .await;
+                done();
+            })?;
+            *runtime.lock().map_err(|_| Stop::Disconnected)? = Some(lab);
+            Ok(())
+        },
+        |cpu| {
+            cpu.sleep_until(DUE)?;
+            let waker = {
+                let mut slot = slot.lock().map_err(|_| Stop::Disconnected)?;
+                slot.woken = true;
+                slot.waker.take()
+            };
+            if let Some(waker) = waker {
+                match by {
+                    WokenBy::Cpu => waker.wake(),
+                    WokenBy::ForeignThread => std::thread::spawn(move || waker.wake())
+                        .join()
+                        .map_err(|_| Stop::Disconnected)?,
+                }
+            }
+            Ok(())
+        },
+    )?;
+    let runtime = runtime.into_inner().map_err(|_| Stop::Disconnected)?;
+    let faults = runtime.ok_or(Stop::Disconnected)?.faults()?;
+    assert!(faults.is_empty(), "seed {seed}: {faults:?}");
+    Ok(run)
+}
+
+/// Waits until the reactor has an event for a source of its own, whose token it writes to `named`.
+async fn read_once(named: Arc<Mutex<Option<Token>>>) {
+    let mut registered = None;
+    poll_fn(|cx| {
+        if registered.is_some() {
+            return Poll::Ready(());
+        }
+        // The simulated reactor only counts tokens and never uses the descriptor.
+        let source = std::io::stdin();
+        let runtime = Cx::current().expect("a task runs with its context");
+        let io = runtime
+            .register_io(&source, Interest::READABLE)
+            .expect("the simulated reactor takes every source");
+        assert!(io.update_waker(cx.waker().clone()));
+        *named.lock().expect("no one panics with it") = Some(io.token());
+        registered = Some(io);
+        Poll::Pending
+    })
+    .await;
+}

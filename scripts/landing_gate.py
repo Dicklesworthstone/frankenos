@@ -248,6 +248,26 @@ ISOLATED = {
             "frm11_e2e": ["frm11_e2e_harness_passes_controls"],
         },
     ),
+    # asupersync at the release that constellation.lock names. fos-lab itself has no external crate.
+    "fos-lab-asupersync": dict(
+        root="lab/fos-lab-asupersync",
+        network=True,
+        targets={
+            "src/lib.rs": ("lib", "fos_lab_asupersync", None),
+            "src/main.rs": ("bin", "fos-lab-asupersync", None),
+            "tests/lab02.rs": ("test", "lab02", "lab02"),
+        },
+        cases={
+            "lab02": [
+                "fos_tdc8x_a_fresh_process_replays_every_order",
+                "fos_tdc8x_a_task_that_a_task_starts_runs_too",
+                "fos_tdc8x_a_task_that_never_ends_or_panics_is_a_fault",
+                "fos_tdc8x_a_timer_an_io_event_and_a_wake_come_in_every_order",
+                "fos_tdc8x_a_wake_from_a_foreign_thread_ends_the_run",
+                "fos_tdc8x_the_turn_of_a_cancelled_timer_fires_no_other_one",
+            ],
+        },
+    ),
     "fos-fuzz": dict(
         root="lab/fos-fuzz",
         targets={

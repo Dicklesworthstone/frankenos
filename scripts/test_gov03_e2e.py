@@ -301,7 +301,7 @@ class Gov03UnitTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(
             [closure["manifest"] for closure in report["linked_closures"]],
-            ["crates/services/atlasd/Cargo.toml", "crates/services/ffsd/Cargo.toml"],
+            ["crates/lab/fos-lab-asupersync/Cargo.toml", "crates/services/atlasd/Cargo.toml", "crates/services/ffsd/Cargo.toml"],
         )
         with tempfile.TemporaryDirectory(prefix="fos-gov03-c-") as td:
             ws = copy_minimal_workspace(Path(td))
@@ -513,7 +513,7 @@ def run_e2e_suite(events_path: Path | None) -> int:
                 and p.get("inventory", {}).get("c_census_rows") == 21
                 and p.get("workspace_manifests", {}).get("sibling_path_escapes") == 0
                 and [closure["manifest"] for closure in p.get("workspace_manifests", {}).get("linked_closures", [])]
-                == ["crates/services/atlasd/Cargo.toml", "crates/services/ffsd/Cargo.toml"]
+                == ["crates/lab/fos-lab-asupersync/Cargo.toml", "crates/services/atlasd/Cargo.toml", "crates/services/ffsd/Cargo.toml"]
             )
             else f"unexpected clean summary: {p.get('inventory')} {p.get('workspace_manifests')}"
         ),

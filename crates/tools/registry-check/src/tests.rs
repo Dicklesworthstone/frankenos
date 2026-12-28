@@ -1937,6 +1937,16 @@ fn real() {
         ));
         assert!(!is_allowed_cargo_edge("fos-atlasd", "fos-frm11", "normal"));
         assert!(!is_allowed_cargo_edge(
+            "fos-atlasd",
+            "fos-lab-asupersync",
+            "normal"
+        ));
+        assert!(is_allowed_cargo_edge(
+            "fos-lab-asupersync",
+            "fos-lab",
+            "normal"
+        ));
+        assert!(!is_allowed_cargo_edge(
             "fos-seam-hosted",
             "fos-fuzz",
             "normal"
