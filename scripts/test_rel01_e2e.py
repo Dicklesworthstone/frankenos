@@ -49,6 +49,7 @@ import sys
 import tempfile
 import threading
 import time
+import unittest
 import uuid
 from typing import Any, Callable, Iterator, NamedTuple
 
@@ -68,20 +69,74 @@ FROZEN_CASES: tuple[tuple[str, str], ...] = (
 )
 
 
+def _scratch_dir() -> str | None:
+    return os.getenv("BIG_SCRATCH") or None
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key}")
+        out[key] = value
+    return out
+
+
+def parse_json_object(raw: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(
+            raw,
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"expected JSON object, got {type(parsed).__name__}")
+    return parsed
+
+
+def _is_exact_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _eq_int(value: Any, expected: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value == expected
+
+
+def _decode_partial(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
 def run_bin(
     bin_path: Path, args: list[str], canary: str
 ) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()
     env["FOS_REL01_CANARY"] = canary
     t0 = time.monotonic()
-    proc = subprocess.run(
-        [str(bin_path), *args],
-        cwd=str(ROOT),
-        capture_output=True,
-        env=env,
-        check=False,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            [str(bin_path), *args],
+            cwd=str(ROOT),
+            capture_output=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        out = _decode_partial(exc.stdout)
+        err = _decode_partial(exc.stderr)
+        if canary in out or canary in err:
+            raise ValueError("canary leaked before timeout") from exc
+        raise
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     out = proc.stdout.decode("utf-8", errors="replace")
     err = proc.stderr.decode("utf-8", errors="replace")
@@ -491,12 +546,18 @@ class WholeNetwork:
         # A Unix socket's path has about 100 characters, and a case's own directory takes most of them.
         self._made = tempfile.TemporaryDirectory(prefix="fos-net-", dir="/tmp")
         self._dir = self._made.name
-        self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        self._socket.bind(f"{self._dir}/net")
-        self._socket.settimeout(0.2)
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            sock.bind(f"{self._dir}/net")
+            sock.settimeout(0.2)
+            self._socket = sock
+            self._stop = threading.Event()
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        except Exception:
+            sock.close()
+            self._made.cleanup()
+            raise
         return self
 
     def __exit__(self, *_: object) -> None:
@@ -1606,7 +1667,7 @@ def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str
         rc, stdout, _, _, leak = run_bin(bin_path, [*args, "--arch", arch, "--expected-esp", pin], canary)
         if leak or rc != int(reject):
             raise ValueError(f"{args[0]} exit {rc}, expected {int(reject)}, canary leak={leak}")
-        body = json.loads(stdout)
+        body = parse_json_object(stdout)
         expected = "failed" if reject else "passed"
         if body.get("command") != args[0] or body.get("arch") != arch or body.get("status") != expected:
             raise ValueError(f"wrong {args[0]} result")
@@ -1647,9 +1708,9 @@ def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str
         rc_other, out_other, _, _, leak_other = run_bin(
             bin_path, ["verify", *other, "--image", str(guest), "--arch", arch, "--expected-esp", pin], canary
         )
-        if leak_other or rc_other != 1 or json.loads(out_other).get("status") != "failed":
+        if leak_other or rc_other != 1 or parse_json_object(out_other).get("status") != "failed":
             raise ValueError("verification accepted a disk under another release key")
-    if (leak or rc != 1 or json.loads(out).get("reason") != "QEMU ESP layout, loader or digest mismatch"):
+    if (leak or rc != 1 or parse_json_object(out).get("reason") != "QEMU ESP layout, loader or digest mismatch"):
         raise ValueError("verification did not enforce the external ESP pin")
     first, length, _, _ = frame.boot_volume(guest)
     if before[first * 512:(first + length) * 512] != esp or frame.data_volume(before) is None:
@@ -1978,7 +2039,7 @@ def gate_rows(native: dict[str, Any], tree: str) -> list[str]:
 def run_cli_disposable_suite(
     bin_path: Path, case_id: str, canary: str
 ) -> tuple[bool, dict[str, Any], str, int, bool]:
-    tmp = Path(tempfile.mkdtemp(prefix="fos-rel01-"))
+    tmp = Path(tempfile.mkdtemp(prefix="fos-rel01-", dir=_scratch_dir()))
     total_ms = 0
     leaked = False
     try:
@@ -1998,8 +2059,8 @@ def run_cli_disposable_suite(
             leaked = leaked or lk1 or lk2
             if rc1 != 0 or rc2 != 0:
                 return False, {}, f"build failed rc1={rc1} err1={err1} rc2={rc2} err2={err2}", total_ms, leaked
-            b_x86 = json.loads(out1)
-            b_arm = json.loads(out2)
+            b_x86 = parse_json_object(out1)
+            b_arm = parse_json_object(out2)
 
             # Verify both generated disposable images on disk.
             rc3, out3, err3, ms3, lk3 = run_bin(
@@ -2023,20 +2084,20 @@ def run_cli_disposable_suite(
             leaked = leaked or lk3 or lk4 or lk5 or lk6
             if rc3 != 0 or rc4 != 0:
                 return False, {}, f"verify failed rc3={rc3} err3={err3} rc4={rc4} err4={err4}", total_ms, leaked
-            for built, verified in [(b_x86, json.loads(out3)), (b_arm, json.loads(out4))]:
+            for built, verified in [(b_x86, parse_json_object(out3)), (b_arm, parse_json_object(out4))]:
                 root = built["bootfs_root_blake3"]
                 if built["init_sha256"] is not None or verified["init_sha256"] is not None:
                     return False, {}, "default image unexpectedly names an init", total_ms, leaked
                 if (not isinstance(root, str) or len(root) != 64 or root == "0" * 64
                         or any(c not in "0123456789abcdef" for c in root)
-                        or root != verified["bootfs_root_blake3"] or verified["bootfs_entries"] != 9):
+                        or root != verified["bootfs_root_blake3"] or not _eq_int(verified.get("bootfs_entries"), 9)):
                     return False, {}, "bootfs root or file count mismatch", total_ms, leaked
             if b_x86["bootfs_root_blake3"] == b_arm["bootfs_root_blake3"]:
                 return False, {}, "expected architecture-specific bootfs roots", total_ms, leaked
             if rc5 == 0 or rc6 == 0:
                 return False, {}, f"swapped arch verification unexpectedly succeeded rc5={rc5} rc6={rc6}", total_ms, leaked
-            j5 = json.loads(out5)
-            j6 = json.loads(out6)
+            j5 = parse_json_object(out5)
+            j6 = parse_json_object(out6)
             if "architecture mismatch" not in j5.get("reason", "") or "architecture mismatch" not in j6.get("reason", ""):
                 return False, {}, f"unexpected refusal reasons j5={j5} j6={j6}", total_ms, leaked
             # Preserve both valid slot signatures. A transplanted journal is
@@ -2062,7 +2123,7 @@ def run_cli_disposable_suite(
                     )
                     total_ms += ms
                     leaked = leaked or lk
-                    result = json.loads(out) if out else {}
+                    result = parse_json_object(out) if out else {}
                     if (rc != 1 or result.get("status") != "failed"
                             or "initial cold journal" not in result.get("reason", "")):
                         return False, {}, f"{arch} {case} journal rc={rc} result={result}", total_ms, leaked
@@ -2086,20 +2147,20 @@ def run_cli_disposable_suite(
                 rc, out, err, ms, lk = run_bin(bin_path, [*build, arch], canary)
                 total_ms += ms
                 leaked = leaked or lk
-                if rc != 0 or json.loads(out)["init_sha256"] != digest:
+                if rc != 0 or parse_json_object(out)["init_sha256"] != digest:
                     return False, {}, f"{arch} init build rc={rc} {err}", total_ms, leaked
                 verify = ["verify", "--arch", arch, "--expected-init"]
                 rc, out, err, ms, lk = run_bin(bin_path, [*verify, digest, "--image", str(image_path)], canary)
                 total_ms += ms
                 leaked = leaked or lk
-                result = json.loads(out) if out else {}
-                if rc != 0 or result.get("init_sha256") != digest or result.get("bootfs_entries") != 10:
+                result = parse_json_object(out) if out else {}
+                if rc != 0 or result.get("init_sha256") != digest or not _eq_int(result.get("bootfs_entries"), 10):
                     return False, {}, f"{arch} init verification rc={rc} {err}", total_ms, leaked
                 for path, pin in [(default, digest), (image_path, hashlib.sha256(elf + b"\0").hexdigest())]:
                     rc, out, _, ms, lk = run_bin(bin_path, [*verify, pin, "--image", str(path)], canary)
                     total_ms += ms
                     leaked = leaked or lk
-                    result = json.loads(out) if out else {}
+                    result = parse_json_object(out) if out else {}
                     if (rc != 1 or result.get("status") != "failed"
                             or "sealed /sbin/init" not in result.get("reason", "")):
                         return False, {}, f"{arch} expected init refusal rc={rc} {result}", total_ms, leaked
@@ -2129,8 +2190,8 @@ def run_cli_disposable_suite(
         leaked = leaked or lk1 or lk2
         if rc1 != 0 or rc2 != 0:
             return False, {}, f"rebuild failed rc1={rc1} err1={err1} rc2={rc2} err2={err2}", total_ms, leaked
-        b1 = json.loads(out1)
-        b2 = json.loads(out2)
+        b1 = parse_json_object(out1)
+        b2 = parse_json_object(out2)
         if img1.read_bytes() != img2.read_bytes() or b1["image_sha256"] != b2["image_sha256"]:
             return False, {}, "rebuilds were not byte-for-byte identical", total_ms, leaked
 
@@ -2170,7 +2231,7 @@ def run_cli_disposable_suite(
         leaked = leaked or lk3
         if rc3 == 0:
             return False, {}, "wrong layout_identity unexpectedly passed", total_ms, leaked
-        j3 = json.loads(out3)
+        j3 = parse_json_object(out3)
         if "layout_identity" not in j3.get("reason", ""):
             return False, {}, f"unexpected layout mismatch reason: {j3}", total_ms, leaked
 
@@ -2213,12 +2274,13 @@ def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
             return f"missing fos-m521 invariants: {p}"
         # Initial generation 1, arm 2, first debit 3, healthy commit 4.
         generations = p.get("installed_b_generations")
-        if (generations != {"x86_64": 4, "aarch64": 4}
-                or any(type(v) is not int for v in generations.values())):
+        if (not isinstance(generations, dict)
+                or generations != {"x86_64": 4, "aarch64": 4}
+                or any(not _is_exact_int(v) for v in generations.values())):
             return "expected selected generation 4 after both installed slot B commits"
     elif unit == "fos-y6wn":
-        if not (p.get("swapped_rejected") is True and p.get("image_bytes") == 524288
-                and p.get("journal_refusals") == 6 and p.get("init_refusals") == 6):
+        if not (p.get("swapped_rejected") is True and _eq_int(p.get("image_bytes"), 524288)
+                and _eq_int(p.get("journal_refusals"), 6) and _eq_int(p.get("init_refusals"), 6)):
             return f"missing fos-y6wn invariants: {p}"
     elif unit == "fos-lax0":
         if not (p.get("deterministic_rebuild") is True and p.get("layout_mismatch_refused") is True):
@@ -2228,6 +2290,56 @@ def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
     return None
 
 
+class Rel01UnitTests(unittest.TestCase):
+    def test_check_unit_invariants_positive_and_planted_type_bypasses(self) -> None:
+        valid_m521 = {
+            "status": "passed",
+            "unit": "fos-m521",
+            "layout_mismatch_refused": True,
+            "invalid_k_refused": True,
+            "single_segment_preserved_debit": True,
+            "selected_debit_loss_refused": True,
+            "dual_segment_loss_refused": True,
+            "installed_b_generations": {"x86_64": 4, "aarch64": 4},
+        }
+        self.assertIsNone(check_unit_invariants("fos-m521", valid_m521))
+        bad_m521 = dict(valid_m521, installed_b_generations={"x86_64": 4.0, "aarch64": 4})
+        self.assertIsNotNone(check_unit_invariants("fos-m521", bad_m521))
+
+        valid_y6wn = {
+            "status": "passed",
+            "unit": "fos-y6wn",
+            "swapped_rejected": True,
+            "image_bytes": 524288,
+            "journal_refusals": 6,
+            "init_refusals": 6,
+        }
+        self.assertIsNone(check_unit_invariants("fos-y6wn", valid_y6wn))
+        for field, val in (("image_bytes", 524288.0), ("journal_refusals", 6.0), ("init_refusals", 6.0)):
+            bad = dict(valid_y6wn)
+            bad[field] = val
+            self.assertIsNotNone(check_unit_invariants("fos-y6wn", bad))
+        self.assertIsNotNone(check_unit_invariants("fos-unknown", {"status": "passed", "unit": "fos-unknown"}))
+
+    def test_parse_json_object_rejects_duplicate_keys_nan_and_non_dict(self) -> None:
+        self.assertEqual(parse_json_object('{"status":"passed"}'), {"status": "passed"})
+        for bad in (
+            '{"status":"passed","status":"failed"}',
+            '{"image_bytes": NaN}',
+            '{"image_bytes": Infinity}',
+            '["not-a-dict"]',
+            '{bad',
+        ):
+            with self.assertRaises(ValueError):
+                parse_json_object(bad)
+
+    def test_whole_network_context_manager_opens_and_closes_cleanly(self) -> None:
+        with WholeNetwork() as net:
+            self.assertIsNone(net.fault)
+            self.assertIn("dgram,id=n0,", net.netdev())
+        self.assertEqual(net._socket.fileno(), -1)
+
+
 def main() -> int:
     if sys.argv[1:] == ["--tcp-peer"]:
         return tcp_peer()
@@ -2235,7 +2347,8 @@ def main() -> int:
             and milestones.HEX64_RE.fullmatch(sys.argv[3])):
         return tcp_peer(Path(sys.argv[2]), sys.argv[3])
     parser = argparse.ArgumentParser(description="REL.01 G1+G2 Image Builder & Candidate Verifier E2E harness")
-    parser.add_argument("--bin", required=True, help="Path to compiled fos-image binary")
+    parser.add_argument("--unit", action="store_true", help="Run focused unit controls and exit")
+    parser.add_argument("--bin", help="Path to compiled fos-image binary")
     parser.add_argument("--efi-x86_64", type=Path)
     parser.add_argument("--efi-aarch64", type=Path)
     # The landing gate's per-ISA lane: only the Native generated-disk cases, one row each.
@@ -2249,6 +2362,12 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=20.0,
                         help="Longest a guest's serial output may stay silent, in seconds; 120 s caps each boot")
     args = parser.parse_args()
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Rel01UnitTests)
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if result.wasSuccessful() else 1
+    if not args.bin:
+        parser.error("the following arguments are required: --bin")
     if bool(args.efi_x86_64) != bool(args.efi_aarch64):
         parser.error("provide both --efi-x86_64 and --efi-aarch64")
     if bool(args.arch) != bool(args.efi) or (args.arch and args.efi_x86_64):
@@ -2304,9 +2423,9 @@ def main() -> int:
                     rc, out, _, _, leaked = run_bin(bin_path, ["rel01", case_id], canary)
                     ok = rc == 0
                     detail = f"rc={rc}"
-                    if ok:
-                        payload = json.loads(out)
-                if ok:
+                    if ok and not leaked:
+                        payload = parse_json_object(out)
+                if ok and not leaked:
                     problem = check_unit_invariants(unit, payload)
                     if not problem and not disposable and payload.get("case") != case_id:
                         problem = "result belongs to another case"
@@ -2318,11 +2437,14 @@ def main() -> int:
                 detail = type(exc).__name__
             if leaked:
                 status, detail = "failed", "canary leaked into stdout/stderr"
+                payload = {}
             failed |= status == "failed"
             unrun += status == "did-not-run"
-            fixture_digest = hashlib.sha256(
-                json.dumps(payload, sort_keys=True).encode("utf-8")
-            ).hexdigest()[:16]
+            fixture_digest = (
+                "canary-leaked" if leaked else hashlib.sha256(
+                    json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")
+                ).hexdigest()[:16]
+            )
             events.append(
                 {
                     "run": run_id,
@@ -2341,11 +2463,13 @@ def main() -> int:
                 }
             )
 
-    # Reconcile planned frozen cases across both attempts.
+    # Reconcile planned frozen cases across both attempts and verify deterministic replay.
     expected = {c for c, _ in FROZEN_CASES}
     counts_by_attempt: dict[str, Counter[str]] = {}
+    digests_by_attempt: dict[str, dict[str, tuple[str, str]]] = {}
     for ev in events:
         counts_by_attempt.setdefault(ev["attempt"], Counter())[ev["case"]] += 1
+        digests_by_attempt.setdefault(ev["attempt"], {})[ev["case"]] = (ev["status"], ev["fixture_digest"])
 
     missing: list[str] = []
     unexpected: list[str] = []
@@ -2357,7 +2481,16 @@ def main() -> int:
         for case_id in sorted(set(c.keys()) - expected):
             unexpected.append(f"{att}:{case_id}")
 
-    if not expected or missing or unexpected:
+    nondeterministic: list[str] = []
+    a1_map = digests_by_attempt.get("attempt-1", {})
+    a2_map = digests_by_attempt.get("attempt-2", {})
+    for case_id in sorted(expected):
+        s1, d1 = a1_map.get(case_id, ("", ""))
+        s2, d2 = a2_map.get(case_id, ("", ""))
+        if s1 == "passed" and s2 == "passed" and d1 != d2:
+            nondeterministic.append(case_id)
+
+    if not expected or missing or unexpected or nondeterministic:
         failed = True
 
     summary = {

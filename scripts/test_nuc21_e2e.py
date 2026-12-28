@@ -24,8 +24,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 import uuid
-from typing import Callable
+from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parent.parent
 CRATE_DIR = ROOT / "crates" / "nucleus" / "fos-nucleus-collections"
@@ -49,14 +50,64 @@ CLI_CASES: tuple[tuple[str, list[str], int], ...] = (
 )
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key}")
+        out[key] = value
+    return out
+
+
+def parse_json_object(raw: str) -> dict[str, object] | None:
+    try:
+        parsed = json.loads(
+            raw,
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (json.JSONDecodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _decode_partial(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _json_scalar_kind(value: object) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, str):
+        return "str"
+    return "other"
+
+
 def current_git_head() -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
     return proc.stdout.strip() if proc.returncode == 0 else "unknown"
 
 
@@ -83,8 +134,12 @@ def make_scratch_dir() -> Path:
     return path
 
 
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
 def strip_comments_and_strings(text: str) -> str:
-    """Strip Rust // line comments, /* */ block comments (nested), and string literals."""
+    """Strip Rust // line comments, /* */ block comments (nested), raw/byte/C string literals, and char literals."""
     out: list[str] = []
     i = 0
     n = len(text)
@@ -107,9 +162,13 @@ def strip_comments_and_strings(text: str) -> str:
             continue
         if in_str:
             if ch == "\\" and i + 1 < n:
+                if text[i + 1] == "\n":
+                    out.append("\n")
                 i += 2
                 continue
-            if ch == '"':
+            if ch == "\n":
+                out.append("\n")
+            elif ch == '"':
                 in_str = False
             i += 1
             continue
@@ -121,12 +180,63 @@ def strip_comments_and_strings(text: str) -> str:
             block_depth = 1
             i += 2
             continue
-        if ch == "'" and i + 2 < n and (text[i + 2] == "'" or (text[i + 1] == "\\" and i + 3 < n and text[i + 3] == "'")):
-            i += 4 if text[i + 1] == "\\" else 3
+        prev_is_ident = i > 0 and _is_ident_char(text[i - 1])
+        # Raw string literals: r"...", r#"..."#, br#"..."#, cr#"..."#
+        if not prev_is_ident:
+            raw_prefix = 0
+            if ch == "r":
+                raw_prefix = 1
+            elif ch in ("b", "c") and nxt == "r":
+                raw_prefix = 2
+            if raw_prefix > 0:
+                j = i + raw_prefix
+                hashes = 0
+                while j < n and text[j] == "#":
+                    hashes += 1
+                    j += 1
+                if j < n and text[j] == '"':
+                    j += 1
+                    out.append(" ")
+                    closing = '"' + ("#" * hashes)
+                    while j < n:
+                        if text.startswith(closing, j):
+                            j += len(closing)
+                            break
+                        if text[j] == "\n":
+                            out.append("\n")
+                        j += 1
+                    i = j
+                    continue
+        # Byte/C normal string prefixes: b"...", c"..."
+        if not prev_is_ident and ch in ("b", "c") and nxt == '"':
+            in_str = True
+            out.append(" ")
+            i += 2
             continue
+        # Byte char literal b'...' or char literal '...' (without matching lifetimes like 'a)
+        char_start = -1
+        if not prev_is_ident and ch == "b" and nxt == "'":
+            char_start = i + 1
+        elif ch == "'":
+            char_start = i
+        if char_start >= 0 and char_start + 1 < n:
+            if text[char_start + 1] == "\\":
+                j = char_start + 2
+                if j < n and text[j] != "\n":
+                    j += 1
+                    while j < n and text[j] not in ("'", "\n") and (j - char_start) <= 12:
+                        j += 1
+                    if j < n and text[j] == "'":
+                        out.append(" ")
+                        i = j + 1
+                        continue
+            elif text[char_start + 1] not in ("'", "\n") and char_start + 2 < n and text[char_start + 2] == "'":
+                out.append(" ")
+                i = char_start + 3
+                continue
         if ch == '"':
             in_str = True
-            out.append('"')
+            out.append(" ")
             i += 1
             continue
         out.append(ch)
@@ -229,7 +339,15 @@ def first_difference(expected: object, observed: object, path: str = "") -> str 
             if found:
                 return found
         return None
-    if expected == observed and type(expected) is type(observed):
+    if isinstance(expected, list) and isinstance(observed, list):
+        if len(expected) != len(observed):
+            return f"{path or '.'}: expected len {len(expected)}, observed len {len(observed)}"
+        for idx, (exp_item, obs_item) in enumerate(zip(expected, observed)):
+            found = first_difference(exp_item, obs_item, f"{path}[{idx}]")
+            if found:
+                return found
+        return None
+    if _json_scalar_kind(expected) == _json_scalar_kind(observed) and expected == observed:
         return None
     return f"{path or '.'}: expected {expected!r}, observed {observed!r}"
 
@@ -297,17 +415,107 @@ def run_miri_seed(seed: int, target_dir: Path) -> tuple[bool, int | None, str]:
         )
     except subprocess.TimeoutExpired:
         return False, None, f"did not finish within {MIRI_TIMEOUT_S}s"
+    except OSError as exc:
+        return False, None, f"oserror: {exc}"
     combined = proc.stdout + "\n" + proc.stderr
     ok = proc.returncode == 0 and f"{NUC21_TESTS} passed; 0 failed" in combined
     return ok, proc.returncode, combined[-400:]
 
 
+class Nuc21UnitTests(unittest.TestCase):
+    def test_real_lib_rs_passes_infallible_alloc_lint(self) -> None:
+        ok, violations = check_infallible_alloc_lint(LIB_RS)
+        self.assertTrue(ok, f"unexpected lint violations: {violations}")
+        self.assertEqual(violations, [])
+
+    def test_planted_raw_string_and_char_escape_bypasses_are_caught(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nuc21-unit-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+            for name, snippet, expected_tag in (
+                ("raw_unsafe.rs", '#![no_std]\n#![forbid(unsafe_code)]\nconst S: &str = r#""#;\nunsafe fn bad() {}\n', "unsafe_keyword"),
+                ("byte_raw_vec.rs", '#![no_std]\n#![forbid(unsafe_code)]\nconst B: &[u8] = br##""##;\nfn f() { let _ = vec![1]; }\n', "vec_macro"),
+                ("hex_quote_char.rs", "#![no_std]\n#![forbid(unsafe_code)]\nconst Q: char = '\\x22';\nfn f() { let _ = Box::new(1); }\n", "box_new"),
+                ("unicode_quote_char.rs", "#![no_std]\n#![forbid(unsafe_code)]\nconst Q: char = '\\u{0022}';\nfn f() { let _ = Vec::with_capacity(4); }\n", "vec_with_capacity"),
+            ):
+                p = Path(td) / name
+                p.write_text(snippet, encoding="utf-8")
+                ok, violations = check_infallible_alloc_lint(p)
+                self.assertFalse(ok, f"{name} bypassed lint!")
+                self.assertTrue(any(expected_tag in v for v in violations), f"{name}: {violations}")
+
+            clean = Path(td) / "clean.rs"
+            clean.write_text(
+                '//! unsafe vec! Box::new(1)\n'
+                '#![no_std]\n'
+                '#![forbid(unsafe_code)]\n'
+                '/* /* nested unsafe vec! */ */\n'
+                'const DOC: &str = r#"unsafe vec![1] Box::new(1)"#;\n'
+                "fn life<'a>(x: &'a u8) -> &'a u8 { x }\n",
+                encoding="utf-8",
+            )
+            ok, violations = check_infallible_alloc_lint(clean)
+            self.assertTrue(ok, f"clean snippet tripped lint: {violations}")
+
+    def test_validate_cli_positive_and_planted_type_bypasses(self) -> None:
+        for case_id, _, _ in CLI_CASES:
+            payload = dict(expected_payload(case_id) or {})
+            if case_id == "fos-e6n-radix-concurrent-reclamation":
+                payload["concurrent_reads"] = 42
+            self.assertIsNone(validate_cli(case_id, payload), f"valid {case_id} failed")
+
+        bad_vec = dict(expected_payload("fos-c6l-fallible-vec-model") or {})
+        bad_vec["len"] = 129.0
+        self.assertIsNotNone(validate_cli("fos-c6l-fallible-vec-model", bad_vec))
+
+        bad_radix = dict(expected_payload("fos-e6n-radix-concurrent-reclamation") or {})
+        bad_radix["concurrent_reads"] = True
+        self.assertIsNotNone(validate_cli("fos-e6n-radix-concurrent-reclamation", bad_radix))
+
+        bad_radix2 = dict(expected_payload("fos-e6n-radix-concurrent-reclamation") or {})
+        bad_radix2["concurrent_reads"] = 10
+        bad_radix2["pending_reclaim"] = False
+        self.assertIsNotNone(validate_cli("fos-e6n-radix-concurrent-reclamation", bad_radix2))
+
+        self.assertIsNotNone(validate_cli("unknown-case", {}))
+
+    def test_json_duplicate_keys_nan_and_canary_redaction_in_events(self) -> None:
+        self.assertIsNone(parse_json_object('{"status":"passed","status":"failed"}'))
+        self.assertIsNone(parse_json_object('{"len": NaN}'))
+        self.assertIsNone(parse_json_object('{"len": Infinity}'))
+        self.assertIsNone(parse_json_object('["list"]'))
+
+        with tempfile.TemporaryDirectory(prefix="nuc21-canary-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+            fake_bin = Path(td) / "fake-collections"
+            fake_bin.write_text(
+                '#!/bin/sh\n'
+                'printf \'{"unit":"fos-c6l","status":"passed","leak":"%s"}\\n\' "$FOS_NUC21_CANARY"\n',
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+            events_file = Path(td) / "events.jsonl"
+            rc = main(["--bin", str(fake_bin), "--events", str(events_file)])
+            self.assertEqual(rc, 1)
+            raw_events = events_file.read_text(encoding="utf-8")
+            self.assertNotIn("CANARY_NUC21_", raw_events)
+
+    def test_missing_bin_returns_exit_2(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nuc21-missing-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+            self.assertEqual(main(["--bin", str(Path(td) / "missing")]), 2)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="NUC.21 G0 integrated harness (fos-ee4).")
-    parser.add_argument("--bin", type=Path, required=True, help="Path to compiled fos-nucleus-collections binary")
+    parser.add_argument("--unit", action="store_true", help="Run focused unit controls and exit")
+    parser.add_argument("--bin", type=Path, help="Path to compiled fos-nucleus-collections binary")
     parser.add_argument("--lane", choices=("cli-controls", "miri"), default="cli-controls")
     parser.add_argument("--events", type=Path, default=None)
     args = parser.parse_args(argv)
+
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Nuc21UnitTests)
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if result.wasSuccessful() else 1
+    if args.bin is None:
+        parser.error("the following arguments are required: --bin")
 
     binary = args.bin.resolve()
     if not binary.is_file():
@@ -327,34 +535,44 @@ def main(argv: list[str] | None = None) -> int:
         env = os.environ.copy()
         env["FOS_NUC21_CANARY"] = canary
         t0 = time.monotonic()
-        proc = subprocess.run(
-            [str(binary), *cli_args],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-            timeout=30,
-        )
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = (canary in proc.stdout) or (canary in proc.stderr)
-        payload: dict[str, object] | None = None
+        returncode: int | None = None
+        stdout_text = ""
+        stderr_text = ""
+        exec_error: str | None = None
         try:
-            parsed = json.loads(proc.stdout)
-            if isinstance(parsed, dict):
-                payload = parsed
-        except json.JSONDecodeError:
-            payload = None
+            proc = subprocess.run(
+                [str(binary), *cli_args],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+                timeout=30,
+            )
+            returncode = proc.returncode
+            stdout_text = proc.stdout
+            stderr_text = proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            stdout_text = _decode_partial(exc.stdout)
+            stderr_text = _decode_partial(exc.stderr)
+            exec_error = f"timeout after {exc.timeout}s"
+        except OSError as exc:
+            exec_error = f"oserror: {exc}"
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        leaked = (canary in stdout_text) or (canary in stderr_text)
+        payload = None if (leaked or exec_error is not None) else parse_json_object(stdout_text)
 
         divergence: str | None = None
-        if proc.returncode != expected_exit:
-            divergence = f"exit expected {expected_exit}, observed {proc.returncode}"
-        elif payload is None:
-            divergence = f"non-JSON stdout: {proc.stdout[:200]!r}"
-        else:
-            divergence = validate_cli(case_id, payload)
         if leaked:
             divergence = "canary leaked"
+        elif exec_error is not None:
+            divergence = exec_error
+        elif returncode != expected_exit:
+            divergence = f"exit expected {expected_exit}, observed {returncode}"
+        elif payload is None:
+            divergence = f"non-JSON stdout: {stdout_text[:200]!r}"
+        else:
+            divergence = validate_cli(case_id, payload)
         if divergence is not None:
             failures.append(f"{case_id}: {divergence}")
         events.append(
@@ -364,7 +582,7 @@ def main(argv: list[str] | None = None) -> int:
                 "case": case_id,
                 "tree": tree,
                 "expected": {"exit": expected_exit, "payload": expected_payload(case_id)},
-                "observed": {"exit": proc.returncode, "payload": payload},
+                "observed": {"exit": returncode, "payload": None if leaked else payload},
                 "first_divergence": divergence,
                 "leaked_canary": leaked,
                 "elapsed_ms": elapsed_ms,
