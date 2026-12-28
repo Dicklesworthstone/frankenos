@@ -44,6 +44,7 @@ c_census_sha256 = "did-not-run-g0"
 open_ucrs = ["UCR-01", "UCR-02", "UCR-03", "UCR-04", "UCR-05", "UCR-19", "UCR-21", "UCR-23", "UCR-34"]
 aliases = []
 nested_crates = [{ crate = "franken_kernel", role = "Identifier vocabulary of Witness records", first_gate = "G0" }, { crate = "franken_evidence", role = "Evidence-ledger vocabulary", first_gate = "G0" }, { crate = "franken_decision", role = "C7 adaptive decision-contract crate", first_gate = "G0" }]
+advisory_exceptions = [{ id = "RUSTSEC-2026-0620", crate = "curve25519-dalek", bead = "fos-h114l", expires = "2027-01-28", reason = "Transitively pulled only via asupersync 0.7.0 -> nkeys 0.4.5 -> ed25519-dalek 2.2.0 (asupersync/src/messaging/nats.rs:32); cargo tree -i and rg confirm zero nats/nkeys/ed25519_dalek/curve25519 callers in ffsd, atlasd, frankenfs (3066f19), or frankensqlite (cc14415)" }]
 
 [[project]]
 id = "franken_kernel"

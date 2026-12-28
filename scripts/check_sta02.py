@@ -60,7 +60,7 @@ KNOWN_BUILD_SCRIPTS = frozenset({
     "generic-array 0.14.7", "getrandom 0.4.3", "io-uring 0.7.16", "libc 0.2.191", "memoffset 0.9.1", "nix 0.31.4",
     "nix 0.32.0", "num-traits 0.2.19", "objc2 0.6.5", "parking_lot_core 0.9.12", "portable-atomic 1.15.0",
     "proc-macro2 1.0.107", "quote 1.0.47", "rustix 1.1.6", "rustversion 1.0.23", "serde 1.0.229",
-    "serde_core 1.0.229", "serde_json 1.0.154", "signal-hook 0.4.6", "thiserror 2.0.21", "zerocopy 0.8.64",
+    "serde_core 1.0.229", "serde_json 1.0.157", "signal-hook 0.4.6", "thiserror 2.0.21", "zerocopy 0.8.64",
     "zmij 1.0.23",
 })
 
