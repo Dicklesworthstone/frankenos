@@ -35,11 +35,13 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import copy
 import fcntl
 import hashlib
 import hmac
 import io
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -269,13 +271,31 @@ def required_of_case(arch: str, case: str, run: str, tree: str) -> dict[str, Any
     return {"attempt": f"{order}-{control}", "expected": {"rc": rc, "code": code}, "observed": observed}
 
 
+def _json_kind(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, str):
+        return "str"
+    if isinstance(value, list):
+        return "list"
+    if isinstance(value, dict):
+        return "dict"
+    return value.__class__.__qualname__
+
+
 def same_json(left: Any, right: Any) -> bool:
     """Equal in type too, at every depth: 1 is not true."""
     if isinstance(left, dict) and isinstance(right, dict):
         return left.keys() == right.keys() and all(same_json(v, right[k]) for k, v in left.items())
     if isinstance(left, list) and isinstance(right, list):
         return len(left) == len(right) and all(map(same_json, left, right))
-    return type(left) is type(right) and left == right
+    return _json_kind(left) == _json_kind(right) and left == right
 
 
 def judge_passed_row(row: dict[str, Any], *, strict: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -401,7 +421,7 @@ def sha256_file(path: Path) -> str:
 def git_blob_sha1_file(path: Path) -> str:
     data = path.read_bytes()
     header = f"blob {len(data)}\0".encode("ascii")
-    return hashlib.sha1(header + data).hexdigest()
+    return hashlib.sha1(header + data).hexdigest()  # ubs:ignore — Git blob object format mandates SHA-1 for git ls-tree comparison
 
 
 def is_nonzero_hex40(value: Any) -> bool:
@@ -1414,7 +1434,7 @@ def kept_sources(scratch: Path, events: Path, producer: Path, fos_lab: Path) -> 
 
 
 def _sync_directory(path: Path) -> None:
-    handle = os.open(path, os.O_RDONLY)
+    handle = os.open(path, os.O_RDONLY)  # ubs:ignore — directory fd requires os.open(); closed unconditionally in finally
     try:
         os.fsync(handle)
     finally:
@@ -1721,10 +1741,12 @@ def run_fos_lab(fos_lab_bin: Path, args: list[str], timeout: float = 30.0) -> tu
         line = line.strip()
         if line.startswith("{") and line.endswith("}"):
             try:
-                payload = json.loads(line)
+                parsed = strict_json(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(parsed, dict):
+                payload = parsed
                 break
-            except json.JSONDecodeError:
-                pass
     return proc.returncode, payload
 
 
@@ -2539,6 +2561,9 @@ def main(argv: list[str] | None = None) -> int:
         res = runner.run(suite)
         return 0 if res.wasSuccessful() else 1
 
+    if not (math.isfinite(args.timeout) and args.timeout > 0):
+        parser.error("--timeout must be a positive finite number")
+
     if args.reconcile is not None:
         if args.receipt is not None and not is_nonzero_hex64(args.receipt):
             parser.error("--receipt takes 64 lowercase hex digits")
@@ -2756,10 +2781,10 @@ def main(argv: list[str] | None = None) -> int:
         old_data: dict[str, Any] = {}
         if old_proc.stdout.strip():
             try:
-                parsed_old = json.loads(old_proc.stdout)
+                parsed_old = strict_json(old_proc.stdout)
                 if isinstance(parsed_old, dict):
                     old_data = parsed_old
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 old_data = {}
         old_ok = (
             old_proc.returncode == 0
@@ -2986,9 +3011,13 @@ def swapped(name: str, value: Any) -> Any:
         globals()[name] = before
 
 
+def _unit_tmpdir() -> tempfile.TemporaryDirectory[str]:
+    return tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None)
+
+
 class Lab05BindingAndRetentionTests(unittest.TestCase):
     def test_rewriting_artifact_and_receipt_never_supplies_an_observation(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with _unit_tmpdir() as td:
             tmp = Path(td)
             real, paths = _make_valid_producer_fixture(tmp)
             observed = {r["role"]: r for r in real["records"]}
@@ -2998,7 +3027,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             for role, original in paths.items():
                 foreign = tmp / ("other-" + role)
                 foreign.write_bytes(b"second tree " + original.read_bytes())
-                edited = json.loads(json.dumps(real))
+                edited = copy.deepcopy(real)
                 row = next(r for r in edited["records"] if r["role"] == role)
                 row["executable_sha256"] = sha256_file(foreign)
                 if "git_blob_sha1" in row:
@@ -3025,7 +3054,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
                         )
 
     def test_producer_binding_accepts_valid_independent_records_and_refuses_swaps(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with _unit_tmpdir() as td:
             tmp = Path(td)
             manifest, role_paths = _make_valid_producer_fixture(tmp, tree="1" * 40)
             observed = {r["role"]: dict(r) for r in manifest["records"]}
@@ -3061,7 +3090,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             )
 
     def test_producer_binding_refuses_external_tag_rehashed_manifest_reused_id_and_wrong_features(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with _unit_tmpdir() as td:
             tmp = Path(td)
             # 1. external_tag and rehashed_manifest cannot supply independent binding
             for bad_kind in ("external_tag", "rehashed_manifest", "self_reported"):
@@ -3123,7 +3152,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
         self.assertNotIn('status="passed"', cleaned)
 
     def test_missing_orig_manifest_retains_first_failure_without_crash_and_accounts_dependents(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with _unit_tmpdir() as td:
             tmp = Path(td)
             events_path = tmp / "events.jsonl"
             first_err_path = tmp / "first_recording_error.json"
@@ -3247,7 +3276,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             self.assertEqual(rec["first_recording_error"]["metadata_seq"], 1)
 
     def test_reconcile_detects_truncated_tail_and_verifies_metadata_seq_independent_of_wall_clock(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with _unit_tmpdir() as td:
             tmp = Path(td)
             events_path = tmp / "events.jsonl"
             row1 = {
@@ -3318,7 +3347,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
     def test_reconcile_31_row_matrix_prefixes_byte_cuts_foreign_run_tree_and_duplicates(self) -> None:
         """Exhaustive fos-dem2b AC #5 & fos-l86dy AC #6 reader controls on the exact 1+15+15=31 matrix."""
         self.assertEqual(len(EXPECTED_DRILL_CASES), 31)
-        with tempfile.TemporaryDirectory() as td:
+        with _unit_tmpdir() as td:
             tmp = Path(td)
             run_id = "lab05-qemu-matrix31"
             tree = "7" * 40
@@ -3372,7 +3401,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0, check=False,
             )
             self.assertEqual(proc_full.returncode, 2, proc_full.stderr)
-            sub_full = json.loads(proc_full.stdout)
+            sub_full = strict_json(proc_full.stdout)
             self.assertFalse(sub_full["promotion_eligible"])
             self.assertEqual(sub_full["complete_count"], 31)
 
@@ -3428,7 +3457,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
                     ],
                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0, check=False,
                 )
-                sub_p = json.loads(proc_p.stdout)
+                sub_p = strict_json(proc_p.stdout)
                 self.assertEqual(proc_p.returncode, 2)
                 self.assertFalse(sub_p["promotion_eligible"])
                 self.assertEqual(sub_p["complete_count"], row_idx)
@@ -3508,7 +3537,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             self.assertEqual(rerr["first_recording_error"]["metadata_seq"], 2)
 
     def test_record_qemu_tcg_capture_preserves_unfinalized_header_and_partial_serial_without_manifest(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with _unit_tmpdir() as td:
             tmp = Path(td)
             # A worker's scratch path may already exceed the byte capacity of sun_path.
             scratch = tmp / ("é" * 60)
@@ -3601,7 +3630,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             self.assertEqual(ff["diagnostic_classification"], "unfinalized_rr_log_header_qemu_terminated_before_replay_finish")
 
     def test_record_qemu_tcg_capture_preserves_aarch64_checkpoint_restore_sigabrt_distinctly(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with _unit_tmpdir() as td:
             tmp = Path(td)
             efi = tmp / "fault_arm.efi"
             fw = tmp / "edk2_arm.fd"
@@ -3699,7 +3728,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             self.assertNotIn("/Users/private", str(ff["scrubbed_context"]))
 
     def test_persisted_before_next_arch_and_main_refuses_missing_or_mismatched_producer(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with _unit_tmpdir() as td:
             tmp = Path(td)
             manifest, role_paths = _make_valid_producer_fixture(tmp / "m", tree="9" * 40)
             # Replace script roles in manifest with actual repo scripts so CLI admission exercises real files.
@@ -3734,7 +3763,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
                  mock.patch("sys.stdout", new_callable=lambda: __import__("io").StringIO()) as buf_missing:
                 rc_miss = main([*base_argv, "--events", str(ev_missing)])
             self.assertEqual(rc_miss, 1)
-            out_miss = json.loads(buf_missing.getvalue())
+            out_miss = strict_json(buf_missing.getvalue())
             self.assertEqual(out_miss["error_code"], "PRODUCER_MANIFEST_MISSING")
             self.assertEqual(out_miss["exact_tree_admission"], "refused")
             self.assertFalse(out_miss["promotion_eligible"])
@@ -3815,7 +3844,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
                     for r in seen_events_when_arm_started),
                 "x86_64 failure was not flushed to events.jsonl before aarch64 started!",
             )
-            out_int = json.loads(buf_int.getvalue())
+            out_int = strict_json(buf_int.getvalue())
             self.assertEqual(out_int["status"], "failed")
             self.assertEqual(out_int["first_recording_error"]["error_code"], "UnfinalizedReplayLogHeader")
             self.assertFalse(out_int["promotion_eligible"])
@@ -3828,7 +3857,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
     def test_fos_l86dy_emulator_fault_modes_role_swaps_and_checkpoint_branch_separation(self) -> None:
         """Exercise `fos-l86dy` AC #1, #2, #4, #5: emulator faults, role swaps, standalone inspection,
         same-tree checkpoint swap across branches, and immutable original digest rechecks."""
-        with tempfile.TemporaryDirectory() as td:
+        with _unit_tmpdir() as td:
             tmp = Path(td)
             manifest, role_paths = _make_valid_producer_fixture(tmp / "m", tree="5" * 40)
 
@@ -3864,7 +3893,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
                 ])
             self.assertEqual(rc_unavail, 2)
             self.assertEqual(list(scratch_base.iterdir()), [])
-            out_unavail = json.loads(buf_unavail.getvalue())
+            out_unavail = strict_json(buf_unavail.getvalue())
             self.assertEqual(out_unavail["status"], "did-not-run")
             self.assertFalse(out_unavail["promotion_eligible"])
 
@@ -4008,7 +4037,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             self.assertEqual(rc_diag, 0)
             # Passing run with external --events MUST leave zero lab05-qemu-* dirs in BIG_SCRATCH (fos-twvy0)!
             self.assertEqual(list(scratch_base.iterdir()), [])
-            out_diag = json.loads(buf_diag.getvalue())
+            out_diag = strict_json(buf_diag.getvalue())
             self.assertEqual(out_diag["exact_tree_admission"], "unverified_standalone_diagnostic")
             self.assertFalse(out_diag["promotion_eligible"])
             self.assertFalse(out_diag["qualifies_hardware_or_unmodeled_smp"])
@@ -4035,7 +4064,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             self.assertEqual((rec_own["status"], rec_own["promotion_eligible"]), ("passed", False), rec_own["unproven_rows"])
 
     def test_fos_twvy0_scratch_cleanup_prunes_heavy_artifacts_on_pass_and_keeps_failures(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with _unit_tmpdir() as td:
             tmp = Path(td)
             # 1. Passing run with default in-scratch events.jsonl prunes heavy target/arch dirs, keeping only events.jsonl.
             s_pass = tmp / "lab05-qemu-pass"
@@ -4223,7 +4252,7 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.held = tempfile.TemporaryDirectory()
+        cls.held = _unit_tmpdir()
         cls.addClassCleanup(cls.held.cleanup)
         cls.drill = _stand_in_run(Path(cls.held.name))
         cls.rows = cls.drill["rows"]
@@ -4234,7 +4263,7 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
         return reconcile_events_bytes(raw, expected_run=self.drill["run"], expected_tree=self.drill["tree"], **options)
 
     def changed(self, index: int, edit: Any) -> list[dict[str, Any]]:
-        rows = json.loads(json.dumps(self.rows))
+        rows = copy.deepcopy(self.rows)
         edit(rows[index])
         return rows
 
@@ -4267,6 +4296,14 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
         self.assertEqual(said["evidence_binding"], "refused")
 
     def test_the_drill_and_the_reader_agree_and_a_file_of_rows_is_never_eligible(self) -> None:
+        self.assertFalse(same_json(1, True))
+        self.assertFalse(same_json(0, False))
+        self.assertFalse(same_json(1, 1.0))
+        self.assertTrue(same_json(True, True))
+        for bad_timeout in ("0", "-1", "nan", "inf"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                main(["--timeout", bad_timeout])
+            self.assertEqual(cm.exception.code, 2)
         said = self.judge(self.rows)
         self.assertEqual((said["status"], said["contradicted_rows"], said["unproven_rows"]), ("passed", [], []))
         self.assertEqual(len(said["passed_cases"]), 31)
@@ -4373,7 +4410,7 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
 
     def test_swapped_captures_and_decoys_are_noticed_in_the_rows(self) -> None:
         def swap(one: int, other: int, *names: str) -> list[dict[str, Any]]:
-            rows = json.loads(json.dumps(self.rows))
+            rows = copy.deepcopy(self.rows)
             for name in names:
                 rows[one][name], rows[other][name] = rows[other][name], rows[one][name]
             return rows
@@ -4467,7 +4504,7 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
                     local_wrapper_id=attempt, command_started=started, evidence_conflict=False))
             return json.dumps(body).encode()
 
-        held = tempfile.TemporaryDirectory()
+        held = _unit_tmpdir()
         self.addCleanup(held.cleanup)
         folder = Path(held.name)
         # What rch exits with at each try, whether its last refusal is certain, and the tries that are made.
@@ -4564,7 +4601,7 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
     def test_a_set_that_was_wrong_when_it_was_kept_is_refused(self) -> None:
         """Index and receipt fit here, so only what the files say about each other can tell."""
         def rewrite(files: Path, name: str, edit: Any) -> None:
-            value = json.loads((files / name).read_text(encoding="utf-8"))
+            value = strict_json((files / name).read_text(encoding="utf-8"))
             edit(value)
             (files / name).write_text(json.dumps(value), encoding="utf-8")
 
@@ -4603,7 +4640,7 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
 
         kept, receipt = self.keep()
         both(kept)
-        index = json.loads((kept / "index.json").read_text(encoding="utf-8"))
+        index = strict_json((kept / "index.json").read_text(encoding="utf-8"))
         for name in index["files"]:
             index["files"][name] = {"bytes": (kept / name).stat().st_size, "sha256": sha256_file(kept / name)}
         (kept / "index.json").write_text(json.dumps(index), encoding="utf-8")
@@ -4703,10 +4740,10 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
                           contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO())]:
                 patched.enter_context(patch)
             rc = main(["--build-export", "b" * 40, tree, "commit"])
-        return rc, json.loads(out.getvalue()), base
+        return rc, strict_json(out.getvalue()), base
 
     def test_the_driver_keeps_what_it_passed_and_clears_the_rest(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with _unit_tmpdir() as td:
             rc, said, base = self.drive(Path(td))
             self.assertEqual((rc, said["status"], said["promotion_eligible"]), (0, "passed", True), said["kept_run"])
             self.assertEqual(said["kept_run"]["evidence_binding"], "verified")
@@ -4720,12 +4757,12 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
                 [sys.executable, "-IB", str(ROOT / "scripts" / "lab05_qemu_replay.py"), "--reconcile",
                  said["events_jsonl"], "--expected-run", said["run"], "--expected-tree", said["tree"]],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60.0, check=False)
-            listed = json.loads(proc.stdout)
+            listed = strict_json(proc.stdout)
             self.assertEqual((proc.returncode, listed["status"], listed["promotion_eligible"]), (2, "did-not-run", False))
             self.assertEqual((len(listed["passed_cases"]), listed["evidence_binding"]), (31, "none"))
 
     def test_a_run_that_cannot_be_kept_is_not_eligible_and_stays(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with _unit_tmpdir() as td:
             rc, said, base = self.drive(Path(td), swapped("KEPT_BYTES", 10))
             self.assertEqual((rc, said["status"], said["promotion_eligible"]), (2, "did-not-run", False))
             self.assertEqual(said["kept_run"]["problems"][0]["code"], "NOT_KEPT")

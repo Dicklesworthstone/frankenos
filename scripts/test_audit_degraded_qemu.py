@@ -26,12 +26,19 @@ Strict Doctrine C5 three-state verdict contract:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
+import math
+import os
 from pathlib import Path
 import secrets
 import shutil
 import sys
+import tempfile
+import unittest
+from unittest import mock
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -123,7 +130,15 @@ def verify_arch(
             "cases": [],
         }
 
-    efi_bytes = efi_path.read_bytes()
+    try:
+        efi_bytes = efi_path.read_bytes()
+    except OSError as err:
+        return "did-not-run", {
+            "arch": arch,
+            "status": "did-not-run",
+            "missing_prerequisites": [f"{efi_path}: {err}"],
+            "cases": [],
+        }
     efi_sha = hashlib.sha256(efi_bytes).hexdigest()
     stack = check_stack_depth(arch, efi_bytes)
     if stack["problem"] is not None:
@@ -135,10 +150,20 @@ def verify_arch(
             "cases": [],
         }
 
-    info, _, _ = frm01.staging_inputs(arch)
-    wire = frm01.encode_boot_info(info)
-    frm01.decode_and_validate_boot_info(wire)
-    probe = probe_inputs(arch, wire, "clean")
+    try:
+        info, _, _ = frm01.staging_inputs(arch)
+        wire = frm01.encode_boot_info(info)
+        frm01.decode_and_validate_boot_info(wire)
+        probe = probe_inputs(arch, wire, "clean")
+    except (OSError, ValueError) as err:
+        return "failed", {
+            "arch": arch,
+            "status": "failed",
+            "efi_sha256": efi_sha,
+            **stack,
+            "problem": f"staging probe inputs failed: {err}",
+            "cases": [],
+        }
 
     cases_spec = (
         ("default-clean", f"nuc12-def-{run_id}", "", "default"),
@@ -257,7 +282,103 @@ def verify_arch(
     }
 
 
-def main() -> int:
+class AuditDegradedUnitTests(unittest.TestCase):
+    def test_check_stack_depth_fails_closed_on_invalid_efi(self) -> None:
+        for arch in ("x86_64", "aarch64"):
+            res = check_stack_depth(arch, b"not-a-pe-binary")
+            self.assertIsNone(res["stack_depth"])
+            self.assertIsNotNone(res["problem"])
+
+    def test_missing_prerequisites_returns_did_not_run(self) -> None:
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
+            missing_efi = Path(td) / "missing.efi"
+            status, rep = verify_arch("x86_64", missing_efi, 5.0, Path(td), "u01")
+            self.assertEqual(status, "did-not-run")
+            self.assertEqual(rep["status"], "did-not-run")
+            self.assertTrue(rep["missing_prerequisites"])
+
+    def test_invalid_timeout_fails_closed(self) -> None:
+        for bad in ("0", "-5", "nan", "inf"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                main(["--timeout", bad])
+            self.assertEqual(cm.exception.code, 2)
+
+    def test_verify_arch_positive_and_negative_controls(self) -> None:
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
+            tmp = Path(td)
+            efi = tmp / "fos-boot.efi"
+            efi.write_bytes(b"MZ-unit-stub")
+            previous = list(lab06.REQUIRED_STAGES[:-1])
+
+            def _make_fake_qemu(drop_enforce_marker: str | None = None, ignore_ok: bool = False, default_leaks: bool = False):
+                def _fake_run(arch, *run_args, timeout_s=25.0):
+                    del timeout_s
+                    attempt = run_args[6]
+                    if "-def-" in attempt:
+                        extra = " audit_degraded=1" if default_leaks else ""
+                        lines = [f"FOS_BOOT:{st} arch={arch} attempt={attempt}{extra} ok" for st in lab06.REQUIRED_STAGES]
+                        return {
+                            "unreached": False,
+                            "returncode": 0,
+                            "elapsed_ms": 1,
+                            "marker_lines": lines,
+                            "judged": {"verdict": "passed", "error_code": None, "stages_passed": list(lab06.REQUIRED_STAGES)},
+                            "argv": ["qemu-stub"],
+                        }
+                    if "-enf-" in attempt:
+                        toks = [t for t in REQUIRED_ENFORCE_TOKENS if t != drop_enforce_marker]
+                        lines = [f"FOS_BOOT:{st} arch={arch} attempt={attempt} ok" for st in previous]
+                        lines.append(f"FOS_BOOT:ready arch={arch} attempt={attempt} {' '.join(toks)} ok")
+                        return {
+                            "unreached": False,
+                            "returncode": 0,
+                            "elapsed_ms": 1,
+                            "marker_lines": lines,
+                            "judged": {"verdict": "passed", "error_code": None, "stages_passed": list(lab06.REQUIRED_STAGES)},
+                            "argv": ["qemu-stub"],
+                        }
+                    if ignore_ok:
+                        lines = [f"FOS_BOOT:{st} arch={arch} attempt={attempt} ok" for st in lab06.REQUIRED_STAGES]
+                        return {
+                            "unreached": False,
+                            "returncode": 0,
+                            "elapsed_ms": 1,
+                            "marker_lines": lines,
+                            "judged": {"verdict": "passed", "error_code": None, "stages_passed": list(lab06.REQUIRED_STAGES)},
+                            "argv": ["qemu-stub"],
+                        }
+                    lines = [f"FOS_BOOT:{st} arch={arch} attempt={attempt} ok" for st in previous]
+                    lines.append(f"FOS_BOOT:ready arch={arch} attempt={attempt} reason=audit_degraded_ignored fail")
+                    return {
+                        "unreached": False,
+                        "returncode": 0,
+                        "elapsed_ms": 1,
+                        "marker_lines": lines,
+                        "judged": {"verdict": "failed", "error_code": "BootStageFailed", "stages_passed": previous},
+                        "argv": ["qemu-stub"],
+                    }
+                return _fake_run
+
+            good_stack = {"stack_depth": 4096, "stack_budget": frame_evidence.STACK_BUDGET, "stack_chain": [], "problem": None}
+            with mock.patch.object(shutil, "which", return_value="/usr/bin/qemu-system-x86_64"), \
+                 mock.patch.object(lab06, "find_edk2_firmware", return_value="/fake/edk2.fd"), \
+                 mock.patch.object(sys.modules[__name__], "check_stack_depth", return_value=good_stack), \
+                 mock.patch.object(sys.modules[__name__], "build_fat16_esp_image", side_effect=lambda p, *a, **kw: p):
+                with mock.patch.object(sys.modules[__name__], "run_qemu_case", side_effect=_make_fake_qemu()):
+                    st, rep = verify_arch("x86_64", efi, 5.0, tmp, "ok1")
+                    self.assertEqual(st, "passed", rep)
+                with mock.patch.object(sys.modules[__name__], "run_qemu_case", side_effect=_make_fake_qemu(drop_enforce_marker="r3_refused=1")):
+                    st, _ = verify_arch("x86_64", efi, 5.0, tmp, "bad1")
+                    self.assertEqual(st, "failed")
+                with mock.patch.object(sys.modules[__name__], "run_qemu_case", side_effect=_make_fake_qemu(ignore_ok=True)):
+                    st, _ = verify_arch("x86_64", efi, 5.0, tmp, "bad2")
+                    self.assertEqual(st, "failed")
+                with mock.patch.object(sys.modules[__name__], "run_qemu_case", side_effect=_make_fake_qemu(default_leaks=True)):
+                    st, _ = verify_arch("x86_64", efi, 5.0, tmp, "bad3")
+                    self.assertEqual(st, "failed")
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="NUC.12 (fos-edx4x) live dual-arch QEMU audit-degraded verifier."
     )
@@ -265,7 +386,16 @@ def main() -> int:
     parser.add_argument("--arm-efi", type=Path, default=DEFAULT_ARM_EFI)
     parser.add_argument("--arch", choices=("both", "x86_64", "aarch64"), default="both")
     parser.add_argument("--timeout", type=float, default=25.0)
-    args = parser.parse_args()
+    parser.add_argument("--unit", action="store_true", help="Run self-contained unit tests")
+    args = parser.parse_args(argv)
+
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(AuditDegradedUnitTests)
+        res = unittest.TextTestRunner(verbosity=1).run(suite)
+        return 0 if res.wasSuccessful() else 1
+
+    if not (math.isfinite(args.timeout) and args.timeout > 0):
+        parser.error("--timeout must be a positive finite number")
 
     arches = ("x86_64", "aarch64") if args.arch == "both" else (args.arch,)
     run_id = uuid.uuid4().hex[:8]
@@ -286,6 +416,7 @@ def main() -> int:
         overall, rc = "did-not-run", 2
     else:
         overall, rc = "passed", 0
+        shutil.rmtree(scratch, ignore_errors=True)
 
     print(
         json.dumps(
@@ -294,7 +425,7 @@ def main() -> int:
                 "evidence_class": "Native",
                 "run": f"nuc12-audit-{run_id}",
                 "status": overall,
-                "scratch": str(scratch),
+                "scratch": str(scratch) if scratch.exists() else None,
                 "architectures": arch_reports,
             },
             indent=2,

@@ -75,6 +75,12 @@ def fnv1a64(data: bytes) -> int:
     return h
 
 
+def _parse_ascii_uint(raw: str | None) -> int:
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit():
+        return int(raw)
+    return 0
+
+
 def verify_nvme_probe_line(
     line: str,
     attempt: str,
@@ -94,9 +100,9 @@ def verify_nvme_probe_line(
     if expect_nonzero_bus:
         parts = at.split(":")
         bus_ok = len(parts) >= 3 and parts[1] != "00"
-    ns = int(kv["ns"]) if kv.get("ns", "").isdigit() else 0
-    sectors = int(kv["sectors"]) if kv.get("sectors", "").isdigit() else 0
-    lba_bytes = int(kv["lba_bytes"]) if kv.get("lba_bytes", "").isdigit() else 0
+    ns = _parse_ascii_uint(kv.get("ns"))
+    sectors = _parse_ascii_uint(kv.get("sectors"))
+    lba_bytes = _parse_ascii_uint(kv.get("lba_bytes"))
     ok = (
         kv.get("arch") == arch
         and kv.get("attempt") == attempt
@@ -391,9 +397,9 @@ def parse_oq60_lines(lines: list[str]) -> dict[str, object]:
 
     gop_valid = (gop.get("present") == "1" and gop.get("valid") == "1") if gop else False
     mem_present = mem.get("present") == "1"
-    usable_descs = int(mem.get("usable", "0")) if mem.get("usable", "").isdigit() else 0
-    conv_descs = int(mem.get("conv", "0")) if mem.get("conv", "").isdigit() else 0
-    low_pages = int(mem.get("low_pages", "0")) if mem.get("low_pages", "").isdigit() else 0
+    usable_descs = _parse_ascii_uint(mem.get("usable"))
+    conv_descs = _parse_ascii_uint(mem.get("conv"))
+    low_pages = _parse_ascii_uint(mem.get("low_pages"))
     mem_usable = mem_present and usable_descs > 0 and low_pages >= 256
     if mem and not mem_usable:
         attr_str = mem.get("conv_attr", "0x0")
@@ -406,7 +412,7 @@ def parse_oq60_lines(lines: list[str]) -> dict[str, object]:
     if mem and not text_below_3g:
         blockers.append(f"efi_text_above_3g({probe.get('text', 'unknown')})")
 
-    ecam_count = int(probe.get("ecam", "0")) if probe.get("ecam", "").isdigit() else 0
+    ecam_count = _parse_ascii_uint(probe.get("ecam"))
     ready_for_phase2 = bool(probe and cpu_ok and mem_usable and text_below_3g and not blockers)
 
     return {
@@ -490,6 +496,8 @@ def parse_ppm_p6(data: bytes) -> tuple[int, int, bytes]:
     if idx >= n or data[idx] not in b" \t\r\n":
         raise ValueError("missing whitespace after PPM maxval")
     idx += 1
+    if not all(t.isascii() and t.isdigit() for t in tokens):
+        raise ValueError("malformed PPM header token")
     width, height, maxval = (int(t) for t in tokens)
     if maxval != 255 or width <= 0 or height <= 0:
         raise ValueError(f"unsupported PPM geometry {width}x{height} maxval={maxval}")
@@ -780,7 +788,11 @@ def cmd_plan_stage(args: argparse.Namespace) -> int:
         return 2
     efi_bytes = efi_path.read_bytes()
     efi_sha = hashlib.sha256(efi_bytes).hexdigest()
-    depth, chain = frame_evidence.stack_depth_x86(efi_bytes)
+    try:
+        depth, chain = frame_evidence.stack_depth_x86(efi_bytes)
+    except ValueError as err:
+        print(f"error: static stack depth not bounded: {err}", file=sys.stderr)
+        return 1
     if depth > frame_evidence.STACK_BUDGET:
         print(
             f"error: static stack depth {depth} exceeds EDK2 budget {frame_evidence.STACK_BUDGET}",
@@ -898,7 +910,19 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
         )
         return 2
     efi_bytes = efi_path.read_bytes()
-    depth, _ = frame_evidence.stack_depth_x86(efi_bytes)
+    try:
+        depth, _ = frame_evidence.stack_depth_x86(efi_bytes)
+    except ValueError as err:
+        print(
+            json.dumps(
+                {
+                    "status": "failed",
+                    "reason": f"static stack depth not bounded: {err}",
+                },
+                indent=2,
+            )
+        )
+        return 1
     if depth > frame_evidence.STACK_BUDGET:
         print(
             json.dumps(
@@ -920,7 +944,10 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
             return 2
 
     attempt, cfg_bytes = make_boot_cfg(args.mode, args.attempt or f"qemu-gop-{args.mode}")
-    with tempfile.TemporaryDirectory(prefix="fos-gop-", dir="/tmp") as td:
+    with (
+        tempfile.TemporaryDirectory(prefix="fos-gop-", dir=os.getenv("BIG_SCRATCH") or None) as td,
+        tempfile.TemporaryDirectory(prefix="fos-mon-", dir="/tmp") as mon_td,
+    ):
         tdir = Path(td)
         img = frm02.build_fat16_esp_image(
             tdir / "esp.img",
@@ -931,7 +958,7 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
             data=True,
         )
         vars_args = frm02.firmware_vars("x86_64", fw_path, img, persist=args.mode == "oq60")
-        mon_sock = tdir / "mon.sock"
+        mon_sock = Path(mon_td) / "mon.sock"
         serial_log = tdir / "serial.log"
         # Always capture into a fresh, ASCII, whitespace-free scratch file inside tdir so
         # HMP screendump cannot be injected via --out-ppm and stale PPMs can never be graded.
@@ -1089,6 +1116,7 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
             probe_kv = parsed.get("probe") or {}
             ok = (
                 not timed_out
+                and proc.returncode == 0
                 and has_probe
                 and has_gop
                 and has_cpu
@@ -1212,7 +1240,14 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
             if out_ppm_dest is not None:
                 out_ppm_dest.parent.mkdir(parents=True, exist_ok=True)
                 out_ppm_dest.write_bytes(ppm_bytes)
-        ok = (not timed_out) and stages_ok and smp_ok and nvme_ok and bool(ppm_report.get("rendered_ok"))
+        ok = (
+            (not timed_out)
+            and proc.returncode == 0
+            and stages_ok
+            and smp_ok
+            and nvme_ok
+            and bool(ppm_report.get("rendered_ok"))
+        )
         print(
             json.dumps(
                 {
@@ -1258,7 +1293,19 @@ def cmd_qemu_arm64_nvme_verify(args: argparse.Namespace) -> int:
         )
         return 2
     efi_bytes = efi_path.read_bytes()
-    depth, _ = frame_evidence.stack_depth(efi_bytes)
+    try:
+        depth, _ = frame_evidence.stack_depth(efi_bytes)
+    except ValueError as err:
+        print(
+            json.dumps(
+                {
+                    "status": "failed",
+                    "reason": f"aarch64 static stack depth not bounded: {err}",
+                },
+                indent=2,
+            )
+        )
+        return 1
     if depth > frame_evidence.STACK_BUDGET:
         print(
             json.dumps(
@@ -1271,7 +1318,7 @@ def cmd_qemu_arm64_nvme_verify(args: argparse.Namespace) -> int:
         )
         return 1
     attempt, cfg_bytes = make_boot_cfg("full", args.attempt or "arm64-nvme-1")
-    with tempfile.TemporaryDirectory(prefix="fos-arm64-nvme-", dir="/tmp") as td:
+    with tempfile.TemporaryDirectory(prefix="fos-arm64-nvme-", dir=os.getenv("BIG_SCRATCH") or None) as td:
         tdir = Path(td)
         boot_img = frm02.build_fat16_esp_image(
             tdir / "boot.img",
@@ -1391,7 +1438,7 @@ def cmd_qemu_arm64_nvme_verify(args: argparse.Namespace) -> int:
         )
         sha_after = hashlib.sha256(nvme_img.read_bytes()).hexdigest()
         readonly_unchanged = sha_after == nvme_meta["sha256"]
-        ok = stages_ok and probe_ok and gpt_ok and fs_ok and readonly_unchanged
+        ok = res.returncode == 0 and stages_ok and probe_ok and gpt_ok and fs_ok and readonly_unchanged
         print(
             json.dumps(
                 {
@@ -1441,7 +1488,11 @@ def cmd_build_usb_image(args: argparse.Namespace) -> int:
         print(f"error: output image already exists (refusing overwrite): {out_path}", file=sys.stderr)
         return 2
     efi_bytes = efi_path.read_bytes()
-    depth, _ = frame_evidence.stack_depth_x86(efi_bytes)
+    try:
+        depth, _ = frame_evidence.stack_depth_x86(efi_bytes)
+    except ValueError as err:
+        print(f"error: static stack depth not bounded: {err}", file=sys.stderr)
+        return 1
     if depth > frame_evidence.STACK_BUDGET:
         print(
             f"error: static stack depth {depth} exceeds EDK2 budget {frame_evidence.STACK_BUDGET}",
@@ -1687,7 +1738,25 @@ def cmd_unit() -> int:
     )
     assert not bad_fs_id
 
-    print(json.dumps({"status": "passed", "mode": "unit", "checks": 17}, indent=2))
+    # 7. Unicode superscript digit rejection & malformed PPM header refusal.
+    unicode_nvme = good_nvme.replace("ns=1", "ns=²")
+    ok_uni_nvme, _ = verify_nvme_probe_line(unicode_nvme, "nv1", sample_digest)
+    assert not ok_uni_nvme
+    uni_oq60 = parse_oq60_lines(
+        [
+            "FOS_OQ60:probe arch=x86_64 attempt=sb ecam=²",
+            "FOS_OQ60:cpu req_ok=1",
+            "FOS_OQ60:mem present=1 conv=² usable=² low_pages=² text_below_3g=1",
+        ]
+    )["phase2_readiness"]
+    assert uni_oq60["ready_for_phase2"] is False and uni_oq60["ecam_windows"] == 0
+    try:
+        parse_ppm_p6(b"P6\nabc 1\n255\n\x00\x00\x00")
+        raise AssertionError("malformed PPM header should have raised ValueError")
+    except ValueError:
+        pass
+
+    print(json.dumps({"status": "passed", "mode": "unit", "checks": 20}, indent=2))
     return 0
 
 
@@ -1746,6 +1815,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.unit:
         return cmd_unit()
+    if hasattr(args, "timeout") and not (math.isfinite(args.timeout) and args.timeout > 0):
+        parser.error("--timeout must be a positive finite number")
     if args.cmd == "probe":
         return cmd_probe(args)
     if args.cmd == "read-nvram":

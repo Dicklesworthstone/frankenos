@@ -68,10 +68,17 @@ def fixture(root, directory, members, source):
             out.write(source if name == PROBE else (root / name).read_bytes())
 
 
+def _reject_constant(token):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
 def observe(directory, code, output):
     """Extract the compiler observation, without logging compiler text or paths."""
     try:
-        records = [json.loads(line, object_pairs_hook=cargo.unique) for line in output.splitlines()]
+        records = [
+            json.loads(line, object_pairs_hook=cargo.unique, parse_constant=_reject_constant)
+            for line in output.splitlines()
+        ]
     except (ValueError, RecursionError) as exc:
         raise ValueError("invalid or duplicate Cargo fields") from exc
     if not all(isinstance(row, dict) for row in records):
@@ -98,8 +105,11 @@ def observe(directory, code, output):
         if not probe or len(primary) != 1:
             raise ValueError("unrelated compiler error")
         span = primary[0]
+        line_start = span["line_start"]
+        line_end = span["line_end"]
         if (Path(span["file_name"]) not in (Path(PROBE), directory / PROBE)
-                or span["line_start"] != 1 or span["line_end"] != 1
+                or isinstance(line_start, bool) or not isinstance(line_start, int) or line_start != 1
+                or isinstance(line_end, bool) or not isinstance(line_end, int) or line_end != 1
                 or [line["text"] for line in span["text"]] != ["pub unsafe fn gov01_probe() {}"]):
             raise ValueError("wrong diagnostic site")
         errors.append(dict(lint=(msg.get("code") or {}).get("code"), line=span["line_start"],
@@ -118,7 +128,7 @@ def run():
         ), 1):
             directory = work / case
             fixture(ROOT, directory, members, source)
-            proc = subprocess.run(COMMAND, cwd=directory, capture_output=True, timeout=90)
+            proc = subprocess.run(COMMAND, cwd=directory, capture_output=True, timeout=90, check=False)
             result = observe(directory, proc.returncode, proc.stdout)
             if (directory / PROBE).read_bytes() != source:
                 raise ValueError("changed probe")

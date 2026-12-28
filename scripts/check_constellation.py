@@ -277,6 +277,20 @@ def parse_plan_sec324(plan_text: str) -> dict[str, dict[str, Any]]:
     return expected
 
 
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _exact_scalar_eq(left: Any, right: Any) -> bool:
+    if isinstance(right, bool):
+        return isinstance(left, bool) and left is right
+    if isinstance(right, int):
+        return _is_strict_int(left) and left == right
+    if isinstance(right, str):
+        return isinstance(left, str) and left == right
+    return left == right
+
+
 def make_error(code: str, message: str, **details: Any) -> dict[str, Any]:
     """Construct a structured, deterministic error record."""
     rec: dict[str, Any] = {"code": code, "message": message}
@@ -297,7 +311,7 @@ def validate_lock_and_plan(
         errors.append(make_error("MalformedMeta", "Missing [meta] table in lock"))
         meta = {}
     else:
-        if type(meta.get("schema")) is not int or meta["schema"] != 1:
+        if not _is_strict_int(meta.get("schema")) or meta["schema"] != 1:
             errors.append(
                 make_error(
                     "SchemaMismatch",
@@ -341,7 +355,7 @@ def validate_lock_and_plan(
                 )
             )
         if (
-            type(conv.get("unpublished_repository_count")) is not int
+            not _is_strict_int(conv.get("unpublished_repository_count"))
             or conv.get("unpublished_repository_count") != EXPECTED_UNPUBLISHED_COUNT
         ):
             errors.append(
@@ -350,7 +364,7 @@ def validate_lock_and_plan(
                     f"Expected convergence.unpublished_repository_count = {EXPECTED_UNPUBLISHED_COUNT}, got {conv.get('unpublished_repository_count')!r}",
                 )
             )
-        if type(conv.get("ucr19_open")) is not bool:
+        if not isinstance(conv.get("ucr19_open"), bool):
             errors.append(
                 make_error(
                     "MalformedConvergence",
@@ -648,7 +662,7 @@ def validate_lock_and_plan(
             )
             continue
         for cmp_key in ("plan_row", "class", "role", "first_gate", "audited"):
-            if type(got.get(cmp_key)) is not type(exp[cmp_key]) or got.get(cmp_key) != exp[cmp_key]:
+            if not _exact_scalar_eq(got.get(cmp_key), exp[cmp_key]):
                 errors.append(
                     make_error(
                         "PlanDrift",
@@ -660,7 +674,7 @@ def validate_lock_and_plan(
                     )
                 )
         got_unpub = got.get("unpublished_count", 0)
-        if type(got_unpub) is not int or exp["unpublished_count"] != got_unpub:
+        if not _is_strict_int(got_unpub) or exp["unpublished_count"] != got_unpub:
             errors.append(
                 make_error(
                     "UnpublishedGroupCountDrift",
@@ -778,7 +792,7 @@ def validate_lock_and_plan(
         if isinstance(urls, list):
             total_ucr_urls += len(urls)
 
-    if "UCR-19" in ucrs_by_id and type(conv.get("ucr19_open")) is bool:
+    if "UCR-19" in ucrs_by_id and isinstance(conv.get("ucr19_open"), bool):
         expected_ucr19_open = ucrs_by_id["UCR-19"].get("state") != "closed-with-consumer-evidence"
         if conv["ucr19_open"] is not expected_ucr19_open:
             errors.append(
@@ -1018,7 +1032,16 @@ def check_linked_closure(
     C compiler into the build.
     """
     rel_manifest = str(manifest.relative_to(workspace_root))
-    own = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    try:
+        own = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        return [
+            make_error(
+                "UnresolvedLinkedClosure",
+                f"Failed to parse linked manifest {rel_manifest}: {exc}",
+                manifest=rel_manifest,
+            )
+        ], {}
     name = own.get("package", {}).get("name")
     blake3 = own.get("dependencies", {}).get("blake3")
     # With `pure`, which holds for the whole build, its build script links nothing that it compiled.
@@ -2082,7 +2105,7 @@ def build_ucr19_report(lock_data: dict[str, Any], stats: dict[str, Any]) -> dict
     for proj in sorted(
         dict_projs,
         key=lambda p: (
-            p["plan_row"] if type(p.get("plan_row")) is int else 999,
+            p["plan_row"] if _is_strict_int(p.get("plan_row")) else 999,
             str(p.get("id", "")),
         ),
     ):

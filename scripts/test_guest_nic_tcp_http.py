@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import secrets
 import shutil
@@ -151,11 +152,32 @@ def self_test() -> int:
     assert blake3_256_small(b"").hex() == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
     assert blake3_256_small(b"abc").hex() == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
     assert blake3_256_small(bytes(range(65))).hex() == "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee"
-    # TCP marker parser must reject malformed / non-numeric counts without raising ValueError.
+    # TCP marker parser must reject malformed / non-numeric / Unicode-digit counts without raising ValueError.
     assert valid_tcp_marker(f"ok:{len(ECHO_PAYLOAD)}:3/2", len(ECHO_PAYLOAD))
     assert not valid_tcp_marker(f"ok:{len(ECHO_PAYLOAD)}:abc/2", len(ECHO_PAYLOAD))
+    assert not valid_tcp_marker(f"ok:{len(ECHO_PAYLOAD)}:²/2", len(ECHO_PAYLOAD))
     assert not valid_tcp_marker(f"ok:{len(ECHO_PAYLOAD)}:2/2", len(ECHO_PAYLOAD))
     assert not valid_tcp_marker(f"ok:{len(ECHO_PAYLOAD)}:3/1", len(ECHO_PAYLOAD))
+    # Ready parser must fail closed on duplicate FOS_BOOT:ready lines.
+    assert parse_ready_fields(["FOS_BOOT:ready heap=64 tcp=ok:21:3/2 ok"]) == {"heap": "64", "tcp": "ok:21:3/2"}
+    assert parse_ready_fields(["FOS_BOOT:ready heap=64 ok", "FOS_BOOT:ready heap=0 fail"]) == {}
+    # Loopback EchoServer/HttpServer context managers and closed port picker.
+    closed = pick_closed_port()
+    assert 1 <= closed <= 65535
+    test_body = b"hello-self-test\n"
+    with EchoServer() as echo_srv, HttpServer(test_body) as http_srv:
+        with socket.create_connection(("127.0.0.1", echo_srv.port), timeout=5.0) as cli:
+            cli.sendall(ECHO_PAYLOAD)
+            assert cli.recv(4096) == ECHO_PAYLOAD
+        with socket.create_connection(("127.0.0.1", http_srv.port), timeout=5.0) as cli:
+            cli.sendall(f"GET {HTTP_PATH} HTTP/1.0\r\nHost: 10.0.2.2\r\n\r\n".encode("ascii"))
+            resp = bytearray()
+            while True:
+                chunk = cli.recv(4096)
+                if not chunk:
+                    break
+                resp.extend(chunk)
+            assert b"HTTP/1.0 200 OK\r\n" in resp and resp.endswith(test_body)
     print(json.dumps({"self_test": "passed", "vectors": 3}, sort_keys=True))
     return 0
 
@@ -167,16 +189,28 @@ def self_test() -> int:
 
 class EchoServer:
     def __init__(self) -> None:
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen(8)
-        self.sock.settimeout(0.2)
-        self.port: int = self.sock.getsockname()[1]
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)  # ubs:ignore — closed on init error and in close()/__exit__
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", 0))
+            sock.listen(8)
+            sock.settimeout(0.2)
+            self.port: int = sock.getsockname()[1]
+        except Exception:
+            sock.close()
+            raise
+        self.sock = sock
         self.stop_ev = threading.Event()
         self.lock = threading.Lock()
         self.received: list[bytes] = []
         self.thread = threading.Thread(target=self._serve, daemon=True)
+
+    def __enter__(self) -> EchoServer:
+        self.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def start(self) -> None:
         self.thread.start()
@@ -222,16 +256,28 @@ class EchoServer:
 class HttpServer:
     def __init__(self, body: bytes) -> None:
         self.body = body
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen(8)
-        self.sock.settimeout(0.2)
-        self.port: int = self.sock.getsockname()[1]
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)  # ubs:ignore — closed on init error and in close()/__exit__
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", 0))
+            sock.listen(8)
+            sock.settimeout(0.2)
+            self.port: int = sock.getsockname()[1]
+        except Exception:
+            sock.close()
+            raise
+        self.sock = sock
         self.stop_ev = threading.Event()
         self.lock = threading.Lock()
         self.requests: list[bytes] = []
         self.thread = threading.Thread(target=self._serve, daemon=True)
+
+    def __enter__(self) -> HttpServer:
+        self.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def start(self) -> None:
         self.thread.start()
@@ -287,23 +333,21 @@ class HttpServer:
 
 
 def pick_closed_port() -> int:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
 
 
 def parse_ready_fields(marker_lines: list[str]) -> dict[str, str]:
-    for line in marker_lines:
-        if line.startswith("FOS_BOOT:ready "):
-            fields: dict[str, str] = {}
-            for tok in line.split()[1:]:
-                if "=" in tok:
-                    k, v = tok.split("=", 1)
-                    fields[k] = v
-            return fields
-    return {}
+    ready_lines = [line for line in marker_lines if line.startswith("FOS_BOOT:ready ")]
+    if len(ready_lines) != 1:
+        return {}
+    fields: dict[str, str] = {}
+    for tok in ready_lines[0].split()[1:]:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            fields[k] = v
+    return fields
 
 
 def run_slirp_boot(
@@ -381,11 +425,13 @@ def main() -> int:
     parser.add_argument("--efi", type=Path, default=None)
     parser.add_argument("--timeout", type=float, default=45.0,
                         help="Longest a guest's serial output may stay silent, in seconds; 120 s caps each boot")
-    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--self-test", "--unit", dest="self_test", action="store_true")
     args = parser.parse_args()
 
     if args.self_test:
         return self_test()
+    if not (math.isfinite(args.timeout) and args.timeout > 0):
+        parser.error("--timeout must be a positive finite number")
 
     arch = args.arch
     efi = args.efi or (ROOT / "target" / f"{arch}-unknown-uefi" / "release" / "fos-boot.efi")
@@ -408,32 +454,64 @@ def main() -> int:
         }, indent=2, sort_keys=True))
         return 2
 
-    efi_bytes = efi.read_bytes()
-    stack_info: dict[str, object] = {}
-    if arch == "aarch64":
-        depth, chain = frame_evidence.stack_depth(efi_bytes)
-        stack_info = {
-            "stack_depth": depth,
-            "stack_budget": frame_evidence.STACK_BUDGET,
-        }
-        if depth > frame_evidence.STACK_BUDGET:
-            print(json.dumps({
-                "arch": arch,
-                "status": "failed",
-                "reason": f"aarch64 static stack depth {depth} exceeds {frame_evidence.STACK_BUDGET}",
-                **stack_info,
-            }, indent=2, sort_keys=True))
-            return 1
+    try:
+        efi_bytes = efi.read_bytes()
+    except OSError as err:
+        print(json.dumps({
+            "arch": arch,
+            "status": "did-not-run",
+            "evidence_class": "Native",
+            "missing_prerequisites": [f"{efi}: {err}"],
+        }, indent=2, sort_keys=True))
+        return 2
 
-    scratch = safe_scratch_base() / f"nic-live-{arch}-{secrets.token_hex(4)}"
-    scratch.mkdir(parents=True, exist_ok=False)
+    stack_info: dict[str, object] = {}
+    try:
+        depth, _chain = (
+            frame_evidence.stack_depth_x86(efi_bytes)
+            if arch == "x86_64"
+            else frame_evidence.stack_depth(efi_bytes)
+        )
+    except ValueError as err:
+        print(json.dumps({
+            "arch": arch,
+            "status": "failed",
+            "reason": f"{arch} static stack depth not bounded: {err}",
+            "stack_depth": None,
+            "stack_budget": frame_evidence.STACK_BUDGET,
+        }, indent=2, sort_keys=True))
+        return 1
+    stack_info = {
+        "stack_depth": depth,
+        "stack_budget": frame_evidence.STACK_BUDGET,
+    }
+    if depth > frame_evidence.STACK_BUDGET:
+        print(json.dumps({
+            "arch": arch,
+            "status": "failed",
+            "reason": f"{arch} static stack depth {depth} exceeds {frame_evidence.STACK_BUDGET}",
+            **stack_info,
+        }, indent=2, sort_keys=True))
+        return 1
 
     # The landing gate binds the closing row to its run (frame_evidence.nic_observation).
     # The attempts stay short: with tcp= and http= the guest's ready line is 370 of the
     # 384 bytes its marker buffer holds, and an overflow reports ready as failed. The
     # per-run nonce in the served body already makes each guest answer fresh.
     landing = os.environ.get("FOS_FRAME_RUN")
-    run = "nic-" + (uuid.UUID(landing).hex if landing else secrets.token_hex(4))
+    try:
+        run = "nic-" + (uuid.UUID(landing).hex if landing else secrets.token_hex(4))
+    except ValueError as err:
+        print(json.dumps({
+            "arch": arch,
+            "status": "failed",
+            "reason": f"invalid FOS_FRAME_RUN: {err}",
+        }, indent=2, sort_keys=True))
+        return 1
+
+    scratch = safe_scratch_base() / f"nic-live-{arch}-{secrets.token_hex(4)}"
+    scratch.mkdir(parents=True, exist_ok=False)
+
     nonce = secrets.token_hex(8)
     http_body = (
         f'NAME="FrankenOS"\n'
@@ -444,11 +522,7 @@ def main() -> int:
     ).encode("ascii")
     expected_hash8 = blake3_256_small(http_body)[:8].hex()
 
-    echo_srv = EchoServer()
-    http_srv = HttpServer(http_body)
-    echo_srv.start()
-    http_srv.start()
-    try:
+    with EchoServer() as echo_srv, HttpServer(http_body) as http_srv:
         # Case 1: Live TCP echo + HTTP/1.0 GET over real QEMU SLIRP virtio-net!
         live_attempt = f"nic-live-{arch[:3]}"
         live_cfg = (
@@ -484,9 +558,6 @@ def main() -> int:
             scratch=scratch,
             timeout_s=args.timeout,
         )
-    finally:
-        echo_srv.close()
-        http_srv.close()
 
     errors: list[str] = []
     # Validate Case 1 (live positive)
@@ -564,6 +635,8 @@ def main() -> int:
         "rst_tcp": rrf.get("tcp"),
     }
     print("row=nic " + json.dumps(row, sort_keys=True))
+    if not errors:
+        shutil.rmtree(scratch, ignore_errors=True)
     return 0 if not errors else 1
 
 
