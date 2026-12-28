@@ -11,18 +11,9 @@ use hosted_plane::witness::{
 };
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn fresh_profile_dir(tag: &str) -> PathBuf {
-    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock after epoch")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("fos-sta01-hosted-{tag}-{pid}-{seq}-{now}"));
+    let dir = hosted_plane::witness::short_test_dir(tag);
     fs::create_dir(&dir).expect("create fresh profile dir");
     dir
 }

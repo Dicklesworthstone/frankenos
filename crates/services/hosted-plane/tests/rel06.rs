@@ -9,7 +9,7 @@ use std::process::Command;
 
 #[test]
 fn fos_644h7_fos_qzqix_clearance_crash_views_and_fallback_harvest() {
-    let dir = env::temp_dir().join(format!("fos-rel06-unit-{}", std::process::id()));
+    let dir = hosted_plane::witness::short_test_dir("rel06");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp profile");
     let report = run_rel06_integrated(&dir, "unit-rel06", 1).expect("rel06 integrated");
@@ -255,17 +255,12 @@ mod fos_644h7_persistence_tests {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(1);
 
     struct TempProfile(PathBuf);
 
     impl TempProfile {
         fn new(tag: &str) -> Self {
-            let n = NEXT_TEST_DIR.fetch_add(1, Ordering::SeqCst);
-            let dir = std::env::temp_dir()
-                .join(format!("fos-rel06-644h7-{}-{n}-{tag}", std::process::id()));
+            let dir = hosted_plane::witness::short_test_dir(tag);
             if dir.exists() {
                 fs::remove_dir_all(&dir).expect("clean stale temp profile");
             }

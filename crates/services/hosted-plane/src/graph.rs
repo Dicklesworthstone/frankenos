@@ -599,7 +599,6 @@ mod tests {
     use super::{EdgeKind, SystemGraph, run_sta09_integrated};
     use crate::json::JsonValue;
     use std::collections::BTreeSet;
-    use std::env;
     use std::fs;
 
     fn scopes(names: &[&str]) -> BTreeSet<String> {
@@ -608,7 +607,7 @@ mod tests {
 
     #[test]
     fn cycles_dangling_edges_overwrites_and_restart_order_stay_consistent() {
-        let dir = env::temp_dir().join(format!("fos-graph-audit-{}", std::process::id()));
+        let dir = crate::witness::short_test_dir("gr-audit");
         drop(fs::remove_dir_all(&dir));
         fs::create_dir_all(&dir).expect("create temp dir");
         let snap = dir.join("graph.snap");
@@ -689,7 +688,7 @@ mod tests {
 
     #[test]
     fn snapshot_restart_preserves_cut_generation_and_scoped_generations() {
-        let dir = env::temp_dir().join(format!("fos-graph-gen-{}", std::process::id()));
+        let dir = crate::witness::short_test_dir("gr-gen");
         drop(fs::remove_dir_all(&dir));
         fs::create_dir_all(&dir).expect("create temp dir");
         let snap = dir.join("gen.snap");
@@ -746,7 +745,7 @@ mod tests {
 
     #[test]
     fn sta09_integrated_preserves_attempt_above_i64_max() {
-        let dir = env::temp_dir().join(format!("fos-sta09-wide-{}", std::process::id()));
+        let dir = crate::witness::short_test_dir("sta09-w");
         drop(fs::remove_dir_all(&dir));
         fs::create_dir_all(&dir).expect("create temp dir");
         let wide_attempt = i64::MAX as u64 + 1;
@@ -765,7 +764,7 @@ mod tests {
     /// where `G` appears without `C` and exceeds the replayed `cut_generation`.
     #[test]
     fn stranger_p4_snapshot_refuses_scope_generation_exceeding_cut_generation() {
-        let dir = env::temp_dir().join(format!("fos-graph-stranger-{}", std::process::id()));
+        let dir = crate::witness::short_test_dir("gr-str");
         drop(fs::remove_dir_all(&dir));
         fs::create_dir_all(&dir).expect("create temp dir");
 
@@ -790,7 +789,7 @@ mod tests {
     /// generation lies below the replayed entries for that scope must be refused.
     #[test]
     fn behavior_59286_4_snapshot_refuses_scope_generation_below_replayed_entries() {
-        let dir = env::temp_dir().join(format!("fos-graph-59286-4-{}", std::process::id()));
+        let dir = crate::witness::short_test_dir("gr-59286");
         drop(fs::remove_dir_all(&dir));
         fs::create_dir_all(&dir).expect("create temp dir");
 

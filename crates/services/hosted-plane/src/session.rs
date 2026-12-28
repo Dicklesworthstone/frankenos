@@ -670,7 +670,7 @@ impl Sessions {
     /// A session lasts no longer than the one that started it, never revives once
     /// a later log record proves time reached its end, and never counts on a clock
     /// set back to before it was issued.
-    fn alive(&self, id: &str, now_ms: u64) -> Result<(), WorkflowError> {
+    pub(crate) fn alive(&self, id: &str, now_ms: u64) -> Result<(), WorkflowError> {
         if self.line(id).any(|session| session.ended) {
             return Err(refuse(
                 "SESSION_ENDED",

@@ -404,11 +404,16 @@ fn said(rec: &WitnessRecord) -> Option<Said> {
             vec![named(&domain, "root_name")?]
         }
         // The record of the mail itself says that there is mail.
-        "mail.send" if rec.kind == WitnessKind::OpIntent => vec![named("/mail", "recipient")?],
+        "mail.send" | "mail.reply" if rec.kind == WitnessKind::OpIntent => {
+            vec![named("/mail", "recipient")?]
+        }
         // The rest changes what the server knows, and none of the places. What a
         // caller reports about itself is taken in as it is. A swarm run and a
         // promotion consist of steps that have their own records.
         "mail.send"
+        | "mail.reply"
+        | "mail.ack"
+        | "mail.mark_read"
         | REPORT
         | SWARM
         | "workspace.promote"
@@ -543,6 +548,13 @@ impl AuditWitness {
             }
             let follows = rec.seq == audit.applied_seq.saturating_add(1);
             audit.applied_seq = rec.seq;
+            if follows && said(rec).is_none() {
+                audit.unexplained.get_or_insert_with(|| AuditGap {
+                    principal: None,
+                    subtree: "/".into(),
+                    why: "hidden_record_without_a_rule".into(),
+                });
+            }
             if !follows {
                 audit.unexplained.get_or_insert_with(|| AuditGap {
                     principal: None,
@@ -1767,8 +1779,7 @@ mod tests {
     #[test]
     fn part_58993_wide_u64_attempt_never_wraps_negative() {
         let wide = (i64::MAX as u64) + 1;
-        let root =
-            std::env::temp_dir().join(format!("fos-audit-58993-{}-{}", std::process::id(), wide));
+        let root = crate::witness::short_test_dir("aud58993");
         if root.exists() {
             fs::remove_dir_all(&root).unwrap();
         }
@@ -1851,6 +1862,47 @@ mod tests {
                 .any(|g| g.why == "record_without_a_rule:witness_seq=3"),
             "{:?}",
             gapped_ckpt.gaps
+        );
+    }
+
+    /// Mail #59587 (2A): hiding an unexplained record under the fail-closed
+    /// visibility table must still fail closed (`Withheld`) on non-use certificates
+    /// without disclosing the hidden principal or raw Witness sequence number.
+    #[test]
+    fn fos_59587_hidden_unexplained_record_withholds_non_use_without_leaking_seq() {
+        let mut ws_edit = record(1, WitnessKind::OpCommit, "workspace.edit");
+        ws_edit.principal = "alice".into();
+        let mut unknown = record(2, WitnessKind::SessionEvent, "disk.format");
+        unknown.op_id = "op-unknown-2".into();
+        unknown.principal = "eve".into();
+        let mut ws_edit_after = record(3, WitnessKind::OpCommit, "workspace.edit");
+        ws_edit_after.op_id = "op-ws-3".into();
+        ws_edit_after.principal = "alice".into();
+
+        let filtered = AuditWitness::from_records_for(
+            &[ws_edit, unknown, ws_edit_after],
+            |rec| rec.principal != "eve",
+            Vec::new(),
+        );
+        let ckpt = filtered.create_checkpoint();
+        assert!(
+            !ckpt.scope_counts.contains_key("eve"),
+            "{:?}",
+            ckpt.scope_counts
+        );
+        assert_eq!(
+            ckpt.gaps,
+            vec![AuditGap {
+                principal: None,
+                subtree: "/".into(),
+                why: "hidden_record_without_a_rule".into(),
+            }]
+        );
+        let cert = filtered.build_non_use_certificate("alice", "/workspace/other");
+        let verifier = WitnessAuditVerifier;
+        assert_eq!(
+            verifier.verify_non_use(&cert, &ckpt),
+            CertificateVerdict::Withheld("hidden_record_without_a_rule".into())
         );
     }
 }

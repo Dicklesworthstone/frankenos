@@ -892,7 +892,9 @@ def check_gateway(plane: Path, nervec: Path, root: Path) -> dict[str, object]:
         kept = len(server.chain()[0])
         refused("socket", server.request("ann", "u1", "workspace.nobody"), "UNKNOWN_METHOD")
         refused("mcp", ann.tool("u2", "fos_catalogue_invoke", {"name": "fos_workspace_nobody"}), "UNKNOWN_METHOD")
-        refused("mcp, not in the catalogue", ann.tool("u3", "fos_workspace_nobody", {}), "UNKNOWN_METHOD")
+        unknown_tool = ann.ask("u3", "tools/call", name="fos_workspace_nobody", arguments={}, _meta={"fos/op_id": "u3"})
+        if unknown_tool.get("error", {}).get("code") != -32602:
+            raise ValueError(f"mcp, not in the catalogue: expected -32602, got {unknown_tool}")
         typed = subprocess.run([str(nervec), "fos", "--nerve", str(ROOT / "nerve/workspace.nerve"), "workspace", "nobody",
                                 "--principal", "ann", "--plane-socket", str(server.profile / "nerve.sock"),
                                 "--format", "json"], capture_output=True, text=True, timeout=60)

@@ -16,7 +16,7 @@ use crate::durable;
 use crate::json::{JsonValue, parse_json};
 use crate::reply;
 use crate::witness::{PlaneError, ProfileJail, now_ms};
-use crate::workflow::{WorkspaceLock, workspace_init};
+use crate::workflow::{RegularReadError, WorkspaceLock, open_regular_file, workspace_init};
 use depotd::blake3_hex;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -589,7 +589,8 @@ fn io(path: &Path, e: &std::io::Error) -> PlaneError {
 }
 
 /// The files below `dir` that changed at or after `since_ms`, in a fixed order.
-/// Links are not followed.
+/// Links are not followed. An entry with a matching name that is no plain file is
+/// found too, so that it is refused and counted when it is opened.
 fn files_below(
     dir: &Path,
     since_ms: u64,
@@ -604,11 +605,15 @@ fn files_below(
         let kind = entry.file_type().map_err(|e| io(&path, &e))?;
         if kind.is_dir() {
             files_below(&path, since_ms, wanted, found)?;
-        } else if kind.is_file() && wanted(&entry.file_name().to_string_lossy()) {
-            // One that is gone by now is found to be missing when it is opened.
-            let changed = entry.metadata().and_then(|meta| meta.modified());
-            let since = UNIX_EPOCH + Duration::from_millis(since_ms);
-            if changed.map_or(true, |changed| changed >= since) {
+        } else if wanted(&entry.file_name().to_string_lossy()) {
+            if kind.is_file() {
+                // One that is gone by now is found to be missing when it is opened.
+                let changed = entry.metadata().and_then(|meta| meta.modified());
+                let since = UNIX_EPOCH + Duration::from_millis(since_ms);
+                if changed.map_or(true, |changed| changed >= since) {
+                    found.push(path);
+                }
+            } else {
                 found.push(path);
             }
         }
@@ -642,8 +647,15 @@ impl Sources {
         for path in files {
             go_on()?;
             let mut text = String::new();
-            let file = File::open(&path).and_then(|mut file| file.read_to_string(&mut text));
-            let row = file.ok().and_then(|_| parse_foreign(&text));
+            let file = match open_regular_file(&path) {
+                Ok((mut file, _)) => file.read_to_string(&mut text).ok(),
+                Err(RegularReadError::NotRegular(_)) => {
+                    self.count("archive_non_regular", 1);
+                    None
+                }
+                Err(RegularReadError::Io(_)) => None,
+            };
+            let row = file.and_then(|_| parse_foreign(&text));
             match row.and_then(|row| self.reservation(&row)) {
                 Some((key, reservation)) => {
                     self.count("archive_reservations", 1);
@@ -676,9 +688,17 @@ impl Sources {
 
     /// A session of Claude Code or Codex, one JSON row in each line.
     fn read_transcript(&mut self, path: &Path, go_on: GoOn<'_>) -> Result<(), PlaneError> {
-        let Ok(file) = File::open(path) else {
-            self.count("transcripts_unread", 1);
-            return Ok(());
+        let file = match open_regular_file(path) {
+            Ok((file, _)) => file,
+            Err(RegularReadError::NotRegular(_)) => {
+                self.count("transcripts_non_regular", 1);
+                self.count("transcripts_unread", 1);
+                return Ok(());
+            }
+            Err(RegularReadError::Io(_)) => {
+                self.count("transcripts_unread", 1);
+                return Ok(());
+            }
         };
         let mut lines = BufReader::new(file);
         let mut raw = Vec::new();
@@ -5454,6 +5474,155 @@ mod tests {
             planes_calls.get(),
             1,
             "planes_bytes must run once within `every`, not on every question"
+        );
+    }
+
+    /// A plain `File::open` on a FIFO waits for a writer that never comes, and `shadow.lock`
+    /// would stay held meanwhile. A scanned file that is replaced by a FIFO before it is opened
+    /// must be refused without blocking and counted. Its path stays out of the report.
+    #[test]
+    fn shadow_record_refuses_a_file_swapped_for_a_fifo_without_blocking() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, mpsc};
+
+        #[cfg(target_os = "macos")]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(not(target_os = "macos"))]
+        const O_NONBLOCK: i32 = 0x0800;
+
+        struct UnblockFifo {
+            fifo: PathBuf,
+            armed: Arc<AtomicBool>,
+        }
+
+        impl Drop for UnblockFifo {
+            fn drop(&mut self) {
+                if self.armed.load(Ordering::SeqCst) {
+                    // Non-blocking O_WRONLY immediately wakes a blocked O_RDONLY reader
+                    // on the FIFO and returns ENXIO without blocking if none is waiting.
+                    drop(
+                        OpenOptions::new()
+                            .write(true)
+                            .custom_flags(O_NONBLOCK)
+                            .open(&self.fifo),
+                    );
+                }
+            }
+        }
+
+        let (root, _) = profile("shadow-fifo-hang");
+        let mail = archive(&root);
+        let own = root.join("profile");
+        let jail = ProfileJail::open(&own).unwrap();
+        let target = mail.join("projects/p/file_reservations/id-1.json");
+        assert!(target.is_file(), "fixture reservation file must exist");
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let (swapped_tx, swapped_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let target_c = target.clone();
+        let armed_c = Arc::clone(&armed);
+        let mail_c = mail.clone();
+
+        let worker = std::thread::spawn(move || {
+            let _only = only_one(&jail).unwrap();
+            let swapped = Cell::new(false);
+            let go_on = || -> Result<(), PlaneError> {
+                if !swapped.replace(true) {
+                    fs::remove_file(&target_c).unwrap();
+                    let status = Command::new("mkfifo")
+                        .arg(&target_c)
+                        .status()
+                        .expect("run mkfifo");
+                    assert!(status.success(), "mkfifo failed for {}", target_c.display());
+                    armed_c.store(true, Ordering::SeqCst);
+                    swapped_tx.send(()).unwrap();
+                }
+                Ok(())
+            };
+            let res = record(&jail, &mail_c, &[], START, START + DAY_MS, &go_on);
+            drop(done_tx.send(res));
+        });
+
+        let unblock = UnblockFifo {
+            fifo: target,
+            armed,
+        };
+        swapped_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("worker must reach go_on right before the file is opened");
+
+        // What a second caller gets at this moment. It only explains a failure: once the FIFO is
+        // refused, `record` may be done already, so nothing is asserted about it.
+        let busy = shadow_compare(&own);
+        let outcome = done_rx.recv_timeout(Duration::from_secs(30));
+        // Unblock the FIFO so the worker exits cleanly before assertions and dir cleanup.
+        drop(unblock);
+        drop(worker.join());
+        drop(fs::remove_dir_all(&root));
+
+        let report = outcome
+            .expect("shadow::record stood still for >30s in blocking File::open on a swapped FIFO while holding shadow.lock")
+            .unwrap_or_else(|e| panic!("shadow::record failed on swapped FIFO: {e} (concurrent shadow_compare={busy:?})"));
+        assert_eq!(
+            report
+                .get("coverage")
+                .and_then(|c| c.get("archive_non_regular"))
+                .and_then(JsonValue::as_u64),
+            Some(1),
+            "swapped archive FIFO must be counted in archive_non_regular: {report:?}"
+        );
+        assert!(
+            !report.to_canonical_string().contains("id-1"),
+            "a path left the sources in clear text: {report:?}"
+        );
+    }
+
+    #[test]
+    fn shadow_record_counts_a_transcript_fifo_without_blocking() {
+        use std::sync::mpsc;
+
+        let (root, _) = profile("shadow-transcript-fifo");
+        let mail = archive(&root);
+        let transcripts = root.join("transcripts");
+        fs::create_dir_all(&transcripts).unwrap();
+        let fifo = transcripts.join("stalled.jsonl");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed for {}", fifo.display());
+
+        let own = root.join("profile");
+        let (done_tx, done_rx) = mpsc::channel();
+        let own_c = own.clone();
+        let mail_c = mail.clone();
+        let transcripts_c = transcripts.clone();
+        let worker = std::thread::spawn(move || {
+            let res = shadow_record(&own_c, &mail_c, &[transcripts_c], START, START + DAY_MS);
+            drop(done_tx.send(res));
+        });
+
+        let outcome = done_rx.recv_timeout(Duration::from_secs(30));
+        if outcome.is_ok() {
+            drop(worker.join());
+        }
+        drop(fs::remove_dir_all(&root));
+
+        let report = outcome
+            .expect("shadow_record stood still for >30s on a transcript FIFO")
+            .expect("shadow_record must complete while refusing transcript FIFO");
+        assert_eq!(
+            report
+                .get("coverage")
+                .and_then(|c| c.get("transcripts_non_regular"))
+                .and_then(JsonValue::as_u64),
+            Some(1),
+            "transcript FIFO must be counted in transcripts_non_regular: {report:?}"
+        );
+        assert!(
+            !report.to_canonical_string().contains("stalled"),
+            "a path left the sources in clear text: {report:?}"
         );
     }
 }

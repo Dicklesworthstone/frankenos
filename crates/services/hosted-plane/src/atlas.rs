@@ -338,13 +338,34 @@ impl ImportedMailOrigin {
                 obj.len()
             )));
         }
+        let req_non_empty = |key: &str| -> Result<String, PlaneError> {
+            let s = req_str(v, key)?;
+            if s.is_empty() || s.contains('\0') {
+                return Err(PlaneError::ChainTampered(format!(
+                    "empty or NUL field `imported.{key}`"
+                )));
+            }
+            Ok(s)
+        };
         let opt_str = |key: &str| match v.get(key) {
             Some(JsonValue::Null) => Ok(None),
-            Some(JsonValue::Str(s)) => Ok(Some(s.clone())),
+            Some(JsonValue::Str(s)) if !s.contains('\0') => Ok(Some(s.clone())),
             _ => Err(PlaneError::ChainTampered(format!(
                 "invalid optional string field `imported.{key}`"
             ))),
         };
+        let archive_kind = req_non_empty("archive_kind")?;
+        if archive_kind != crate::migration::MAIL_ARCHIVE_KIND {
+            return Err(PlaneError::ChainTampered(format!(
+                "unsupported `imported.archive_kind`: `{archive_kind}`"
+            )));
+        }
+        let project_slug = req_non_empty("project_slug")?;
+        if project_slug == "." || project_slug == ".." || project_slug.contains(['/', '\\']) {
+            return Err(PlaneError::ChainTampered(format!(
+                "invalid `imported.project_slug`: `{project_slug}`"
+            )));
+        }
         let archive_message_id = v
             .get("archive_message_id")
             .and_then(JsonValue::as_i64)
@@ -354,12 +375,23 @@ impl ImportedMailOrigin {
                     "missing or negative integer `imported.archive_message_id`".into(),
                 )
             })?;
-        let created = req_str(v, "created")?;
+        let created = req_non_empty("created")?;
         if crate::shadow::micros(&created).is_none() {
             return Err(PlaneError::ChainTampered(format!(
                 "invalid RFC 3339 UTC timestamp `imported.created`: `{created}`"
             )));
         }
+        let path = req_non_empty("path")?;
+        let file_digest = req_non_empty("file_digest")?;
+        let _ = parse_blake3_hex(&file_digest)?;
+        let claimed_sender = req_non_empty("claimed_sender")?;
+        let recipient_kind = req_non_empty("recipient_kind")?;
+        if !matches!(recipient_kind.as_str(), "to" | "cc" | "bcc") {
+            return Err(PlaneError::ChainTampered(format!(
+                "invalid `imported.recipient_kind`: `{recipient_kind}`"
+            )));
+        }
+        let importance = req_non_empty("importance")?;
         let ack_required = v
             .get("ack_required")
             .and_then(JsonValue::as_bool)
@@ -367,17 +399,17 @@ impl ImportedMailOrigin {
                 PlaneError::ChainTampered("missing bool `imported.ack_required`".into())
             })?;
         Ok(Self {
-            archive_kind: req_str(v, "archive_kind")?,
-            project_slug: req_str(v, "project_slug")?,
+            archive_kind,
+            project_slug,
             archive_message_id,
             created,
-            path: req_str(v, "path")?,
-            file_digest: req_str(v, "file_digest")?,
-            claimed_sender: req_str(v, "claimed_sender")?,
-            recipient_kind: req_str(v, "recipient_kind")?,
+            path,
+            file_digest,
+            claimed_sender,
+            recipient_kind,
             thread_id: opt_str("thread_id")?,
             topic: opt_str("topic")?,
-            importance: req_str(v, "importance")?,
+            importance,
             ack_required,
         })
     }
@@ -436,6 +468,7 @@ pub struct MailProjection {
 /// the authenticated session can distinguish two uses of a principal name.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct MailKey {
+    method: String,
     principal: String,
     session: Option<String>,
     key: String,
@@ -481,6 +514,19 @@ pub(crate) fn mail_content_digest(subject: &str, body_digest: &str) -> String {
     blake3_hex(fields.to_canonical_string().as_bytes())
 }
 
+pub(crate) fn mail_reply_content_digest(
+    reply_to: &str,
+    subject: &str,
+    body_digest: &str,
+) -> String {
+    let fields = JsonValue::Array(vec![
+        JsonValue::str_val(reply_to),
+        JsonValue::str_val(subject),
+        JsonValue::str_val(body_digest),
+    ]);
+    blake3_hex(fields.to_canonical_string().as_bytes())
+}
+
 fn mail_fault(rec: &WitnessRecord, what: &str) -> PlaneError {
     PlaneError::ChainTampered(format!("mail at seq {}: {what}", rec.seq))
 }
@@ -493,6 +539,7 @@ impl MailAdmission {
     }
 
     fn from_intent(rec: &WitnessRecord) -> Result<Self, PlaneError> {
+        let method = req_str(&rec.payload, "method")?;
         let key = req_str(&rec.payload, "idempotency_key")?;
         let recipient = req_str(&rec.payload, "recipient")?;
         if recipient.is_empty() {
@@ -517,6 +564,7 @@ impl MailAdmission {
         }
         Ok(Self {
             key: MailKey {
+                method,
                 principal: rec.principal.clone(),
                 session,
                 key,
@@ -600,8 +648,14 @@ impl MailIndex {
             .get(&rec.op_id)
             .filter(|a| a.binds(rec) && a.message_id.as_ref() == Some(&mail.message_id))
             .ok_or_else(|| mail_fault(rec, "delivery does not match its allocated message"))?;
+        let expected_digest = match rec.payload.get("reply_to").and_then(JsonValue::as_str) {
+            Some(parent) if !parent.is_empty() => {
+                mail_reply_content_digest(parent, &mail.subject, &mail.body_digest)
+            }
+            _ => mail_content_digest(&mail.subject, &mail.body_digest),
+        };
         if let Some(digest) = &admission.content_digest
-            && *digest != mail_content_digest(&mail.subject, &mail.body_digest)
+            && *digest != expected_digest
         {
             return Err(mail_fault(rec, "delivery changed the admitted content"));
         }
@@ -688,15 +742,179 @@ pub struct TranscriptProjection {
 /// principal and operators (`#59322`).
 const SWARM_RUN_METHOD: &str = "workspace.swarm.run";
 
+/// Single declarative visibility policy shared by `HostedAtlas::record_visibility`
+/// and `HostedAtlas::can_read_operation` (`FOS-INV-32`, C8 fail closed).
+/// Anything not named in the explicit allowlists below defaults to `OperatorOnly`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisibilityPolicy {
+    /// Visible to every caller.
+    Public,
+    /// Visible to operators only (`oper.sock` and `Caller::local`).
+    OperatorOnly,
+    /// Visible to operators and the owning principal (`rec.principal` / `op.principal`).
+    PrincipalOnly,
+    /// Visible to operators and the session owning the admitting `mail.send` operation.
+    MailSession,
+}
+
+/// Shared method visibility table for `OpIntent`, `OpCommit`,
+/// `SessionEvent("request.done")`, and `HostedAtlas::can_read_operation`.
+/// Every unlisted method fails closed to `OperatorOnly`.
+pub fn method_visibility_policy(method: &str) -> VisibilityPolicy {
+    match method {
+        "mail.send" | "mail.reply" => VisibilityPolicy::MailSession,
+
+        // Approval votes are accepted only on `oper.sock` / `Caller::local`.
+        "approval.vote" => VisibilityPolicy::OperatorOnly,
+
+        // Privileged or caller-private records: hidden from strangers, visible to
+        // the calling principal and to operators.
+        SWARM_RUN_METHOD
+        | "exposure.grant"
+        | "atlas.rebuild"
+        | "approval.challenge"
+        | "approval.spend"
+        | "approval.return"
+        | "crash.unlock-vault"
+        | "crash.vault_opened"
+        | "crash.vault_closed"
+        | "secret.add"
+        | "secret.broker_inject"
+        | "secret.broker_inject_denied"
+        | "secret.broker_sign"
+        | "secret.broker_sign_denied"
+        | "secret.crash_sanitized"
+        | "secret.custody_bind"
+        | "secret.export-raw"
+        | "secret.issue-ref"
+        | "secret.issue_ref"
+        | "secret.r3_declassify"
+        | "secret.raw_bytes_denied"
+        | "secret.reseal"
+        | "secret.revoke"
+        | "secret.rotate"
+        | "secret.sign"
+        | "secret.unlock"
+        | "secret.unlock_denied"
+        | "identity.approval_denied"
+        | "identity.auth"
+        | "identity.authenticate"
+        | "identity.bind-agent"
+        | "identity.bind_delegated_session"
+        | "identity.delegate"
+        | "identity.delegate_denied"
+        | "identity.delegated_bind_denied"
+        | "identity.enroll"
+        | "identity.enroll_denied"
+        | "identity.enroll_first_authority"
+        | "identity.login_denied"
+        | "identity.password-login"
+        | "identity.register_delegated_key"
+        | "identity.revoke"
+        | "identity.revoke_key"
+        | "mail.ack"
+        | "mail.mark_read" => VisibilityPolicy::PrincipalOnly,
+
+        // Explicit public allowlist for shared plane/workspace operations.
+        "allowance.settle"
+        | "allowance.spend"
+        | "anchor.capture"
+        | "audit.record"
+        | "budget.carve"
+        | "workspace.budget.carve"
+        | "config.authority_spend"
+        | "config.commit"
+        | "config.image_trial"
+        | "config.rollback"
+        | "config.trial.eval"
+        | "config.trial.start"
+        | "config.trial_confirmed"
+        | "config.views"
+        | "depot.publish"
+        | "exposure.cancel"
+        | "exposure.reconcile"
+        | "exposure.reserve"
+        | "lease.acquire"
+        | "log.gap"
+        | "oci.import"
+        | "oci.materialize"
+        | "service.fault"
+        | "service.restart"
+        | "service.start"
+        | "service.stop"
+        | "workspace.discard"
+        | "workspace.edit"
+        | "workspace.fork"
+        | "workspace.fork.edit"
+        | "workspace.init"
+        | "workspace.promote"
+        | "workspace.undo" => VisibilityPolicy::Public,
+
+        _ => VisibilityPolicy::OperatorOnly,
+    }
+}
+
+/// Shared `SessionEvent` visibility table by `event` (and `method` for
+/// `request.done`). Every unlisted event fails closed to `OperatorOnly`.
+pub fn event_visibility_policy(event: &str, method: Option<&str>) -> VisibilityPolicy {
+    match event {
+        crate::witness::REQUEST_DONE => {
+            method.map_or(VisibilityPolicy::OperatorOnly, method_visibility_policy)
+        }
+        crate::migration::TRANSCRIPT_IMPORT_EVENT => VisibilityPolicy::OperatorOnly,
+        "crash.vault_opened" | "crash.vault_closed" | "approval.spend" | "approval.return" => {
+            VisibilityPolicy::PrincipalOnly
+        }
+        "session.end"
+        | LEASE_RELEASE
+        | LEASE_RENEW
+        | LEASE_EXPIRE
+        | "workspace.epoch.advance"
+        | "workspace.idem.compact"
+        | "edit.refused"
+        | "log.cut" => VisibilityPolicy::Public,
+        _ => VisibilityPolicy::OperatorOnly,
+    }
+}
+
+/// Unified policy by principal, `WitnessKind`, `method`, and `event`.
+pub fn record_policy(rec: &WitnessRecord) -> VisibilityPolicy {
+    if rec.principal == ARCHIVE_IMPORTER_PRINCIPAL {
+        return VisibilityPolicy::OperatorOnly;
+    }
+    match rec.kind {
+        WitnessKind::SessionRegister
+        | WitnessKind::DepotPublish
+        | WitnessKind::LeaseAcquire
+        | WitnessKind::LeaseConflict => VisibilityPolicy::Public,
+        WitnessKind::MailIntent | WitnessKind::MailDeliver | WitnessKind::MailAck => {
+            VisibilityPolicy::MailSession
+        }
+        WitnessKind::OpIntent | WitnessKind::OpCommit => rec
+            .payload
+            .get("method")
+            .and_then(JsonValue::as_str)
+            .map_or(VisibilityPolicy::OperatorOnly, method_visibility_policy),
+        WitnessKind::SessionEvent => {
+            let event = rec.payload.get("event").and_then(JsonValue::as_str);
+            let method = rec.payload.get("method").and_then(JsonValue::as_str);
+            event.map_or(VisibilityPolicy::OperatorOnly, |ev| {
+                event_visibility_policy(ev, method)
+            })
+        }
+    }
+}
+
 /// Single visibility classification shared by `can_read_record` and `VisibleSeqMap`
-/// (`FOS-INV-32`, `#59294`, `#59299`, `#59322`).
+/// (`FOS-INV-32`, `#59294`, `#59299`, `#59322`, `#59587`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RecordVisibility {
     /// Visible to every caller.
     Public,
-    /// Visible to operators only (`system/archive-importer` or imported archive mail).
+    /// Visible to operators only (`system/archive-importer`, imported archive mail,
+    /// approval votes, or any unlisted record kind/method/event).
     OperatorOnly,
-    /// Visible to operators and the owning principal (`workspace.swarm.run`).
+    /// Visible to operators and the owning principal.
     PrincipalOnly(String),
     /// Visible to operators and the session owning the admitting `mail.send` op_id.
     MailOp(String),
@@ -728,10 +946,12 @@ pub(crate) struct VisibleSeqMap {
     /// `None` when every sequence `1..=visible_count` is visible (identity map).
     positions: Option<Vec<Option<u64>>>,
     pub(crate) visible_count: u64,
-    pub(crate) omitted_any: bool,
 }
 
 impl VisibleSeqMap {
+    pub(crate) fn has_hidden(&self) -> bool {
+        self.positions.is_some()
+    }
     pub(crate) fn position(&self, raw_seq: u64) -> Option<u64> {
         match &self.positions {
             None => (1..=self.visible_count)
@@ -889,10 +1109,12 @@ impl HostedAtlas {
     pub(crate) fn lookup_mail(
         &self,
         caller: &Caller,
+        method: &str,
         client_key: &str,
         request: Option<(&str, &str)>,
     ) -> MailLookup<'_> {
         let key = MailKey {
+            method: method.to_owned(),
             principal: caller.principal.clone(),
             session: caller.session.clone(),
             key: client_key.to_owned(),
@@ -953,39 +1175,42 @@ impl HostedAtlas {
         if operation.principal == ARCHIVE_IMPORTER_PRINCIPAL {
             return false;
         }
-        if operation.method == SWARM_RUN_METHOD {
-            return caller.principal == operation.principal;
+        match method_visibility_policy(&operation.method) {
+            VisibilityPolicy::Public => true,
+            VisibilityPolicy::OperatorOnly => false,
+            VisibilityPolicy::PrincipalOnly => caller.principal == operation.principal,
+            VisibilityPolicy::MailSession => {
+                let admission = self
+                    .mail_index
+                    .by_operation
+                    .get(&operation.op_id)
+                    .or_else(|| {
+                        let receipt = operation.receipt.as_ref()?;
+                        self.admission_for_message(receipt.get("message_id")?.as_str()?)
+                    });
+                admission.is_some_and(|a| a.owned_by(caller))
+            }
         }
-        if operation.method != "mail.send" {
-            return true;
-        }
-        let admission = self
-            .mail_index
-            .by_operation
-            .get(&operation.op_id)
-            .or_else(|| {
-                let receipt = operation.receipt.as_ref()?;
-                self.admission_for_message(receipt.get("message_id")?.as_str()?)
-            });
-        admission.is_some_and(|a| a.owned_by(caller))
     }
 
-    /// Classify one Witness record under the single visibility rule shared by
-    /// `can_read_record` and `VisibleSeqMap`.
+    /// Classify one Witness record under the single visibility table shared by
+    /// `can_read_record`, `can_read_operation`, and `VisibleSeqMap`.
     fn record_visibility(&self, rec: &WitnessRecord) -> RecordVisibility {
-        if rec.principal == ARCHIVE_IMPORTER_PRINCIPAL {
-            return RecordVisibility::OperatorOnly;
-        }
-        match rec.kind {
-            WitnessKind::MailIntent | WitnessKind::MailDeliver | WitnessKind::MailAck => rec
-                .payload
-                .get("message_id")
-                .and_then(JsonValue::as_str)
-                .and_then(|id| self.mail_index.allocated.get(id))
-                .cloned()
-                .map_or(RecordVisibility::OperatorOnly, RecordVisibility::MailOp),
-            _ => match rec.payload.get("method").and_then(JsonValue::as_str) {
-                Some("mail.send") => self
+        match record_policy(rec) {
+            VisibilityPolicy::Public => RecordVisibility::Public,
+            VisibilityPolicy::OperatorOnly => RecordVisibility::OperatorOnly,
+            VisibilityPolicy::PrincipalOnly => {
+                RecordVisibility::PrincipalOnly(rec.principal.clone())
+            }
+            VisibilityPolicy::MailSession => match rec.kind {
+                WitnessKind::MailIntent | WitnessKind::MailDeliver | WitnessKind::MailAck => rec
+                    .payload
+                    .get("message_id")
+                    .and_then(JsonValue::as_str)
+                    .and_then(|id| self.mail_index.allocated.get(id))
+                    .cloned()
+                    .map_or(RecordVisibility::OperatorOnly, RecordVisibility::MailOp),
+                _ => self
                     .operations
                     .get(&rec.op_id)
                     .and_then(|op| {
@@ -1001,8 +1226,6 @@ impl HostedAtlas {
                         }
                     })
                     .map_or(RecordVisibility::OperatorOnly, RecordVisibility::MailOp),
-                Some(SWARM_RUN_METHOD) => RecordVisibility::PrincipalOnly(rec.principal.clone()),
-                _ => RecordVisibility::Public,
             },
         }
     }
@@ -1057,11 +1280,43 @@ impl HostedAtlas {
             return Err(mail_fault(rec, "empty recipient"));
         }
         let idempotency_key = req_str(&rec.payload, "idempotency_key")?;
+        let subject = req_str(&rec.payload, "subject")?;
+        let body_digest = req_str(&rec.payload, "body_digest")?;
         let imported = rec
             .payload
             .get("imported")
             .map(ImportedMailOrigin::from_json)
             .transpose()?;
+        if let Some(origin) = &imported {
+            let Some(obj) = rec.payload.as_object() else {
+                return Err(mail_fault(rec, "imported mail payload must be an object"));
+            };
+            if obj.len() != 6 {
+                return Err(mail_fault(
+                    rec,
+                    "imported mail payload must have exact 6 fields",
+                ));
+            }
+            if recipient.contains('\0') || subject.contains('\0') {
+                return Err(mail_fault(
+                    rec,
+                    "imported mail recipient or subject contains NUL",
+                ));
+            }
+            let _ = parse_blake3_hex(&body_digest)?;
+            let expected_id = crate::migration::imported_mail_stable_id(
+                &origin.archive_kind,
+                &origin.project_slug,
+                origin.archive_message_id,
+                &recipient,
+            );
+            if message_id != expected_id {
+                return Err(mail_fault(
+                    rec,
+                    "imported message_id does not match canonical stable id",
+                ));
+            }
+        }
         let is_import = self.mail_index.is_import_delivery(
             rec,
             &message_id,
@@ -1087,8 +1342,8 @@ impl HostedAtlas {
             sender: rec.principal.clone(),
             recipient: recipient.clone(),
             idempotency_key,
-            subject: req_str(&rec.payload, "subject")?,
-            body_digest: req_str(&rec.payload, "body_digest")?,
+            subject,
+            body_digest,
             delivered_count: 1,
             acked: false,
             imported,
@@ -1404,7 +1659,7 @@ impl HostedAtlas {
                 self.leases.apply(rec)?;
                 if is_request_done(rec.kind, &rec.payload) {
                     let method = req_str(&rec.payload, "method")?;
-                    if method == "mail.send" {
+                    if matches!(method.as_str(), "mail.send" | "mail.reply") {
                         self.check_mail_receipt(rec, true)?;
                     }
                     let op = self.request(&rec.op_id, &rec.principal, method, rec.seq)?;
@@ -1435,7 +1690,7 @@ impl HostedAtlas {
             }
             WitnessKind::OpIntent => {
                 let method = req_str(&rec.payload, "method")?;
-                let mail = (method == "mail.send")
+                let mail = matches!(method.as_str(), "mail.send" | "mail.reply")
                     .then(|| self.check_mail_intent(rec))
                     .transpose()?;
                 self.begin_request(rec)?;
@@ -1467,7 +1722,7 @@ impl HostedAtlas {
             }
             WitnessKind::OpCommit => {
                 let method = req_str(&rec.payload, "method")?;
-                if method == "mail.send" {
+                if matches!(method.as_str(), "mail.send" | "mail.reply") {
                     self.check_mail_receipt(rec, false)?;
                 }
                 self.begin_request(rec)?;
@@ -1554,7 +1809,6 @@ impl HostedAtlas {
             return VisibleSeqMap {
                 positions: None,
                 visible_count: self.applied_seq,
-                omitted_any: false,
             };
         }
         let any_hidden = self
@@ -1565,7 +1819,6 @@ impl HostedAtlas {
             return VisibleSeqMap {
                 positions: None,
                 visible_count: self.applied_seq,
-                omitted_any: false,
             };
         }
         let len = usize::try_from(self.applied_seq).unwrap_or(0);
@@ -1582,7 +1835,6 @@ impl HostedAtlas {
         VisibleSeqMap {
             positions: Some(positions),
             visible_count,
-            omitted_any: visible_count < self.applied_seq,
         }
     }
 
@@ -1713,7 +1965,6 @@ impl HostedAtlas {
             let seq_map = VisibleSeqMap {
                 positions: None,
                 visible_count: self.applied_seq,
-                omitted_any: false,
             };
             return (self.to_query_json(), seq_map);
         }
@@ -1724,6 +1975,7 @@ impl HostedAtlas {
         let sessions: Vec<JsonValue> = self
             .sessions
             .values()
+            .filter(|s| s.principal != ARCHIVE_IMPORTER_PRINCIPAL)
             .map(|s| {
                 JsonValue::obj(vec![
                     ("session_id", JsonValue::str_val(&s.session_id)),
@@ -1747,6 +1999,7 @@ impl HostedAtlas {
         let leases: Vec<JsonValue> = self
             .leases
             .all()
+            .filter(|l| l.holder != ARCHIVE_IMPORTER_PRINCIPAL)
             .map(|l| {
                 JsonValue::obj(vec![
                     ("path", JsonValue::str_val(&l.path)),
@@ -1781,6 +2034,7 @@ impl HostedAtlas {
         let depot_roots: Vec<JsonValue> = self
             .depot_roots
             .values()
+            .filter(|r| r.owner != ARCHIVE_IMPORTER_PRINCIPAL)
             .map(|r| {
                 JsonValue::obj(vec![
                     ("domain", JsonValue::str_val(&r.domain)),
@@ -1880,4 +2134,223 @@ fn req_str(v: &JsonValue, key: &str) -> Result<String, PlaneError> {
         .and_then(JsonValue::as_str)
         .map(String::from)
         .ok_or_else(|| PlaneError::ChainTampered(format!("missing string field `{key}`")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_rec(
+        seq: u64,
+        prev_hash: &str,
+        op_id: &str,
+        principal: &str,
+        kind: WitnessKind,
+        payload: JsonValue,
+    ) -> WitnessRecord {
+        let record_hash =
+            WitnessRecord::compute_hash(seq, prev_hash, op_id, principal, kind, &payload);
+        WitnessRecord {
+            seq,
+            prev_hash: prev_hash.to_owned(),
+            op_id: op_id.to_owned(),
+            principal: principal.to_owned(),
+            kind,
+            payload,
+            record_hash,
+        }
+    }
+
+    /// Mail #59587 (2C.1 & 2C.2): `scoped_query_for` must filter
+    /// `ARCHIVE_IMPORTER_PRINCIPAL` out of `sessions`, `leases`, and `depot_roots`
+    /// (matching `atlasd`), and `transcript.import` must have its own `OperatorOnly`
+    /// row in the shared event visibility table independent of principal name.
+    #[test]
+    fn fos_59587_2c_importer_filtered_from_scoped_atlas_and_transcript_import_operator_only() {
+        let mut atlas = HostedAtlas::empty();
+        let mut prev = GENESIS_HASH.to_owned();
+        let mut seq = 0u64;
+        let mut push = |op_id: &str, principal: &str, kind: WitnessKind, payload: JsonValue| {
+            seq += 1;
+            let rec = mk_rec(seq, &prev, op_id, principal, kind, payload);
+            prev = rec.record_hash.clone();
+            atlas.apply(&rec).unwrap();
+        };
+
+        push(
+            "op-bob-reg",
+            "bob",
+            WitnessKind::SessionRegister,
+            JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val("sess_bob")),
+                ("alias", JsonValue::str_val("bob")),
+                ("zone_id", JsonValue::str_val("z-main")),
+                ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
+            ]),
+        );
+        push(
+            "op-imp-reg",
+            ARCHIVE_IMPORTER_PRINCIPAL,
+            WitnessKind::SessionRegister,
+            JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val("sess_imp")),
+                ("alias", JsonValue::str_val("importer")),
+                ("zone_id", JsonValue::str_val("z-imp")),
+                ("posture", JsonValue::str_val("OBSERVE_ONLY")),
+            ]),
+        );
+        push(
+            "op-imp-lease",
+            ARCHIVE_IMPORTER_PRINCIPAL,
+            WitnessKind::LeaseAcquire,
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val("imp/hidden.txt")),
+                ("lease_id", JsonValue::str_val("lease-1")),
+                ("fence_token", JsonValue::Int(1)),
+            ]),
+        );
+        push(
+            "op-imp-depot",
+            ARCHIVE_IMPORTER_PRINCIPAL,
+            WitnessKind::DepotPublish,
+            JsonValue::obj(vec![
+                ("domain", JsonValue::str_val("imp-domain")),
+                ("root_name", JsonValue::str_val("hidden-root")),
+                (
+                    "digest",
+                    JsonValue::str_val(
+                        "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    ),
+                ),
+                ("generation", JsonValue::Int(1)),
+            ]),
+        );
+
+        let file_digest = "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let tr_id = crate::migration::imported_transcript_record_id(
+            "codex",
+            "sess-2c-private",
+            256,
+            file_digest,
+        );
+        push(
+            &format!("op-{tr_id}"),
+            ARCHIVE_IMPORTER_PRINCIPAL,
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                (
+                    "event",
+                    JsonValue::str_val(crate::migration::TRANSCRIPT_IMPORT_EVENT),
+                ),
+                ("record_id", JsonValue::str_val(&tr_id)),
+                ("program", JsonValue::str_val("codex")),
+                ("session_id", JsonValue::str_val("sess-2c-private")),
+                ("first_time", JsonValue::Null),
+                ("last_time", JsonValue::Null),
+                (
+                    "line_counts",
+                    JsonValue::obj(vec![("message", JsonValue::Int(3))]),
+                ),
+                ("bytes", JsonValue::Int(256)),
+                ("file_digest", JsonValue::str_val(file_digest)),
+                ("posture", JsonValue::str_val("OBSERVE_ONLY")),
+                ("previous", JsonValue::Null),
+            ]),
+        );
+
+        let bob = Caller {
+            principal: "bob".into(),
+            session: Some("sess_bob".into()),
+            ..Caller::default()
+        };
+        let scoped = atlas.query_for(&bob);
+        assert_eq!(
+            scoped.get("applied_seq").and_then(JsonValue::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            scoped
+                .get("sessions")
+                .and_then(JsonValue::as_array)
+                .map(<[JsonValue]>::len),
+            Some(1),
+            "ARCHIVE_IMPORTER_PRINCIPAL session must be filtered out: {scoped:?}"
+        );
+        assert_eq!(
+            scoped
+                .get("leases")
+                .and_then(JsonValue::as_array)
+                .map(<[JsonValue]>::len),
+            Some(0),
+            "ARCHIVE_IMPORTER_PRINCIPAL lease must be filtered out: {scoped:?}"
+        );
+        assert_eq!(
+            scoped
+                .get("depot_roots")
+                .and_then(JsonValue::as_array)
+                .map(<[JsonValue]>::len),
+            Some(0),
+            "ARCHIVE_IMPORTER_PRINCIPAL depot_root must be filtered out: {scoped:?}"
+        );
+        let wire = scoped.to_canonical_string();
+        for forbidden in [
+            ARCHIVE_IMPORTER_PRINCIPAL,
+            "sess_imp",
+            "imp/hidden.txt",
+            "hidden-root",
+            "sess-2c-private",
+        ] {
+            assert!(!wire.contains(forbidden), "leaked `{forbidden}`: {wire}");
+        }
+
+        // Operators retain all importer entries.
+        let whole = atlas.query_for(&Caller::local("op"));
+        assert_eq!(
+            whole.get("applied_seq").and_then(JsonValue::as_u64),
+            Some(5)
+        );
+        assert_eq!(
+            whole
+                .get("sessions")
+                .and_then(JsonValue::as_array)
+                .map(<[JsonValue]>::len),
+            Some(2)
+        );
+        assert_eq!(
+            whole
+                .get("leases")
+                .and_then(JsonValue::as_array)
+                .map(<[JsonValue]>::len),
+            Some(1)
+        );
+        assert_eq!(
+            whole
+                .get("depot_roots")
+                .and_then(JsonValue::as_array)
+                .map(<[JsonValue]>::len),
+            Some(1)
+        );
+
+        // 2C.2: explicit `transcript.import` event row classifies as `OperatorOnly`
+        // regardless of principal name.
+        assert_eq!(
+            event_visibility_policy(crate::migration::TRANSCRIPT_IMPORT_EVENT, None),
+            VisibilityPolicy::OperatorOnly
+        );
+        let non_importer_tr = mk_rec(
+            1,
+            GENESIS_HASH,
+            "op-tr-other",
+            "ann",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![(
+                "event",
+                JsonValue::str_val(crate::migration::TRANSCRIPT_IMPORT_EVENT),
+            )]),
+        );
+        assert_eq!(
+            record_policy(&non_importer_tr),
+            VisibilityPolicy::OperatorOnly
+        );
+    }
 }

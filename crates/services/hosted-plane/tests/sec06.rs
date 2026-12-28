@@ -9,7 +9,7 @@ use std::process::Command;
 
 #[test]
 fn fos_2hpa_fos_x5o8_challenge_summary_auth_replay_and_independent_reviewer() {
-    let dir = env::temp_dir().join(format!("fos-sec06-unit-{}", std::process::id()));
+    let dir = hosted_plane::witness::short_test_dir("sec06");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp profile");
     let report = run_sec06_integrated(&dir, "unit-sec06", 1).expect("sec06 integrated");

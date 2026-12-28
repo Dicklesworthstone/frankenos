@@ -8,9 +8,28 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Maximum byte length of a Unix-domain socket pathname (excluding the trailing NUL).
+///
+/// Source: published `unix(7)` manual page (`sockaddr_un.sun_path` is 108 bytes including
+/// the terminating NUL on Linux, leaving 107 path bytes) and BSD/macOS `unix(4)`
+/// (`sockaddr_un.sun_path` is 104 bytes including the terminating NUL, leaving 103 path bytes).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub const UNIX_SOCKET_PATH_MAX_BYTES: usize = 107;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub const UNIX_SOCKET_PATH_MAX_BYTES: usize = 103;
+
+/// Longest fixed Unix-domain socket name placed directly in a hosted profile directory
+/// (`broker.sock` is 11 bytes, longer than `nerve.sock` (10), `oper.sock` (9), `mcp.sock` (8),
+/// and the `.s/s` / `.s/b` staging paths (4)).
+pub const PROFILE_LONGEST_SOCKET_NAME: &str = "broker.sock";
+
+static NEXT_SHORT_TEST_DIR: AtomicU64 = AtomicU64::new(1);
 
 const TWO_WRITERS: &str =
     "Two writers may have appended at the same time. The log is kept as it is";
@@ -64,13 +83,25 @@ pub enum PlaneError {
         seq: u64,
         reason: String,
     },
+    /// A Unix-domain socket path exceeds the operating system's `sockaddr_un.sun_path` limit.
+    SocketPathTooLong {
+        path: String,
+        len: usize,
+        limit: usize,
+    },
     Depot(String),
     Io(String),
 }
 
 impl std::fmt::Display for PlaneError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::SocketPathTooLong { path, len, limit } => write!(
+                f,
+                "Unix socket path `{path}` is {len} bytes, exceeding this system's {limit}-byte limit (sockaddr_un.sun_path); choose a shorter --profile directory or socket path"
+            ),
+            other => write!(f, "{other:?}"),
+        }
     }
 }
 
@@ -176,6 +207,72 @@ fn pre_resolve_for_jail_check(path: &Path) -> Result<PathBuf, PlaneError> {
         resolved.push(seg);
     }
     Ok(resolved)
+}
+
+/// Check that a single Unix-domain socket path fits within this operating system's
+/// `sockaddr_un.sun_path` limit before any bind, connect, or filesystem side effect.
+pub fn check_unix_socket_path(path: &Path) -> Result<(), PlaneError> {
+    let len = path.as_os_str().as_bytes().len();
+    if len > UNIX_SOCKET_PATH_MAX_BYTES {
+        return Err(PlaneError::SocketPathTooLong {
+            path: path.display().to_string(),
+            len,
+            limit: UNIX_SOCKET_PATH_MAX_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Check before any filesystem effect that a hosted profile's longest Unix-domain
+/// socket path (`<canonical profile_root>/broker.sock`) fits within this operating
+/// system's `sockaddr_un.sun_path` limit.
+pub fn check_profile_socket_paths(profile_root: &Path) -> Result<(), PlaneError> {
+    ProfileJail::validate_root_path(profile_root)?;
+    let resolved = pre_resolve_for_jail_check(profile_root)?;
+    check_unix_socket_path(&resolved.join(PROFILE_LONGEST_SOCKET_NAME))
+}
+
+/// Choose a short unique directory path whose hosted sockets fit comfortably below
+/// [`UNIX_SOCKET_PATH_MAX_BYTES`], regardless of how long `TMPDIR` or `tag` is.
+pub fn short_test_dir(tag: &str) -> PathBuf {
+    short_test_dir_in(&std::env::temp_dir(), tag)
+}
+
+/// Pure variant of [`short_test_dir`] parameterized by the candidate temp root for testing.
+pub fn short_test_dir_in(env_tmp: &Path, tag: &str) -> PathBuf {
+    let seq = NEXT_SHORT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let short_tag: String = tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(10)
+        .collect();
+    let short_tag = short_tag.trim_matches('-');
+    let leaf = if short_tag.is_empty() {
+        format!("f-{pid}-{seq}")
+    } else {
+        format!("f-{pid}-{seq}-{short_tag}")
+    };
+    // Keep >= 24 bytes of headroom beyond `PROFILE_LONGEST_SOCKET_NAME` so tests
+    // that append sibling/child names (`.ws`, `/profile`, `/sub`) never hit `sun_path`.
+    const TEST_SUBPATH_HEADROOM: usize = 24;
+    let env_candidate = env_tmp.join(&leaf);
+    let fits_in_env = pre_resolve_for_jail_check(&env_candidate).is_ok_and(|resolved| {
+        if is_forbidden_live_path(&resolved) {
+            return false;
+        }
+        let longest_len = resolved
+            .join(PROFILE_LONGEST_SOCKET_NAME)
+            .as_os_str()
+            .as_bytes()
+            .len();
+        longest_len.saturating_add(TEST_SUBPATH_HEADROOM) <= UNIX_SOCKET_PATH_MAX_BYTES
+    });
+    if fits_in_env {
+        env_candidate
+    } else {
+        PathBuf::from("/tmp").join(leaf)
+    }
 }
 
 /// Strictly confines every hosted Witness, Depot, Atlas, and Unix-socket path
@@ -2956,7 +3053,7 @@ pub(crate) mod settle_tests {
     }
 
     pub(crate) fn profile(name: &str) -> (PathBuf, ProfileJail) {
-        let root = std::env::temp_dir().join(format!("settle-{name}-{}", std::process::id()));
+        let root = short_test_dir(name);
         fs::create_dir(&root).unwrap();
         let jail = ProfileJail::open(&root).unwrap();
         (root, jail)
@@ -3366,11 +3463,7 @@ pub(crate) mod settle_tests {
         );
 
         if let Ok(wide_usize) = usize::try_from(wide) {
-            let root = std::env::temp_dir().join(format!(
-                "fos-witness-58993-{}-{}",
-                std::process::id(),
-                wide
-            ));
+            let root = short_test_dir("w58993");
             if root.exists() {
                 fs::remove_dir_all(&root).unwrap();
             }
@@ -3515,5 +3608,92 @@ pub(crate) mod settle_tests {
             reopen.is_ok(),
             "crash during genesis MMR sidecar creation permanently bricked empty log: {reopen:?}"
         );
+    }
+
+    #[test]
+    fn fos_59528_short_test_dir_ignores_long_tmpdir_and_tag() {
+        let long_tmp = PathBuf::from(format!("/tmp/{}", "a".repeat(120)));
+        let long_tag = "fos_vcejd_planted_mistakes_turn_table_red_extra_long_tag_name";
+        let chosen = short_test_dir_in(&long_tmp, long_tag);
+        assert!(
+            chosen.starts_with("/tmp"),
+            "long TMPDIR must fall back to /tmp: {}",
+            chosen.display()
+        );
+        assert!(
+            !chosen.starts_with(&long_tmp),
+            "must not place socket dir inside oversized TMPDIR: {}",
+            chosen.display()
+        );
+        check_profile_socket_paths(&chosen).expect("chosen short test dir must fit sun_path");
+
+        let forbidden_tmp = PathBuf::from("/var/run/fos-forbidden-tmpdir");
+        let chosen_non_live = short_test_dir_in(&forbidden_tmp, "ok");
+        assert!(
+            chosen_non_live.starts_with("/tmp"),
+            "forbidden TMPDIR must fall back to /tmp: {}",
+            chosen_non_live.display()
+        );
+        check_profile_socket_paths(&chosen_non_live).expect("fallback dir must fit sun_path");
+    }
+
+    #[test]
+    fn fos_59528_check_profile_socket_paths_exact_and_one_over() {
+        let base = short_test_dir("bnd");
+        fs::create_dir_all(&base).unwrap();
+        let canon_base = fs::canonicalize(&base).unwrap();
+        let suffix_len = 1 + PROFILE_LONGEST_SOCKET_NAME.len();
+        let prefix_len = canon_base.as_os_str().as_bytes().len() + 1;
+        assert!(
+            UNIX_SOCKET_PATH_MAX_BYTES > prefix_len + suffix_len,
+            "base dir {} too long for boundary test",
+            canon_base.display()
+        );
+        let exact_leaf_len = UNIX_SOCKET_PATH_MAX_BYTES - prefix_len - suffix_len;
+        let exact_dir = canon_base.join("e".repeat(exact_leaf_len));
+        let over_dir = canon_base.join("o".repeat(exact_leaf_len + 1));
+
+        assert_eq!(
+            exact_dir
+                .join(PROFILE_LONGEST_SOCKET_NAME)
+                .as_os_str()
+                .as_bytes()
+                .len(),
+            UNIX_SOCKET_PATH_MAX_BYTES
+        );
+        assert_eq!(
+            over_dir
+                .join(PROFILE_LONGEST_SOCKET_NAME)
+                .as_os_str()
+                .as_bytes()
+                .len(),
+            UNIX_SOCKET_PATH_MAX_BYTES + 1
+        );
+
+        check_profile_socket_paths(&exact_dir).expect("exact-fit profile must be accepted");
+        let err = check_profile_socket_paths(&over_dir)
+            .expect_err("profile 1 byte over limit must be refused");
+        match &err {
+            PlaneError::SocketPathTooLong { path, len, limit } => {
+                assert!(path.ends_with(PROFILE_LONGEST_SOCKET_NAME), "{path}");
+                assert_eq!(*len, UNIX_SOCKET_PATH_MAX_BYTES + 1);
+                assert_eq!(*limit, UNIX_SOCKET_PATH_MAX_BYTES);
+            }
+            other => panic!("expected SocketPathTooLong, got {other:?}"),
+        }
+        let msg = err.to_string();
+        assert!(msg.contains(PROFILE_LONGEST_SOCKET_NAME), "{msg}");
+        assert!(
+            msg.contains(&(UNIX_SOCKET_PATH_MAX_BYTES + 1).to_string()),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(&UNIX_SOCKET_PATH_MAX_BYTES.to_string()),
+            "{msg}"
+        );
+        assert!(msg.contains("shorter"), "{msg}");
+        assert!(!exact_dir.exists(), "check must not create exact_dir");
+        assert!(!over_dir.exists(), "check must not create over_dir");
+        fs::remove_dir_all(&base).unwrap();
     }
 }

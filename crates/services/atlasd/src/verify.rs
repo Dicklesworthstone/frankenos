@@ -2990,12 +2990,13 @@ mod tests {
         assert_eq!(exit_code(&bad_log), 14);
 
         // 7. Forked/shorter valid log at the anchor -> `unknown` (`anchor_not_reached` / `anchor_history_diverged`).
+        // Every caller sees `edit.refused`, so the fork has the same length for each of them.
         let mut forked = Log::new();
         forked.add(
             "agent:ada",
             "fork-1",
             WitnessKind::SessionEvent,
-            obj(&[("event", "situation.read")]),
+            obj(&[("event", "edit.refused")]),
         );
         let short_profile = write_profile("short", &forked);
         let short_res = run_verify(&[
@@ -3016,7 +3017,7 @@ mod tests {
                 "agent:ada",
                 &format!("fork-{n}"),
                 WitnessKind::SessionEvent,
-                obj(&[("event", "situation.read")]),
+                obj(&[("event", "edit.refused")]),
             );
         }
         let fork_profile = write_profile("forked", &forked);

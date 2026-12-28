@@ -13,6 +13,7 @@
 
 use crate::ext4_volume::{EntryKind, Ext4DirEntry, Ext4FsckReport, Ext4Stat, Ext4Volume};
 use crate::plane_client::{JsonVal, parse_json};
+use nervec::plane_session::check_unix_socket_path;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -835,6 +836,9 @@ impl Failure {
 }
 
 fn send_frame(sock_path: &Path, payload: &JsonVal) -> Result<JsonVal, Failure> {
+    if let Err(err) = check_unix_socket_path(sock_path) {
+        return Err(Failure::NotSent(format!("SOCKET_PATH_TOO_LONG: {err}")));
+    }
     let encoded = payload.to_json_string();
     if encoded.len() + 1 > MAX_FFSD_FRAME_BYTES {
         let why = "FRAME_TOO_LARGE: request exceeds 16 MiB ffsd limit";
@@ -1050,5 +1054,20 @@ mod tests {
         }
         let (read, _) = against("read", &[LOST], |client| client.read_file("/log"));
         assert_eq!(ffsd_exit(&read.unwrap_err()), 7);
+    }
+
+    #[test]
+    fn fos_59528_ffsd_client_refuses_socket_path_one_byte_over_limit() {
+        let limit = nervec::plane_session::UNIX_SOCKET_PATH_MAX_BYTES;
+        let over = PathBuf::from(format!("/{}", "f".repeat(limit)));
+        let err = FfsdClient::connect(over.clone(), "alice".into(), None)
+            .expect_err("oversized ffsd socket path must fail closed");
+        assert!(err.starts_with("SOCKET_PATH_TOO_LONG: "), "{err}");
+        assert!(err.contains(&over.to_string_lossy().into_owned()), "{err}");
+        assert!(err.contains(&(limit + 1).to_string()), "{err}");
+        assert!(err.contains(&limit.to_string()), "{err}");
+        assert!(err.contains("shorter"), "{err}");
+        assert!(!err.contains("FFSD_UNAVAILABLE"), "{err}");
+        assert_eq!(ffsd_exit(&err), 2);
     }
 }

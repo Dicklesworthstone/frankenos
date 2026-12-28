@@ -10,6 +10,7 @@ use fos_sh::exec::{ShellState, sha256_hex};
 use fos_sh::ffsd_client::FfsdClient;
 use fos_sh::plane_client::{JsonVal, PlaneClient, PlaneError, exit_for_class, parse_json};
 use fos_sh::run_run01_self_test;
+use nervec::plane_session::check_unix_socket_path;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
@@ -236,12 +237,12 @@ fn main() -> ExitCode {
         let canary = env::var("FOS_RUN01_CANARY")
             .unwrap_or_else(|_| "RUN01_DEFAULT_CANARY_DO_NOT_LEAK".to_string());
         let report = run_run01_self_test(nerve_dir.as_deref(), &canary);
-        println!("{report}");
-        return if report.contains("\"all_passed\":true") {
-            ExitCode::SUCCESS
+        let code = if report.contains("\"all_passed\":true") {
+            0
         } else {
-            ExitCode::from(1)
+            1
         };
+        return exit_with(show(&format!("{report}\n"), "").map(|()| code));
     }
 
     if plane_self_test {
@@ -258,13 +259,21 @@ fn main() -> ExitCode {
         return run_ffsd_self_test(ffsd_bin.as_deref());
     }
 
-    let effective_ffsd_sock = ffsd_sock.or_else(|| env::var_os("FOS_FFSD_SOCK").map(PathBuf::from));
+    let effective_ffsd_sock = ffsd_sock.or_else(|| {
+        env::var_os("FOS_FFSD_SOCK")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
     if root_image.is_some() && effective_ffsd_sock.is_some() {
         eprintln!("fos-sh: cannot specify both --root-image and --ffsd-sock/FOS_FFSD_SOCK");
         return ExitCode::from(2);
     }
 
     let mut sh = if let Some(sock) = effective_ffsd_sock {
+        if let Err(err) = check_unix_socket_path(&sock) {
+            eprintln!("fos-sh: SOCKET_PATH_TOO_LONG: {err}");
+            return ExitCode::from(2);
+        }
         let client_id = ffsd_client_id.unwrap_or_else(|| format!("fos-sh-{}", std::process::id()));
         match ShellState::with_ffsd_root(sock, client_id, ffsd_mount_gen) {
             Ok(s) => s,
@@ -289,8 +298,16 @@ fn main() -> ExitCode {
     } else {
         ShellState::new()
     };
-    let effective_sock = nerve_sock.or_else(|| env::var_os("FOS_NERVE_SOCK").map(PathBuf::from));
+    let effective_sock = nerve_sock.or_else(|| {
+        env::var_os("FOS_NERVE_SOCK")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
     if let Some(sock) = effective_sock {
+        if let Err(err) = check_unix_socket_path(&sock) {
+            eprintln!("fos-sh: SOCKET_PATH_TOO_LONG: {err}");
+            return ExitCode::from(2);
+        }
         sh.set_nerve_socket(sock);
     }
 
@@ -520,6 +537,10 @@ fn run_mcp_subcommand(
     let resolved_profile = if let Some(p) = profile {
         Some(p)
     } else if let Some(sock) = nerve_sock {
+        if let Err(err) = check_unix_socket_path(&sock) {
+            eprintln!("fos mcp serve: SOCKET_PATH_TOO_LONG: {err}");
+            return ExitCode::from(2);
+        }
         let Some(raw_parent) = sock.parent() else {
             eprintln!(
                 "fos mcp serve: --nerve-sock `{}` has no parent directory",
@@ -532,7 +553,12 @@ fn run_mcp_subcommand(
         } else {
             raw_parent.to_path_buf()
         };
-        if fs::symlink_metadata(parent.join("mcp.sock")).is_err() {
+        let mcp_sock = parent.join("mcp.sock");
+        if let Err(err) = check_unix_socket_path(&mcp_sock) {
+            eprintln!("fos mcp serve: SOCKET_PATH_TOO_LONG: {err}");
+            return ExitCode::from(2);
+        }
+        if fs::symlink_metadata(&mcp_sock).is_err() {
             eprintln!(
                 "fos mcp serve: no mcp.sock beside --nerve-sock `{}`",
                 sock.display()
@@ -540,26 +566,38 @@ fn run_mcp_subcommand(
             return ExitCode::from(2);
         }
         Some(parent)
+    } else if let Some(p) = env::var_os("FOS_PLANE_PROFILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        Some(p)
+    } else if let Some(sock) = env::var_os("FOS_NERVE_SOCK")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        if let Err(err) = check_unix_socket_path(&sock) {
+            eprintln!("fos mcp serve: SOCKET_PATH_TOO_LONG: {err}");
+            return ExitCode::from(2);
+        }
+        let parent = sock.parent().map(|raw_parent| {
+            if raw_parent.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                raw_parent.to_path_buf()
+            }
+        });
+        if let Some(parent) = parent {
+            let mcp_sock = parent.join("mcp.sock");
+            if let Err(err) = check_unix_socket_path(&mcp_sock) {
+                eprintln!("fos mcp serve: SOCKET_PATH_TOO_LONG: {err}");
+                return ExitCode::from(2);
+            }
+            fs::symlink_metadata(&mcp_sock).is_ok().then_some(parent)
+        } else {
+            None
+        }
     } else {
-        env::var_os("FOS_PLANE_PROFILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                let sock = env::var_os("FOS_NERVE_SOCK")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)?;
-                let raw_parent = sock.parent()?;
-                let parent = if raw_parent.as_os_str().is_empty() {
-                    PathBuf::from(".")
-                } else {
-                    raw_parent.to_path_buf()
-                };
-                if fs::symlink_metadata(parent.join("mcp.sock")).is_ok() {
-                    Some(parent)
-                } else {
-                    None
-                }
-            })
+        None
     };
     let Some(profile_dir) = resolved_profile else {
         eprintln!("fos mcp serve: missing --profile <dir> (or FOS_PLANE_PROFILE)");
@@ -576,7 +614,12 @@ fn run_mcp_subcommand(
 
     let mut gateway = Command::new(&hosted_bin);
     if let Some(actor) = &actor {
-        let mut client = PlaneClient::new(profile_dir.join("nerve.sock"));
+        let nerve_path = profile_dir.join("nerve.sock");
+        if let Err(err) = check_unix_socket_path(&nerve_path) {
+            eprintln!("fos mcp serve: SOCKET_PATH_TOO_LONG: {err}");
+            return ExitCode::from(2);
+        }
+        let mut client = PlaneClient::new(nerve_path);
         match client.secret_for(actor) {
             // Not an argument, which every user of the machine can read.
             Ok(secret) => gateway
@@ -586,6 +629,7 @@ fn run_mcp_subcommand(
                 eprintln!("fos mcp serve: no session for `{actor}`: {e}");
                 let code = match &e {
                     PlaneError::Remote { class, .. } => exit_for_class(class),
+                    PlaneError::SocketPathTooLong(_) => exit_for_class("usage"),
                     _ => 7,
                 };
                 return ExitCode::from(u8::try_from(code).unwrap_or(7));
@@ -616,10 +660,7 @@ fn run_mcp_subcommand(
 
 fn run_plane_self_test(explicit_bin: Option<&Path>, person: &str) -> ExitCode {
     match run_plane_self_test_inner(explicit_bin, person) {
-        Ok(report) => {
-            println!("{report}");
-            ExitCode::SUCCESS
-        }
+        Ok(report) => exit_with(show(&format!("{report}\n"), "").map(|()| 0)),
         Err(msg) => {
             eprintln!("fos-sh --plane-self-test FAILED: {msg}");
             ExitCode::from(1)
@@ -1116,25 +1157,28 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
             ));
         }
 
-        // 16. Zone destroy revokes authority token and refuses subsequent exec
-        let (code, tok_out, err) = eval_cmd(&mut sh, "fos zone token dev")?;
-        let old_tok = tok_out.trim().to_string();
-        if code != 0 || old_tok.is_empty() {
-            return Err(format!("T16 zone token failed: code={code} err={err}"));
+        // 16. Zone destroy closes the zone and refuses subsequent exec; removed
+        //     `token`/`check-auth` subcommands fail closed (real auth lives in T17).
+        let (code, _out, err) = eval_cmd(&mut sh, "fos zone token dev")?;
+        if code != 2 || !err.contains("unknown action") {
+            return Err(format!(
+                "T16 removed zone token must exit 2: code={code} err={err}"
+            ));
         }
         let (code, out, err) = eval_cmd(&mut sh, "fos zone destroy dev")?;
-        if code != 0 || !out.contains("destroyed=dev") {
+        if code != 0
+            || !out.contains("destroyed=dev")
+            || out.contains("retired_region=")
+            || out.contains("retired_token=")
+        {
             return Err(format!(
                 "T16 zone destroy failed: code={code} out={out} err={err}"
             ));
         }
-        let (code, out, err) = eval_cmd(
-            &mut sh,
-            &format!("echo {old_tok} | fos zone check-auth dev"),
-        )?;
-        if code != 5 || !out.contains("REVOKED_AUTHORITY") {
+        let (code, out, err) = eval_cmd(&mut sh, "echo fake | fos zone check-auth dev")?;
+        if code != 2 || !err.contains("unknown action") || out.contains("AUTHORIZED") {
             return Err(format!(
-                "T16 revoked authority check failed: code={code} out={out} err={err}"
+                "T16 removed zone check-auth must exit 2: code={code} out={out} err={err}"
             ));
         }
         let (code, _out, err) = eval_cmd(&mut sh, "fos zone exec dev -- /bin/probe")?;
@@ -1762,7 +1806,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
             ));
         }
 
-        // T32: Guarded config trial with withheld health -> automatic LKG revert advancing history!
+        // T32: Guarded config trial with withheld health -> automatic LKG revert after window_ms!
         let (code, out, err) = eval_cmd(
             &mut sh,
             &format!(
@@ -1774,6 +1818,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
                 "T32 config trial-start failed: code={code} out={out} err={err}"
             ));
         }
+        std::thread::sleep(std::time::Duration::from_millis(1100));
         let (code, out, err) = eval_cmd(
             &mut sh,
             "fos config trial-eval --withhold --actor admin:net",
@@ -2652,8 +2697,17 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
             ));
         }
 
-        // T50: Clearance-Scoped Situation Capsule (`AGT.09` / `fos-86dfk`): stale capture refusal
-        // + all 5 epistemic states (`Known`, `Stale`, `Absent`, `Unknown`, `Withheld`)!
+        // T50: Clearance-Scoped Situation Capsule (`AGT.09` / `fos-86dfk`): stale capture refusal,
+        // live 8-field capsule over real state (no invented placeholders), public `vault_custody`
+        // withheld, per-caller `caller_sessions` naming the session registered by this test, and
+        // unapproved secret-clearance refusal!
+        let rec2_j = parse_json(&rec2_raw).map_err(|e| format!("T50 parse T49 rec2: {e}"))?;
+        let expected_budget_avail = rec2_j
+            .get("data")
+            .and_then(|d| d.get("available"))
+            .and_then(JsonVal::as_str)
+            .ok_or_else(|| format!("T50 missing T49 available budget: {rec2_raw}"))?
+            .to_string();
         let (code, _out, err) =
             eval_cmd(&mut sh, "fos capsule --clearance public --expected-seq 1")?;
         if code != 4 || !err.contains("FRESH_LIVE_CAPTURE_REQUIRED") {
@@ -2661,29 +2715,175 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
                 "T50 stale live_capture_seq must be refused: code={code} err={err}"
             ));
         }
+
+        // Register a fresh probe session directly against the running plane and read back its
+        // server-assigned `session_id` and `zone_id` (never a fixed answer).
+        let mut cap_client = PlaneClient::new(PathBuf::from(nerve_sock));
+        cap_client
+            .secret_for("capsule-t50-probe")
+            .map_err(|e| format!("T50 introduce probe session: {e}"))?;
+        let probe_reg = cap_client
+            .call(
+                "capsule-t50-probe",
+                "session.register",
+                JsonVal::obj(vec![]),
+            )
+            .map_err(|e| format!("T50 query probe session: {e}"))?;
+        let probe_session_id = probe_reg
+            .data
+            .get("session_id")
+            .and_then(JsonVal::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "T50 probe session.register missing session_id: {}",
+                    probe_reg.raw_envelope
+                )
+            })?
+            .to_string();
+        let probe_zone_id = probe_reg
+            .data
+            .get("zone_id")
+            .and_then(JsonVal::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "T50 probe session.register missing zone_id: {}",
+                    probe_reg.raw_envelope
+                )
+            })?
+            .to_string();
+        let op_reg = cap_client
+            .call("operator", "session.register", JsonVal::obj(vec![]))
+            .map_err(|e| format!("T50 query operator session: {e}"))?;
+        let op_session_id = op_reg
+            .data
+            .get("session_id")
+            .and_then(JsonVal::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "T50 operator session.register missing session_id: {}",
+                    op_reg.raw_envelope
+                )
+            })?
+            .to_string();
+        let op_zone_id = op_reg
+            .data
+            .get("zone_id")
+            .and_then(JsonVal::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "T50 operator session.register missing zone_id: {}",
+                    op_reg.raw_envelope
+                )
+            })?
+            .to_string();
+        if probe_session_id == op_session_id {
+            return Err(format!(
+                "T50 probe session must differ from operator session: {probe_session_id}"
+            ));
+        }
+
+        let forbidden_capsule_strings = [
+            "prior-cut-value",
+            "missing_zone",
+            "lost_telemetry",
+            "CAPSULE_SECRET_CANARY_777",
+            CANARY_V1,
+            CANARY_V2,
+            PASSPHRASE,
+        ];
+
+        // Public caller `capsule-t50-probe`: `vault_custody` MUST be `Withheld` and
+        // `caller_sessions` MUST name the exact session registered above (and not operator's).
+        let probe_pub = cap_client
+            .call(
+                "capsule-t50-probe",
+                "capsule.assemble",
+                JsonVal::obj(vec![("clearance", JsonVal::s("public"))]),
+            )
+            .map_err(|e| format!("T50 probe public capsule failed: {e}"))?;
+        verify_capsule_data(
+            "T50 probe public",
+            &probe_pub.data,
+            &probe_pub.raw_envelope,
+            &CapsuleExpectations {
+                expected_budget_avail: &expected_budget_avail,
+                expected_session_id: &probe_session_id,
+                exact_single_session: true,
+                forbidden_session_id: Some(&op_session_id),
+                expected_zone_id: &probe_zone_id,
+                expected_secret_vault: None,
+                forbidden_substrings: &forbidden_capsule_strings,
+            },
+        )?;
+
+        // Unapproved agent requesting secret clearance over nerve.sock MUST be refused.
+        let unapproved_sec = cap_client.call(
+            "capsule-t50-probe",
+            "capsule.assemble",
+            JsonVal::obj(vec![("clearance", JsonVal::s("secret"))]),
+        );
+        if !matches!(&unapproved_sec, Err(PlaneError::Remote { code, .. }) if code == "APPROVAL_REQUIRED")
+        {
+            return Err(format!(
+                "T50 unapproved secret capsule must be refused with APPROVAL_REQUIRED: {unapproved_sec:?}"
+            ));
+        }
+
+        // CLI `fos capsule --clearance public --json` as `operator`: `vault_custody` Withheld
+        // and `caller_sessions` names operator's session (never the probe's).
         let (code, cap_pub_raw, err) = eval_cmd(&mut sh, "fos capsule --clearance public --json")?;
-        if code != 0
-            || !cap_pub_raw.contains("\"receipt_verified\":true")
-            || !cap_pub_raw.contains("\"state\":\"Known\"")
-            || !cap_pub_raw.contains("\"state\":\"Stale\"")
-            || !cap_pub_raw.contains("\"state\":\"Absent\"")
-            || !cap_pub_raw.contains("\"state\":\"Unknown\"")
-            || !cap_pub_raw.contains("\"state\":\"Withheld\"")
-            || cap_pub_raw.contains("CAPSULE_SECRET_CANARY_777")
-        {
+        if code != 0 {
             return Err(format!(
-                "T50 public situation capsule epistemic/withheld check failed: code={code} out={cap_pub_raw} err={err}"
+                "T50 public situation capsule failed: code={code} out={cap_pub_raw} err={err}"
             ));
         }
+        let cap_pub_j =
+            parse_json(&cap_pub_raw).map_err(|e| format!("T50 parse public capsule: {e}"))?;
+        let cap_pub_d = cap_pub_j.get("data").unwrap_or(&JsonVal::Null);
+        verify_capsule_data(
+            "T50 operator public",
+            cap_pub_d,
+            &cap_pub_raw,
+            &CapsuleExpectations {
+                expected_budget_avail: &expected_budget_avail,
+                expected_session_id: &op_session_id,
+                exact_single_session: false,
+                forbidden_session_id: Some(&probe_session_id),
+                expected_zone_id: &op_zone_id,
+                expected_secret_vault: None,
+                forbidden_substrings: &forbidden_capsule_strings,
+            },
+        )?;
+
+        // Approved CLI `fos capsule --clearance secret --json` as `operator`: reveals live vault
+        // custody summary (`unlocked:total=1:active=0` after T24 add + T26 revoke), never a canary.
         let (code, cap_sec_raw, err) = eval_cmd(&mut sh, "fos capsule --clearance secret --json")?;
-        if code != 0
-            || !cap_sec_raw.contains("\"receipt_verified\":true")
-            || !cap_sec_raw.contains("CAPSULE_SECRET_CANARY_777")
-        {
+        if code != 0 {
             return Err(format!(
-                "T50 secret situation capsule missing authorized field: code={code} out={cap_sec_raw} err={err}"
+                "T50 secret situation capsule failed: code={code} out={cap_sec_raw} err={err}"
             ));
         }
+        let cap_sec_j =
+            parse_json(&cap_sec_raw).map_err(|e| format!("T50 parse secret capsule: {e}"))?;
+        let cap_sec_d = cap_sec_j.get("data").unwrap_or(&JsonVal::Null);
+        verify_capsule_data(
+            "T50 operator secret",
+            cap_sec_d,
+            &cap_sec_raw,
+            &CapsuleExpectations {
+                expected_budget_avail: &expected_budget_avail,
+                expected_session_id: &op_session_id,
+                exact_single_session: false,
+                forbidden_session_id: Some(&probe_session_id),
+                expected_zone_id: &op_zone_id,
+                expected_secret_vault: Some("unlocked:total=1:active=0"),
+                forbidden_substrings: &forbidden_capsule_strings,
+            },
+        )?;
 
         // T51: Zero capsule/identity/secret canary leakage across all Witness logs on disk!
         let id_witness_disk =
@@ -2995,10 +3195,7 @@ fn build_static_linux_probe_elf() -> Vec<u8> {
 
 fn run_ffsd_self_test(explicit_bin: Option<&Path>) -> ExitCode {
     match run_ffsd_self_test_inner(explicit_bin) {
-        Ok(report) => {
-            println!("{report}");
-            ExitCode::SUCCESS
-        }
+        Ok(report) => exit_with(show(&format!("{report}\n"), "").map(|()| 0)),
         Err(msg) => {
             eprintln!("fos-sh --ffsd-self-test FAILED: {msg}");
             ExitCode::from(1)
@@ -3120,8 +3317,6 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
 
     // 2. Start live `ffsd serve --mount-gen 1` and drive full Reality Check §8 commands from `fos-sh`!
     let mut old_shell_gen1;
-    let svc_token_before;
-    let svc_token_after;
     {
         let mut srv1 = spawn_ffsd_daemon(&ffsd_bin, &img_path, &sock1, 1)?;
         let mut sh = ShellState::with_ffsd_root(sock1.clone(), "shell-a".into(), Some(1))?;
@@ -3173,28 +3368,19 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
             ));
         }
 
-        // Service supervision persisted through `ffsd` + old authority revoked on restart.
-        let (rc, tok_before, _) = eval_cmd(&mut sh, "fos service token example")?;
-        if rc != 0 || tok_before.trim().is_empty() {
-            return Err("T05 missing initial example token".into());
-        }
-        svc_token_before = tok_before.trim().to_string();
-        let (rc, out, err) = eval_cmd(
-            &mut sh,
-            &format!(
-                "fos service restart example && echo {svc_token_before} | fos service check-auth example"
-            ),
-        )?;
-        if rc == 0 || !out.contains("REVOKED_AUTHORITY") {
+        // Service supervision requires a connected hosted plane (no invented shell services).
+        let (rc, out, err) = eval_cmd(&mut sh, "fos service token example")?;
+        if rc != 7 || !out.is_empty() || !err.contains("PLANE_UNAVAILABLE") {
             return Err(format!(
-                "T05 old service authority not revoked: rc={rc} out={out:?} err={err}"
+                "T05 fos service token without plane must refuse with UNAVAILABLE: rc={rc} out={out:?} err={err}"
             ));
         }
-        let (rc, tok_after, _) = eval_cmd(&mut sh, "fos service token example")?;
-        if rc != 0 || tok_after.trim() == svc_token_before {
-            return Err("T05 service restart did not rotate token".into());
+        let (rc, out, err) = eval_cmd(&mut sh, "fos service restart example --json")?;
+        if rc != 7 || !out.contains("PLANE_UNAVAILABLE") {
+            return Err(format!(
+                "T05 fos service restart --json without plane must refuse with UNAVAILABLE: rc={rc} out={out:?} err={err}"
+            ));
         }
-        svc_token_after = tok_after.trim().to_string();
 
         // Confined zone creation + execution + `..` escape refusal through live `ffsd`.
         let (rc, out, err) = eval_cmd(&mut sh, "fos zone create dev --image debian:stable")?;
@@ -3527,17 +3713,14 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
         Err(other) => return Err(format!("T10b unexpected stale mount_gen error: {other}")),
     }
 
-    // Fresh shell on gen=2 sees every persisted file, service restart count, revoked token, and zone!
+    // Fresh shell on gen=2 sees every persisted file and zone, and still refuses offline services!
     let mut sh2 = ShellState::with_ffsd_root(sock1.clone(), "shell-rebooted".into(), Some(2))?;
     let (rc, out, err) = eval_cmd(
         &mut sh2,
-        &format!(
-            "cat /home/agent/test.txt && cat /home/agent/peer.txt && echo {svc_token_after} | fos service check-auth example && fos zone exec dev -- cat /etc/os-release && fos fsck"
-        ),
+        "cat /home/agent/test.txt && cat /home/agent/peer.txt && fos zone exec dev -- cat /etc/os-release && fos fsck",
     )?;
     if rc != 0
         || !out.contains("hello\nworld\npeer-ok\n")
-        || !out.contains("AUTHORIZED example")
         || !out.contains("ZONE=\"dev\"")
         || !out.contains("mount_gen=2")
     {
@@ -3545,12 +3728,11 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
             "T11 post-reboot gen-2 verification failed: rc={rc} out={out:?} err={err}"
         ));
     }
-    let (rc_old_tok, out_old_tok, _) = eval_cmd(
-        &mut sh2,
-        &format!("echo {svc_token_before} | fos service check-auth example"),
-    )?;
-    if rc_old_tok == 0 || !out_old_tok.contains("REVOKED_AUTHORITY") {
-        return Err("T11 revoked service token resurrected after reboot".into());
+    let (rc_svc_off, out_svc_off, err_svc_off) = eval_cmd(&mut sh2, "fos service list")?;
+    if rc_svc_off != 7 || !out_svc_off.is_empty() || !err_svc_off.contains("PLANE_UNAVAILABLE") {
+        return Err(format!(
+            "T11 offline fos service list must still refuse after reboot: rc={rc_svc_off} out={out_svc_off:?} err={err_svc_off}"
+        ));
     }
     // Verify neither blocked.txt (cancelled shell-a), stale.txt (fenced gen-1 shell),
     // nor locked/bad.txt (lease-fenced write) persisted, while locked/good.txt preserved takeover-ok!
@@ -3623,4 +3805,335 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
     Ok(format!(
         "{{\"all_passed\":true,\"cases_passed\":13,\"cases_total\":13,\"e2fsck_status\":\"{e2fsck_status}\",\"embedding\":\"Hosted\",\"mount_gens_verified\":[1,2],\"reboot_persistence\":true,\"stale_mount_gen_fenced\":true,\"client_cancellation_isolated\":true}}"
     ))
+}
+
+struct CapsuleExpectations<'a> {
+    expected_budget_avail: &'a str,
+    expected_session_id: &'a str,
+    exact_single_session: bool,
+    forbidden_session_id: Option<&'a str>,
+    expected_zone_id: &'a str,
+    expected_secret_vault: Option<&'a str>,
+    forbidden_substrings: &'a [&'a str],
+}
+
+fn verify_capsule_data(
+    label: &str,
+    data: &JsonVal,
+    raw: &str,
+    exp: &CapsuleExpectations<'_>,
+) -> Result<(), String> {
+    for forbidden in exp.forbidden_substrings {
+        if raw.contains(forbidden) {
+            return Err(format!(
+                "{label}: capsule leaked or invented `{forbidden}`: {raw}"
+            ));
+        }
+    }
+    if data.get("receipt_verified").and_then(JsonVal::as_bool) != Some(true) {
+        return Err(format!("{label}: receipt_verified != true: {raw}"));
+    }
+    let witness_hash = data
+        .get("witness_hash")
+        .and_then(JsonVal::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{label}: missing witness_hash: {raw}"))?;
+    let fields = data
+        .get("fields")
+        .ok_or_else(|| format!("{label}: missing fields object: {raw}"))?;
+
+    let require_known = |key: &str| -> Result<&str, String> {
+        let entry = fields
+            .get(key)
+            .ok_or_else(|| format!("{label}: missing capsule field `{key}`: {raw}"))?;
+        if entry.get("state").and_then(JsonVal::as_str) != Some("Known") {
+            return Err(format!(
+                "{label}: field `{key}` expected state=Known, got {}: {raw}",
+                entry.to_json_string()
+            ));
+        }
+        entry
+            .get("value")
+            .and_then(JsonVal::as_str)
+            .ok_or_else(|| format!("{label}: field `{key}` missing string value: {raw}"))
+    };
+
+    let witness_head = require_known("witness_head")?;
+    if witness_head != witness_hash {
+        return Err(format!(
+            "{label}: witness_head `{witness_head}` != witness_hash `{witness_hash}`"
+        ));
+    }
+    if require_known("atlas_cut_digest")?.is_empty() {
+        return Err(format!("{label}: empty atlas_cut_digest: {raw}"));
+    }
+    if require_known("config_authority_head")?.is_empty() {
+        return Err(format!("{label}: empty config_authority_head: {raw}"));
+    }
+    let budget_avail = require_known("budget_available")?;
+    if budget_avail != exp.expected_budget_avail {
+        return Err(format!(
+            "{label}: budget_available `{budget_avail}` != expected `{}`",
+            exp.expected_budget_avail
+        ));
+    }
+
+    let sessions_raw = require_known("caller_sessions")?;
+    let sessions_json = parse_json(sessions_raw)
+        .map_err(|e| format!("{label}: caller_sessions is not valid JSON `{sessions_raw}`: {e}"))?;
+    let sessions_arr = sessions_json
+        .as_array()
+        .ok_or_else(|| format!("{label}: caller_sessions is not a JSON array: {sessions_raw}"))?;
+    let want_session = JsonVal::s(exp.expected_session_id);
+    if exp.exact_single_session {
+        if sessions_arr != [want_session] {
+            return Err(format!(
+                "{label}: caller_sessions `{sessions_raw}` != [\"{}\"]",
+                exp.expected_session_id
+            ));
+        }
+    } else if !sessions_arr.contains(&want_session) {
+        return Err(format!(
+            "{label}: caller_sessions `{sessions_raw}` missing `{}`",
+            exp.expected_session_id
+        ));
+    }
+    if let Some(forbidden_id) = exp.forbidden_session_id
+        && sessions_arr.contains(&JsonVal::s(forbidden_id))
+    {
+        return Err(format!(
+            "{label}: caller_sessions `{sessions_raw}` leaked another caller's session `{forbidden_id}`"
+        ));
+    }
+
+    let caller_zone = require_known("caller_zone")?;
+    if caller_zone != exp.expected_zone_id {
+        return Err(format!(
+            "{label}: caller_zone `{caller_zone}` != expected `{}`",
+            exp.expected_zone_id
+        ));
+    }
+    let workspace_status = require_known("workspace_status")?;
+    if workspace_status != "bound" {
+        return Err(format!(
+            "{label}: workspace_status `{workspace_status}` != `bound`"
+        ));
+    }
+
+    let vault_entry = fields
+        .get("vault_custody")
+        .ok_or_else(|| format!("{label}: missing capsule field `vault_custody`: {raw}"))?;
+    if let Some(expected_vault) = exp.expected_secret_vault {
+        let vault_val = require_known("vault_custody")?;
+        if vault_val != expected_vault {
+            return Err(format!(
+                "{label}: vault_custody `{vault_val}` != expected `{expected_vault}`"
+            ));
+        }
+    } else if vault_entry.get("state").and_then(JsonVal::as_str) != Some("Withheld")
+        || vault_entry.get("value").is_some()
+    {
+        return Err(format!(
+            "{label}: public vault_custody must be Withheld without value, got {}",
+            vault_entry.to_json_string()
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_capsule(
+        witness_hash: &str,
+        sessions_json: &str,
+        zone: &str,
+        vault_field: JsonVal,
+    ) -> (JsonVal, String) {
+        let data = JsonVal::obj(vec![
+            ("witness_seq", JsonVal::Int(42)),
+            ("witness_hash", JsonVal::s(witness_hash)),
+            ("live_capture_seq", JsonVal::Int(5)),
+            ("live_budget_spent", JsonVal::Int(235)),
+            ("receipt_digest", JsonVal::s("blake3:deadbeef")),
+            ("receipt_verified", JsonVal::Bool(true)),
+            (
+                "fields",
+                JsonVal::obj(vec![
+                    (
+                        "witness_head",
+                        JsonVal::obj(vec![
+                            ("state", JsonVal::s("Known")),
+                            ("value", JsonVal::s(witness_hash)),
+                        ]),
+                    ),
+                    (
+                        "atlas_cut_digest",
+                        JsonVal::obj(vec![
+                            ("state", JsonVal::s("Known")),
+                            ("value", JsonVal::s("blake3:atlas42")),
+                        ]),
+                    ),
+                    (
+                        "config_authority_head",
+                        JsonVal::obj(vec![
+                            ("state", JsonVal::s("Known")),
+                            ("value", JsonVal::s("blake3:cfg42")),
+                        ]),
+                    ),
+                    (
+                        "budget_available",
+                        JsonVal::obj(vec![
+                            ("state", JsonVal::s("Known")),
+                            ("value", JsonVal::s("615")),
+                        ]),
+                    ),
+                    (
+                        "caller_sessions",
+                        JsonVal::obj(vec![
+                            ("state", JsonVal::s("Known")),
+                            ("value", JsonVal::s(sessions_json)),
+                        ]),
+                    ),
+                    (
+                        "caller_zone",
+                        JsonVal::obj(vec![
+                            ("state", JsonVal::s("Known")),
+                            ("value", JsonVal::s(zone)),
+                        ]),
+                    ),
+                    (
+                        "workspace_status",
+                        JsonVal::obj(vec![
+                            ("state", JsonVal::s("Known")),
+                            ("value", JsonVal::s("bound")),
+                        ]),
+                    ),
+                    ("vault_custody", vault_field),
+                ]),
+            ),
+        ]);
+        let raw = data.to_json_string();
+        (data, raw)
+    }
+
+    #[test]
+    fn fos_sh_t50_capsule_verifier_checks_live_session_and_withheld_vault() {
+        let forbidden = [
+            "prior-cut-value",
+            "missing_zone",
+            "lost_telemetry",
+            "CAPSULE_SECRET_CANARY_777",
+        ];
+        let withheld = JsonVal::obj(vec![
+            ("state", JsonVal::s("Withheld")),
+            ("how", JsonVal::s("a higher clearance")),
+        ]);
+        let (pub_data, pub_raw) = sample_capsule(
+            "blake3:head42",
+            r#"["sess_19"]"#,
+            "hosted_zone_19",
+            withheld.clone(),
+        );
+        let pub_exp = CapsuleExpectations {
+            expected_budget_avail: "615",
+            expected_session_id: "sess_19",
+            exact_single_session: true,
+            forbidden_session_id: Some("sess_1"),
+            expected_zone_id: "hosted_zone_19",
+            expected_secret_vault: None,
+            forbidden_substrings: &forbidden,
+        };
+        assert!(verify_capsule_data("pub-ok", &pub_data, &pub_raw, &pub_exp).is_ok());
+
+        // Secret clearance with real vault summary passes.
+        let unlocked = JsonVal::obj(vec![
+            ("state", JsonVal::s("Known")),
+            ("value", JsonVal::s("unlocked:total=1:active=0")),
+        ]);
+        let (sec_data, sec_raw) = sample_capsule(
+            "blake3:head42",
+            r#"["sess_1"]"#,
+            "hosted_zone_1",
+            unlocked.clone(),
+        );
+        let sec_exp = CapsuleExpectations {
+            expected_budget_avail: "615",
+            expected_session_id: "sess_1",
+            exact_single_session: false,
+            forbidden_session_id: Some("sess_19"),
+            expected_zone_id: "hosted_zone_1",
+            expected_secret_vault: Some("unlocked:total=1:active=0"),
+            forbidden_substrings: &forbidden,
+        };
+        assert!(verify_capsule_data("sec-ok", &sec_data, &sec_raw, &sec_exp).is_ok());
+
+        // Refusal: public caller receiving Known vault_custody instead of Withheld MUST fail.
+        let (leaked_vault_data, leaked_vault_raw) = sample_capsule(
+            "blake3:head42",
+            r#"["sess_19"]"#,
+            "hosted_zone_19",
+            unlocked,
+        );
+        assert!(
+            verify_capsule_data(
+                "leaked-vault",
+                &leaked_vault_data,
+                &leaked_vault_raw,
+                &pub_exp
+            )
+            .is_err()
+        );
+
+        // Refusal: fixed/wrong caller_sessions (not naming registered session) MUST fail.
+        let (fixed_sess_data, fixed_sess_raw) = sample_capsule(
+            "blake3:head42",
+            r#"["sess_fixed"]"#,
+            "hosted_zone_19",
+            withheld.clone(),
+        );
+        assert!(
+            verify_capsule_data("fixed-sess", &fixed_sess_data, &fixed_sess_raw, &pub_exp).is_err()
+        );
+
+        // Refusal: cross-caller session leak MUST fail.
+        let (cross_sess_data, cross_sess_raw) = sample_capsule(
+            "blake3:head42",
+            r#"["sess_19","sess_1"]"#,
+            "hosted_zone_19",
+            withheld.clone(),
+        );
+        assert!(
+            verify_capsule_data("cross-sess", &cross_sess_data, &cross_sess_raw, &pub_exp).is_err()
+        );
+
+        // Refusal: old invented canary/placeholder strings MUST fail.
+        let (canary_data, canary_raw) = sample_capsule(
+            "blake3:head42",
+            r#"["sess_19"]"#,
+            "hosted_zone_19",
+            JsonVal::obj(vec![
+                ("state", JsonVal::s("Known")),
+                ("value", JsonVal::s("CAPSULE_SECRET_CANARY_777")),
+            ]),
+        );
+        assert!(verify_capsule_data("canary", &canary_data, &canary_raw, &sec_exp).is_err());
+
+        // Refusal: mismatched witness_head MUST fail.
+        let (mut bad_head_data, _) = sample_capsule(
+            "blake3:head42",
+            r#"["sess_19"]"#,
+            "hosted_zone_19",
+            withheld,
+        );
+        if let JsonVal::Obj(ref mut top) = bad_head_data
+            && let Some((_, v)) = top.iter_mut().find(|(k, _)| k == "witness_hash")
+        {
+            *v = JsonVal::s("blake3:different");
+        }
+        let bad_head_raw = bad_head_data.to_json_string();
+        assert!(verify_capsule_data("bad-head", &bad_head_data, &bad_head_raw, &pub_exp).is_err());
+    }
 }

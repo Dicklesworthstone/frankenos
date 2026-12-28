@@ -16,13 +16,9 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
 
 fn temp_profile(label: &str) -> PathBuf {
-    let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    let dir = env::temp_dir().join(format!("fos-sta1011-{label}-{}-{n}", std::process::id()));
+    let dir = hosted_plane::witness::short_test_dir(label);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
     dir

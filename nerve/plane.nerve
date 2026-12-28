@@ -123,6 +123,77 @@ record MailReceipt {
   replayed: bool,
 }
 
+record MailMessage {
+  message_id: Name,
+  event_seq: u64,
+  sender: PrincipalRef,
+  recipient: PrincipalRef,
+  subject: Epistemic<Untrusted<Text>>,
+  body: Option<Epistemic<Untrusted<Text>>>,
+  body_digest: Hash,
+  reply_to: Option<Name>,
+  read: bool,
+  acked: bool,
+}
+
+record MailInboxReport {
+  messages: [MailMessage],
+  count: u64,
+  pending_count: u64,
+  acked_cursor: u64,
+  latest_cursor: u64,
+  next_cursor: u64,
+  truncated: bool,
+}
+
+record MailEventRow {
+  event_seq: u64,
+  kind: Name,
+  message_id: Name,
+  sender: PrincipalRef,
+  subject: Epistemic<Untrusted<Text>>,
+  body_digest: Hash,
+  reply_to: Option<Name>,
+  read: bool,
+  acked: bool,
+}
+
+record MailEventsReport {
+  events: [MailEventRow],
+  count: u64,
+  acked_cursor: u64,
+  latest_cursor: u64,
+  next_cursor: u64,
+  truncated: bool,
+}
+
+record MailReplyReceipt {
+  message_id: Name,
+  reply_to: Name,
+  sender: PrincipalRef,
+  recipient: PrincipalRef,
+  idempotency_key: Text,
+  body_digest: Hash,
+  delivered_count: u64,
+  replayed: bool,
+  acked: bool,
+}
+
+record MailAckReceipt {
+  message_id: Name,
+  event_seq: u64,
+  acked_cursor: u64,
+  already_acked: bool,
+}
+
+record MailReadReceipt {
+  message_id: Name,
+  event_seq: u64,
+  read: bool,
+  already_read: bool,
+  acked_cursor: u64,
+}
+
 record AtlasRoot {
   root_name: Text,
   domain: Text,
@@ -721,6 +792,56 @@ service Mail {
     requires recipient: session(send);
     idempotency key;
     errors InvalidArgument, IdempotencyConflict;
+    tier core;
+  }
+
+  /// Read unacknowledged messages addressed to the calling session above its durable cursor.
+  method inbox(
+    after_cursor: Option<u64>,
+    limit: u32 = 50,
+    include_bodies: bool = true
+  ) -> MailInboxReport {
+    effect R0;
+    errors InvalidArgument;
+    tier core;
+  }
+
+  /// Poll recipient-scoped inbox delivery events above a cursor without reading bodies.
+  method events(
+    after_cursor: Option<u64>,
+    limit: u32 = 50
+  ) -> MailEventsReport {
+    effect R0;
+    errors InvalidArgument;
+    tier core;
+  }
+
+  /// Reply to a message addressed to the calling session. The same key delivers once.
+  method reply(
+    message_id: Name,
+    body: Text = "",
+    subject: Option<Text>
+  ) -> MailReplyReceipt {
+    effect R2;
+    requires message_id: session(send);
+    idempotency key;
+    errors NotFound, InvalidArgument, IdempotencyConflict;
+    tier core;
+  }
+
+  /// Acknowledge a message addressed to the calling session and advance its durable cursor.
+  method ack(message_id: Name) -> MailAckReceipt {
+    effect R1;
+    idempotency key;
+    errors NotFound, InvalidArgument, IdempotencyConflict;
+    tier core;
+  }
+
+  /// Mark a message addressed to the calling session as read without advancing its ack cursor.
+  method mark_read(message_id: Name) -> MailReadReceipt {
+    effect R1;
+    idempotency key;
+    errors NotFound, InvalidArgument, IdempotencyConflict;
     tier core;
   }
 }

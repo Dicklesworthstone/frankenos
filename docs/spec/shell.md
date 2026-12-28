@@ -58,10 +58,17 @@ arbitrary executable loader is required.
 - `JobRegion` (`src/job_region.rs`): funded child region owning `StageHandle` slots,
   `PipeSlot` descriptors, and byte/slot reservations across `Open -> CancelRequested ->
   Draining -> Closed`.
-- `NerveMethodSpec` / `LineEditor` (`src/completion.rs`): parses `.nerve` interfaces for
-  subcommand, flag, and reversibility-class completions; quotes completed path/argument tokens
-  in POSIX single quotes so accepting a completion never splits arguments or executes embedded
-  substitutions.
+- `NerveMethodSpec` / `LineEditor` / `FOS_COMMANDS` (`src/completion.rs`): `FOS_COMMANDS` is the
+  single authoritative table of every `fos` command, its accepted options, positional bounds, and
+  `--json`/`--require-approval`/`--dry-run`/`--deadline` support. Both `complete_line` and
+  `validate_fos_command` (`src/exec.rs`) read this table so completion and execution stay in sync.
+  `complete_line` also merges `.nerve` interface specs for subcommand, flag, and reversibility-class
+  completions and quotes completed path/argument tokens in POSIX single quotes so accepting a
+  completion never splits arguments or executes embedded substitutions.
+- `LineEditor::commit_history_to_file` (`src/completion.rs`): writes secret-redacted interactive
+  history lines to a real history file with `0o600` permissions on Unix, redacting secrets across
+  `fos secret`, `fos crash`, `fos service check-auth`, and `fos identity password-login` even when
+  interleaved with `--require-approval`, `--deadline`, `--clearance`, `--dry-run`, or `--key`.
 
 ## Invariants
 
@@ -97,6 +104,71 @@ guest cleanup.
 - `JobError::DisownForbiddenUsePersistRegion`: fails closed on `disown`.
 - `SIGINT` (`128 + 2 = 130`): drains blocked pipeline readers and returns exit `130` matching
   `dash`.
+- Unknown or unsupported `fos` options, duplicate or mutually exclusive option groups
+  (`-r`/`--recursive`, `--max`/`--max-events`, `--confirm`/`--withhold`), empty `--opt=` values,
+  and extra positional arguments: refused centrally from `FOS_COMMANDS` before any plane request
+  or local state change, exiting `2`, naming the offending token, and printing the command usage
+  line. `--` terminates options on all commands; negative integers in numeric positional slots are
+  parsed as values without requiring `--`; options may appear before, between, or after positionals.
+  `--require-approval <op_id>` is the single approval flag across all approval-gated commands
+  (legacy `--approval-op-id` is rejected with exit `2`; `fos situation` forwards it only to
+  `capsule.assemble`). `--dry-run` is accepted only on commands whose plane method implements
+  preview (`SelfPreview` or `EffectPreview`), sends `dry_run: true`, and refuses with
+  `MALFORMED_REPLY` (exit `14`) if the reply omits `dry_run: true`.
+- Negative or contradictory plane/local results never exit `0`: `fos anchor verify` exits `3` on
+  `outcome: "Unknown"` (printing `detail`) and `14` on `verified: false`; `fos anchor export-verify`
+  exits `14` if any verification boolean is `false`; `fos crash unlock-vault`/`lock-vault` exit `14`
+  (`MALFORMED_REPLY`) if `vault_unlocked` contradicts the requested state; `fos fsck`/`sync` exit
+  `13` on `valid: false` without printing `valid`; `fos capsule` and `fos situation` exit `13`
+  (`CAPSULE_RECEIPT_FAILED`, showing `receipt_verified=false` in text) on `receipt_verified: false`.
+  Missing or wrong-typed required reply fields (including malformed `oci.materialize` replies in
+  `fos zone create --image`, malformed `secret.list` rows before `secret.rotate`, and non-string
+  `missing_prerequisites` or malformed `passed` findings in `fos doctor`) fail closed with
+  `MALFORMED_REPLY` (exit `14`).
+- `fos situation` without a connected plane stays exit `0` with `unknown` sections and a next
+  command. When a connected plane refuses or fails any query, `fos situation` names the plane error
+  code (never `"unreachable"`), still queries the remaining methods, never invents `0`/`false` or
+  marks a refused source `known`, preserves all answered sections and sibling fields in both JSON
+  and text output, and exits `10` (`PARTIAL_SITUATION`, class `partial`, `ok: false`).
+- With `--json`, every refusal (plane, terminal, `ffsd`, missing file, or usage) emits one JSON
+  error envelope on `stdout` (runtime refusals keep `stderr` empty).
+- `fos config trial-start` accepts `--window-ms <ms>` and `fos config trial-eval` accepts
+  `--confirm` or `--withhold` (mutually exclusive); the plane's own clock decides trial deadlines.
+- Agent mail (`fos-lvb12.1`): `fos mail send`, `fos mail inbox`, `fos mail events`,
+  `fos mail reply`, `fos mail ack`, and `fos mail mark-read` are registered in `FOS_COMMANDS`
+  (all refuse `--dry-run` and `--require-approval` with exit `2`). `send` and `reply` take body
+  text from `--body <text>` or standard input (refusing with exit `2` when standard input is a
+  terminal and `--body` is omitted). Any request whose encoded JSON frame exceeds the plane's
+  `65,536`-byte frame cap is refused with exit `2` before connecting or sending, naming the exact
+  encoded size and byte excess. Mail subjects, bodies, and senders are foreign untrusted text:
+  text output declares them untrusted, escapes all control/bidi characters, and prefixes every
+  body line with `  | ` so no body line can imitate shell output. Text mode for `inbox` and
+  `events` forwards plane warnings to `stderr` through `visible()`. An `Unknown` body from the
+  plane is reported as `body=unknown` with its reason and exits `10` (`MAIL_BODY_UNKNOWN`), never
+  as an empty letter. Truncated `inbox`/`events` pages require `count == rows.len()`, at least one
+  row, and `next_cursor` strictly greater than the requested cursor (supporting full `u64` cursors
+  above `i64::MAX`), printing the exact continuation command (`next: fos mail inbox --after <n>` /
+  `fos mail events --after <n>`) and adding it to `commands` under `--json`; if `--actor` contains
+  characters `visible()` would change, no runnable `--actor` command is printed (`next: repeat the
+  same call with --after <n>`). Mutating mail commands accept `--idem <key>` (or generate a unique
+  key); on a lost reply they exit `11` (`OUTCOME_UNKNOWN`) with text and `--json` carrying the
+  same message and never printing a mutated argument: if the body came from `--body` and
+  `visible()` leaves it unchanged, the retry command includes `--body`; if the body came from
+  standard input or `visible()` would change it, the retry command omits `--body` and instructs
+  feeding the same body on standard input; if `visible()` would change the recipient, subject,
+  message id, actor, or key, no command is printed and the message tells the caller to repeat the
+  same call with `--idem <key>`. Plane refusals map `MESSAGE_NOT_FOUND` -> exit `3`,
+  `IDEMPOTENCY_CONFLICT` -> exit `4`, and foreign-session refusals (`SESSION_MISMATCH` /
+  `PERMISSION_DENIED`) -> exit `5`. Missing or wrong-typed reply fields, zero `delivered_count`,
+  or mismatched sender/recipient/idempotency key/`reply_to`/`message_id` receipts on any of the
+  six methods fail closed with `MALFORMED_REPLY` (exit `14`).
+- Lost-reply recovery for `approval.vote`: an omitted `approved` field counts as an approval
+  (matching `hosted-plane`); for an approval the advice names `fos approval status <id> --json`
+  and tells the caller to check `admitted_count`, `consumed`, and expiry (`admitted_count` drops
+  to `0` after expiry even when a vote or consumption was recorded); for a denial no query shows
+  whether it was recorded, and the advice directs the caller to read `fos approval status <id>
+  --json` first because the id may have been re-issued and a new vote would then count for the
+  new request.
 
 ## Nerve interface
 

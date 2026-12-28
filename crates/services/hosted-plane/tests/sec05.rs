@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn temp_profile(tag: &str) -> PathBuf {
-    let dir = env::temp_dir().join(format!("fos-sec05-{tag}-{}", std::process::id()));
+    let dir = hosted_plane::witness::short_test_dir(tag);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp profile");
     dir
@@ -1053,13 +1053,7 @@ fn witness_rejects_nul_in_op_id_and_principal_preventing_preimage_ambiguity() {
         HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord,
     };
 
-    let dir = std::env::temp_dir().join(format!(
-        "fos-witness-nul-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = hosted_plane::witness::short_test_dir("wit-nul");
     let jail = ProfileJail::open(&dir).expect("open jail");
     let mut w = HostedWitness::open(&jail, "witness.log").expect("open witness");
 

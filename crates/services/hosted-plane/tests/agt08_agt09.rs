@@ -13,13 +13,9 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
 
 fn temp_profile(label: &str) -> PathBuf {
-    let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    let dir = env::temp_dir().join(format!("fos-agt0809-{label}-{}-{n}", std::process::id()));
+    let dir = hosted_plane::witness::short_test_dir(label);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
@@ -321,9 +317,7 @@ fn fos_gy2p_fos_iqra_four_epistemic_states_and_live_capture_vs_old_receipt() {
 }
 
 fn short_socket_profile(label: &str) -> PathBuf {
-    let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    // Keep path short so Unix-domain socket `sun_path` stays well under 104 bytes on macOS.
-    let dir = PathBuf::from(format!("/tmp/fos-a9-{}-{n}-{label}", std::process::id()));
+    let dir = hosted_plane::witness::short_test_dir(label);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create short socket dir");
     dir

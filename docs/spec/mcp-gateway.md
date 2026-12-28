@@ -34,37 +34,54 @@ This specification covers work item `AGT.04`, design decision `DEC-11`, and firs
 
 ### Hosted channel (`fos-vcejd`, `fos-du69l.1`)
 
-Each accepted profile-private Unix stream owns one session. The stateful
-`initialize` / `notifications/initialized` handshake supports MCP `2024-11-05`,
-`2025-06-18`, and `2025-11-25` (requiring `initialize` and the one-way
-`notifications/initialized` on that stream before tool traffic). Any other
-well-formed version text (such as `2025-03-26` or a newer draft) receives a
-result naming the newest supported handshake version (`2025-11-25`) so the
-client can decide whether to proceed; a missing, empty, non-text, or malformed
-`protocolVersion` stays `-32602`. MCP `2026-07-28` is stateless: clients carry
+Each accepted profile-private Unix stream starts in `Session::New`. The
+stateful `initialize` / `notifications/initialized` handshake supports MCP
+`2024-11-05`, `2025-06-18`, and `2025-11-25` (requiring `initialize` and the
+one-way `notifications/initialized` on that stream before tool or resource
+traffic; between `initialize` and `notifications/initialized`, legacy `ping`
+is answered with `{}` while all other non-`initialized` requests stay refused
+with `-32600`). Any other well-formed version text (such as `2025-03-26`,
+`1900-01-01`, or a newer draft) receives a result naming the newest supported
+handshake version (`2025-11-25`) so the client can decide whether to proceed;
+a missing, empty, non-text, or malformed `protocolVersion` stays `-32602`.
+
+MCP `2026-07-28` is strictly stateless: **every `2026-07-28` request stands
+alone, takes its protocol version, capabilities, and identity solely from its
+own `_meta`, and leaves nothing on the connection.** Clients carry
 `_meta["io.modelcontextprotocol/protocolVersion"] = "2026-07-28"` and object
-`_meta["io.modelcontextprotocol/clientCapabilities"]` (optional `clientInfo`,
-optional `_meta["fos/session"]`) on every request (`-32602` if required `_meta`
-fields are missing or invalid) and MAY call `server/discover` first
-but are not required to—any valid `2026-07-28` request is served directly as
-the first line on a channel with the same session checks as `server/discover`.
-Removed legacy methods carrying `2026-07-28` `_meta` (including `initialize`
-and `ping`) return `-32601` (`Method not found`).
-`server/discover` (`supportedVersions`) and unsupported-version errors
-(`-32022` `UnsupportedProtocolVersionError` with
+`_meta["io.modelcontextprotocol/clientCapabilities"]` (with optional
+`_meta["io.modelcontextprotocol/clientInfo"]` and optional
+`_meta["fos/session"]`) on every request (`-32602` if `protocolVersion` is
+malformed or `clientCapabilities` is missing or not an object). Optional
+`clientInfo` is unused by the gateway, so a missing or malformed value is
+ignored rather than rejected. Without `_meta["fos/session"]` in its own
+`_meta`, a `2026-07-28` request always runs as an observer regardless of
+earlier requests on the same socket. Clients MAY call `server/discover` first
+but are not required to—any valid `2026-07-28` request is served directly on a
+`Session::New` channel without mutating connection state. Because `2026-07-28`
+requests leave nothing on the connection, sending a legacy `initialize` after
+`2026-07-28` requests (including `server/discover`) opens a stateful legacy
+session on both the direct socket and the stdio bridge. The reverse direction
+stays refused: once `initialize` has opened a legacy session (`Initializing`
+or `Ready`), any request carrying `_meta["io.modelcontextprotocol/protocolVersion"]`
+or `server/discover` is refused with `-32600`. Removed legacy methods carrying
+`2026-07-28` `_meta` (including `initialize` and `ping`) return `-32601`
+(`Method not found`). `server/discover` (`supportedVersions`) and
+unsupported-version errors (`-32022` `UnsupportedProtocolVersionError` with
 `data: {"supported": ["2026-07-28"], "requested": "<ver>"}`) list only
 `["2026-07-28"]` because `2024-11-05`, `2025-06-18`, and `2025-11-25` require
 the stateful `initialize` / `notifications/initialized` handshake and cannot be
 used via per-request `_meta["io.modelcontextprotocol/protocolVersion"]`. Every
 `2026-07-28` result includes `_meta["io.modelcontextprotocol/serverInfo"]`
 (`{"name": "hosted-plane", "version": "..."}`) alongside any `fos/op_id`.
-Reject mixed dialects (including `2026-07-28` metadata on a session opened with
-`initialize`), requests with no `_meta["io.modelcontextprotocol/protocolVersion"]`
-before `initialize`, malformed IDs, oversized or incomplete lines, and authority
-fields supplied by the peer. Preserve string and integer IDs. A disconnect ends
-that session and never replays a call.
+Reject requests with no `_meta["io.modelcontextprotocol/protocolVersion"]`
+before `initialize` (`-32600`), malformed IDs, oversized or incomplete lines,
+and authority fields supplied by the peer. Preserve string and integer IDs;
+avoiding reuse of completed request IDs within a session is the client's duty,
+and the server does not retain completed request IDs for duplicate detection.
+A disconnect ends that session and never replays a call.
 
-Protocol differences across `2024-11-05`, `2025-06-18`, and `2025-11-25`:
+Protocol differences across `2024-11-05`, `2025-06-18`, `2025-11-25`, and `2026-07-28`:
 
 * **Batches:** JSON-RPC batch arrays are rejected (`-32600`). `2025-03-26` is
   not negotiated directly because it introduced JSON-RPC batching, which
@@ -77,24 +94,39 @@ Protocol differences across `2024-11-05`, `2025-06-18`, and `2025-11-25`:
 * **Tool names:** All tool names are `fos_<wire>` (`<= 48` ASCII `[a-z0-9_]`
   characters, unique), conforming to `2025-11-25` (SEP-986).
 * **`_meta` keys:** `fos/session`, `fos/op_id`, `fos/deadline_ms`, and
-  `fos/method` follow the `2025-06-18` / `2025-11-25` `<prefix>/<name>` grammar
-  and do not use reserved `mcp` or `modelcontextprotocol` prefixes.
+  `fos/method` follow the `<prefix>/<name>` grammar using the gateway's `fos/`
+  prefix rather than a reverse-DNS prefix, and do not use reserved `mcp` or
+  `modelcontextprotocol` prefixes.
 * **Cancellation:** `notifications/cancelled` requires `requestId` (string or
   integer) for non-task requests, ignores unknown or malformed notifications,
   and never cancels `initialize` or `server/discover`. Experimental `tasks` are
   not advertised in `capabilities`.
-* **Invalid input errors:** Malformed JSON-RPC or `CallToolRequest` frames
-  return `-32602`. Argument validation failures on authenticated session tool
-  calls return a flagged tool execution error (`isError: true`,
-  `INVALID_ARGUMENT` envelope) for model self-correction (`2025-11-25`
-  SEP-1303); structural parameter errors on `fos_catalogue_search` and the
-  observer `fos_workspace_situation` path stay `-32602`.
+* **Unknown tools and invalid input errors:** In all versions, calling a tool
+  name that does not exist (neither `fos_catalogue_search` /
+  `fos_catalogue_invoke` nor a method defined in `nerve/`) returns JSON-RPC
+  protocol error `-32602`; calling a defined tool that the channel or caller
+  may not use (such as a mutator on an observer channel or `fos_approval_vote`
+  on an agent channel) returns a flagged tool execution error (`isError: true`
+  carrying the native refusal envelope), since `nerve/` names are public.
+  Malformed JSON-RPC or `CallToolRequest` frames return `-32602`. Argument
+  validation failures on authenticated session tool calls (including an unknown
+  method name passed inside `fos_catalogue_invoke`) return a flagged tool
+  execution error (`isError: true`, `INVALID_ARGUMENT` or `UNKNOWN_METHOD`
+  envelope) for model self-correction (`2025-11-25` SEP-1303); structural
+  parameter errors on `fos_catalogue_search` and the observer
+  `fos_workspace_situation` path stay `-32602`.
 * **Stdio bridge:** `serve_stdio` stores the `protocolVersion` returned by the
-  server in `initialize` and replays that negotiated version on every new
-  per-request channel. On stateless `2026-07-28` requests sent without a prior
-  `server/discover` opening, the bridge still injects `fos/session` and
-  `fos/op_id` into `_meta` and forwards cancellations with a versioned barrier
-  `ping`. End of standard input is the bridge's only disconnect signal; a call
+  server in legacy `initialize` and replays `[initialize,
+  notifications/initialized]` on each new per-request channel. It does **not**
+  save or replay `server/discover` on reconnect: every `2026-07-28` request
+  opens a fresh channel without remembered discovery, and the bridge attaches
+  `fos/session` (when `--actor` is set) and `fos/op_id` directly to each
+  `2026-07-28` request's `_meta`. When forwarding `notifications/cancelled` for
+  an in-flight `2026-07-28` request, the bridge sends an internal versioned
+  barrier `ping` on the private server Unix socket so `fast_ping` answers
+  `-32601` (`Method not found`) immediately to confirm cancellation drained;
+  the bridge consumes that barrier reply internally and never emits it on
+  stdio. End of standard input is the bridge's only disconnect signal; a call
   already under way runs to its own deadline or cancellation rather than polling
   standard output, so one-shot piped clients (such as
   `echo … | hosted-plane mcp-stdio`) always receive their final reply.
@@ -116,9 +148,10 @@ arguments, effect class, approvals, operation log and envelope.
 * A tool that takes a secret marks that field `writeOnly`, and its description
   says that the client may keep the arguments of its calls (`fos-zckc7.21`).
   The gateway cannot prevent that. A command reads a secret from its input.
-* A refusal of a method is a result with `isError` and its envelope in
-  `structuredContent`. Protocol errors are for malformed requests and for a
-  handshake with a session that is unknown, ended or expired.
+* A refusal of a defined method or tool is a result with `isError: true` and
+  its envelope in `structuredContent`. Protocol errors are for malformed
+  requests, unknown tool names (`-32602` in all versions), and a handshake or
+  request with a session that is unknown, ended or expired.
 * `_meta["fos/deadline_ms"]` says how long the client waits, as
   [hosted-plane.md](hosted-plane.md) defines it (`fos-zckc7.4`).
 * `_meta["fos/op_id"]` names the operation, in a call and in its result. A

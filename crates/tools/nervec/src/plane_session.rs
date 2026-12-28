@@ -11,9 +11,55 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// Maximum byte length of a Unix-domain socket pathname (excluding the trailing NUL).
+///
+/// Source: published `unix(7)` manual page (`sockaddr_un.sun_path` is 108 bytes including
+/// the terminating NUL on Linux, leaving 107 path bytes) and BSD/macOS `unix(4)`
+/// (`sockaddr_un.sun_path` is 104 bytes including the terminating NUL, leaving 103 path bytes).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub const UNIX_SOCKET_PATH_MAX_BYTES: usize = 107;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub const UNIX_SOCKET_PATH_MAX_BYTES: usize = 103;
+
+/// Error returned when a Unix-domain socket path exceeds the operating system's
+/// `sockaddr_un.sun_path` limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SocketPathTooLong {
+    pub path: String,
+    pub len: usize,
+    pub limit: usize,
+}
+
+impl fmt::Display for SocketPathTooLong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Unix socket path `{}` is {} bytes, exceeding this system's {}-byte limit (sockaddr_un.sun_path); choose a shorter socket path",
+            self.path, self.len, self.limit
+        )
+    }
+}
+
+impl std::error::Error for SocketPathTooLong {}
+
+/// Check before any `bind` or `connect` that a Unix-domain socket path fits within
+/// this operating system's `sockaddr_un.sun_path` limit.
+pub fn check_unix_socket_path(path: &Path) -> Result<(), SocketPathTooLong> {
+    let len = path.as_os_str().as_bytes().len();
+    if len > UNIX_SOCKET_PATH_MAX_BYTES {
+        return Err(SocketPathTooLong {
+            path: path.display().to_string(),
+            len,
+            limit: UNIX_SOCKET_PATH_MAX_BYTES,
+        });
+    }
+    Ok(())
+}
 
 /// Beside `nerve.sock`. People approve there what others ask for.
 pub const OPERATOR_SOCK: &str = "oper.sock";
@@ -234,4 +280,35 @@ fn keep(file: &Path, old: Option<&str>) -> io::Result<String> {
     new.sync_all()?;
     fs::rename(dir.join(".new"), file)?;
     Ok(secret)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fos_59528_plane_session_socket_path_limit_exact_and_one_over() {
+        let exact = format!("/{}", "a".repeat(UNIX_SOCKET_PATH_MAX_BYTES - 1));
+        assert_eq!(exact.len(), UNIX_SOCKET_PATH_MAX_BYTES);
+        check_unix_socket_path(Path::new(&exact)).expect("exact-fit path must be accepted");
+
+        let over = format!("/{}", "a".repeat(UNIX_SOCKET_PATH_MAX_BYTES));
+        assert_eq!(over.len(), UNIX_SOCKET_PATH_MAX_BYTES + 1);
+        let err = check_unix_socket_path(Path::new(&over))
+            .expect_err("path 1 byte over limit must be refused");
+        assert_eq!(err.path, over);
+        assert_eq!(err.len, UNIX_SOCKET_PATH_MAX_BYTES + 1);
+        assert_eq!(err.limit, UNIX_SOCKET_PATH_MAX_BYTES);
+        let msg = err.to_string();
+        assert!(msg.contains(&over), "{msg}");
+        assert!(
+            msg.contains(&(UNIX_SOCKET_PATH_MAX_BYTES + 1).to_string()),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(&UNIX_SOCKET_PATH_MAX_BYTES.to_string()),
+            "{msg}"
+        );
+        assert!(msg.contains("shorter"), "{msg}");
+    }
 }

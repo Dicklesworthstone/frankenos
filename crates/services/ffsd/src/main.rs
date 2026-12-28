@@ -155,6 +155,10 @@ fn main() -> ExitCode {
             };
             match serve_unix_socket_with_options(&img_path, &sock_path, opts) {
                 Ok(()) => ExitCode::SUCCESS,
+                Err(err @ ffsd::device::FfsdError::SocketPathTooLong { .. }) => {
+                    eprintln!("ffsd serve failed: SOCKET_PATH_TOO_LONG: {err}");
+                    ExitCode::from(2)
+                }
                 Err(e) => {
                     eprintln!("ffsd serve failed: {e}");
                     ExitCode::from(1)
@@ -710,6 +714,10 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
     };
     let resp = match send_client_request(&sock_path, &req) {
         Ok(r) => r,
+        Err(err @ ffsd::device::FfsdError::SocketPathTooLong { .. }) => {
+            eprintln!("ffsd client failed: SOCKET_PATH_TOO_LONG: {err}");
+            return ExitCode::from(2);
+        }
         Err(e) => {
             eprintln!("ffsd client transport failed: {e}");
             return ExitCode::from(2);

@@ -5,11 +5,11 @@
 //! withdrawal, and independent loopback `ObservingPeer` / `EffectObserver` bypass detection.
 
 use crate::agent_plane::EpistemicValue;
-use crate::bus::{HostedServer, end_listener, host_os_name};
+use crate::bus::{HostedServer, host_os_name, listener_wake, peek_buffered_json, wake_listener};
 use crate::durable;
 use crate::json::{JsonValue, parse_json};
 use crate::reply;
-use crate::witness::{PlaneError, ProfileJail};
+use crate::witness::{PlaneError, ProfileJail, check_profile_socket_paths, check_unix_socket_path};
 use depotd::blake3_hex;
 use fos_kernel_crypto::sha256::{ct_eq, wipe_bytes};
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,11 +66,12 @@ fn is_pause(e: &std::io::Error) -> bool {
     )
 }
 
-/// Read one `\n`-terminated frame up to `MAX_FRAME_BYTES` within total wall-clock
+/// Read one `\n`-terminated frame up to `max_bytes` within total wall-clock
 /// `timeout`, polling in slices so a trickling peer cannot extend `SO_RCVTIMEO`
 /// forever and `stop` terminates waiting promptly.
-fn read_bounded_line<R: Read>(
+pub fn read_bounded_line_limited<R: Read>(
     stream: &mut R,
+    max_bytes: usize,
     timeout: Duration,
     stop: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, (Vec<u8>, PlaneError)> {
@@ -90,21 +91,23 @@ fn read_bounded_line<R: Read>(
             Ok(n) => {
                 let slice = &chunk[..n];
                 if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
-                    if raw.len() + pos + 1 > MAX_FRAME_BYTES {
+                    if raw.len() + pos + 1 > max_bytes {
                         return Err((
                             raw,
                             PlaneError::TransportInterrupted(
-                                "frame exceeded MAX_FRAME_BYTES".into(),
+                                "frame exceeded maximum frame size".into(),
                             ),
                         ));
                     }
                     raw.extend_from_slice(&slice[..=pos]);
                     return Ok(raw);
                 }
-                if raw.len() + n > MAX_FRAME_BYTES {
+                if raw.len() + n > max_bytes {
                     return Err((
                         raw,
-                        PlaneError::TransportInterrupted("frame exceeded MAX_FRAME_BYTES".into()),
+                        PlaneError::TransportInterrupted(
+                            "frame exceeded maximum frame size".into(),
+                        ),
                     ));
                 }
                 raw.extend_from_slice(slice);
@@ -121,9 +124,20 @@ fn read_bounded_line<R: Read>(
     Err((raw, PlaneError::TransportInterrupted(why.into())))
 }
 
+/// Read one `\n`-terminated frame up to `MAX_FRAME_BYTES` within total wall-clock
+/// `timeout`, polling in slices so a trickling peer cannot extend `SO_RCVTIMEO`
+/// forever and `stop` terminates waiting promptly.
+pub fn read_bounded_line<R: Read>(
+    stream: &mut R,
+    timeout: Duration,
+    stop: Option<&AtomicBool>,
+) -> Result<Vec<u8>, (Vec<u8>, PlaneError)> {
+    read_bounded_line_limited(stream, MAX_FRAME_BYTES, timeout, stop)
+}
+
 /// Write `bytes` within total wall-clock `timeout`, polling in slices so a stalled
 /// reader cannot block shutdown or worker threads indefinitely.
-fn write_bounded_all<W: Write>(
+pub fn write_bounded_all<W: Write>(
     stream: &mut W,
     mut bytes: &[u8],
     timeout: Duration,
@@ -852,7 +866,8 @@ fn call_broker_unix_classified(
             "broker request exceeded MAX_FRAME_BYTES".into(),
         ));
     }
-    let slice = SOCKET_POLL_SLICE.min(timeout);
+    check_unix_socket_path(sock_path).map_err(|e| BrokerCallError::Unknown(e.to_string()))?;
+    let slice = timeout.clamp(Duration::from_millis(1), SOCKET_POLL_SLICE);
     let mut stream = UnixStream::connect(sock_path).map_err(|e| {
         if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) {
             BrokerCallError::NotRunning(format!("broker connect: {e}"))
@@ -864,18 +879,36 @@ fn call_broker_unix_classified(
         .set_read_timeout(Some(slice))
         .and_then(|()| stream.set_write_timeout(Some(slice)))
         .map_err(|e| BrokerCallError::Unknown(format!("time limits: {e}")))?;
-    write_bounded_all(&mut stream, wire.as_bytes(), timeout, None)
-        .map_err(|e| BrokerCallError::Unknown(e.to_string()))?;
-    let raw = read_bounded_line(&mut stream, timeout, None)
-        .map_err(|(_, e)| BrokerCallError::Unknown(e.to_string()))?;
+    let deadline = Instant::now() + timeout;
+    let write_err = write_bounded_all(&mut stream, wire.as_bytes(), timeout, None).err();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let raw = match read_bounded_line(&mut stream, remaining, None) {
+        Ok(raw) => raw,
+        Err((_, read_err)) => {
+            let err = write_err.unwrap_or(read_err);
+            return Err(BrokerCallError::Unknown(err.to_string()));
+        }
+    };
     let line = std::str::from_utf8(&raw)
         .map_err(|e| BrokerCallError::Unknown(format!("broker invalid utf-8: {e}")))?;
     let reply = parse_json(line.trim()).map_err(BrokerCallError::Unknown)?;
-    if reply
-        .get("meta")
-        .and_then(|m| m.get("request_id"))
-        .and_then(JsonValue::as_str)
-        != Some(request_id)
+    let is_busy_fallback = reply.get("ok").and_then(JsonValue::as_bool) == Some(false)
+        && reply
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str)
+            == Some("WORKSPACE_BUSY")
+        && reply
+            .get("meta")
+            .and_then(|m| m.get("request_id"))
+            .and_then(JsonValue::as_str)
+            == Some("busy");
+    if !is_busy_fallback
+        && reply
+            .get("meta")
+            .and_then(|m| m.get("request_id"))
+            .and_then(JsonValue::as_str)
+            != Some(request_id)
     {
         return Err(BrokerCallError::Unknown(
             "broker reply request_id mismatch".into(),
@@ -945,6 +978,17 @@ fn probe_broker_socket(sock_path: &Path, was_admitted: bool) -> BrokerObservatio
         {
             BrokerObservation::Running {
                 socket_path: sock_display,
+            }
+        }
+        Ok(reply)
+            if reply
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str)
+                == Some("WORKSPACE_BUSY") =>
+        {
+            BrokerObservation::Unknown {
+                reason: "broker busy (WORKSPACE_BUSY); probe refused".into(),
             }
         }
         Ok(_) => BrokerObservation::Unknown {
@@ -1782,10 +1826,59 @@ fn serve_broker_connection(mut stream: UnixStream, state: &Mutex<BrokerState>, s
     let _ = write_bounded_all(&mut stream, wire.as_bytes(), SOCKET_IO_TIMEOUT, Some(stop));
 }
 
+fn reject_busy_broker(mut stream: UnixStream, state: &Mutex<BrokerState>, stop: &AtomicBool) {
+    let req_id = peek_buffered_json(&mut stream)
+        .and_then(|req| {
+            req.get("request_id")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| "busy".to_owned());
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
+    const BUSY_WRITE_LIMIT: Duration = Duration::from_millis(100);
+    if stream.set_write_timeout(Some(BUSY_WRITE_LIMIT)).is_err() {
+        return;
+    }
+    const MSG: &str = "too many open connections; nothing was done. Retry shortly";
+    let reply = match state.lock() {
+        Ok(guard) => guard.err(&req_id, "WORKSPACE_BUSY", MSG),
+        Err(_) => {
+            let meta = JsonValue::obj(vec![
+                ("embedding", JsonValue::str_val("Hosted")),
+                ("os", JsonValue::str_val(host_os_name())),
+                ("adapter", JsonValue::str_val("hosted-egress-broker")),
+                ("posture", JsonValue::str_val("OBSERVE_ONLY")),
+                ("kernel_fencing", JsonValue::Bool(false)),
+                ("request_id", JsonValue::str_val(&req_id)),
+                ("schema", JsonValue::str_val(reply::ERROR_SCHEMA)),
+                (
+                    "anchor",
+                    EpistemicValue::Unknown {
+                        reason: "live-only".into(),
+                    }
+                    .to_json(),
+                ),
+            ]);
+            reply::refusal(meta, "WORKSPACE_BUSY", MSG, JsonValue::Null)
+        }
+    };
+    let mut wire = reply.to_canonical_string();
+    wire.push('\n');
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort bounded busy refusal; client may have closed already"
+    )]
+    let _ = write_bounded_all(&mut stream, wire.as_bytes(), BUSY_WRITE_LIMIT, Some(stop));
+}
+
 /// Real Unix-socket Hosted Egress Broker (`profile_root/broker.sock`).
 pub struct EgressBroker {
     sock_path: PathBuf,
     stop: Arc<AtomicBool>,
+    wake: UnixStream,
     state: Arc<Mutex<BrokerState>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -1796,6 +1889,7 @@ impl EgressBroker {
         confinement: ConfinementReport,
         peer_addr: SocketAddr,
     ) -> Result<Self, PlaneError> {
+        check_profile_socket_paths(jail.root())?;
         confinement.validate()?;
         let sock_path = jail.resolve_rel(BROKER_SOCK)?;
         if let Ok(meta) = sock_path.symlink_metadata()
@@ -1807,8 +1901,13 @@ impl EgressBroker {
             )));
         }
         let (listener, sock_path) = HostedServer::bind_private_unix_socket(jail, BROKER_SOCK)?;
+        let wake = listener_wake(&listener).inspect_err(|_| {
+            durable::discard(&sock_path);
+        })?;
 
-        let broker_secret = generate_broker_secret(&sock_path, peer_addr)?;
+        let broker_secret = generate_broker_secret(&sock_path, peer_addr).inspect_err(|_| {
+            durable::discard(&sock_path);
+        })?;
         let state = Arc::new(Mutex::new(BrokerState {
             confinement,
             peer_addr,
@@ -1825,19 +1924,46 @@ impl EgressBroker {
         let thread = thread::spawn(move || {
             thread::scope(|scope| {
                 let mut live: Vec<thread::ScopedJoinHandle<'_, ()>> = Vec::new();
-                for incoming in listener.incoming() {
-                    wait_for_room(&mut live, &stop_c);
-                    if stop_c.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let Ok(stream) = incoming else {
-                        continue;
-                    };
-                    let (state_r, stop_r) = (&state_c, &stop_c);
-                    if let Ok(worker) = thread::Builder::new().spawn_scoped(scope, move || {
-                        serve_broker_connection(stream, state_r, stop_r);
-                    }) {
-                        live.push(worker);
+                let mut idle = Duration::from_micros(200);
+                while !stop_c.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            idle = Duration::from_micros(200);
+                            live.retain(|worker| !worker.is_finished());
+                            if stop_c.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            if live.len() >= MAX_CONCURRENT_CONNS {
+                                reject_busy_broker(stream, &state_c, &stop_c);
+                                continue;
+                            }
+                            if stream.set_nonblocking(false).is_err() {
+                                continue;
+                            }
+                            let (state_r, stop_r) = (&state_c, &stop_c);
+                            if let Ok(worker) =
+                                thread::Builder::new().spawn_scoped(scope, move || {
+                                    serve_broker_connection(stream, state_r, stop_r);
+                                })
+                            {
+                                live.push(worker);
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            live.retain(|worker| !worker.is_finished());
+                            if stop_c.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            thread::sleep(idle);
+                            idle = (idle * 2).min(Duration::from_millis(50));
+                        }
+                        Err(_) => {
+                            live.retain(|worker| !worker.is_finished());
+                            if stop_c.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
                     }
                 }
             });
@@ -1846,6 +1972,7 @@ impl EgressBroker {
         Ok(Self {
             sock_path,
             stop,
+            wake,
             state,
             thread: Some(thread),
         })
@@ -1985,8 +2112,13 @@ impl EgressBroker {
 
     fn teardown(&mut self) -> Result<bool, PlaneError> {
         self.stop.store(true, Ordering::SeqCst);
+        wake_listener(&self.wake);
         if let Some(h) = self.thread.take() {
-            end_listener(&self.sock_path, Some(h));
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a listener that panicked has ended as well"
+            )]
+            let _ = h.join();
         }
         if let Ok(meta) = self.sock_path.symlink_metadata() {
             if !meta.file_type().is_socket() {
@@ -2020,6 +2152,7 @@ pub fn run_hst03_integrated(
 ) -> Result<JsonValue, PlaneError> {
     let attempt_i64 = i64::try_from(attempt)
         .map_err(|_| PlaneError::InvalidInput("attempt exceeds i64::MAX".into()))?;
+    check_profile_socket_paths(profile_root)?;
     let jail = ProfileJail::open(profile_root)?;
     let peer = ObservingPeer::start()?;
     let probe_before_broker = probe_live_host_confinement(true, WorkerTargets::Running(&[]), None);
@@ -2368,13 +2501,10 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
 
-    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(1);
-
     struct TempDir(PathBuf);
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let n = NEXT_TEST_DIR.fetch_add(1, Ordering::SeqCst);
-            let dir = PathBuf::from(format!("/tmp/fos-conf-u-{}-{n}-{tag}", std::process::id()));
+            let dir = crate::witness::short_test_dir(tag);
             if dir.exists() {
                 fs::remove_dir_all(&dir).expect("clean prior test dir");
             }

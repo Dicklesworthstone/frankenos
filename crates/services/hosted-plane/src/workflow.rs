@@ -130,6 +130,26 @@ impl WorkflowError {
                     ]),
                 );
             }
+            PlaneError::SocketPathTooLong { path, len, limit } => {
+                let message = format!(
+                    "Unix socket path `{path}` is {len} bytes, exceeding this system's {limit}-byte limit (sockaddr_un.sun_path); choose a shorter --profile directory or socket path"
+                );
+                return Self::new(
+                    "SOCKET_PATH_TOO_LONG",
+                    message,
+                    JsonValue::obj(vec![
+                        ("path", JsonValue::str_val(path)),
+                        ("len_bytes", JsonValue::from(len as u64)),
+                        ("limit_bytes", JsonValue::from(limit as u64)),
+                        (
+                            "remediation",
+                            JsonValue::str_val(
+                                "choose a shorter --profile directory or socket path",
+                            ),
+                        ),
+                    ]),
+                );
+            }
             PlaneError::LivePathForbidden(_) => "LIVE_PATH_FORBIDDEN",
             PlaneError::ChainTampered(_) => "WITNESS_CHAIN_TAMPERED",
             PlaneError::Depot(_) => "DEPOT_INTEGRITY_ERROR",
@@ -1899,12 +1919,36 @@ pub(crate) fn open_depot(
     jail: &ProfileJail,
     cuts: &mut Vec<CutLine>,
 ) -> Result<(Depot, Option<String>), PlaneError> {
+    open_depot_inner(jail, cuts, None)
+}
+
+/// Same as [`open_depot`], bounding every Depot directory-lock wait on the
+/// returned handle to `lock_wait`.
+pub(crate) fn open_depot_with_timeout(
+    jail: &ProfileJail,
+    cuts: &mut Vec<CutLine>,
+    lock_wait: Duration,
+) -> Result<(Depot, Option<String>), PlaneError> {
+    open_depot_inner(jail, cuts, Some(lock_wait))
+}
+
+fn open_depot_inner(
+    jail: &ProfileJail,
+    cuts: &mut Vec<CutLine>,
+    lock_wait: Option<Duration>,
+) -> Result<(Depot, Option<String>), PlaneError> {
     let settle = |cuts: &mut Vec<CutLine>| {
         let mut journals = ["depot/pin_wal.log", "depot/roots.log"].into_iter();
         journals.try_for_each(|journal| settle_journal(jail, journal, cuts))
     };
     let depot_dir = jail.resolve_rel("depot")?;
-    let opened = settle(cuts).and_then(|()| Depot::open_hosted(&depot_dir).map_err(depot_error));
+    let opened = settle(cuts).and_then(|()| {
+        match lock_wait {
+            Some(limit) => Depot::open_hosted_with_timeout(&depot_dir, limit),
+            None => Depot::open_hosted(&depot_dir),
+        }
+        .map_err(depot_error)
+    });
     let reason = match opened {
         Ok(depot) => return Ok((depot, None)),
         // Lock contention is transient busyness, not a read-only disk; never wait twice.
@@ -2099,11 +2143,13 @@ fn seal_snapshot_in_depot(
     let root = depot
         .publish_root(root_name, &put.pub_id, &put.digest, put.generation, false)
         .map_err(|e| {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "the reply gives the first failure, and an open publication only keeps its objects"
-            )]
-            let _ = depot.cancel_publish(&put.pub_id);
+            if !matches!(e, DepotError::StoreBusy(_)) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the reply gives the first failure, and an open publication only keeps its objects"
+                )]
+                let _ = depot.cancel_publish(&put.pub_id);
+            }
             WorkflowError::from_plane(depot_error(e))
         })?;
     witness
@@ -4330,7 +4376,7 @@ fn workspace_situation_inner(
     let (visible_seq, atlas_cut_digest, witness_head_hash) = match caller {
         Some(caller) => {
             let (scoped_view, seq_map) = atlas.scoped_query_for(caller);
-            let scoped = !caller.operator || seq_map.omitted_any;
+            let scoped = !caller.operator;
             let digest = scoped_view
                 .get("cut_digest")
                 .and_then(JsonValue::as_str)
@@ -4459,7 +4505,7 @@ pub(crate) fn query_workspace_records<'a>(
     let (_jail, records, _guard) = read_profile(profile)?;
     let atlas = view_of(profile, &records).map_err(WorkflowError::from_plane)?;
     let (atlas_view, seq_map) = atlas.scoped_query_for(caller);
-    let scoped = !caller.operator || seq_map.omitted_any;
+    let scoped = !caller.operator;
     let matches: Vec<JsonValue> = records
         .iter()
         .filter(|rec| atlas.can_read_record(caller, rec))

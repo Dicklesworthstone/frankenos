@@ -6,7 +6,9 @@
 //! 1 MiB reply), and fail-closed error reporting (Doctrine C8, C10).
 #![forbid(unsafe_code)]
 
-use nervec::plane_session::{Deadline, Next, OPERATOR_SOCK, PlaneSession, unique};
+use nervec::plane_session::{
+    Deadline, Next, OPERATOR_SOCK, PlaneSession, SocketPathTooLong, check_unix_socket_path, unique,
+};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -70,6 +72,18 @@ impl JsonVal {
             Self::Str(text) => {
                 let n: i64 = text.parse().ok()?;
                 (n >= 0 && n.to_string() == *text).then_some(n)
+            }
+            _ => None,
+        }
+    }
+
+    /// A non-negative `u64` in a reply, narrow or wide (including values above `i64::MAX`).
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Int(n) => u64::try_from(*n).ok(),
+            Self::Str(text) => {
+                let n: u64 = text.parse().ok()?;
+                (n.to_string() == *text).then_some(n)
             }
             _ => None,
         }
@@ -434,7 +448,11 @@ pub struct PlaneReply {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlaneError {
     NotConnected,
-    RequestTooLarge,
+    RequestTooLarge {
+        encoded_bytes: usize,
+        limit: usize,
+    },
+    SocketPathTooLong(SocketPathTooLong),
     BeforeDispatch(String),
     Transport(String),
     MismatchedRequestId {
@@ -493,20 +511,25 @@ pub fn exit_for_class(class: &str) -> i32 {
 
 /// The methods that change nothing. After any other one a lost reply leaves
 /// open what happened.
-const READS: [&str; 28] = [
+const READS: [&str; 34] = [
     "anchor.as-of",
+    "anchor.export-verify",
     "anchor.verify",
     "approval.list",
     "approval.status",
+    "atlas.query",
     "audit.cert.non-use",
     "audit.cert.use",
+    "audit.checkpoint",
     "capsule.assemble",
     "config.get",
-    "config.views",
     "crash.list",
     "crash.view",
     "exposure.status",
     "graph.query",
+    "identity.may-approve",
+    "mail.events",
+    "mail.inbox",
     "oci.list",
     "op.reconcile",
     "plane.confinement",
@@ -516,6 +539,7 @@ const READS: [&str; 28] = [
     "service.list",
     "service.ping",
     "service.status",
+    "session.replay",
     "workspace.atlas",
     "workspace.compare",
     "workspace.edit.status",
@@ -528,26 +552,385 @@ pub fn only_reads(method: &str) -> bool {
     READS.contains(&method)
 }
 
-/// The command that asks what became of a change whose reply was lost. The
-/// caller has the key and the run id; the command does not repeat them. A
-/// principal goes into it only when it needs no quoting.
-pub fn recovery_query(principal: &str, method: &str, op_id: &str) -> Option<String> {
-    let plain = |name: &&str| {
-        let allowed = |b: u8| b.is_ascii_alphanumeric() || b"._:@/-".contains(&b);
-        !name.is_empty() && !name.starts_with('-') && name.bytes().all(allowed)
+/// Non-secret routing identifiers extracted from a request's arguments so
+/// recovery queries can name the right object without ever cloning secrets.
+#[derive(Debug, Default, Clone)]
+pub struct RecoveryContext {
+    pub zone: Option<String>,
+    pub approval_op_id: Option<String>,
+    pub key_id: Option<String>,
+    pub graph_root: Option<String>,
+    pub graph_scope: Option<String>,
+    /// The request that this vote answers.
+    pub voted_on: Option<String>,
+    pub approved: bool,
+    pub dry_run: bool,
+}
+
+impl RecoveryContext {
+    pub fn from_call(method: &str, args: &JsonVal) -> Self {
+        let field = |name: &str| {
+            args.get(name)
+                .and_then(JsonVal::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let key_id = match method {
+            "identity.enroll" => field("approval_key_id"),
+            "identity.delegate" => field("new_key_id"),
+            "identity.revoke" => field("key_id"),
+            _ => None,
+        };
+        let graph_root = match method {
+            "graph.add-node" => field("id"),
+            "graph.add-edge" => field("from"),
+            _ => None,
+        };
+        Self {
+            zone: field("zone"),
+            approval_op_id: field("approval_op_id"),
+            key_id,
+            graph_root,
+            graph_scope: field("scope"),
+            voted_on: field("operation_id").filter(|_| method == "approval.vote"),
+            approved: method == "approval.vote"
+                && args.get("approved") != Some(&JsonVal::Bool(false)),
+            dry_run: args.get("dry_run") == Some(&JsonVal::Bool(true)),
+        }
+    }
+}
+
+/// Whether this specific call (taking non-secret context like `--zone` or
+/// `--require-approval` into account) cannot change server state.
+pub fn only_reads_call(method: &str, ctx: &RecoveryContext) -> bool {
+    if ctx.dry_run {
+        return true;
+    }
+    if only_reads(method) {
+        return ctx.approval_op_id.is_none();
+    }
+    match method {
+        // `config.views` only writes files when `zone` is supplied.
+        "config.views" => ctx.zone.is_none(),
+        // Always refused by the plane (`PLANE_NEVER`); cannot change state.
+        "config.import-view" | "identity.password-login" | "secret.export-raw" => true,
+        // Read-like R1 methods (`&self` / read active token) that only mutate state
+        // when they consume an `approval_op_id`.
+        "crash.open-harvest" | "service.token" => ctx.approval_op_id.is_none(),
+        _ => false,
+    }
+}
+
+/// A read-only command that can tell what became of a lost reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryCommand {
+    pub command: String,
+    pub rationale: String,
+}
+
+/// What `fos` knows about settling a mutating call whose reply was lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryPlan {
+    /// One or more read-only commands that tell whether the change happened.
+    Queries(Vec<RecoveryCommand>),
+    /// No read-only query exists that can tell whether the change happened.
+    NoQuery(&'static str),
+}
+
+fn is_plain_word(word: &str) -> bool {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"._:@/-".contains(&b);
+    !word.is_empty() && !word.starts_with('-') && word.bytes().all(allowed)
+}
+
+fn recovery_cmd(command: impl Into<String>, rationale: impl Into<String>) -> RecoveryCommand {
+    RecoveryCommand {
+        command: command.into(),
+        rationale: rationale.into(),
+    }
+}
+
+const IDENTITY_LOG_NOTE: &str =
+    "While `logs.not_writable` names identity-witness.log, nobody can tell yet";
+
+fn identity_key_plan(ctx: &RecoveryContext, answers: &str) -> RecoveryPlan {
+    match ctx.key_id.as_deref().filter(|k| is_plain_word(k)) {
+        Some(key) => RecoveryPlan::Queries(vec![
+            recovery_cmd("fos doctor --json", IDENTITY_LOG_NOTE),
+            recovery_cmd(
+                format!("fos identity may-approve {key} --json"),
+                format!("After that, {answers}. Do not send the call again before"),
+            ),
+        ]),
+        None => RecoveryPlan::Queries(vec![recovery_cmd(
+            "fos doctor --json",
+            format!(
+                "{IDENTITY_LOG_NOTE}. After that, ask `fos identity may-approve` about the key of this call: {answers}"
+            ),
+        )]),
+    }
+}
+
+/// The read-only queries that can settle a mutating call whose reply was lost,
+/// or an explicit explanation when no query can tell (`fos-ykkdu`). Never
+/// repeats caller secrets or unsafe shell words.
+pub fn recovery_plan(
+    principal: &str,
+    method: &str,
+    ctx: &RecoveryContext,
+    op_id: &str,
+) -> RecoveryPlan {
+    let op_status = || -> Option<RecoveryCommand> {
+        (is_plain_word(principal) && is_plain_word(op_id)).then(|| {
+            recovery_cmd(
+                format!("fos op status {principal} {op_id} --json"),
+                "Ask what became of this operation. Do not send it again",
+            )
+        })
     };
-    let principal = Some(principal).filter(plain)?;
-    Some(match method {
-        "workspace.edit" => format!("fos edit-status {principal} --idem <saved-key> --json"),
+    let approval_status = || -> Option<RecoveryCommand> {
+        ctx.approval_op_id
+            .as_deref()
+            .filter(|id| is_plain_word(id))
+            .map(|id| {
+                recovery_cmd(
+                    format!("fos approval status {id} --json"),
+                    "Ask whether the approval for this call was consumed. Do not send the call again before",
+                )
+            })
+    };
+
+    match method {
+        // Operations recorded by caller `op_id` in Witness / Atlas (`op.reconcile`).
+        "anchor.capture" | "approval.challenge" | "atlas.rebuild" | "audit.record"
+        | "config.commit" | "config.rollback" | "config.trial.eval" | "config.views"
+        | "depot.publish" | "exposure.cancel" | "exposure.grant" | "exposure.reconcile"
+        | "exposure.reserve" | "lease.acquire" | "mail.ack" | "mail.mark_read" | "mail.reply"
+        | "mail.send" | "oci.import" | "oci.materialize" | "secret.revoke" | "service.fault"
+        | "service.restart" | "service.start" | "service.stop" => {
+            RecoveryPlan::Queries(op_status().into_iter().collect())
+        }
+
+        // The record of a vote is for operators only, so `op.reconcile` would tell the voter
+        // that nothing happened. `approval.status` reports `admitted_count`, `consumed`, and
+        // expiry (not reviewer identities), and does not record denials; a denied id can also
+        // be re-issued with a fresh nonce.
+        "approval.vote" if ctx.approved => RecoveryPlan::Queries(
+            ctx.voted_on
+                .as_deref()
+                .filter(|id| is_plain_word(id))
+                .map(|id| {
+                    recovery_cmd(
+                        format!("fos approval status {id} --json"),
+                        "Check `admitted_count`, `consumed`, and whether the request expired (`admitted_count` drops to 0 after expiry even if the vote or consumption was recorded). Do not vote again before",
+                    )
+                })
+                .into_iter()
+                .collect(),
+        ),
+        "approval.vote" => match ctx.voted_on.as_deref().filter(|id| is_plain_word(id)) {
+            Some(id) => RecoveryPlan::Queries(vec![recovery_cmd(
+                format!("fos approval status {id} --json"),
+                "No query shows whether a denial was recorded. Read this first before voting again, because the request may have been asked again under the same id, and a vote then counts for the new one",
+            )]),
+            None => RecoveryPlan::NoQuery(
+                "no query shows whether a denial was recorded. Read `fos approval status` first before voting again, because the request may have been asked again under the same id, and a vote then counts for the new one",
+            ),
+        },
+
+        // Keyed identity session binding: identity-witness.log + Witness receipt (`op.reconcile`).
+        "identity.bind-agent" => match op_status() {
+            Some(status) => RecoveryPlan::Queries(vec![
+                recovery_cmd("fos doctor --json", IDENTITY_LOG_NOTE),
+                status,
+            ]),
+            None => RecoveryPlan::Queries(Vec::new()),
+        },
+
+        // Unkeyed identity key mutations: only identity-witness.log records them (`name_key_queries`).
+        "identity.enroll" => identity_key_plan(
+            ctx,
+            "`ok` means that the enrollment is in place, and UNKNOWN_KEY that nothing was enrolled",
+        ),
+        "identity.delegate" => identity_key_plan(
+            ctx,
+            "SELF_APPROVAL_FORBIDDEN means that the agent has this key, and UNKNOWN_KEY that it does not",
+        ),
+        "identity.revoke" => identity_key_plan(
+            ctx,
+            "KEY_REVOKED_AUTHORITATIVELY means that the key has ended, and `ok` or SELF_APPROVAL_FORBIDDEN that it still works",
+        ),
+
+        // Unkeyed identity session creation: no query lists or discloses the new session id.
+        "identity.auth" => RecoveryPlan::NoQuery(
+            "no query can tell whether identity.auth started a session or what its session id is; ask for a new session instead of assuming nothing happened",
+        ),
+
+        // Unkeyed vault mutations observable through `fos secret list` (`name_vault_queries`).
+        "secret.unlock" | "secret.add" | "secret.rotate" => RecoveryPlan::Queries(vec![
+            recovery_cmd(
+                "fos doctor --json",
+                "While `logs.not_writable` names secrets-witness.log, nobody can tell yet",
+            ),
+            recovery_cmd(
+                "fos secret list --json",
+                "After that, see which credentials and versions the vault holds. Do not send the call again before",
+            ),
+        ]),
+
+        // `secret.list` does not list credential refs; approval consumption can settle it when approved.
+        "secret.issue-ref" => match approval_status() {
+            Some(status) => RecoveryPlan::Queries(vec![status]),
+            None => RecoveryPlan::NoQuery(
+                "no query lists issued credential references in the vault; check the plane before issuing another ref",
+            ),
+        },
+
+        // Each call consumes a use in memory and keeps no signature in the log.
+        "secret.sign" => RecoveryPlan::NoQuery(
+            "no query can tell whether secret.sign ran or spent a use of the reference, and the log keeps no signature",
+        ),
+
+        // `config.trial.start` records under `trial_op_id(trial_id)`, not caller's `op_id`.
+        "config.trial.start" => RecoveryPlan::Queries(vec![recovery_cmd(
+            "fos config get --json",
+            "See the current configuration revision and whether a trial is active. Do not send the call again before",
+        )]),
+
+        // Crash state mutations not indexed by caller `op_id` in `atlas.operations`.
+        "crash.seal-core" => RecoveryPlan::Queries(vec![recovery_cmd(
+            "fos crash list --json",
+            "See whether a sealed crash partition is waiting for harvest. Do not send the call again before",
+        )]),
+        "crash.harvest" => RecoveryPlan::Queries(vec![recovery_cmd(
+            "fos crash list --json",
+            "See which crashes have been harvested and whether a partition is still pending. Do not send the call again before",
+        )]),
+        "crash.unlock-vault" => RecoveryPlan::Queries(vec![recovery_cmd(
+            "fos crash list --json",
+            "See whether the crash vault is unlocked. Do not send the call again before",
+        )]),
+
+        // Knowledge graph mutations (in-memory graph, not indexed in `atlas.operations`).
+        "graph.add-node" => {
+            let queries = match (
+                ctx.graph_root.as_deref().filter(|s| is_plain_word(s)),
+                ctx.graph_scope.as_deref().filter(|s| is_plain_word(s)),
+            ) {
+                (Some(id), Some(scope)) => vec![recovery_cmd(
+                    format!("fos graph query {id} --scope {scope} --json"),
+                    format!(
+                        "See whether node `{id}` is in the graph under scope `{scope}`. Do not send the call again before"
+                    ),
+                )],
+                _ => Vec::new(),
+            };
+            RecoveryPlan::Queries(queries)
+        }
+        "graph.add-edge" => {
+            let queries = match (
+                ctx.graph_root.as_deref().filter(|s| is_plain_word(s)),
+                ctx.graph_scope.as_deref().filter(|s| is_plain_word(s)),
+            ) {
+                (Some(from), Some(scope)) => vec![recovery_cmd(
+                    format!("fos graph query {from} --scope {scope} --json"),
+                    format!(
+                        "See whether the edge from `{from}` is in the graph under scope `{scope}`. Do not send the call again before"
+                    ),
+                )],
+                _ => Vec::new(),
+            };
+            RecoveryPlan::Queries(queries)
+        }
+
+        // Session events are recorded in Witness (`SessionEvent`/`SessionRegister`), not `atlas.operations`.
+        "session.end" | "session.register" => {
+            let queries = is_plain_word(principal)
+                .then(|| {
+                    recovery_cmd(
+                        format!("fos atlas query --agent {principal} --json"),
+                        "See the session records for this principal in Witness/Atlas. Do not send the call again before",
+                    )
+                })
+                .into_iter()
+                .collect();
+            RecoveryPlan::Queries(queries)
+        }
+
+        // Workspace mutations: edit/swarm have dedicated status queries; the rest record in Witness/Atlas.
+        "workspace.edit" => {
+            let queries = is_plain_word(principal)
+                .then(|| {
+                    recovery_cmd(
+                        format!("fos edit-status {principal} --idem <saved-key> --json"),
+                        "Ask what became of the edit using the saved idempotency key. Do not send it again",
+                    )
+                })
+                .into_iter()
+                .collect();
+            RecoveryPlan::Queries(queries)
+        }
         "workspace.swarm.run" => {
-            format!("fos swarm status --run-id <run-id> --actor {principal} --json")
+            let queries = is_plain_word(principal)
+                .then(|| {
+                    recovery_cmd(
+                        format!("fos swarm status --run-id <run-id> --actor {principal} --json"),
+                        "Ask what became of the swarm run using its run id. Do not send it again",
+                    )
+                })
+                .into_iter()
+                .collect();
+            RecoveryPlan::Queries(queries)
         }
-        // The other changes of a workspace have names of their own in the log.
-        _ if method.starts_with("workspace.") => {
-            format!("fos atlas query --agent {principal} --json")
+        "workspace.budget.carve"
+        | "workspace.discard"
+        | "workspace.epoch.advance"
+        | "workspace.fork"
+        | "workspace.fork.edit"
+        | "workspace.idem.compact"
+        | "workspace.lease.acquire"
+        | "workspace.lease.release"
+        | "workspace.lease.renew"
+        | "workspace.promote"
+        | "workspace.undo" => {
+            let queries = is_plain_word(principal)
+                .then(|| {
+                    recovery_cmd(
+                        format!("fos atlas query --agent {principal} --json"),
+                        "Ask what the workspace log recorded for this principal. Do not send the call again before",
+                    )
+                })
+                .into_iter()
+                .collect();
+            RecoveryPlan::Queries(queries)
         }
-        _ => format!("fos op status {principal} {op_id} --json"),
-    })
+
+        // Sensitive reads that mutate state only by consuming an approval.
+        "crash.open-harvest" | "service.token" => match approval_status() {
+            Some(status) => RecoveryPlan::Queries(vec![status]),
+            None => RecoveryPlan::NoQuery(
+                "no query can tell whether this call ran, and without an approval it changes no server state",
+            ),
+        },
+        _ if ctx.approval_op_id.is_some() => match approval_status() {
+            Some(status) => RecoveryPlan::Queries(vec![status]),
+            None => RecoveryPlan::Queries(Vec::new()),
+        },
+
+        // Never fall back silently to `fos op status` for an unknown method.
+        _ => RecoveryPlan::NoQuery(
+            "no query is known to settle this method; inspect plane state before repeating it",
+        ),
+    }
+}
+
+/// The primary settling command for a change whose reply was lost. The caller
+/// has the key and the run id; the command does not repeat them. A principal
+/// goes into it only when it needs no quoting.
+pub fn recovery_query(principal: &str, method: &str, op_id: &str) -> Option<String> {
+    match recovery_plan(principal, method, &RecoveryContext::default(), op_id) {
+        RecoveryPlan::Queries(cmds) => cmds.into_iter().last().map(|c| c.command),
+        RecoveryPlan::NoQuery(_) => None,
+    }
 }
 
 /// The commands that get an approval for a request that was refused without one.
@@ -563,6 +946,33 @@ pub fn how_to_ask(raw_envelope: &str, principal: &str, op_id: &str) -> Option<St
          \n2. a person, at another terminal: fos approval vote ask-{op_id} --reviewer <name>\
          \n3. the same command again, with --require-approval ask-{op_id}"
     ))
+}
+
+/// The next-step commands in `error.fix`, each as `(command, rationale)`.
+pub fn fixes_in(raw_envelope: &str) -> Vec<(String, String)> {
+    let reply = parse_json(raw_envelope).ok();
+    let Some(JsonVal::Arr(fixes)) = reply
+        .as_ref()
+        .and_then(|r| r.get("error"))
+        .and_then(|e| e.get("fix"))
+    else {
+        return Vec::new();
+    };
+    fixes
+        .iter()
+        .filter_map(|item| {
+            let cmd = item.get("command").and_then(JsonVal::as_str)?.trim();
+            if cmd.is_empty() {
+                return None;
+            }
+            let why = item
+                .get("rationale")
+                .and_then(JsonVal::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            Some((cmd.to_string(), why.to_string()))
+        })
+        .collect()
 }
 
 /// What the plane warns of, a line each. A change can be done and have no receipt.
@@ -590,14 +1000,33 @@ pub fn refusal(
     retryable: bool,
     fix: Option<&str>,
 ) -> String {
-    let fix = fix.map(|command| {
-        JsonVal::obj(vec![
-            ("command", JsonVal::s(command)),
-            ("rationale", JsonVal::s("Ask what became of the change")),
-            ("effect", JsonVal::s("R0")),
-            ("destructive", JsonVal::Bool(false)),
-        ])
-    });
+    let fixes: Vec<RecoveryCommand> = fix
+        .map(|command| recovery_cmd(command, "Ask what became of the change"))
+        .into_iter()
+        .collect();
+    refusal_with_fixes(code, class, message, wrote, retryable, &fixes)
+}
+
+/// A refusal that the shell itself gives, with zero or more structured `error.fix` commands.
+pub fn refusal_with_fixes(
+    code: &str,
+    class: &str,
+    message: &str,
+    wrote: &str,
+    retryable: bool,
+    fixes: &[RecoveryCommand],
+) -> String {
+    let fix: Vec<JsonVal> = fixes
+        .iter()
+        .map(|item| {
+            JsonVal::obj(vec![
+                ("command", JsonVal::s(&item.command)),
+                ("rationale", JsonVal::s(&item.rationale)),
+                ("effect", JsonVal::s("R0")),
+                ("destructive", JsonVal::Bool(false)),
+            ])
+        })
+        .collect();
     let unknown = JsonVal::obj(vec![
         ("state", JsonVal::s("Unknown")),
         ("reason", JsonVal::s("no reply of the plane")),
@@ -613,7 +1042,7 @@ pub fn refusal(
         ("message", JsonVal::s(message)),
         ("wrote", JsonVal::s(wrote)),
         ("retryable", JsonVal::Bool(retryable)),
-        ("fix", JsonVal::Arr(fix.into_iter().collect())),
+        ("fix", JsonVal::Arr(fix)),
     ]);
     JsonVal::obj(vec![
         ("ok", JsonVal::Bool(false)),
@@ -636,7 +1065,17 @@ impl fmt::Display for PlaneError {
             Self::NotConnected => {
                 f.write_str("connect via `fos-sh --nerve-sock <path>` or FOS_NERVE_SOCK")
             }
-            Self::RequestTooLarge => write!(f, "a request holds at most {MAX_FRAME_BYTES} bytes"),
+            Self::RequestTooLarge {
+                encoded_bytes,
+                limit,
+            } => {
+                let excess = encoded_bytes.saturating_sub(*limit);
+                write!(
+                    f,
+                    "encoded request is {encoded_bytes} bytes ({excess} bytes over the {limit}-byte frame limit); nothing was sent"
+                )
+            }
+            Self::SocketPathTooLong(err) => fmt::Display::fmt(err, f),
             Self::BeforeDispatch(msg) | Self::Transport(msg) => f.write_str(msg),
             // What the peer sent instead is its text, not ours.
             Self::MismatchedRequestId { expected, .. } => {
@@ -731,6 +1170,47 @@ fn valid_edit_receipt(data: &JsonVal, request: &JsonVal, actor: &str, status: bo
     let Some(args) = request.get("args") else {
         return false;
     };
+    if !status && args.get("dry_run") == Some(&JsonVal::Bool(true)) {
+        let Some(req_path) = args
+            .get("path")
+            .and_then(JsonVal::as_str)
+            .and_then(normalize_rel_path)
+        else {
+            return false;
+        };
+        let req_cost = args.get("cost").and_then(JsonVal::as_i64).unwrap_or(1);
+        let (
+            Some(dry_run),
+            Some(agent),
+            Some(path),
+            Some(seq),
+            Some(cost),
+            Some(charged),
+            Some(avail),
+            Some(replayed),
+        ) = (
+            data.get("dry_run").and_then(JsonVal::as_bool),
+            data.get("agent").and_then(JsonVal::as_str),
+            data.get("path").and_then(JsonVal::as_str),
+            data.get("witness_seq").and_then(JsonVal::as_i64),
+            data.get("cost").and_then(JsonVal::as_i64),
+            data.get("charged").and_then(JsonVal::as_i64),
+            data.get("budget_available_after").and_then(JsonVal::as_i64),
+            data.get("replayed").and_then(JsonVal::as_bool),
+        )
+        else {
+            return false;
+        };
+        return dry_run
+            && !replayed
+            && agent == actor
+            && path == req_path
+            && seq >= 0
+            && cost == req_cost
+            && cost >= 0
+            && charged == 0
+            && avail >= 0;
+    }
     let (
         Some(op_id),
         Some(agent),
@@ -834,6 +1314,7 @@ impl PlaneClient {
         method: &str,
         args: JsonVal,
     ) -> Result<PlaneReply, PlaneError> {
+        check_unix_socket_path(&self.sock_path).map_err(PlaneError::SocketPathTooLong)?;
         let op_seq = self.next_op.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let op_id = format!("fos-sh-op-{pid}-{}-{op_seq}", self.client_tag);
@@ -879,6 +1360,7 @@ impl PlaneClient {
         method: &str,
         args: JsonVal,
     ) -> Result<PlaneReply, PlaneError> {
+        check_unix_socket_path(&self.sock_path).map_err(PlaneError::SocketPathTooLong)?;
         let req_seq = self.next_req.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let req_id = format!("fos-sh-req-{pid}-{}-{req_seq}", self.client_tag);
@@ -895,6 +1377,15 @@ impl PlaneClient {
         req.extend(secret.map(|secret| ("session", JsonVal::s(secret))));
         let req = JsonVal::obj(req);
 
+        let mut wire = req.to_json_string();
+        wire.push('\n');
+        if wire.len() > MAX_FRAME_BYTES {
+            return Err(PlaneError::RequestTooLarge {
+                encoded_bytes: wire.len(),
+                limit: MAX_FRAME_BYTES,
+            });
+        }
+
         let mut stream = UnixStream::connect(&self.sock_path).map_err(|e| {
             PlaneError::BeforeDispatch(format!("connect {}: {e}", self.sock_path.display()))
         })?;
@@ -903,11 +1394,6 @@ impl PlaneClient {
             .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(30))))
             .map_err(|e| PlaneError::BeforeDispatch(format!("no time limit: {e}")))?;
 
-        let mut wire = req.to_json_string();
-        wire.push('\n');
-        if wire.len() > MAX_FRAME_BYTES {
-            return Err(PlaneError::RequestTooLarge);
-        }
         stream
             .write_all(wire.as_bytes())
             .map_err(|e| PlaneError::Transport(format!("write failed: {e}")))?;
@@ -1409,5 +1895,264 @@ mod tests {
         assert_ne!(r1.request_id, r2.request_id);
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn fos_ykkdu_1_refusal_shows_error_fix_with_reasons_and_visible_filter() {
+        // 1. Ordinary refusal with multiple error.fix commands, including control
+        //    characters and a bidi override that must be filtered through `visible()`.
+        let refused = concat!(
+            r#"{"ok":false,"data":null,"meta":{"request_id":"{}"},"warnings":[],"#,
+            r#""error":{"code":"OUTCOME_UNKNOWN","class":"unknown_outcome","#,
+            r#""message":"uncertain\u001b[31m reply","wrote":"unknown","retryable":false,"#,
+            r#""fix":["#,
+            r#"{"command":"fos doctor --json","rationale":"While logs.not_writable names secrets-witness.log, nobody can tell yet","effect":"R0","destructive":false},"#,
+            r#"{"command":"fos secret list\u001b[31m --json","rationale":"See\u202e credentials\u0007","effect":"R0","destructive":false}"#,
+            r#"]}}"#
+        );
+        let (code_txt, out_txt, err_txt) = answered("fos service list", Some(refused));
+        let (code_js, out_js, err_js) = answered("fos service list --json", Some(refused));
+        assert_eq!((code_txt, code_js), (11, 11));
+        assert!(out_txt.is_empty(), "text stdout must be empty: {out_txt}");
+        assert!(err_js.is_empty(), "json stderr must be empty: {err_js}");
+
+        let env = parse_json(out_js.trim()).expect("parse --json refusal");
+        let json_fixes = env
+            .get("error")
+            .and_then(|e| e.get("fix"))
+            .and_then(JsonVal::as_array)
+            .expect("error.fix array");
+        let json_cmds: Vec<String> = json_fixes
+            .iter()
+            .filter_map(|f| f.get("command").and_then(JsonVal::as_str))
+            .map(str::to_string)
+            .collect();
+        let text_cmds: Vec<String> = err_txt
+            .lines()
+            .filter_map(|line| line.strip_prefix("try: "))
+            .map(str::to_string)
+            .collect();
+
+        // Filter expected commands the same way `visible()` does (control + bidi escaped).
+        let expect_cmds: Vec<String> = json_cmds
+            .iter()
+            .map(|c| {
+                c.chars()
+                    .map(|ch| {
+                        if ch.is_control() || ch == '\u{202e}' {
+                            ch.escape_unicode().to_string()
+                        } else {
+                            ch.to_string()
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            text_cmds, expect_cmds,
+            "commands shown to person must equal --json error.fix commands (after visible filter)\nstderr:\n{err_txt}"
+        );
+        assert!(
+            err_txt.contains("While logs.not_writable names secrets-witness.log"),
+            "first rationale missing:\n{err_txt}"
+        );
+        assert!(
+            err_txt.contains(r"See\u{202e} credentials\u{7}"),
+            "second rationale must be visible()-filtered:\n{err_txt}"
+        );
+        assert!(
+            !err_txt.contains('\x1b') && !err_txt.contains('\x07') && !err_txt.contains('\u{202e}'),
+            "raw control/bidi characters leaked into stderr:\n{err_txt:?}"
+        );
+        assert!(
+            err_txt.contains(r"uncertain\u{1b}[31m reply"),
+            "error message itself must pass through visible():\n{err_txt}"
+        );
+
+        // 2. APPROVAL_REQUIRED with effect evidence: show the 3 steps of `how_to_ask`
+        //    and do NOT also show the server's own `fos approval challenge --help`.
+        let approval_with_evidence = concat!(
+            r#"{"ok":false,"data":null,"meta":{"request_id":"{}"},"warnings":[],"#,
+            r#""error":{"code":"APPROVAL_REQUIRED","class":"challenge","message":"needs approval","#,
+            r#""evidence":{"effect_method":"service.stop","effect_args":"{\"name\":\"web\"}"},"#,
+            r#""fix":[{"command":"fos approval challenge --help","rationale":"Ask a person to approve this request","effect":"R0","destructive":false}]}}"#
+        );
+        let (code_ap, out_ap, err_ap) =
+            answered("fos service stop web", Some(approval_with_evidence));
+        assert_eq!((code_ap, out_ap.as_str()), (91, ""));
+        assert!(
+            err_ap.contains("1. ask: fos approval challenge ")
+                && err_ap.contains("2. a person, at another terminal:")
+                && err_ap.contains("3. the same command again, with --require-approval"),
+            "how_to_ask steps missing:\n{err_ap}"
+        );
+        assert!(
+            !err_ap.contains("fos approval challenge --help")
+                && !err_ap.contains("Ask a person to approve this request"),
+            "server error.fix must not duplicate how_to_ask:\n{err_ap}"
+        );
+
+        // 3. APPROVAL_REQUIRED without effect evidence: fall back to server's error.fix.
+        let approval_no_evidence = concat!(
+            r#"{"ok":false,"data":null,"meta":{"request_id":"{}"},"warnings":[],"#,
+            r#""error":{"code":"APPROVAL_REQUIRED","class":"challenge","message":"needs approval","#,
+            r#""fix":[{"command":"fos approval challenge --help","rationale":"Ask a person to approve this request","effect":"R0","destructive":false}]}}"#
+        );
+        let (code_noev, _, err_noev) = answered("fos service stop web", Some(approval_no_evidence));
+        assert_eq!(code_noev, 91);
+        assert!(
+            err_noev.contains("try: fos approval challenge --help")
+                && err_noev.contains("Ask a person to approve this request"),
+            "without how_to_ask evidence, server error.fix must be shown:\n{err_noev}"
+        );
+    }
+
+    #[test]
+    fn fos_59528_plane_client_refuses_socket_path_one_byte_over_limit() {
+        let limit = nervec::plane_session::UNIX_SOCKET_PATH_MAX_BYTES;
+        let over = PathBuf::from(format!("/{}", "p".repeat(limit)));
+        let mut client = PlaneClient::new(over.clone());
+        let err = client
+            .call("operator", "workspace.situation", JsonVal::obj(vec![]))
+            .expect_err("oversized socket path must fail closed");
+        match &err {
+            PlaneError::SocketPathTooLong(too_long) => {
+                assert_eq!(too_long.path, over.to_string_lossy());
+                assert_eq!(too_long.len, limit + 1);
+                assert_eq!(too_long.limit, limit);
+            }
+            other => panic!("expected SocketPathTooLong, got {other:?}"),
+        }
+        assert!(!err.after_dispatch());
+        let mut shell = crate::exec::ShellState::new();
+        shell.set_nerve_socket(over);
+        let plain = shell.eval_script("fos situation").unwrap();
+        assert_eq!(plain.exit_code, 2, "stderr={}", plain.stderr);
+        assert!(
+            plain.stderr.contains("SOCKET_PATH_TOO_LONG"),
+            "{}",
+            plain.stderr
+        );
+        assert!(
+            !plain.stderr.contains("PLANE_UNAVAILABLE"),
+            "{}",
+            plain.stderr
+        );
+        let json = shell.eval_script("fos situation --json").unwrap();
+        assert_eq!(json.exit_code, 2, "stdout={}", json.stdout);
+        let parsed = parse_json(json.stdout.trim()).unwrap();
+        let error = parsed.get("error").unwrap();
+        assert_eq!(
+            error.get("code").and_then(JsonVal::as_str),
+            Some("SOCKET_PATH_TOO_LONG")
+        );
+        assert_eq!(error.get("class").and_then(JsonVal::as_str), Some("usage"));
+    }
+
+    #[test]
+    fn fos_ykkdu_advice_after_a_lost_vote_and_wide_cursors() {
+        // Wide u64 cursors above i64::MAX must decode cleanly, while negative / non-canonical fail.
+        let over_i64 = (i64::MAX as u64) + 1;
+        assert_eq!(JsonVal::wide(over_i64).as_u64(), Some(over_i64));
+        assert_eq!(JsonVal::wide(u64::MAX).as_u64(), Some(u64::MAX));
+        assert_eq!(JsonVal::Int(0).as_u64(), Some(0));
+        assert_eq!(JsonVal::Int(-1).as_u64(), None);
+        assert_eq!(JsonVal::s("01").as_u64(), None);
+        assert_eq!(JsonVal::s("-1").as_u64(), None);
+        assert_eq!(JsonVal::s("18446744073709551616").as_u64(), None);
+
+        // 1. Explicit denial with plain operation_id: no query shows a denial; advise reading
+        //    `fos approval status ID --json` first, because the id may have been re-issued and a
+        //    vote then counts for the new one. Never call re-voting "safe".
+        let deny_args = JsonVal::obj(vec![
+            ("operation_id", JsonVal::s("op-deny-1")),
+            ("approved", JsonVal::Bool(false)),
+        ]);
+        let deny_ctx = RecoveryContext::from_call("approval.vote", &deny_args);
+        assert!(!deny_ctx.approved);
+        match recovery_plan("bob", "approval.vote", &deny_ctx, "op-x") {
+            RecoveryPlan::Queries(cmds) => {
+                assert_eq!(cmds.len(), 1);
+                assert_eq!(cmds[0].command, "fos approval status op-deny-1 --json");
+                let r = cmds[0].rationale.to_ascii_lowercase();
+                assert!(
+                    r.contains("no query")
+                        && r.contains("same id")
+                        && r.contains("counts for the new one"),
+                    "denial rationale missing required advice: {}",
+                    cmds[0].rationale
+                );
+                assert!(
+                    !r.contains("safe"),
+                    "denial rationale must not say safe: {}",
+                    cmds[0].rationale
+                );
+            }
+            other => panic!("expected Queries for denial with plain id, got {other:?}"),
+        }
+
+        // 2. Denial without a plain operation_id falls back to NoQuery without "safe".
+        let unsafe_deny = JsonVal::obj(vec![
+            ("operation_id", JsonVal::s("bad id; rm")),
+            ("approved", JsonVal::Bool(false)),
+        ]);
+        let unsafe_ctx = RecoveryContext::from_call("approval.vote", &unsafe_deny);
+        match recovery_plan("bob", "approval.vote", &unsafe_ctx, "op-x") {
+            RecoveryPlan::NoQuery(why) => {
+                let lower = why.to_ascii_lowercase();
+                assert!(
+                    lower.contains("no query")
+                        && lower.contains("fos approval status")
+                        && lower.contains("same id")
+                        && !lower.contains("safe"),
+                    "unsafe-id denial NoQuery unexpected: {why}"
+                );
+            }
+            other => panic!("expected NoQuery for denial without plain id, got {other:?}"),
+        }
+
+        // 3. Explicit approval names `admitted_count`, `consumed`, and expiry.
+        let approve_args = JsonVal::obj(vec![
+            ("operation_id", JsonVal::s("op-ok-1")),
+            ("approved", JsonVal::Bool(true)),
+        ]);
+        let approve_ctx = RecoveryContext::from_call("approval.vote", &approve_args);
+        assert!(approve_ctx.approved);
+        match recovery_plan("bob", "approval.vote", &approve_ctx, "op-x") {
+            RecoveryPlan::Queries(cmds) => {
+                assert_eq!(cmds.len(), 1);
+                assert_eq!(cmds[0].command, "fos approval status op-ok-1 --json");
+                assert!(
+                    cmds[0].rationale.contains("admitted_count")
+                        && cmds[0].rationale.contains("consumed")
+                        && cmds[0].rationale.contains("expir"),
+                    "approval rationale missing required fields: {}",
+                    cmds[0].rationale
+                );
+            }
+            other => panic!("expected Queries for approval, got {other:?}"),
+        }
+
+        // 4. Omitted `approved` counts as an approval, matching hosted-plane.
+        let omitted_args = JsonVal::obj(vec![("operation_id", JsonVal::s("op-default-1"))]);
+        let omitted_ctx = RecoveryContext::from_call("approval.vote", &omitted_args);
+        assert!(
+            omitted_ctx.approved,
+            "missing `approved` must default to true as on the server"
+        );
+        match recovery_plan("bob", "approval.vote", &omitted_ctx, "op-x") {
+            RecoveryPlan::Queries(cmds) => {
+                assert_eq!(cmds.len(), 1);
+                assert_eq!(cmds[0].command, "fos approval status op-default-1 --json");
+                assert!(
+                    cmds[0].rationale.contains("admitted_count")
+                        && cmds[0].rationale.contains("consumed")
+                        && cmds[0].rationale.contains("expir"),
+                    "default-approved rationale unexpected: {}",
+                    cmds[0].rationale
+                );
+            }
+            other => panic!("expected approval Queries when `approved` omitted, got {other:?}"),
+        }
     }
 }

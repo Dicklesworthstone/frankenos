@@ -16,6 +16,10 @@ pub enum ParseError {
     UnterminatedBraceVar { pos: usize },
     UnexpectedToken { expected: String, found: String },
     EmptyPipelineStage,
+    InputTooLarge { bytes: usize, limit: usize },
+    TooManyTokens { limit: usize },
+    InvalidUtf8 { pos: usize },
+    NulByte { pos: usize },
 }
 
 impl fmt::Display for ParseError {
@@ -37,6 +41,18 @@ impl fmt::Display for ParseError {
                 write!(f, "unexpected token: expected {expected}, found {found}")
             }
             Self::EmptyPipelineStage => write!(f, "empty pipeline stage"),
+            Self::InputTooLarge { bytes, limit } => {
+                write!(f, "script size {bytes} bytes exceeds maximum {limit} bytes")
+            }
+            Self::TooManyTokens { limit } => {
+                write!(f, "script token count exceeds maximum {limit}")
+            }
+            Self::InvalidUtf8 { pos } => {
+                write!(f, "invalid UTF-8 byte sequence at byte {pos}")
+            }
+            Self::NulByte { pos } => {
+                write!(f, "embedded NUL byte at byte {pos} is forbidden")
+            }
         }
     }
 }
@@ -52,6 +68,11 @@ pub enum WordPart {
     DoubleQuoted(Vec<WordPart>),
     Var(String),
     SpecialVar(char),
+    ParamDefault {
+        name: String,
+        colon: bool,
+        default: Vec<WordPart>,
+    },
     CmdSubst(String),
 }
 
@@ -176,8 +197,38 @@ enum Token {
     Eof,
 }
 
+pub const MAX_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOKENS: usize = 131_072;
+
+fn push_token(tokens: &mut Vec<Token>, tok: Token) -> Result<(), ParseError> {
+    if tokens.len() >= MAX_TOKENS {
+        return Err(ParseError::TooManyTokens { limit: MAX_TOKENS });
+    }
+    tokens.push(tok);
+    Ok(())
+}
+
+fn describe_token(tok: &Token) -> String {
+    let raw = format!("{tok:?}");
+    if raw.len() <= 96 {
+        raw
+    } else {
+        let cut = raw.floor_char_boundary(96);
+        format!("{}...", &raw[..cut])
+    }
+}
+
 /// Tokenize a POSIX shell script, preserving nested `$(...)` with quoted delimiters.
 fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
+    if input.len() > MAX_SCRIPT_BYTES {
+        return Err(ParseError::InputTooLarge {
+            bytes: input.len(),
+            limit: MAX_SCRIPT_BYTES,
+        });
+    }
+    if let Some(pos) = input.as_bytes().iter().position(|&b| b == 0) {
+        return Err(ParseError::NulByte { pos });
+    }
     let bytes = input.as_bytes();
     let mut i = 0;
     let mut tokens = Vec::new();
@@ -203,7 +254,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
         }
         // Newline
         if b == b'\n' {
-            tokens.push(Token::Newline);
+            push_token(&mut tokens, Token::Newline)?;
             i += 1;
             continue;
         }
@@ -211,17 +262,17 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
         if i + 1 < bytes.len() {
             match (b, bytes[i + 1]) {
                 (b'&', b'&') => {
-                    tokens.push(Token::AndIf);
+                    push_token(&mut tokens, Token::AndIf)?;
                     i += 2;
                     continue;
                 }
                 (b'|', b'|') => {
-                    tokens.push(Token::OrIf);
+                    push_token(&mut tokens, Token::OrIf)?;
                     i += 2;
                     continue;
                 }
                 (b'>', b'>') => {
-                    tokens.push(Token::Redir(RedirectKind::StdoutAppend));
+                    push_token(&mut tokens, Token::Redir(RedirectKind::StdoutAppend))?;
                     i += 2;
                     continue;
                 }
@@ -229,7 +280,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                     if (i + 2 == bytes.len()
                         || matches!(bytes[i + 2], b' ' | b'\t' | b'\n' | b';')) =>
                 {
-                    tokens.push(Token::DoubleLBracket);
+                    push_token(&mut tokens, Token::DoubleLBracket)?;
                     i += 2;
                     continue;
                 }
@@ -237,7 +288,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                     if (i + 2 == bytes.len()
                         || matches!(bytes[i + 2], b' ' | b'\t' | b'\n' | b';' | b'&' | b'|')) =>
                 {
-                    tokens.push(Token::DoubleRBracket);
+                    push_token(&mut tokens, Token::DoubleRBracket)?;
                     i += 2;
                     continue;
                 }
@@ -251,7 +302,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                     && bytes[i + 3] == b'1'
                     && (i + 4 == bytes.len() || is_word_delimiter(bytes[i + 4]))
                 {
-                    tokens.push(Token::Redir(RedirectKind::StderrToStdout));
+                    push_token(&mut tokens, Token::Redir(RedirectKind::StderrToStdout))?;
                     i += 4;
                     continue;
                 }
@@ -262,60 +313,60 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                 });
             }
             if i + 2 < bytes.len() && bytes[i + 2] == b'>' {
-                tokens.push(Token::Redir(RedirectKind::StderrAppend));
+                push_token(&mut tokens, Token::Redir(RedirectKind::StderrAppend))?;
                 i += 3;
                 continue;
             }
-            tokens.push(Token::Redir(RedirectKind::StderrTrunc));
+            push_token(&mut tokens, Token::Redir(RedirectKind::StderrTrunc))?;
             i += 2;
             continue;
         }
         // Single-char operators
         match b {
             b'|' => {
-                tokens.push(Token::Pipe);
+                push_token(&mut tokens, Token::Pipe)?;
                 i += 1;
                 continue;
             }
             b';' => {
-                tokens.push(Token::Semi);
+                push_token(&mut tokens, Token::Semi)?;
                 i += 1;
                 continue;
             }
             b'&' => {
-                tokens.push(Token::Amp);
+                push_token(&mut tokens, Token::Amp)?;
                 i += 1;
                 continue;
             }
             b'(' => {
-                tokens.push(Token::LParen);
+                push_token(&mut tokens, Token::LParen)?;
                 i += 1;
                 continue;
             }
             b')' => {
-                tokens.push(Token::RParen);
+                push_token(&mut tokens, Token::RParen)?;
                 i += 1;
                 continue;
             }
             b'>' => {
-                tokens.push(Token::Redir(RedirectKind::StdoutTrunc));
+                push_token(&mut tokens, Token::Redir(RedirectKind::StdoutTrunc))?;
                 i += 1;
                 continue;
             }
             b'<' => {
-                tokens.push(Token::Redir(RedirectKind::StdinRead));
+                push_token(&mut tokens, Token::Redir(RedirectKind::StdinRead))?;
                 i += 1;
                 continue;
             }
             b'{' if i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t' | b'\n' | b';') => {
-                tokens.push(Token::LBrace);
+                push_token(&mut tokens, Token::LBrace)?;
                 i += 1;
                 continue;
             }
             b'}' if i + 1 == bytes.len()
                 || matches!(bytes[i + 1], b' ' | b'\t' | b'\n' | b';' | b'&' | b'|') =>
             {
-                tokens.push(Token::RBrace);
+                push_token(&mut tokens, Token::RBrace)?;
                 i += 1;
                 continue;
             }
@@ -323,7 +374,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
         }
 
         let (word, next_i) = lex_word(input, i)?;
-        tokens.push(Token::Word(word));
+        push_token(&mut tokens, Token::Word(word))?;
         i = next_i;
     }
 
@@ -360,7 +411,7 @@ fn lex_word(input: &str, start: usize) -> Result<(Word, usize), ParseError> {
             }
             b'"' => {
                 flush_lit(&mut parts, &mut lit);
-                let (dq, next_i) = lex_double_quoted(input, i)?;
+                let (dq, next_i) = lex_double_quoted(input, i, 0)?;
                 parts.push(WordPart::DoubleQuoted(dq));
                 i = next_i;
             }
@@ -380,7 +431,7 @@ fn lex_word(input: &str, start: usize) -> Result<(Word, usize), ParseError> {
             }
             b'$' => {
                 flush_lit(&mut parts, &mut lit);
-                let (part, next_i) = lex_dollar(input, i)?;
+                let (part, next_i) = lex_dollar_depth(input, i, false, 0)?;
                 parts.push(part);
                 i = next_i;
             }
@@ -411,7 +462,17 @@ fn lex_single_quoted(input: &str, start: usize) -> Result<(String, usize), Parse
     Err(ParseError::UnterminatedSingleQuote { pos: start })
 }
 
-fn lex_double_quoted(input: &str, start: usize) -> Result<(Vec<WordPart>, usize), ParseError> {
+fn lex_double_quoted(
+    input: &str,
+    start: usize,
+    depth: usize,
+) -> Result<(Vec<WordPart>, usize), ParseError> {
+    if depth >= MAX_PARSE_DEPTH {
+        return Err(ParseError::UnexpectedToken {
+            expected: "bounded quote nesting".into(),
+            found: format!("nesting depth > {MAX_PARSE_DEPTH}"),
+        });
+    }
     let bytes = input.as_bytes();
     let mut i = start + 1;
     let mut parts = Vec::new();
@@ -443,7 +504,7 @@ fn lex_double_quoted(input: &str, start: usize) -> Result<(Vec<WordPart>, usize)
             }
             b'$' => {
                 flush_lit(&mut parts, &mut lit);
-                let (part, next_i) = lex_dollar(input, i)?;
+                let (part, next_i) = lex_dollar_depth(input, i, true, depth)?;
                 parts.push(part);
                 i = next_i;
             }
@@ -459,45 +520,28 @@ fn lex_double_quoted(input: &str, start: usize) -> Result<(Vec<WordPart>, usize)
 
 const MAX_PARSE_DEPTH: usize = 64;
 
-fn lex_dollar(input: &str, start: usize) -> Result<(WordPart, usize), ParseError> {
+fn lex_dollar_depth(
+    input: &str,
+    start: usize,
+    in_double_quotes: bool,
+    depth: usize,
+) -> Result<(WordPart, usize), ParseError> {
+    if depth >= MAX_PARSE_DEPTH {
+        return Err(ParseError::UnexpectedToken {
+            expected: "bounded parameter expansion nesting".into(),
+            found: format!("nesting depth > {MAX_PARSE_DEPTH}"),
+        });
+    }
     let bytes = input.as_bytes();
     if start + 1 >= bytes.len() {
         return Ok((WordPart::Literal("$".into()), start + 1));
     }
     match bytes[start + 1] {
         b'(' => {
-            let (inner, next_i) = scan_cmd_subst(input, start, 0)?;
+            let (inner, next_i) = scan_cmd_subst(input, start, depth)?;
             Ok((WordPart::CmdSubst(inner), next_i))
         }
-        b'{' => {
-            let mut i = start + 2;
-            while i < bytes.len() && bytes[i] != b'}' {
-                i += 1;
-            }
-            if i >= bytes.len() {
-                return Err(ParseError::UnterminatedBraceVar { pos: start });
-            }
-            let name = &input[start + 2..i];
-            if name.is_empty() {
-                return Err(ParseError::UnexpectedToken {
-                    expected: "parameter name".into(),
-                    found: "${}".into(),
-                });
-            }
-            if name.len() == 1 {
-                let ch = name.as_bytes()[0];
-                if matches!(ch, b'?' | b'#' | b'$' | b'@' | b'*' | b'0'..=b'9') {
-                    return Ok((WordPart::SpecialVar(ch as char), i + 1));
-                }
-            }
-            if !is_valid_ident(name) {
-                return Err(ParseError::UnexpectedToken {
-                    expected: "valid parameter name".into(),
-                    found: format!("${{{name}}}"),
-                });
-            }
-            Ok((WordPart::Var(name.to_string()), i + 1))
-        }
+        b'{' => lex_brace_param(input, start, in_double_quotes, depth),
         b'?' | b'#' | b'$' | b'@' | b'*' | b'0'..=b'9' => {
             Ok((WordPart::SpecialVar(bytes[start + 1] as char), start + 2))
         }
@@ -510,6 +554,141 @@ fn lex_dollar(input: &str, start: usize) -> Result<(WordPart, usize), ParseError
         }
         _ => Ok((WordPart::Literal("$".into()), start + 1)),
     }
+}
+
+fn lex_brace_param(
+    input: &str,
+    start: usize,
+    in_double_quotes: bool,
+    depth: usize,
+) -> Result<(WordPart, usize), ParseError> {
+    let bytes = input.as_bytes();
+    let name_start = start + 2;
+    if name_start >= bytes.len() {
+        return Err(ParseError::UnterminatedBraceVar { pos: start });
+    }
+    let (name_end, special) = if matches!(
+        bytes[name_start],
+        b'?' | b'#' | b'$' | b'@' | b'*' | b'0'..=b'9'
+    ) {
+        (name_start + 1, Some(bytes[name_start] as char))
+    } else if bytes[name_start].is_ascii_alphabetic() || bytes[name_start] == b'_' {
+        let mut i = name_start + 1;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        (i, None)
+    } else {
+        let mut end = name_start;
+        while end < bytes.len() && bytes[end] != b'}' {
+            end += 1;
+        }
+        if end >= bytes.len() {
+            return Err(ParseError::UnterminatedBraceVar { pos: start });
+        }
+        let body = &input[name_start..end];
+        if body.is_empty() {
+            return Err(ParseError::UnexpectedToken {
+                expected: "parameter name".into(),
+                found: "${}".into(),
+            });
+        }
+        return Err(ParseError::UnexpectedToken {
+            expected: "valid parameter name".into(),
+            found: format!("${{{body}}}"),
+        });
+    };
+    if name_end >= bytes.len() {
+        return Err(ParseError::UnterminatedBraceVar { pos: start });
+    }
+    let name = &input[name_start..name_end];
+    if bytes[name_end] == b'}' {
+        return match special {
+            Some(ch) => Ok((WordPart::SpecialVar(ch), name_end + 1)),
+            None => Ok((WordPart::Var(name.to_string()), name_end + 1)),
+        };
+    }
+    let (colon, mut i) = if bytes[name_end..].starts_with(b":-") {
+        (true, name_end + 2)
+    } else if bytes[name_end] == b'-' {
+        (false, name_end + 1)
+    } else {
+        let mut end = name_end;
+        while end < bytes.len() && bytes[end] != b'}' {
+            end += 1;
+        }
+        if end >= bytes.len() {
+            return Err(ParseError::UnterminatedBraceVar { pos: start });
+        }
+        return Err(ParseError::UnexpectedToken {
+            expected: "valid parameter name".into(),
+            found: format!("${{{}}}", &input[name_start..end]),
+        });
+    };
+    let mut default = Vec::new();
+    let mut lit = String::new();
+    let flush = |parts: &mut Vec<WordPart>, buf: &mut String| {
+        if !buf.is_empty() {
+            parts.push(WordPart::Literal(std::mem::take(buf)));
+        }
+    };
+    while i < bytes.len() {
+        match bytes[i] {
+            b'}' => {
+                flush(&mut default, &mut lit);
+                return Ok((
+                    WordPart::ParamDefault {
+                        name: name.to_string(),
+                        colon,
+                        default,
+                    },
+                    i + 1,
+                ));
+            }
+            b'\'' if !in_double_quotes => {
+                flush(&mut default, &mut lit);
+                let (sq, next_i) = lex_single_quoted(input, i)?;
+                default.push(WordPart::SingleQuoted(sq));
+                i = next_i;
+            }
+            b'"' => {
+                flush(&mut default, &mut lit);
+                let (dq, next_i) = lex_double_quoted(input, i, depth + 1)?;
+                default.push(WordPart::DoubleQuoted(dq));
+                i = next_i;
+            }
+            b'\\' if i + 1 < bytes.len() => {
+                let next = bytes[i + 1];
+                if next == b'\n' {
+                    i += 2;
+                } else if !in_double_quotes {
+                    flush(&mut default, &mut lit);
+                    let ch = input[i + 1..].chars().next().unwrap_or('\\');
+                    default.push(WordPart::SingleQuoted(ch.to_string()));
+                    i += 1 + ch.len_utf8();
+                } else if matches!(next, b'"' | b'\\' | b'$' | b'`' | b'}') {
+                    let ch = input[i + 1..].chars().next().unwrap_or('\\');
+                    lit.push(ch);
+                    i += 1 + ch.len_utf8();
+                } else {
+                    lit.push('\\');
+                    i += 1;
+                }
+            }
+            b'$' => {
+                flush(&mut default, &mut lit);
+                let (part, next_i) = lex_dollar_depth(input, i, in_double_quotes, depth + 1)?;
+                default.push(part);
+                i = next_i;
+            }
+            _ => {
+                let ch = input[i..].chars().next().unwrap_or('\0');
+                lit.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Err(ParseError::UnterminatedBraceVar { pos: start })
 }
 
 /// Scan `$(...)` balancing nested `$(...)`, `( ... )`, `'...'`, `"..."`, and `\` escapes.
@@ -546,7 +725,7 @@ fn scan_cmd_subst(
             }
             b'"' => {
                 // Double-quoted string inside substitution — may itself contain nested $(...)!
-                i = skip_double_quoted_in_subst(input, i, depth + 1)?;
+                i = skip_double_quoted_in_subst(input, i, depth + paren_depth)?;
             }
             b'\\' => {
                 if i + 1 < bytes.len() {
@@ -565,7 +744,7 @@ fn scan_cmd_subst(
             }
             b'(' => {
                 paren_depth += 1;
-                if paren_depth > MAX_PARSE_DEPTH {
+                if depth + paren_depth > MAX_PARSE_DEPTH {
                     return Err(ParseError::UnexpectedToken {
                         expected: "bounded command substitution nesting".into(),
                         found: format!("paren depth > {MAX_PARSE_DEPTH}"),
@@ -628,6 +807,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
+    cond_ops: usize,
 }
 
 impl Parser {
@@ -722,7 +902,7 @@ impl Parser {
                     }
                     return Err(ParseError::UnexpectedToken {
                         expected: "separator or end of list".into(),
-                        found: format!("{:?}", self.peek()),
+                        found: describe_token(self.peek()),
                     });
                 }
             }
@@ -809,7 +989,7 @@ impl Parser {
             if !matches!(self.peek(), Token::LBrace) {
                 return Err(ParseError::UnexpectedToken {
                     expected: "'{'".into(),
-                    found: format!("{:?}", self.peek()),
+                    found: describe_token(self.peek()),
                 });
             }
             self.bump();
@@ -817,7 +997,7 @@ impl Parser {
             if !matches!(self.peek(), Token::RBrace) {
                 return Err(ParseError::UnexpectedToken {
                     expected: "'}'".into(),
-                    found: format!("{:?}", self.peek()),
+                    found: describe_token(self.peek()),
                 });
             }
             self.bump();
@@ -831,11 +1011,15 @@ impl Parser {
 
     fn parse_double_bracket(&mut self) -> Result<Command, ParseError> {
         self.bump(); // [[
-        let expr = self.parse_cond_or()?;
+        let prev_cond_ops = self.cond_ops;
+        self.cond_ops = 0;
+        let expr_res = self.parse_cond_or();
+        self.cond_ops = prev_cond_ops;
+        let expr = expr_res?;
         if !matches!(self.peek(), Token::DoubleRBracket) {
             return Err(ParseError::UnexpectedToken {
                 expected: "']]'".into(),
-                found: format!("{:?}", self.peek()),
+                found: describe_token(self.peek()),
             });
         }
         self.bump();
@@ -845,6 +1029,13 @@ impl Parser {
     fn parse_cond_or(&mut self) -> Result<CondExpr, ParseError> {
         let mut lhs = self.parse_cond_and()?;
         while matches!(self.peek(), Token::OrIf) {
+            self.cond_ops += 1;
+            if self.cond_ops > MAX_PARSE_DEPTH {
+                return Err(ParseError::UnexpectedToken {
+                    expected: "bounded conditional expression".into(),
+                    found: format!("conditional operator depth > {MAX_PARSE_DEPTH}"),
+                });
+            }
             self.bump();
             let rhs = self.parse_cond_and()?;
             lhs = CondExpr::Or(Box::new(lhs), Box::new(rhs));
@@ -855,6 +1046,13 @@ impl Parser {
     fn parse_cond_and(&mut self) -> Result<CondExpr, ParseError> {
         let mut lhs = self.parse_cond_not()?;
         while matches!(self.peek(), Token::AndIf) {
+            self.cond_ops += 1;
+            if self.cond_ops > MAX_PARSE_DEPTH {
+                return Err(ParseError::UnexpectedToken {
+                    expected: "bounded conditional expression".into(),
+                    found: format!("conditional operator depth > {MAX_PARSE_DEPTH}"),
+                });
+            }
             self.bump();
             let rhs = self.parse_cond_not()?;
             lhs = CondExpr::And(Box::new(lhs), Box::new(rhs));
@@ -882,7 +1080,8 @@ impl Parser {
                 break;
             }
             negations += 1;
-            if negations > MAX_PARSE_DEPTH {
+            self.cond_ops += 1;
+            if negations > MAX_PARSE_DEPTH || self.cond_ops > MAX_PARSE_DEPTH {
                 return Err(ParseError::UnexpectedToken {
                     expected: "bounded conditional negation".into(),
                     found: format!("negation depth > {MAX_PARSE_DEPTH}"),
@@ -913,7 +1112,7 @@ impl Parser {
             if !matches!(self.peek(), Token::RParen) {
                 return Err(ParseError::UnexpectedToken {
                     expected: "')'".into(),
-                    found: format!("{:?}", self.peek()),
+                    found: describe_token(self.peek()),
                 });
             }
             self.bump();
@@ -924,7 +1123,7 @@ impl Parser {
             other => {
                 return Err(ParseError::UnexpectedToken {
                     expected: "conditional expression".into(),
-                    found: format!("{other:?}"),
+                    found: describe_token(&other),
                 });
             }
         };
@@ -940,7 +1139,7 @@ impl Parser {
                 other => {
                     return Err(ParseError::UnexpectedToken {
                         expected: "right-hand conditional operand".into(),
-                        found: format!("{other:?}"),
+                        found: describe_token(&other),
                     });
                 }
             };
@@ -1063,7 +1262,7 @@ impl Parser {
         } else {
             Err(ParseError::UnexpectedToken {
                 expected: format!("keyword '{kw}'"),
-                found: format!("{:?}", self.peek()),
+                found: describe_token(self.peek()),
             })
         }
     }
@@ -1094,13 +1293,16 @@ impl Parser {
                             kind,
                             target: Word { parts: vec![] },
                         });
-                    } else if let Token::Word(target) = self.bump() {
-                        redirects.push(Redirect { kind, target });
                     } else {
-                        return Err(ParseError::UnexpectedToken {
-                            expected: "redirection target".into(),
-                            found: format!("{:?}", self.peek()),
-                        });
+                        match self.bump() {
+                            Token::Word(target) => redirects.push(Redirect { kind, target }),
+                            other => {
+                                return Err(ParseError::UnexpectedToken {
+                                    expected: "redirection target".into(),
+                                    found: describe_token(&other),
+                                });
+                            }
+                        }
                     }
                 }
                 _ => break,
@@ -1110,7 +1312,7 @@ impl Parser {
         if assignments.is_empty() && argv.is_empty() && redirects.is_empty() {
             return Err(ParseError::UnexpectedToken {
                 expected: "command".into(),
-                found: format!("{:?}", self.peek()),
+                found: describe_token(self.peek()),
             });
         }
         Ok(Command::Simple {
@@ -1163,6 +1365,21 @@ fn try_split_assignment(w: &Word) -> Option<Assignment> {
     })
 }
 
+/// Parse raw script bytes (e.g., from a file or socket), rejecting oversized inputs,
+/// invalid UTF-8 sequences, and embedded NUL bytes fail-closed without panicking.
+pub fn parse_script_bytes(input: &[u8]) -> Result<Command, ParseError> {
+    if input.len() > MAX_SCRIPT_BYTES {
+        return Err(ParseError::InputTooLarge {
+            bytes: input.len(),
+            limit: MAX_SCRIPT_BYTES,
+        });
+    }
+    let text = std::str::from_utf8(input).map_err(|e| ParseError::InvalidUtf8 {
+        pos: e.valid_up_to(),
+    })?;
+    parse_script(text)
+}
+
 /// Parse a POSIX shell script into an AST.
 pub fn parse_script(input: &str) -> Result<Command, ParseError> {
     let tokens = tokenize(input)?;
@@ -1170,14 +1387,155 @@ pub fn parse_script(input: &str) -> Result<Command, ParseError> {
         tokens,
         pos: 0,
         depth: 0,
+        cond_ops: 0,
     };
     let cmd = parser.parse_list(&[], false)?;
     parser.skip_newlines();
     if !matches!(parser.peek(), Token::Eof) {
         return Err(ParseError::UnexpectedToken {
             expected: "end of input".into(),
-            found: format!("{:?}", parser.peek()),
+            found: describe_token(parser.peek()),
         });
     }
     Ok(cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::ShellState;
+
+    #[test]
+    fn param_default_deep_quoted_nesting_refused_without_stack_overflow() {
+        // Bounded nesting still parses and evaluates cleanly.
+        for n in [10usize, 60] {
+            let script = format!("echo {}end{}", "${x:-\"".repeat(n), "\"}".repeat(n));
+            let mut sh = ShellState::new();
+            let res = sh
+                .eval_script(&script)
+                .unwrap_or_else(|e| panic!("depth {n} should parse: {e}"));
+            assert_eq!(res.exit_code, 0, "depth {n} stderr={:?}", res.stderr);
+            assert_eq!(res.stdout, "end\n");
+        }
+
+        // 65 and 5,000 nested `${x:-"` levels fail closed with a syntax error (exit 2 via CLI),
+        // never overflowing the stack.
+        for n in [65usize, 5_000] {
+            let script = format!("echo {}end{}", "${x:-\"".repeat(n), "\"}".repeat(n));
+            let Err(err) = parse_script(&script) else {
+                panic!("depth {n} must be refused");
+            };
+            let msg = err.to_string();
+            assert!(
+                msg.contains("nesting"),
+                "depth {n} error must report nesting limit: {msg}"
+            );
+        }
+
+        // Alternating nesting kinds share one depth counter in every order.
+        let cases = [
+            (
+                "alt-plain-quoted",
+                format!("echo {}end{}", "${x:-${y:-\"".repeat(35), "\"}}".repeat(35)),
+            ),
+            (
+                "alt-outer-dq",
+                format!("echo \"{}end{}\"", "${x:-\"".repeat(65), "\"}".repeat(65)),
+            ),
+            (
+                "alt-param-then-subst",
+                format!(
+                    "echo {}{}hi{}{}",
+                    "${x:-\"".repeat(40),
+                    "$(echo ".repeat(30),
+                    ")".repeat(30),
+                    "\"}".repeat(40)
+                ),
+            ),
+            (
+                "alt-subst-then-quoted-subst",
+                format!(
+                    "echo {}{}hi{}{}",
+                    "$(echo ".repeat(40),
+                    "\"$(echo ".repeat(20),
+                    ")\"".repeat(20),
+                    ")".repeat(40)
+                ),
+            ),
+            (
+                "alt-quoted-then-plain",
+                format!(
+                    "echo {}{}end{}{}",
+                    "${x:-\"".repeat(35),
+                    "${y:-".repeat(35),
+                    "}".repeat(35),
+                    "\"}".repeat(35)
+                ),
+            ),
+        ];
+        for (label, script) in cases {
+            let Err(err) = parse_script(&script) else {
+                panic!("{label} exceeds MAX_PARSE_DEPTH and must fail");
+            };
+            assert!(
+                matches!(err, ParseError::UnexpectedToken { .. }),
+                "{label} unexpected error variant: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn param_default_unquoted_for_and_echo_preserve_inner_quotes() {
+        let cases: &[(&str, &str)] = &[
+            (
+                r#"for i in ${b:-"1 2" 3}; do echo "[$i]"; done"#,
+                "[1 2]\n[3]\n",
+            ),
+            (r#"echo ${b:-'s  t'}"#, "s  t\n"),
+            (r#"for i in ${b:-"a b"}; do echo "[$i]"; done"#, "[a b]\n"),
+            (r#"for i in "${b:-"a b"}"; do echo "[$i]"; done"#, "[a b]\n"),
+            (
+                r#"for i in "${b:-"1 2" 3}"; do echo "[$i]"; done"#,
+                "[1 2 3]\n",
+            ),
+            (
+                r#"for i in "${b:-1 2 3}"; do echo "[$i]"; done"#,
+                "[1 2 3]\n",
+            ),
+            (r#"echo "${b:-"q r"}" ${b:-'s  t'}"#, "q r s  t\n"),
+            (r#"echo "${b:-'s  t'}""#, "'s  t'\n"),
+            (r#"echo "${b:-a\}b}" ${b:-a\}b}"#, "a}b a}b\n"),
+            (r#"for i in ${b:-""}; do echo "[$i]"; done"#, "[]\n"),
+            (r#"for i in ${b:-}; do echo "[$i]"; done"#, ""),
+            (
+                r#"for i in ${b:-${c:-"1 2" 3}}; do echo "[$i]"; done"#,
+                "[1 2]\n[3]\n",
+            ),
+            (
+                r#"for i in pre${b:-"1 2" 3}post; do echo "[$i]"; done"#,
+                "[pre1 2]\n[3post]\n",
+            ),
+            (
+                r#"for i in ${b:-a\ b c}; do echo "[$i]"; done"#,
+                "[a b]\n[c]\n",
+            ),
+            (
+                r#"b="1 2"; for i in ${b:-"x y"}; do echo "[$i]"; done"#,
+                "[1]\n[2]\n",
+            ),
+        ];
+
+        for (script, expected) in cases {
+            let mut sh = ShellState::new();
+            let res = sh
+                .eval_script(script)
+                .unwrap_or_else(|e| panic!("script `{script}` failed to parse: {e}"));
+            assert_eq!(
+                res.exit_code, 0,
+                "script `{script}` exited {} stderr={:?}",
+                res.exit_code, res.stderr
+            );
+            assert_eq!(res.stdout, *expected, "script `{script}` stdout mismatch");
+        }
+    }
 }

@@ -20,20 +20,15 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 /// Opens the vault of every server of these tests that has one.
 const PASSPHRASE: &str = "passphrase-of-the-tests";
-static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
 
 fn temp_profile_dir(tag: &str) -> PathBuf {
-    let n = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
-    let pid = std::process::id();
-    // Keep path short so Unix-domain socket `sun_path` stays well under 104 bytes on macOS & Linux.
-    let dir = PathBuf::from(format!("/tmp/fos-h2-{pid}-{n}-{tag}"));
+    let dir = hosted_plane::witness::short_test_dir(tag);
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -676,7 +671,7 @@ fn fos_3a9uy_unresolved_mail_keeps_its_key_across_restart_and_transports() {
         ("body", mail("bob", "handoff", "changed")),
     ] {
         let conflict = fos.call("alice", true, op, "mail.send", changed).unwrap();
-        assert_eq!(verdict(&conflict), "IDEM_CONFLICT");
+        assert_eq!(verdict(&conflict), "IDEMPOTENCY_CONFLICT");
         assert_eq!(hosted_plane::reply::exit_code(&conflict), 4);
         let wire = conflict.to_canonical_string();
         for hidden in [
@@ -2007,7 +2002,10 @@ fn verify_bus_hardening_n34() {
             ]),
         )
         .unwrap();
-    assert_eq!(err_code(&mail_conflict).as_deref(), Some("IDEM_CONFLICT"));
+    assert_eq!(
+        err_code(&mail_conflict).as_deref(),
+        Some("IDEMPOTENCY_CONFLICT")
+    );
 
     // H2: session.replay refuses the events of others, and nobody can claim to be cleared for them.
     for (op, key, value, code) in [
@@ -5107,7 +5105,7 @@ mod fos_zckc7_27_tests {
         let conflict = fos
             .call("alice", true, "op-new-conflict", "mail.send", changed)
             .unwrap();
-        assert_eq!(verdict(&conflict), "IDEM_CONFLICT");
+        assert_eq!(verdict(&conflict), "IDEMPOTENCY_CONFLICT");
         assert_eq!(hosted_plane::reply::exit_code(&conflict), 4);
         assert_eq!(at(&conflict, "error.wrote").as_str(), Some("none"));
         let wire = conflict.to_canonical_string();
@@ -5269,6 +5267,10 @@ mod fos_644h7_tests {
         assert!(files_checked > 0);
     }
 
+    /// The first record of the log, which `workspace_init` wrote. Every caller sees it, so it
+    /// is position 1 for each of them.
+    const CAPTURED_AT: u64 = 1;
+
     fn make_worker_record(crash_id: &str, region_id: u64, canary: &str) -> CrashRecord {
         let status = Command::new("sh")
             .args(["-c", "exit 7"])
@@ -5283,7 +5285,7 @@ mod fos_644h7_tests {
             &status.to_string(),
             region_id,
             vec![],
-            99,
+            CAPTURED_AT,
             &format!("worker_pid=4242 secret={canary}"),
             false,
         )
@@ -5378,7 +5380,7 @@ mod fos_644h7_tests {
             );
             assert_eq!(verdict(&op_view), "ok");
             assert_eq!(at(&op_view, "data.region_id").as_u64(), Some(41));
-            assert_eq!(at(&op_view, "data.witness_seq").as_u64(), Some(99));
+            assert_eq!(at(&op_view, "data.witness_seq").as_u64(), Some(CAPTURED_AT));
             assert_eq!(at(&op_view, "data.exit_code").as_i64(), Some(7));
             assert_eq!(
                 at(&op_view, "data.backtrace_state").as_str(),
@@ -7379,4 +7381,250 @@ mod fos_vcejd_tests {
             "expected ping reply (no reply for cancelled id 10), got: {first_reply:?}"
         );
     }
+}
+
+#[test]
+fn fos_59528_socket_path_limit_exact_fit_and_one_byte_over() {
+    use hosted_plane::confinement::{
+        AdmittedBroker, EgressBroker, ObservingPeer, WorkerTargets, probe_live_host_confinement,
+    };
+    use hosted_plane::witness::{
+        PROFILE_LONGEST_SOCKET_NAME, UNIX_SOCKET_PATH_MAX_BYTES, check_profile_socket_paths,
+        short_test_dir,
+    };
+    use hosted_plane::workflow::workspace_init;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::Stdio;
+
+    let base = CleanupDir(short_test_dir("bnd59528"));
+    fs::create_dir_all(&base.0).expect("create base dir");
+    let canon_base = fs::canonicalize(&base.0).expect("canonicalize base dir");
+    let ws = canon_base.join("w");
+    fs::create_dir_all(&ws).expect("create workspace dir");
+
+    let prefix_len = canon_base.as_os_str().as_bytes().len() + 1;
+    let suffix_len = 1 + PROFILE_LONGEST_SOCKET_NAME.len();
+    assert!(
+        UNIX_SOCKET_PATH_MAX_BYTES > prefix_len + suffix_len,
+        "base dir {} too long for exact boundary test",
+        canon_base.display()
+    );
+    let exact_leaf_len = UNIX_SOCKET_PATH_MAX_BYTES - prefix_len - suffix_len;
+    let exact_profile = canon_base.join("e".repeat(exact_leaf_len));
+    let exact_ws_profile = canon_base.join("s".repeat(exact_leaf_len));
+    let over_profile = canon_base.join("o".repeat(exact_leaf_len + 1));
+
+    assert_eq!(
+        exact_profile
+            .join(PROFILE_LONGEST_SOCKET_NAME)
+            .as_os_str()
+            .as_bytes()
+            .len(),
+        UNIX_SOCKET_PATH_MAX_BYTES
+    );
+    assert_eq!(
+        over_profile
+            .join(PROFILE_LONGEST_SOCKET_NAME)
+            .as_os_str()
+            .as_bytes()
+            .len(),
+        UNIX_SOCKET_PATH_MAX_BYTES + 1
+    );
+
+    let limit_s = UNIX_SOCKET_PATH_MAX_BYTES.to_string();
+    let over_s = (UNIX_SOCKET_PATH_MAX_BYTES + 1).to_string();
+    let bin = hosted_plane_bin();
+
+    // A. One byte too long: every start and client refuses with typed usage error (exit 2)
+    //    naming the path, length, limit, and remediation, without writing anything to the profile.
+    let serve_err = HostedServer::serve_workspace(&over_profile, &ws, None)
+        .err()
+        .expect("serve_workspace must refuse profile 1 byte over sun_path");
+    assert_eq!(serve_err.code, "SOCKET_PATH_TOO_LONG");
+    assert!(serve_err.message.contains(PROFILE_LONGEST_SOCKET_NAME));
+    assert!(serve_err.message.contains(&over_s));
+    assert!(serve_err.message.contains(&limit_s));
+    assert!(serve_err.message.contains("shorter"));
+    assert!(
+        !over_profile.exists(),
+        "serve_workspace must not create over_profile before refusal"
+    );
+
+    let ws_serve_out = Command::new(&bin)
+        .args(["workspace-serve", "--profile"])
+        .arg(&over_profile)
+        .arg("--workspace")
+        .arg(&ws)
+        .args(["--timeout-secs", "5"])
+        .output()
+        .expect("run hosted-plane workspace-serve");
+    assert_eq!(
+        ws_serve_out.status.code(),
+        Some(2),
+        "workspace-serve must exit 2 on oversized profile: stdout={} stderr={}",
+        String::from_utf8_lossy(&ws_serve_out.stdout),
+        String::from_utf8_lossy(&ws_serve_out.stderr)
+    );
+    let ws_env = parse_json(String::from_utf8_lossy(&ws_serve_out.stdout).trim())
+        .expect("workspace-serve refusal must be JSON envelope");
+    assert_eq!(ws_env.get("ok").and_then(JsonValue::as_bool), Some(false));
+    let ws_err = ws_env.get("error").expect("error object");
+    assert_eq!(
+        ws_err.get("code").and_then(JsonValue::as_str),
+        Some("SOCKET_PATH_TOO_LONG")
+    );
+    assert_eq!(
+        ws_err.get("class").and_then(JsonValue::as_str),
+        Some("usage")
+    );
+    let ws_msg = ws_err
+        .get("message")
+        .and_then(JsonValue::as_str)
+        .expect("error message");
+    assert!(ws_msg.contains(PROFILE_LONGEST_SOCKET_NAME), "{ws_msg}");
+    assert!(ws_msg.contains(&over_s), "{ws_msg}");
+    assert!(ws_msg.contains(&limit_s), "{ws_msg}");
+    assert!(ws_msg.contains("shorter"), "{ws_msg}");
+    let ws_ev = ws_err.get("evidence").expect("error evidence");
+    assert_eq!(
+        ws_ev.get("len_bytes").and_then(JsonValue::as_u64),
+        Some((UNIX_SOCKET_PATH_MAX_BYTES + 1) as u64)
+    );
+    assert_eq!(
+        ws_ev.get("limit_bytes").and_then(JsonValue::as_u64),
+        Some(UNIX_SOCKET_PATH_MAX_BYTES as u64)
+    );
+    assert!(
+        !over_profile.exists(),
+        "workspace-serve binary must not write anything to profile before refusal"
+    );
+
+    let mcp_out = Command::new(&bin)
+        .args(["mcp-stdio", "--profile"])
+        .arg(&over_profile)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run hosted-plane mcp-stdio");
+    let mcp_err = String::from_utf8_lossy(&mcp_out.stderr);
+    assert_eq!(mcp_out.status.code(), Some(2), "mcp-stdio stderr={mcp_err}");
+    assert!(mcp_err.contains("SOCKET_PATH_TOO_LONG"), "{mcp_err}");
+    assert!(mcp_err.contains(PROFILE_LONGEST_SOCKET_NAME), "{mcp_err}");
+    assert!(mcp_err.contains(&over_s), "{mcp_err}");
+    assert!(mcp_err.contains(&limit_s), "{mcp_err}");
+    assert!(mcp_err.contains("shorter"), "{mcp_err}");
+    assert!(
+        !over_profile.exists(),
+        "mcp-stdio must not create over_profile before refusal"
+    );
+
+    let over_sock = over_profile.join(PROFILE_LONGEST_SOCKET_NAME);
+    let sw_out = Command::new(&bin)
+        .env("FOS_SERVICE_TOKEN", "tok-1")
+        .args(["service-worker", "--name", "svc", "--sock"])
+        .arg(&over_sock)
+        .args(["--region", "1", "--gen", "1"])
+        .output()
+        .expect("run hosted-plane service-worker");
+    let sw_err = String::from_utf8_lossy(&sw_out.stderr);
+    assert_eq!(
+        sw_out.status.code(),
+        Some(2),
+        "service-worker stderr={sw_err}"
+    );
+    assert!(sw_err.contains("SOCKET_PATH_TOO_LONG"), "{sw_err}");
+    assert!(sw_err.contains(&over_s), "{sw_err}");
+    assert!(sw_err.contains(&limit_s), "{sw_err}");
+    assert!(sw_err.contains("shorter"), "{sw_err}");
+    assert!(!over_profile.exists());
+
+    let mut over_client = FosUnixClient::new(over_sock);
+    let client_err = over_client
+        .call(
+            "operator",
+            true,
+            "op-59528-over",
+            "workspace.situation",
+            JsonValue::obj(vec![]),
+        )
+        .expect_err("FosUnixClient must refuse socket 1 byte over limit");
+    assert!(
+        matches!(
+            client_err,
+            PlaneError::SocketPathTooLong { len, limit, .. }
+                if len == UNIX_SOCKET_PATH_MAX_BYTES + 1 && limit == UNIX_SOCKET_PATH_MAX_BYTES
+        ),
+        "expected SocketPathTooLong, got {client_err:?}"
+    );
+
+    // Even when an oversized profile directory already exists, HostedServer::start and
+    // EgressBroker::start must refuse before creating any lock, witness, or `.s` directory.
+    let over_jail = ProfileJail::open(&over_profile).expect("open pre-existing over_profile");
+    let peer = ObservingPeer::start().expect("start observing peer");
+    let probe = probe_live_host_confinement(true, WorkerTargets::Running(&[]), None);
+    assert!(matches!(
+        HostedServer::start(over_jail.clone()),
+        Err(PlaneError::SocketPathTooLong { len, limit, .. })
+            if len == UNIX_SOCKET_PATH_MAX_BYTES + 1 && limit == UNIX_SOCKET_PATH_MAX_BYTES
+    ));
+    assert!(matches!(
+        EgressBroker::start(&over_jail, probe.clone(), peer.addr()),
+        Err(PlaneError::SocketPathTooLong { len, limit, .. })
+            if len == UNIX_SOCKET_PATH_MAX_BYTES + 1 && limit == UNIX_SOCKET_PATH_MAX_BYTES
+    ));
+    assert_eq!(
+        fs::read_dir(&over_profile)
+            .expect("read over_profile")
+            .count(),
+        0,
+        "neither HostedServer::start nor EgressBroker::start may write files before refusal"
+    );
+
+    // B. Exact fit (longest profile socket == UNIX_SOCKET_PATH_MAX_BYTES): starts, binds,
+    //    and serves live RPC over both nerve.sock and exact-limit broker.sock.
+    check_profile_socket_paths(&exact_profile).expect("exact-fit profile must pass check");
+    let exact_jail = ProfileJail::open(&exact_profile).expect("open exact jail");
+    let server = HostedServer::start(exact_jail.clone()).expect("exact-fit HostedServer::start");
+    let broker = EgressBroker::start(&exact_jail, probe, peer.addr())
+        .expect("exact-fit EgressBroker::start");
+    assert_eq!(
+        broker.socket_path().as_os_str().as_bytes().len(),
+        UNIX_SOCKET_PATH_MAX_BYTES
+    );
+    let _admitted = AdmittedBroker::admit(broker.socket_path())
+        .expect("connect to exact-limit broker.sock must succeed");
+    let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+    let reg = fos
+        .call(
+            "agent-bnd",
+            true,
+            "op-59528-exact",
+            "session.register",
+            JsonValue::obj(vec![("alias", JsonValue::str_val("bnd"))]),
+        )
+        .expect("live RPC on exact-fit nerve.sock must succeed");
+    assert_eq!(reg.get("ok").and_then(JsonValue::as_bool), Some(true));
+    drop(broker);
+    assert!(server.shutdown().expect("shutdown exact-fit server"));
+
+    // Exact-fit `hosted-plane workspace-serve` binary starts cleanly and exits 0.
+    workspace_init(&exact_ws_profile, &ws, 1000, 100, 100).expect("init exact workspace profile");
+    let exact_serve_out = Command::new(&bin)
+        .args(["workspace-serve", "--profile"])
+        .arg(&exact_ws_profile)
+        .arg("--workspace")
+        .arg(&ws)
+        .args(["--max-requests", "0", "--timeout-secs", "5"])
+        .output()
+        .expect("run exact-fit workspace-serve");
+    let exact_stdout = String::from_utf8_lossy(&exact_serve_out.stdout);
+    let exact_stderr = String::from_utf8_lossy(&exact_serve_out.stderr);
+    assert_eq!(
+        exact_serve_out.status.code(),
+        Some(0),
+        "exact-fit workspace-serve must succeed: stdout={exact_stdout} stderr={exact_stderr}"
+    );
+    assert!(
+        exact_stdout.contains("\"event\":\"workspace.serve.ready\""),
+        "expected ready event on exact-fit workspace-serve: {exact_stdout}"
+    );
 }

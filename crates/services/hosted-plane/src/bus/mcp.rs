@@ -9,7 +9,8 @@ use super::{
     Ordering, Peer, PlaneError, Read, UnixListener, UnixStream, WorkflowError, Write, now_ms,
     parse_json, thread, turn,
 };
-use crate::methods::{Contract, Effect, Method};
+use crate::methods::{Contract, Effect, Method, Way};
+use crate::witness::{check_profile_socket_paths, check_unix_socket_path};
 use fos_kernel_crypto::sha256::sha256;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -108,7 +109,6 @@ enum Session {
     New,
     Initializing(Option<Who>),
     Ready(Option<Who>),
-    Modern(Option<Who>),
 }
 
 fn string<'a>(value: &'a J, key: &str) -> Option<&'a str> {
@@ -288,18 +288,6 @@ pub(super) fn situation_tool() -> Result<J, PlaneError> {
         ),
         ("inputSchema", input),
     ]))
-}
-
-fn frame(reader: &mut impl BufRead, most: usize) -> io::Result<String> {
-    let mut line = String::new();
-    let n = reader.take((most + 1) as u64).read_line(&mut line)?;
-    if n > most || !line.ends_with('\n') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "incomplete or oversized MCP frame",
-        ));
-    }
-    Ok(line)
 }
 
 fn send(writer: &mut impl Write, message: &J, most: usize) -> io::Result<()> {
@@ -650,9 +638,8 @@ fn fast_ping(
     stop: &AtomicBool,
 ) -> Option<DispatchOutcome> {
     let modern = match session {
-        Session::Ready(_) => false,
-        Session::Modern(_) | Session::New => true,
-        Session::Initializing(_) => return None,
+        Session::Ready(_) | Session::Initializing(_) => false,
+        Session::New => true,
     };
     if string(request, "jsonrpc") != Some("2.0")
         || string(request, "method") != Some("ping")
@@ -747,9 +734,6 @@ fn serve(
                     }
                     None
                 } else if let Some(pong) = fast_ping(&session, &request, state, lines, stop) {
-                    if matches!(session, Session::New) {
-                        session = Session::Modern(None);
-                    }
                     Some(pong)
                 } else {
                     let meta = request.get("params").and_then(|params| params.get("_meta"));
@@ -762,17 +746,14 @@ fn serve(
                                     let empty = J::obj(vec![]);
                                     let params = request.get("params").unwrap_or(&empty);
                                     let req_meta = params.get("_meta").unwrap_or(&empty);
-                                    let stateless_modern = matches!(session, Session::New)
+                                    let modern = matches!(session, Session::New)
                                         && string(req_meta, VERSION_KEY) == Some(MODERN);
-                                    let modern =
-                                        matches!(session, Session::Modern(_)) || stateless_modern;
                                     let presented = modern
                                         .then(|| Who::presented(req_meta).ok().flatten())
                                         .flatten();
                                     let who = match &session {
                                         Session::Ready(who) => who.as_ref(),
-                                        Session::Modern(who) => presented.as_ref().or(who.as_ref()),
-                                        Session::New if stateless_modern => presented.as_ref(),
+                                        Session::New if modern => presented.as_ref(),
                                         Session::New | Session::Initializing(_) => None,
                                     };
                                     let dry_run = string(params, "name")
@@ -888,11 +869,10 @@ fn serve(
                         let short_outcome = if let Some(env) =
                             reply.get("result").and_then(|r| r.get("structuredContent"))
                         {
-                            let modern = matches!(session, Session::Modern(_))
-                                || reply
-                                    .get("result")
-                                    .and_then(|r| r.get("resultType"))
-                                    .is_some();
+                            let modern = reply
+                                .get("result")
+                                .and_then(|r| r.get("resultType"))
+                                .is_some();
                             let (principal, call_op, dry_run) =
                                 oversized_tool.unwrap_or((None, None, false));
                             let method = call_op.as_ref().and_then(|c| Method::named(&c.method));
@@ -1017,15 +997,7 @@ fn choose_op(session: &Session, request: &J) -> Result<Option<CallOp>, DispatchO
     }
     let (who, modern) = match session {
         Session::Ready(Some(who)) => (who.clone(), false),
-        Session::Modern(Some(who)) => {
-            let active = match Who::presented(meta) {
-                Ok(Some(presented)) => presented,
-                Ok(None) => who.clone(),
-                Err(_) => return Ok(None),
-            };
-            (active, true)
-        }
-        Session::New | Session::Modern(None) => {
+        Session::New => {
             if string(meta, VERSION_KEY) != Some(MODERN) {
                 return Ok(None);
             }
@@ -1041,7 +1013,9 @@ fn choose_op(session: &Session, request: &J) -> Result<Option<CallOp>, DispatchO
     }
     let (method, args) = match string(request, "method") {
         Some("tools/call") => {
-            let Some(name) = string(params, "name").filter(|name| *name != SEARCH) else {
+            let Some(name) =
+                string(params, "name").filter(|name| *name != SEARCH && known_tool(name))
+            else {
                 return Ok(None);
             };
             let args = params.get("arguments").unwrap_or(&empty);
@@ -1104,16 +1078,13 @@ fn refused_early(
         .get("params")
         .and_then(|params| params.get("_meta"))
         .unwrap_or(&empty);
-    let stateless_modern =
-        matches!(session, Session::New) && string(meta, VERSION_KEY) == Some(MODERN);
-    let modern = matches!(session, Session::Modern(_)) || stateless_modern;
+    let modern = matches!(session, Session::New) && string(meta, VERSION_KEY) == Some(MODERN);
     let presented = modern
         .then(|| Who::presented(meta).ok().flatten())
         .flatten();
     let who = match session {
         Session::Ready(who) => who.as_ref(),
-        Session::Modern(who) => presented.as_ref().or(who.as_ref()),
-        Session::New if stateless_modern => presented.as_ref(),
+        Session::New if modern => presented.as_ref(),
         Session::New | Session::Initializing(_) => None,
     };
     let mut fields = vec![
@@ -1168,6 +1139,29 @@ fn dispatch(
     request: &J,
     call_op: Option<&CallOp>,
 ) -> Option<DispatchOutcome> {
+    if let Some(restarted) = host.ready.as_mut().and_then(|ready| ready.restarted.take()) {
+        let id = request.get("id").unwrap_or(&J::Null);
+        let modern = matches!(session, Session::New)
+            && request
+                .get("params")
+                .and_then(|params| params.get("_meta"))
+                .and_then(|meta| string(meta, VERSION_KEY))
+                == Some(MODERN);
+        let more = Some(J::obj(vec![(
+            OP_ID_KEY,
+            J::str_val(&restarted.pending.op_id),
+        )]));
+        let outcome = match host.finish_service_restart(restarted) {
+            DispatchOutcome::Reply(reply) => {
+                DispatchOutcome::Reply(Way::Out.reply(reply, Some(Method::ServiceRestart)))
+            }
+            other => other,
+        };
+        let DispatchOutcome::Reply(env) = outcome else {
+            return Some(outcome);
+        };
+        return Some(success(id, modern, result_of(env, more)));
+    }
     let method = string(request, "method");
     if string(request, "jsonrpc") != Some("2.0")
         || method.is_none()
@@ -1212,98 +1206,90 @@ fn dispatch(
         who.as_ref().map_or(Ok(()), |who| who.check(host, from))?;
         Ok(who)
     };
-    if method == Some("initialize") && matches!(session, Session::New) && version.is_none() {
-        let Some(negotiated) = negotiate_version(params.get("protocolVersion")) else {
-            return Some(bad());
-        };
-        if !only(
-            params,
-            &["protocolVersion", "capabilities", "clientInfo", "_meta"],
-        ) || params.get("capabilities").and_then(J::as_object).is_none()
-            || !params.get("clientInfo").is_some_and(|info| {
-                string(info, "name").is_some() && string(info, "version").is_some()
-            })
-        {
-            return Some(bad());
-        }
-        *session = match introduced(host) {
-            Ok(who) => Session::Initializing(who),
-            Err(why) => return Some(error(id, -32600, &why)),
-        };
-        return Some(success(
-            id,
-            false,
-            vec![
-                ("protocolVersion", J::str_val(negotiated)),
-                ("capabilities", capabilities()),
-                ("serverInfo", server_info()),
-            ],
-        ));
-    }
-    if method == Some("server/discover") && matches!(session, Session::New | Session::Modern(_)) {
-        match version {
-            Some(MODERN) => {}
-            Some(other) => return Some(unsupported_version(id, other)),
-            None => return Some(bad()),
-        }
-        if !only(params, &["_meta"]) || !has_client_capabilities(meta) {
-            return Some(bad());
-        }
-        *session = match introduced(host) {
-            Ok(who) => Session::Modern(who),
-            Err(why) => return Some(error(id, -32600, &why)),
-        };
-        return Some(success(
-            id,
-            true,
-            vec![
-                ("supportedVersions", J::Array(vec![J::str_val(MODERN)])),
-                ("capabilities", capabilities()),
-                ("ttlMs", J::Int(0)),
-                ("cacheScope", J::str_val("private")),
-            ],
-        ));
-    }
-    let mut checked_session = false;
-    if matches!(session, Session::New) {
-        match version {
-            Some(MODERN) => {
-                if !has_client_capabilities(meta) {
+    let (modern, who) = match session {
+        Session::New => {
+            if method == Some("initialize") && version.is_none() {
+                let Some(negotiated) = negotiate_version(params.get("protocolVersion")) else {
+                    return Some(bad());
+                };
+                if !only(
+                    params,
+                    &["protocolVersion", "capabilities", "clientInfo", "_meta"],
+                ) || params.get("capabilities").and_then(J::as_object).is_none()
+                    || !params.get("clientInfo").is_some_and(|info| {
+                        string(info, "name").is_some() && string(info, "version").is_some()
+                    })
+                {
                     return Some(bad());
                 }
                 *session = match introduced(host) {
-                    Ok(who) => Session::Modern(who),
+                    Ok(who) => Session::Initializing(who),
                     Err(why) => return Some(error(id, -32600, &why)),
                 };
-                checked_session = true;
+                return Some(success(
+                    id,
+                    false,
+                    vec![
+                        ("protocolVersion", J::str_val(negotiated)),
+                        ("capabilities", capabilities()),
+                        ("serverInfo", server_info()),
+                    ],
+                ));
             }
-            Some(other) => return Some(unsupported_version(id, other)),
-            None => return Some(invalid_state()),
+            // Every 2026-07-28 request stands alone: version, capabilities, and
+            // identity come strictly from its own `_meta`, leaving `Session::New`.
+            match version {
+                Some(MODERN) => {
+                    if !has_client_capabilities(meta) {
+                        return Some(bad());
+                    }
+                    if method == Some("server/discover") && !only(params, &["_meta"]) {
+                        return Some(bad());
+                    }
+                    let who = match introduced(host) {
+                        Ok(who) => who,
+                        Err(why) => return Some(error(id, -32600, &why)),
+                    };
+                    if method == Some("server/discover") {
+                        return Some(success(
+                            id,
+                            true,
+                            vec![
+                                ("supportedVersions", J::Array(vec![J::str_val(MODERN)])),
+                                ("capabilities", capabilities()),
+                                ("ttlMs", J::Int(0)),
+                                ("cacheScope", J::str_val("private")),
+                            ],
+                        ));
+                    }
+                    (true, who)
+                }
+                Some(other) => return Some(unsupported_version(id, other)),
+                None if method == Some("server/discover") => return Some(bad()),
+                None => return Some(invalid_state()),
+            }
         }
-    }
-    let modern = matches!(session, Session::Modern(_));
-    if modern {
-        match version {
-            Some(MODERN) => {}
-            Some(other) => return Some(unsupported_version(id, other)),
-            None => return Some(invalid_state()),
+        Session::Initializing(_) => {
+            if version.is_some() {
+                return Some(invalid_state());
+            }
+            if method == Some("ping") {
+                if !only(params, &["_meta"]) {
+                    return Some(bad());
+                }
+                return Some(success(id, false, vec![]));
+            }
+            return Some(invalid_state());
         }
-        if !has_client_capabilities(meta) {
-            return Some(bad());
+        Session::Ready(who) => {
+            if version.is_some()
+                || method == Some("initialize")
+                || method == Some("server/discover")
+            {
+                return Some(invalid_state());
+            }
+            (false, who.clone())
         }
-        if !checked_session && meta.get(SESSION_KEY).is_some() {
-            *session = match introduced(host) {
-                Ok(who) => Session::Modern(who),
-                Err(why) => return Some(error(id, -32600, &why)),
-            };
-        }
-    } else if version.is_some() || method == Some("initialize") || method == Some("server/discover")
-    {
-        return Some(invalid_state());
-    }
-    let who = match session {
-        Session::Ready(who) | Session::Modern(who) => who.clone(),
-        Session::New | Session::Initializing(_) => return Some(invalid_state()),
     };
     if method == Some("ping") && !modern {
         if !only(params, &["_meta"]) {
@@ -1462,6 +1448,14 @@ fn dispatch(
     if !only(params, &["name", "arguments", "_meta"]) || args.as_object().is_none() {
         return Some(bad());
     }
+    if let Some(who) = &who
+        && let Err(why) = who.check(host, from)
+    {
+        return Some(error(id, -32600, &why));
+    }
+    if !known_tool(name) {
+        return Some(error(reply_id, -32602, &format!("unknown tool `{name}`")));
+    }
     let mut more = None;
     let outcome = if let Some(who) = &who {
         if name == SEARCH {
@@ -1472,9 +1466,6 @@ fn dispatch(
             };
             if !only(args, &["query", "offset"]) {
                 return Some(bad());
-            }
-            if let Err(why) = who.check(host, from) {
-                return Some(error(id, -32600, &why));
             }
             let posture = MediationPosture::from_participating(who.participating);
             let found = found(host, query, offset);
@@ -1514,6 +1505,15 @@ fn dispatch(
         return Some(outcome);
     };
     Some(success(reply_id, modern, result_of(env, more)))
+}
+
+/// Whether `name` names a tool or Nerve method defined by the gateway.
+/// Unknown tool names return protocol error `-32602`; defined names that this
+/// channel or caller may not use remain tool results with `isError: true`.
+fn known_tool(name: &str) -> bool {
+    matches!(name, SEARCH | INVOKE)
+        || Method::of_tool(name).is_some()
+        || Method::named(name).is_some()
 }
 
 /// The method and the arguments of a call. The tool `INVOKE` has both in its own
@@ -1840,7 +1840,7 @@ struct InFlight {
     cancelled: bool,
     cancel_line: Option<String>,
     cancel_sync: Option<J>,
-    modern: bool,
+    barrier_modern: bool,
 }
 
 /// Shared state between the `serve_stdio` stdin reader thread and its worker.
@@ -1874,12 +1874,29 @@ impl Drop for CloseOnDrop<'_> {
     }
 }
 
+struct ReaderEndOnDrop<'a> {
+    shared: &'a Mutex<BridgeShared>,
+    changed: &'a Condvar,
+}
+
+impl Drop for ReaderEndOnDrop<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.input_eof {
+            guard.input_eof = true;
+            if guard.input_err.is_none() && !guard.closed {
+                guard.input_err = Some(interrupted("stdin reader thread ended unexpectedly"));
+            }
+            self.changed.notify_all();
+        }
+    }
+}
+
 enum NextInput {
     Request {
         line: String,
         request: Option<J>,
         opens: bool,
-        stateless_modern: bool,
         null: bool,
         id: J,
         modern: bool,
@@ -2123,6 +2140,7 @@ fn opened_watching(
     if Instant::now() >= open_deadline {
         return Err(OpenStepErr::Transient("handshake deadline expired".into()));
     }
+    check_unix_socket_path(socket).map_err(|e| OpenStepErr::Permanent(e.to_string()))?;
     let stream = UnixStream::connect(socket).map_err(|e| OpenStepErr::Transient(e.to_string()))?;
     let rem = open_deadline.saturating_duration_since(Instant::now());
     if rem.is_zero() {
@@ -2206,6 +2224,7 @@ fn busy_reply_for_id(response: &J, id: &J) -> Option<J> {
 /// channels at once. End of standard input is the only disconnect signal; a call
 /// already under way runs to its own deadline or cancellation.
 pub fn serve_stdio(profile: &Path, session: Option<(&str, &str)>) -> Result<(), PlaneError> {
+    check_profile_socket_paths(profile)?;
     let socket = super::ProfileJail::open_existing(profile)?.resolve_rel(super::MCP_SOCK)?;
     let input = BufReader::new(io::stdin());
     let output = io::stdout();
@@ -2235,6 +2254,7 @@ where
         secret: secret.into(),
         participating: true,
     });
+    check_unix_socket_path(socket)?;
     opened(socket, &[])?;
 
     let shared = Arc::new(Mutex::new(BridgeShared::default()));
@@ -2267,6 +2287,10 @@ where
     let reader_shared = Arc::clone(&shared);
     let reader_changed = Arc::clone(&changed);
     let reader = thread::spawn(move || {
+        let _reader_guard = ReaderEndOnDrop {
+            shared: &reader_shared,
+            changed: &reader_changed,
+        };
         loop {
             {
                 let mut guard = reader_shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2319,7 +2343,7 @@ where
                                     {
                                         let sync_id = cancel_sync_id(target_id);
                                         inf.cancel_sync = Some(sync_id.clone());
-                                        prepared = Some((peer_dup, sync_id, inf.modern));
+                                        prepared = Some((peer_dup, sync_id, inf.barrier_modern));
                                     }
                                     reader_changed.notify_all();
                                 }
@@ -2344,12 +2368,12 @@ where
                         };
                         // Write outside `reader_shared` so a stalled server socket cannot
                         // block the worker thread from acquiring `BridgeShared`.
-                        if let Some((peer_dup, sync_id, modern)) = to_send {
+                        if let Some((peer_dup, sync_id, barrier_modern)) = to_send {
                             send_cancel_and_ping(
                                 &peer_dup,
                                 &line,
                                 &sync_id,
-                                modern,
+                                barrier_modern,
                                 #[cfg(test)]
                                 reader_before_cancel_write.as_deref(),
                             );
@@ -2415,17 +2439,17 @@ where
                     {
                         break NextInput::Notification(said.clone());
                     }
-                    let opens = request
-                        .as_ref()
-                        .and_then(|request| string(request, "method"))
-                        .is_some_and(|method| matches!(method, "initialize" | "server/discover"));
+                    let method = request.as_ref().and_then(|req| string(req, "method"));
                     let has_version_meta = request
                         .as_ref()
                         .and_then(|request| request.get("params"))
                         .and_then(|params| params.get("_meta"))
                         .and_then(|meta| string(meta, VERSION_KEY))
                         .is_some();
-                    let stateless_modern = opening.is_empty() && !opens && has_version_meta;
+                    let opens = method == Some("initialize") && !has_version_meta;
+                    let non_cancellable = matches!(method, Some("initialize" | "server/discover"));
+                    let modern = opening.is_empty() && has_version_meta;
+                    let barrier_modern = opening.is_empty();
                     let null = request.as_ref().is_none_or(expects_null_error_id);
                     let id = request
                         .as_ref()
@@ -2433,25 +2457,19 @@ where
                         .filter(|_| !null)
                         .cloned()
                         .unwrap_or(J::Null);
-                    let modern = opening
-                        .first()
-                        .and_then(|first| string(first, "method"))
-                        .is_some_and(|method| method == "server/discover")
-                        || stateless_modern;
                     guard.in_flight = Some(InFlight {
                         id: (!null).then(|| id.clone()),
-                        cancellable: !null && !opens,
+                        cancellable: !null && !non_cancellable,
                         peer_write: None,
                         cancelled: false,
                         cancel_line: None,
                         cancel_sync: None,
-                        modern,
+                        barrier_modern,
                     });
                     break NextInput::Request {
                         line,
                         request,
                         opens,
-                        stateless_modern,
                         null,
                         id,
                         modern,
@@ -2469,16 +2487,15 @@ where
                     .0;
             }
         };
-        let (line, mut request, opens, stateless_modern, null, id_owned, modern) = match next {
+        let (line, mut request, opens, null, id_owned, modern) = match next {
             NextInput::Request {
                 line,
                 request,
                 opens,
-                stateless_modern,
                 null,
                 id,
                 modern,
-            } => (line, request, opens, stateless_modern, null, id, modern),
+            } => (line, request, opens, null, id, modern),
             NextInput::Notification(said) => {
                 if string(&said, "method") == Some("notifications/initialized")
                     && !opening.is_empty()
@@ -2492,8 +2509,6 @@ where
             NextInput::Err(err) => break Err(err),
         };
         let id = &id_owned;
-        #[cfg(not(test))]
-        let _ = modern;
         #[cfg(test)]
         if line.contains("\"tools/call\"")
             && let Some(gate) = after_pop.take()
@@ -2502,7 +2517,7 @@ where
         }
         let mut operation = None;
         if let (Some(who), Some(request)) = (&who, &mut request) {
-            if opens || stateless_modern {
+            if opening.is_empty() && (opens || modern) {
                 let session = session_of(&who.principal, &who.secret, who.participating);
                 in_meta(request, SESSION_KEY, session);
             }
@@ -2625,18 +2640,18 @@ where
                 {
                     let sync_id = cancel_sync_id(id);
                     inf.cancel_sync = Some(sync_id.clone());
-                    prepared = Some((peer_dup, cancel_line, sync_id, inf.modern));
+                    prepared = Some((peer_dup, cancel_line, sync_id, inf.barrier_modern));
                 }
                 inf.peer_write = Some(peer_clone);
             }
             prepared
         };
-        if let Some((peer_dup, cancel_line, sync_id, modern)) = deferred_cancel {
+        if let Some((peer_dup, cancel_line, sync_id, barrier_modern)) = deferred_cancel {
             send_cancel_and_ping(
                 &peer_dup,
                 &cancel_line,
                 &sync_id,
-                modern,
+                barrier_modern,
                 #[cfg(test)]
                 before_cancel_write.as_deref(),
             );
@@ -2703,10 +2718,9 @@ where
                     && response.get("result").is_some()
                     && let Some(mut saved) = request
                 {
-                    if string(&saved, "method") == Some("initialize")
-                        && let Some(negotiated) = response
-                            .get("result")
-                            .and_then(|res| string(res, "protocolVersion"))
+                    if let Some(negotiated) = response
+                        .get("result")
+                        .and_then(|res| string(res, "protocolVersion"))
                         && let J::Object(fields) = &mut saved
                         && let Some(J::Object(params)) = fields.get_mut("params")
                     {
@@ -2788,7 +2802,7 @@ fn name_operation(who: &Who, request: &mut J) -> Option<NamedOp> {
     }
     let params = request.get("params")?;
     let name = string(params, "name")?;
-    if name == SEARCH {
+    if name == SEARCH || !known_tool(name) {
         return None;
     }
     let args = params.get("arguments").unwrap_or(&empty);
@@ -2808,20 +2822,41 @@ fn name_operation(who: &Who, request: &mut J) -> Option<NamedOp> {
     })
 }
 
-/// A new channel on which the server accepted these messages. `InvalidInput` has
-/// the words with which it refused one.
-fn opened(socket: &Path, opening: &[J]) -> Result<BufReader<UnixStream>, PlaneError> {
+const OPENED_SLICE: Duration = Duration::from_millis(200);
+
+fn send_with_timeout(
+    stream: &mut UnixStream,
+    message: &J,
+    most: usize,
+    timeout: Duration,
+) -> Result<(), PlaneError> {
+    let mut wire = super::reply::to_wire(message);
+    wire.push('\n');
+    if wire.len() > most {
+        return Err(interrupted("oversized MCP frame"));
+    }
+    let slice = timeout.clamp(Duration::from_millis(1), OPENED_SLICE);
+    stream.set_write_timeout(Some(slice)).map_err(interrupted)?;
+    crate::confinement::write_bounded_all(stream, wire.as_bytes(), timeout, None)
+}
+
+fn opened_with_timeout(
+    socket: &Path,
+    opening: &[J],
+    timeout: Duration,
+) -> Result<BufReader<UnixStream>, PlaneError> {
+    check_unix_socket_path(socket)?;
     let stream = UnixStream::connect(socket).map_err(interrupted)?;
-    let limit = Some(Duration::from_secs(30));
-    stream.set_read_timeout(limit).map_err(interrupted)?;
-    stream.set_write_timeout(limit).map_err(interrupted)?;
+    let deadline = Instant::now() + timeout;
     let mut peer = BufReader::new(stream);
     for message in opening {
-        send(peer.get_mut(), message, MAX_FRAME_BYTES).map_err(interrupted)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        send_with_timeout(peer.get_mut(), message, MAX_FRAME_BYTES, remaining)?;
         if message.get("id").is_none() {
             continue;
         }
-        let reply = reply_from(&mut peer)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let reply = reply_from_bounded(&mut peer, remaining)?;
         if let Some(refused) = reply.get("error") {
             let why = string(refused, "message").unwrap_or("the handshake was refused");
             return Err(PlaneError::InvalidInput(why.into()));
@@ -2830,12 +2865,40 @@ fn opened(socket: &Path, opening: &[J]) -> Result<BufReader<UnixStream>, PlaneEr
             return Err(interrupted("the reply to the MCP handshake is another one"));
         }
     }
+    let limit = Some(timeout.max(Duration::from_millis(1)));
+    peer.get_ref()
+        .set_read_timeout(limit)
+        .map_err(interrupted)?;
+    peer.get_ref()
+        .set_write_timeout(limit)
+        .map_err(interrupted)?;
     Ok(peer)
 }
 
+/// A new channel on which the server accepted these messages. `InvalidInput` has
+/// the words with which it refused one.
+fn opened(socket: &Path, opening: &[J]) -> Result<BufReader<UnixStream>, PlaneError> {
+    opened_with_timeout(socket, opening, Duration::from_secs(30))
+}
+
+fn reply_from_bounded(
+    peer: &mut BufReader<UnixStream>,
+    timeout: Duration,
+) -> Result<J, PlaneError> {
+    let slice = timeout.clamp(Duration::from_millis(1), OPENED_SLICE);
+    peer.get_ref()
+        .set_read_timeout(Some(slice))
+        .map_err(interrupted)?;
+    let raw =
+        crate::confinement::read_bounded_line_limited(peer, MAX_REPLY_FRAME_BYTES, timeout, None)
+            .map_err(|(_, e)| e)?;
+    let line = std::str::from_utf8(&raw).map_err(interrupted)?;
+    parse_json(line).map_err(interrupted)
+}
+
+#[cfg(test)]
 fn reply_from(peer: &mut BufReader<UnixStream>) -> Result<J, PlaneError> {
-    let line = frame(peer, MAX_REPLY_FRAME_BYTES).map_err(interrupted)?;
-    parse_json(&line).map_err(interrupted)
+    reply_from_bounded(peer, Duration::from_secs(30))
 }
 
 /// Send one request on a new channel that presents this session. `InvalidInput`
@@ -2870,9 +2933,13 @@ pub(super) fn request_as(
         ("jsonrpc", J::str_val("2.0")),
         ("method", J::str_val("notifications/initialized")),
     ]);
-    let mut peer = opened(socket, &[init, ready])?;
-    send(peer.get_mut(), request, MAX_FRAME_BYTES).map_err(interrupted)?;
-    let reply = reply_from(&mut peer)?;
+    let total = Duration::from_secs(30);
+    let deadline = Instant::now() + total;
+    let mut peer = opened_with_timeout(socket, &[init, ready], total)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    send_with_timeout(peer.get_mut(), request, MAX_FRAME_BYTES, remaining)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let reply = reply_from_bounded(&mut peer, remaining)?;
     if let Some(expected) = request
         .get("id")
         .filter(|id| matches!(id, J::Int(_) | J::Str(_)))
@@ -3796,9 +3863,31 @@ mod tests {
                     .get("result")
                     .expect("late cancel must answer normally");
                 assert_eq!(res.get("isError"), Some(&J::Bool(false)), "{reply:?}");
+                assert!(
+                    res.get("resultType").is_none(),
+                    "{tag}: legacy service.restart must not carry 2026-07-28 resultType: {reply:?}"
+                );
+                assert!(
+                    res.get("_meta")
+                        .and_then(|m| m.get(SERVER_INFO_KEY))
+                        .is_none(),
+                    "{tag}: legacy service.restart must not carry 2026-07-28 serverInfo: {reply:?}"
+                );
                 let env = res.get("structuredContent").unwrap();
                 assert_eq!(env.get("ok"), Some(&J::Bool(true)), "{reply:?}");
                 assert!(env.get("error").is_none(), "{reply:?}");
+                let data = env.get("data").expect("restart data");
+                for field in ["old_region", "new_region", "witness_seq"] {
+                    let raw = data.get(field).and_then(J::as_str).unwrap_or_else(|| {
+                        panic!(
+                            "{tag}: legacy service.restart `{field}` must pass through Way::Out as a decimal string: {reply:?}"
+                        )
+                    });
+                    assert!(
+                        raw.parse::<u64>().is_ok(),
+                        "{tag}: legacy service.restart `{field}` must be a decimal u64 string: {reply:?}"
+                    );
+                }
             } else {
                 // Close both harness ends while paused between OpIntent and OpCommit,
                 // then release Turn 2 and confirm the commit still lands in Witness.
@@ -4532,10 +4621,23 @@ mod tests {
             ("2025-06-18", "2025-06-18"),
             ("2025-11-25", "2025-11-25"),
             ("2025-03-26", "2025-11-25"),
+            ("1900-01-01", "2025-11-25"),
             ("2099-01-01", "2025-11-25"),
             ("1.0.0", "2025-11-25"),
             ("2026-07-28", "2025-11-25"),
         ];
+
+        let vote_args = || {
+            J::obj(vec![
+                ("operation_id", text("none")),
+                ("presence_nonce", text("n")),
+                (
+                    "signed_challenge_digest",
+                    text(&format!("blake3:{}", "a".repeat(64))),
+                ),
+                ("presented_compensation_summary", text("c")),
+            ])
+        };
 
         for (offered, expected) in table {
             for with_session in [false, true] {
@@ -4554,6 +4656,33 @@ mod tests {
                     Some(expected),
                     "offered={offered} session={with_session}: {reply:?}"
                 );
+                // Divergence 5 (#59619): legacy `ping` is answered between `initialize`
+                // and `notifications/initialized`, while `tools/list` and mixed `2026-07-28`
+                // frames stay refused with `-32600`.
+                let init_pong = mcp_rpc(&mut peer, &ping_msg(90, false));
+                assert_eq!(
+                    init_pong.get("result"),
+                    Some(&J::obj(vec![])),
+                    "ping during Initializing must return empty object for offered={offered}: {init_pong:?}"
+                );
+                assert_eq!(
+                    jsonrpc_error_code(&mcp_rpc(&mut peer, &ping_msg(91, true))),
+                    Some(-32600),
+                    "2026-07-28 ping during Initializing must be refused for offered={offered}"
+                );
+                assert_eq!(
+                    jsonrpc_error_code(&mcp_rpc(
+                        &mut peer,
+                        &J::obj(vec![
+                            ("jsonrpc", text("2.0")),
+                            ("id", J::Int(92)),
+                            ("method", text("tools/list")),
+                        ]),
+                    )),
+                    Some(-32600),
+                    "tools/list before notifications/initialized must stay -32600 for offered={offered}"
+                );
+
                 let ready = J::obj(vec![
                     ("jsonrpc", text("2.0")),
                     ("method", text("notifications/initialized")),
@@ -4602,6 +4731,71 @@ mod tests {
                         .and_then(J::as_bool),
                     Some(false),
                     "offered={offered} session={with_session}: {called:?}"
+                );
+
+                // One defined-but-forbidden refusal with `isError: true` per version.
+                let (refused_tool, refused_args, expected_code) = if with_session {
+                    ("fos_approval_vote", vote_args(), "WRONG_CHANNEL")
+                } else {
+                    (
+                        "fos_workspace_edit",
+                        J::obj(vec![("path", text("a")), ("content", text("x"))]),
+                        "PERMISSION_DENIED",
+                    )
+                };
+                let refused_reply = mcp_rpc(
+                    &mut peer,
+                    &J::obj(vec![
+                        ("jsonrpc", text("2.0")),
+                        ("id", J::Int(41)),
+                        ("method", text("tools/call")),
+                        (
+                            "params",
+                            J::obj(vec![
+                                ("name", text(refused_tool)),
+                                ("arguments", refused_args),
+                            ]),
+                        ),
+                    ]),
+                );
+                assert_eq!(
+                    refused_reply
+                        .get("result")
+                        .and_then(|r| r.get("isError"))
+                        .and_then(J::as_bool),
+                    Some(true),
+                    "defined forbidden tool must return isError=true for offered={offered}: {refused_reply:?}"
+                );
+                assert_eq!(
+                    refused_reply
+                        .get("result")
+                        .and_then(|r| r.get("structuredContent"))
+                        .and_then(|env| env.get("error"))
+                        .and_then(|e| string(e, "code")),
+                    Some(expected_code),
+                    "offered={offered} session={with_session}: {refused_reply:?}"
+                );
+
+                // Divergence 1 (#59619): unknown tool name returns protocol error -32602.
+                let unknown_reply = mcp_rpc(
+                    &mut peer,
+                    &J::obj(vec![
+                        ("jsonrpc", text("2.0")),
+                        ("id", J::Int(42)),
+                        ("method", text("tools/call")),
+                        (
+                            "params",
+                            J::obj(vec![
+                                ("name", text("fos_no_such_tool")),
+                                ("arguments", J::obj(vec![])),
+                            ]),
+                        ),
+                    ]),
+                );
+                assert_eq!(
+                    jsonrpc_error_code(&unknown_reply),
+                    Some(-32602),
+                    "unknown tool must return -32602 for offered={offered}: {unknown_reply:?}"
                 );
 
                 // JSON-RPC batching is refused on every supported version.
@@ -4660,7 +4854,11 @@ mod tests {
             );
         }
 
-        // 2026-07-28 `server/discover` remains intact and rejects legacy `initialize`.
+        // Mail #59619 (Divergence 3 / unifying rule): a `2026-07-28` request stands
+        // alone and leaves nothing on the connection (`Session::New`), so a subsequent
+        // legacy `initialize` after `server/discover` opens an older session (previously
+        // this test expected `-32600` under `Session::Modern`). Once `initialize` opens
+        // that session, the reverse direction (`2026-07-28` metadata) stays refused `-32600`.
         let mut modern_peer = opened(&sock, &[]).unwrap();
         let disc = mcp_rpc(
             &mut modern_peer,
@@ -4685,7 +4883,45 @@ mod tests {
             &mut modern_peer,
             &init_with_version(2, Some(text("2025-11-25")), None),
         );
-        assert_eq!(jsonrpc_error_code(&late_init), Some(-32600));
+        assert_eq!(
+            late_init
+                .get("result")
+                .and_then(|r| string(r, "protocolVersion")),
+            Some("2025-11-25"),
+            "legacy initialize after 2026-07-28 server/discover must open a legacy session: {late_init:?}"
+        );
+        send(
+            modern_peer.get_mut(),
+            &J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("method", text("notifications/initialized")),
+            ]),
+            MAX_FRAME_BYTES,
+        )
+        .unwrap();
+        let after_init_modern = mcp_rpc(
+            &mut modern_peer,
+            &J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(3)),
+                ("method", text("tools/list")),
+                (
+                    "params",
+                    J::obj(vec![(
+                        "_meta",
+                        J::obj(vec![
+                            (VERSION_KEY, text(MODERN)),
+                            (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                        ]),
+                    )]),
+                ),
+            ]),
+        );
+        assert_eq!(
+            jsonrpc_error_code(&after_init_modern),
+            Some(-32600),
+            "2026-07-28 metadata after legacy initialize must stay -32600: {after_init_modern:?}"
+        );
 
         assert!(guard.server.take().unwrap().shutdown().unwrap());
     }
@@ -4708,6 +4944,7 @@ mod tests {
             ("2025-06-18", "2025-06-18"),
             ("2025-11-25", "2025-11-25"),
             ("2025-03-26", "2025-11-25"),
+            ("1900-01-01", "2025-11-25"),
             ("2099-01-01", "2025-11-25"),
             ("2026-07-28", "2025-11-25"),
         ];
@@ -4838,10 +5075,73 @@ mod tests {
                 "bridge tools/call offered={offered}: {call_reply:?}"
             );
 
-            // Mixing 2026-07-28 metadata after `initialize` stays refused through the bridge.
+            // One defined-but-forbidden refusal with `isError: true` and one unknown-tool
+            // `-32602` error per negotiated version through the bridge.
             send_h(&J::obj(vec![
                 ("jsonrpc", text("2.0")),
                 ("id", J::Int(4)),
+                ("method", text("tools/call")),
+                (
+                    "params",
+                    J::obj(vec![
+                        ("name", text("fos_approval_vote")),
+                        (
+                            "arguments",
+                            J::obj(vec![
+                                ("operation_id", text("none")),
+                                ("presence_nonce", text("n")),
+                                (
+                                    "signed_challenge_digest",
+                                    text(&format!("blake3:{}", "a".repeat(64))),
+                                ),
+                                ("presented_compensation_summary", text("c")),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]));
+            let refused_reply = recv_h();
+            assert_eq!(
+                refused_reply
+                    .get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(J::as_bool),
+                Some(true),
+                "bridge refusal offered={offered}: {refused_reply:?}"
+            );
+            assert_eq!(
+                refused_reply
+                    .get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|env| env.get("error"))
+                    .and_then(|e| string(e, "code")),
+                Some("WRONG_CHANNEL"),
+                "bridge refusal code offered={offered}: {refused_reply:?}"
+            );
+
+            send_h(&J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(5)),
+                ("method", text("tools/call")),
+                (
+                    "params",
+                    J::obj(vec![
+                        ("name", text("fos_no_such_tool")),
+                        ("arguments", J::obj(vec![])),
+                    ]),
+                ),
+            ]));
+            let unknown_reply = recv_h();
+            assert_eq!(
+                jsonrpc_error_code(&unknown_reply),
+                Some(-32602),
+                "bridge unknown tool offered={offered}: {unknown_reply:?}"
+            );
+
+            // Mixing 2026-07-28 metadata after `initialize` stays refused through the bridge.
+            send_h(&J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(6)),
                 ("method", text("tools/list")),
                 (
                     "params",
@@ -4869,6 +5169,8 @@ mod tests {
                 seen,
                 vec![
                     offered.to_owned(),
+                    expected.to_owned(),
+                    expected.to_owned(),
                     expected.to_owned(),
                     expected.to_owned(),
                     expected.to_owned(),
@@ -5296,25 +5598,23 @@ mod tests {
         }
 
         // 3. 2026-07-28 (`server/discover`) includes CacheableResult fields and -32602 not-found.
+        //    Mail #59619: each 2026-07-28 request stands alone and presents its own `fos/session`.
         {
             let mut modern = opened(&sock, &[]).unwrap();
+            let ann_modern_meta = || {
+                J::obj(vec![
+                    (VERSION_KEY, text(MODERN)),
+                    (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                    (SESSION_KEY, session_of("ann", &secret, true)),
+                ])
+            };
             let disc = mcp_rpc(
                 &mut modern,
                 &J::obj(vec![
                     ("jsonrpc", text("2.0")),
                     ("id", J::Int(1)),
                     ("method", text("server/discover")),
-                    (
-                        "params",
-                        J::obj(vec![(
-                            "_meta",
-                            J::obj(vec![
-                                (VERSION_KEY, text(MODERN)),
-                                (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
-                                (SESSION_KEY, session_of("ann", &secret, true)),
-                            ]),
-                        )]),
-                    ),
+                    ("params", J::obj(vec![("_meta", ann_modern_meta())])),
                 ]),
             );
             assert!(
@@ -5329,22 +5629,27 @@ mod tests {
                     ("jsonrpc", text("2.0")),
                     ("id", J::Int(2)),
                     ("method", text("resources/list")),
-                    (
-                        "params",
-                        J::obj(vec![(
-                            "_meta",
-                            J::obj(vec![
-                                (VERSION_KEY, text(MODERN)),
-                                (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
-                            ]),
-                        )]),
-                    ),
+                    ("params", J::obj(vec![("_meta", ann_modern_meta())])),
                 ]),
             );
             let res = list.get("result").unwrap();
             assert_eq!(string(res, "resultType"), Some("complete"));
             assert_eq!(res.get("ttlMs"), Some(&J::Int(0)));
             assert_eq!(string(res, "cacheScope"), Some("private"));
+            let modern_uris: Vec<&str> = res
+                .get("resources")
+                .and_then(J::as_array)
+                .unwrap()
+                .iter()
+                .map(|r| string(r, "uri").unwrap())
+                .collect();
+            assert_eq!(
+                modern_uris,
+                vec![
+                    "fos://workspace/bound/situation",
+                    "fos://session/ann/journal",
+                ]
+            );
 
             let read = mcp_rpc(
                 &mut modern,
@@ -5356,13 +5661,7 @@ mod tests {
                         "params",
                         J::obj(vec![
                             ("uri", text("fos://session/ann/journal")),
-                            (
-                                "_meta",
-                                J::obj(vec![
-                                    (VERSION_KEY, text(MODERN)),
-                                    (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
-                                ]),
-                            ),
+                            ("_meta", ann_modern_meta()),
                         ]),
                     ),
                 ]),
@@ -5382,13 +5681,7 @@ mod tests {
                         "params",
                         J::obj(vec![
                             ("uri", text("fos://session/bob/journal")),
-                            (
-                                "_meta",
-                                J::obj(vec![
-                                    (VERSION_KEY, text(MODERN)),
-                                    (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
-                                ]),
-                            ),
+                            ("_meta", ann_modern_meta()),
                         ]),
                     ),
                 ]),
@@ -7152,8 +7445,7 @@ mod tests {
         // Path B: `send` succeeds before the server closes, and `reply_from_watching`
         // receives a `WORKSPACE_BUSY` refusal with `id: null` directly on the read path.
         {
-            let dir =
-                std::env::temp_dir().join(format!("fos-59264-busy-read-{}", std::process::id()));
+            let dir = crate::witness::short_test_dir("59264b");
             drop(fs::remove_dir_all(&dir));
             fs::create_dir_all(&dir).unwrap();
             let mock_sock = dir.join("m.sock");
@@ -7515,5 +7807,1702 @@ mod tests {
             "MCP 2026-07-28 conformance failures:\n{}",
             failures.join("\n")
         );
+    }
+
+    /// Mail #59587 (3A & 3B): when a Modern MCP `service.restart` pauses between
+    /// Turn 1 (`OpIntent`) and Turn 2 (`finish_service_restart`) and the caller's
+    /// session ends in between, Turn 2 must skip session checks and
+    /// `mismatch_next_mcp_req_id`, finish the restart so the service never stays
+    /// `restarting`, commit or settle the approval, and withhold `active_token`
+    /// as an epistemic `Withheld` value.
+    #[test]
+    fn fos_59587_3a_modern_mcp_restart_finishes_when_session_ends_between_turns() {
+        use crate::agent_plane::EpistemicValue;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, ws, server, _ann_secret) = start_workspace_plane("59587-3a-mcp");
+        let gate_dir = root.with_extension("gate");
+        fs::create_dir(&gate_dir).unwrap();
+        let good_script = turn::tests::write_gated_worker_script(&gate_dir);
+        let fail_script = gate_dir.join("fail_worker.sh");
+        fs::write(&fail_script, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o700)).unwrap();
+
+        {
+            let mut st = server.state().lock().unwrap();
+            st.faults.service_worker_bin = Some(good_script);
+            st.faults.service_worker_limit = Some(Duration::from_secs(10));
+        }
+
+        let mut client = FosUnixClient::new(server.nerve_socket().to_owned());
+        let mut oper = FosUnixClient::new(server.operator_socket().to_owned());
+        client.introduce("carol").unwrap();
+
+        let started = client
+            .call(
+                "ann",
+                true,
+                "op-3a-start",
+                "service.start",
+                J::obj(vec![("name", text("svc"))]),
+            )
+            .unwrap();
+        assert_eq!(started.get("ok"), Some(&J::Bool(true)), "{started:?}");
+
+        let approve_restart = |client: &mut FosUnixClient, proposer: &str, appr_id: &str| {
+            let ch = client
+                .call(
+                    proposer,
+                    true,
+                    &format!("op-ch-{appr_id}"),
+                    "approval.challenge",
+                    J::obj(vec![
+                        ("operation_id", text(appr_id)),
+                        ("effect_method", text("service.restart")),
+                        ("effect_args", text(r#"{"name":"svc"}"#)),
+                        ("compensation_summary", text("restart svc")),
+                        ("presence_nonce", text(&format!("nonce-{appr_id}"))),
+                        ("ttl_ms", J::Int(3_600_000)),
+                    ]),
+                )
+                .unwrap();
+            assert_eq!(ch.get("ok"), Some(&J::Bool(true)), "{ch:?}");
+            let digest = ch
+                .get("data")
+                .and_then(|d| string(d, "canonical_digest"))
+                .unwrap()
+                .to_owned();
+            // This process proposes as `ann`, so over a socket it is no independent reviewer.
+            let vote = server.state().lock().unwrap().dispatch_method_for_test(
+                &Caller::local("op"),
+                &format!("op-vote-{appr_id}"),
+                "approval.vote",
+                &J::obj(vec![
+                    ("operation_id", text(appr_id)),
+                    ("signed_challenge_digest", text(&digest)),
+                    ("presented_compensation_summary", text("restart svc")),
+                    ("presence_nonce", text(&format!("nonce-{appr_id}"))),
+                    ("approved", J::Bool(true)),
+                ]),
+            );
+            assert_eq!(vote.get("ok"), Some(&J::Bool(true)), "{vote:?}");
+        };
+
+        let open_modern = |who: &str, secret: &str| -> (UnixStream, BufReader<UnixStream>) {
+            let mut peer = UnixStream::connect(server.mcp_socket()).unwrap();
+            let timeout = Some(Duration::from_secs(10));
+            peer.set_read_timeout(timeout).unwrap();
+            peer.set_write_timeout(timeout).unwrap();
+            let mut reader = BufReader::new(peer.try_clone().unwrap());
+            let discover = J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(1)),
+                ("method", text("server/discover")),
+                (
+                    "params",
+                    J::obj(vec![(
+                        "_meta",
+                        J::obj(vec![
+                            (VERSION_KEY, text(MODERN)),
+                            (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                            (SESSION_KEY, session_of(who, secret, true)),
+                        ]),
+                    )]),
+                ),
+            ]);
+            writeln!(peer, "{}", discover.to_canonical_string()).unwrap();
+            peer.flush().unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let resp = parse_json(line.trim_end()).unwrap();
+            assert!(resp.get("result").is_some(), "{resp:?}");
+            (peer, reader)
+        };
+
+        // Case 1: Healthy replacement while `bob`'s Modern MCP session ends between turns.
+        approve_restart(&mut client, "bob", "appr-3a-ok");
+        let bob_secret = client.secret_of("bob").unwrap();
+        let (mut peer, mut reader) = open_modern("bob", &bob_secret);
+
+        let restart_gate = Arc::new(turn::Gate::new());
+        let _release_gate = ReleaseGateOnDrop(Arc::clone(&restart_gate));
+        server.lines.set_restart_gate(Arc::clone(&restart_gate));
+
+        let call_ok = J::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", J::Int(77)),
+            ("method", text("tools/call")),
+            (
+                "params",
+                J::obj(vec![
+                    ("name", text(INVOKE)),
+                    (
+                        "arguments",
+                        J::obj(vec![
+                            ("name", text("fos_service_restart")),
+                            (
+                                "arguments",
+                                J::obj(vec![
+                                    ("name", text("svc")),
+                                    ("approval_op_id", text("appr-3a-ok")),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "_meta",
+                        J::obj(vec![
+                            (VERSION_KEY, text(MODERN)),
+                            (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                            (SESSION_KEY, session_of("bob", &bob_secret, true)),
+                            (OP_ID_KEY, text("op-3a-mcp-ok")),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        writeln!(peer, "{}", call_ok.to_canonical_string()).unwrap();
+        peer.flush().unwrap();
+        restart_gate.wait_arrived();
+
+        {
+            let mut st = server.state().lock().unwrap();
+            assert_eq!(
+                st.services.get("svc").map(|s| s.state.as_str()),
+                Some("restarting")
+            );
+            st.faults.mismatch_next_mcp_req_id = Some("WRONG-TURN2-ID".into());
+        }
+        let ended_bob = client
+            .call("bob", true, "op-3a-end-bob", "session.end", J::obj(vec![]))
+            .unwrap();
+        assert_eq!(ended_bob.get("ok"), Some(&J::Bool(true)), "{ended_bob:?}");
+
+        restart_gate.release();
+        let mut reply_line = String::new();
+        reader.read_line(&mut reply_line).unwrap();
+        let reply = parse_json(reply_line.trim_end()).unwrap();
+        assert_eq!(
+            reply.get("id"),
+            Some(&J::Int(77)),
+            "Turn 2 must keep original request id and not consume mismatch_next_mcp_req_id: {reply:?}"
+        );
+        assert!(reply.get("error").is_none(), "{reply:?}");
+        assert_eq!(
+            server
+                .state()
+                .lock()
+                .unwrap()
+                .faults
+                .mismatch_next_mcp_req_id
+                .take()
+                .as_deref(),
+            Some("WRONG-TURN2-ID"),
+            "Turn 2 must not take mismatch_next_mcp_req_id again"
+        );
+        let res = reply.get("result").expect("result");
+        assert_eq!(res.get("isError"), Some(&J::Bool(false)), "{reply:?}");
+        assert_eq!(res.get("resultType"), Some(&text("complete")), "{reply:?}");
+        assert_eq!(
+            res.get("_meta").and_then(|m| string(m, OP_ID_KEY)),
+            Some("op-3a-mcp-ok"),
+            "{reply:?}"
+        );
+        let env = res.get("structuredContent").expect("structuredContent");
+        assert_eq!(env.get("ok"), Some(&J::Bool(true)), "{reply:?}");
+        let active_token = env
+            .get("data")
+            .and_then(|d| d.get("active_token"))
+            .expect("active_token");
+        let parsed_epistemic = EpistemicValue::from_json(active_token);
+        assert!(
+            matches!(&parsed_epistemic, Some(EpistemicValue::Withheld { how }) if !how.is_empty()),
+            "ended session must receive Withheld active_token with a reason: {active_token:?}"
+        );
+        let retired_token = env
+            .get("data")
+            .and_then(|d| string(d, "retired_token"))
+            .expect("retired_token")
+            .to_owned();
+        assert!(
+            !reply
+                .to_canonical_string()
+                .replace(&retired_token, "")
+                .contains("svc:svc:"),
+            "reply for ended session must name no token but the retired one: {reply:?}"
+        );
+
+        let svc_status = client
+            .call(
+                "ann",
+                true,
+                "op-3a-status-ok",
+                "service.status",
+                J::obj(vec![("name", text("svc"))]),
+            )
+            .unwrap();
+        assert_eq!(
+            svc_status.get("data").and_then(|d| string(d, "state")),
+            Some("ready"),
+            "service must not remain stuck in restarting: {svc_status:?}"
+        );
+        let log_after_ok = read_log(&root);
+        assert_eq!(
+            log_after_ok
+                .iter()
+                .filter(|r| r.op_id == "op-3a-mcp-ok" && r.kind == WitnessKind::OpIntent)
+                .count(),
+            1
+        );
+        assert_eq!(
+            log_after_ok
+                .iter()
+                .filter(|r| r.op_id == "op-3a-mcp-ok" && r.kind == WitnessKind::OpCommit)
+                .count(),
+            1,
+            "restart intent must receive its OpCommit even after caller session ended"
+        );
+        let appr_ok = oper
+            .call(
+                "op",
+                true,
+                "op-3a-appr-ok",
+                "approval.status",
+                J::obj(vec![("operation_id", text("appr-3a-ok"))]),
+            )
+            .unwrap();
+        assert_eq!(
+            appr_ok.get("data").and_then(|d| d.get("consumed")),
+            Some(&J::Bool(true)),
+            "{appr_ok:?}"
+        );
+        assert_eq!(
+            appr_ok
+                .get("data")
+                .and_then(|d| d.get("spent"))
+                .and_then(|s| string(s, "outcome")),
+            Some("COMMITTED"),
+            "{appr_ok:?}"
+        );
+        let live_tok = client
+            .call(
+                "ann",
+                true,
+                "op-3a-live-tok",
+                "service.token",
+                J::obj(vec![("name", text("svc"))]),
+            )
+            .unwrap();
+        let real_token = live_tok
+            .get("data")
+            .and_then(|d| string(d, "token"))
+            .expect("live service token")
+            .to_owned();
+        assert!(real_token.starts_with("svc:svc:"), "{live_tok:?}");
+        assert!(!reply.to_canonical_string().contains(&real_token));
+        assert_ne!(real_token, retired_token);
+        for (op_id, token, opens) in [
+            ("op-3a-check-auth", &real_token, true),
+            ("op-3a-check-retired", &retired_token, false),
+        ] {
+            let auth_check = client
+                .call(
+                    "ann",
+                    true,
+                    op_id,
+                    "service.check-auth",
+                    J::obj(vec![("name", text("svc")), ("token", text(token))]),
+                )
+                .unwrap();
+            let authorized = auth_check.get("data").and_then(|d| d.get("authorized"));
+            assert_eq!(
+                authorized == Some(&J::Bool(true)),
+                opens,
+                "{op_id}: {auth_check:?}"
+            );
+        }
+
+        // Case 2: Failing replacement while `carol`'s Modern MCP session ends between turns.
+        approve_restart(&mut client, "carol", "appr-3a-fail");
+        {
+            let mut st = server.state().lock().unwrap();
+            st.faults.service_worker_bin = Some(fail_script);
+        }
+        let carol_secret = client.secret_of("carol").unwrap();
+        let (mut peer2, mut reader2) = open_modern("carol", &carol_secret);
+        let restart_gate2 = Arc::new(turn::Gate::new());
+        let _release_gate2 = ReleaseGateOnDrop(Arc::clone(&restart_gate2));
+        server.lines.set_restart_gate(Arc::clone(&restart_gate2));
+
+        let call_fail = J::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", J::Int(78)),
+            ("method", text("tools/call")),
+            (
+                "params",
+                J::obj(vec![
+                    ("name", text(INVOKE)),
+                    (
+                        "arguments",
+                        J::obj(vec![
+                            ("name", text("fos_service_restart")),
+                            (
+                                "arguments",
+                                J::obj(vec![
+                                    ("name", text("svc")),
+                                    ("approval_op_id", text("appr-3a-fail")),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "_meta",
+                        J::obj(vec![
+                            (VERSION_KEY, text(MODERN)),
+                            (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                            (SESSION_KEY, session_of("carol", &carol_secret, true)),
+                            (OP_ID_KEY, text("op-3a-mcp-fail")),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        writeln!(peer2, "{}", call_fail.to_canonical_string()).unwrap();
+        peer2.flush().unwrap();
+        restart_gate2.wait_arrived();
+
+        let ended_carol = client
+            .call(
+                "carol",
+                true,
+                "op-3a-end-carol",
+                "session.end",
+                J::obj(vec![]),
+            )
+            .unwrap();
+        assert_eq!(
+            ended_carol.get("ok"),
+            Some(&J::Bool(true)),
+            "{ended_carol:?}"
+        );
+
+        restart_gate2.release();
+        let mut fail_line = String::new();
+        reader2.read_line(&mut fail_line).unwrap();
+        let fail_reply = parse_json(fail_line.trim_end()).unwrap();
+        assert_eq!(fail_reply.get("id"), Some(&J::Int(78)), "{fail_reply:?}");
+        assert!(fail_reply.get("error").is_none(), "{fail_reply:?}");
+        let fail_env = fail_reply
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .expect("structuredContent");
+        assert_eq!(fail_env.get("ok"), Some(&J::Bool(false)), "{fail_reply:?}");
+        assert_eq!(
+            fail_env.get("error").and_then(|e| string(e, "code")),
+            Some("OUTCOME_UNKNOWN"),
+            "{fail_reply:?}"
+        );
+        assert!(
+            fail_env
+                .get("error")
+                .and_then(|e| string(e, "message"))
+                .is_some_and(|m| m.contains("Approval `appr-3a-fail` stays used up")),
+            "failing restart after session end must settle approval: {fail_reply:?}"
+        );
+        let svc_stopped = client
+            .call(
+                "ann",
+                true,
+                "op-3a-status-fail",
+                "service.status",
+                J::obj(vec![("name", text("svc"))]),
+            )
+            .unwrap();
+        assert_eq!(
+            svc_stopped.get("data").and_then(|d| string(d, "state")),
+            Some("stopped"),
+            "failed replacement must transition service to stopped, not restarting: {svc_stopped:?}"
+        );
+        let appr_fail = oper
+            .call(
+                "op",
+                true,
+                "op-3a-appr-fail",
+                "approval.status",
+                J::obj(vec![("operation_id", text("appr-3a-fail"))]),
+            )
+            .unwrap();
+        assert_eq!(
+            appr_fail.get("data").and_then(|d| d.get("consumed")),
+            Some(&J::Bool(true)),
+            "{appr_fail:?}"
+        );
+        assert_eq!(
+            appr_fail
+                .get("data")
+                .and_then(|d| d.get("spent"))
+                .and_then(|s| string(s, "outcome")),
+            Some("UNKNOWN"),
+            "{appr_fail:?}"
+        );
+
+        drop(peer);
+        drop(reader);
+        drop(peer2);
+        drop(reader2);
+        assert!(server.shutdown().unwrap());
+        fs::remove_dir_all(&gate_dir).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&ws).unwrap();
+    }
+
+    /// A reader thread that panics reports neither the end of the input nor an error. A guard has
+    /// to do that for it, or the worker of `serve_stdio_io` waits for the next line for ever.
+    #[test]
+    fn serve_stdio_ends_after_its_reader_thread_panics() {
+        use std::sync::mpsc;
+
+        struct PanickingReader;
+
+        impl Read for PanickingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                panic!("simulated stdin reader panic");
+            }
+        }
+
+        impl BufRead for PanickingReader {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                panic!("simulated stdin reader panic");
+            }
+
+            fn consume(&mut self, _amt: usize) {}
+        }
+
+        let (root, _) = profile("mcp-reader-panic");
+        let sock = root.join("m.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let acceptor = thread::spawn(move || {
+            // Accept the initial `opened(socket, &[])` reachability probe.
+            drop(listener.accept());
+        });
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let sock_c = sock.clone();
+        thread::spawn(move || {
+            let res = serve_stdio_io(
+                &sock_c,
+                None,
+                PanickingReader,
+                io::sink(),
+                BridgeHooks::default(),
+            );
+            drop(done_tx.send(res));
+        });
+
+        acceptor.join().unwrap();
+        let outcome = done_rx.recv_timeout(Duration::from_secs(3));
+        drop(fs::remove_dir_all(&root));
+        let res = outcome.expect(
+            "serve_stdio_io stood still for >3s in BridgeShared Condvar::wait_timeout after its reader thread panicked without setting input_eof or input_err",
+        );
+        assert!(
+            matches!(res, Err(PlaneError::TransportInterrupted(_))),
+            "serve_stdio_io must return TransportInterrupted when the reader thread panics, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn mcp_opened_trickling_peer_hits_total_deadline() {
+        let (root, _) = profile("mcp-opened-trickle");
+        let sock = root.join("m.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drop(stream.set_read_timeout(Some(Duration::from_secs(2))));
+            drop(stream.set_write_timeout(Some(Duration::from_secs(1))));
+            let mut req_line = String::new();
+            drop(BufReader::new(&stream).read_line(&mut req_line));
+            let started = Instant::now();
+            if stream.write_all(b"{").is_ok() {
+                while !stop_c.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(5) {
+                    if stream.write_all(b" ").is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+
+        let init = init_with_version(1, Some(text(LEGACY)), None);
+        let started = Instant::now();
+        let res = opened_with_timeout(&sock, &[init], Duration::from_millis(600));
+        let elapsed = started.elapsed();
+
+        stop.store(true, Ordering::SeqCst);
+        peer.join().unwrap();
+        drop(fs::remove_dir_all(&root));
+
+        assert!(
+            matches!(res, Err(PlaneError::TransportInterrupted(_))),
+            "mcp::opened must fail with TransportInterrupted on trickling peer, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "mcp::opened allowed trickling peer to extend deadline ({elapsed:?})"
+        );
+    }
+
+    /// Mail #59619 (`fos-du69l.1` Part C):
+    /// 1. Divergence 2 (identity isolation): a `2026-07-28` request stands alone and
+    ///    leaves nothing on the connection; after `ann`'s request with `fos/session`, a
+    ///    request on the SAME socket without `fos/session` runs as an observer across
+    ///    `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, and
+    ///    `resources/read`, and an immediately following request with `bob`'s
+    ///    `fos/session` runs as `bob` (and not `ann`), and vice versa.
+    /// 2. Divergence 3 & bridge replay (point 2 & 3): `server/discover` is never saved
+    ///    or replayed on reconnect (`fos/session` is attached per `2026-07-28` request),
+    ///    legacy `initialize` after `2026-07-28` opens an older session on both socket
+    ///    and bridge, and the reverse direction (`2026-07-28` after `initialize`) stays
+    ///    refused with `-32600`.
+    /// 3. Divergence 5: legacy `ping` is answered (`{}`) between `initialize` and
+    ///    `notifications/initialized` on both socket and bridge.
+    /// 4. Divergence 1: non-existent tool names return protocol error `-32602` in all
+    ///    versions, while defined tools forbidden for the channel or caller stay tool
+    ///    results with `isError: true`.
+    /// 5. `io.modelcontextprotocol/clientCapabilities` is validated (`-32602` when
+    ///    missing or non-object) on `tools/call` and `resources/read`.
+    #[test]
+    fn fos_du69l_1_part_c_stateless_identity_unknown_tool_and_init_ping() {
+        let (root, ws, server, secret) = start_workspace_plane("du69l-part-c");
+        let mut guard = PlaneGuard {
+            root: root.clone(),
+            ws,
+            server: Some(server),
+        };
+        let real_sock = guard.server.as_ref().unwrap().mcp_socket().to_path_buf();
+
+        let obs_meta = || {
+            J::obj(vec![
+                (VERSION_KEY, text(MODERN)),
+                (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+            ])
+        };
+        let ann_meta = || {
+            J::obj(vec![
+                (VERSION_KEY, text(MODERN)),
+                (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                (SESSION_KEY, session_of("ann", &secret, true)),
+            ])
+        };
+        let bob_secret =
+            FosUnixClient::new(guard.server.as_ref().unwrap().nerve_socket().to_owned())
+                .secret_of("bob")
+                .unwrap();
+        let bob_meta = || {
+            J::obj(vec![
+                (VERSION_KEY, text(MODERN)),
+                (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                (SESSION_KEY, session_of("bob", &bob_secret, true)),
+            ])
+        };
+        let vote_args = || {
+            J::obj(vec![
+                ("operation_id", text("none")),
+                ("presence_nonce", text("n")),
+                (
+                    "signed_challenge_digest",
+                    text(&format!("blake3:{}", "a".repeat(64))),
+                ),
+                ("presented_compensation_summary", text("c")),
+            ])
+        };
+
+        // 1. Divergence 2: `ann`'s request with her session, then a request WITHOUT
+        //    `fos/session` on the SAME socket must NOT run as `ann` across
+        //    `tools/list`, `tools/call`, `resources/list`, and `resources/read`.
+        {
+            let mut peer = opened(&real_sock, &[]).unwrap();
+            let disc = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(1)),
+                    ("method", text("server/discover")),
+                    ("params", J::obj(vec![("_meta", ann_meta())])),
+                ]),
+            );
+            assert!(disc.get("result").is_some(), "{disc:?}");
+
+            let ann_list = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(2)),
+                    ("method", text("tools/list")),
+                    ("params", J::obj(vec![("_meta", ann_meta())])),
+                ]),
+            );
+            assert!(
+                ann_list
+                    .get("result")
+                    .and_then(|r| r.get("tools"))
+                    .and_then(J::as_array)
+                    .is_some_and(|t| t.len() > 2),
+                "ann tools/list must include agent tools: {ann_list:?}"
+            );
+
+            let anon_list = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(3)),
+                    ("method", text("tools/list")),
+                    ("params", J::obj(vec![("_meta", obs_meta())])),
+                ]),
+            );
+            let anon_tool_names: Vec<&str> = anon_list
+                .get("result")
+                .and_then(|r| r.get("tools"))
+                .and_then(J::as_array)
+                .unwrap()
+                .iter()
+                .map(|t| string(t, "name").unwrap())
+                .collect();
+            assert_eq!(
+                anon_tool_names,
+                vec![SITUATION],
+                "2026-07-28 tools/list without fos/session must be observer-only: {anon_list:?}"
+            );
+
+            let ann_call = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(4)),
+                    ("method", text("tools/call")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("name", text(SITUATION)),
+                            ("arguments", J::obj(vec![])),
+                            ("_meta", ann_meta()),
+                        ]),
+                    ),
+                ]),
+            );
+            assert_eq!(
+                ann_call
+                    .get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(J::as_bool),
+                Some(false),
+                "{ann_call:?}"
+            );
+            assert!(
+                ann_call
+                    .get("result")
+                    .and_then(|r| r.get("_meta"))
+                    .and_then(|m| string(m, OP_ID_KEY))
+                    .is_some(),
+                "{ann_call:?}"
+            );
+
+            let anon_edit = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(5)),
+                    ("method", text("tools/call")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("name", text("fos_workspace_edit")),
+                            (
+                                "arguments",
+                                J::obj(vec![("path", text("a")), ("content", text("hijack"))]),
+                            ),
+                            ("_meta", obs_meta()),
+                        ]),
+                    ),
+                ]),
+            );
+            assert_eq!(
+                anon_edit
+                    .get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(J::as_bool),
+                Some(true),
+                "2026-07-28 tools/call without fos/session must not run as ann: {anon_edit:?}"
+            );
+            assert_eq!(
+                anon_edit
+                    .get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|e| e.get("error"))
+                    .and_then(|e| string(e, "code")),
+                Some("PERMISSION_DENIED"),
+                "{anon_edit:?}"
+            );
+            assert!(
+                anon_edit
+                    .get("result")
+                    .and_then(|r| r.get("_meta"))
+                    .and_then(|m| m.get(OP_ID_KEY))
+                    .is_none(),
+                "observer refusal must not allocate an agent op_id: {anon_edit:?}"
+            );
+
+            let anon_sit = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(6)),
+                    ("method", text("tools/call")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("name", text(SITUATION)),
+                            ("arguments", J::obj(vec![("workspace", text("bound"))])),
+                            ("_meta", obs_meta()),
+                        ]),
+                    ),
+                ]),
+            );
+            assert_eq!(
+                anon_sit
+                    .get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|e| e.get("meta"))
+                    .and_then(|m| string(m, "posture")),
+                Some("OBSERVE_ONLY"),
+                "{anon_sit:?}"
+            );
+
+            let ann_read = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(7)),
+                    ("method", text("resources/read")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("uri", text("fos://session/ann/journal")),
+                            ("_meta", ann_meta()),
+                        ]),
+                    ),
+                ]),
+            );
+            assert!(
+                ann_read
+                    .get("result")
+                    .and_then(|r| r.get("contents"))
+                    .and_then(J::as_array)
+                    .is_some_and(|c| c.len() == 1),
+                "{ann_read:?}"
+            );
+
+            let anon_read = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(8)),
+                    ("method", text("resources/read")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("uri", text("fos://session/ann/journal")),
+                            ("_meta", obs_meta()),
+                        ]),
+                    ),
+                ]),
+            );
+            assert_eq!(
+                jsonrpc_error_code(&anon_read),
+                Some(-32602),
+                "2026-07-28 resources/read without fos/session must not read ann's journal: {anon_read:?}"
+            );
+
+            let anon_res_list = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(9)),
+                    ("method", text("resources/list")),
+                    ("params", J::obj(vec![("_meta", obs_meta())])),
+                ]),
+            );
+            let anon_uris: Vec<&str> = anon_res_list
+                .get("result")
+                .and_then(|r| r.get("resources"))
+                .and_then(J::as_array)
+                .unwrap()
+                .iter()
+                .map(|r| string(r, "uri").unwrap())
+                .collect();
+            assert_eq!(anon_uris, vec![SITUATION_URI], "{anon_res_list:?}");
+
+            let ann_tpl = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(10)),
+                    ("method", text("resources/templates/list")),
+                    ("params", J::obj(vec![("_meta", ann_meta())])),
+                ]),
+            );
+            let ann_tpl_uris: Vec<&str> = ann_tpl
+                .get("result")
+                .and_then(|r| r.get("resourceTemplates"))
+                .and_then(J::as_array)
+                .unwrap()
+                .iter()
+                .map(|t| string(t, "uriTemplate").unwrap())
+                .collect();
+            assert_eq!(ann_tpl_uris, vec![SESSION_JOURNAL_TEMPLATE], "{ann_tpl:?}");
+
+            let anon_tpl = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(11)),
+                    ("method", text("resources/templates/list")),
+                    ("params", J::obj(vec![("_meta", obs_meta())])),
+                ]),
+            );
+            assert_eq!(
+                anon_tpl
+                    .get("result")
+                    .and_then(|r| r.get("resourceTemplates"))
+                    .and_then(J::as_array)
+                    .map(<[J]>::len),
+                Some(0),
+                "2026-07-28 resources/templates/list without fos/session must be empty: {anon_tpl:?}"
+            );
+
+            // Agent-to-agent isolation directly `ann` -> `bob` (no observer frame in between)
+            // and `bob` -> `ann` on the SAME socket.
+            let ann_res_list = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(12)),
+                    ("method", text("resources/list")),
+                    ("params", J::obj(vec![("_meta", ann_meta())])),
+                ]),
+            );
+            let ann_uris: Vec<&str> = ann_res_list
+                .get("result")
+                .and_then(|r| r.get("resources"))
+                .and_then(J::as_array)
+                .unwrap()
+                .iter()
+                .map(|r| string(r, "uri").unwrap())
+                .collect();
+            assert_eq!(
+                ann_uris,
+                vec![SITUATION_URI, "fos://session/ann/journal"],
+                "{ann_res_list:?}"
+            );
+
+            let bob_res_list = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(13)),
+                    ("method", text("resources/list")),
+                    ("params", J::obj(vec![("_meta", bob_meta())])),
+                ]),
+            );
+            let bob_uris: Vec<&str> = bob_res_list
+                .get("result")
+                .and_then(|r| r.get("resources"))
+                .and_then(J::as_array)
+                .unwrap()
+                .iter()
+                .map(|r| string(r, "uri").unwrap())
+                .collect();
+            assert_eq!(
+                bob_uris,
+                vec![SITUATION_URI, "fos://session/bob/journal"],
+                "2026-07-28 resources/list for bob after ann must list bob's journal: {bob_res_list:?}"
+            );
+
+            let bob_tpl = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(14)),
+                    ("method", text("resources/templates/list")),
+                    ("params", J::obj(vec![("_meta", bob_meta())])),
+                ]),
+            );
+            let bob_tpl_uris: Vec<&str> = bob_tpl
+                .get("result")
+                .and_then(|r| r.get("resourceTemplates"))
+                .and_then(J::as_array)
+                .unwrap()
+                .iter()
+                .map(|t| string(t, "uriTemplate").unwrap())
+                .collect();
+            assert_eq!(bob_tpl_uris, vec![SESSION_JOURNAL_TEMPLATE], "{bob_tpl:?}");
+
+            let bob_read_own = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(15)),
+                    ("method", text("resources/read")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("uri", text("fos://session/bob/journal")),
+                            ("_meta", bob_meta()),
+                        ]),
+                    ),
+                ]),
+            );
+            assert!(
+                bob_read_own
+                    .get("result")
+                    .and_then(|r| r.get("contents"))
+                    .and_then(J::as_array)
+                    .is_some_and(|c| c.len() == 1),
+                "bob must read bob's own journal on the same socket after ann: {bob_read_own:?}"
+            );
+
+            let bob_read_ann = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(16)),
+                    ("method", text("resources/read")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("uri", text("fos://session/ann/journal")),
+                            ("_meta", bob_meta()),
+                        ]),
+                    ),
+                ]),
+            );
+            assert_eq!(
+                jsonrpc_error_code(&bob_read_ann),
+                Some(-32602),
+                "bob must not read ann's journal on the same socket: {bob_read_ann:?}"
+            );
+
+            let bob_lease = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(17)),
+                    ("method", text("tools/call")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("name", text(INVOKE)),
+                            (
+                                "arguments",
+                                J::obj(vec![
+                                    ("name", text("fos_lease_acquire")),
+                                    ("arguments", J::obj(vec![("path", text("bob-own"))])),
+                                ]),
+                            ),
+                            ("_meta", bob_meta()),
+                        ]),
+                    ),
+                ]),
+            );
+            assert_eq!(
+                bob_lease
+                    .get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(J::as_bool),
+                Some(false),
+                "{bob_lease:?}"
+            );
+            assert_eq!(
+                bob_lease
+                    .get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|e| e.get("data"))
+                    .and_then(|d| string(d, "holder")),
+                Some("bob"),
+                "bob's tools/call after ann must execute as bob, not ann: {bob_lease:?}"
+            );
+
+            let ann_read_bob = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(18)),
+                    ("method", text("resources/read")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("uri", text("fos://session/bob/journal")),
+                            ("_meta", ann_meta()),
+                        ]),
+                    ),
+                ]),
+            );
+            assert_eq!(
+                jsonrpc_error_code(&ann_read_bob),
+                Some(-32602),
+                "ann must not read bob's journal on the same socket after bob: {ann_read_bob:?}"
+            );
+        }
+
+        // 2. Bridge spy socket: proves `server/discover` is NEVER saved or replayed on
+        //    reconnect, `fos/session` is attached per `2026-07-28` request, legacy
+        //    `initialize` after `2026-07-28` opens an older session, `ping` during
+        //    `Initializing` succeeds `{}` through the bridge, and `2026-07-28` after
+        //    `initialize` stays refused `-32600`.
+        {
+            let spy_sock = root.join("spy-part-c.sock");
+            let listener = UnixListener::bind(&spy_sock).unwrap();
+            let stop_spy = Arc::new(AtomicBool::new(false));
+            let stop_c = Arc::clone(&stop_spy);
+            type SeenPerConnection = Vec<Vec<(String, bool)>>;
+            let per_conn: Arc<Mutex<SeenPerConnection>> = Arc::new(Mutex::new(Vec::new()));
+            let per_conn_c = Arc::clone(&per_conn);
+            let real_c = real_sock.clone();
+
+            let proxy = thread::spawn(move || {
+                thread::scope(|scope| {
+                    for conn in listener.incoming() {
+                        if stop_c.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let Ok(client) = conn else { break };
+                        let Ok(upstream) = UnixStream::connect(&real_c) else {
+                            break;
+                        };
+                        let idx = {
+                            let mut log = per_conn_c.lock().unwrap();
+                            log.push(Vec::new());
+                            log.len() - 1
+                        };
+                        let per_conn_c = Arc::clone(&per_conn_c);
+                        scope.spawn(move || {
+                            let Ok(mut c_write) = client.try_clone() else {
+                                return;
+                            };
+                            let Ok(mut u_read) = upstream.try_clone() else {
+                                return;
+                            };
+                            let mut u_write = upstream;
+                            let mut c_read = BufReader::new(client);
+                            let back = thread::spawn(move || {
+                                drop(io::copy(&mut u_read, &mut c_write));
+                                drop(c_write.shutdown(Shutdown::Write));
+                            });
+                            let mut line = String::new();
+                            while let Ok(n) = c_read.read_line(&mut line) {
+                                if n == 0 {
+                                    break;
+                                }
+                                if let Ok(msg) = parse_json(&line)
+                                    && let Some(method) = string(&msg, "method")
+                                {
+                                    let has_session = msg
+                                        .get("params")
+                                        .and_then(|p| p.get("_meta"))
+                                        .and_then(|m| m.get(SESSION_KEY))
+                                        .is_some();
+                                    per_conn_c.lock().unwrap()[idx]
+                                        .push((method.to_owned(), has_session));
+                                }
+                                if u_write.write_all(line.as_bytes()).is_err() {
+                                    break;
+                                }
+                                drop(u_write.flush());
+                                line.clear();
+                            }
+                            drop(u_write.shutdown(Shutdown::Write));
+                            drop(back.join());
+                        });
+                    }
+                });
+            });
+
+            let (mut harness, bridge_end) = UnixStream::pair().unwrap();
+            let timeout = Some(Duration::from_secs(10));
+            harness.set_read_timeout(timeout).unwrap();
+            harness.set_write_timeout(timeout).unwrap();
+            let mut replies = BufReader::new(harness.try_clone().unwrap());
+            let bridge_in = BufReader::new(bridge_end.try_clone().unwrap());
+            let bridge_out = bridge_end;
+            let spy_for_bridge = spy_sock.clone();
+            let secret_c = secret.clone();
+            let worker = thread::spawn(move || {
+                serve_stdio_io(
+                    &spy_for_bridge,
+                    Some(("ann", &secret_c)),
+                    bridge_in,
+                    bridge_out,
+                    BridgeHooks::default(),
+                )
+            });
+
+            let mut send_h = |msg: &J| {
+                let line = format!("{}\n", msg.to_canonical_string());
+                harness.write_all(line.as_bytes()).unwrap();
+                harness.flush().unwrap();
+            };
+            let mut recv_h = || -> J {
+                let mut line = String::new();
+                let n = replies.read_line(&mut line).unwrap();
+                assert!(n > 0, "unexpected EOF on part-c bridge spy");
+                parse_json(line.trim_end()).unwrap()
+            };
+
+            send_h(&J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(1)),
+                ("method", text("server/discover")),
+                ("params", J::obj(vec![("_meta", obs_meta())])),
+            ]));
+            assert!(recv_h().get("result").is_some());
+
+            send_h(&J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(2)),
+                ("method", text("tools/list")),
+                ("params", J::obj(vec![("_meta", obs_meta())])),
+            ]));
+            let r2 = recv_h();
+            assert!(
+                r2.get("result")
+                    .and_then(|r| r.get("tools"))
+                    .and_then(J::as_array)
+                    .is_some_and(|t| t.len() > 2),
+                "{r2:?}"
+            );
+
+            send_h(&J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(3)),
+                ("method", text("tools/call")),
+                (
+                    "params",
+                    J::obj(vec![
+                        ("name", text(SITUATION)),
+                        ("arguments", J::obj(vec![])),
+                        ("_meta", obs_meta()),
+                    ]),
+                ),
+            ]));
+            let r3 = recv_h();
+            assert_eq!(
+                r3.get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(J::as_bool),
+                Some(false),
+                "{r3:?}"
+            );
+
+            send_h(&J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(4)),
+                ("method", text("tools/call")),
+                (
+                    "params",
+                    J::obj(vec![
+                        ("name", text("fos_no_such_tool")),
+                        ("arguments", J::obj(vec![])),
+                        ("_meta", obs_meta()),
+                    ]),
+                ),
+            ]));
+            assert_eq!(jsonrpc_error_code(&recv_h()), Some(-32602));
+
+            // Now open a legacy session AFTER 2026-07-28 requests on the same bridge.
+            send_h(&init_with_version(5, Some(text("2025-11-25")), None));
+            let r5 = recv_h();
+            assert_eq!(
+                r5.get("result").and_then(|r| string(r, "protocolVersion")),
+                Some("2025-11-25"),
+                "legacy initialize after 2026-07-28 on bridge must succeed: {r5:?}"
+            );
+
+            // Divergence 5: `ping` between `initialize` and `notifications/initialized`.
+            send_h(&ping_msg(6, false));
+            let r6 = recv_h();
+            assert_eq!(r6.get("result"), Some(&J::obj(vec![])), "{r6:?}");
+
+            send_h(&J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("method", text("notifications/initialized")),
+            ]));
+            send_h(&J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(7)),
+                ("method", text("tools/list")),
+            ]));
+            assert!(recv_h().get("result").is_some());
+
+            // Reverse direction: 2026-07-28 metadata after legacy `initialize` stays -32600.
+            send_h(&J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(8)),
+                ("method", text("tools/list")),
+                ("params", J::obj(vec![("_meta", obs_meta())])),
+            ]));
+            assert_eq!(jsonrpc_error_code(&recv_h()), Some(-32600));
+
+            send_h(&J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(9)),
+                ("method", text("server/discover")),
+                ("params", J::obj(vec![("_meta", obs_meta())])),
+            ]));
+            assert_eq!(jsonrpc_error_code(&recv_h()), Some(-32600));
+
+            drop(harness);
+            drop(replies);
+            assert!(worker.join().unwrap().is_ok());
+
+            stop_spy.store(true, Ordering::SeqCst);
+            drop(UnixStream::connect(&spy_sock));
+            proxy.join().unwrap();
+            fs::remove_file(&spy_sock).unwrap();
+
+            let non_empty: Vec<Vec<(String, bool)>> = per_conn
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| !c.is_empty())
+                .cloned()
+                .collect();
+            let expected: Vec<Vec<(String, bool)>> = vec![
+                vec![("server/discover".into(), true)],
+                vec![("tools/list".into(), true)],
+                vec![("tools/call".into(), true)],
+                vec![("tools/call".into(), true)],
+                vec![("initialize".into(), true)],
+                vec![("initialize".into(), true), ("ping".into(), false)],
+                vec![
+                    ("initialize".into(), true),
+                    ("notifications/initialized".into(), false),
+                    ("tools/list".into(), false),
+                ],
+                vec![
+                    ("initialize".into(), true),
+                    ("notifications/initialized".into(), false),
+                    ("tools/list".into(), false),
+                ],
+                vec![
+                    ("initialize".into(), true),
+                    ("notifications/initialized".into(), false),
+                    ("server/discover".into(), false),
+                ],
+            ];
+            assert_eq!(
+                non_empty, expected,
+                "bridge must never save or replay server/discover and must attach fos/session per 2026-07-28 request"
+            );
+        }
+
+        // 3. Direct socket: legacy `initialize` after stateless `2026-07-28` `tools/list`
+        //    (no `server/discover`) + `ping` during `Initializing` edge cases.
+        {
+            let mut peer = opened(&real_sock, &[]).unwrap();
+            let first = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(1)),
+                    ("method", text("tools/list")),
+                    ("params", J::obj(vec![("_meta", obs_meta())])),
+                ]),
+            );
+            assert!(first.get("result").is_some(), "{first:?}");
+
+            let init = mcp_rpc(
+                &mut peer,
+                &init_with_version(2, Some(text("2025-11-25")), Some(("ann", &secret))),
+            );
+            assert_eq!(
+                init.get("result")
+                    .and_then(|r| string(r, "protocolVersion")),
+                Some("2025-11-25"),
+                "{init:?}"
+            );
+            assert_eq!(
+                mcp_rpc(&mut peer, &ping_msg(3, false)).get("result"),
+                Some(&J::obj(vec![]))
+            );
+            let bad_ping = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(4)),
+                    ("method", text("ping")),
+                    ("params", J::obj(vec![("extra", J::Int(1))])),
+                ]),
+            );
+            assert_eq!(jsonrpc_error_code(&bad_ping), Some(-32602));
+            assert_eq!(
+                jsonrpc_error_code(&mcp_rpc(&mut peer, &ping_msg(5, true))),
+                Some(-32600)
+            );
+            send(
+                peer.get_mut(),
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("method", text("notifications/initialized")),
+                ]),
+                MAX_FRAME_BYTES,
+            )
+            .unwrap();
+            let list = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(6)),
+                    ("method", text("tools/list")),
+                ]),
+            );
+            assert!(
+                list.get("result")
+                    .and_then(|r| r.get("tools"))
+                    .and_then(J::as_array)
+                    .is_some_and(|t| t.len() > 2),
+                "{list:?}"
+            );
+            let mixed = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(7)),
+                    ("method", text("tools/list")),
+                    ("params", J::obj(vec![("_meta", obs_meta())])),
+                ]),
+            );
+            assert_eq!(jsonrpc_error_code(&mixed), Some(-32600));
+        }
+
+        // 4. `io.modelcontextprotocol/clientCapabilities` on `tools/call` and `resources/read`:
+        //    missing and non-object values return `-32602`.
+        let bad_cap_metas = [
+            J::obj(vec![(VERSION_KEY, text(MODERN))]),
+            J::obj(vec![
+                (VERSION_KEY, text(MODERN)),
+                (CLIENT_CAPABILITIES_KEY, J::Array(vec![])),
+            ]),
+            J::obj(vec![
+                (VERSION_KEY, text(MODERN)),
+                (CLIENT_CAPABILITIES_KEY, J::Bool(true)),
+            ]),
+        ];
+        for (idx, bad_meta) in bad_cap_metas.into_iter().enumerate() {
+            let mut peer = opened(&real_sock, &[]).unwrap();
+            let call_rep = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int((idx * 2 + 1) as i64)),
+                    ("method", text("tools/call")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("name", text(SITUATION)),
+                            ("arguments", J::obj(vec![("workspace", text("bound"))])),
+                            ("_meta", bad_meta.clone()),
+                        ]),
+                    ),
+                ]),
+            );
+            assert_eq!(
+                jsonrpc_error_code(&call_rep),
+                Some(-32602),
+                "tools/call with invalid clientCapabilities must return -32602: {call_rep:?}"
+            );
+
+            let read_rep = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int((idx * 2 + 2) as i64)),
+                    ("method", text("resources/read")),
+                    (
+                        "params",
+                        J::obj(vec![("uri", text(SITUATION_URI)), ("_meta", bad_meta)]),
+                    ),
+                ]),
+            );
+            assert_eq!(
+                jsonrpc_error_code(&read_rep),
+                Some(-32602),
+                "resources/read with invalid clientCapabilities must return -32602: {read_rep:?}"
+            );
+        }
+
+        // 5. Divergence 1 on `2026-07-28` (observer & session): non-existent tools return
+        //    `-32602`, defined forbidden tools return `isError: true`, and
+        //    `fos_catalogue_invoke` with an unknown inner method stays `UNKNOWN_METHOD`.
+        {
+            let mut peer = opened(&real_sock, &[]).unwrap();
+            let obs_unknown = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(1)),
+                    ("method", text("tools/call")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("name", text("fos_does_not_exist")),
+                            ("arguments", J::obj(vec![])),
+                            ("_meta", obs_meta()),
+                        ]),
+                    ),
+                ]),
+            );
+            assert_eq!(jsonrpc_error_code(&obs_unknown), Some(-32602));
+
+            for (idx, defined_forbidden) in [
+                "fos_workspace_edit",
+                "workspace.edit",
+                "fos_catalogue_search",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rep = mcp_rpc(
+                    &mut peer,
+                    &J::obj(vec![
+                        ("jsonrpc", text("2.0")),
+                        ("id", J::Int((idx + 2) as i64)),
+                        ("method", text("tools/call")),
+                        (
+                            "params",
+                            J::obj(vec![
+                                ("name", text(defined_forbidden)),
+                                ("arguments", J::obj(vec![])),
+                                ("_meta", obs_meta()),
+                            ]),
+                        ),
+                    ]),
+                );
+                assert_eq!(
+                    rep.get("result")
+                        .and_then(|r| r.get("isError"))
+                        .and_then(J::as_bool),
+                    Some(true),
+                    "observer calling defined tool `{defined_forbidden}`: {rep:?}"
+                );
+                assert_eq!(
+                    rep.get("result")
+                        .and_then(|r| r.get("structuredContent"))
+                        .and_then(|e| e.get("error"))
+                        .and_then(|e| string(e, "code")),
+                    Some("PERMISSION_DENIED"),
+                    "{rep:?}"
+                );
+            }
+
+            let ann_unknown = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(10)),
+                    ("method", text("tools/call")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("name", text("fos_does_not_exist")),
+                            ("arguments", J::obj(vec![])),
+                            ("_meta", ann_meta()),
+                        ]),
+                    ),
+                ]),
+            );
+            assert_eq!(jsonrpc_error_code(&ann_unknown), Some(-32602));
+
+            let ann_vote = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(11)),
+                    ("method", text("tools/call")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("name", text("fos_approval_vote")),
+                            ("arguments", vote_args()),
+                            ("_meta", ann_meta()),
+                        ]),
+                    ),
+                ]),
+            );
+            assert_eq!(
+                ann_vote
+                    .get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(J::as_bool),
+                Some(true),
+                "{ann_vote:?}"
+            );
+            assert_eq!(
+                ann_vote
+                    .get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|e| e.get("error"))
+                    .and_then(|e| string(e, "code")),
+                Some("WRONG_CHANNEL"),
+                "{ann_vote:?}"
+            );
+
+            let ann_invoke_missing = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(12)),
+                    ("method", text("tools/call")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("name", text("fos_catalogue_invoke")),
+                            (
+                                "arguments",
+                                J::obj(vec![("name", text("fos_does_not_exist"))]),
+                            ),
+                            ("_meta", ann_meta()),
+                        ]),
+                    ),
+                ]),
+            );
+            assert_eq!(
+                ann_invoke_missing
+                    .get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(J::as_bool),
+                Some(true),
+                "{ann_invoke_missing:?}"
+            );
+            assert_eq!(
+                ann_invoke_missing
+                    .get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|e| e.get("error"))
+                    .and_then(|e| string(e, "code")),
+                Some("UNKNOWN_METHOD"),
+                "{ann_invoke_missing:?}"
+            );
+        }
+
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+    }
+
+    /// `fos-du69l.1`: cancelling a versionless pre-`initialize` request on
+    /// `serve_stdio_io` while `opening` is empty (`Session::New`) must send a
+    /// `2026-07-28` barrier `ping`, so that `fast_ping` resolves it at once while
+    /// another request holds Turn #0. If the form of the `ping` follows the request
+    /// instead of the connection, it misses `fast_ping` and stalls behind Turn #0
+    /// past this test's 2s read deadline.
+    #[test]
+    fn bridge_cancel_of_versionless_pre_init_request_uses_session_new_barrier_ping() {
+        let (root, ws, server, _secret) = start_workspace_plane("bridge-cancel-new-barrier");
+        let mut guard = PlaneGuard {
+            root,
+            ws,
+            server: Some(server),
+        };
+        let server_ref = guard.server.as_ref().unwrap();
+        let (mut harness, bridge_end) = UnixStream::pair().unwrap();
+        harness
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        harness
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut replies = BufReader::new(harness.try_clone().unwrap());
+        replies
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let sock = server_ref.mcp_socket().to_path_buf();
+        let worker = thread::spawn(move || {
+            serve_stdio_io(
+                &sock,
+                None,
+                BufReader::new(bridge_end.try_clone().unwrap()),
+                bridge_end,
+                BridgeHooks {
+                    max_open_tries: Some(0),
+                    ..BridgeHooks::default()
+                },
+            )
+        });
+
+        // Hold Turn #0 with `bob`.
+        let bob_secret = FosUnixClient::new(server_ref.nerve_socket().to_owned())
+            .secret_of("bob")
+            .unwrap();
+        let state_arc = Arc::clone(server_ref.state());
+        let busy = state_arc.lock().unwrap();
+        let ns = server_ref.nerve_socket().to_owned();
+        let blocker_req = J::obj(vec![
+            ("request_id", text("hold-0")),
+            ("surface", text("fos")),
+            ("principal", text("bob")),
+            ("session", text(&bob_secret)),
+            ("tool_participating", J::Bool(true)),
+            ("op_id", text("op-hold-0")),
+            ("method", text("workspace.lease.list")),
+            ("args", J::obj(vec![])),
+        ]);
+        let blocker = thread::spawn(move || roundtrip_unix(&ns, &blocker_req).unwrap());
+        wait_until("blocker holds turn #0", || {
+            server_ref.lines.turn_waiters() == 1
+        });
+
+        // Send a pre-initialize versionless request (`opening` is empty -> Session::New).
+        let req10 = J::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", J::Int(10)),
+            ("method", text("tools/list")),
+        ]);
+        writeln!(harness, "{}", req10.to_canonical_string()).unwrap();
+        harness.flush().unwrap();
+        wait_until("id=10 queued behind turn #0", || {
+            server_ref.lines.turn_waiters() == 2
+        });
+
+        // Cancel id=10, then send a 2026-07-28 ping (hits fast_ping -> -32601 without Turn #0).
+        writeln!(harness, "{}", cancel_msg(10).to_canonical_string()).unwrap();
+        writeln!(harness, "{}", ping_msg(11, true).to_canonical_string()).unwrap();
+        harness.flush().unwrap();
+
+        // While `busy` STILL holds Turn #0, the bridge must drain cancel via fast_ping
+        // and answer id=11 within the 2s read deadline.
+        let mut line = String::new();
+        let read_res = replies.read_line(&mut line);
+        drop(busy);
+        let blocker_res = blocker.join().unwrap();
+        drop(harness.shutdown(Shutdown::Write));
+        let worker_res = worker.join().unwrap();
+        drop(harness);
+        drop(replies);
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+
+        assert!(
+            matches!(read_res, Ok(n) if n > 0),
+            "bridge stalled behind Turn #0 on legacy barrier ping in Session::New: {read_res:?}"
+        );
+        assert_eq!(
+            blocker_res.get("ok"),
+            Some(&J::Bool(true)),
+            "{blocker_res:?}"
+        );
+        assert!(worker_res.is_ok(), "{worker_res:?}");
+        let rep = parse_json(line.trim_end()).unwrap();
+        assert_eq!(rep.get("id"), Some(&J::Int(11)), "{rep:?}");
+        assert_eq!(jsonrpc_error_code(&rep), Some(-32601), "{rep:?}");
     }
 }

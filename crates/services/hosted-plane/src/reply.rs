@@ -132,6 +132,7 @@ const CODES: &[(Class, &[&str])] = &[
             "PASSPHRASE_NOT_NEW",
             "PROFILE_WORKSPACE_OVERLAP",
             "SCHEMA_VIOLATION",
+            "SOCKET_PATH_TOO_LONG",
             "UNKNOWN_METHOD",
             "UNTAGGED_DECLARED_MODEL",
             "WORKSPACE_MISMATCH",
@@ -145,6 +146,7 @@ const CODES: &[(Class, &[&str])] = &[
             "CONFIG_VALUES_NOT_RECORDED",
             "CRASH_NOT_FOUND",
             "GRANT_NOT_FOUND",
+            "MESSAGE_NOT_FOUND",
             "NOTHING_SEALED",
             "NO_ACTIVE_TOKEN",
             "OCI_IMAGE_NOT_FOUND",
@@ -179,7 +181,6 @@ const CODES: &[(Class, &[&str])] = &[
             "FRESH_LIVE_CAPTURE_REQUIRED",
             "HOST_CONFIG_DIGEST_MISMATCH",
             "IDEMPOTENCY_CONFLICT",
-            "IDEM_CONFLICT",
             "LEASE_CONFLICT",
             "NO_ACTIVE_TRIAL",
             "OP_ID_CONFLICT",
@@ -901,12 +902,13 @@ mod tests {
     use crate::methods::Method;
     use std::collections::BTreeSet;
 
-    const SOURCES: [(&str, &str); 9] = [
+    const SOURCES: [(&str, &str); 10] = [
         ("bus.rs", include_str!("bus.rs")),
         ("bus/mcp.rs", include_str!("bus/mcp.rs")),
         ("bus/turn.rs", include_str!("bus/turn.rs")),
         ("confinement.rs", include_str!("confinement.rs")),
         ("durable.rs", include_str!("durable.rs")),
+        ("mail.rs", include_str!("mail.rs")),
         ("main.rs", include_str!("main.rs")),
         ("session.rs", include_str!("session.rs")),
         ("shadow.rs", include_str!("shadow.rs")),
@@ -933,6 +935,7 @@ mod tests {
         "REPLY_NOT_UNDERSTOOD",
         // A supervised child to its supervisor, never to a client.
         "UNKNOWN_OP",
+        "WORKER_BUSY",
     ];
 
     /// Words of two parts or more, in quotes, before the tests of a file.

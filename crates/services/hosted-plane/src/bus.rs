@@ -47,18 +47,20 @@ use crate::secrets::{
 use crate::session::{self, Caller, Introduced, MAX_APPROVAL_TTL_MS, Peer, Sessions};
 use crate::witness::{
     CutLine, HostedWitness, PlaneError, ProfileJail, REQUEST_DONE, Request, WitnessKind,
-    WitnessRecord, keep_cut, now_ms, request_in,
+    WitnessRecord, check_profile_socket_paths, check_unix_socket_path, keep_cut, now_ms,
+    request_in,
 };
 use crate::workflow::{
     EditKeyScope, ForkBranchRecord, LiveStores, Touched, WorkflowError, WorkspaceJail,
     WorkspaceLock, WorkspaceProfile, WorkspaceProjection, depot_error, depot_not_writable,
     discard_copies, is_protected, is_server_operation, lease_conflict, live_swarm, lock_server,
-    lock_stores, open_depot, promotion_effect, query_workspace_records, record_cut, swarm_receipt,
-    try_lock_dir, undo_effect, wait_for_stores, workspace_budget_carve, workspace_compare,
-    workspace_discard, workspace_edit_scoped, workspace_edit_status_for, workspace_epoch_advance,
-    workspace_fork_edit, workspace_fork_from, workspace_idem_compact_for, workspace_lease_acquire,
-    workspace_lease_list_for, workspace_lease_release, workspace_lease_renew, workspace_promote,
-    workspace_situation, workspace_situation_for, workspace_undo,
+    lock_stores, open_depot, open_depot_with_timeout, promotion_effect, query_workspace_records,
+    record_cut, swarm_receipt, try_lock_dir, undo_effect, wait_for_stores, workspace_budget_carve,
+    workspace_compare, workspace_discard, workspace_edit_scoped, workspace_edit_status_for,
+    workspace_epoch_advance, workspace_fork_edit, workspace_fork_from, workspace_idem_compact_for,
+    workspace_lease_acquire, workspace_lease_list_for, workspace_lease_release,
+    workspace_lease_renew, workspace_promote, workspace_situation, workspace_situation_for,
+    workspace_undo,
 };
 use depotd::oci::{Content as OciContent, Layer as OciLayer, MAX_ARCHIVE_BYTES};
 use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
@@ -83,7 +85,7 @@ mod turn;
 pub use mcp::serve_stdio;
 
 const MAX_FRAME_BYTES: usize = 65_536;
-const MAX_REPLY_FRAME_BYTES: usize = 1_048_576;
+pub(crate) const MAX_REPLY_FRAME_BYTES: usize = 1_048_576;
 /// Maximum wire size of a `receipt` embedded in `op.reconcile` so `fos op status`
 /// fits within `MAX_REPLY_FRAME_BYTES` on both Nerve and MCP (where MCP doubles it).
 const MAX_OP_RECONCILE_RECEIPT_BYTES: usize = MAX_REPLY_FRAME_BYTES / 3;
@@ -329,18 +331,17 @@ impl Recorded {
 
 /// Shared state behind both `nerve.sock` (`fos`) and `mcp.sock` (MCP gateway).
 pub struct HostedState {
-    jail: ProfileJail,
+    pub(crate) jail: ProfileJail,
     workspace_root: Option<PathBuf>,
     witness: HostedWitness,
     depot: Depot,
-    atlas: HostedAtlas,
+    pub(crate) atlas: HostedAtlas,
     workspace: Option<WorkspaceProjection>,
     next_session_seq: u64,
-    next_mail_seq: u64,
-    /// Private bodies stored outside Witness/Atlas diagnostics so unprivileged replay
-    /// never exposes protected prompt/body strings.
-    protected_bodies: BTreeMap<String, String>,
-    faults: FaultHooks,
+    pub(crate) next_mail_seq: u64,
+    /// Recipient-scoped mailbox projection and durable body-file store (`fos-lvb12.1`).
+    pub(crate) mail: crate::mail::MailStore,
+    pub(crate) faults: FaultHooks,
     services: BTreeMap<String, LiveService>,
     revoked_service_tokens: BTreeSet<String>,
     next_service_region_id: u64,
@@ -362,6 +363,9 @@ pub struct HostedState {
     retention_floor_seq: u64,
     // Held while a server uses this state, so that no second one starts.
     serving: Option<WorkspaceLock>,
+    // Short lock wait used while serving requests under the server's turn; `None`
+    // keeps Depot's default long wait for operations that run without a turn.
+    depot_lock_wait: Option<Duration>,
     // Why Depot is open for reading only, until a change can open it again.
     depot_refused: Option<String>,
     // Why the last try to save the view failed. The next request tries again.
@@ -412,6 +416,17 @@ impl HostedState {
         workspace_root: Option<PathBuf>,
         passphrase: Option<&str>,
     ) -> Result<Self, PlaneError> {
+        Self::open_with_lock_wait(jail, workspace_root, passphrase, None)
+    }
+
+    /// Same as [`Self::open_internal`], optionally bounding Depot lock waits when
+    /// the returned state serves requests under the server's turn.
+    fn open_with_lock_wait(
+        jail: ProfileJail,
+        workspace_root: Option<PathBuf>,
+        passphrase: Option<&str>,
+        depot_lock_wait: Option<Duration>,
+    ) -> Result<Self, PlaneError> {
         let mut cuts = Vec::new();
         let mut open_log = |name: &str| -> Result<HostedWitness, PlaneError> {
             let mut log = HostedWitness::open(&jail, name)?;
@@ -421,7 +436,10 @@ impl HostedState {
         let mut witness = open_log(WITNESS_FILE)?;
         let vault_witness = open_log("secrets-witness.log")?;
         let id_witness = open_log("identity-witness.log")?;
-        let (depot, depot_refused) = open_depot(&jail, &mut cuts)?;
+        let (depot, depot_refused) = match depot_lock_wait {
+            Some(limit) => open_depot_with_timeout(&jail, &mut cuts, limit)?,
+            None => open_depot(&jail, &mut cuts)?,
+        };
         // Settle any `.old-*` / `.stage-*` zone replacement leftovers strictly by what is on disk.
         // Missing or non-directory `zones` has nothing to clean up; any other error is recorded
         // so the plane still starts and `oci.materialize` retries before staging.
@@ -438,6 +456,7 @@ impl HostedState {
             cut.recorded = record_cut(&mut witness, cut).is_ok();
         }
         let atlas = HostedAtlas::rebuild_from_records(witness.records())?;
+        let mail = crate::mail::MailStore::from_records(witness.records());
         let workspace = WorkspaceProjection::replay(witness.records()).ok();
         let approvals = ApprovalBroker::from_records(witness.records())?;
         let sessions = Sessions::from_records(witness.records())?;
@@ -476,7 +495,7 @@ impl HostedState {
             workspace,
             next_session_seq: 1,
             next_mail_seq: 1,
-            protected_bodies: BTreeMap::new(),
+            mail,
             faults: FaultHooks::default(),
             services: BTreeMap::new(),
             revoked_service_tokens: BTreeSet::new(),
@@ -495,6 +514,7 @@ impl HostedState {
             stale_identity_cache: StaleAtlasIdentityCache::default(),
             retention_floor_seq: 1,
             serving: None,
+            depot_lock_wait,
             depot_refused,
             view_unsaved: None,
             zones_unsettled,
@@ -563,8 +583,8 @@ impl HostedState {
         let rebuilt = rebuilt.map_err(WorkflowError::from_plane)?;
         let last = rebuilt.applied_seq;
         let scoped = !caller.operator;
-        let (rebuilt_view, seq_map) = rebuilt.scoped_query_for(caller);
-        let reported_seq = if scoped { seq_map.visible_count } else { last };
+        let seq_map = scoped.then(|| rebuilt.visible_seq_map(caller));
+        let reported_seq = seq_map.as_ref().map_or(last, |m| m.visible_count);
         let wanted = args.get("through_seq").and_then(JsonValue::as_u64);
         if let Some(wanted) = wanted.filter(|wanted| *wanted > reported_seq) {
             return Err(WorkflowError::new(
@@ -575,24 +595,23 @@ impl HostedState {
                 JsonValue::obj(vec![("applied_seq", JsonValue::from(reported_seq))]),
             ));
         }
+        let whole_digest = rebuilt.cut_digest();
+        let matched = whole_digest == self.atlas.cut_digest() && last == self.atlas.applied_seq;
         let digest = if scoped {
-            rebuilt_view
+            rebuilt
+                .query_for(caller)
                 .get("cut_digest")
                 .and_then(JsonValue::as_str)
                 .unwrap_or("")
                 .to_owned()
         } else {
-            rebuilt.cut_digest()
+            whole_digest
         };
-        let matched =
-            rebuilt.cut_digest() == self.atlas.cut_digest() && last == self.atlas.applied_seq;
         let replaced = HostedAtlas::saved_seq(&self.jail, ATLAS_FILE);
         let reported_replaced = replaced.map(|seq| {
-            if scoped {
-                seq_map.visible_at_or_before(seq)
-            } else {
-                seq
-            }
+            seq_map
+                .as_ref()
+                .map_or(seq, |m| m.visible_at_or_before(seq))
         });
         let dry_run = args.get("dry_run") == Some(&JsonValue::Bool(true));
         if !dry_run {
@@ -714,6 +733,9 @@ impl HostedState {
         for rec in new(self.recorded.applied_seq) {
             self.recorded.apply(rec)?;
         }
+        for rec in new(self.mail.applied_seq()) {
+            self.mail.apply(rec);
+        }
         if let Some(ws) = &mut self.workspace
             && ws.catch_up(self.witness.records()).is_err()
         {
@@ -735,13 +757,17 @@ impl HostedState {
         self.workspace = WorkspaceProjection::replay(witness.records()).ok();
         (self.approvals, self.config, self.recorded) = (approvals, config, recorded);
         self.audit = AuditWitness::from_records(witness.records());
+        self.mail = crate::mail::MailStore::from_records(witness.records());
         self.witness = witness;
         self.advance_counters();
         Ok(())
     }
 
     fn reload_depot(&mut self) -> Result<(), PlaneError> {
-        (self.depot, self.depot_refused) = open_depot(&self.jail, &mut self.cuts)?;
+        (self.depot, self.depot_refused) = match self.depot_lock_wait {
+            Some(limit) => open_depot_with_timeout(&self.jail, &mut self.cuts, limit)?,
+            None => open_depot(&self.jail, &mut self.cuts)?,
+        };
         Ok(())
     }
 
@@ -876,7 +902,7 @@ impl HostedState {
         ])
     }
 
-    fn ok_envelope(
+    pub(crate) fn ok_envelope(
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
@@ -885,7 +911,7 @@ impl HostedState {
         reply::success(Self::meta_json(request_id, posture, surface), data)
     }
 
-    fn err_envelope(
+    pub(crate) fn err_envelope(
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
@@ -965,34 +991,56 @@ impl HostedState {
             )
     }
 
+    /// Remap a single-record `witness.log` sequence field to the caller's dense
+    /// visible position, or remove the field completely when the record is hidden
+    /// (`#59599`, `#59648`, `FOS-INV-32`). Never leaves a raw number behind and
+    /// never substitutes `null` or `visible_at_or_before`.
+    fn remap_or_remove_seq(
+        map: &mut BTreeMap<String, JsonValue>,
+        key: &str,
+        seq_map: &VisibleSeqMap,
+    ) {
+        let Some(raw) = map.get(key).and_then(JsonValue::as_u64) else {
+            return;
+        };
+        match seq_map.position(raw) {
+            Some(pos) => {
+                map.insert(key.to_string(), JsonValue::from(pos));
+            }
+            None => {
+                map.remove(key);
+            }
+        }
+    }
+
     fn scope_reply_fields(
         map: &mut BTreeMap<String, JsonValue>,
         target_method: Option<Method>,
         witness_origin: bool,
         seq_map: &VisibleSeqMap,
     ) {
-        let witness_seq_is_head =
-            matches!(target_method, Some(Method::CrashList | Method::CrashView))
-                || (target_method == Some(Method::WorkspaceEdit)
-                    && map.get("dry_run") == Some(&JsonValue::Bool(true)));
-        if witness_origin
-            && let Some(val) = map.get_mut("witness_seq")
-            && let Some(raw) = val.as_u64()
-        {
-            if witness_seq_is_head {
-                *val = JsonValue::from(seq_map.visible_at_or_before(raw));
-            } else if let Some(pos) = seq_map.position(raw) {
-                *val = JsonValue::from(pos);
-            }
-        }
+        // `CrashRecord.witness_seq` (`crash.list`, `crash.view`, `crash.open-harvest`)
+        // and `workspace.edit` with `dry_run: true` capture `witness.head_seq()`
+        // ("the log up to here"), not the sequence number of a single Witness record.
+        // Note (`#59599`): `effect.details.fork_seq` in `approval.challenge` and
+        // `approval.status` is intentionally left raw here and tracked on its own bead.
+        let witness_seq_is_head = matches!(
+            target_method,
+            Some(Method::CrashList | Method::CrashView | Method::CrashOpenHarvest)
+        ) || (target_method == Some(Method::WorkspaceEdit)
+            && map.get("dry_run") == Some(&JsonValue::Bool(true)));
         if witness_origin {
-            for key in ["intent_seq", "commit_seq"] {
-                if let Some(val) = map.get_mut(key)
+            if witness_seq_is_head {
+                if let Some(val) = map.get_mut("witness_seq")
                     && let Some(raw) = val.as_u64()
-                    && let Some(pos) = seq_map.position(raw)
                 {
-                    *val = JsonValue::from(pos);
+                    *val = JsonValue::from(seq_map.visible_at_or_before(raw));
                 }
+            } else {
+                Self::remap_or_remove_seq(map, "witness_seq", seq_map);
+            }
+            for key in ["intent_seq", "commit_seq"] {
+                Self::remap_or_remove_seq(map, key, seq_map);
             }
         }
         for key in [
@@ -1008,21 +1056,13 @@ impl HostedState {
         }
         if let Some(JsonValue::Array(items)) = map.get_mut("restored") {
             for item in items {
-                if let JsonValue::Object(obj) = item
-                    && let Some(val) = obj.get_mut("witness_seq")
-                    && let Some(raw) = val.as_u64()
-                    && let Some(pos) = seq_map.position(raw)
-                {
-                    *val = JsonValue::from(pos);
+                if let JsonValue::Object(obj) = item {
+                    Self::remap_or_remove_seq(obj, "witness_seq", seq_map);
                 }
             }
         }
-        if let Some(JsonValue::Object(spent)) = map.get_mut("spent")
-            && let Some(val) = spent.get_mut("witness_seq")
-            && let Some(raw) = val.as_u64()
-            && let Some(pos) = seq_map.position(raw)
-        {
-            *val = JsonValue::from(pos);
+        if let Some(JsonValue::Object(spent)) = map.get_mut("spent") {
+            Self::remap_or_remove_seq(spent, "witness_seq", seq_map);
         }
         if let Some(JsonValue::Array(crashes)) = map.get_mut("crashes") {
             for item in crashes {
@@ -1040,7 +1080,8 @@ impl HostedState {
     }
 
     /// Translate raw `witness.log` sequence numbers in `reply.data` into `caller`'s
-    /// dense visible positions (`FOS-INV-32`), skipping non-`witness.log` operations
+    /// dense visible positions (`FOS-INV-32`), removing single-record positions hidden
+    /// from `caller` (`#59599`, `#59648`) and skipping non-`witness.log` operations
     /// (vault/identity) and already-scoped views.
     fn scope_reply_data(&self, reply: &mut JsonValue, method: Method, seq_map: &VisibleSeqMap) {
         let JsonValue::Object(top) = reply else {
@@ -1062,22 +1103,78 @@ impl HostedState {
                 .and_then(Method::named);
             if from_witness {
                 for key in ["intent_seq", "commit_seq"] {
-                    if let Some(val) = data.get_mut(key)
-                        && let Some(raw) = val.as_u64()
-                        && let Some(pos) = seq_map.position(raw)
-                    {
-                        *val = JsonValue::from(pos);
-                    }
+                    Self::remap_or_remove_seq(data, key, seq_map);
                 }
-            }
-            if inner_method.is_some_and(Self::should_scope_reply_data)
-                && let Some(JsonValue::Object(receipt)) = data.get_mut("receipt")
-            {
-                Self::scope_reply_fields(receipt, inner_method, true, seq_map);
+                if inner_method.is_some_and(Self::should_scope_reply_data)
+                    && let Some(JsonValue::Object(receipt)) = data.get_mut("receipt")
+                {
+                    Self::scope_reply_fields(receipt, inner_method, true, seq_map);
+                }
             }
             return;
         }
         Self::scope_reply_fields(data, Some(method), true, seq_map);
+    }
+
+    /// Translate raw `witness.log` sequence numbers in `reply.error.evidence` into
+    /// `caller`'s dense visible positions (`FOS-INV-32`), removing any single-record
+    /// position whose record is hidden from `caller` (`#59599`, `#59648`) and preserving
+    /// non-`witness.log` sequence numbers (vault/identity) untouched.
+    fn scope_reply_error(&self, reply: &mut JsonValue, seq_map: &VisibleSeqMap) {
+        let JsonValue::Object(top) = reply else {
+            return;
+        };
+        let Some(JsonValue::Object(error)) = top.get_mut("error") else {
+            return;
+        };
+        let recorded_only =
+            error.get("code").and_then(JsonValue::as_str) == Some("RECORDED_VIEW_NOT_UPDATED");
+        let Some(JsonValue::Object(evidence)) = error.get_mut("evidence") else {
+            return;
+        };
+        let from_witness = evidence
+            .get("op_id")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|id| {
+                self.atlas.operations.contains_key(id) || self.witness.begun(id).is_some()
+            });
+        if from_witness {
+            Self::remap_or_remove_seq(evidence, "intent_seq", seq_map);
+        }
+        if recorded_only {
+            Self::remap_or_remove_seq(evidence, "witness_seq", seq_map);
+        }
+        if let Some(JsonValue::Object(spent)) = evidence.get_mut("spent") {
+            Self::remap_or_remove_seq(spent, "witness_seq", seq_map);
+        }
+    }
+
+    /// The refusal of a compaction through a position that the caller cannot see yet
+    /// (`FOS-INV-32`). It comes before the approval is looked at, so the approval stays
+    /// unused, and it has the words of `workspace_idem_compact_for`.
+    fn compaction_past_head(
+        &self,
+        caller: &Caller,
+        method: Method,
+        args: &JsonValue,
+    ) -> Option<WorkflowError> {
+        if caller.operator || method != Method::WorkspaceIdemCompact {
+            return None;
+        }
+        let shown = args.get("compact_through_seq")?.as_u64()?;
+        let seq_map = self.atlas.visible_seq_map(caller);
+        let max = seq_map.visible_count;
+        if !seq_map.has_hidden() || shown <= max {
+            return None;
+        }
+        // Without a workspace the call itself says what is missing.
+        let compacted = self.workspace_now().ok()?.compacted_through_seq;
+        let min = seq_map.visible_at_or_before(compacted);
+        Some(WorkflowError::new(
+            "INVALID_INPUT",
+            format!("compact_through_seq {shown} outside valid range {min}..={max}"),
+            JsonValue::Null,
+        ))
     }
 
     /// Translate scoped sequence inputs (`to_seq`, `compact_through_seq`, including inside
@@ -1098,7 +1195,7 @@ impl HostedState {
             return Cow::Borrowed(args);
         }
         let seq_map = self.atlas.visible_seq_map(caller);
-        if !seq_map.omitted_any {
+        if !seq_map.has_hidden() {
             return Cow::Borrowed(args);
         }
         let scoped_to_raw = |scoped_pos: u64, is_compact: bool| -> u64 {
@@ -1114,6 +1211,10 @@ impl HostedState {
                         raw
                     }
                 }
+                // `dispatch_locked` refuses it. An approval keeps the number as it was typed:
+                // the count of hidden records grows, so a sum with it would name another
+                // effect by the time the approval is used.
+                None if is_compact => scoped_pos,
                 None => {
                     let hidden = self
                         .witness
@@ -1213,12 +1314,24 @@ impl HostedState {
             reply::set_meta(reply, "schema", schema);
         }
         let scoped_view = Self::is_scoped_view(method);
+        let mail_anchor = matches!(
+            method,
+            Method::MailInbox
+                | Method::MailEvents
+                | Method::MailReply
+                | Method::MailAck
+                | Method::MailMarkRead
+        );
         if !caller.operator {
-            let scoped_anchor = EpistemicValue::Unknown {
-                reason: "scoped view".into(),
-            }
-            .to_json();
-            reply::set_meta(reply, "anchor", scoped_anchor);
+            let anchor = if mail_anchor {
+                JsonValue::str_val(self.mail.mailbox_anchor(principal))
+            } else {
+                EpistemicValue::Unknown {
+                    reason: "scoped view".into(),
+                }
+                .to_json()
+            };
+            reply::set_meta(reply, "anchor", anchor);
             if scoped_view {
                 let seq_map = self.atlas.visible_seq_map(caller);
                 let scope = JsonValue::obj(vec![
@@ -1238,16 +1351,25 @@ impl HostedState {
                     JsonValue::Null
                 };
                 reply::set_meta(reply, "position", pos);
-            } else if ok && Self::should_scope_reply_data(method) {
+                if !ok {
+                    self.scope_reply_error(reply, &seq_map);
+                }
+            } else {
                 let seq_map = self.atlas.visible_seq_map(caller);
-                if seq_map.omitted_any {
+                if !ok {
+                    self.scope_reply_error(reply, &seq_map);
+                } else if Self::should_scope_reply_data(method) {
                     self.scope_reply_data(reply, method, &seq_map);
                 }
             }
         } else {
-            let head = self.witness.head_hash();
-            let hash = head.get(..32).unwrap_or(head);
-            let anchor = format!("w1_{}_{hash}", self.witness.head_seq());
+            let anchor = if mail_anchor {
+                self.mail.mailbox_anchor(principal)
+            } else {
+                let head = self.witness.head_hash();
+                let hash = head.get(..32).unwrap_or(head);
+                format!("w1_{}_{hash}", self.witness.head_seq())
+            };
             reply::set_meta(reply, "anchor", JsonValue::str_val(anchor));
         }
         // Workspace changes have operations of their own. Their refusals name them.
@@ -1310,7 +1432,9 @@ impl HostedState {
     fn operation(&self, op_id: &str) -> Option<OpProjection> {
         let mut shown = self.atlas.operations.get(op_id).cloned();
         // The receipt of a message is older than its acknowledgement.
-        if let Some(op) = shown.as_mut().filter(|op| op.method == "mail.send")
+        if let Some(op) = shown
+            .as_mut()
+            .filter(|op| matches!(op.method.as_str(), "mail.send" | "mail.reply"))
             && let Some(JsonValue::Object(receipt)) = &mut op.receipt
         {
             let id = receipt.get("message_id").and_then(JsonValue::as_str);
@@ -1360,7 +1484,7 @@ impl HostedState {
         Ok(())
     }
 
-    fn record_and_apply(
+    pub(crate) fn record_and_apply(
         &mut self,
         op_id: &str,
         principal: &str,
@@ -1483,7 +1607,7 @@ impl HostedState {
 
     /// The reply to a change whose record failed. It tells the caller whether
     /// the record is in the log.
-    fn record_error(
+    pub(crate) fn record_error(
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
@@ -1500,7 +1624,8 @@ impl HostedState {
             | PlaneError::ChangesRefused(_)
             | PlaneError::OperationTaken(_)
             | PlaneError::OutcomeUnknown(_)
-            | PlaneError::RecordedOnly { .. } => failure.code,
+            | PlaneError::RecordedOnly { .. }
+            | PlaneError::SocketPathTooLong { .. } => failure.code,
             _ => "WITNESS_ERROR",
         };
         (code, failure.message, failure.details)
@@ -1704,6 +1829,9 @@ impl HostedState {
             ));
         }
 
+        if let Some(why) = self.compaction_past_head(caller, method, args) {
+            return Self::refusal(request_id, posture, surface, &why);
+        }
         let orig_args = args;
         let raw_args = self.raw_input_args(caller, method, args);
         let args = raw_args.as_ref();
@@ -2235,6 +2363,7 @@ impl HostedState {
                 // sends that crashed before delivery (`fos-zckc7.27`).
                 match self.atlas.lookup_mail(
                     caller,
+                    "mail.send",
                     &idem,
                     Some((recipient.as_str(), content_digest.as_str())),
                 ) {
@@ -2292,7 +2421,7 @@ impl HostedState {
                             request_id,
                             posture,
                             surface,
-                            "IDEM_CONFLICT",
+                            "IDEMPOTENCY_CONFLICT",
                             "idempotency key already bound to a different mail request",
                             JsonValue::Null,
                         ));
@@ -2337,8 +2466,22 @@ impl HostedState {
                     ));
                 };
                 let next_mail = self.next_mail_seq.max(next_mail);
+                let message_id = format!("msg_{next_mail}");
+                // Stage and sync the private body file before `OpIntent` so a full disk
+                // or body write failure leaves nothing unresolved in Witness and can be
+                // retried cleanly once space returns.
+                if let Err(e) = crate::mail::write_body(&self.jail, &message_id, &body) {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        e.code(),
+                        &e.to_string(),
+                        JsonValue::Null,
+                    ));
+                }
 
-                // Durable Witness OpIntent BEFORE side effects (`FOS-INV-16`, `fos-go0s`)!
+                // Durable Witness OpIntent BEFORE MailIntent/MailDeliver (`FOS-INV-16`, `fos-go0s`)!
                 let mut intent = vec![
                     ("method", JsonValue::str_val("mail.send")),
                     ("recipient", JsonValue::str_val(&recipient)),
@@ -2354,6 +2497,7 @@ impl HostedState {
                     WitnessKind::OpIntent,
                     JsonValue::obj(intent),
                 ) {
+                    crate::mail::discard_body_if_unchanged(&self.jail, &message_id, &e);
                     return DispatchOutcome::Reply(Self::record_error(
                         request_id, posture, surface, &e,
                     ));
@@ -2363,7 +2507,6 @@ impl HostedState {
                     return DispatchOutcome::DropConnection;
                 }
 
-                let message_id = format!("msg_{next_mail}");
                 self.next_mail_seq = next_mail.saturating_add(1);
                 if let Err(e) = self.record_and_apply(
                     op_id,
@@ -2375,6 +2518,7 @@ impl HostedState {
                         ("idempotency_key", JsonValue::str_val(&idem)),
                     ]),
                 ) {
+                    crate::mail::discard_body_if_unchanged(&self.jail, &message_id, &e);
                     return DispatchOutcome::Reply(Self::record_error(
                         request_id, posture, surface, &e,
                     ));
@@ -2391,11 +2535,11 @@ impl HostedState {
                         ("body_digest", JsonValue::str_val(&body_digest)),
                     ]),
                 ) {
+                    crate::mail::discard_body_if_unchanged(&self.jail, &message_id, &e);
                     return DispatchOutcome::Reply(Self::record_error(
                         request_id, posture, surface, &e,
                     ));
                 }
-                self.protected_bodies.insert(message_id.clone(), body);
 
                 let receipt = JsonValue::obj(vec![
                     ("message_id", JsonValue::str_val(&message_id)),
@@ -2449,6 +2593,27 @@ impl HostedState {
                     ]),
                 ))
             }
+            Method::MailInbox => match self.mail.inbox(&self.jail, principal, args) {
+                Ok(report) => {
+                    DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, report))
+                }
+                Err(e) => Self::refusal(request_id, posture, surface, &e),
+            },
+            Method::MailEvents => match self.mail.events(principal, args) {
+                Ok(report) => {
+                    DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, report))
+                }
+                Err(e) => Self::refusal(request_id, posture, surface, &e),
+            },
+            Method::MailReply => self
+                .handle_mail_reply(request_id, posture, surface, op_id, caller, args)
+                .map_or(DispatchOutcome::DropConnection, DispatchOutcome::Reply),
+            Method::MailAck => self
+                .handle_mail_ack(request_id, posture, surface, op_id, principal, args)
+                .map_or(DispatchOutcome::DropConnection, DispatchOutcome::Reply),
+            Method::MailMarkRead => self
+                .handle_mail_mark_read(request_id, posture, surface, op_id, principal, args)
+                .map_or(DispatchOutcome::DropConnection, DispatchOutcome::Reply),
             Method::AtlasQuery => DispatchOutcome::Reply(Self::ok_envelope(
                 request_id,
                 posture,
@@ -2474,7 +2639,7 @@ impl HostedState {
                     ));
                 }
                 let seq_map = self.atlas.visible_seq_map(caller);
-                let scoped = !caller.operator || seq_map.omitted_any;
+                let scoped = !caller.operator;
                 let events: Vec<JsonValue> = self
                     .witness
                     .records()
@@ -4480,6 +4645,7 @@ impl HostedState {
         expected_pid: u32,
         go_on: GoOn<'_>,
     ) -> Result<String, String> {
+        check_unix_socket_path(sock).map_err(|e| e.to_string())?;
         go_on().map_err(|e| format!("connect {}: {e}", sock.display()))?;
         let mut stream =
             UnixStream::connect(sock).map_err(|e| format!("connect {}: {e}", sock.display()))?;
@@ -4570,6 +4736,7 @@ impl HostedState {
         let svc_sock = jail
             .resolve_rel(&format!("s{region_id}.sock"))
             .map_err(|e| e.to_string())?;
+        check_unix_socket_path(&svc_sock).map_err(|e| e.to_string())?;
         if svc_sock.exists() {
             durable::discard(&svc_sock);
         }
@@ -5370,7 +5537,6 @@ impl HostedState {
                     surface: surface.to_string(),
                     op_id: op_id.to_string(),
                     caller: caller.clone(),
-                    principal: principal.to_string(),
                     before: 0,
                     lost: 0,
                     doubtful: 0,
@@ -5404,6 +5570,7 @@ impl HostedState {
             generation,
             restarts,
             new_token,
+            None,
             spawned,
         )
     }
@@ -5425,6 +5592,7 @@ impl HostedState {
         generation: u32,
         restarts: u32,
         new_token: String,
+        token_withheld: Option<&str>,
         spawned: Result<turn::SpawnedWorker, String>,
     ) -> DispatchOutcome {
         let mut worker = match spawned {
@@ -5525,7 +5693,16 @@ impl HostedState {
                             .as_deref()
                             .map_or(JsonValue::Null, JsonValue::str_val),
                     ),
-                    ("active_token", JsonValue::str_val(&new_token)),
+                    (
+                        "active_token",
+                        match token_withheld {
+                            Some(how) => EpistemicValue::Withheld {
+                                how: how.to_owned(),
+                            }
+                            .to_json(),
+                            None => JsonValue::str_val(&new_token),
+                        },
+                    ),
                     ("ping_ok", JsonValue::Bool(true)),
                     ("witness_seq", JsonValue::from(seq)),
                 ]),
@@ -5556,7 +5733,6 @@ impl HostedState {
             surface,
             op_id,
             caller,
-            principal,
             before,
             lost: phase1_lost,
             doubtful: phase1_doubtful,
@@ -5573,13 +5749,29 @@ impl HostedState {
         });
         let mut outcome = match ready {
             Ok(_lock) => {
+                let token_withheld = caller.session.as_deref().and_then(|sid| {
+                    if self.sessions.get(sid).is_none() {
+                        return Some(
+                            "caller session is no longer present; open a new session and call service.token",
+                        );
+                    }
+                    match self.sessions.alive(sid, now_ms()) {
+                        Ok(()) => None,
+                        Err(e) if e.code == "SESSION_EXPIRED" => Some(
+                            "caller session expired before restart finished; open a new session and call service.token",
+                        ),
+                        Err(_) => Some(
+                            "caller session ended before restart finished; open a new session and call service.token",
+                        ),
+                    }
+                });
                 self.mark(request.as_ref());
                 let mut outcome = self.commit_service_restart(
                     &request_id,
                     posture,
                     &surface,
                     &op_id,
-                    &principal,
+                    &caller.principal,
                     &name,
                     started_by,
                     old_pid,
@@ -5589,12 +5781,14 @@ impl HostedState {
                     generation,
                     restarts,
                     new_token,
+                    token_withheld,
                     outcome,
                 );
                 if request.is_some()
                     && self.log_ends() != ends
                     && let DispatchOutcome::Reply(reply) = &mut outcome
-                    && let Err(e) = self.keep_receipt(&op_id, &principal, "service.restart", reply)
+                    && let Err(e) =
+                        self.keep_receipt(&op_id, &caller.principal, "service.restart", reply)
                 {
                     let again = match self.operation(&op_id) {
                         Some(_) => "refused as unresolved",
@@ -5607,7 +5801,13 @@ impl HostedState {
                 }
                 self.mark(None);
                 if let (Some(spent), DispatchOutcome::Reply(reply)) = (&spent, &mut outcome) {
-                    self.settle_approval(&op_id, &principal, Method::ServiceRestart, spent, reply);
+                    self.settle_approval(
+                        &op_id,
+                        &caller.principal,
+                        Method::ServiceRestart,
+                        spent,
+                        reply,
+                    );
                 }
                 outcome
             }
@@ -5633,7 +5833,7 @@ impl HostedState {
                 if let Some(spent) = &spent {
                     self.settle_approval(
                         &op_id,
-                        &principal,
+                        &caller.principal,
                         Method::ServiceRestart,
                         spent,
                         &mut reply,
@@ -5911,6 +6111,8 @@ impl HostedState {
                     let why = format!("fork branch `{name}` does not exist");
                     return Err(refused("BRANCH_NOT_FOUND", why));
                 };
+                // Intentionally left raw here (`#59599`): `effect.details.fork_seq` in
+                // `approval.challenge` and `approval.status` is tracked on its own bead.
                 let details = vec![
                     ("agent", JsonValue::str_val(&branch.agent)),
                     ("fork_seq", JsonValue::from(branch.fork_seq)),
@@ -10883,6 +11085,26 @@ impl HostedState {
         ))
     }
 
+    #[cfg(test)]
+    pub(crate) fn witness_len_for_test(&self) -> usize {
+        self.witness.records().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dispatch_method_for_test(
+        &mut self,
+        caller: &Caller,
+        op_id: &str,
+        method: &str,
+        args: &JsonValue,
+    ) -> JsonValue {
+        let sent = as_sent(method, args.clone());
+        match self.dispatch_method("fos", "test-req", caller, true, op_id, method, &sent) {
+            DispatchOutcome::Reply(reply) => Way::Back.reply(reply, Method::named(method)),
+            _ => panic!("dispatch_method_for_test got non-reply for `{method}`"),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_exposure_grant(
         &mut self,
@@ -11700,6 +11922,7 @@ pub struct HostedServer {
 
 impl HostedServer {
     pub fn start(jail: ProfileJail) -> Result<Self, PlaneError> {
+        check_profile_socket_paths(jail.root())?;
         let (serving, stores) = Self::claim(&jail)?;
         Self::start_internal(jail, None, None, serving, stores)
     }
@@ -11708,6 +11931,7 @@ impl HostedServer {
         jail: ProfileJail,
         workspace_root: PathBuf,
     ) -> Result<Self, PlaneError> {
+        check_profile_socket_paths(jail.root())?;
         let (serving, stores) = Self::claim(&jail)?;
         Self::start_internal(jail, Some(workspace_root), None, serving, stores)
     }
@@ -11719,6 +11943,7 @@ impl HostedServer {
         workspace_root: &Path,
         passphrase: Option<&str>,
     ) -> Result<Self, WorkflowError> {
+        check_profile_socket_paths(profile_root).map_err(WorkflowError::from_plane)?;
         WorkspaceJail::open(workspace_root)?;
         let jail = ProfileJail::open(profile_root).map_err(WorkflowError::from_plane)?;
         let (serving, stores) = Self::claim(&jail).map_err(WorkflowError::from_plane)?;
@@ -11763,6 +11988,7 @@ impl HostedServer {
         let _alone = Self::claim(&jail).map_err(WorkflowError::from_plane)?;
         let mut state =
             HostedState::open_internal(jail, None, None).map_err(WorkflowError::from_plane)?;
+        crate::mail::settle_leftovers(&state.jail, &state.atlas.mail);
         let vault = &mut state.vault;
         vault.reseal("operator", old, new).map_err(refusal)?;
         Ok(vault.unfinished().map(str::to_owned))
@@ -11779,6 +12005,7 @@ impl HostedServer {
         sock_name: &str,
     ) -> Result<(UnixListener, PathBuf), PlaneError> {
         let sock_path = jail.resolve_rel(sock_name)?;
+        check_unix_socket_path(&sock_path)?;
         match fs::symlink_metadata(&sock_path) {
             Ok(meta) if meta.file_type().is_socket() => {
                 durable::remove(&sock_path)?;
@@ -11811,6 +12038,7 @@ impl HostedServer {
                 .map_err(|e| PlaneError::Io(format!("create socket staging dir: {e}")))?,
         }
         let stage_sock = stage_dir.join(if sock_name == "broker.sock" { "b" } else { "s" });
+        check_unix_socket_path(&stage_sock)?;
         // A server that was killed here left it behind. Only one server at a
         // time gets this far, so it is not in use.
         durable::discard(&stage_sock);
@@ -11867,9 +12095,15 @@ impl HostedServer {
             ])
         })()
         .inspect_err(|_| unbind(&[&nerve_sock, &mcp_sock, &operator_sock]))?;
-        let opened = HostedState::open_internal(jail, workspace_root, passphrase);
+        let opened = HostedState::open_with_lock_wait(
+            jail,
+            workspace_root,
+            passphrase,
+            Some(SERVER_DEPOT_LOCK_WAIT),
+        );
         let mut state =
             opened.inspect_err(|_| unbind(&[&nerve_sock, &mcp_sock, &operator_sock]))?;
+        crate::mail::settle_leftovers(&state.jail, &state.atlas.mail);
         drop(stores);
         state.serving = Some(serving);
         let state = Arc::new(Mutex::new(state));
@@ -12010,15 +12244,8 @@ impl HostedServer {
         }
         self.torn_down = true;
         self.stop.store(true, Ordering::SeqCst);
-        // On Linux `shutdown(2)` on a duplicate of each listening socket wakes
-        // blocked `accept(2)` immediately even if the socket path was unlinked;
-        // on macOS `shutdown(2)` returns ENOTCONN and non-blocking loops check `stop`.
         for wake in &self.wakes {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort wake for blocking accept(2); macOS returns ENOTCONN harmlessly"
-            )]
-            let _ = wake.shutdown(Shutdown::Both);
+            wake_listener(wake);
         }
         let nerve = self.nerve_thread.take();
         let mcp = self.mcp_thread.take();
@@ -12158,7 +12385,7 @@ fn write_reply_bounded(
 }
 
 /// Peek non-blocking for an already-buffered JSON request line on `stream`.
-pub(super) fn peek_buffered_json(stream: &mut UnixStream) -> Option<JsonValue> {
+pub(crate) fn peek_buffered_json(stream: &mut UnixStream) -> Option<JsonValue> {
     if stream.set_nonblocking(true).is_err() {
         return None;
     }
@@ -12210,11 +12437,23 @@ fn reject_busy_nerve(mut stream: UnixStream, stop: &AtomicBool) {
     );
 }
 
-fn listener_wake(listener: &UnixListener) -> Result<UnixStream, PlaneError> {
+pub fn listener_wake(listener: &UnixListener) -> Result<UnixStream, PlaneError> {
     let dup = listener
         .try_clone()
         .map_err(|e| PlaneError::Io(format!("clone listener for shutdown wake: {e}")))?;
     Ok(UnixStream::from(OwnedFd::from(dup)))
+}
+
+/// Wake a listener thread blocked in `accept(2)` by shutting down its cloned
+/// descriptor. On Linux `shutdown(2)` wakes `accept(2)` even if the socket path
+/// was unlinked; on macOS `shutdown(2)` returns `ENOTCONN` harmlessly while
+/// non-blocking accept loops observe `stop`.
+pub fn wake_listener(wake: &UnixStream) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort wake for blocking accept(2); macOS returns ENOTCONN harmlessly"
+    )]
+    let _ = wake.shutdown(Shutdown::Both);
 }
 fn spawn_listener(
     listener: UnixListener,
@@ -12508,52 +12747,46 @@ fn end_child(child: &mut Child) -> Option<ExitStatus> {
     HostedState::kill_and_wait_bounded(child, HostedState::WORKER_REAP_LIMIT).ok()
 }
 
-/// Wake the listener of this socket, which then sees that it has to stop, and
-/// wait for its end.
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "the connection only wakes the listener, and one that panicked has ended as well"
-)]
-pub(crate) fn end_listener(socket: &Path, listener: Option<JoinHandle<()>>) {
-    let _ = UnixStream::connect(socket);
-    if let Some(listener) = listener {
-        let _ = listener.join();
-    }
-}
+/// Upper bound on waiting for Depot's directory lock while the server's turn is held.
+const SERVER_DEPOT_LOCK_WAIT: Duration = Duration::from_millis(250);
 
-fn roundtrip_unix(sock_path: &Path, payload: &JsonValue) -> Result<JsonValue, PlaneError> {
+const ROUNDTRIP_SLICE: Duration = Duration::from_millis(200);
+
+fn roundtrip_unix_with_timeout(
+    sock_path: &Path,
+    payload: &JsonValue,
+    timeout: Duration,
+) -> Result<JsonValue, PlaneError> {
+    check_unix_socket_path(sock_path)?;
     let mut stream = UnixStream::connect(sock_path)
         .map_err(|e| PlaneError::TransportInterrupted(format!("connect failed: {e}")))?;
+    let slice = timeout.clamp(Duration::from_millis(1), ROUNDTRIP_SLICE);
     stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(30))))
+        .set_read_timeout(Some(slice))
+        .and_then(|()| stream.set_write_timeout(Some(slice)))
         .map_err(|e| PlaneError::TransportInterrupted(format!("time limits: {e}")))?;
     let mut wire = payload.to_canonical_string();
     wire.push('\n');
-    stream
-        .write_all(wire.as_bytes())
-        .map_err(|e| PlaneError::TransportInterrupted(format!("write failed: {e}")))?;
-    stream
-        .flush()
-        .map_err(|e| PlaneError::TransportInterrupted(format!("flush failed: {e}")))?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let n = reader
-        .by_ref()
-        .take((MAX_REPLY_FRAME_BYTES + 1) as u64)
-        .read_line(&mut line)
-        .map_err(|e| PlaneError::TransportInterrupted(format!("read failed: {e}")))?;
-    if n > MAX_REPLY_FRAME_BYTES {
-        return Err(PlaneError::TransportInterrupted(
-            "Unix socket reply exceeded MAX_REPLY_FRAME_BYTES".into(),
-        ));
-    }
-    if n == 0 || !line.ends_with('\n') {
-        return Err(PlaneError::TransportInterrupted(
-            "peer closed Unix socket before sending complete reply".into(),
-        ));
-    }
+    let deadline = Instant::now() + timeout;
+    let write_err =
+        crate::confinement::write_bounded_all(&mut stream, wire.as_bytes(), timeout, None).err();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let raw = match crate::confinement::read_bounded_line_limited(
+        &mut stream,
+        MAX_REPLY_FRAME_BYTES,
+        remaining,
+        None,
+    ) {
+        Ok(raw) => raw,
+        Err((_, read_err)) => return Err(write_err.unwrap_or(read_err)),
+    };
+    let line = std::str::from_utf8(&raw)
+        .map_err(|e| PlaneError::TransportInterrupted(format!("bad utf-8: {e}")))?;
     parse_json(line.trim()).map_err(|e| PlaneError::TransportInterrupted(format!("bad json: {e}")))
+}
+
+fn roundtrip_unix(sock_path: &Path, payload: &JsonValue) -> Result<JsonValue, PlaneError> {
+    roundtrip_unix_with_timeout(sock_path, payload, Duration::from_secs(30))
 }
 
 /// The arguments of a call with their wide integers in the form for a request.
@@ -12857,12 +13090,7 @@ mod one_writer_tests {
     /// in memory alone unless another process wrote (`fos-zckc7.10`).
     #[test]
     fn refresh_reloads_only_what_others_changed() {
-        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "one-writer-{}-{}",
-            std::process::id(),
-            unique.as_nanos()
-        ));
+        let root = crate::witness::short_test_dir("one-writer");
         fs::create_dir(&root).unwrap();
         let jail = ProfileJail::open(&root).unwrap();
         let mut state = HostedState::open(jail.clone()).unwrap();
@@ -14612,7 +14840,7 @@ mod approval_tests {
         value.unwrap_or_else(|| panic!("{key}: {of:?}")).to_owned()
     }
 
-    fn data(reply: &JsonValue) -> JsonValue {
+    pub(super) fn data(reply: &JsonValue) -> JsonValue {
         assert_eq!(code(reply), "ok", "{reply:?}");
         reply.get("data").unwrap().clone()
     }
@@ -17335,14 +17563,7 @@ mod recorded_tests {
         lock_file.try_lock().unwrap();
 
         // Open a SECOND profile on the SAME workspace while the lock is held.
-        let profile2 = std::env::temp_dir().join(format!(
-            "fos-zone-lock-p2-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let profile2 = crate::witness::short_test_dir("zlock-p2");
         fs::create_dir_all(&profile2).unwrap();
         let jail2 = ProfileJail::open(&profile2).unwrap();
         let _state2 = HostedState::open_with_workspace(jail2, plane1.ws.clone())
@@ -18502,7 +18723,7 @@ mod recorded_tests {
             }
         }
         assert!(previewed.contains(&"workspace.edit"));
-        assert_eq!((previewed.len(), refused_count), (24, 67), "{previewed:?}");
+        assert_eq!((previewed.len(), refused_count), (24, 72), "{previewed:?}");
 
         // Non-boolean `dry_run` fails closed with INVALID_ARGUMENT (exit 2, wrote: none).
         let bad_type = plane.call(
@@ -18763,6 +18984,24 @@ mod recorded_tests {
                 ("op", words(&key))
             }
             Method::IdentityRevoke => ("op", words(&[("key_id", "k")])),
+            Method::MailReply => {
+                let seed = [
+                    ("recipient", "ann"),
+                    ("idempotency_key", "seed-for-reply"),
+                    ("subject", "hello"),
+                    ("body", "hi"),
+                ];
+                let sent = data(&plane.call("bob", "mail.send", words(&seed)));
+                let mid = sent
+                    .get("message_id")
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+                    .to_owned();
+                (
+                    "ann",
+                    vec![("message_id", text(&mid)), ("body", text("reply-body"))],
+                )
+            }
             Method::MailSend => {
                 let mail = [
                     ("recipient", "bob"),
@@ -18813,7 +19052,7 @@ mod recorded_tests {
 
     /// Each method with an effect of class R2 or R3, and the record that the log has
     /// before the effect: its kind, and what it is about.
-    const FIRST: [(&str, &str); 24] = [
+    const FIRST: [(&str, &str); 25] = [
         ("approval.vote", "OpCommit approval.vote"),
         ("config.commit", "OpCommit config.commit"),
         ("config.rollback", "OpCommit config.rollback"),
@@ -18830,6 +19069,7 @@ mod recorded_tests {
             "OpCommit identity.enroll_first_authority",
         ),
         ("identity.revoke", "OpCommit identity.revoke_key"),
+        ("mail.reply", "OpIntent mail.reply"),
         ("mail.send", "OpIntent mail.send"),
         ("secret.add", "OpCommit secret.add"),
         ("secret.issue-ref", "OpCommit secret.issue_ref"),
@@ -19250,8 +19490,9 @@ mod recorded_tests {
             assert_eq!(ask(&mut plane, &second, id), nothing, "{id}");
         }
 
-        // The next message is in doubt: the disk refuses its record and the cut.
-        fail(&[Sync, Cut]);
+        // The next message is in doubt: the disk refuses its OpIntent record (after
+        // body-file sync #0) and the rollback cut.
+        fail_after(1, &[Sync, Cut]);
         let reply = plane.call_as(&Caller::local("eve"), "mail.send", &mail("k"));
         assert!(all_failed(), "{reply:?}");
         assert_eq!(code(&reply), "OUTCOME_UNKNOWN", "{reply:?}");
@@ -19314,7 +19555,8 @@ mod recorded_tests {
         let mut with_mail = Plane::new("audit-mail-with");
         let s1_with = setup_shared(&mut with_mail);
         data(&with_mail.call_as(&s1_with, "mail.send", &mail("bob", "k1")));
-        fail_after(1, &[Write]);
+        // Write #0 is the staged body file, Write #1 is OpIntent, Write #2 fails MailIntent.
+        fail_after(2, &[Write]);
         let interrupted = with_mail.call_as(&s1_with, "mail.send", &mail("dave", "k2"));
         fail(&[]);
         assert_ne!(
@@ -20554,7 +20796,8 @@ mod recorded_tests {
             let wanted = if wanted_offset == 0 {
                 999_999
             } else {
-                // Account for the 2 approval records (challenge + vote) + spend record = +3.
+                // The approval adds at most 3 records to bob's view (challenge, vote, spend).
+                // This is past his head in any case, and the hidden letter keeps it below the raw head.
                 scoped_head + 3 + wanted_offset
             };
             let ch = dispatch_exact(
@@ -21124,14 +21367,7 @@ mod recorded_tests {
         plane.remove();
 
         // 3. `HostedServer::shutdown` must return Err instead of silently dropping a crash flush failure.
-        let root = std::env::temp_dir().join(format!(
-            "fos-shutdown-crash-flush-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = crate::witness::short_test_dir("sd-cflush");
         let jail = ProfileJail::open(&root).expect("jail");
         let server = HostedServer::start(jail).expect("start server");
         let (child3, pid3) = spawn_exited(5);
@@ -21166,14 +21402,7 @@ mod recorded_tests {
 
         // 4. `HostedServer::shutdown` must still unlink remaining sockets and release
         //    `server.lock` when unlinking an earlier socket fails.
-        let root2 = std::env::temp_dir().join(format!(
-            "fos-shutdown-unlink-err-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root2 = crate::witness::short_test_dir("sd-unlink");
         let jail2 = ProfileJail::open(&root2).expect("jail2");
         let server2 = HostedServer::start(jail2.clone()).expect("start server2");
         let nerve_sock2 = server2.nerve_socket().to_path_buf();
@@ -21909,7 +22138,7 @@ while True:
             words(&[("path", "x")]),
             "ok",
         );
-        run(
+        let sent_mail = run(
             &mut plane,
             "ann",
             "mail.send",
@@ -21919,6 +22148,35 @@ while True:
                 ("subject", "s"),
                 ("body", "b"),
             ]),
+            "ok",
+        );
+        let mail_id = sent_mail
+            .get("data")
+            .and_then(|d| d.get("message_id"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+        run(&mut plane, "bob", "mail.inbox", vec![], "ok");
+        run(&mut plane, "bob", "mail.events", vec![], "ok");
+        run(
+            &mut plane,
+            "bob",
+            "mail.mark_read",
+            words(&[("message_id", &mail_id)]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "bob",
+            "mail.reply",
+            words(&[("message_id", &mail_id), ("body", "r")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "bob",
+            "mail.ack",
+            words(&[("message_id", &mail_id)]),
             "ok",
         );
         run(
@@ -22814,14 +23072,7 @@ mod supervised_exit_tests {
 
     #[test]
     fn observe_real_worker_terminations() {
-        let root = std::env::temp_dir().join(format!(
-            "worker-exit-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = crate::witness::short_test_dir("wkr-exit");
         fs::create_dir(&root).unwrap();
         let mut state = HostedState::open(ProfileJail::open(&root).unwrap()).unwrap();
         for (index, (field, expected, absent)) in [
@@ -23006,14 +23257,7 @@ mod supervised_exit_tests {
 
     #[test]
     fn legacy_main_partition_replaced_by_crash_seal_core_warns_caller() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "fos-bus-legacy-seal-{}-{nanos}",
-            std::process::id()
-        ));
+        let root = crate::witness::short_test_dir("leg-seal");
         if root.exists() {
             fs::remove_dir_all(&root).unwrap();
         }
@@ -24028,6 +24272,13 @@ mod supervised_exit_tests {
             _ => panic!("no reply"),
         };
         assert_eq!(super::lease_tests::code(&r_send), "ok", "{r_send:?}");
+        let sent_msg_id = r_send
+            .get("data")
+            .unwrap()
+            .get("message_id")
+            .and_then(JsonValue::as_str)
+            .expect("mail.send message_id")
+            .to_string();
 
         // 2. Repeated live mail.send under another op_id (SessionEvent replay receipt).
         let r_replay = match plane.state.dispatch_method(
@@ -24065,7 +24316,7 @@ mod supervised_exit_tests {
         };
         assert_eq!(
             super::lease_tests::code(&r_conflict),
-            "IDEM_CONFLICT",
+            "IDEMPOTENCY_CONFLICT",
             "{r_conflict:?}"
         );
 
@@ -24090,6 +24341,62 @@ mod supervised_exit_tests {
             matches!(drop_outcome, DispatchOutcome::DropConnection),
             "expected DropConnection"
         );
+
+        // 4b. Live mail.mark_read (PrincipalOnly), committed & unresolved mail.reply (MailOp),
+        //     and live mail.ack (PrincipalOnly) executed by bob's first session.
+        let r_mark_read = plane.call_as_op(
+            &bob,
+            "op-p-mark-read",
+            "mail.mark_read",
+            &JsonValue::obj(vec![("message_id", JsonValue::str_val(&sent_msg_id))]),
+        );
+        assert_eq!(
+            super::lease_tests::code(&r_mark_read),
+            "ok",
+            "{r_mark_read:?}"
+        );
+
+        let reply_args = JsonValue::obj(vec![
+            ("message_id", JsonValue::str_val(&sent_msg_id)),
+            ("idempotency_key", JsonValue::str_val("k-parity-reply-1")),
+            ("body", JsonValue::str_val("parity-reply-body")),
+        ]);
+        let r_reply = plane.call_as_op(&bob, "op-p-reply", "mail.reply", &reply_args);
+        assert_eq!(super::lease_tests::code(&r_reply), "ok", "{r_reply:?}");
+
+        plane.state.faults_mut().interrupt_after_intent_op = Some("op-p-reply-unres".into());
+        let reply_unres_args = as_sent(
+            "mail.reply",
+            JsonValue::obj(vec![
+                ("message_id", JsonValue::str_val(&sent_msg_id)),
+                (
+                    "idempotency_key",
+                    JsonValue::str_val("k-parity-reply-unres"),
+                ),
+                ("body", JsonValue::str_val("parity-reply-unres")),
+            ]),
+        );
+        let drop_reply = plane.state.dispatch_method(
+            "fos",
+            "r-reply-unres",
+            &bob,
+            true,
+            "op-p-reply-unres",
+            "mail.reply",
+            &reply_unres_args,
+        );
+        assert!(
+            matches!(drop_reply, DispatchOutcome::DropConnection),
+            "expected DropConnection on unresolved mail.reply"
+        );
+
+        let r_ack = plane.call_as_op(
+            &bob,
+            "op-p-ack",
+            "mail.ack",
+            &JsonValue::obj(vec![("message_id", JsonValue::str_val(&sent_msg_id))]),
+        );
+        assert_eq!(super::lease_tests::code(&r_ack), "ok", "{r_ack:?}");
 
         // 5. Imported archive mail + imported archive mail with blind copy (`bcc`).
         for (id, subj, with_bcc) in [
@@ -24203,10 +24510,15 @@ mod supervised_exit_tests {
         };
         assert_eq!(super::lease_tests::code(&r_swarm), "ok", "{r_swarm:?}");
 
-        // End s1 and register a second session s2 of the same principal `alice`.
+        // End s1 and register a second session s2 of the same principal `alice`, and
+        // end bob's first session and register `bob_s2` so MailOp (session-scoped) vs
+        // PrincipalOnly (principal-scoped) are both exercised across sibling sessions.
         let r_end = plane.call_as(&s1, "session.end", &JsonValue::obj(vec![]));
         assert_eq!(super::lease_tests::code(&r_end), "ok", "{r_end:?}");
         let s2 = super::approval_tests::introduce(&mut plane, "alice", "d-s2");
+        let r_end_bob = plane.call_as(&bob, "session.end", &JsonValue::obj(vec![]));
+        assert_eq!(super::lease_tests::code(&r_end_bob), "ok", "{r_end_bob:?}");
+        let bob_s2 = super::approval_tests::introduce(&mut plane, "bob", "d-bob-2");
 
         let oper = Caller {
             principal: "op".into(),
@@ -24236,6 +24548,26 @@ mod supervised_exit_tests {
                 .iter()
                 .any(|r| r.kind == WitnessKind::SessionEvent && r.op_id == "op-p-replay")
         );
+        assert!(
+            records
+                .iter()
+                .any(|r| r.kind == WitnessKind::OpCommit && r.op_id == "op-p-reply")
+        );
+        assert!(
+            records
+                .iter()
+                .any(|r| r.kind == WitnessKind::OpIntent && r.op_id == "op-p-reply-unres")
+        );
+        assert!(
+            records
+                .iter()
+                .any(|r| r.kind == WitnessKind::OpCommit && r.op_id == "op-p-ack")
+        );
+        assert!(
+            records
+                .iter()
+                .any(|r| r.kind == WitnessKind::OpCommit && r.op_id == "op-p-mark-read")
+        );
         assert!(records.iter().any(|r| {
             r.kind == WitnessKind::MailDeliver
                 && r.payload.get("message_id").and_then(JsonValue::as_str)
@@ -24249,13 +24581,22 @@ mod supervised_exit_tests {
             r.payload.get("method").and_then(JsonValue::as_str) == Some("workspace.swarm.run")
         }));
 
-        for (label, caller, sees_live_mail, sees_imported, sees_alice_swarm) in [
-            ("alice-s1", &s1, true, false, true),
-            ("alice-s2", &s2, false, false, true),
-            ("bob", &bob, false, false, false),
-            ("carol", &carol, false, false, false),
-            ("operator", &oper, true, true, true),
-            ("local", &local, true, true, true),
+        for (
+            label,
+            caller,
+            sees_alice_mail,
+            sees_bob_reply,
+            sees_bob_ack_read,
+            sees_imported,
+            sees_alice_swarm,
+        ) in [
+            ("alice-s1", &s1, true, false, false, false, true),
+            ("alice-s2", &s2, false, false, false, false, true),
+            ("bob-s1", &bob, false, true, true, false, false),
+            ("bob-s2", &bob_s2, false, false, true, false, false),
+            ("carol", &carol, false, false, false, false, false),
+            ("operator", &oper, true, true, true, true, true),
+            ("local", &local, true, true, true, true, true),
         ] {
             let seq_map = plane.state.atlas.visible_seq_map(caller);
             for rec in records {
@@ -24266,29 +24607,41 @@ mod supervised_exit_tests {
                     "{label}: can_read_record ({by_record}) != seq_map.position({}).is_some() ({by_seq}) on {:?} op={}",
                     rec.seq, rec.kind, rec.op_id
                 );
+                let method = rec.payload.get("method").and_then(JsonValue::as_str);
                 if rec.principal == "system/archive-importer" {
                     assert_eq!(
                         by_record, sees_imported,
                         "{label}: wrong visibility for archive-importer record {:?}",
                         rec.op_id
                     );
-                } else if rec.payload.get("method").and_then(JsonValue::as_str)
-                    == Some("workspace.swarm.run")
-                {
+                } else if method == Some("workspace.swarm.run") {
                     assert_eq!(
                         by_record, sees_alice_swarm,
                         "{label}: wrong visibility for workspace.swarm.run record {:?}",
                         rec.op_id
                     );
+                } else if matches!(method, Some("mail.ack" | "mail.mark_read")) {
+                    assert_eq!(
+                        by_record,
+                        sees_bob_ack_read,
+                        "{label}: wrong visibility for {} record {:?}",
+                        method.unwrap_or(""),
+                        rec.op_id
+                    );
+                } else if matches!(rec.op_id.as_str(), "op-p-reply" | "op-p-reply-unres") {
+                    assert_eq!(
+                        by_record, sees_bob_reply,
+                        "{label}: wrong visibility for bob mail.reply record {:?} op={}",
+                        rec.kind, rec.op_id
+                    );
                 } else if matches!(
                     rec.kind,
                     WitnessKind::MailIntent | WitnessKind::MailDeliver | WitnessKind::MailAck
-                ) || rec.payload.get("method").and_then(JsonValue::as_str)
-                    == Some("mail.send")
+                ) || method == Some("mail.send")
                 {
                     assert_eq!(
-                        by_record, sees_live_mail,
-                        "{label}: wrong visibility for live mail record {:?} op={}",
+                        by_record, sees_alice_mail,
+                        "{label}: wrong visibility for alice mail.send record {:?} op={}",
                         rec.kind, rec.op_id
                     );
                 }
@@ -24312,6 +24665,491 @@ mod supervised_exit_tests {
             }
         }
         plane.remove();
+    }
+
+    /// Step 9-up7 audit (#59562 Points 2 & 3):
+    /// - Imported archive mail (`system/archive-importer`, `imp_mail_*`) stays out of live
+    ///   `mail.inbox`/`mail.events` and scoped `workspace.atlas`/`atlas.query`, while staying
+    ///   visible to operators in `workspace.atlas` and `atlas.query`.
+    /// - Scoped callers see zero raw Witness sequence numbers or `w1_` anchors across
+    ///   `mail.{inbox,events,mark_read,reply,ack}` (including `UNRESOLVED_OP_REQUIRES_RECONCILE`
+    ///   `error.evidence.intent_seq`), `op.reconcile`, and `approval.{challenge,vote,status,list}`
+    ///   (including `APPROVAL_ALREADY_CONSUMED` `error.evidence.spent.witness_seq`).
+    #[test]
+    fn step9_mail_and_vote_scoping_no_raw_seq_and_importer_split() {
+        let unknown_anchor = EpistemicValue::Unknown {
+            reason: "scoped view".into(),
+        }
+        .to_json();
+        let u64_at = |v: &JsonValue, path: &[&str]| -> u64 {
+            let mut cur = v;
+            for key in path {
+                cur = cur
+                    .get(key)
+                    .unwrap_or_else(|| panic!("missing `{key}` along {path:?} in {v:?}"));
+            }
+            cur.as_u64()
+                .unwrap_or_else(|| panic!("non-u64 at {path:?} in {v:?}"))
+        };
+        let str_at = |v: &JsonValue, path: &[&str]| -> String {
+            let mut cur = v;
+            for key in path {
+                cur = cur
+                    .get(key)
+                    .unwrap_or_else(|| panic!("missing `{key}` along {path:?} in {v:?}"));
+            }
+            cur.as_str()
+                .unwrap_or_else(|| panic!("non-str at {path:?} in {v:?}"))
+                .to_owned()
+        };
+
+        let run_world = |label: &str, with_hidden: bool| -> Vec<(&'static str, u64)> {
+            let mut plane = super::lease_tests::Plane::new(label);
+            let alice = super::approval_tests::introduce(&mut plane, "alice", "d-alice");
+            let bob = super::approval_tests::introduce(&mut plane, "bob", "d-bob");
+            let carol = super::approval_tests::introduce(&mut plane, "carol", "d-carol");
+            let oper = Caller::local("op");
+
+            if with_hidden {
+                for idx in 1..=2 {
+                    let r = plane.call_as_op(
+                        &alice,
+                        &format!("op-hidden-{idx}"),
+                        "mail.send",
+                        &JsonValue::obj(vec![
+                            ("recipient", JsonValue::str_val("carol")),
+                            (
+                                "idempotency_key",
+                                JsonValue::str_val(format!("k-hid-{idx}")),
+                            ),
+                            ("subject", JsonValue::str_val("hidden-subj")),
+                            ("body", JsonValue::str_val("hidden-body")),
+                        ]),
+                    );
+                    assert_eq!(super::lease_tests::code(&r), "ok", "{r:?}");
+                }
+                let imp_id = "imp_mail_0123456789abcdef";
+                plane
+                    .state
+                    .record_and_apply(
+                        &format!("op-{imp_id}"),
+                        "system/archive-importer",
+                        WitnessKind::MailDeliver,
+                        JsonValue::obj(vec![
+                            ("message_id", JsonValue::str_val(imp_id)),
+                            ("recipient", JsonValue::str_val("bob")),
+                            ("idempotency_key", JsonValue::str_val(imp_id)),
+                            ("subject", JsonValue::str_val("archived-for-bob")),
+                            (
+                                "body_digest",
+                                JsonValue::str_val(
+                                    "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                ),
+                            ),
+                        ]),
+                    )
+                    .expect("append imported mail");
+            }
+
+            // Live letter from alice to bob.
+            let sent = plane.call_as_op(
+                &alice,
+                "op-live-send",
+                "mail.send",
+                &JsonValue::obj(vec![
+                    ("recipient", JsonValue::str_val("bob")),
+                    ("idempotency_key", JsonValue::str_val("k-live-1")),
+                    ("subject", JsonValue::str_val("live-subj")),
+                    ("body", JsonValue::str_val("live-body")),
+                ]),
+            );
+            assert_eq!(super::lease_tests::code(&sent), "ok", "{sent:?}");
+            let msg_id = str_at(&sent, &["data", "message_id"]);
+
+            // Point 2: imported mail stays out of bob's live inbox/events and scoped atlas,
+            // while staying visible to the operator in workspace.atlas and atlas.query.
+            let inbox = plane.call_as_op(&bob, "op-bob-in", "mail.inbox", &JsonValue::obj(vec![]));
+            assert_eq!(super::lease_tests::code(&inbox), "ok", "{inbox:?}");
+            assert_eq!(u64_at(&inbox, &["data", "count"]), 1);
+            assert_eq!(u64_at(&inbox, &["data", "latest_cursor"]), 1);
+            assert_eq!(u64_at(&inbox, &["data", "acked_cursor"]), 0);
+            assert!(!inbox.to_canonical_string().contains("imp_mail_"));
+            assert!(
+                str_at(&inbox, &["meta", "anchor"]).starts_with("m1_1_0_"),
+                "{inbox:?}"
+            );
+
+            let events =
+                plane.call_as_op(&bob, "op-bob-ev", "mail.events", &JsonValue::obj(vec![]));
+            assert_eq!(super::lease_tests::code(&events), "ok", "{events:?}");
+            assert_eq!(u64_at(&events, &["data", "count"]), 1);
+            assert_eq!(u64_at(&events, &["data", "latest_cursor"]), 1);
+            assert!(!events.to_canonical_string().contains("imp_mail_"));
+            assert!(
+                str_at(&events, &["meta", "anchor"]).starts_with("m1_1_0_"),
+                "{events:?}"
+            );
+
+            let bob_ws_atlas = plane.call_as_op(
+                &bob,
+                "op-bob-ws-atlas",
+                "workspace.atlas",
+                &JsonValue::obj(vec![]),
+            );
+            assert_eq!(
+                super::lease_tests::code(&bob_ws_atlas),
+                "ok",
+                "{bob_ws_atlas:?}"
+            );
+            assert_eq!(
+                bob_ws_atlas.get("meta").and_then(|m| m.get("anchor")),
+                Some(&unknown_anchor)
+            );
+            assert!(!bob_ws_atlas.to_canonical_string().contains("imp_mail_"));
+
+            let op_ws_atlas = plane.call_as_op(
+                &oper,
+                "op-op-ws-atlas",
+                "workspace.atlas",
+                &JsonValue::obj(vec![]),
+            );
+            assert_eq!(
+                super::lease_tests::code(&op_ws_atlas),
+                "ok",
+                "{op_ws_atlas:?}"
+            );
+            assert_eq!(
+                op_ws_atlas
+                    .to_canonical_string()
+                    .contains("imp_mail_0123456789abcdef"),
+                with_hidden
+            );
+
+            // Point 3a: mail.mark_read, mail.reply (committed + unresolved retry), mail.ack,
+            // and op.reconcile over mail.ack.
+            let mr = plane.call_as_op(
+                &bob,
+                "op-bob-mr",
+                "mail.mark_read",
+                &JsonValue::obj(vec![("message_id", JsonValue::str_val(&msg_id))]),
+            );
+            assert_eq!(super::lease_tests::code(&mr), "ok", "{mr:?}");
+            assert_eq!(u64_at(&mr, &["data", "event_seq"]), 1);
+            assert!(str_at(&mr, &["meta", "anchor"]).starts_with("m1_1_0_"));
+
+            let rep = plane.call_as_op(
+                &bob,
+                "op-bob-rep",
+                "mail.reply",
+                &JsonValue::obj(vec![
+                    ("message_id", JsonValue::str_val(&msg_id)),
+                    ("idempotency_key", JsonValue::str_val("k-rep-ok")),
+                    ("body", JsonValue::str_val("ack-reply")),
+                ]),
+            );
+            assert_eq!(super::lease_tests::code(&rep), "ok", "{rep:?}");
+            assert!(str_at(&rep, &["meta", "anchor"]).starts_with("m1_1_0_"));
+
+            // Interrupted mail.reply -> retry hits UNRESOLVED_OP_REQUIRES_RECONCILE.
+            plane.state.faults_mut().interrupt_after_intent_op = Some("op-bob-rep-unres".into());
+            let unres_args = as_sent(
+                "mail.reply",
+                JsonValue::obj(vec![
+                    ("message_id", JsonValue::str_val(&msg_id)),
+                    ("idempotency_key", JsonValue::str_val("k-rep-unres")),
+                    ("body", JsonValue::str_val("pending-reply")),
+                ]),
+            );
+            let dropped = plane.state.dispatch_method(
+                "fos",
+                "r-rep-unres",
+                &bob,
+                true,
+                "op-bob-rep-unres",
+                "mail.reply",
+                &unres_args,
+            );
+            assert!(matches!(dropped, DispatchOutcome::DropConnection));
+            let rep_retry = plane.call_as_op(
+                &bob,
+                "op-bob-rep-retry",
+                "mail.reply",
+                &JsonValue::obj(vec![
+                    ("message_id", JsonValue::str_val(&msg_id)),
+                    ("idempotency_key", JsonValue::str_val("k-rep-unres")),
+                    ("body", JsonValue::str_val("pending-reply")),
+                ]),
+            );
+            assert_eq!(
+                super::lease_tests::code(&rep_retry),
+                "UNRESOLVED_OP_REQUIRES_RECONCILE",
+                "{rep_retry:?}"
+            );
+            assert!(str_at(&rep_retry, &["meta", "anchor"]).starts_with("m1_1_0_"));
+            let rep_unres_seq = u64_at(&rep_retry, &["error", "evidence", "intent_seq"]);
+            let raw_rep_unres_seq = plane
+                .state
+                .atlas
+                .operations
+                .get("op-bob-rep-unres")
+                .expect("unresolved mail.reply op")
+                .intent_seq;
+            if with_hidden {
+                assert!(
+                    rep_unres_seq < raw_rep_unres_seq,
+                    "mail.reply UNRESOLVED_OP_REQUIRES_RECONCILE leaked raw intent_seq {raw_rep_unres_seq} as {rep_unres_seq}"
+                );
+            }
+
+            let ack = plane.call_as_op(
+                &bob,
+                "op-bob-ack",
+                "mail.ack",
+                &JsonValue::obj(vec![
+                    ("message_id", JsonValue::str_val(&msg_id)),
+                    ("idempotency_key", JsonValue::str_val("k-ack-1")),
+                ]),
+            );
+            assert_eq!(super::lease_tests::code(&ack), "ok", "{ack:?}");
+            assert_eq!(u64_at(&ack, &["data", "event_seq"]), 1);
+            assert_eq!(u64_at(&ack, &["data", "acked_cursor"]), 1);
+            assert!(str_at(&ack, &["meta", "anchor"]).starts_with("m1_1_1_"));
+
+            let rec_ack = plane.call_as_op(
+                &bob,
+                "op-bob-rec-ack",
+                "op.reconcile",
+                &JsonValue::obj(vec![("op_id", JsonValue::str_val("op-bob-ack"))]),
+            );
+            assert_eq!(super::lease_tests::code(&rec_ack), "ok", "{rec_ack:?}");
+            assert_eq!(
+                rec_ack.get("meta").and_then(|m| m.get("anchor")),
+                Some(&unknown_anchor)
+            );
+            let rec_ack_seq = u64_at(&rec_ack, &["data", "commit_seq"]);
+            let raw_ack_seq = plane
+                .state
+                .atlas
+                .operations
+                .get("op-bob-ack")
+                .expect("mail.ack op")
+                .commit_seq
+                .expect("mail.ack commit_seq");
+            if with_hidden {
+                assert!(rec_ack_seq < raw_ack_seq);
+            }
+
+            // Point 3b: approval.challenge, approval.vote (operator + scoped direct +
+            // scoped op.reconcile), approval.status, approval.list, and APPROVAL_ALREADY_CONSUMED.
+            let epoch_args = as_sent(
+                "workspace.epoch.advance",
+                JsonValue::obj(vec![("epoch", JsonValue::Int(2))]),
+            )
+            .to_canonical_string();
+            let ch1 = plane.call_as_op(
+                &bob,
+                "op-ch-1",
+                "approval.challenge",
+                &JsonValue::obj(vec![
+                    ("operation_id", JsonValue::str_val("appr-step9-op")),
+                    (
+                        "effect_method",
+                        JsonValue::str_val("workspace.epoch.advance"),
+                    ),
+                    ("effect_args", JsonValue::str_val(&epoch_args)),
+                    ("compensation_summary", JsonValue::str_val("revert epoch")),
+                    ("presence_nonce", JsonValue::str_val("nonce-op-1")),
+                ]),
+            );
+            assert_eq!(super::lease_tests::code(&ch1), "ok", "{ch1:?}");
+            assert_eq!(
+                ch1.get("meta").and_then(|m| m.get("anchor")),
+                Some(&unknown_anchor)
+            );
+            let ch1_seq = u64_at(&ch1, &["data", "witness_seq"]);
+            let ch1_digest = str_at(&ch1, &["data", "canonical_digest"]);
+
+            // Operator votes on appr-step9-op -> operator gets raw seq + w1_ anchor.
+            let op_vote = plane.call_as_op(
+                &oper,
+                "op-vote-oper",
+                "approval.vote",
+                &JsonValue::obj(vec![
+                    ("operation_id", JsonValue::str_val("appr-step9-op")),
+                    ("signed_challenge_digest", JsonValue::str_val(&ch1_digest)),
+                    (
+                        "presented_compensation_summary",
+                        JsonValue::str_val("revert epoch"),
+                    ),
+                    ("presence_nonce", JsonValue::str_val("nonce-op-1")),
+                    ("approved", JsonValue::Bool(true)),
+                ]),
+            );
+            assert_eq!(super::lease_tests::code(&op_vote), "ok", "{op_vote:?}");
+            assert!(str_at(&op_vote, &["meta", "anchor"]).starts_with("w1_"));
+            let raw_op_vote_seq = u64_at(&op_vote, &["data", "witness_seq"]);
+
+            // A vote is an operator's record: a scoped caller gets the same answer for it as for
+            // an operation that nobody ever sent, while the operator sees its raw position.
+            let mut reconcile = |caller: &Caller, op_id: &str, asked: &str| {
+                plane.call_as_op(
+                    caller,
+                    op_id,
+                    "op.reconcile",
+                    &JsonValue::obj(vec![("op_id", JsonValue::str_val(asked))]),
+                )
+            };
+            let rec_vote = reconcile(&bob, "op-bob-rec-vote", "op-vote-oper");
+            let rec_none = reconcile(&bob, "op-bob-rec-none", "op-vote-none");
+            let by_oper = reconcile(&oper, "op-oper-rec-vote", "op-vote-oper");
+            assert_eq!(super::lease_tests::code(&rec_vote), "ok", "{rec_vote:?}");
+            assert_eq!(
+                str_at(&rec_vote, &["data", "status"]),
+                "NotFound",
+                "{rec_vote:?}"
+            );
+            assert_eq!(
+                rec_vote
+                    .to_canonical_string()
+                    .replace("op-vote-oper", "op-vote-none"),
+                rec_none.to_canonical_string(),
+                "the reply tells that a hidden vote exists"
+            );
+            assert_eq!(
+                u64_at(&by_oper, &["data", "receipt", "witness_seq"]),
+                raw_op_vote_seq
+            );
+
+            // Votes come over the operator's socket only. Should one of a scoped caller get this
+            // far (carol, on a second challenge), nobody can say which process it comes from: it
+            // is refused, and the refusal names no position of the log.
+            let ch2 = plane.call_as_op(
+                &bob,
+                "op-ch-2",
+                "approval.challenge",
+                &JsonValue::obj(vec![
+                    ("operation_id", JsonValue::str_val("appr-step9-scoped")),
+                    (
+                        "effect_method",
+                        JsonValue::str_val("workspace.epoch.advance"),
+                    ),
+                    ("effect_args", JsonValue::str_val(&epoch_args)),
+                    ("compensation_summary", JsonValue::str_val("revert epoch")),
+                    ("presence_nonce", JsonValue::str_val("nonce-sc-2")),
+                ]),
+            );
+            assert_eq!(super::lease_tests::code(&ch2), "ok", "{ch2:?}");
+            let ch2_digest = str_at(&ch2, &["data", "canonical_digest"]);
+            let scoped_vote = plane.call_as_op(
+                &carol,
+                "op-vote-scoped",
+                "approval.vote",
+                &JsonValue::obj(vec![
+                    ("operation_id", JsonValue::str_val("appr-step9-scoped")),
+                    ("signed_challenge_digest", JsonValue::str_val(&ch2_digest)),
+                    (
+                        "presented_compensation_summary",
+                        JsonValue::str_val("revert epoch"),
+                    ),
+                    ("presence_nonce", JsonValue::str_val("nonce-sc-2")),
+                    ("approved", JsonValue::Bool(true)),
+                ]),
+            );
+            assert_eq!(
+                super::lease_tests::code(&scoped_vote),
+                "DEPENDENT_REVIEWER_REFUSED",
+                "{scoped_vote:?}"
+            );
+            assert_eq!(
+                scoped_vote.get("meta").and_then(|m| m.get("anchor")),
+                Some(&unknown_anchor)
+            );
+            assert!(
+                !scoped_vote.to_canonical_string().contains("_seq"),
+                "a position that the caller may not see must not be in the reply: {scoped_vote:?}"
+            );
+
+            // Spend appr-step9-op, then verify approval.status (`data.spent.witness_seq`),
+            // approval.challenge (`APPROVAL_ALREADY_CONSUMED` `error.evidence.spent.witness_seq`),
+            // and approval.list all hide raw Witness sequence numbers.
+            let spent_call = plane.call_as_op(
+                &bob,
+                "op-bob-epoch",
+                "workspace.epoch.advance",
+                &JsonValue::obj(vec![
+                    ("epoch", JsonValue::Int(2)),
+                    ("approval_op_id", JsonValue::str_val("appr-step9-op")),
+                ]),
+            );
+            assert_eq!(
+                super::lease_tests::code(&spent_call),
+                "ok",
+                "{spent_call:?}"
+            );
+            let ap_status = plane.call_as_op(
+                &bob,
+                "op-ap-status",
+                "approval.status",
+                &JsonValue::obj(vec![("operation_id", JsonValue::str_val("appr-step9-op"))]),
+            );
+            assert_eq!(super::lease_tests::code(&ap_status), "ok", "{ap_status:?}");
+            assert_eq!(
+                ap_status.get("meta").and_then(|m| m.get("anchor")),
+                Some(&unknown_anchor)
+            );
+            let status_spent_seq = u64_at(&ap_status, &["data", "spent", "witness_seq"]);
+
+            let consumed = plane.call_as_op(
+                &bob,
+                "op-ch-1-again",
+                "approval.challenge",
+                &JsonValue::obj(vec![
+                    ("operation_id", JsonValue::str_val("appr-step9-op")),
+                    (
+                        "effect_method",
+                        JsonValue::str_val("workspace.epoch.advance"),
+                    ),
+                    ("effect_args", JsonValue::str_val(&epoch_args)),
+                    ("compensation_summary", JsonValue::str_val("revert epoch")),
+                    ("presence_nonce", JsonValue::str_val("nonce-op-1")),
+                ]),
+            );
+            assert_eq!(
+                super::lease_tests::code(&consumed),
+                "APPROVAL_ALREADY_CONSUMED",
+                "{consumed:?}"
+            );
+            assert_eq!(
+                consumed.get("meta").and_then(|m| m.get("anchor")),
+                Some(&unknown_anchor)
+            );
+            let err_spent_seq = u64_at(&consumed, &["error", "evidence", "spent", "witness_seq"]);
+            assert_eq!(err_spent_seq, status_spent_seq);
+
+            let ap_list =
+                plane.call_as_op(&bob, "op-ap-list", "approval.list", &JsonValue::obj(vec![]));
+            assert_eq!(super::lease_tests::code(&ap_list), "ok", "{ap_list:?}");
+            assert_eq!(
+                ap_list.get("meta").and_then(|m| m.get("anchor")),
+                Some(&unknown_anchor)
+            );
+
+            plane.remove();
+            vec![
+                ("rep_unres_seq", rep_unres_seq),
+                ("rec_ack_seq", rec_ack_seq),
+                ("ch1_seq", ch1_seq),
+                ("status_spent_seq", status_spent_seq),
+                ("err_spent_seq", err_spent_seq),
+            ]
+        };
+
+        let world_a = run_world("step9-scope-a", false);
+        let world_b = run_world("step9-scope-b", true);
+        assert_eq!(
+            world_a, world_b,
+            "scoped sequence numbers diverged when hidden mail and imported archive mail were present"
+        );
     }
 
     /// Differential test (#59299): two `transcript.import` records under
@@ -24946,6 +25784,1474 @@ mod supervised_exit_tests {
         assert_eq!(
             aq_a, aq_b,
             "meta.idempotency on R0 atlas.query leaked s1's hidden mail op_id to s2"
+        );
+    }
+
+    /// Mail #59587 (2A & 2B): shared allowlist visibility table hides `exposure.grant`,
+    /// `secret.*`, `identity.*`, `crash.vault_*`, `approval.*`, `atlas.rebuild`
+    /// `request.done`, and any unknown future method/event from strangers, while
+    /// keeping callers' own operations readable, operators' views complete, and
+    /// audit certificates fail-closed on hidden unexplained records.
+    #[test]
+    fn fos_59587_2a_2b_visibility_table_hides_privileged_and_unknown_records() {
+        let mut plane = super::lease_tests::Plane::new("vis-table-59587");
+        let ann = super::approval_tests::introduce(&mut plane, "ann", "d-ann");
+        let bob = super::approval_tests::introduce(&mut plane, "bob", "d-bob");
+        let oper = Caller {
+            principal: "op".into(),
+            operator: true,
+            session: Some("sess_op".into()),
+            ..Caller::default()
+        };
+        let local = Caller::local("op");
+
+        let dispatch = |plane: &mut super::lease_tests::Plane,
+                        caller: &Caller,
+                        op_id: &str,
+                        method: &str,
+                        args: JsonValue|
+         -> JsonValue {
+            let sent = as_sent(method, args);
+            match plane
+                .state
+                .dispatch_method("fos", op_id, caller, true, op_id, method, &sent)
+            {
+                DispatchOutcome::Reply(r) => r,
+                _ => panic!("no reply for {method}"),
+            }
+        };
+
+        // 1. Operator `exposure.grant` + `crash.vault_opened`/`crash.vault_closed` + `atlas.rebuild`.
+        let op_grant = dispatch(
+            &mut plane,
+            &local,
+            "op-grant-59587",
+            "exposure.grant",
+            JsonValue::obj(vec![("amount", JsonValue::Int(250))]),
+        );
+        assert_eq!(super::lease_tests::code(&op_grant), "ok", "{op_grant:?}");
+
+        let vault_open = dispatch(
+            &mut plane,
+            &local,
+            "op-vault-open-59587",
+            "crash.unlock-vault",
+            JsonValue::obj(vec![(
+                "vault_key",
+                JsonValue::str_val("crash-vault-key-59587"),
+            )]),
+        );
+        assert_eq!(
+            super::lease_tests::code(&vault_open),
+            "ok",
+            "{vault_open:?}"
+        );
+        let vault_close = dispatch(
+            &mut plane,
+            &local,
+            "op-vault-close-59587",
+            "crash.unlock-vault",
+            JsonValue::obj(vec![("lock", JsonValue::Bool(true))]),
+        );
+        assert_eq!(
+            super::lease_tests::code(&vault_close),
+            "ok",
+            "{vault_close:?}"
+        );
+
+        let op_rebuild = dispatch(
+            &mut plane,
+            &local,
+            "op-rebuild-59587",
+            "atlas.rebuild",
+            JsonValue::obj(vec![]),
+        );
+        assert_eq!(
+            super::lease_tests::code(&op_rebuild),
+            "ok",
+            "{op_rebuild:?}"
+        );
+
+        // 2. Agent `ann` runs approved `exposure.grant` (covers `approval.challenge`,
+        //    `approval.vote`, `approval.spend`, and caller-owned `exposure.grant`),
+        //    plus her own `atlas.rebuild`, `secret.revoke`, and `identity.bind-agent`.
+        let ch = dispatch(
+            &mut plane,
+            &ann,
+            "ann-ch-59587",
+            "approval.challenge",
+            JsonValue::obj(vec![
+                ("operation_id", JsonValue::str_val("appr-grant-59587")),
+                ("effect_method", JsonValue::str_val("exposure.grant")),
+                ("effect_args", JsonValue::str_val(r#"{"amount":"125"}"#)),
+                (
+                    "compensation_summary",
+                    JsonValue::str_val("ann private grant note"),
+                ),
+                ("presence_nonce", JsonValue::str_val("nonce-59587")),
+                ("ttl_ms", JsonValue::Int(3_600_000)),
+            ]),
+        );
+        assert_eq!(super::lease_tests::code(&ch), "ok", "{ch:?}");
+        let digest = super::approval_tests::data(&ch)
+            .get("canonical_digest")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+        let vote = dispatch(
+            &mut plane,
+            &local,
+            "op-vote-59587",
+            "approval.vote",
+            JsonValue::obj(vec![
+                ("operation_id", JsonValue::str_val("appr-grant-59587")),
+                ("signed_challenge_digest", JsonValue::str_val(&digest)),
+                (
+                    "presented_compensation_summary",
+                    JsonValue::str_val("ann private grant note"),
+                ),
+                ("presence_nonce", JsonValue::str_val("nonce-59587")),
+                ("approved", JsonValue::Bool(true)),
+            ]),
+        );
+        assert_eq!(super::lease_tests::code(&vote), "ok", "{vote:?}");
+        let ann_grant = dispatch(
+            &mut plane,
+            &ann,
+            "ann-grant-59587",
+            "exposure.grant",
+            JsonValue::obj(vec![
+                ("amount", JsonValue::Int(125)),
+                ("approval_op_id", JsonValue::str_val("appr-grant-59587")),
+            ]),
+        );
+        assert_eq!(super::lease_tests::code(&ann_grant), "ok", "{ann_grant:?}");
+
+        // Caller `ann` can still replay her own approved `exposure.grant`.
+        let ann_grant_replay = dispatch(
+            &mut plane,
+            &ann,
+            "ann-grant-59587",
+            "exposure.grant",
+            JsonValue::obj(vec![
+                ("amount", JsonValue::Int(125)),
+                ("approval_op_id", JsonValue::str_val("appr-grant-59587")),
+            ]),
+        );
+        assert_eq!(
+            super::lease_tests::code(&ann_grant_replay),
+            "ok",
+            "{ann_grant_replay:?}"
+        );
+        assert_eq!(
+            super::approval_tests::data(&ann_grant_replay).get("replayed"),
+            Some(&JsonValue::Bool(true))
+        );
+
+        let ann_rebuild = dispatch(
+            &mut plane,
+            &ann,
+            "ann-rebuild-59587",
+            "atlas.rebuild",
+            JsonValue::obj(vec![]),
+        );
+        assert_eq!(
+            super::lease_tests::code(&ann_rebuild),
+            "ok",
+            "{ann_rebuild:?}"
+        );
+
+        // Keyed `secret.revoke` and `identity.bind-agent` `request.done` records in Witness.
+        plane
+            .state
+            .record_and_apply(
+                "ann-sec-revoke-59587",
+                "ann",
+                WitnessKind::SessionEvent,
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(REQUEST_DONE)),
+                    ("method", JsonValue::str_val("secret.revoke")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("secret_id", JsonValue::str_val("sec-private-59587")),
+                            ("version", JsonValue::Int(1)),
+                            ("revoked", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            )
+            .unwrap();
+        plane
+            .state
+            .record_and_apply(
+                "ann-id-bind-59587",
+                "ann",
+                WitnessKind::SessionEvent,
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(REQUEST_DONE)),
+                    ("method", JsonValue::str_val("identity.bind-agent")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("session_id", JsonValue::str_val("ks-private-59587")),
+                            ("principal_id", JsonValue::str_val("ann")),
+                        ]),
+                    ),
+                ]),
+            )
+            .unwrap();
+        // Real `approval.return`: `ann` challenges + gets approval for a stale
+        // `workspace.epoch.advance` (epoch 0 <= current epoch 1); execution fails with
+        // `wrote: none` before mutating logs, so `settle_approval` records a real
+        // `SessionEvent("approval.return")`.
+        let ch_ret = dispatch(
+            &mut plane,
+            &ann,
+            "ann-ch-ret-59587",
+            "approval.challenge",
+            JsonValue::obj(vec![
+                ("operation_id", JsonValue::str_val("appr-ret-59587")),
+                (
+                    "effect_method",
+                    JsonValue::str_val("workspace.epoch.advance"),
+                ),
+                ("effect_args", JsonValue::str_val(r#"{"epoch":"0"}"#)),
+                (
+                    "compensation_summary",
+                    JsonValue::str_val("ann returned approval note"),
+                ),
+                ("presence_nonce", JsonValue::str_val("nonce-ret-59587")),
+                ("ttl_ms", JsonValue::Int(3_600_000)),
+            ]),
+        );
+        assert_eq!(super::lease_tests::code(&ch_ret), "ok", "{ch_ret:?}");
+        let ret_digest = super::approval_tests::data(&ch_ret)
+            .get("canonical_digest")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+        let vote_ret = dispatch(
+            &mut plane,
+            &local,
+            "op-vote-ret-59587",
+            "approval.vote",
+            JsonValue::obj(vec![
+                ("operation_id", JsonValue::str_val("appr-ret-59587")),
+                ("signed_challenge_digest", JsonValue::str_val(&ret_digest)),
+                (
+                    "presented_compensation_summary",
+                    JsonValue::str_val("ann returned approval note"),
+                ),
+                ("presence_nonce", JsonValue::str_val("nonce-ret-59587")),
+                ("approved", JsonValue::Bool(true)),
+            ]),
+        );
+        assert_eq!(super::lease_tests::code(&vote_ret), "ok", "{vote_ret:?}");
+        let epoch_refused = dispatch(
+            &mut plane,
+            &ann,
+            "ann-appr-ret-59587",
+            "workspace.epoch.advance",
+            JsonValue::obj(vec![
+                ("epoch", JsonValue::Int(0)),
+                ("approval_op_id", JsonValue::str_val("appr-ret-59587")),
+            ]),
+        );
+        assert_eq!(
+            super::lease_tests::code(&epoch_refused),
+            "STALE_EPOCH",
+            "{epoch_refused:?}"
+        );
+        assert!(
+            plane.state.witness.records().iter().any(|r| {
+                r.op_id == "ann-appr-ret-59587"
+                    && r.kind == WitnessKind::SessionEvent
+                    && r.payload.get("event").and_then(JsonValue::as_str) == Some("approval.return")
+            }),
+            "expected real approval.return record for ann-appr-ret-59587"
+        );
+
+        // Audit certificate for `bob` stays `Verified` on untouched `/workspace/clean`
+        // when only known `Said::Nothing` privileged records are hidden.
+        let cert_before = dispatch(
+            &mut plane,
+            &bob,
+            "bob-cert-before-59587",
+            "audit.cert.non-use",
+            JsonValue::obj(vec![
+                ("root_principal", JsonValue::str_val("bob")),
+                ("protected_subtree", JsonValue::str_val("/workspace/clean")),
+            ]),
+        );
+        assert_eq!(
+            super::approval_tests::data(&cert_before)
+                .get("verdict")
+                .and_then(JsonValue::as_str),
+            Some("Verified"),
+            "hiding known Said::Nothing records must not break bob's non-use cert: {cert_before:?}"
+        );
+
+        // 3. Unknown future method & event must fail closed (`OperatorOnly`), and hiding
+        //    an unexplained record must withhold `bob`'s non-use certificate.
+        plane
+            .state
+            .record_and_apply(
+                "ann-future-op-59587",
+                "ann",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![("method", JsonValue::str_val("future.unlisted_op"))]),
+            )
+            .unwrap();
+        plane
+            .state
+            .record_and_apply(
+                "ann-future-ev-59587",
+                "ann",
+                WitnessKind::SessionEvent,
+                JsonValue::obj(vec![("event", JsonValue::str_val("future.unlisted_event"))]),
+            )
+            .unwrap();
+
+        let cert_after_unknown = dispatch(
+            &mut plane,
+            &bob,
+            "bob-cert-after-59587",
+            "audit.cert.non-use",
+            JsonValue::obj(vec![
+                ("root_principal", JsonValue::str_val("bob")),
+                ("protected_subtree", JsonValue::str_val("/workspace/clean")),
+            ]),
+        );
+        assert_eq!(
+            super::approval_tests::data(&cert_after_unknown)
+                .get("verdict")
+                .and_then(JsonValue::as_str),
+            Some("Withheld"),
+            "hidden unknown record must withhold non-use cert instead of certifying Verified: {cert_after_unknown:?}"
+        );
+
+        // 4. Verify `bob` sees none of the restricted or unknown records in `atlas.query`
+        //    or `workspace.atlas`, while `ann` sees her own privileged ops (but NOT `op`'s
+        //    records, `approval.vote`, or unknown future records), and operators see all.
+        let bob_ws = dispatch(
+            &mut plane,
+            &bob,
+            "bob-ws-59587",
+            "workspace.atlas",
+            JsonValue::obj(vec![]),
+        );
+        assert_eq!(super::lease_tests::code(&bob_ws), "ok", "{bob_ws:?}");
+        let bob_wire = bob_ws.to_canonical_string();
+        for forbidden in [
+            "op-grant-59587",
+            "op-vault-open-59587",
+            "op-vault-close-59587",
+            "op-rebuild-59587",
+            "ann-ch-59587",
+            "op-vote-59587",
+            "ann-grant-59587",
+            "ann-rebuild-59587",
+            "ann-sec-revoke-59587",
+            "ann-id-bind-59587",
+            "ann-ch-ret-59587",
+            "op-vote-ret-59587",
+            "ann-appr-ret-59587",
+            "ann-future-op-59587",
+            "ann-future-ev-59587",
+            "sec-private-59587",
+            "ks-private-59587",
+            "ann private grant note",
+            "ann returned approval note",
+            "crash.vault_opened",
+            "crash.vault_closed",
+        ] {
+            assert!(
+                !bob_wire.contains(forbidden),
+                "stranger bob must not see `{forbidden}` in workspace.atlas: {bob_wire}"
+            );
+        }
+
+        let ann_ws = dispatch(
+            &mut plane,
+            &ann,
+            "ann-ws-59587",
+            "workspace.atlas",
+            JsonValue::obj(vec![]),
+        );
+        assert_eq!(super::lease_tests::code(&ann_ws), "ok", "{ann_ws:?}");
+        let ann_wire = ann_ws.to_canonical_string();
+        for own_visible in [
+            "ann-ch-59587",
+            "ann-grant-59587",
+            "ann-rebuild-59587",
+            "ann-sec-revoke-59587",
+            "ann-id-bind-59587",
+            "ann-appr-ret-59587",
+        ] {
+            assert!(
+                ann_wire.contains(own_visible),
+                "caller ann must still see her own `{own_visible}` in workspace.atlas"
+            );
+        }
+        for hidden_from_ann in [
+            "op-grant-59587",
+            "op-vault-open-59587",
+            "op-vault-close-59587",
+            "op-rebuild-59587",
+            "op-vote-59587",
+            "op-vote-ret-59587",
+            "ann-future-op-59587",
+            "ann-future-ev-59587",
+        ] {
+            assert!(
+                !ann_wire.contains(hidden_from_ann),
+                "ann must not see operator-only/unknown `{hidden_from_ann}`"
+            );
+        }
+
+        // Caller `ann` can reconcile her own `exposure.grant`, `atlas.rebuild`,
+        // `secret.revoke`, and `identity.bind-agent`; stranger `bob` gets `NotFound`.
+        for own_op in [
+            "ann-grant-59587",
+            "ann-rebuild-59587",
+            "ann-sec-revoke-59587",
+            "ann-id-bind-59587",
+        ] {
+            let ann_rec = dispatch(
+                &mut plane,
+                &ann,
+                &format!("rec-ann-{own_op}"),
+                "op.reconcile",
+                JsonValue::obj(vec![("op_id", JsonValue::str_val(own_op))]),
+            );
+            assert_eq!(
+                super::approval_tests::data(&ann_rec)
+                    .get("status")
+                    .and_then(JsonValue::as_str),
+                Some("Committed"),
+                "ann must still reconcile own `{own_op}`: {ann_rec:?}"
+            );
+            let bob_rec = dispatch(
+                &mut plane,
+                &bob,
+                &format!("rec-bob-{own_op}"),
+                "op.reconcile",
+                JsonValue::obj(vec![("op_id", JsonValue::str_val(own_op))]),
+            );
+            assert_eq!(
+                super::approval_tests::data(&bob_rec)
+                    .get("status")
+                    .and_then(JsonValue::as_str),
+                Some("NotFound"),
+                "bob must not see ann's `{own_op}` via op.reconcile: {bob_rec:?}"
+            );
+        }
+
+        // 5. Parity invariant: `can_read_record == seq_map` and `can_read_operation == intent/commit`
+        //    across every record, operation, and caller, and operators see everything.
+        let records = plane.state.witness.records();
+        for (label, caller) in [
+            ("ann", &ann),
+            ("bob", &bob),
+            ("oper", &oper),
+            ("local", &local),
+        ] {
+            let seq_map = plane.state.atlas.visible_seq_map(caller);
+            for rec in records {
+                let by_rec = plane.state.atlas.can_read_record(caller, rec);
+                let by_seq = seq_map.position(rec.seq).is_some();
+                assert_eq!(
+                    by_rec, by_seq,
+                    "{label}: can_read_record ({by_rec}) != seq_map ({by_seq}) on {:?} op={}",
+                    rec.kind, rec.op_id
+                );
+                if caller.operator {
+                    assert!(by_rec, "{label}: operator must see every record");
+                }
+            }
+            for op in plane.state.atlas.operations.values() {
+                let by_op = plane.state.atlas.can_read_operation(caller, op);
+                let intent_vis = seq_map.position(op.intent_seq).is_some();
+                assert_eq!(
+                    by_op, intent_vis,
+                    "{label}: can_read_operation ({by_op}) != intent_seq visible ({intent_vis}) on {}",
+                    op.op_id
+                );
+                if let Some(cseq) = op.commit_seq {
+                    let commit_vis = seq_map.position(cseq).is_some();
+                    assert_eq!(
+                        by_op, commit_vis,
+                        "{label}: can_read_operation ({by_op}) != commit_seq visible ({commit_vis}) on {}",
+                        op.op_id
+                    );
+                }
+            }
+        }
+        plane.remove();
+    }
+
+    /// Mail #59648 (rule of #59599): a single-record position (`spent.witness_seq`)
+    /// that the caller may not see must be omitted from the reply rather than
+    /// leaking a raw Witness seq or substituting `visible_at_or_before`.
+    #[test]
+    fn fos_59648_foreign_spent_witness_seq_is_omitted_for_stranger() {
+        let mut plane = super::lease_tests::Plane::new("spent-seq-59648");
+        let ann = super::approval_tests::introduce(&mut plane, "ann", "d-ann");
+        let bob = super::approval_tests::introduce(&mut plane, "bob", "d-bob");
+        let local = Caller::local("op");
+
+        let dispatch = |plane: &mut super::lease_tests::Plane,
+                        caller: &Caller,
+                        op_id: &str,
+                        method: &str,
+                        args: JsonValue|
+         -> JsonValue {
+            let sent = as_sent(method, args);
+            match plane
+                .state
+                .dispatch_method("fos", op_id, caller, true, op_id, method, &sent)
+            {
+                DispatchOutcome::Reply(r) => r,
+                _ => panic!("no reply for {method}"),
+            }
+        };
+
+        let ch = dispatch(
+            &mut plane,
+            &ann,
+            "ann-ch-59648",
+            "approval.challenge",
+            JsonValue::obj(vec![
+                ("operation_id", JsonValue::str_val("appr-59648")),
+                ("effect_method", JsonValue::str_val("exposure.grant")),
+                ("effect_args", JsonValue::str_val(r#"{"amount":"125"}"#)),
+                ("compensation_summary", JsonValue::str_val("grant note")),
+                ("presence_nonce", JsonValue::str_val("nonce-59648")),
+                ("ttl_ms", JsonValue::Int(3_600_000)),
+            ]),
+        );
+        let digest = super::approval_tests::data(&ch)
+            .get("canonical_digest")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+        let vote = dispatch(
+            &mut plane,
+            &local,
+            "op-vote-59648",
+            "approval.vote",
+            JsonValue::obj(vec![
+                ("operation_id", JsonValue::str_val("appr-59648")),
+                ("signed_challenge_digest", JsonValue::str_val(&digest)),
+                (
+                    "presented_compensation_summary",
+                    JsonValue::str_val("grant note"),
+                ),
+                ("presence_nonce", JsonValue::str_val("nonce-59648")),
+                ("approved", JsonValue::Bool(true)),
+            ]),
+        );
+        assert_eq!(super::lease_tests::code(&vote), "ok", "{vote:?}");
+        let ann_grant = dispatch(
+            &mut plane,
+            &ann,
+            "ann-grant-59648",
+            "exposure.grant",
+            JsonValue::obj(vec![
+                ("amount", JsonValue::Int(125)),
+                ("approval_op_id", JsonValue::str_val("appr-59648")),
+            ]),
+        );
+        assert_eq!(super::lease_tests::code(&ann_grant), "ok", "{ann_grant:?}");
+
+        let bob_appr_st = dispatch(
+            &mut plane,
+            &bob,
+            "bob-appr-st-59648",
+            "approval.status",
+            JsonValue::obj(vec![("operation_id", JsonValue::str_val("appr-59648"))]),
+        );
+        let spent = super::approval_tests::data(&bob_appr_st)
+            .get("spent")
+            .cloned()
+            .expect("spent object");
+        assert!(
+            spent.get("witness_seq").is_none(),
+            "foreign spent.witness_seq must be omitted when the spending record is hidden from bob: {bob_appr_st:?}"
+        );
+        plane.remove();
+    }
+
+    /// Mail #59587 (1C): `rebuild_view` must not serialize the rebuilt Atlas view
+    /// multiple times for an operator (nor serialize it at all when `through_seq`
+    /// is ahead of the log head).
+    #[test]
+    fn fos_59587_1c_rebuild_view_serializes_rebuilt_atlas_once_for_operator() {
+        let mut plane = super::lease_tests::Plane::new("rebuild-once-59587");
+        let _ann = super::approval_tests::introduce(&mut plane, "ann", "d-ann");
+        let op = Caller::local("op");
+
+        // 1. Out-of-range `through_seq` refuses before serializing any whole view.
+        crate::atlas::WHOLE_VIEWS.with(|n| n.set(0));
+        let ahead = match plane.state.dispatch_method(
+            "fos",
+            "r-ahead",
+            &op,
+            true,
+            "op-rb-ahead-59587",
+            "atlas.rebuild",
+            &as_sent(
+                "atlas.rebuild",
+                JsonValue::obj(vec![
+                    ("dry_run", JsonValue::Bool(true)),
+                    ("through_seq", JsonValue::Int(999_999)),
+                ]),
+            ),
+        ) {
+            DispatchOutcome::Reply(r) => r,
+            _ => panic!("no reply"),
+        };
+        assert_eq!(
+            super::lease_tests::code(&ahead),
+            "ATLAS_CUT_AHEAD",
+            "{ahead:?}"
+        );
+        let views_on_ahead = crate::atlas::WHOLE_VIEWS.with(std::cell::Cell::get);
+        assert_eq!(
+            views_on_ahead, 0,
+            "ATLAS_CUT_AHEAD must not serialize any whole view (got {views_on_ahead})"
+        );
+
+        // 2. Dry-run operator rebuild serializes `rebuilt` once and `self.atlas` once (2 total, not 4).
+        crate::atlas::WHOLE_VIEWS.with(|n| n.set(0));
+        let ok = match plane.state.dispatch_method(
+            "fos",
+            "r-ok",
+            &op,
+            true,
+            "op-rb-ok-59587",
+            "atlas.rebuild",
+            &as_sent(
+                "atlas.rebuild",
+                JsonValue::obj(vec![("dry_run", JsonValue::Bool(true))]),
+            ),
+        ) {
+            DispatchOutcome::Reply(r) => r,
+            _ => panic!("no reply"),
+        };
+        assert_eq!(super::lease_tests::code(&ok), "ok", "{ok:?}");
+        assert_eq!(
+            super::approval_tests::data(&ok).get("matched_live_cut"),
+            Some(&JsonValue::Bool(true))
+        );
+        let views_on_ok = crate::atlas::WHOLE_VIEWS.with(std::cell::Cell::get);
+        assert_eq!(
+            views_on_ok, 2,
+            "operator dry-run rebuild_view must serialize rebuilt once + live once = 2 (got {views_on_ok})"
+        );
+        plane.remove();
+    }
+
+    /// Mail #59599 / #59656: bob repeats the operation name (`op_id`) and idempotency key of
+    /// ann's unresolved `mail.send` and unresolved `mail.reply`. `op.reconcile` and
+    /// `idempotency_key` reuse match a world where ann never wrote; repeating ann's `op_id`
+    /// returns `OP_ID_CONFLICT` with zero `intent_seq`; and `scope_reply_error` removes
+    /// `error.evidence.intent_seq` completely (not raw, not `null`) when the record is hidden.
+    #[test]
+    fn fos_59599_bob_repeats_anns_unresolved_mail_send_and_reply() {
+        let send_op = "op-ann-unres-send";
+        let reply_op = "op-ann-unres-reply";
+        let send_idem = "k-shared-unres-send";
+        let reply_idem = "k-shared-unres-reply";
+
+        let run_world = |tag: &str, with_ann: bool| {
+            let mut plane = super::lease_tests::Plane::new(tag);
+            let ann = super::approval_tests::introduce(&mut plane, "ann", "d-ann");
+            let bob = super::approval_tests::introduce(&mut plane, "bob", "d-bob");
+            let carol = super::approval_tests::introduce(&mut plane, "carol", "d-carol");
+
+            // Give bob a real message from carol so bob can send a valid `mail.reply` in both worlds.
+            let seed_for_bob = plane.call_as_op(
+                &carol,
+                "op-seed-bob",
+                "mail.send",
+                &JsonValue::obj(vec![
+                    ("recipient", JsonValue::str_val("bob")),
+                    ("idempotency_key", JsonValue::str_val("k-seed-bob")),
+                    ("subject", JsonValue::str_val("seed-bob")),
+                    ("body", JsonValue::str_val("hello bob")),
+                ]),
+            );
+            assert_eq!(super::lease_tests::code(&seed_for_bob), "ok");
+            let bob_msg_id = seed_for_bob
+                .get("data")
+                .and_then(|d| d.get("message_id"))
+                .and_then(JsonValue::as_str)
+                .unwrap()
+                .to_owned();
+
+            let mut hidden_seqs: Option<(u64, u64)> = None;
+            if with_ann {
+                let seed_for_ann = plane.call_as_op(
+                    &carol,
+                    "op-seed-ann",
+                    "mail.send",
+                    &JsonValue::obj(vec![
+                        ("recipient", JsonValue::str_val("ann")),
+                        ("idempotency_key", JsonValue::str_val("k-seed-ann")),
+                        ("subject", JsonValue::str_val("seed-ann")),
+                        ("body", JsonValue::str_val("hello ann")),
+                    ]),
+                );
+                assert_eq!(super::lease_tests::code(&seed_for_ann), "ok");
+                let ann_msg_id = seed_for_ann
+                    .get("data")
+                    .and_then(|d| d.get("message_id"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+                    .to_owned();
+
+                // 1. Ann's unresolved `mail.send` (stops after OpIntent).
+                plane.state.faults_mut().interrupt_after_intent_op = Some(send_op.into());
+                let send_args = as_sent(
+                    "mail.send",
+                    JsonValue::obj(vec![
+                        ("recipient", JsonValue::str_val("carol")),
+                        ("idempotency_key", JsonValue::str_val(send_idem)),
+                        ("subject", JsonValue::str_val("ann-secret-send")),
+                        ("body", JsonValue::str_val("ann-secret-body")),
+                    ]),
+                );
+                assert!(matches!(
+                    plane.state.dispatch_method(
+                        "fos",
+                        "r-ann-send",
+                        &ann,
+                        true,
+                        send_op,
+                        "mail.send",
+                        &send_args,
+                    ),
+                    DispatchOutcome::DropConnection
+                ));
+
+                // 2. Ann's unresolved `mail.reply` (stops after OpIntent).
+                plane.state.faults_mut().interrupt_after_intent_op = Some(reply_op.into());
+                let reply_args = as_sent(
+                    "mail.reply",
+                    JsonValue::obj(vec![
+                        ("message_id", JsonValue::str_val(&ann_msg_id)),
+                        ("idempotency_key", JsonValue::str_val(reply_idem)),
+                        ("body", JsonValue::str_val("ann-secret-reply")),
+                    ]),
+                );
+                assert!(matches!(
+                    plane.state.dispatch_method(
+                        "fos",
+                        "r-ann-reply",
+                        &ann,
+                        true,
+                        reply_op,
+                        "mail.reply",
+                        &reply_args,
+                    ),
+                    DispatchOutcome::DropConnection
+                ));
+
+                let send_seq = plane.state.atlas.operations[send_op].intent_seq;
+                let reply_seq = plane.state.atlas.operations[reply_op].intent_seq;
+                hidden_seqs = Some((send_seq, reply_seq));
+
+                // Direct check of `scope_reply_error` (`bus.rs:1111`): for both ann's hidden
+                // `mail.send` and hidden `mail.reply`, `error.evidence.intent_seq` must be
+                // removed completely (neither raw seq nor `null`).
+                let bob_map = plane.state.atlas.visible_seq_map(&bob);
+                assert_eq!(bob_map.position(send_seq), None);
+                assert_eq!(bob_map.position(reply_seq), None);
+                for (op_name, raw_seq) in [(send_op, send_seq), (reply_op, reply_seq)] {
+                    let mut refusal = HostedState::err_envelope(
+                        "r-scope-err",
+                        MediationPosture::CooperativeGate,
+                        "fos",
+                        "UNRESOLVED_OP_REQUIRES_RECONCILE",
+                        "operation already has a durable Witness intent",
+                        JsonValue::obj(vec![
+                            ("op_id", JsonValue::str_val(op_name)),
+                            ("status", JsonValue::str_val("UnresolvedAfterDurableIntent")),
+                            ("intent_seq", JsonValue::from(raw_seq)),
+                            ("effect_repeated", JsonValue::Bool(false)),
+                        ]),
+                    );
+                    plane.state.scope_reply_error(&mut refusal, &bob_map);
+                    let ev = refusal
+                        .get("error")
+                        .and_then(|e| e.get("evidence"))
+                        .expect("evidence");
+                    assert!(
+                        ev.get("intent_seq").is_none(),
+                        "scope_reply_error must remove hidden intent_seq for {op_name}, got: {refusal:?}"
+                    );
+                }
+            }
+
+            // Live bob checks:
+            // (a) `op.reconcile` naming ann's unresolved `mail.send` and `mail.reply` matches
+            //     the world where ann never wrote.
+            let rec_send = plane.call_as_op(
+                &bob,
+                "op-bob-rec-send",
+                "op.reconcile",
+                &JsonValue::obj(vec![("op_id", JsonValue::str_val(send_op))]),
+            );
+            let rec_reply = plane.call_as_op(
+                &bob,
+                "op-bob-rec-reply",
+                "op.reconcile",
+                &JsonValue::obj(vec![("op_id", JsonValue::str_val(reply_op))]),
+            );
+
+            // (b) Repeating ann's `idempotency_key` on `mail.send` and `mail.reply` with bob's
+            //     own op_id succeeds identically in both worlds (apart from message_id).
+            let bob_send = plane.call_as_op(
+                &bob,
+                "op-bob-own-send",
+                "mail.send",
+                &JsonValue::obj(vec![
+                    ("recipient", JsonValue::str_val("carol")),
+                    ("idempotency_key", JsonValue::str_val(send_idem)),
+                    ("subject", JsonValue::str_val("bob-send")),
+                    ("body", JsonValue::str_val("bob-body")),
+                ]),
+            );
+            let bob_reply = plane.call_as_op(
+                &bob,
+                "op-bob-own-reply",
+                "mail.reply",
+                &JsonValue::obj(vec![
+                    ("message_id", JsonValue::str_val(&bob_msg_id)),
+                    ("idempotency_key", JsonValue::str_val(reply_idem)),
+                    ("body", JsonValue::str_val("bob-reply-body")),
+                ]),
+            );
+            assert_eq!(super::lease_tests::code(&bob_send), "ok", "{bob_send:?}");
+            assert_eq!(super::lease_tests::code(&bob_reply), "ok", "{bob_reply:?}");
+
+            // (c) Repeating ann's `op_id` directly on `mail.send` and `mail.reply` in the
+            //     with-ann world hits OP_ID_CONFLICT with no `intent_seq` (no leak of ann's seq).
+            if with_ann {
+                let dup_send = plane.call_as_op(
+                    &bob,
+                    send_op,
+                    "mail.send",
+                    &JsonValue::obj(vec![
+                        ("recipient", JsonValue::str_val("carol")),
+                        ("idempotency_key", JsonValue::str_val("k-bob-dup-send")),
+                        ("subject", JsonValue::str_val("dup")),
+                        ("body", JsonValue::str_val("dup")),
+                    ]),
+                );
+                let dup_reply = plane.call_as_op(
+                    &bob,
+                    reply_op,
+                    "mail.reply",
+                    &JsonValue::obj(vec![
+                        ("message_id", JsonValue::str_val(&bob_msg_id)),
+                        ("idempotency_key", JsonValue::str_val("k-bob-dup-reply")),
+                        ("body", JsonValue::str_val("dup-reply")),
+                    ]),
+                );
+                for rep in [&dup_send, &dup_reply] {
+                    assert_eq!(super::lease_tests::code(rep), "OP_ID_CONFLICT", "{rep:?}");
+                    let ev = rep.get("error").and_then(|e| e.get("evidence")).unwrap();
+                    assert!(ev.get("intent_seq").is_none(), "{rep:?}");
+                }
+            }
+
+            assert_eq!(hidden_seqs.is_some(), with_ann);
+            plane.remove();
+            (
+                rec_send.get("data").cloned(),
+                rec_reply.get("data").cloned(),
+                super::lease_tests::code(&bob_send).to_owned(),
+                super::lease_tests::code(&bob_reply).to_owned(),
+            )
+        };
+
+        let world_a = run_world("59599-a", false);
+        let world_b = run_world("59599-b", true);
+        assert_eq!(
+            world_a, world_b,
+            "bob's answers diverged between world without ann and world with ann's unresolved mail"
+        );
+    }
+
+    /// Mail #59599 / #59648 / #59656: `scope_reply_error` (`error.evidence.spent.witness_seq`)
+    /// removes `witness_seq` completely when the record is hidden from the caller.
+    #[test]
+    fn fos_59599_scope_reply_error_removes_hidden_spent_witness_seq() {
+        let mut plane = super::lease_tests::Plane::new("59599-err-spent");
+        let ann = super::approval_tests::introduce(&mut plane, "ann", "d-ann");
+        let bob = super::approval_tests::introduce(&mut plane, "bob", "d-bob");
+        let sent = plane.call_as_op(
+            &ann,
+            "op-ann-hidden",
+            "mail.send",
+            &JsonValue::obj(vec![
+                ("recipient", JsonValue::str_val("carol")),
+                ("idempotency_key", JsonValue::str_val("k-ann-h")),
+                ("subject", JsonValue::str_val("h")),
+                ("body", JsonValue::str_val("h")),
+            ]),
+        );
+        assert_eq!(super::lease_tests::code(&sent), "ok");
+        let hidden_seq = plane.state.atlas.operations["op-ann-hidden"].intent_seq;
+        let bob_map = plane.state.atlas.visible_seq_map(&bob);
+        assert_eq!(bob_map.position(hidden_seq), None);
+
+        let mut err = HostedState::err_envelope(
+            "r-spent-err",
+            MediationPosture::CooperativeGate,
+            "fos",
+            "APPROVAL_ALREADY_CONSUMED",
+            "approval was already consumed",
+            JsonValue::obj(vec![
+                ("operation_id", JsonValue::str_val("appr-x")),
+                (
+                    "spent",
+                    JsonValue::obj(vec![
+                        ("op_id", JsonValue::str_val("op-spend-1")),
+                        ("principal", JsonValue::str_val("ann")),
+                        ("method", JsonValue::str_val("service.fault")),
+                        ("target", JsonValue::str_val("example")),
+                        ("witness_seq", JsonValue::from(hidden_seq)),
+                        ("outcome", JsonValue::str_val("COMMITTED")),
+                    ]),
+                ),
+            ]),
+        );
+        plane.state.scope_reply_error(&mut err, &bob_map);
+        let spent = err
+            .get("error")
+            .and_then(|e| e.get("evidence"))
+            .and_then(|ev| ev.get("spent"))
+            .expect("evidence.spent");
+        assert!(
+            spent.get("witness_seq").is_none(),
+            "hidden error.evidence.spent.witness_seq must be removed, got: {err:?}"
+        );
+        assert_eq!(
+            spent.get("op_id").and_then(JsonValue::as_str),
+            Some("op-spend-1")
+        );
+        plane.remove();
+    }
+
+    /// Mail #59599 / #59656: `scope_reply_fields` removes `witness_seq` (and `receipt.witness_seq`)
+    /// when a single-record position is hidden from the caller.
+    #[test]
+    fn fos_59599_scope_reply_fields_removes_hidden_witness_seq() {
+        let mut plane = super::lease_tests::Plane::new("59599-wseq");
+        let ann = super::approval_tests::introduce(&mut plane, "ann", "d-ann");
+        let bob = super::approval_tests::introduce(&mut plane, "bob", "d-bob");
+        let sent = plane.call_as_op(
+            &ann,
+            "op-ann-wseq",
+            "mail.send",
+            &JsonValue::obj(vec![
+                ("recipient", JsonValue::str_val("carol")),
+                ("idempotency_key", JsonValue::str_val("k-ann-w")),
+                ("subject", JsonValue::str_val("h")),
+                ("body", JsonValue::str_val("h")),
+            ]),
+        );
+        assert_eq!(super::lease_tests::code(&sent), "ok");
+        let hidden_seq = plane.state.atlas.operations["op-ann-wseq"].intent_seq;
+        let bob_map = plane.state.atlas.visible_seq_map(&bob);
+        assert_eq!(bob_map.position(hidden_seq), None);
+
+        let mut fields = BTreeMap::new();
+        fields.insert("witness_seq".to_string(), JsonValue::from(hidden_seq));
+        fields.insert(
+            "receipt".to_string(),
+            JsonValue::obj(vec![("witness_seq", JsonValue::from(hidden_seq))]),
+        );
+        HostedState::scope_reply_fields(&mut fields, Some(Method::ApprovalVote), true, &bob_map);
+        assert!(
+            !fields.contains_key("witness_seq"),
+            "hidden data.witness_seq must be removed: {fields:?}"
+        );
+        assert!(
+            fields
+                .get("receipt")
+                .and_then(|r| r.get("witness_seq"))
+                .is_none(),
+            "hidden data.receipt.witness_seq must be removed: {fields:?}"
+        );
+        plane.remove();
+    }
+
+    /// Mail #59599 / #59656: `scope_reply_fields` removes hidden `intent_seq` and `commit_seq`
+    /// while preserving `null` `commit_seq` and densely remapping visible positions.
+    #[test]
+    fn fos_59599_scope_reply_fields_removes_hidden_intent_and_commit_seq() {
+        let mut plane = super::lease_tests::Plane::new("59599-icseq");
+        let ann = super::approval_tests::introduce(&mut plane, "ann", "d-ann");
+        let bob = super::approval_tests::introduce(&mut plane, "bob", "d-bob");
+        let sent = plane.call_as_op(
+            &ann,
+            "op-ann-ic",
+            "mail.send",
+            &JsonValue::obj(vec![
+                ("recipient", JsonValue::str_val("carol")),
+                ("idempotency_key", JsonValue::str_val("k-ann-ic")),
+                ("subject", JsonValue::str_val("h")),
+                ("body", JsonValue::str_val("h")),
+            ]),
+        );
+        assert_eq!(super::lease_tests::code(&sent), "ok");
+        let op = &plane.state.atlas.operations["op-ann-ic"];
+        let hidden_intent = op.intent_seq;
+        let hidden_commit = op.commit_seq.unwrap();
+        let bob_map = plane.state.atlas.visible_seq_map(&bob);
+        assert_eq!(bob_map.position(hidden_intent), None);
+        assert_eq!(bob_map.position(hidden_commit), None);
+
+        let mut fields = BTreeMap::new();
+        fields.insert("intent_seq".to_string(), JsonValue::from(hidden_intent));
+        fields.insert("commit_seq".to_string(), JsonValue::from(hidden_commit));
+        HostedState::scope_reply_fields(&mut fields, Some(Method::DepotPublish), true, &bob_map);
+        assert!(
+            !fields.contains_key("intent_seq") && !fields.contains_key("commit_seq"),
+            "hidden intent_seq/commit_seq must be removed: {fields:?}"
+        );
+        plane.remove();
+    }
+
+    /// Mail #59599 / #59656: `scope_reply_fields` removes hidden `restored[i].witness_seq`
+    /// while densely remapping visible entries.
+    #[test]
+    fn fos_59599_scope_reply_fields_removes_hidden_restored_witness_seq() {
+        let mut plane = super::lease_tests::Plane::new("59599-rest");
+        let ann = super::approval_tests::introduce(&mut plane, "ann", "d-ann");
+        let bob = super::approval_tests::introduce(&mut plane, "bob", "d-bob");
+        let sent = plane.call_as_op(
+            &ann,
+            "op-ann-rest",
+            "mail.send",
+            &JsonValue::obj(vec![
+                ("recipient", JsonValue::str_val("carol")),
+                ("idempotency_key", JsonValue::str_val("k-ann-r")),
+                ("subject", JsonValue::str_val("h")),
+                ("body", JsonValue::str_val("h")),
+            ]),
+        );
+        assert_eq!(super::lease_tests::code(&sent), "ok");
+        let hidden_seq = plane.state.atlas.operations["op-ann-rest"].intent_seq;
+        let published = plane.call_as_op(
+            &bob,
+            "op-pub-after",
+            "depot.publish",
+            &JsonValue::obj(vec![
+                ("domain", JsonValue::str_val("d")),
+                ("root_name", JsonValue::str_val("r")),
+                ("content", JsonValue::str_val("c")),
+            ]),
+        );
+        assert_eq!(super::lease_tests::code(&published), "ok", "{published:?}");
+        let vis_rec = plane.state.atlas.operations["op-pub-after"].intent_seq;
+        let bob_map = plane.state.atlas.visible_seq_map(&bob);
+        let expected_vis = bob_map.position(vis_rec).unwrap();
+        assert!(expected_vis < vis_rec);
+        assert_eq!(bob_map.position(hidden_seq), None);
+
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "restored".to_string(),
+            JsonValue::Array(vec![
+                JsonValue::obj(vec![("witness_seq", JsonValue::from(vis_rec))]),
+                JsonValue::obj(vec![("witness_seq", JsonValue::from(hidden_seq))]),
+            ]),
+        );
+        HostedState::scope_reply_fields(&mut fields, Some(Method::WorkspaceUndo), true, &bob_map);
+        let items = fields["restored"].as_array().unwrap();
+        assert_eq!(
+            items[0].get("witness_seq").and_then(JsonValue::as_u64),
+            Some(expected_vis)
+        );
+        assert!(
+            items[1].get("witness_seq").is_none(),
+            "hidden restored[1].witness_seq must be removed: {items:?}"
+        );
+        plane.remove();
+    }
+
+    /// Mail #59599 / #59648 / #59656: `scope_reply_fields` removes hidden `data.spent.witness_seq`.
+    #[test]
+    fn fos_59599_scope_reply_fields_removes_hidden_spent_witness_seq() {
+        let mut plane = super::lease_tests::Plane::new("59599-spent");
+        let ann = super::approval_tests::introduce(&mut plane, "ann", "d-ann");
+        let bob = super::approval_tests::introduce(&mut plane, "bob", "d-bob");
+        let sent = plane.call_as_op(
+            &ann,
+            "op-ann-spent",
+            "mail.send",
+            &JsonValue::obj(vec![
+                ("recipient", JsonValue::str_val("carol")),
+                ("idempotency_key", JsonValue::str_val("k-ann-sp")),
+                ("subject", JsonValue::str_val("h")),
+                ("body", JsonValue::str_val("h")),
+            ]),
+        );
+        assert_eq!(super::lease_tests::code(&sent), "ok");
+        let hidden_seq = plane.state.atlas.operations["op-ann-spent"].intent_seq;
+        let bob_map = plane.state.atlas.visible_seq_map(&bob);
+        assert_eq!(bob_map.position(hidden_seq), None);
+
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "spent".to_string(),
+            JsonValue::obj(vec![
+                ("op_id", JsonValue::str_val("op-spend-data")),
+                ("witness_seq", JsonValue::from(hidden_seq)),
+            ]),
+        );
+        HostedState::scope_reply_fields(&mut fields, Some(Method::ApprovalStatus), true, &bob_map);
+        assert!(
+            fields
+                .get("spent")
+                .and_then(|s| s.get("witness_seq"))
+                .is_none(),
+            "hidden data.spent.witness_seq must be removed: {fields:?}"
+        );
+        plane.remove();
+    }
+
+    /// Mail #59599 / #59656: `scope_reply_data` for `op.reconcile` removes hidden `intent_seq`
+    /// and `commit_seq` for `witness.log` operations.
+    #[test]
+    fn fos_59599_scope_reply_data_op_reconcile_removes_hidden_intent_and_commit_seq() {
+        let mut plane = super::lease_tests::Plane::new("59599-rec");
+        let ann = super::approval_tests::introduce(&mut plane, "ann", "d-ann");
+        let bob = super::approval_tests::introduce(&mut plane, "bob", "d-bob");
+        let sent = plane.call_as_op(
+            &ann,
+            "op-ann-rec",
+            "mail.send",
+            &JsonValue::obj(vec![
+                ("recipient", JsonValue::str_val("carol")),
+                ("idempotency_key", JsonValue::str_val("k-ann-rc")),
+                ("subject", JsonValue::str_val("h")),
+                ("body", JsonValue::str_val("h")),
+            ]),
+        );
+        assert_eq!(super::lease_tests::code(&sent), "ok");
+        let op = &plane.state.atlas.operations["op-ann-rec"];
+        let hidden_intent = op.intent_seq;
+        let hidden_commit = op.commit_seq.unwrap();
+        let bob_map = plane.state.atlas.visible_seq_map(&bob);
+        assert_eq!(bob_map.position(hidden_intent), None);
+        assert_eq!(bob_map.position(hidden_commit), None);
+
+        let mut reply = HostedState::ok_envelope(
+            "r-rec-hidden",
+            MediationPosture::CooperativeGate,
+            "fos",
+            JsonValue::obj(vec![
+                ("op_id", JsonValue::str_val("op-ann-rec")),
+                ("method", JsonValue::str_val("mail.send")),
+                ("status", JsonValue::str_val("Committed")),
+                ("intent_seq", JsonValue::from(hidden_intent)),
+                ("commit_seq", JsonValue::from(hidden_commit)),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![("witness_seq", JsonValue::from(hidden_commit))]),
+                ),
+            ]),
+        );
+        plane
+            .state
+            .scope_reply_data(&mut reply, Method::OpReconcile, &bob_map);
+        let d = reply.get("data").unwrap();
+        assert!(
+            d.get("intent_seq").is_none(),
+            "hidden intent_seq: {reply:?}"
+        );
+        assert!(
+            d.get("commit_seq").is_none(),
+            "hidden commit_seq: {reply:?}"
+        );
+        assert!(
+            d.get("receipt")
+                .and_then(|r| r.get("witness_seq"))
+                .is_none(),
+            "hidden receipt.witness_seq: {reply:?}"
+        );
+        plane.remove();
+    }
+
+    /// Mail #59599 / #59656: `scope_reply_error` removes `error.evidence.witness_seq` on
+    /// `RECORDED_VIEW_NOT_UPDATED` when the record is hidden or unprojected.
+    #[test]
+    fn fos_59599_scope_reply_error_removes_unprojected_recorded_only_witness_seq() {
+        let mut plane = super::lease_tests::Plane::new("59599-reconly");
+        let bob = super::approval_tests::introduce(&mut plane, "bob", "d-bob");
+        let bob_map = plane.state.atlas.visible_seq_map(&bob);
+        let unprojected_seq = plane.state.witness.head_seq() + 1;
+        assert_eq!(bob_map.position(unprojected_seq), None);
+
+        let mut err = HostedState::err_envelope(
+            "r-reconly",
+            MediationPosture::CooperativeGate,
+            "fos",
+            "RECORDED_VIEW_NOT_UPDATED",
+            "the change is recorded, but the saved view is not updated",
+            JsonValue::obj(vec![
+                ("recorded", JsonValue::Bool(true)),
+                ("witness_seq", JsonValue::from(unprojected_seq)),
+            ]),
+        );
+        plane.state.scope_reply_error(&mut err, &bob_map);
+        let ev = err
+            .get("error")
+            .and_then(|e| e.get("evidence"))
+            .expect("evidence");
+        assert!(
+            ev.get("witness_seq").is_none(),
+            "unprojected RECORDED_VIEW_NOT_UPDATED witness_seq must be removed: {err:?}"
+        );
+        assert_eq!(ev.get("recorded"), Some(&JsonValue::Bool(true)));
+        plane.remove();
+    }
+
+    /// Mail #59648 / #59656: `CrashRecord.witness_seq` captures `witness.head_seq()` ("the log
+    /// up to here"), so `crash.list`, `crash.view`, and `crash.open-harvest` must all remap it
+    /// with `visible_at_or_before` rather than leaking the raw head when the crash happens right
+    /// after a hidden record (`Method::CrashOpenHarvest` was previously missing from
+    /// `witness_seq_is_head` and leaked the raw number on `9-up7`).
+    #[test]
+    fn fos_59648_crash_list_view_and_open_harvest_remap_head_witness_seq() {
+        let vault_key = "k".repeat(64);
+        let run_world = |tag: &str, with_hidden: bool| -> (bool, u64, u64) {
+            let mut plane = super::lease_tests::Plane::new(tag);
+            let oper = Caller::local("operator");
+            let ann = super::approval_tests::introduce(&mut plane, "ann", "d-ann");
+            let bob = super::approval_tests::introduce(&mut plane, "bob", "d-bob");
+
+            if with_hidden {
+                let m = plane.call_as_op(
+                    &ann,
+                    "op-ann-crash-h",
+                    "mail.send",
+                    &JsonValue::obj(vec![
+                        ("recipient", JsonValue::str_val("carol")),
+                        ("idempotency_key", JsonValue::str_val("k-ann-cr")),
+                        ("subject", JsonValue::str_val("hidden-before-crash")),
+                        ("body", JsonValue::str_val("secret")),
+                    ]),
+                );
+                assert_eq!(super::lease_tests::code(&m), "ok");
+            }
+
+            // Record a worker crash at the current `witness.head_seq()` (which lands on ann's
+            // hidden mail record when `with_hidden == true`).
+            let raw_head = plane.state.witness.head_seq();
+            plane
+                .state
+                .crashes
+                .store_local_crash_durable(CrashRecord::worker(
+                    "crash-59648",
+                    CrashKind::ComponentFault,
+                    "service.example",
+                    ExitStatus::from_raw(9),
+                    11,
+                    raw_head,
+                    "worker_pid=99 generation=1",
+                ))
+                .expect("store worker crash");
+            let seal = plane.call_as_op(
+                &oper,
+                "op-seal-59648",
+                "crash.seal-core",
+                &JsonValue::obj(vec![
+                    ("crash_id", JsonValue::str_val("crash-59648")),
+                    ("vault_key", JsonValue::str_val(&vault_key)),
+                ]),
+            );
+            assert_eq!(super::lease_tests::code(&seal), "ok", "{seal:?}");
+            let harvest = plane.call_as_op(
+                &oper,
+                "op-harv-59648",
+                "crash.harvest",
+                &JsonValue::obj(vec![
+                    ("active_slot", JsonValue::str_val("slot-b")),
+                    ("replay_last", JsonValue::Bool(true)),
+                ]),
+            );
+            assert_eq!(super::lease_tests::code(&harvest), "ok", "{harvest:?}");
+            let unlock = plane.call_as_op(
+                &oper,
+                "op-unlock-59648",
+                "crash.unlock-vault",
+                &JsonValue::obj(vec![("vault_key", JsonValue::str_val(&vault_key))]),
+            );
+            assert_eq!(super::lease_tests::code(&unlock), "ok", "{unlock:?}");
+
+            // Helper: bob proposes approval and operator votes yes.
+            let approve_for_bob = |plane: &mut super::lease_tests::Plane,
+                                   aid: &str,
+                                   method: &str,
+                                   effect_args: JsonValue| {
+                let raw_args = as_sent(method, effect_args).to_canonical_string();
+                let ch = plane.call_as_op(
+                    &bob,
+                    &format!("op-ch-{aid}"),
+                    "approval.challenge",
+                    &JsonValue::obj(vec![
+                        ("operation_id", JsonValue::str_val(aid)),
+                        ("effect_method", JsonValue::str_val(method)),
+                        ("effect_args", JsonValue::str_val(&raw_args)),
+                        (
+                            "compensation_summary",
+                            JsonValue::str_val("read-only crash view"),
+                        ),
+                        ("presence_nonce", JsonValue::str_val(format!("nonce-{aid}"))),
+                    ]),
+                );
+                assert_eq!(super::lease_tests::code(&ch), "ok", "{ch:?}");
+                let digest = ch
+                    .get("data")
+                    .and_then(|d| d.get("canonical_digest"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+                    .to_owned();
+                let vote = plane.call_as_op(
+                    &oper,
+                    &format!("op-vote-{aid}"),
+                    "approval.vote",
+                    &JsonValue::obj(vec![
+                        ("operation_id", JsonValue::str_val(aid)),
+                        ("signed_challenge_digest", JsonValue::str_val(&digest)),
+                        (
+                            "presented_compensation_summary",
+                            JsonValue::str_val("read-only crash view"),
+                        ),
+                        ("presence_nonce", JsonValue::str_val(format!("nonce-{aid}"))),
+                        ("approved", JsonValue::Bool(true)),
+                    ]),
+                );
+                assert_eq!(super::lease_tests::code(&vote), "ok", "{vote:?}");
+            };
+
+            // 1. crash.list (public clearance omits witness_seq completely; and if a
+            //    crashes[] entry carries witness_seq, scope_reply_fields remaps it with
+            //    visible_at_or_before).
+            let list =
+                plane.call_as_op(&bob, "op-bob-clist", "crash.list", &JsonValue::obj(vec![]));
+            assert_eq!(super::lease_tests::code(&list), "ok", "{list:?}");
+            let list_omits_seq = list
+                .get("data")
+                .unwrap()
+                .get("crashes")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .iter()
+                .all(|c| c.get("witness_seq").is_none());
+            let bob_map = plane.state.atlas.visible_seq_map(&bob);
+            let mut list_fields = BTreeMap::new();
+            list_fields.insert(
+                "crashes".to_string(),
+                JsonValue::Array(vec![JsonValue::obj(vec![(
+                    "witness_seq",
+                    JsonValue::from(raw_head),
+                )])]),
+            );
+            HostedState::scope_reply_fields(
+                &mut list_fields,
+                Some(Method::CrashList),
+                true,
+                &bob_map,
+            );
+            let list_scoped_seq = list_fields["crashes"].as_array().unwrap()[0]
+                .get("witness_seq")
+                .and_then(JsonValue::as_u64)
+                .unwrap();
+            assert_eq!(list_scoped_seq, bob_map.visible_at_or_before(raw_head));
+
+            // 2. crash.view (clearance = operator, approved for bob).
+            approve_for_bob(
+                &mut plane,
+                "ap-cview",
+                "crash.view",
+                JsonValue::obj(vec![
+                    ("crash_id", JsonValue::str_val("crash-59648")),
+                    ("clearance", JsonValue::str_val("operator")),
+                ]),
+            );
+            let view = plane.call_as_op(
+                &bob,
+                "op-bob-cview",
+                "crash.view",
+                &JsonValue::obj(vec![
+                    ("crash_id", JsonValue::str_val("crash-59648")),
+                    ("clearance", JsonValue::str_val("operator")),
+                    ("approval_op_id", JsonValue::str_val("ap-cview")),
+                ]),
+            );
+            assert_eq!(super::lease_tests::code(&view), "ok", "{view:?}");
+            let view_seq = view
+                .get("data")
+                .unwrap()
+                .get("witness_seq")
+                .and_then(JsonValue::as_u64)
+                .expect("crash.view witness_seq");
+
+            // 3. crash.open-harvest (clearance = operator, approved for bob).
+            approve_for_bob(
+                &mut plane,
+                "ap-copen",
+                "crash.open-harvest",
+                JsonValue::obj(vec![
+                    ("crash_id", JsonValue::str_val("crash-59648")),
+                    ("clearance", JsonValue::str_val("operator")),
+                ]),
+            );
+            let open = plane.call_as_op(
+                &bob,
+                "op-bob-copen",
+                "crash.open-harvest",
+                &JsonValue::obj(vec![
+                    ("crash_id", JsonValue::str_val("crash-59648")),
+                    ("clearance", JsonValue::str_val("operator")),
+                    ("approval_op_id", JsonValue::str_val("ap-copen")),
+                ]),
+            );
+            assert_eq!(super::lease_tests::code(&open), "ok", "{open:?}");
+            let open_seq = open
+                .get("data")
+                .unwrap()
+                .get("witness_seq")
+                .and_then(JsonValue::as_u64)
+                .expect("crash.open-harvest witness_seq");
+            if with_hidden {
+                assert!(
+                    open_seq < raw_head,
+                    "crash.open-harvest leaked raw witness_seq {raw_head} as {open_seq}: {open:?}"
+                );
+            }
+            assert_eq!(open_seq, view_seq);
+            assert_eq!(list_scoped_seq, view_seq);
+
+            plane.remove();
+            (list_omits_seq, view_seq, open_seq)
+        };
+
+        let world_a = run_world("59648-cr-a", false);
+        let world_b = run_world("59648-cr-b", true);
+        assert!(world_a.0);
+        assert_eq!(
+            world_a, world_b,
+            "crash.list / crash.view / crash.open-harvest diverged when hidden mail preceded the crash"
         );
     }
 }
@@ -26118,5 +28424,128 @@ while True:
         );
         #[cfg(not(target_os = "linux"))]
         let _ = deltas;
+    }
+
+    #[test]
+    fn depot_cancel_publish_after_failed_publish_root_respects_250ms_bound() {
+        let (root, jail) = profile("depot-cancel-bound");
+        let server = HostedServer::start(jail).unwrap();
+        let (offline_root, offline_jail) = profile("depot-offline-wait");
+        let offline = HostedState::open(offline_jail).unwrap();
+        assert_eq!(
+            offline.depot_lock_wait, None,
+            "operations without the server's turn must keep Depot's default long wait"
+        );
+        drop(offline);
+        fs::remove_dir_all(&offline_root).unwrap();
+
+        let mut state = server.state().lock().unwrap();
+        assert_eq!(state.depot_lock_wait, Some(SERVER_DEPOT_LOCK_WAIT));
+        let put = state
+            .depot
+            .put(
+                "hosted_mvp",
+                ObjectKind::Blob,
+                b"cancel-bound-payload",
+                &[],
+                "op-cancel-bound",
+                "alice",
+            )
+            .unwrap();
+
+        let depot_dir = root.join("depot");
+        let held = fs::File::open(&depot_dir).unwrap();
+        held.try_lock().unwrap();
+
+        // 1. A contended `publish_root` fails with `StoreBusy` within ~250 ms, not 5 s.
+        let started_pub = Instant::now();
+        let busy_pub = state.depot.publish_root(
+            "valid-root",
+            &put.pub_id,
+            &put.digest,
+            put.generation,
+            false,
+        );
+        let pub_waited = started_pub.elapsed();
+        assert!(
+            matches!(busy_pub, Err(DepotError::StoreBusy(_))),
+            "expected StoreBusy from publish_root, got {busy_pub:?}"
+        );
+        assert!(
+            pub_waited < Duration::from_millis(800),
+            "publish_root waited too long on held depot lock ({pub_waited:?})"
+        );
+
+        // 2. Clean-up `cancel_publish` after a failed `publish_root` also obeys the 250 ms cap.
+        let failed_pub = state.depot.publish_root(
+            "invalid root name",
+            &put.pub_id,
+            &put.digest,
+            put.generation,
+            false,
+        );
+        assert!(failed_pub.is_err());
+
+        let started_cancel = Instant::now();
+        let busy_cancel = state.depot.cancel_publish(&put.pub_id);
+        let cancel_waited = started_cancel.elapsed();
+        assert!(
+            matches!(busy_cancel, Err(DepotError::StoreBusy(_))),
+            "expected StoreBusy from cancel_publish cleanup, got {busy_cancel:?}"
+        );
+        assert!(
+            cancel_waited < Duration::from_millis(800),
+            "cancel_publish cleanup waited too long on held depot lock ({cancel_waited:?})"
+        );
+
+        held.unlock().unwrap();
+        drop(held);
+        state.depot.cancel_publish(&put.pub_id).unwrap();
+        drop(state);
+        assert!(server.shutdown().unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn roundtrip_unix_trickling_peer_hits_total_deadline() {
+        let (root, _) = profile("rt-trickle");
+        let sock = root.join("t.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drop(stream.set_read_timeout(Some(Duration::from_secs(2))));
+            drop(stream.set_write_timeout(Some(Duration::from_secs(1))));
+            let mut req_line = String::new();
+            drop(BufReader::new(&stream).read_line(&mut req_line));
+            let started = Instant::now();
+            if stream.write_all(b"{").is_ok() {
+                while !stop_c.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(5) {
+                    if stream.write_all(b" ").is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+
+        let req = JsonValue::obj(vec![("request_id", JsonValue::str_val("trickle-1"))]);
+        let started = Instant::now();
+        let res = roundtrip_unix_with_timeout(&sock, &req, Duration::from_millis(600));
+        let elapsed = started.elapsed();
+
+        stop.store(true, Ordering::SeqCst);
+        peer.join().unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(
+            matches!(res, Err(PlaneError::TransportInterrupted(_))),
+            "roundtrip_unix must fail with TransportInterrupted on trickling peer, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "roundtrip_unix allowed trickling peer to extend deadline ({elapsed:?})"
+        );
     }
 }

@@ -1,13 +1,17 @@
 //! POSIX shell evaluator & region-bound pipeline executor (`RUN.01 G3`, `plan §26.4`).
 #![forbid(unsafe_code)]
 
+use crate::completion::{
+    DryRunSupport, FosLookup, FosOptKind, fos_parent_usage, lookup_fos_command, shell_quote_arg,
+};
 use crate::ext4_volume::{DEFAULT_VOLUME_BLOCKS, EntryKind, Ext4Volume};
 use crate::ffsd_client::{Ext4Backend, FfsdClient, FfsdWatchDelivery};
 use crate::job_region::{JobBudget, JobRegion, ReversibilityClass, SIGINT_EXIT_CODE, StageSpec};
 use crate::parser::{AndOrOp, Command, CondExpr, RedirectKind, Word, WordPart, parse_script};
 use crate::plane_client::{
-    JsonVal, PlaneClient, PlaneError, PlaneReply, exit_for_class, how_to_ask, only_reads,
-    recovery_query, refusal, warnings_in,
+    JsonVal, MAX_FRAME_BYTES, PlaneClient, PlaneError, PlaneReply, RecoveryContext, RecoveryPlan,
+    exit_for_class, fixes_in, how_to_ask, only_reads_call, parse_json, recovery_plan, refusal,
+    refusal_with_fixes, warnings_in,
 };
 use nervec::plane_session::Deadline;
 use nervec::secret_input;
@@ -18,7 +22,6 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
-const SERVICES_STATE_PATH: &str = "/var/lib/fos/services.state";
 const ZONES_STATE_PATH: &str = "/var/lib/fos/zones.state";
 const MAX_CALL_DEPTH: usize = 64;
 
@@ -171,6 +174,17 @@ fn visible(json: &str) -> String {
     shown.collect()
 }
 
+fn append_fixes(line: &mut String, fixes: &[(String, String)]) {
+    for (command, rationale) in fixes {
+        let command = visible(command);
+        let rationale = visible(rationale);
+        line.push_str(&format!("\ntry: {command}"));
+        if !rationale.is_empty() {
+            line.push_str(&format!("\n  {rationale}"));
+        }
+    }
+}
+
 fn validate_zone_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.len() > 32
@@ -274,11 +288,8 @@ pub struct ZoneRecord {
     pub root_path: String,
     pub rights: String,
     pub state: String,
-    pub region_id: u64,
-    pub generation: u32,
     pub exec_count: u32,
     pub last_exec_mode: String,
-    pub active_token: Option<String>,
     pub host_root: Option<String>,
     /// What the hosted plane made the files from. The fixture has none.
     pub image_digest: Option<String>,
@@ -286,24 +297,19 @@ pub struct ZoneRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZoneRegistryState {
-    pub next_region_id: u64,
     pub zones: BTreeMap<String, ZoneRecord>,
-    pub revoked_tokens: Vec<String>,
 }
 
 impl ZoneRegistryState {
     pub fn empty() -> Self {
         Self {
-            next_region_id: 100,
             zones: BTreeMap::new(),
-            revoked_tokens: Vec::new(),
         }
     }
 
     fn encode(&self) -> Result<String, String> {
-        let mut out = format!("ZSTATE\t{}\n", self.next_region_id);
+        let mut out = String::new();
         for rec in self.zones.values() {
-            let tok = rec.active_token.as_deref().unwrap_or("-");
             let hr = rec.host_root.as_deref().unwrap_or("-");
             let digest = rec.image_digest.as_deref().unwrap_or("-");
             for (field, val) in [
@@ -313,7 +319,6 @@ impl ZoneRegistryState {
                 ("rights", rec.rights.as_str()),
                 ("state", rec.state.as_str()),
                 ("last_exec_mode", rec.last_exec_mode.as_str()),
-                ("active_token", tok),
                 ("host_root", hr),
                 ("image_digest", digest),
             ] {
@@ -322,39 +327,91 @@ impl ZoneRegistryState {
                 }
             }
             out.push_str(&format!(
-                "ZONE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{tok}\t{hr}\t{digest}\n",
+                "ZONE2\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{hr}\t{digest}\n",
                 rec.name,
                 rec.image,
                 rec.root_path,
                 rec.rights,
                 rec.state,
-                rec.region_id,
-                rec.generation,
                 rec.exec_count,
                 rec.last_exec_mode,
             ));
-        }
-        for rev in &self.revoked_tokens {
-            if rev.bytes().any(|b| b < 0x20 || b == 0x7f) {
-                return Err("zones.state revoked token contains control character".into());
-            }
-            out.push_str(&format!("ZREVOKED\t{rev}\n"));
         }
         Ok(out)
     }
 
     fn decode(text: &str) -> Result<Self, String> {
-        let mut next_region_id = 100u64;
         let mut zones = BTreeMap::new();
-        let mut revoked_tokens = Vec::new();
         for line in text.lines() {
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.first().copied() {
+                // Legacy header / revoked-token rows from pre-v2 images: validate syntax,
+                // ignore on read, and omit on the next write.
                 Some("ZSTATE") if parts.len() == 2 => {
-                    next_region_id = parts[1]
+                    let _ = parts[1]
                         .parse::<u64>()
                         .map_err(|_| "bad ZSTATE next_region_id".to_string())?;
                 }
+                Some("ZREVOKED") if parts.len() == 2 => {
+                    if parts[1].bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err("invalid ZREVOKED token".into());
+                    }
+                }
+                Some("ZONE2") if (9..=10).contains(&parts.len()) => {
+                    let name = parts[1];
+                    validate_zone_name(name)?;
+                    let image = parts[2];
+                    if image.is_empty() || image.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err(format!("invalid ZONE image `{image}`"));
+                    }
+                    let expected_root = format!("/zones/{name}");
+                    if parts[3] != expected_root {
+                        return Err(format!(
+                            "invalid ZONE root_path `{}` for zone `{name}` (expected `{expected_root}`)",
+                            parts[3]
+                        ));
+                    }
+                    if !matches!(parts[4], "rw" | "ro") {
+                        return Err(format!("invalid ZONE rights `{}`", parts[4]));
+                    }
+                    if !matches!(parts[5], "open" | "closed") {
+                        return Err(format!("invalid ZONE state `{}`", parts[5]));
+                    }
+                    let exec_count = parts[6]
+                        .parse::<u32>()
+                        .map_err(|_| "bad ZONE exec_count".to_string())?;
+                    if parts[7].bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err("invalid ZONE last_exec_mode".into());
+                    }
+                    let host_root = parts
+                        .get(8)
+                        .copied()
+                        .filter(|s| *s != "-" && !s.is_empty())
+                        .map(str::to_string);
+                    if let Some(ref hr) = host_root {
+                        validate_zone_host_root(hr)?;
+                    }
+                    let image_digest = parts.get(9).copied().filter(|s| *s != "-");
+                    if let Some(digest) = image_digest.filter(|digest| !is_digest(digest)) {
+                        return Err(format!("invalid ZONE image_digest `{digest}`"));
+                    }
+                    zones.insert(
+                        name.to_string(),
+                        ZoneRecord {
+                            name: name.to_string(),
+                            image: image.to_string(),
+                            root_path: expected_root,
+                            rights: parts[4].to_string(),
+                            state: parts[5].to_string(),
+                            exec_count,
+                            last_exec_mode: parts[7].to_string(),
+                            host_root,
+                            image_digest: image_digest.map(str::to_string),
+                        },
+                    );
+                }
+                // Legacy v1 ZONE rows carry removed region_id, generation, and active_token
+                // columns. Keep opening existing images while dropping those columns on rewrite.
                 Some("ZONE") if (11..=13).contains(&parts.len()) => {
                     let name = parts[1];
                     validate_zone_name(name)?;
@@ -375,26 +432,21 @@ impl ZoneRegistryState {
                     if !matches!(parts[5], "open" | "closed") {
                         return Err(format!("invalid ZONE state `{}`", parts[5]));
                     }
-                    if parts[9].bytes().any(|b| b < 0x20 || b == 0x7f) {
-                        return Err("invalid ZONE last_exec_mode".into());
-                    }
-                    let region_id = parts[6]
+                    let _ = parts[6]
                         .parse::<u64>()
                         .map_err(|_| "bad ZONE region_id".to_string())?;
-                    let generation = parts[7]
+                    let _ = parts[7]
                         .parse::<u32>()
                         .map_err(|_| "bad ZONE generation".to_string())?;
                     let exec_count = parts[8]
                         .parse::<u32>()
                         .map_err(|_| "bad ZONE exec_count".to_string())?;
-                    let active_token = if parts[10] == "-" {
-                        None
-                    } else {
-                        if parts[10].bytes().any(|b| b < 0x20 || b == 0x7f) {
-                            return Err("invalid ZONE active_token".into());
-                        }
-                        Some(parts[10].to_string())
-                    };
+                    if parts[9].bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err("invalid ZONE last_exec_mode".into());
+                    }
+                    if parts[10] != "-" && parts[10].bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err("invalid ZONE active_token".into());
+                    }
                     let host_root = parts
                         .get(11)
                         .copied()
@@ -415,141 +467,18 @@ impl ZoneRegistryState {
                             root_path: expected_root,
                             rights: parts[4].to_string(),
                             state: parts[5].to_string(),
-                            region_id,
-                            generation,
                             exec_count,
                             last_exec_mode: parts[9].to_string(),
-                            active_token,
                             host_root,
                             image_digest: image_digest.map(str::to_string),
                         },
                     );
                 }
-                Some("ZREVOKED") if parts.len() == 2 => {
-                    if parts[1].bytes().any(|b| b < 0x20 || b == 0x7f) {
-                        return Err("invalid ZREVOKED token".into());
-                    }
-                    revoked_tokens.push(parts[1].to_string());
-                }
                 Some("") | None => {}
                 _ => return Err(format!("corrupt zones.state line `{line}`")),
             }
         }
-        Ok(Self {
-            next_region_id,
-            zones,
-            revoked_tokens,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceRecord {
-    pub name: String,
-    pub state: String,
-    pub region_id: u64,
-    pub generation: u32,
-    pub restarts: u32,
-    pub active_token: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceSupervisionState {
-    pub next_region_id: u64,
-    pub services: BTreeMap<String, ServiceRecord>,
-    pub revoked_tokens: Vec<String>,
-}
-
-impl ServiceSupervisionState {
-    pub fn default_bootstrap() -> Self {
-        let mut services = BTreeMap::new();
-        for (idx, name) in ["ffsd", "witnessd", "example"].iter().enumerate() {
-            let rid = (idx as u64) + 1;
-            services.insert(
-                (*name).to_string(),
-                ServiceRecord {
-                    name: (*name).to_string(),
-                    state: "ready".into(),
-                    region_id: rid,
-                    generation: 1,
-                    restarts: 0,
-                    active_token: Some(format!("svc:{name}:r{rid}:g1:live")),
-                },
-            );
-        }
-        Self {
-            next_region_id: 4,
-            services,
-            revoked_tokens: Vec::new(),
-        }
-    }
-
-    fn encode(&self) -> String {
-        let mut out = format!("STATE\t{}\n", self.next_region_id);
-        for rec in self.services.values() {
-            let tok = rec.active_token.as_deref().unwrap_or("-");
-            out.push_str(&format!(
-                "SVC\t{}\t{}\t{}\t{}\t{}\t{tok}\n",
-                rec.name, rec.state, rec.region_id, rec.generation, rec.restarts
-            ));
-        }
-        for rev in &self.revoked_tokens {
-            out.push_str(&format!("REVOKED\t{rev}\n"));
-        }
-        out
-    }
-
-    fn decode(text: &str) -> Result<Self, String> {
-        let mut next_region_id = 1u64;
-        let mut services = BTreeMap::new();
-        let mut revoked_tokens = Vec::new();
-        for line in text.lines() {
-            let parts: Vec<&str> = line.split('\t').collect();
-            match parts.first().copied() {
-                Some("STATE") if parts.len() == 2 => {
-                    next_region_id = parts[1]
-                        .parse::<u64>()
-                        .map_err(|_| "bad STATE next_region_id".to_string())?;
-                }
-                Some("SVC") if parts.len() == 7 => {
-                    let region_id = parts[3]
-                        .parse::<u64>()
-                        .map_err(|_| "bad SVC region_id".to_string())?;
-                    let generation = parts[4]
-                        .parse::<u32>()
-                        .map_err(|_| "bad SVC generation".to_string())?;
-                    let restarts = parts[5]
-                        .parse::<u32>()
-                        .map_err(|_| "bad SVC restarts".to_string())?;
-                    let active_token = if parts[6] == "-" {
-                        None
-                    } else {
-                        Some(parts[6].to_string())
-                    };
-                    services.insert(
-                        parts[1].to_string(),
-                        ServiceRecord {
-                            name: parts[1].to_string(),
-                            state: parts[2].to_string(),
-                            region_id,
-                            generation,
-                            restarts,
-                            active_token,
-                        },
-                    );
-                }
-                Some("REVOKED") if parts.len() == 2 => {
-                    revoked_tokens.push(parts[1].to_string());
-                }
-                Some("") | None => {}
-                _ => return Err(format!("corrupt services.state line `{line}`")),
-            }
-        }
-        Ok(Self {
-            next_region_id,
-            services,
-            revoked_tokens,
-        })
+        Ok(Self { zones })
     }
 }
 
@@ -580,6 +509,7 @@ pub struct ShellState {
     pub last_status: i32,
     pub pipefail: bool,
     pub errexit: bool,
+    pub nounset: bool,
     pub exit_requested: Option<i32>,
     pub return_requested: Option<i32>,
     call_depth: usize,
@@ -592,15 +522,21 @@ pub struct ShellState {
     zone_jail_root: Option<String>,
     zone_host_root: Option<PathBuf>,
     zone_read_only: bool,
-    services: ServiceSupervisionState,
+    host_zones_dir: Option<PathBuf>,
     zones: ZoneRegistryState,
     plane_client: Option<PlaneClient>,
     /// The approval that the running `fos` command names.
     approval: Option<String>,
+    /// Dry-run preview mode for the running `fos` command, validated from `FOS_COMMANDS`.
+    dry_run: Option<DryRunSupport>,
+    /// Exact retry command (with `--idem <key>`) for a keyed `fos mail` write if its reply is lost.
+    mail_retry_cmd: Option<String>,
     /// Whether a pipe or `<` gives the running command its input.
     piped: bool,
     /// What it gave to the running `fos` command.
     given: Option<String>,
+    /// Optional override for `io::stdin().is_terminal()` (used in deterministic tests).
+    stdin_is_terminal: Option<bool>,
     commands_on_stdin: bool,
 }
 
@@ -624,6 +560,7 @@ impl ShellState {
             last_status: 0,
             pipefail: false,
             errexit: false,
+            nounset: false,
             exit_requested: None,
             return_requested: None,
             call_depth: 0,
@@ -636,12 +573,15 @@ impl ShellState {
             zone_jail_root: None,
             zone_host_root: None,
             zone_read_only: false,
-            services: ServiceSupervisionState::default_bootstrap(),
+            host_zones_dir: None,
             zones: ZoneRegistryState::empty(),
             plane_client: None,
             approval: None,
+            dry_run: None,
+            mail_retry_cmd: None,
             piped: false,
             given: None,
+            stdin_is_terminal: None,
             commands_on_stdin: false,
         }
     }
@@ -651,6 +591,11 @@ impl ShellState {
         self.plane_client = Some(PlaneClient::new(sock_path));
     }
 
+    /// Override terminal detection for standard input (used by tests to exercise terminal refusals).
+    pub fn set_stdin_is_terminal(&mut self, tty: bool) {
+        self.stdin_is_terminal = Some(tty);
+    }
+
     /// The standard input of this process has the commands, so no command can read it.
     pub fn commands_come_on_stdin(&mut self) {
         self.commands_on_stdin = true;
@@ -658,7 +603,14 @@ impl ShellState {
 
     /// The secret that a `fos` command needs: from its pipe or `<`, or else from whoever
     /// runs this shell.
-    fn secret(&mut self, command: &str, name: &str, stderr: &mut String) -> Result<String, i32> {
+    fn secret(
+        &mut self,
+        command: &str,
+        name: &str,
+        want_json: bool,
+        stdout: &mut String,
+        stderr: &mut String,
+    ) -> Result<String, i32> {
         let secret = match self.given.take() {
             Some(text) => secret_input::one_line(text.into_bytes()),
             None if io::stdin().is_terminal() => {
@@ -670,11 +622,24 @@ impl ShellState {
             None => secret_input::from_stdin(),
         };
         secret.map_err(|why| {
-            stderr.push_str(&format!("{command}: no {name}: {why}\n"));
-            match why.kind() {
+            let msg = format!("{command}: no {name}: {why}");
+            let exit = match why.kind() {
                 io::ErrorKind::Interrupted => SIGINT_EXIT_CODE,
                 _ => 2,
+            };
+            if want_json {
+                let code = if exit == SIGINT_EXIT_CODE {
+                    "INTERRUPTED"
+                } else {
+                    "MISSING_SECRET"
+                };
+                stdout.push_str(&refusal(code, "usage", &msg, "none", false, None));
+                stdout.push('\n');
+            } else {
+                stderr.push_str(&msg);
+                stderr.push('\n');
             }
+            exit
         })
     }
 
@@ -686,7 +651,7 @@ impl ShellState {
     }
 
     /// Open an existing standard ext4 root image or format & bootstrap a fresh FrankenOS root
-    /// (`/etc/os-release`, `/home/agent`, `/var/lib/fos/services.state`) if the file does not exist.
+    /// (`/etc/os-release`, `/home/agent`, `/var/lib/fos`) if the file does not exist.
     pub fn init_or_open_ext4_root(path: PathBuf) -> Result<Self, String> {
         if !path.is_file() {
             let mut vol = Ext4Volume::create_file(&path, DEFAULT_VOLUME_BLOCKS, "FrankenOS")
@@ -702,9 +667,6 @@ impl ShellState {
                 b"NAME=\"FrankenOS\"\nVERSION=\"0.1-g1\"\nID=frankenos\n",
             )
             .map_err(|e| format!("write /etc/os-release: {e}"))?;
-            let svc = ServiceSupervisionState::default_bootstrap();
-            vol.write_file(SERVICES_STATE_PATH, svc.encode().as_bytes())
-                .map_err(|e| format!("write {SERVICES_STATE_PATH}: {e}"))?;
         }
         Self::with_ext4_root(path)
     }
@@ -712,16 +674,6 @@ impl ShellState {
     pub fn mount_ext4_root(&mut self, path: PathBuf) -> Result<(), String> {
         let vol = Ext4Volume::open_file(&path)
             .map_err(|e| format!("mount ext4 root {}: {e}", path.display()))?;
-        match vol.read_file(SERVICES_STATE_PATH) {
-            Ok(raw) => {
-                let text = std::str::from_utf8(&raw)
-                    .map_err(|e| format!("corrupt {SERVICES_STATE_PATH}: non-utf8: {e}"))?;
-                self.services = ServiceSupervisionState::decode(text)
-                    .map_err(|e| format!("corrupt {SERVICES_STATE_PATH}: {e}"))?;
-            }
-            Err(e) if is_ext4_not_found(&e) => {}
-            Err(e) => return Err(format!("read {SERVICES_STATE_PATH}: {e}")),
-        }
         match vol.read_file(ZONES_STATE_PATH) {
             Ok(raw) => {
                 let text = std::str::from_utf8(&raw)
@@ -758,16 +710,6 @@ impl ShellState {
         expected_mount_gen: Option<u64>,
     ) -> Result<(), String> {
         let (client, _) = FfsdClient::connect(sock_path, client_id, expected_mount_gen)?;
-        match client.read_file(SERVICES_STATE_PATH) {
-            Ok(raw) => {
-                let text = std::str::from_utf8(&raw)
-                    .map_err(|e| format!("corrupt {SERVICES_STATE_PATH}: non-utf8: {e}"))?;
-                self.services = ServiceSupervisionState::decode(text)
-                    .map_err(|e| format!("corrupt {SERVICES_STATE_PATH}: {e}"))?;
-            }
-            Err(e) if is_ext4_not_found(&e) => {}
-            Err(e) => return Err(format!("read {SERVICES_STATE_PATH}: {e}")),
-        }
         match client.read_file(ZONES_STATE_PATH) {
             Ok(raw) => {
                 let text = std::str::from_utf8(&raw)
@@ -1173,19 +1115,9 @@ impl ShellState {
         }
     }
 
-    fn reload_services_if_mounted(&mut self) -> Result<(), String> {
+    fn reload_zones_if_mounted(&mut self) -> Result<(), String> {
         if self.has_ext4_root() {
             let vol = self.open_ext4()?;
-            match vol.read_file(SERVICES_STATE_PATH) {
-                Ok(raw) => {
-                    let text = std::str::from_utf8(&raw)
-                        .map_err(|e| format!("corrupt {SERVICES_STATE_PATH}: non-utf8: {e}"))?;
-                    self.services = ServiceSupervisionState::decode(text)
-                        .map_err(|e| format!("corrupt {SERVICES_STATE_PATH}: {e}"))?;
-                }
-                Err(e) if is_ext4_not_found(&e) => {}
-                Err(e) => return Err(format!("read {SERVICES_STATE_PATH}: {e}")),
-            }
             match vol.read_file(ZONES_STATE_PATH) {
                 Ok(raw) => {
                     let text = std::str::from_utf8(&raw)
@@ -1196,15 +1128,6 @@ impl ShellState {
                 Err(e) if is_ext4_not_found(&e) => {}
                 Err(e) => return Err(format!("read {ZONES_STATE_PATH}: {e}")),
             }
-        }
-        Ok(())
-    }
-
-    fn persist_services_if_mounted(&self) -> Result<(), String> {
-        if self.has_ext4_root() {
-            let mut vol = self.open_ext4()?;
-            vol.mkdir_p("/var/lib/fos")?;
-            vol.write_file(SERVICES_STATE_PATH, self.services.encode().as_bytes())?;
         }
         Ok(())
     }
@@ -1348,6 +1271,9 @@ impl ShellState {
                     }
                     codes.push(code);
                     cur_in = stage_out;
+                    if self.exit_requested.is_some() {
+                        break;
+                    }
                 }
                 let outcome = region.finish_pipeline(interrupted, &codes, self.pipefail);
                 self.job_regions_closed += 1;
@@ -1390,6 +1316,10 @@ impl ShellState {
                 let mut expanded = Vec::new();
                 for w in items {
                     expanded.extend(self.expand_word_to_fields(w, stderr));
+                    if let Some(code) = self.exit_requested {
+                        self.last_status = code;
+                        return code;
+                    }
                 }
                 let mut status = 0;
                 for val in expanded {
@@ -1406,11 +1336,11 @@ impl ShellState {
                 status
             }
             Command::While { cond, body } => {
+                const MAX_WHILE_ITERATIONS: usize = 10_000;
                 let mut status = 0;
-                let mut guard = 0usize;
+                let mut iterations = 0usize;
                 let prev_errexit = self.errexit;
-                while guard < 10_000 {
-                    guard += 1;
+                loop {
                     self.errexit = false;
                     let c = self.eval_command(cond, stdin, stdout, stderr);
                     self.errexit = prev_errexit;
@@ -1420,6 +1350,12 @@ impl ShellState {
                     if c != 0 {
                         break;
                     }
+                    if iterations >= MAX_WHILE_ITERATIONS {
+                        stderr.push_str("fos-sh: while: loop iteration limit (10000) exceeded\n");
+                        self.last_status = 1;
+                        return 1;
+                    }
+                    iterations += 1;
                     status = self.eval_command(body, stdin, stdout, stderr);
                     self.last_status = status;
                     if self.exit_requested.is_some() || self.return_requested.is_some() {
@@ -1437,11 +1373,12 @@ impl ShellState {
                 0
             }
             Command::DoubleBracket(expr) => {
-                let status = if self.eval_cond_ast(expr, stderr) {
-                    0
-                } else {
-                    1
-                };
+                let matched = self.eval_cond_ast(expr, stderr);
+                if let Some(code) = self.exit_requested {
+                    self.last_status = code;
+                    return code;
+                }
+                let status = if matched { 0 } else { 1 };
                 self.last_status = status;
                 status
             }
@@ -1453,15 +1390,27 @@ impl ShellState {
                 let mut expanded_argv = Vec::new();
                 for w in argv {
                     expanded_argv.extend(self.expand_word_to_fields(w, stderr));
+                    if let Some(code) = self.exit_requested {
+                        self.last_status = code;
+                        return code;
+                    }
                 }
                 if expanded_argv.is_empty() {
                     self.last_status = 0;
                     for asgn in assignments {
                         let val = self.expand_word_single(&asgn.value, stderr);
+                        if let Some(code) = self.exit_requested {
+                            self.last_status = code;
+                            return code;
+                        }
                         self.set_var(&asgn.name, val);
                     }
                     for r in redirects {
                         let target = self.expand_word_single(&r.target, stderr);
+                        if let Some(code) = self.exit_requested {
+                            self.last_status = code;
+                            return code;
+                        }
                         let res = match r.kind {
                             RedirectKind::StdinRead => self.fs_read_string(&target).map(|_| ()),
                             RedirectKind::StdoutTrunc | RedirectKind::StderrTrunc => self
@@ -1495,6 +1444,11 @@ impl ShellState {
                 let mut saved_vars = Vec::new();
                 for asgn in assignments {
                     let val = self.expand_word_single(&asgn.value, stderr);
+                    if let Some(code) = self.exit_requested {
+                        restore_vars(&mut self.vars, saved_vars);
+                        self.last_status = code;
+                        return code;
+                    }
                     let prev = self.vars.insert(asgn.name.clone(), val);
                     saved_vars.push((asgn.name.clone(), prev));
                 }
@@ -1507,6 +1461,11 @@ impl ShellState {
 
                 for r in redirects {
                     let target = self.expand_word_single(&r.target, stderr);
+                    if let Some(code) = self.exit_requested {
+                        restore_vars(&mut self.vars, saved_vars);
+                        self.last_status = code;
+                        return code;
+                    }
                     match r.kind {
                         RedirectKind::StdinRead => match self.fs_read_string(&target) {
                             Ok(s) => local_in = s,
@@ -1681,23 +1640,70 @@ impl ShellState {
                 0
             }
             "set" => {
+                let mut new_errexit = self.errexit;
+                let mut new_pipefail = self.pipefail;
+                let mut new_nounset = self.nounset;
                 let mut i = 0;
                 while i < args.len() {
-                    match args[i].as_str() {
-                        "-e" => self.errexit = true,
-                        "+e" => self.errexit = false,
-                        "-o" if args.get(i + 1).map(String::as_str) == Some("pipefail") => {
-                            self.pipefail = true;
-                            i += 1;
+                    let arg = args[i].as_str();
+                    let Some((enable, prefix, rest)) = arg
+                        .strip_prefix('-')
+                        .map(|r| (true, '-', r))
+                        .or_else(|| arg.strip_prefix('+').map(|r| (false, '+', r)))
+                    else {
+                        stderr.push_str(&format!("fos-sh: set: unknown option `{arg}`\n"));
+                        return 2;
+                    };
+                    if rest.is_empty() {
+                        stderr.push_str(&format!("fos-sh: set: unknown option `{arg}`\n"));
+                        return 2;
+                    }
+                    for (idx, ch) in rest.char_indices() {
+                        match ch {
+                            'e' => new_errexit = enable,
+                            'u' => new_nounset = enable,
+                            'o' => {
+                                let after = &rest[idx + ch.len_utf8()..];
+                                let opt = if !after.is_empty() {
+                                    after
+                                } else {
+                                    i += 1;
+                                    match args.get(i).map(String::as_str) {
+                                        Some(v) => v,
+                                        None => {
+                                            stderr.push_str(&format!(
+                                                "fos-sh: set: {prefix}o requires an option name\n"
+                                            ));
+                                            return 2;
+                                        }
+                                    }
+                                };
+                                match opt {
+                                    "pipefail" => new_pipefail = enable,
+                                    "errexit" => new_errexit = enable,
+                                    "nounset" => new_nounset = enable,
+                                    other => {
+                                        stderr.push_str(&format!(
+                                            "fos-sh: set: unknown {prefix}o option `{other}`\n"
+                                        ));
+                                        return 2;
+                                    }
+                                }
+                                break;
+                            }
+                            other => {
+                                stderr.push_str(&format!(
+                                    "fos-sh: set: unknown option `{prefix}{other}`\n"
+                                ));
+                                return 2;
+                            }
                         }
-                        "+o" if args.get(i + 1).map(String::as_str) == Some("pipefail") => {
-                            self.pipefail = false;
-                            i += 1;
-                        }
-                        _ => {}
                     }
                     i += 1;
                 }
+                self.errexit = new_errexit;
+                self.pipefail = new_pipefail;
+                self.nounset = new_nounset;
                 0
             }
             "exit" => {
@@ -1803,7 +1809,7 @@ impl ShellState {
                 }
             }
             "wc" => self.builtin_wc(args, stdin, stdout, stderr),
-            "tr" => builtin_tr(args, stdin, stdout),
+            "tr" => builtin_tr(args, stdin, stdout, stderr),
             "grep" => self.builtin_grep(args, stdin, stdout, stderr),
             "sort" => self.builtin_sort(args, stdin, stdout, stderr),
             "uniq" => self.builtin_uniq(args, stdin, stdout, stderr),
@@ -1826,11 +1832,17 @@ impl ShellState {
     pub fn expand_word_single(&mut self, word: &Word, stderr: &mut String) -> String {
         let mut out = String::new();
         for part in &word.parts {
+            if self.exit_requested.is_some() {
+                break;
+            }
             match part {
                 WordPart::Literal(s) | WordPart::SingleQuoted(s) => out.push_str(s),
                 WordPart::DoubleQuoted(inner) => {
                     for ip in inner {
                         self.expand_part_into(ip, &mut out, stderr);
+                        if self.exit_requested.is_some() {
+                            break;
+                        }
                     }
                 }
                 other => self.expand_part_into(other, &mut out, stderr),
@@ -1841,74 +1853,163 @@ impl ShellState {
 
     /// Expand a shell word into 0, 1, or N fields preserving exact POSIX quote & IFS rules:
     /// - Quoted parts (`'...'`, `"..."`) NEVER split on IFS and keep empty words (`""`).
-    /// - Unquoted `$VAR` and `$(...)` split on IFS whitespace characters.
+    /// - Unquoted `$VAR`, `$(...)`, and unquoted parts of `${var:-default}` split on IFS
+    ///   whitespace characters while quoted parts inside `${var:-default}` stay intact.
     pub fn expand_word_to_fields(&mut self, word: &Word, stderr: &mut String) -> Vec<String> {
+        struct SplitState<'a> {
+            ifs_chars: &'a [char],
+            fields: Vec<String>,
+            current: String,
+            has_token: bool,
+        }
+
+        impl SplitState<'_> {
+            fn push_split(&mut self, val: &str) {
+                if self.ifs_chars.is_empty() {
+                    if !val.is_empty() {
+                        self.current.push_str(val);
+                        self.has_token = true;
+                    }
+                    return;
+                }
+                for ch in val.chars() {
+                    if self.ifs_chars.contains(&ch) {
+                        if self.has_token {
+                            self.fields.push(std::mem::take(&mut self.current));
+                            self.has_token = false;
+                        }
+                    } else {
+                        self.current.push(ch);
+                        self.has_token = true;
+                    }
+                }
+            }
+
+            fn expand_parts(
+                &mut self,
+                sh: &mut ShellState,
+                parts: &[WordPart],
+                split_literals: bool,
+                stderr: &mut String,
+            ) {
+                for part in parts {
+                    if sh.exit_requested.is_some() {
+                        break;
+                    }
+                    match part {
+                        WordPart::Literal(s) => {
+                            if split_literals {
+                                self.push_split(s);
+                            } else {
+                                self.current.push_str(s);
+                                self.has_token = true;
+                            }
+                        }
+                        WordPart::SingleQuoted(s) => {
+                            self.current.push_str(s);
+                            self.has_token = true;
+                        }
+                        WordPart::DoubleQuoted(inner) => {
+                            self.has_token = true;
+                            for ip in inner {
+                                sh.expand_part_into(ip, &mut self.current, stderr);
+                                if sh.exit_requested.is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                        WordPart::ParamDefault {
+                            name,
+                            colon,
+                            default,
+                        } => {
+                            let existing = sh.lookup_param(name);
+                            let use_existing = match &existing {
+                                Some(v) if *colon => !v.is_empty(),
+                                Some(_) => true,
+                                None => false,
+                            };
+                            if use_existing {
+                                if let Some(v) = existing {
+                                    self.push_split(&v);
+                                }
+                            } else {
+                                self.expand_parts(sh, default, true, stderr);
+                            }
+                        }
+                        WordPart::Var(_) | WordPart::SpecialVar(_) | WordPart::CmdSubst(_) => {
+                            let mut val = String::new();
+                            sh.expand_part_into(part, &mut val, stderr);
+                            if sh.exit_requested.is_some() {
+                                break;
+                            }
+                            self.push_split(&val);
+                        }
+                    }
+                }
+            }
+        }
+
         let ifs = self.get_var("IFS");
         let ifs_chars: Vec<char> = if ifs.is_empty() {
             Vec::new()
         } else {
             ifs.chars().collect()
         };
+        let mut state = SplitState {
+            ifs_chars: &ifs_chars,
+            fields: Vec::new(),
+            current: String::new(),
+            has_token: false,
+        };
+        state.expand_parts(self, &word.parts, false, stderr);
+        if state.has_token {
+            state.fields.push(state.current);
+        }
+        state.fields
+    }
 
-        let mut fields: Vec<String> = Vec::new();
-        let mut current = String::new();
-        let mut has_token = false;
-
-        for part in &word.parts {
-            match part {
-                WordPart::Literal(s) => {
-                    current.push_str(s);
-                    has_token = true;
-                }
-                WordPart::SingleQuoted(s) => {
-                    current.push_str(s);
-                    has_token = true;
-                }
-                WordPart::DoubleQuoted(inner) => {
-                    has_token = true;
-                    for ip in inner {
-                        self.expand_part_into(ip, &mut current, stderr);
-                    }
-                }
-                WordPart::Var(_) | WordPart::SpecialVar(_) | WordPart::CmdSubst(_) => {
-                    let mut val = String::new();
-                    self.expand_part_into(part, &mut val, stderr);
-                    if ifs_chars.is_empty() {
-                        if !val.is_empty() {
-                            current.push_str(&val);
-                            has_token = true;
-                        }
-                    } else {
-                        for ch in val.chars() {
-                            if ifs_chars.contains(&ch) {
-                                if has_token {
-                                    fields.push(std::mem::take(&mut current));
-                                    has_token = false;
-                                }
-                            } else {
-                                current.push(ch);
-                                has_token = true;
-                            }
-                        }
-                    }
-                }
+    fn lookup_param(&self, name: &str) -> Option<String> {
+        match name {
+            "?" => Some(self.last_status.to_string()),
+            "#" => Some(self.positional.len().to_string()),
+            "@" | "*" => Some(self.positional.join(" ")),
+            "0" | "$" => Some(String::new()),
+            s if s.len() == 1 && matches!(s.as_bytes()[0], b'1'..=b'9') => {
+                let idx = (s.as_bytes()[0] - b'1') as usize;
+                self.positional.get(idx).cloned()
             }
+            _ => self.vars.get(name).cloned(),
         }
-        if has_token {
-            fields.push(current);
-        }
-        fields
+    }
+
+    fn nounset_error(&mut self, name: &str, stderr: &mut String) {
+        stderr.push_str(&format!("fos-sh: {name}: parameter not set\n"));
+        self.last_status = 2;
+        self.exit_requested = Some(2);
     }
 
     fn expand_part_into(&mut self, part: &WordPart, out: &mut String, stderr: &mut String) {
+        if self.exit_requested.is_some() {
+            return;
+        }
         match part {
             WordPart::Literal(s) | WordPart::SingleQuoted(s) => out.push_str(s),
             WordPart::DoubleQuoted(inner) => {
                 for ip in inner {
                     self.expand_part_into(ip, out, stderr);
+                    if self.exit_requested.is_some() {
+                        return;
+                    }
                 }
             }
-            WordPart::Var(name) => out.push_str(&self.get_var(name)),
+            WordPart::Var(name) => {
+                if let Some(v) = self.vars.get(name) {
+                    out.push_str(v);
+                } else if self.nounset {
+                    self.nounset_error(name, stderr);
+                }
+            }
             WordPart::SpecialVar(ch) => match ch {
                 '?' => out.push_str(&self.last_status.to_string()),
                 '#' => out.push_str(&self.positional.len().to_string()),
@@ -1917,10 +2018,37 @@ impl ShellState {
                     let idx = (*ch as usize) - ('1' as usize);
                     if let Some(v) = self.positional.get(idx) {
                         out.push_str(v);
+                    } else if self.nounset {
+                        let name = ch.to_string();
+                        self.nounset_error(&name, stderr);
                     }
                 }
                 _ => {}
             },
+            WordPart::ParamDefault {
+                name,
+                colon,
+                default,
+            } => {
+                let existing = self.lookup_param(name);
+                let use_existing = match &existing {
+                    Some(v) if *colon => !v.is_empty(),
+                    Some(_) => true,
+                    None => false,
+                };
+                if use_existing {
+                    if let Some(v) = existing {
+                        out.push_str(&v);
+                    }
+                } else {
+                    for dp in default {
+                        self.expand_part_into(dp, out, stderr);
+                        if self.exit_requested.is_some() {
+                            return;
+                        }
+                    }
+                }
+            }
             WordPart::CmdSubst(script) => {
                 if self.call_depth >= MAX_CALL_DEPTH {
                     stderr.push_str(&format!(
@@ -2029,6 +2157,9 @@ impl ShellState {
     }
 
     fn eval_cond_ast_depth(&mut self, expr: &CondExpr, stderr: &mut String, depth: usize) -> bool {
+        if self.exit_requested.is_some() {
+            return false;
+        }
         if depth > MAX_CALL_DEPTH {
             stderr.push_str("fos-sh: [[: conditional nesting depth exceeded\n");
             return false;
@@ -2183,38 +2314,59 @@ impl ShellState {
     }
 
     fn builtin_ls(&self, args: &[String], stdout: &mut String, stderr: &mut String) -> i32 {
-        let long = args.iter().any(|a| a == "-l" || a == "-la" || a == "-al");
-        let targets: Vec<&str> = args
-            .iter()
-            .filter(|a| !a.starts_with('-'))
-            .map(String::as_str)
-            .collect();
+        let mut long = false;
+        let mut end_of_opts = false;
+        let mut targets: Vec<&str> = Vec::new();
+        for a in args {
+            if !end_of_opts && a == "--" {
+                end_of_opts = true;
+                continue;
+            }
+            if !end_of_opts && a.starts_with('-') && a.len() > 1 {
+                for ch in a[1..].chars() {
+                    match ch {
+                        'l' => long = true,
+                        'a' | '1' => {}
+                        other => {
+                            stderr.push_str(&format!("ls: unknown option `-{other}`\n"));
+                            return 2;
+                        }
+                    }
+                }
+            } else {
+                targets.push(a.as_str());
+            }
+        }
         let paths = if targets.is_empty() {
             vec!["."]
         } else {
             targets
         };
+        let mut status = 0;
         for p in paths {
             if self.has_ext4_root() {
                 let resolved = match self.resolve_ext4_path_checked(p) {
                     Ok(r) => r,
                     Err(e) => {
                         stderr.push_str(&format!("ls: {p}: {e}\n"));
-                        return 1;
+                        status = 1;
+                        continue;
                     }
                 };
                 let vol = match self.open_ext4() {
                     Ok(v) => v,
                     Err(e) => {
                         stderr.push_str(&format!("ls: {p}: {e}\n"));
-                        return 1;
+                        status = 1;
+                        continue;
                     }
                 };
                 let st = match vol.stat(&resolved) {
                     Ok(s) => s,
                     Err(e) => {
                         stderr.push_str(&format!("ls: {p}: {e}\n"));
-                        return 1;
+                        status = 1;
+                        continue;
                     }
                 };
                 if st.kind == EntryKind::File {
@@ -2234,14 +2386,20 @@ impl ShellState {
                                 } else {
                                     format!("{resolved}/{}", e.name)
                                 };
-                                let cst = vol.stat(&child_path).ok();
+                                let cst = match vol.stat(&child_path) {
+                                    Ok(s) => s,
+                                    Err(err) => {
+                                        stderr.push_str(&format!("ls: {child_path}: {err}\n"));
+                                        status = 1;
+                                        continue;
+                                    }
+                                };
                                 let kind_ch = if e.kind == EntryKind::Directory {
                                     'd'
                                 } else {
                                     '-'
                                 };
-                                let sz = cst.map(|s| s.size).unwrap_or(0);
-                                stdout.push_str(&format!("{kind_ch} {:>6} {}\n", sz, e.name));
+                                stdout.push_str(&format!("{kind_ch} {:>6} {}\n", cst.size, e.name));
                             } else {
                                 stdout.push_str(&format!("{}\n", e.name));
                             }
@@ -2249,7 +2407,7 @@ impl ShellState {
                     }
                     Err(e) => {
                         stderr.push_str(&format!("ls: {p}: {e}\n"));
-                        return 1;
+                        status = 1;
                     }
                 }
             } else {
@@ -2258,13 +2416,15 @@ impl ShellState {
                         Ok(hp) => hp,
                         Err(e) => {
                             stderr.push_str(&format!("ls: {p}: {e}\n"));
-                            return 1;
+                            status = 1;
+                            continue;
                         }
                     }
                 } else {
                     if let Err(e) = self.check_host_fs_allowed() {
                         stderr.push_str(&format!("ls: {p}: {e}\n"));
-                        return 1;
+                        status = 1;
+                        continue;
                     }
                     PathBuf::from(p)
                 };
@@ -2278,36 +2438,57 @@ impl ShellState {
                     }
                     Ok(_) => match fs::read_dir(&target_path) {
                         Ok(rd) => {
-                            let mut entries: Vec<(String, bool, u64)> = rd
-                                .filter_map(Result::ok)
-                                .map(|e| {
-                                    let name = e.file_name().to_string_lossy().to_string();
-                                    let meta = if self.zone_host_root.is_some() {
-                                        let sym = fs::symlink_metadata(e.path()).ok();
-                                        if sym.as_ref().is_some_and(|m| m.file_type().is_symlink())
-                                        {
-                                            let child_rel = if p == "." || p.is_empty() {
-                                                name.clone()
-                                            } else if p == "/" {
-                                                format!("/{name}")
-                                            } else {
-                                                format!("{}/{name}", p.trim_end_matches('/'))
-                                            };
-                                            self.resolve_host_zone_path(&child_rel)
-                                                .ok()
-                                                .and_then(|hp| fs::metadata(hp).ok())
-                                                .or(sym)
-                                        } else {
-                                            sym
+                            let mut entries: Vec<(String, bool, u64)> = Vec::new();
+                            for entry_res in rd {
+                                let e = match entry_res {
+                                    Ok(e) => e,
+                                    Err(err) => {
+                                        stderr.push_str(&format!("ls: {p}: {err}\n"));
+                                        status = 1;
+                                        continue;
+                                    }
+                                };
+                                let name = e.file_name().to_string_lossy().to_string();
+                                if !long {
+                                    entries.push((name, false, 0));
+                                    continue;
+                                }
+                                let meta = if self.zone_host_root.is_some() {
+                                    let sym = match fs::symlink_metadata(e.path()) {
+                                        Ok(m) => m,
+                                        Err(err) => {
+                                            stderr.push_str(&format!("ls: {name}: {err}\n"));
+                                            status = 1;
+                                            continue;
                                         }
-                                    } else {
-                                        e.metadata().ok()
                                     };
-                                    let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-                                    let len = meta.as_ref().map_or(0, |m| m.len());
-                                    (name, is_dir, len)
-                                })
-                                .collect();
+                                    if sym.file_type().is_symlink() {
+                                        let child_rel = if p == "." || p.is_empty() {
+                                            name.clone()
+                                        } else if p == "/" {
+                                            format!("/{name}")
+                                        } else {
+                                            format!("{}/{name}", p.trim_end_matches('/'))
+                                        };
+                                        self.resolve_host_zone_path(&child_rel)
+                                            .ok()
+                                            .and_then(|hp| fs::metadata(hp).ok())
+                                            .unwrap_or(sym)
+                                    } else {
+                                        sym
+                                    }
+                                } else {
+                                    match e.metadata() {
+                                        Ok(m) => m,
+                                        Err(err) => {
+                                            stderr.push_str(&format!("ls: {name}: {err}\n"));
+                                            status = 1;
+                                            continue;
+                                        }
+                                    }
+                                };
+                                entries.push((name, meta.is_dir(), meta.len()));
+                            }
                             entries.sort_by(|a, b| a.0.cmp(&b.0));
                             for (name, is_dir, len) in entries {
                                 if long {
@@ -2320,26 +2501,37 @@ impl ShellState {
                         }
                         Err(e) => {
                             stderr.push_str(&format!("ls: {p}: {e}\n"));
-                            return 1;
+                            status = 1;
                         }
                     },
                     Err(e) => {
                         stderr.push_str(&format!("ls: {p}: {e}\n"));
-                        return 1;
+                        status = 1;
                     }
                 }
             }
         }
-        0
+        status
     }
 
     fn builtin_mkdir(&self, args: &[String], stderr: &mut String) -> i32 {
-        let parents = args.iter().any(|a| a == "-p");
-        let dirs: Vec<&str> = args
-            .iter()
-            .filter(|a| !a.starts_with('-'))
-            .map(String::as_str)
-            .collect();
+        let mut parents = false;
+        let mut end_of_opts = false;
+        let mut dirs: Vec<&str> = Vec::new();
+        for a in args {
+            if !end_of_opts && a == "--" {
+                end_of_opts = true;
+                continue;
+            }
+            if !end_of_opts && a == "-p" {
+                parents = true;
+            } else if !end_of_opts && a.starts_with('-') && a.len() > 1 {
+                stderr.push_str(&format!("mkdir: unknown option `{a}`\n"));
+                return 2;
+            } else {
+                dirs.push(a.as_str());
+            }
+        }
         if dirs.is_empty() {
             stderr.push_str("mkdir: missing operand\n");
             return 1;
@@ -2828,13 +3020,25 @@ impl ShellState {
     }
 
     fn builtin_fos(&mut self, args: &[String], stdout: &mut String, stderr: &mut String) -> i32 {
+        self.approval = None;
+        self.dry_run = None;
+        self.mail_retry_cmd = None;
+        if let Some(client) = &mut self.plane_client {
+            client.deadline = Deadline::default();
+        }
         if self.zone_jail_root.is_some() || self.zone_host_root.is_some() {
             // Confined zones may use jail-scoped filesystem watches and subtree path leases
             // under their own zone-scoped `ffsd` activation (`FOS-INV-10`, `FOS-INV-18`,
             // `FOS-INV-50`), while every host control-plane subcommand stays fail-closed.
             return match args.first().map(String::as_str) {
-                Some("watch") => self.builtin_fos_watch(&args[1..], stdout, stderr),
-                Some("fs-lease") => self.builtin_fos_fs_lease(&args[1..], stdout, stderr),
+                Some("watch") => match validate_fos_command(args, false, stdout, stderr) {
+                    Ok(v) => self.builtin_fos_watch(&v.args[1..], v.want_json, stdout, stderr),
+                    Err(code) => code,
+                },
+                Some("fs-lease") => match validate_fos_command(args, false, stdout, stderr) {
+                    Ok(v) => self.builtin_fos_fs_lease(&v.args[1..], v.want_json, stdout, stderr),
+                    Err(code) => code,
+                },
                 _ => {
                     stderr.push_str(
                         "PERMISSION_DENIED: host control plane unavailable inside confined zone\n",
@@ -2843,186 +3047,47 @@ impl ShellState {
                 }
             };
         }
-        if let Err(e) = self.reload_services_if_mounted() {
+        if let Err(e) = self.reload_zones_if_mounted() {
             stderr.push_str(&format!("fos: state reload failed: {e}\n"));
             return INTERNAL;
         }
-        let mut args = args.to_vec();
-        self.approval = None;
-        // What follows `--` belongs to a program in a zone.
-        let mut ours = args.iter().take_while(|arg| *arg != "--");
-        if let Some(at) = ours.position(|arg| arg == "--require-approval") {
-            args.remove(at);
-            if at == args.len() {
-                stderr.push_str("fos: --require-approval requires the name of an approval\n");
-                return 2;
-            }
-            self.approval = Some(args.remove(at));
+        let validated =
+            match validate_fos_command(args, self.plane_client.is_some(), stdout, stderr) {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+        self.approval = validated.approval;
+        self.dry_run = validated.dry_run;
+        if let (Some(client), Some(deadline)) = (&mut self.plane_client, validated.deadline) {
+            client.deadline = deadline;
         }
-        let mut deadline = None;
-        let mut ours = args.iter().take_while(|arg| *arg != "--");
-        if let Some(at) = ours.position(|arg| arg == "--deadline") {
-            deadline = args.get(at + 1).and_then(|said| Deadline::parse(said));
-            if deadline.is_none() {
-                stderr.push_str(&format!("fos: --deadline takes {}\n", Deadline::FORM));
-                return 2;
-            }
-            args.drain(at..at + 2);
-        }
-        if let Some(client) = &mut self.plane_client {
-            client.deadline = deadline.unwrap_or_default();
-        } else if deadline.is_some() {
-            stderr.push_str("fos: --deadline is for requests to a plane, and none is connected\n");
-            return 2;
-        }
-        let Some((sub, rest)) = args.split_first() else {
-            stderr.push_str(
-                "usage: fos <situation|doctor|confinement|config|fsck|sync|service|zone|watch|fs-lease|mcp|image|approval|secret|op|atlas|budget|lease|edit|edit-status|undo|swarm|fork|fork-edit|compare|promote|discard> ...\n",
-            );
+        let want_json = validated.want_json;
+        let Some((sub, rest)) = validated.args.split_first() else {
+            stderr.push_str(fos_parent_usage(""));
+            stderr.push('\n');
             return 2;
         };
         match sub.as_str() {
-            "situation" => {
-                let want_json = rest.iter().any(|a| a == "--json");
-                if want_json {
-                    return match self.call_hosted_plane(
-                        "operator",
-                        "workspace.situation",
-                        JsonVal::obj(vec![]),
-                        true,
-                        stdout,
-                        stderr,
-                    ) {
-                        Ok(_) => 0,
-                        Err(code) => code,
-                    };
-                }
-                let ready = self
-                    .services
-                    .services
-                    .values()
-                    .filter(|s| s.state == "ready")
-                    .count();
-                let total = self.services.services.len();
-                let zones_open = self
-                    .zones
-                    .zones
-                    .values()
-                    .filter(|z| z.state == "open")
-                    .count();
-                let zones_total = self.zones.zones.len();
-                stdout.push_str("embedding=Hosted\n");
-                if let Some(client) = &self.ffsd_client {
-                    match client.fsck_validate() {
-                        Ok((rep, durable_seq)) => stdout.push_str(&format!(
-                            "root_fs=ffsd(unix:{},gen={},client={}) fsck=valid label={} durable_seq={} free_blocks={}/{} free_inodes={}/{} files={} dirs={}\n",
-                            client.sock_path().display(),
-                            client.mount_gen(),
-                            client.client_id(),
-                            rep.volume_name,
-                            durable_seq,
-                            rep.free_blocks,
-                            rep.block_count,
-                            rep.free_inodes,
-                            rep.inode_count,
-                            rep.reachable_files,
-                            rep.reachable_dirs
-                        )),
-                        Err(e) => stdout.push_str(&format!(
-                            "root_fs=ffsd(unix:{},gen={},client={}) fsck=ERROR({e})\n",
-                            client.sock_path().display(),
-                            client.mount_gen(),
-                            client.client_id()
-                        )),
-                    }
-                } else if let Some(p) = self.ext4_root_path.as_deref() {
-                    match Ext4Volume::open_file(p).and_then(|v| v.fsck_validate()) {
-                        Ok(rep) => stdout.push_str(&format!(
-                            "root_fs=ext4({}) fsck=valid label={} free_blocks={}/{} free_inodes={}/{} files={} dirs={}\n",
-                            p.display(),
-                            rep.volume_name,
-                            rep.free_blocks,
-                            rep.block_count,
-                            rep.free_inodes,
-                            rep.inode_count,
-                            rep.reachable_files,
-                            rep.reachable_dirs
-                        )),
-                        Err(e) => stdout.push_str(&format!(
-                            "root_fs=ext4({}) fsck=ERROR({e})\n",
-                            p.display()
-                        )),
-                    }
-                } else {
-                    stdout.push_str("root_fs=host\n");
-                }
-                stdout.push_str(&format!(
-                    "services_ready={ready}/{total} zones_open={zones_open}/{zones_total} job_regions_closed={} last_region_quiescent={} revoked_tokens={}\n",
-                    self.job_regions_closed,
-                    self.last_region_quiescent,
-                    self.services.revoked_tokens.len() + self.zones.revoked_tokens.len()
-                ));
-                if self.plane_client.is_some() {
-                    match self.call_hosted_plane(
-                        "operator",
-                        "workspace.situation",
-                        JsonVal::obj(vec![]),
-                        false,
-                        stdout,
-                        stderr,
-                    ) {
-                        Ok(rep) => {
-                            let seq = rep
-                                .data
-                                .get("witness_head_seq")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let leases = rep
-                                .data
-                                .get("active_leases")
-                                .and_then(JsonVal::as_array)
-                                .map(<[JsonVal]>::len)
-                                .unwrap_or(0);
-                            let forks = rep
-                                .data
-                                .get("branches")
-                                .and_then(JsonVal::as_array)
-                                .map(<[JsonVal]>::len)
-                                .unwrap_or(0);
-                            let avail = rep
-                                .data
-                                .get("root_budget")
-                                .and_then(|b| b.get("available"))
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let total_b = rep
-                                .data
-                                .get("root_budget")
-                                .and_then(|b| b.get("total_grant"))
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let cut = rep
-                                .data
-                                .get("atlas_cut_digest")
-                                .and_then(JsonVal::as_str)
-                                .unwrap_or("-");
-                            let cut_short = prefix_utf8(cut, 16);
-                            stdout.push_str(&format!(
-                                "plane=connected posture={} witness_head_seq={seq} active_leases={leases} active_forks={forks} budget={avail}/{total_b} atlas_cut={cut_short}\n",
-                                rep.posture
-                            ));
-                            0
-                        }
-                        Err(code) => code,
-                    }
-                } else {
-                    0
-                }
-            }
+            "situation" => self.builtin_fos_situation(rest, want_json, stdout, stderr),
             "fsck" => {
                 if let Some(client) = &self.ffsd_client {
                     match client.fsck_validate() {
                         Ok((rep, durable_seq)) => {
+                            if !rep.valid {
+                                stderr.push_str(&format!(
+                                    "ext4_fsck=failed backend=ffsd mount_gen={} durable_seq={} label={} blocks={} free_blocks={} inodes={} free_inodes={} files={} dirs={}\n",
+                                    client.mount_gen(),
+                                    durable_seq,
+                                    rep.volume_name,
+                                    rep.block_count,
+                                    rep.free_blocks,
+                                    rep.inode_count,
+                                    rep.free_inodes,
+                                    rep.reachable_files,
+                                    rep.reachable_dirs
+                                ));
+                                return FINDINGS;
+                            }
                             stdout.push_str(&format!(
                                 "ext4_fsck=valid backend=ffsd mount_gen={} durable_seq={} label={} blocks={} free_blocks={} inodes={} free_inodes={} files={} dirs={}\n",
                                 client.mount_gen(),
@@ -3045,6 +3110,19 @@ impl ShellState {
                 } else if let Some(p) = self.ext4_root_path.as_deref() {
                     match Ext4Volume::open_file(p).and_then(|v| v.fsck_validate()) {
                         Ok(rep) => {
+                            if !rep.valid {
+                                stderr.push_str(&format!(
+                                    "ext4_fsck=failed label={} blocks={} free_blocks={} inodes={} free_inodes={} files={} dirs={}\n",
+                                    rep.volume_name,
+                                    rep.block_count,
+                                    rep.free_blocks,
+                                    rep.inode_count,
+                                    rep.free_inodes,
+                                    rep.reachable_files,
+                                    rep.reachable_dirs
+                                ));
+                                return FINDINGS;
+                            }
                             stdout.push_str(&format!(
                                 "ext4_fsck=valid label={} blocks={} free_blocks={} inodes={} free_inodes={} files={} dirs={}\n",
                                 rep.volume_name,
@@ -3071,6 +3149,18 @@ impl ShellState {
                 if let Some(client) = &self.ffsd_client {
                     match client.sync() {
                         Ok(info) => {
+                            if !info.valid {
+                                stderr.push_str(&format!(
+                                    "ext4_sync=failed backend=ffsd mount_gen={} durable_seq={} check_ok=false free_blocks={} free_inodes={} files={} dirs={}\n",
+                                    info.mount_gen,
+                                    info.durable_seq,
+                                    info.free_blocks,
+                                    info.free_inodes,
+                                    info.files,
+                                    info.dirs
+                                ));
+                                return FINDINGS;
+                            }
                             stdout.push_str(&format!(
                                 "ext4_sync=ok backend=ffsd mount_gen={} durable_seq={} valid={} free_blocks={} free_inodes={} files={} dirs={}\n",
                                 info.mount_gen,
@@ -3089,8 +3179,23 @@ impl ShellState {
                         }
                     }
                 } else if let Some(p) = self.ext4_root_path.as_deref() {
-                    match Ext4Volume::open_file(p).and_then(|v| v.fsck_validate()) {
+                    let sync_res = File::open(p)
+                        .and_then(|f| f.sync_all())
+                        .map_err(|e| format!("sync {}: {e}", p.display()));
+                    match sync_res
+                        .and_then(|()| Ext4Volume::open_file(p).and_then(|v| v.fsck_validate()))
+                    {
                         Ok(rep) => {
+                            if !rep.valid {
+                                stderr.push_str(&format!(
+                                    "ext4_sync=failed backend=image check_ok=false free_blocks={} free_inodes={} files={} dirs={}\n",
+                                    rep.free_blocks,
+                                    rep.free_inodes,
+                                    rep.reachable_files,
+                                    rep.reachable_dirs
+                                ));
+                                return FINDINGS;
+                            }
                             stdout.push_str(&format!(
                                 "ext4_sync=ok backend=image valid={} free_blocks={} free_inodes={} files={} dirs={}\n",
                                 rep.valid,
@@ -3113,210 +3218,13 @@ impl ShellState {
             }
             "service" => {
                 if self.plane_client.is_some() {
-                    return self.builtin_fos_service_plane(rest, stdout, stderr);
+                    return self.builtin_fos_service_plane(rest, want_json, stdout, stderr);
                 }
-                let Some((action, sargs)) = rest.split_first() else {
-                    stderr.push_str(
-                        "usage: fos service <list|status|token|start|stop|fault|restart|check-auth> [args...]\n",
-                    );
-                    return 2;
-                };
-                match action.as_str() {
-                    "list" => {
-                        for rec in self.services.services.values() {
-                            let tok = rec.active_token.as_deref().unwrap_or("-");
-                            stdout.push_str(&format!(
-                                "{} state={} region={} gen={} restarts={} token={tok}\n",
-                                rec.name, rec.state, rec.region_id, rec.generation, rec.restarts
-                            ));
-                        }
-                        0
-                    }
-                    "status" => {
-                        let Some(name) = sargs.first() else {
-                            stderr.push_str("usage: fos service status <name>\n");
-                            return 2;
-                        };
-                        let Some(rec) = self.services.services.get(name) else {
-                            stderr.push_str(&format!("fos service: unknown service `{name}`\n"));
-                            return NOT_FOUND;
-                        };
-                        let tok = rec.active_token.as_deref().unwrap_or("-");
-                        stdout.push_str(&format!(
-                            "service={} state={} region={} gen={} restarts={} token={tok} revoked_total={}\n",
-                            rec.name,
-                            rec.state,
-                            rec.region_id,
-                            rec.generation,
-                            rec.restarts,
-                            self.services.revoked_tokens.len()
-                        ));
-                        0
-                    }
-                    "token" => {
-                        let Some(name) = sargs.first() else {
-                            stderr.push_str("usage: fos service token <name>\n");
-                            return 2;
-                        };
-                        match self
-                            .services
-                            .services
-                            .get(name)
-                            .and_then(|r| r.active_token.as_deref())
-                        {
-                            Some(tok) => {
-                                stdout.push_str(tok);
-                                stdout.push('\n');
-                                0
-                            }
-                            None => {
-                                stderr.push_str(&format!(
-                                    "fos service token: `{name}` has no active authority token\n"
-                                ));
-                                NOT_FOUND
-                            }
-                        }
-                    }
-                    "fault" | "stop" => {
-                        let Some(name) = sargs.first() else {
-                            stderr.push_str(&format!("usage: fos service {action} <name>\n"));
-                            return 2;
-                        };
-                        let Some(rec) = self.services.services.get_mut(name) else {
-                            stderr.push_str(&format!("fos service: unknown service `{name}`\n"));
-                            return NOT_FOUND;
-                        };
-                        let old_region = rec.region_id;
-                        let retired = rec.active_token.take();
-                        rec.state = if action == "fault" {
-                            "closed".into()
-                        } else {
-                            "stopped".into()
-                        };
-                        rec.region_id = 0;
-                        if let Some(ref tok) = retired
-                            && !self.services.revoked_tokens.contains(tok)
-                        {
-                            self.services.revoked_tokens.push(tok.clone());
-                        }
-                        if let Err(e) = self.persist_services_if_mounted() {
-                            stderr
-                                .push_str(&format!("fos service {action}: persist failed: {e}\n"));
-                            return INTERNAL;
-                        }
-                        stdout.push_str(&format!(
-                            "{action}={name} retired_region={old_region} retired_token={}\n",
-                            retired.as_deref().unwrap_or("-")
-                        ));
-                        0
-                    }
-                    "start" => {
-                        let Some(name) = sargs.first() else {
-                            stderr.push_str("usage: fos service start <name>\n");
-                            return 2;
-                        };
-                        let next_region = self.services.next_region_id;
-                        let Some(rec) = self.services.services.get_mut(name) else {
-                            stderr.push_str(&format!("fos service: unknown service `{name}`\n"));
-                            return NOT_FOUND;
-                        };
-                        if rec.state == "ready" {
-                            stderr
-                                .push_str(&format!("fos service start: `{name}` already ready\n"));
-                            return CONFLICT;
-                        }
-                        self.services.next_region_id += 1;
-                        rec.generation = rec.generation.saturating_add(1);
-                        rec.region_id = next_region;
-                        rec.state = "ready".into();
-                        let new_tok = format!("svc:{name}:r{next_region}:g{}:live", rec.generation);
-                        rec.active_token = Some(new_tok.clone());
-                        let generation = rec.generation;
-                        if let Err(e) = self.persist_services_if_mounted() {
-                            stderr.push_str(&format!("fos service start: persist failed: {e}\n"));
-                            return INTERNAL;
-                        }
-                        stdout.push_str(&format!(
-                            "started={name} region={next_region} gen={generation} active_token={new_tok}\n"
-                        ));
-                        0
-                    }
-                    "restart" => {
-                        let Some(name) = sargs.first() else {
-                            stderr.push_str("usage: fos service restart <name>\n");
-                            return 2;
-                        };
-                        let next_region = self.services.next_region_id;
-                        let Some(rec) = self.services.services.get_mut(name) else {
-                            stderr.push_str(&format!("fos service: unknown service `{name}`\n"));
-                            return NOT_FOUND;
-                        };
-                        // Non-overlapping restart (`FOS-INV-04`): retire predecessor region and
-                        // permanently revoke its authority token BEFORE launching replacement!
-                        let old_region = rec.region_id;
-                        let retired = rec.active_token.take();
-                        self.services.next_region_id += 1;
-                        rec.generation = rec.generation.saturating_add(1);
-                        rec.restarts = rec.restarts.saturating_add(1);
-                        rec.region_id = next_region;
-                        rec.state = "ready".into();
-                        let new_tok = format!("svc:{name}:r{next_region}:g{}:live", rec.generation);
-                        rec.active_token = Some(new_tok.clone());
-                        let generation = rec.generation;
-                        if let Some(ref tok) = retired
-                            && !self.services.revoked_tokens.contains(tok)
-                        {
-                            self.services.revoked_tokens.push(tok.clone());
-                        }
-                        if let Err(e) = self.persist_services_if_mounted() {
-                            stderr.push_str(&format!("fos service restart: persist failed: {e}\n"));
-                            return INTERNAL;
-                        }
-                        stdout.push_str(&format!(
-                            "restarted={name} old_region={old_region} new_region={next_region} gen={generation} retired_token={} active_token={new_tok}\n",
-                            retired.as_deref().unwrap_or("-")
-                        ));
-                        0
-                    }
-                    "check-auth" => {
-                        let Some((name, more)) = sargs.split_first() else {
-                            stderr.push_str("usage: fos service check-auth <name>\n");
-                            return 2;
-                        };
-                        if !more.is_empty() {
-                            return secret_as_word("fos service check-auth <name>", stderr);
-                        }
-                        let token = match self.secret("fos service check-auth", "token", stderr) {
-                            Ok(secret) => secret,
-                            Err(code) => return code,
-                        };
-                        if self.services.revoked_tokens.contains(&token) {
-                            stdout.push_str(&format!("REVOKED_AUTHORITY {name}\n"));
-                            return DENIED;
-                        }
-                        match self.services.services.get(name) {
-                            Some(rec)
-                                if rec.state == "ready"
-                                    && rec.active_token.as_deref() == Some(token.as_str()) =>
-                            {
-                                stdout.push_str(&format!("AUTHORIZED {name}\n"));
-                                0
-                            }
-                            _ => {
-                                stdout.push_str(&format!("DENIED {name}\n"));
-                                DENIED
-                            }
-                        }
-                    }
-                    other => {
-                        stderr.push_str(&format!("fos service: unknown action `{other}`\n"));
-                        2
-                    }
-                }
+                Self::refuse_service_without_plane(want_json, stdout, stderr)
             }
             "zone" => self.builtin_fos_zone(rest, stdout, stderr),
-            "watch" => self.builtin_fos_watch(rest, stdout, stderr),
-            "fs-lease" => self.builtin_fos_fs_lease(rest, stdout, stderr),
+            "watch" => self.builtin_fos_watch(rest, want_json, stdout, stderr),
+            "fs-lease" => self.builtin_fos_fs_lease(rest, want_json, stdout, stderr),
             "mcp" => {
                 if rest.first().map(String::as_str) == Some("serve") {
                     stderr.push_str(
@@ -3328,10 +3236,10 @@ impl ShellState {
                 2
             }
             "doctor" | "confinement" | "config" | "audit" | "crash" | "graph" | "identity"
-            | "anchor" | "exposure" | "capsule" | "approval" | "secret" | "session" | "image"
-            | "atlas" | "op" | "budget" | "lease" | "edit" | "edit-status" | "undo" | "swarm"
-            | "fork" | "fork-edit" | "compare" | "promote" | "discard" => {
-                self.builtin_fos_plane(sub.as_str(), rest, stdout, stderr)
+            | "anchor" | "exposure" | "capsule" | "mail" | "approval" | "secret" | "session"
+            | "image" | "atlas" | "op" | "budget" | "lease" | "edit" | "edit-status" | "undo"
+            | "swarm" | "fork" | "fork-edit" | "compare" | "promote" | "discard" => {
+                self.builtin_fos_plane(sub.as_str(), rest, want_json, stdout, stderr)
             }
             other => {
                 stderr.push_str(&format!("fos: unknown subcommand `{other}`\n"));
@@ -3357,22 +3265,33 @@ impl ShellState {
         ))
     }
 
-    fn builtin_fos_watch(&self, rest: &[String], stdout: &mut String, stderr: &mut String) -> i32 {
+    fn builtin_fos_watch(
+        &self,
+        rest: &[String],
+        want_json: bool,
+        stdout: &mut String,
+        stderr: &mut String,
+    ) -> i32 {
         let usage = "usage: fos watch <register <path> [--recursive] [--capacity <N>] | poll <watch_id> [--max <N>] | close <watch_id>> [--json]\n";
         let Some((action, tail)) = rest.split_first() else {
             stderr.push_str(usage);
             return 2;
         };
         let Some(client) = &self.ffsd_client else {
-            stderr.push_str("fos watch: requires live --ffsd-sock backend\n");
-            return UNAVAILABLE;
+            return emit_shell_refusal(
+                "FFSD_UNAVAILABLE",
+                "unavailable",
+                "fos watch: requires live --ffsd-sock backend",
+                want_json,
+                stdout,
+                stderr,
+            );
         };
         match action.as_str() {
             "register" => {
                 let mut path: Option<String> = None;
                 let mut recursive = false;
                 let mut capacity: Option<u64> = None;
-                let mut want_json = false;
                 let mut i = 0;
                 while i < tail.len() {
                     match tail[i].as_str() {
@@ -3400,19 +3319,6 @@ impl ShellState {
                                 return 2;
                             };
                             capacity = Some(val);
-                        }
-                        "--json" => {
-                            if want_json {
-                                stderr.push_str("fos watch register: duplicate --json\n");
-                                return 2;
-                            }
-                            want_json = true;
-                        }
-                        other if other.starts_with('-') => {
-                            stderr.push_str(&format!(
-                                "fos watch register: unknown option `{other}`\n"
-                            ));
-                            return 2;
                         }
                         other => {
                             if path.is_some() {
@@ -3483,7 +3389,6 @@ impl ShellState {
             "poll" => {
                 let mut watch_id: Option<u64> = None;
                 let mut max_events: Option<u64> = None;
-                let mut want_json = false;
                 let mut i = 0;
                 while i < tail.len() {
                     match tail[i].as_str() {
@@ -3504,17 +3409,6 @@ impl ShellState {
                                 return 2;
                             };
                             max_events = Some(val);
-                        }
-                        "--json" => {
-                            if want_json {
-                                stderr.push_str("fos watch poll: duplicate --json\n");
-                                return 2;
-                            }
-                            want_json = true;
-                        }
-                        other if other.starts_with('-') => {
-                            stderr.push_str(&format!("fos watch poll: unknown option `{other}`\n"));
-                            return 2;
                         }
                         other => {
                             if watch_id.is_some() {
@@ -3697,37 +3591,18 @@ impl ShellState {
             }
             "close" => {
                 let mut watch_id: Option<u64> = None;
-                let mut want_json = false;
                 for tok in tail {
-                    match tok.as_str() {
-                        "--json" => {
-                            if want_json {
-                                stderr.push_str("fos watch close: duplicate --json\n");
-                                return 2;
-                            }
-                            want_json = true;
-                        }
-                        other if other.starts_with('-') => {
-                            stderr
-                                .push_str(&format!("fos watch close: unknown option `{other}`\n"));
-                            return 2;
-                        }
-                        other => {
-                            if watch_id.is_some() {
-                                stderr.push_str(&format!(
-                                    "fos watch close: unexpected argument `{other}`\n"
-                                ));
-                                return 2;
-                            }
-                            let Some(wid) = other.parse::<u64>().ok().filter(|v| *v > 0) else {
-                                stderr.push_str(&format!(
-                                    "fos watch close: invalid watch_id `{other}`\n"
-                                ));
-                                return 2;
-                            };
-                            watch_id = Some(wid);
-                        }
+                    let other = tok.as_str();
+                    if watch_id.is_some() {
+                        stderr
+                            .push_str(&format!("fos watch close: unexpected argument `{other}`\n"));
+                        return 2;
                     }
+                    let Some(wid) = other.parse::<u64>().ok().filter(|v| *v > 0) else {
+                        stderr.push_str(&format!("fos watch close: invalid watch_id `{other}`\n"));
+                        return 2;
+                    };
+                    watch_id = Some(wid);
                 }
                 let Some(wid) = watch_id else {
                     stderr.push_str("usage: fos watch close <watch_id> [--json]\n");
@@ -3765,6 +3640,7 @@ impl ShellState {
     fn builtin_fos_fs_lease(
         &self,
         rest: &[String],
+        want_json: bool,
         stdout: &mut String,
         stderr: &mut String,
     ) -> i32 {
@@ -3774,14 +3650,19 @@ impl ShellState {
             return 2;
         };
         let Some(client) = &self.ffsd_client else {
-            stderr.push_str("fos fs-lease: requires live --ffsd-sock backend\n");
-            return UNAVAILABLE;
+            return emit_shell_refusal(
+                "FFSD_UNAVAILABLE",
+                "unavailable",
+                "fos fs-lease: requires live --ffsd-sock backend",
+                want_json,
+                stdout,
+                stderr,
+            );
         };
         match action.as_str() {
             "acquire" => {
                 let mut path: Option<String> = None;
                 let mut reason: Option<String> = None;
-                let mut want_json = false;
                 let mut i = 0;
                 while i < tail.len() {
                     match tail[i].as_str() {
@@ -3796,19 +3677,6 @@ impl ShellState {
                                 return 2;
                             };
                             reason = Some(r.clone());
-                        }
-                        "--json" => {
-                            if want_json {
-                                stderr.push_str("fos fs-lease acquire: duplicate --json\n");
-                                return 2;
-                            }
-                            want_json = true;
-                        }
-                        other if other.starts_with('-') => {
-                            stderr.push_str(&format!(
-                                "fos fs-lease acquire: unknown option `{other}`\n"
-                            ));
-                            return 2;
                         }
                         other => {
                             if path.is_some() {
@@ -3880,38 +3748,21 @@ impl ShellState {
             }
             "release" => {
                 let mut lease_id: Option<u64> = None;
-                let mut want_json = false;
                 for tok in tail {
-                    match tok.as_str() {
-                        "--json" => {
-                            if want_json {
-                                stderr.push_str("fos fs-lease release: duplicate --json\n");
-                                return 2;
-                            }
-                            want_json = true;
-                        }
-                        other if other.starts_with('-') => {
-                            stderr.push_str(&format!(
-                                "fos fs-lease release: unknown option `{other}`\n"
-                            ));
-                            return 2;
-                        }
-                        other => {
-                            if lease_id.is_some() {
-                                stderr.push_str(&format!(
-                                    "fos fs-lease release: unexpected argument `{other}`\n"
-                                ));
-                                return 2;
-                            }
-                            let Some(lid) = other.parse::<u64>().ok().filter(|v| *v > 0) else {
-                                stderr.push_str(&format!(
-                                    "fos fs-lease release: invalid lease_id `{other}`\n"
-                                ));
-                                return 2;
-                            };
-                            lease_id = Some(lid);
-                        }
+                    let other = tok.as_str();
+                    if lease_id.is_some() {
+                        stderr.push_str(&format!(
+                            "fos fs-lease release: unexpected argument `{other}`\n"
+                        ));
+                        return 2;
                     }
+                    let Some(lid) = other.parse::<u64>().ok().filter(|v| *v > 0) else {
+                        stderr.push_str(&format!(
+                            "fos fs-lease release: invalid lease_id `{other}`\n"
+                        ));
+                        return 2;
+                    };
+                    lease_id = Some(lid);
                 }
                 let Some(lid) = lease_id else {
                     stderr.push_str("usage: fos fs-lease release <lease_id> [--json]\n");
@@ -3941,32 +3792,13 @@ impl ShellState {
             }
             "list" => {
                 let mut path: Option<String> = None;
-                let mut want_json = false;
                 for tok in tail {
-                    match tok.as_str() {
-                        "--json" => {
-                            if want_json {
-                                stderr.push_str("fos fs-lease list: duplicate --json\n");
-                                return 2;
-                            }
-                            want_json = true;
-                        }
-                        other if other.starts_with('-') => {
-                            stderr.push_str(&format!(
-                                "fos fs-lease list: unknown option `{other}`\n"
-                            ));
-                            return 2;
-                        }
-                        other => {
-                            if path.is_some() {
-                                stderr.push_str(&format!(
-                                    "fos fs-lease list: unexpected argument `{other}`\n"
-                                ));
-                                return 2;
-                            }
-                            path = Some(other.to_owned());
-                        }
+                    if path.is_some() {
+                        stderr
+                            .push_str(&format!("fos fs-lease list: unexpected argument `{tok}`\n"));
+                        return 2;
                     }
+                    path = Some(tok.to_owned());
                 }
                 let filter_phys = if let Some(raw) = path {
                     match self.resolve_logical_and_physical(&raw) {
@@ -4036,117 +3868,1657 @@ impl ShellState {
         }
     }
 
-    fn builtin_fos_service_plane(
-        &mut self,
-        rest: &[String],
+    fn refuse_service_without_plane(
+        want_json: bool,
         stdout: &mut String,
         stderr: &mut String,
     ) -> i32 {
-        let mut want_json = false;
-        let mut filtered: Vec<String> = Vec::with_capacity(rest.len());
-        for tok in rest {
-            if tok == "--json" {
-                want_json = true;
+        let next = "fos-sh --nerve-sock <profile>/nerve.sock -c 'fos service list'";
+        let msg = format!(
+            "no hosted plane connected; the shell supervises no local services (connect one: {next})"
+        );
+        if want_json {
+            stdout.push_str(&refusal(
+                "PLANE_UNAVAILABLE",
+                "unavailable",
+                &msg,
+                "none",
+                false,
+                Some(next),
+            ));
+            stdout.push('\n');
+        } else {
+            stderr.push_str(&format!("PLANE_UNAVAILABLE: {msg}\nnext: {next}\n"));
+        }
+        UNAVAILABLE
+    }
+
+    fn builtin_fos_situation(
+        &mut self,
+        rest: &[String],
+        want_json: bool,
+        stdout: &mut String,
+        stderr: &mut String,
+    ) -> i32 {
+        let mut clearance = String::from("public");
+        let mut i = 0;
+        while i < rest.len() {
+            match rest[i].as_str() {
+                "--clearance" => {
+                    i += 1;
+                    let Some(c) = rest.get(i) else {
+                        stderr.push_str(
+                            "usage: fos situation [--clearance <public|internal|secret>] [--json]\n",
+                        );
+                        return 2;
+                    };
+                    if !matches!(c.as_str(), "public" | "internal" | "secret") {
+                        stderr.push_str(&format!(
+                            "fos situation: invalid clearance `{c}` (public|internal|secret)\n"
+                        ));
+                        return 2;
+                    }
+                    clearance = c.clone();
+                }
+                other => {
+                    stderr.push_str(&format!("fos situation: unknown option `{other}`\n"));
+                    return 2;
+                }
+            }
+            i += 1;
+        }
+
+        // Gather shell's own local state once, clearly separated from plane state.
+        // The shell owns no services; only its root volume, zones, and job-region counters.
+        let zones_open = self
+            .zones
+            .zones
+            .values()
+            .filter(|z| z.state == "open")
+            .count();
+        let zones_total = self.zones.zones.len();
+        let (root_fs_backend, root_fs_line, fsck_state) = if let Some(client) = &self.ffsd_client {
+            match client.fsck_validate() {
+                Ok((rep, durable_seq)) if rep.valid => (
+                    "ffsd",
+                    format!(
+                        "root_fs=ffsd(unix:{},gen={},client={}) fsck=valid label={} durable_seq={} free_blocks={}/{} free_inodes={}/{} files={} dirs={}",
+                        client.sock_path().display(),
+                        client.mount_gen(),
+                        client.client_id(),
+                        rep.volume_name,
+                        durable_seq,
+                        rep.free_blocks,
+                        rep.block_count,
+                        rep.free_inodes,
+                        rep.inode_count,
+                        rep.reachable_files,
+                        rep.reachable_dirs
+                    ),
+                    "valid",
+                ),
+                Ok((rep, durable_seq)) => (
+                    "ffsd",
+                    format!(
+                        "root_fs=ffsd(unix:{},gen={},client={}) fsck=failed label={} durable_seq={} free_blocks={}/{} free_inodes={}/{} files={} dirs={}",
+                        client.sock_path().display(),
+                        client.mount_gen(),
+                        client.client_id(),
+                        rep.volume_name,
+                        durable_seq,
+                        rep.free_blocks,
+                        rep.block_count,
+                        rep.free_inodes,
+                        rep.inode_count,
+                        rep.reachable_files,
+                        rep.reachable_dirs
+                    ),
+                    "failed",
+                ),
+                Err(e) => (
+                    "ffsd",
+                    format!(
+                        "root_fs=ffsd(unix:{},gen={},client={}) fsck=ERROR({e})",
+                        client.sock_path().display(),
+                        client.mount_gen(),
+                        client.client_id()
+                    ),
+                    "error",
+                ),
+            }
+        } else if let Some(p) = self.ext4_root_path.as_deref() {
+            match Ext4Volume::open_file(p).and_then(|v| v.fsck_validate()) {
+                Ok(rep) if rep.valid => (
+                    "ext4",
+                    format!(
+                        "root_fs=ext4({}) fsck=valid label={} free_blocks={}/{} free_inodes={}/{} files={} dirs={}",
+                        p.display(),
+                        rep.volume_name,
+                        rep.free_blocks,
+                        rep.block_count,
+                        rep.free_inodes,
+                        rep.inode_count,
+                        rep.reachable_files,
+                        rep.reachable_dirs
+                    ),
+                    "valid",
+                ),
+                Ok(rep) => (
+                    "ext4",
+                    format!(
+                        "root_fs=ext4({}) fsck=failed label={} free_blocks={}/{} free_inodes={}/{} files={} dirs={}",
+                        p.display(),
+                        rep.volume_name,
+                        rep.free_blocks,
+                        rep.block_count,
+                        rep.free_inodes,
+                        rep.inode_count,
+                        rep.reachable_files,
+                        rep.reachable_dirs
+                    ),
+                    "failed",
+                ),
+                Err(e) => (
+                    "ext4",
+                    format!("root_fs=ext4({}) fsck=ERROR({e})", p.display()),
+                    "error",
+                ),
+            }
+        } else {
+            ("host", "root_fs=host".to_string(), "not_applicable")
+        };
+
+        let shell_local = JsonVal::obj(vec![
+            ("scope", JsonVal::s("shell_local")),
+            ("state", JsonVal::s("known")),
+            ("root_fs_backend", JsonVal::s(root_fs_backend)),
+            ("root_fs", JsonVal::s(&root_fs_line)),
+            ("fsck", JsonVal::s(fsck_state)),
+            ("zones_open", JsonVal::Int(zones_open as i64)),
+            ("zones_total", JsonVal::Int(zones_total as i64)),
+            (
+                "job_regions_closed",
+                JsonVal::Int(self.job_regions_closed as i64),
+            ),
+            (
+                "last_region_quiescent",
+                JsonVal::Bool(self.last_region_quiescent),
+            ),
+        ]);
+
+        let is_integrity_err = |err: &PlaneError| {
+            matches!(
+                err,
+                PlaneError::MismatchedRequestId { .. }
+                    | PlaneError::MalformedReply(_)
+                    | PlaneError::RequestTooLarge { .. }
+                    | PlaneError::SocketPathTooLong(_)
+            )
+        };
+        let emit_integrity_err = emit_situation_integrity_err;
+
+        let svc_res = match self.plane_client.as_mut() {
+            Some(client) => client.call("operator", "service.list", JsonVal::obj(vec![])),
+            None => Err(PlaneError::NotConnected),
+        };
+
+        if let Err(ref err) = svc_res
+            && is_integrity_err(err)
+        {
+            return emit_integrity_err(svc_res.unwrap_err(), want_json, stdout, stderr);
+        }
+        if let Err(err @ (PlaneError::NotConnected | PlaneError::BeforeDispatch(_))) = &svc_res {
+            let (reason, next_cmd) = match err {
+                PlaneError::NotConnected => (
+                    "no hosted plane connected (set --nerve-sock or FOS_NERVE_SOCK)".to_string(),
+                    "fos-sh --nerve-sock <profile>/nerve.sock -c 'fos situation'".to_string(),
+                ),
+                other => (
+                    format!("hosted plane unreachable: {other}"),
+                    "hosted-plane workspace-serve --profile <dir> --workspace <dir>".to_string(),
+                ),
+            };
+            let unknown_leaf = |reason: &str, next: &str| {
+                JsonVal::obj(vec![
+                    ("state", JsonVal::s("unknown")),
+                    ("reason", JsonVal::s(reason)),
+                    ("next_command", JsonVal::s(next)),
+                ])
+            };
+            let data = JsonVal::obj(vec![
+                ("embedding", JsonVal::s("Hosted")),
+                (
+                    "plane",
+                    JsonVal::obj(vec![
+                        ("state", JsonVal::s("unknown")),
+                        ("connected", JsonVal::Bool(false)),
+                        ("posture", JsonVal::Null),
+                        ("reason", JsonVal::s(&reason)),
+                        ("next_command", JsonVal::s(&next_cmd)),
+                    ]),
+                ),
+                (
+                    "running",
+                    JsonVal::obj(vec![
+                        ("state", JsonVal::s("unknown")),
+                        ("reason", JsonVal::s(&reason)),
+                        ("next_command", JsonVal::s(&next_cmd)),
+                        ("services_ready", JsonVal::Null),
+                        ("services_total", JsonVal::Null),
+                        ("services", JsonVal::Null),
+                        ("workspace", unknown_leaf(&reason, &next_cmd)),
+                    ]),
+                ),
+                (
+                    "degraded",
+                    JsonVal::obj(vec![
+                        ("state", JsonVal::s("unknown")),
+                        ("reason", JsonVal::s(&reason)),
+                        ("next_command", JsonVal::s(&next_cmd)),
+                        ("count", JsonVal::Null),
+                        ("services", JsonVal::Null),
+                        ("crashes", unknown_leaf(&reason, &next_cmd)),
+                        ("doctor", unknown_leaf(&reason, &next_cmd)),
+                    ]),
+                ),
+                (
+                    "caller_may_do",
+                    JsonVal::obj(vec![
+                        ("state", JsonVal::s("unknown")),
+                        ("reason", JsonVal::s(&reason)),
+                        ("next_command", JsonVal::s(&next_cmd)),
+                        ("posture", unknown_leaf(&reason, &next_cmd)),
+                        ("budget", unknown_leaf(&reason, &next_cmd)),
+                        ("leases", unknown_leaf(&reason, &next_cmd)),
+                        ("capabilities", unknown_leaf(&reason, &next_cmd)),
+                        ("capsule", unknown_leaf(&reason, &next_cmd)),
+                    ]),
+                ),
+                (
+                    "waiting_approvals",
+                    JsonVal::obj(vec![
+                        ("state", JsonVal::s("unknown")),
+                        ("reason", JsonVal::s(&reason)),
+                        ("next_command", JsonVal::s(&next_cmd)),
+                        ("count", JsonVal::Null),
+                        ("items", JsonVal::Null),
+                    ]),
+                ),
+                ("shell_local", shell_local),
+            ]);
+            if want_json {
+                let env = JsonVal::obj(vec![
+                    ("ok", JsonVal::Bool(true)),
+                    ("tool_version", JsonVal::s("0.1.0")),
+                    ("data", data),
+                    (
+                        "meta",
+                        JsonVal::obj(vec![
+                            ("embedding", JsonVal::s("Hosted")),
+                            ("posture", JsonVal::s("UNKNOWN")),
+                            ("plane_state", JsonVal::s("unknown")),
+                        ]),
+                    ),
+                    ("warnings", JsonVal::Arr(Vec::new())),
+                    ("commands", JsonVal::Arr(vec![JsonVal::s(&next_cmd)])),
+                ]);
+                stdout.push_str(&env.to_json_string());
+                stdout.push('\n');
             } else {
-                filtered.push(tok.clone());
+                Self::render_situation_text(&data, stdout);
+            }
+            return 0;
+        }
+
+        // Plane answered or dropped mid-reply: ask every remaining read-only method too.
+        let plane_call =
+            |this: &mut Self, method: &str, args: JsonVal| -> Result<PlaneReply, PlaneError> {
+                this.plane_client
+                    .as_mut()
+                    .ok_or(PlaneError::NotConnected)?
+                    .call("operator", method, args)
+            };
+
+        let ws_res = plane_call(self, "workspace.situation", JsonVal::obj(vec![]));
+        if let Err(ref e) = ws_res
+            && is_integrity_err(e)
+        {
+            return emit_integrity_err(ws_res.unwrap_err(), want_json, stdout, stderr);
+        }
+        let crash_res = plane_call(self, "crash.list", JsonVal::obj(vec![]));
+        if let Err(ref e) = crash_res
+            && is_integrity_err(e)
+        {
+            return emit_integrity_err(crash_res.unwrap_err(), want_json, stdout, stderr);
+        }
+        let doc_res = plane_call(self, "plane.doctor", JsonVal::obj(vec![]));
+        if let Err(ref e) = doc_res
+            && is_integrity_err(e)
+        {
+            return emit_integrity_err(doc_res.unwrap_err(), want_json, stdout, stderr);
+        }
+        let conf_res = plane_call(self, "plane.confinement", JsonVal::obj(vec![]));
+        if let Err(ref e) = conf_res
+            && is_integrity_err(e)
+        {
+            return emit_integrity_err(conf_res.unwrap_err(), want_json, stdout, stderr);
+        }
+        let exp_res = plane_call(self, "exposure.status", JsonVal::obj(vec![]));
+        if let Err(ref e) = exp_res
+            && is_integrity_err(e)
+        {
+            return emit_integrity_err(exp_res.unwrap_err(), want_json, stdout, stderr);
+        }
+        let mut cap_fields = vec![("clearance", JsonVal::s(&clearance))];
+        if let Some(ap) = self.approval.as_deref() {
+            cap_fields.push(("approval_op_id", JsonVal::s(ap)));
+        }
+        let cap_res = plane_call(self, "capsule.assemble", JsonVal::obj(cap_fields));
+        if let Err(ref e) = cap_res
+            && is_integrity_err(e)
+        {
+            return emit_integrity_err(cap_res.unwrap_err(), want_json, stdout, stderr);
+        }
+        let list_res = plane_call(self, "approval.list", JsonVal::obj(vec![]));
+        if let Err(ref e) = list_res
+            && is_integrity_err(e)
+        {
+            return emit_integrity_err(list_res.unwrap_err(), want_json, stdout, stderr);
+        }
+
+        // Preserve base envelope fields (`tool_version`, `meta`, `warnings`, `commands`) from
+        // `workspace.situation`, otherwise the first answered plane reply.
+        let answered_rep = ws_res
+            .as_ref()
+            .ok()
+            .or(svc_res.as_ref().ok())
+            .or(crash_res.as_ref().ok())
+            .or(doc_res.as_ref().ok())
+            .or(conf_res.as_ref().ok())
+            .or(exp_res.as_ref().ok())
+            .or(cap_res.as_ref().ok())
+            .or(list_res.as_ref().ok());
+        let has_answered = answered_rep.is_some();
+        let base_env = answered_rep.and_then(|r| parse_json(&r.raw_envelope).ok());
+        let posture = answered_rep.map_or_else(|| "UNKNOWN".to_string(), |r| r.posture.clone());
+        let env_field = |key: &str, fallback: JsonVal| -> JsonVal {
+            base_env
+                .as_ref()
+                .and_then(|e| e.get(key))
+                .cloned()
+                .unwrap_or(fallback)
+        };
+        let mut partial_reasons: Vec<String> = Vec::new();
+
+        // 1. Running services + bound workspace summary.
+        let svc_parsed: Result<(usize, usize, Vec<JsonVal>, Vec<JsonVal>), String> = match &svc_res
+        {
+            Ok(svc_rep) => (|| -> Result<(usize, usize, Vec<JsonVal>, Vec<JsonVal>), String> {
+                let arr = req_arr(&svc_rep.data, "services")?;
+                let mut ready = 0usize;
+                let mut degraded = Vec::new();
+                for s in arr {
+                    let _name = req_str(s, "name")?;
+                    let st = req_str(s, "state")?;
+                    let alive = req_bool(s, "alive")?;
+                    let _pid = opt_i64(s, "pid")?;
+                    if st == "ready" && alive {
+                        ready += 1;
+                    } else {
+                        degraded.push(s.clone());
+                    }
+                }
+                Ok((ready, arr.len(), arr.to_vec(), degraded))
+            })()
+            .map_err(|field: String| format!("service.list missing or invalid field `{field}`")),
+            Err(err) => Err(situation_err_reason(err)),
+        };
+
+        let (ws_summary, ws_budget_res, ws_leases_res) = match &ws_res {
+            Ok(ws) => {
+                let seq_r = req_i64(&ws.data, "witness_head_seq");
+                let cut_r = req_str(&ws.data, "atlas_cut_digest").map(str::to_string);
+                let leases_n_r = req_arr(&ws.data, "active_leases").map(|a| a.len() as i64);
+                let forks_r = req_arr(&ws.data, "branches").map(|a| a.len() as i64);
+                let agents_r = req_i64(&ws.data, "registered_agents");
+                let summary = match (seq_r, cut_r, leases_n_r, forks_r, agents_r) {
+                    (Ok(seq), Ok(cut), Ok(leases), Ok(forks), Ok(agents)) => JsonVal::obj(vec![
+                        ("state", JsonVal::s("known")),
+                        ("witness_head_seq", JsonVal::Int(seq)),
+                        ("atlas_cut_digest", JsonVal::s(&cut)),
+                        ("active_leases", JsonVal::Int(leases)),
+                        ("active_forks", JsonVal::Int(forks)),
+                        ("registered_agents", JsonVal::Int(agents)),
+                    ]),
+                    (s_r, c_r, l_r, f_r, a_r) => {
+                        let mut missing = Vec::new();
+                        if let Err(ref f) = s_r {
+                            missing.push(f.as_str());
+                        }
+                        if let Err(ref f) = c_r {
+                            missing.push(f.as_str());
+                        }
+                        if let Err(ref f) = l_r {
+                            missing.push(f.as_str());
+                        }
+                        if let Err(ref f) = f_r {
+                            missing.push(f.as_str());
+                        }
+                        if let Err(ref f) = a_r {
+                            missing.push(f.as_str());
+                        }
+                        let why = format!(
+                            "workspace.situation missing or invalid field `{}`",
+                            missing.join(", ")
+                        );
+                        partial_reasons.push(why.clone());
+                        JsonVal::obj(vec![
+                            ("state", JsonVal::s("unknown")),
+                            ("reason", JsonVal::s(&why)),
+                            (
+                                "witness_head_seq",
+                                s_r.ok().map_or(JsonVal::Null, JsonVal::Int),
+                            ),
+                            (
+                                "atlas_cut_digest",
+                                c_r.ok().map_or(JsonVal::Null, JsonVal::Str),
+                            ),
+                            (
+                                "active_leases",
+                                l_r.ok().map_or(JsonVal::Null, JsonVal::Int),
+                            ),
+                            ("active_forks", f_r.ok().map_or(JsonVal::Null, JsonVal::Int)),
+                            (
+                                "registered_agents",
+                                a_r.ok().map_or(JsonVal::Null, JsonVal::Int),
+                            ),
+                        ])
+                    }
+                };
+                let leases_r = req_arr(&ws.data, "active_leases")
+                    .map(|a| a.len() as i64)
+                    .map_err(|f| format!("workspace.situation missing or invalid field `{f}`"));
+                struct WsBudget {
+                    avail: Option<i64>,
+                    total: Option<i64>,
+                    err: Option<String>,
+                }
+                let budget_r = match ws.data.get("root_budget") {
+                    Some(rb @ JsonVal::Obj(_)) => {
+                        let avail = req_i64(rb, "available");
+                        let total = req_i64(rb, "total_grant");
+                        match (avail, total) {
+                            (Ok(a), Ok(t)) => WsBudget {
+                                avail: Some(a),
+                                total: Some(t),
+                                err: None,
+                            },
+                            (a_r, t_r) => {
+                                let mut missing = Vec::new();
+                                if a_r.is_err() {
+                                    missing.push("root_budget.available");
+                                }
+                                if t_r.is_err() {
+                                    missing.push("root_budget.total_grant");
+                                }
+                                WsBudget {
+                                    avail: a_r.ok(),
+                                    total: t_r.ok(),
+                                    err: Some(format!(
+                                        "workspace.situation missing or invalid field `{}`",
+                                        missing.join(", ")
+                                    )),
+                                }
+                            }
+                        }
+                    }
+                    _ => WsBudget {
+                        avail: None,
+                        total: None,
+                        err: Some(
+                            "workspace.situation missing or invalid field `root_budget`".into(),
+                        ),
+                    },
+                };
+                (
+                    summary,
+                    Some((budget_r.avail, budget_r.total, budget_r.err)),
+                    leases_r,
+                )
+            }
+            Err(e) => {
+                let why = situation_err_reason(e);
+                partial_reasons.push(format!("workspace.situation: {why}"));
+                (
+                    JsonVal::obj(vec![
+                        ("state", JsonVal::s("unknown")),
+                        ("reason", JsonVal::s(&why)),
+                        ("witness_head_seq", JsonVal::Null),
+                        ("atlas_cut_digest", JsonVal::Null),
+                        ("active_leases", JsonVal::Null),
+                        ("active_forks", JsonVal::Null),
+                        ("registered_agents", JsonVal::Null),
+                    ]),
+                    None,
+                    Err(format!("workspace.situation: {why}")),
+                )
+            }
+        };
+
+        let (running_obj, svc_degraded_res) = match svc_parsed {
+            Ok((services_ready, services_total, svc_list, degraded_services)) => (
+                JsonVal::obj(vec![
+                    ("state", JsonVal::s("known")),
+                    ("services_ready", JsonVal::Int(services_ready as i64)),
+                    ("services_total", JsonVal::Int(services_total as i64)),
+                    ("services", JsonVal::Arr(svc_list)),
+                    ("workspace", ws_summary),
+                ]),
+                Ok(degraded_services),
+            ),
+            Err(why) => {
+                let prefixed = if why.starts_with("service.list") {
+                    why.clone()
+                } else {
+                    format!("service.list: {why}")
+                };
+                partial_reasons.push(prefixed.clone());
+                (
+                    JsonVal::obj(vec![
+                        ("state", JsonVal::s("unknown")),
+                        ("reason", JsonVal::s(&why)),
+                        ("services_ready", JsonVal::Null),
+                        ("services_total", JsonVal::Null),
+                        ("services", JsonVal::Null),
+                        ("workspace", ws_summary),
+                    ]),
+                    Err(prefixed),
+                )
+            }
+        };
+
+        // 2. Degraded: non-ready services + local crashes + failed/did-not-run doctor checks.
+        let (crashes_obj, crash_count_res): (JsonVal, Result<i64, String>) = match &crash_res {
+            Ok(cr) => {
+                let count_r = req_i64(&cr.data, "count");
+                let harv_r = req_i64(&cr.data, "harvested_count");
+                let items_r = req_arr(&cr.data, "crashes").map(<[JsonVal]>::to_vec);
+                match (count_r, harv_r, items_r) {
+                    (Ok(count), Ok(harvested), Ok(items)) => (
+                        JsonVal::obj(vec![
+                            ("state", JsonVal::s("known")),
+                            ("count", JsonVal::Int(count)),
+                            ("harvested_count", JsonVal::Int(harvested)),
+                            ("items", JsonVal::Arr(items)),
+                        ]),
+                        Ok(count),
+                    ),
+                    (c_r, h_r, i_r) => {
+                        let mut missing = Vec::new();
+                        if c_r.is_err() {
+                            missing.push("count");
+                        }
+                        if h_r.is_err() {
+                            missing.push("harvested_count");
+                        }
+                        if i_r.is_err() {
+                            missing.push("crashes");
+                        }
+                        let why = format!(
+                            "crash.list missing or invalid field `{}`",
+                            missing.join(", ")
+                        );
+                        partial_reasons.push(why.clone());
+                        (
+                            JsonVal::obj(vec![
+                                ("state", JsonVal::s("unknown")),
+                                ("reason", JsonVal::s(&why)),
+                                ("count", c_r.ok().map_or(JsonVal::Null, JsonVal::Int)),
+                                (
+                                    "harvested_count",
+                                    h_r.ok().map_or(JsonVal::Null, JsonVal::Int),
+                                ),
+                                ("items", i_r.ok().map_or(JsonVal::Null, JsonVal::Arr)),
+                            ]),
+                            Err(why),
+                        )
+                    }
+                }
+            }
+            Err(e) => {
+                let why = situation_err_reason(e);
+                let prefixed = format!("crash.list: {why}");
+                partial_reasons.push(prefixed.clone());
+                (
+                    JsonVal::obj(vec![
+                        ("state", JsonVal::s("unknown")),
+                        ("reason", JsonVal::s(&why)),
+                        ("count", JsonVal::Null),
+                        ("harvested_count", JsonVal::Null),
+                        ("items", JsonVal::Null),
+                    ]),
+                    Err(prefixed),
+                )
+            }
+        };
+
+        let (doctor_obj, doc_issues_res): (JsonVal, Result<i64, String>) = match &doc_res {
+            Ok(doc) => {
+                let overall_r = req_str(&doc.data, "overall_status").map(str::to_string);
+                let ready_r = req_i64(&doc.data, "services_ready");
+                let total_r = req_i64(&doc.data, "services_total");
+                let issues_r: Result<Vec<JsonVal>, String> = (|| {
+                    let findings = req_arr(&doc.data, "findings")?;
+                    let mut issues = Vec::new();
+                    for f in findings {
+                        let _cid = req_str(f, "check_id")?;
+                        let st = req_str(f, "status")?;
+                        let _inv = req_str(f, "invariant")?;
+                        let _sev = req_str(f, "severity")?;
+                        let _repair = opt_str(f, "repair_action")?;
+                        let _detail = req_str(f, "detail")?;
+                        for item in req_arr(f, "missing_prerequisites")? {
+                            if item.as_str().is_none() {
+                                return Err("missing_prerequisites".to_string());
+                            }
+                        }
+                        if st != "passed" {
+                            issues.push(f.clone());
+                        }
+                    }
+                    Ok(issues)
+                })();
+                match (overall_r, ready_r, total_r, issues_r) {
+                    (Ok(overall), Ok(doc_ready), Ok(doc_total), Ok(issues)) => {
+                        let n_issues = issues.len() as i64;
+                        (
+                            JsonVal::obj(vec![
+                                ("state", JsonVal::s("known")),
+                                ("overall_status", JsonVal::s(&overall)),
+                                ("services_ready", JsonVal::Int(doc_ready)),
+                                ("services_total", JsonVal::Int(doc_total)),
+                                ("issues_count", JsonVal::Int(n_issues)),
+                                ("issues", JsonVal::Arr(issues)),
+                            ]),
+                            Ok(n_issues),
+                        )
+                    }
+                    (o_r, r_r, t_r, i_r) => {
+                        let mut missing = Vec::new();
+                        if let Err(ref f) = o_r {
+                            missing.push(f.as_str());
+                        }
+                        if let Err(ref f) = r_r {
+                            missing.push(f.as_str());
+                        }
+                        if let Err(ref f) = t_r {
+                            missing.push(f.as_str());
+                        }
+                        if let Err(ref f) = i_r {
+                            missing.push(f.as_str());
+                        }
+                        let why = format!(
+                            "plane.doctor missing or invalid field `{}`",
+                            missing.join(", ")
+                        );
+                        partial_reasons.push(why.clone());
+                        (
+                            JsonVal::obj(vec![
+                                ("state", JsonVal::s("unknown")),
+                                ("reason", JsonVal::s(&why)),
+                                (
+                                    "overall_status",
+                                    o_r.ok().map_or(JsonVal::Null, JsonVal::Str),
+                                ),
+                                (
+                                    "services_ready",
+                                    r_r.ok().map_or(JsonVal::Null, JsonVal::Int),
+                                ),
+                                (
+                                    "services_total",
+                                    t_r.ok().map_or(JsonVal::Null, JsonVal::Int),
+                                ),
+                                ("issues_count", JsonVal::Null),
+                                ("issues", i_r.ok().map_or(JsonVal::Null, JsonVal::Arr)),
+                            ]),
+                            Err(why),
+                        )
+                    }
+                }
+            }
+            Err(e) => {
+                let why = situation_err_reason(e);
+                let prefixed = format!("plane.doctor: {why}");
+                partial_reasons.push(prefixed.clone());
+                (
+                    JsonVal::obj(vec![
+                        ("state", JsonVal::s("unknown")),
+                        ("reason", JsonVal::s(&why)),
+                        ("overall_status", JsonVal::Null),
+                        ("services_ready", JsonVal::Null),
+                        ("services_total", JsonVal::Null),
+                        ("issues_count", JsonVal::Null),
+                        ("issues", JsonVal::Null),
+                    ]),
+                    Err(prefixed),
+                )
+            }
+        };
+
+        let (degraded_state, degraded_reason, degraded_count_val, degraded_svcs_val) =
+            match (svc_degraded_res, crash_count_res, doc_issues_res) {
+                (Ok(dsvcs), Ok(c), Ok(d)) => (
+                    "known",
+                    None,
+                    JsonVal::Int(dsvcs.len() as i64 + c + d),
+                    JsonVal::Arr(dsvcs),
+                ),
+                (s_r, c_r, d_r) => {
+                    let mut reasons = Vec::new();
+                    if let Err(ref w) = s_r {
+                        reasons.push(w.as_str());
+                    }
+                    if let Err(ref w) = c_r {
+                        reasons.push(w.as_str());
+                    }
+                    if let Err(ref w) = d_r {
+                        reasons.push(w.as_str());
+                    }
+                    (
+                        "unknown",
+                        Some(reasons.join("; ")),
+                        JsonVal::Null,
+                        s_r.ok().map_or(JsonVal::Null, JsonVal::Arr),
+                    )
+                }
+            };
+        let mut degraded_fields = vec![
+            ("state", JsonVal::s(degraded_state)),
+            ("count", degraded_count_val),
+            ("services", degraded_svcs_val),
+            ("crashes", crashes_obj),
+            ("doctor", doctor_obj),
+        ];
+        if let Some(why) = degraded_reason {
+            degraded_fields.push(("reason", JsonVal::s(&why)));
+        }
+        let degraded_obj = JsonVal::obj(degraded_fields);
+
+        // 3. What the caller may do: posture, session participation mode, budget, leases, and
+        //    clearance capsule are known only when every source and field they read succeeds;
+        //    full rights/grant listing has no plane method.
+        let posture_obj = match &conf_res {
+            Ok(c) => {
+                let os_r = req_str(&c.data, "os").map(str::to_string);
+                let lvl_r = req_str(&c.data, "achieved_level").map(str::to_string);
+                let brk_r = req_bool(&c.data, "broker_active");
+                let kf_r = req_bool(&c.data, "kernel_fencing");
+                match (os_r, lvl_r, brk_r, kf_r) {
+                    (Ok(os), Ok(achieved), Ok(broker_active), Ok(kf)) => {
+                        let (session_mode, participating) = match achieved.as_str() {
+                            "BROKERED_EFFECTS" | "COOPERATIVE_GATE" | "KERNEL_ENFORCED" => {
+                                ("participates", true)
+                            }
+                            "OBSERVE_ONLY" => ("observes_only", false),
+                            _ if broker_active => ("participates", true),
+                            _ => ("unknown", false),
+                        };
+                        JsonVal::obj(vec![
+                            ("state", JsonVal::s("known")),
+                            ("os", JsonVal::s(&os)),
+                            ("achieved_level", JsonVal::s(&achieved)),
+                            ("session_mode", JsonVal::s(session_mode)),
+                            ("participating", JsonVal::Bool(participating)),
+                            ("kernel_fencing", JsonVal::Bool(kf)),
+                        ])
+                    }
+                    (o_r, l_r, b_r, k_r) => {
+                        let mut missing = Vec::new();
+                        if o_r.is_err() {
+                            missing.push("os");
+                        }
+                        if l_r.is_err() {
+                            missing.push("achieved_level");
+                        }
+                        if b_r.is_err() {
+                            missing.push("broker_active");
+                        }
+                        if k_r.is_err() {
+                            missing.push("kernel_fencing");
+                        }
+                        let why = format!(
+                            "plane.confinement missing or invalid field `{}`",
+                            missing.join(", ")
+                        );
+                        partial_reasons.push(why.clone());
+                        JsonVal::obj(vec![
+                            ("state", JsonVal::s("unknown")),
+                            ("reason", JsonVal::s(&why)),
+                            ("os", o_r.ok().map_or(JsonVal::Null, JsonVal::Str)),
+                            (
+                                "achieved_level",
+                                l_r.ok().map_or(JsonVal::Null, JsonVal::Str),
+                            ),
+                            ("session_mode", JsonVal::Null),
+                            ("participating", JsonVal::Null),
+                            (
+                                "kernel_fencing",
+                                k_r.ok().map_or(JsonVal::Null, JsonVal::Bool),
+                            ),
+                        ])
+                    }
+                }
+            }
+            Err(e) => {
+                let why = situation_err_reason(e);
+                partial_reasons.push(format!("plane.confinement: {why}"));
+                JsonVal::obj(vec![
+                    ("state", JsonVal::s("unknown")),
+                    ("reason", JsonVal::s(&why)),
+                    ("os", JsonVal::Null),
+                    ("achieved_level", JsonVal::Null),
+                    ("session_mode", JsonVal::Null),
+                    ("participating", JsonVal::Null),
+                    ("kernel_fencing", JsonVal::Null),
+                ])
+            }
+        };
+
+        let mut budget_errors: Vec<String> = Vec::new();
+        let (ws_avail_val, ws_total_val, ws_budget_ok) = match ws_budget_res {
+            Some((a, t, None)) => (
+                a.map_or(JsonVal::Null, JsonVal::Int),
+                t.map_or(JsonVal::Null, JsonVal::Int),
+                true,
+            ),
+            Some((a, t, Some(why))) => {
+                budget_errors.push(why);
+                (
+                    a.map_or(JsonVal::Null, JsonVal::Int),
+                    t.map_or(JsonVal::Null, JsonVal::Int),
+                    false,
+                )
+            }
+            None => {
+                if let Err(e) = &ws_res {
+                    budget_errors.push(format!("workspace.situation: {}", situation_err_reason(e)));
+                }
+                (JsonVal::Null, JsonVal::Null, false)
+            }
+        };
+        let (exp_avail_val, exp_spent_val, exp_uns_val, exp_budget_ok) = match &exp_res {
+            Ok(exp) => {
+                let a_r = req_i64(&exp.data, "available");
+                let s_r = req_i64(&exp.data, "spent");
+                let u_r = req_i64(&exp.data, "unsettled_exposure_total");
+                let mut missing = Vec::new();
+                if a_r.is_err() {
+                    missing.push("available");
+                }
+                if s_r.is_err() {
+                    missing.push("spent");
+                }
+                if u_r.is_err() {
+                    missing.push("unsettled_exposure_total");
+                }
+                if !missing.is_empty() {
+                    budget_errors.push(format!(
+                        "exposure.status missing or invalid field `{}`",
+                        missing.join(", ")
+                    ));
+                }
+                (
+                    a_r.ok().map_or(JsonVal::Null, JsonVal::Int),
+                    s_r.ok().map_or(JsonVal::Null, JsonVal::Int),
+                    u_r.ok().map_or(JsonVal::Null, JsonVal::Int),
+                    missing.is_empty(),
+                )
+            }
+            Err(e) => {
+                budget_errors.push(format!("exposure.status: {}", situation_err_reason(e)));
+                (JsonVal::Null, JsonVal::Null, JsonVal::Null, false)
+            }
+        };
+        let budget_known = budget_errors.is_empty() && ws_budget_ok && exp_budget_ok;
+        let mut budget_fields = vec![
+            (
+                "state",
+                JsonVal::s(if budget_known { "known" } else { "unknown" }),
+            ),
+            ("workspace_available", ws_avail_val),
+            ("workspace_total", ws_total_val),
+            ("exposure_available", exp_avail_val),
+            ("exposure_spent", exp_spent_val),
+            ("unsettled_exposure", exp_uns_val),
+        ];
+        if !budget_known {
+            let why = if !budget_errors.is_empty() {
+                budget_errors.join("; ")
+            } else {
+                "workspace and exposure budgets unavailable".to_string()
+            };
+            partial_reasons.push(why.clone());
+            budget_fields.push(("reason", JsonVal::s(&why)));
+        }
+        let budget_obj = JsonVal::obj(budget_fields);
+
+        let leases_obj = match ws_leases_res {
+            Ok(n) => JsonVal::obj(vec![
+                ("state", JsonVal::s("known")),
+                ("active_count", JsonVal::Int(n)),
+            ]),
+            Err(why) => {
+                partial_reasons.push(why.clone());
+                JsonVal::obj(vec![
+                    ("state", JsonVal::s("unknown")),
+                    ("reason", JsonVal::s(&why)),
+                    ("active_count", JsonVal::Null),
+                ])
+            }
+        };
+
+        let mut capsule_receipt_failed = false;
+        let capsule_obj = match &cap_res {
+            Ok(cap) => {
+                let wseq_r = req_i64(&cap.data, "witness_seq");
+                let ver_r = req_bool(&cap.data, "receipt_verified");
+                let fields_r: Result<Vec<(String, JsonVal)>, String> =
+                    (|| match cap.data.get("fields") {
+                        Some(JsonVal::Obj(entries)) => {
+                            let mut norm_fields = Vec::with_capacity(entries.len());
+                            for (k, v) in entries {
+                                let raw_state =
+                                    req_str(v, "state").map_err(|_| format!("fields.{k}.state"))?;
+                                let norm = match raw_state {
+                                    "Known" | "known" => "known",
+                                    "Stale" | "stale" => "stale",
+                                    "Withheld" | "withheld" => "withheld",
+                                    "Absent" | "absent" => "absent",
+                                    _ => "unknown",
+                                };
+                                let mut entry = vec![("state", JsonVal::s(norm))];
+                                if norm == "withheld" {
+                                    if let Some(r) = v.get("reason").and_then(JsonVal::as_str) {
+                                        entry.push(("reason", JsonVal::s(r)));
+                                    }
+                                } else if let Some(val) = v.get("value") {
+                                    entry.push(("value", val.clone()));
+                                }
+                                if norm == "stale"
+                                    && let Some(cut) =
+                                        v.get("observed_cut").and_then(JsonVal::as_i64)
+                                {
+                                    entry.push(("observed_cut", JsonVal::Int(cut)));
+                                }
+                                norm_fields.push((k.clone(), JsonVal::obj(entry)));
+                            }
+                            Ok(norm_fields)
+                        }
+                        _ => Err("fields".to_string()),
+                    })();
+                match (wseq_r, ver_r, fields_r) {
+                    (Ok(wseq), Ok(verified), Ok(norm_fields)) => {
+                        let mut cap_fields = vec![
+                            ("state", JsonVal::s("known")),
+                            ("clearance", JsonVal::s(&clearance)),
+                            ("witness_seq", JsonVal::Int(wseq)),
+                            ("receipt_verified", JsonVal::Bool(verified)),
+                            ("fields", JsonVal::Obj(norm_fields)),
+                        ];
+                        if !verified {
+                            capsule_receipt_failed = true;
+                            cap_fields.push((
+                                "reason",
+                                JsonVal::s("capsule receipt verification failed"),
+                            ));
+                        }
+                        JsonVal::obj(cap_fields)
+                    }
+                    (w_r, v_r, f_r) => {
+                        let mut missing = Vec::new();
+                        if let Err(ref f) = w_r {
+                            missing.push(f.as_str());
+                        }
+                        if let Err(ref f) = v_r {
+                            missing.push(f.as_str());
+                        }
+                        if let Err(ref f) = f_r {
+                            missing.push(f.as_str());
+                        }
+                        let why = format!(
+                            "capsule.assemble missing or invalid field `{}`",
+                            missing.join(", ")
+                        );
+                        partial_reasons.push(why.clone());
+                        JsonVal::obj(vec![
+                            ("state", JsonVal::s("unknown")),
+                            ("clearance", JsonVal::s(&clearance)),
+                            ("reason", JsonVal::s(&why)),
+                            ("witness_seq", w_r.ok().map_or(JsonVal::Null, JsonVal::Int)),
+                            (
+                                "receipt_verified",
+                                v_r.ok().map_or(JsonVal::Null, JsonVal::Bool),
+                            ),
+                            ("fields", f_r.ok().map_or(JsonVal::Null, JsonVal::Obj)),
+                        ])
+                    }
+                }
+            }
+            Err(e) => {
+                let why = situation_err_reason(e);
+                partial_reasons.push(format!("capsule.assemble: {why}"));
+                JsonVal::obj(vec![
+                    ("state", JsonVal::s("unknown")),
+                    ("clearance", JsonVal::s(&clearance)),
+                    ("reason", JsonVal::s(&why)),
+                    ("witness_seq", JsonVal::Null),
+                    ("receipt_verified", JsonVal::Null),
+                    ("fields", JsonVal::Null),
+                ])
+            }
+        };
+
+        const CAP_GAP_REASON: &str = "hosted-plane has no capability/grant listing method";
+        let caller_may_do_obj = JsonVal::obj(vec![
+            ("state", JsonVal::s("unknown")),
+            (
+                "reason",
+                JsonVal::s(
+                    "hosted-plane has no capability/grant listing method; posture, budgets, leases, and clearance capsule are reported separately",
+                ),
+            ),
+            ("posture", posture_obj),
+            ("budget", budget_obj),
+            ("leases", leases_obj),
+            (
+                "capabilities",
+                JsonVal::obj(vec![
+                    ("state", JsonVal::s("unknown")),
+                    ("reason", JsonVal::s(CAP_GAP_REASON)),
+                ]),
+            ),
+            ("capsule", capsule_obj),
+        ]);
+
+        // 4. Waiting approvals: ask `approval.list` directly (`waiting_for_decision` only;
+        //    never derive count from list length, and never invent 0/false on missing fields).
+        let waiting_approvals_obj = match list_res {
+            Ok(list_rep) => {
+                let waiting_r = req_i64(&list_rep.data, "waiting_for_decision");
+                let ready_r = req_i64(&list_rep.data, "ready_to_use");
+                let trunc_r = req_bool(&list_rep.data, "truncated");
+                let raw_arr = list_rep
+                    .data
+                    .get("entries")
+                    .or_else(|| list_rep.data.get("approvals"))
+                    .or_else(|| list_rep.data.get("items"))
+                    .and_then(JsonVal::as_array)
+                    .ok_or_else(|| "entries".to_string());
+                let items_r: Result<Vec<JsonVal>, String> = raw_arr.and_then(|entries| {
+                    let mut out = Vec::new();
+                    for e in entries {
+                        let ready_exec = validate_approval_list_entry(e)?;
+                        if !ready_exec {
+                            out.push(e.clone());
+                        }
+                    }
+                    Ok(out)
+                });
+                match (waiting_r, ready_r, trunc_r, items_r) {
+                    (Ok(count), Ok(ready_count), Ok(truncated), Ok(waiting_items)) => {
+                        JsonVal::obj(vec![
+                            ("state", JsonVal::s("known")),
+                            ("source", JsonVal::s("approval.list")),
+                            ("count", JsonVal::Int(count)),
+                            ("waiting_for_decision", JsonVal::Int(count)),
+                            ("ready_to_use", JsonVal::Int(ready_count)),
+                            ("truncated", JsonVal::Bool(truncated)),
+                            ("items", JsonVal::Arr(waiting_items)),
+                        ])
+                    }
+                    (w_r, r_r, t_r, i_r) => {
+                        let mut missing = Vec::new();
+                        if let Err(ref f) = w_r {
+                            missing.push(f.as_str());
+                        }
+                        if let Err(ref f) = r_r {
+                            missing.push(f.as_str());
+                        }
+                        if let Err(ref f) = t_r {
+                            missing.push(f.as_str());
+                        }
+                        if let Err(ref f) = i_r {
+                            missing.push(f.as_str());
+                        }
+                        let why = format!(
+                            "approval.list missing or invalid field `{}`",
+                            missing.join(", ")
+                        );
+                        partial_reasons.push(why.clone());
+                        JsonVal::obj(vec![
+                            ("state", JsonVal::s("unknown")),
+                            ("source", JsonVal::s("approval.list")),
+                            ("reason", JsonVal::s(&why)),
+                            (
+                                "count",
+                                w_r.as_ref()
+                                    .ok()
+                                    .copied()
+                                    .map_or(JsonVal::Null, JsonVal::Int),
+                            ),
+                            (
+                                "waiting_for_decision",
+                                w_r.ok().map_or(JsonVal::Null, JsonVal::Int),
+                            ),
+                            ("ready_to_use", r_r.ok().map_or(JsonVal::Null, JsonVal::Int)),
+                            ("truncated", t_r.ok().map_or(JsonVal::Null, JsonVal::Bool)),
+                            ("items", i_r.ok().map_or(JsonVal::Null, JsonVal::Arr)),
+                        ])
+                    }
+                }
+            }
+            Err(PlaneError::Remote { code, .. }) if code == "UNKNOWN_METHOD" => {
+                let why = "UNKNOWN_METHOD: hosted-plane has no approval.list method";
+                partial_reasons.push(why.to_string());
+                JsonVal::obj(vec![
+                    ("state", JsonVal::s("unknown")),
+                    ("reason", JsonVal::s(why)),
+                    ("count", JsonVal::Null),
+                    ("waiting_for_decision", JsonVal::Null),
+                    ("ready_to_use", JsonVal::Null),
+                    ("truncated", JsonVal::Null),
+                    ("items", JsonVal::Null),
+                ])
+            }
+            Err(e) => {
+                let why = situation_err_reason(&e);
+                partial_reasons.push(format!("approval.list: {why}"));
+                JsonVal::obj(vec![
+                    ("state", JsonVal::s("unknown")),
+                    ("reason", JsonVal::s(&why)),
+                    ("count", JsonVal::Null),
+                    ("waiting_for_decision", JsonVal::Null),
+                    ("ready_to_use", JsonVal::Null),
+                    ("truncated", JsonVal::Null),
+                    ("items", JsonVal::Null),
+                ])
+            }
+        };
+
+        // Merge raw workspace.situation fields first for backward compatibility, then attach the
+        // unified WF-4 sections and shell_local so both JSON and text read one reply.
+        let mut data_fields: Vec<(String, JsonVal)> = Vec::new();
+        if let Ok(ws) = ws_res
+            && let JsonVal::Obj(ws_entries) = ws.data
+        {
+            data_fields.extend(ws_entries);
+        }
+        let plane_obj = if has_answered {
+            JsonVal::obj(vec![
+                ("state", JsonVal::s("known")),
+                ("connected", JsonVal::Bool(true)),
+                ("posture", JsonVal::s(&posture)),
+            ])
+        } else {
+            let reason = svc_res
+                .as_ref()
+                .err()
+                .map(situation_err_reason)
+                .unwrap_or_else(|| "hosted plane refused situation queries".to_string());
+            JsonVal::obj(vec![
+                ("state", JsonVal::s("unknown")),
+                ("connected", JsonVal::Bool(true)),
+                ("posture", JsonVal::Null),
+                ("reason", JsonVal::s(&reason)),
+            ])
+        };
+        for (k, v) in [
+            ("embedding", JsonVal::s("Hosted")),
+            ("plane", plane_obj),
+            ("running", running_obj),
+            ("degraded", degraded_obj),
+            ("caller_may_do", caller_may_do_obj),
+            ("waiting_approvals", waiting_approvals_obj),
+            ("shell_local", shell_local),
+        ] {
+            if let Some(slot) = data_fields.iter_mut().find(|(ek, _)| ek == k) {
+                slot.1 = v;
+            } else {
+                data_fields.push((k.to_string(), v));
             }
         }
-        let Some((action, sargs)) = filtered.split_first() else {
+        let data = JsonVal::Obj(data_fields);
+
+        if !partial_reasons.is_empty() && capsule_receipt_failed {
+            partial_reasons.push("capsule.assemble: receipt verification failed".to_string());
+        }
+        let partial_msg = (!partial_reasons.is_empty()).then(|| {
+            format!(
+                "one or more situation sources were refused or incomplete: {}",
+                visible(&partial_reasons.join("; "))
+            )
+        });
+        let (err_code, err_class, err_msg, exit_code) = if let Some(ref msg) = partial_msg {
+            (
+                Some("PARTIAL_SITUATION"),
+                Some("partial"),
+                Some(msg.as_str()),
+                PARTIAL,
+            )
+        } else if capsule_receipt_failed {
+            (
+                Some("CAPSULE_RECEIPT_FAILED"),
+                Some("findings"),
+                Some("capsule receipt verification failed"),
+                FINDINGS,
+            )
+        } else {
+            (None, None, None, 0)
+        };
+        if want_json {
+            let mut env_fields = vec![
+                ("ok", JsonVal::Bool(err_code.is_none())),
+                (
+                    "tool_version",
+                    env_field("tool_version", JsonVal::s("0.1.0")),
+                ),
+                ("data", data),
+                (
+                    "meta",
+                    env_field(
+                        "meta",
+                        JsonVal::obj(vec![
+                            ("embedding", JsonVal::s("Hosted")),
+                            ("posture", JsonVal::s(&posture)),
+                        ]),
+                    ),
+                ),
+                ("warnings", env_field("warnings", JsonVal::Arr(Vec::new()))),
+                ("commands", env_field("commands", JsonVal::Arr(Vec::new()))),
+            ];
+            if let (Some(code), Some(class), Some(msg)) = (err_code, err_class, err_msg) {
+                env_fields.push((
+                    "error",
+                    JsonVal::obj(vec![
+                        ("code", JsonVal::s(code)),
+                        ("class", JsonVal::s(class)),
+                        ("message", JsonVal::s(msg)),
+                        ("wrote", JsonVal::s("none")),
+                        ("retryable", JsonVal::Bool(false)),
+                    ]),
+                ));
+            }
+            stdout.push_str(&JsonVal::obj(env_fields).to_json_string());
+            stdout.push('\n');
+        } else {
+            Self::render_situation_text(&data, stdout);
+            if let (Some(code), Some(msg)) = (err_code, err_msg) {
+                stderr.push_str(&format!("{code}: {msg}\n"));
+            }
+        }
+        exit_code
+    }
+
+    fn render_situation_text(data: &JsonVal, stdout: &mut String) {
+        fn fmt_i64(v: Option<&JsonVal>) -> String {
+            v.and_then(JsonVal::as_i64)
+                .map_or_else(|| "unknown".to_string(), |n| n.to_string())
+        }
+        fn fmt_str(v: Option<&JsonVal>) -> &str {
+            v.and_then(JsonVal::as_str).unwrap_or("unknown")
+        }
+        fn fmt_bool(v: Option<&JsonVal>) -> &str {
+            match v.and_then(JsonVal::as_bool) {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "unknown",
+            }
+        }
+
+        let plane = data.get("plane").unwrap_or(&JsonVal::Null);
+        let plane_state = fmt_str(plane.get("state"));
+        let connected = plane
+            .get("connected")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(false);
+        if connected && plane_state == "known" {
+            let posture = fmt_str(plane.get("posture"));
+            let ws = data
+                .get("running")
+                .and_then(|r| r.get("workspace"))
+                .unwrap_or(&JsonVal::Null);
+            if ws.get("state").and_then(JsonVal::as_str) == Some("known") {
+                let seq = fmt_i64(ws.get("witness_head_seq"));
+                let leases = fmt_i64(ws.get("active_leases"));
+                let forks = fmt_i64(ws.get("active_forks"));
+                let budget_node = data
+                    .get("caller_may_do")
+                    .and_then(|c| c.get("budget"))
+                    .unwrap_or(&JsonVal::Null);
+                let budget_str = match (
+                    budget_node
+                        .get("workspace_available")
+                        .and_then(JsonVal::as_i64),
+                    budget_node.get("workspace_total").and_then(JsonVal::as_i64),
+                ) {
+                    (Some(a), Some(t)) => format!("{a}/{t}"),
+                    _ => "unknown".to_string(),
+                };
+                let cut_short = ws
+                    .get("atlas_cut_digest")
+                    .and_then(JsonVal::as_str)
+                    .map_or("unknown", |c| prefix_utf8(c, 16));
+                stdout.push_str(&format!(
+                    "embedding=Hosted plane=connected plane_state=known posture={posture} witness_head_seq={seq} active_leases={leases} active_forks={forks} budget={budget_str} atlas_cut={cut_short}\n"
+                ));
+            } else {
+                stdout.push_str(&format!(
+                    "embedding=Hosted plane=connected plane_state=known posture={posture} workspace_state=unknown\n"
+                ));
+            }
+        } else {
+            let reason = plane
+                .get("reason")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("hosted plane status unknown");
+            let next = plane
+                .get("next_command")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("");
+            stdout.push_str(&format!(
+                "embedding=Hosted plane=unknown plane_state=unknown reason=\"{reason}\" next=\"{next}\"\n"
+            ));
+        }
+
+        // 1. running
+        let running = data.get("running").unwrap_or(&JsonVal::Null);
+        let run_state = fmt_str(running.get("state"));
+        if run_state == "known" {
+            let r = fmt_i64(running.get("services_ready"));
+            let t = fmt_i64(running.get("services_total"));
+            let svcs: Vec<String> = running
+                .get("services")
+                .and_then(JsonVal::as_array)
+                .unwrap_or(&[])
+                .iter()
+                .map(|s| {
+                    let n = fmt_str(s.get("name"));
+                    let st = fmt_str(s.get("state"));
+                    let pid = s
+                        .get("pid")
+                        .and_then(JsonVal::as_i64)
+                        .map_or_else(|| "-".to_string(), |p| p.to_string());
+                    format!("{n}:{st}(pid={pid})")
+                })
+                .collect();
+            let ws_st = fmt_str(running.get("workspace").and_then(|w| w.get("state")));
+            stdout.push_str(&format!(
+                "running state=known services_ready={r}/{t} services=[{}] workspace_state={ws_st}\n",
+                svcs.join(",")
+            ));
+        } else {
+            let reason = fmt_str(running.get("reason"));
+            let next = running
+                .get("next_command")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("");
+            stdout.push_str(&format!(
+                "running state={run_state} reason=\"{reason}\" next=\"{next}\"\n"
+            ));
+        }
+
+        // 2. degraded (always render every answered sub-part even when another sub-part failed)
+        let degraded = data.get("degraded").unwrap_or(&JsonVal::Null);
+        let deg_state = fmt_str(degraded.get("state"));
+        let dsvcs_str = match degraded.get("services").and_then(JsonVal::as_array) {
+            Some(arr) => {
+                let list: Vec<String> = arr
+                    .iter()
+                    .map(|s| {
+                        let n = fmt_str(s.get("name"));
+                        let st = fmt_str(s.get("state"));
+                        format!("{n}:{st}")
+                    })
+                    .collect();
+                format!("[{}]", list.join(","))
+            }
+            None => "unknown".to_string(),
+        };
+        let crashes_node = degraded.get("crashes").unwrap_or(&JsonVal::Null);
+        let crashes_known = fmt_str(crashes_node.get("state")) == "known";
+        let crashes = fmt_i64(crashes_node.get("count"));
+        let doctor_node = degraded.get("doctor").unwrap_or(&JsonVal::Null);
+        let doctor_known = fmt_str(doctor_node.get("state")) == "known";
+        let doc_st = fmt_str(doctor_node.get("overall_status"));
+        let doc_issues_str = match doctor_node.get("issues").and_then(JsonVal::as_array) {
+            Some(arr) => {
+                let list: Vec<String> = arr
+                    .iter()
+                    .map(|f| {
+                        let cid = fmt_str(f.get("check_id"));
+                        let fst = fmt_str(f.get("status"));
+                        let inv = fmt_str(f.get("invariant"));
+                        format!("{cid}:{fst}({inv})")
+                    })
+                    .collect();
+                format!("[{}]", list.join(","))
+            }
+            None => "unknown".to_string(),
+        };
+        if deg_state == "known" {
+            let count = fmt_i64(degraded.get("count"));
+            stdout.push_str(&format!(
+                "degraded state=known count={count} degraded_services={dsvcs_str} crashes={crashes} doctor={doc_st} doctor_issues={doc_issues_str}\n"
+            ));
+        } else {
+            let reason = fmt_str(degraded.get("reason"));
+            let next = degraded
+                .get("next_command")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("");
+            let any_sub_answered = degraded
+                .get("services")
+                .and_then(JsonVal::as_array)
+                .is_some()
+                || crashes_known
+                || doctor_known;
+            if any_sub_answered {
+                stdout.push_str(&format!(
+                    "degraded state={deg_state} reason=\"{reason}\" degraded_services={dsvcs_str} crashes={crashes} doctor={doc_st} doctor_issues={doc_issues_str}\n"
+                ));
+            } else {
+                stdout.push_str(&format!(
+                    "degraded state={deg_state} reason=\"{reason}\" next=\"{next}\"\n"
+                ));
+            }
+        }
+
+        // 3. caller_may_do
+        let caller = data.get("caller_may_do").unwrap_or(&JsonVal::Null);
+        let caller_state = fmt_str(caller.get("state"));
+        let caller_reason = fmt_str(caller.get("reason"));
+        if connected && plane_state == "known" {
+            let p_node = caller.get("posture").unwrap_or(&JsonVal::Null);
+            let p_st = fmt_str(p_node.get("state"));
+            let p_lvl = if p_st == "known" {
+                fmt_str(p_node.get("achieved_level"))
+            } else {
+                "unknown"
+            };
+            let s_mode = if p_st == "known" {
+                fmt_str(p_node.get("session_mode"))
+            } else {
+                "unknown"
+            };
+            let b_node = caller.get("budget").unwrap_or(&JsonVal::Null);
+            let b_st = fmt_str(b_node.get("state"));
+            let mut b_detail = String::new();
+            if b_st != "known" {
+                if let (Some(a), Some(t)) = (
+                    b_node.get("workspace_available").and_then(JsonVal::as_i64),
+                    b_node.get("workspace_total").and_then(JsonVal::as_i64),
+                ) {
+                    b_detail.push_str(&format!(" workspace_budget={a}/{t}"));
+                }
+                if let Some(ea) = b_node.get("exposure_available").and_then(JsonVal::as_i64) {
+                    b_detail.push_str(&format!(" exposure_available={ea}"));
+                }
+                if let Some(es) = b_node.get("exposure_spent").and_then(JsonVal::as_i64) {
+                    b_detail.push_str(&format!(" exposure_spent={es}"));
+                }
+                if let Some(eu) = b_node.get("unsettled_exposure").and_then(JsonVal::as_i64) {
+                    b_detail.push_str(&format!(" unsettled_exposure={eu}"));
+                }
+            }
+            let cap_st = fmt_str(caller.get("capabilities").and_then(|c| c.get("state")));
+            let caps_node = caller.get("capsule").unwrap_or(&JsonVal::Null);
+            let caps_st = fmt_str(caps_node.get("state"));
+            let caps_ver = fmt_bool(caps_node.get("receipt_verified"));
+            let mut cfields = Vec::new();
+            if caps_st == "known"
+                && let Some(JsonVal::Obj(entries)) = caps_node.get("fields")
+            {
+                for (k, v) in entries {
+                    let fst = fmt_str(v.get("state"));
+                    cfields.push(format!("{k}:{fst}"));
+                }
+            }
+            stdout.push_str(&format!(
+                "caller_may_do state={caller_state} reason=\"{caller_reason}\" posture_state={p_st} posture={p_lvl} session_mode={s_mode} budget_state={b_st}{b_detail} capabilities_state={cap_st} capsule_state={caps_st} receipt_verified={caps_ver} capsule_fields=[{}]\n",
+                cfields.join(",")
+            ));
+        } else {
+            let next = caller
+                .get("next_command")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("");
+            stdout.push_str(&format!(
+                "caller_may_do state={caller_state} reason=\"{caller_reason}\" next=\"{next}\"\n"
+            ));
+        }
+
+        // 4. waiting_approvals
+        let waiting = data.get("waiting_approvals").unwrap_or(&JsonVal::Null);
+        let wait_state = fmt_str(waiting.get("state"));
+        if wait_state == "known" {
+            let count = fmt_i64(waiting.get("count"));
+            let items: Vec<String> = waiting
+                .get("items")
+                .and_then(JsonVal::as_array)
+                .unwrap_or(&[])
+                .iter()
+                .map(|a| {
+                    let oid = fmt_str(a.get("operation_id"));
+                    let method = match a.get("method").or_else(|| a.get("effect_method")) {
+                        Some(JsonVal::Str(s)) => s.as_str(),
+                        Some(JsonVal::Null) => "none",
+                        _ => "unknown",
+                    };
+                    let target = a
+                        .get("target")
+                        .or_else(|| a.get("effect_identity"))
+                        .and_then(JsonVal::as_str)
+                        .unwrap_or("unknown");
+                    let prop = fmt_str(a.get("proposer_id"));
+                    let adm = fmt_i64(a.get("admitted_count"));
+                    format!("{oid}({method}:{target} proposer={prop} admitted={adm})")
+                })
+                .collect();
+            let ready_to_use = fmt_i64(waiting.get("ready_to_use"));
+            stdout.push_str(&format!(
+                "waiting_approvals state=known count={count} ready_to_use={ready_to_use} items=[{}]\n",
+                items.join(",")
+            ));
+        } else {
+            let reason = fmt_str(waiting.get("reason"));
+            let next = waiting
+                .get("next_command")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("");
+            stdout.push_str(&format!(
+                "waiting_approvals state={wait_state} reason=\"{reason}\" next=\"{next}\"\n"
+            ));
+        }
+
+        // 5. shell_local (explicitly marked as the shell's own state; no invented services)
+        let local = data.get("shell_local").unwrap_or(&JsonVal::Null);
+        let root_fs = fmt_str(local.get("root_fs"));
+        let zo = fmt_i64(local.get("zones_open"));
+        let zt = fmt_i64(local.get("zones_total"));
+        let jrc = fmt_i64(local.get("job_regions_closed"));
+        let lrq = fmt_bool(local.get("last_region_quiescent"));
+        stdout.push_str(&format!("shell_local state=known {root_fs}\n"));
+        stdout.push_str(&format!(
+            "shell_local state=known zones_open={zo}/{zt} job_regions_closed={jrc} last_region_quiescent={lrq}\n"
+        ));
+    }
+
+    fn builtin_fos_service_plane(
+        &mut self,
+        rest: &[String],
+        want_json: bool,
+        stdout: &mut String,
+        stderr: &mut String,
+    ) -> i32 {
+        let Some((action, sargs)) = rest.split_first() else {
             stderr.push_str(
                 "usage: fos service <list|status|token|start|stop|fault|restart|ping|check-auth> [args...] [--json]\n",
             );
             return 2;
         };
         match action.as_str() {
-            "list" => match self.call_hosted_plane(
+            "list" => self.call_hosted_plane_checked(
+                "fos service list",
                 "operator",
                 "service.list",
                 JsonVal::obj(vec![]),
                 want_json,
                 stdout,
                 stderr,
-            ) {
-                Ok(rep) => {
-                    if !want_json {
-                        let list = rep
-                            .data
-                            .get("services")
-                            .and_then(JsonVal::as_array)
-                            .unwrap_or(&[]);
-                        for svc in list {
-                            let name = svc.get("name").and_then(JsonVal::as_str).unwrap_or("-");
-                            let state = svc.get("state").and_then(JsonVal::as_str).unwrap_or("-");
-                            let rid = svc.get("region_id").and_then(JsonVal::as_i64).unwrap_or(0);
-                            let generation =
-                                svc.get("generation").and_then(JsonVal::as_i64).unwrap_or(0);
-                            let restarts =
-                                svc.get("restarts").and_then(JsonVal::as_i64).unwrap_or(0);
-                            let pid = svc
-                                .get("pid")
-                                .and_then(JsonVal::as_i64)
-                                .map_or_else(|| "-".to_string(), |p| p.to_string());
-                            stdout.push_str(&format!(
-                                "{name} state={state} pid={pid} region={rid} gen={generation} restarts={restarts}\n"
-                            ));
-                        }
+                |rep| {
+                    let list = req_arr(&rep.data, "services")?;
+                    let mut out = String::new();
+                    for svc in list {
+                        let name = req_str(svc, "name")?;
+                        let state = req_str(svc, "state")?;
+                        let rid = req_i64(svc, "region_id")?;
+                        let generation = req_i64(svc, "generation")?;
+                        let restarts = req_i64(svc, "restarts")?;
+                        let pid = opt_i64(svc, "pid")?
+                            .map_or_else(|| "-".to_string(), |p| p.to_string());
+                        out.push_str(&format!(
+                            "{name} state={state} pid={pid} region={rid} gen={generation} restarts={restarts}\n"
+                        ));
                     }
-                    0
-                }
-                Err(c) => c,
-            },
+                    Ok(out)
+                },
+            ),
             "status" => {
                 let Some(name) = sargs.first() else {
                     stderr.push_str("usage: fos service status <name> [--json]\n");
                     return 2;
                 };
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos service status",
                     "operator",
                     "service.status",
                     JsonVal::obj(vec![("name", JsonVal::s(name))]),
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !want_json {
-                            let state = rep
-                                .data
-                                .get("state")
-                                .and_then(JsonVal::as_str)
-                                .unwrap_or("-");
-                            let rid = rep
-                                .data
-                                .get("region_id")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let generation = rep
-                                .data
-                                .get("generation")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let restarts = rep
-                                .data
-                                .get("restarts")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let pid = rep
-                                .data
-                                .get("pid")
-                                .and_then(JsonVal::as_i64)
-                                .map_or_else(|| "-".to_string(), |p| p.to_string());
-                            let rev = rep
-                                .data
-                                .get("revoked_total")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            stdout.push_str(&format!(
-                                "service={name} state={state} pid={pid} region={rid} gen={generation} restarts={restarts} revoked_total={rev}\n"
-                            ));
-                        }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                    |rep| {
+                        let state = req_str(&rep.data, "state")?;
+                        let rid = req_i64(&rep.data, "region_id")?;
+                        let generation = req_i64(&rep.data, "generation")?;
+                        let restarts = req_i64(&rep.data, "restarts")?;
+                        let pid = opt_i64(&rep.data, "pid")?
+                            .map_or_else(|| "-".to_string(), |p| p.to_string());
+                        let rev = req_i64(&rep.data, "revoked_total")?;
+                        Ok(format!(
+                            "service={name} state={state} pid={pid} region={rid} gen={generation} restarts={restarts} revoked_total={rev}\n"
+                        ))
+                    },
+                )
             }
             "token" => {
                 let Some(name) = sargs.first() else {
@@ -4155,65 +5527,43 @@ impl ShellState {
                     );
                     return 2;
                 };
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos service token",
                     "operator",
                     "service.token",
                     JsonVal::obj(vec![("name", JsonVal::s(name))]),
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !want_json
-                            && let Some(tok) = rep.data.get("token").and_then(JsonVal::as_str)
-                        {
-                            stdout.push_str(tok);
-                            stdout.push('\n');
-                        }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                    |rep| {
+                        let tok = req_str(&rep.data, "token")?;
+                        Ok(format!("{tok}\n"))
+                    },
+                )
             }
             "start" => {
                 let Some(name) = sargs.first() else {
                     stderr.push_str("usage: fos service start <name> [--json]\n");
                     return 2;
                 };
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos service start",
                     "operator",
                     "service.start",
                     JsonVal::obj(vec![("name", JsonVal::s(name))]),
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !want_json {
-                            let pid = rep.data.get("pid").and_then(JsonVal::as_i64).unwrap_or(0);
-                            let rid = rep
-                                .data
-                                .get("region_id")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let generation = rep
-                                .data
-                                .get("generation")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let tok = rep
-                                .data
-                                .get("active_token")
-                                .and_then(JsonVal::as_str)
-                                .unwrap_or("-");
-                            stdout.push_str(&format!(
-                                "started={name} pid={pid} region={rid} gen={generation} active_token={tok}\n"
-                            ));
-                        }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                    |rep| {
+                        let pid = req_i64(&rep.data, "pid")?;
+                        let rid = req_i64(&rep.data, "region_id")?;
+                        let generation = req_i64(&rep.data, "generation")?;
+                        let tok = opt_str(&rep.data, "active_token")?.unwrap_or("-");
+                        Ok(format!(
+                            "started={name} pid={pid} region={rid} gen={generation} active_token={tok}\n"
+                        ))
+                    },
+                )
             }
             "stop" | "fault" => {
                 let Some(name) = sargs.first() else {
@@ -4231,134 +5581,78 @@ impl ShellState {
                 } else {
                     "service.stop"
                 };
-                let fields = vec![("name", JsonVal::s(name))];
-                match self.call_hosted_plane(
+                let cmd_label = format!("fos service {action}");
+                self.call_hosted_plane_checked(
+                    &cmd_label,
                     "operator",
                     method,
-                    JsonVal::obj(fields),
+                    JsonVal::obj(vec![("name", JsonVal::s(name))]),
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !want_json {
-                            let old_pid = rep
-                                .data
-                                .get("old_pid")
-                                .and_then(JsonVal::as_i64)
-                                .map_or_else(|| "-".to_string(), |p| p.to_string());
-                            let rid = rep
-                                .data
-                                .get("retired_region")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let tok = rep
-                                .data
-                                .get("retired_token")
-                                .and_then(JsonVal::as_str)
-                                .unwrap_or("-");
-                            stdout.push_str(&format!(
-                                "{action}={name} old_pid={old_pid} reaped=true retired_region={rid} retired_token={tok}\n"
-                            ));
-                        }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                    |rep| {
+                        let reaped = req_bool(&rep.data, "reaped")?;
+                        let old_pid = opt_i64(&rep.data, "old_pid")?
+                            .map_or_else(|| "-".to_string(), |p| p.to_string());
+                        let rid = req_i64(&rep.data, "retired_region")?;
+                        let tok = opt_str(&rep.data, "retired_token")?.unwrap_or("-");
+                        Ok(format!(
+                            "{action}={name} old_pid={old_pid} reaped={reaped} retired_region={rid} retired_token={tok}\n"
+                        ))
+                    },
+                )
             }
             "restart" => {
                 let Some(name) = sargs.first() else {
                     stderr.push_str("usage: fos service restart <name> [--json]\n");
                     return 2;
                 };
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos service restart",
                     "operator",
                     "service.restart",
                     JsonVal::obj(vec![("name", JsonVal::s(name))]),
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !want_json {
-                            let old_pid = rep
-                                .data
-                                .get("old_pid")
-                                .and_then(JsonVal::as_i64)
-                                .map_or_else(|| "-".to_string(), |p| p.to_string());
-                            let new_pid = rep
-                                .data
-                                .get("new_pid")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let old_r = rep
-                                .data
-                                .get("old_region")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let new_r = rep
-                                .data
-                                .get("new_region")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let generation = rep
-                                .data
-                                .get("generation")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let ret_tok = rep
-                                .data
-                                .get("retired_token")
-                                .and_then(JsonVal::as_str)
-                                .unwrap_or("-");
-                            let act_tok = rep
-                                .data
-                                .get("active_token")
-                                .and_then(JsonVal::as_str)
-                                .unwrap_or("-");
-                            stdout.push_str(&format!(
-                                "restarted={name} old_pid={old_pid} new_pid={new_pid} old_region={old_r} new_region={new_r} gen={generation} retired_token={ret_tok} active_token={act_tok}\n"
-                            ));
-                        }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                    |rep| {
+                        let old_pid = opt_i64(&rep.data, "old_pid")?
+                            .map_or_else(|| "-".to_string(), |p| p.to_string());
+                        let new_pid = req_i64(&rep.data, "new_pid")?;
+                        let old_r = req_i64(&rep.data, "old_region")?;
+                        let new_r = req_i64(&rep.data, "new_region")?;
+                        let generation = req_i64(&rep.data, "generation")?;
+                        let ret_tok = opt_str(&rep.data, "retired_token")?.unwrap_or("-");
+                        let act_tok = opt_str(&rep.data, "active_token")?.unwrap_or("-");
+                        Ok(format!(
+                            "restarted={name} old_pid={old_pid} new_pid={new_pid} old_region={old_r} new_region={new_r} gen={generation} retired_token={ret_tok} active_token={act_tok}\n"
+                        ))
+                    },
+                )
             }
             "ping" => {
                 let Some(name) = sargs.first() else {
                     stderr.push_str("usage: fos service ping <name> [--json]\n");
                     return 2;
                 };
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos service ping",
                     "operator",
                     "service.ping",
                     JsonVal::obj(vec![("name", JsonVal::s(name))]),
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !want_json {
-                            let pid = rep.data.get("pid").and_then(JsonVal::as_i64).unwrap_or(0);
-                            let rid = rep
-                                .data
-                                .get("region_id")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let generation = rep
-                                .data
-                                .get("generation")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            stdout.push_str(&format!(
-                                "pong={name} pid={pid} region={rid} gen={generation}\n"
-                            ));
+                    |rep| {
+                        let pid = req_i64(&rep.data, "pid")?;
+                        let rid = req_i64(&rep.data, "region_id")?;
+                        let generation = req_i64(&rep.data, "generation")?;
+                        if !req_bool(&rep.data, "pong")? {
+                            return Err("pong".to_string());
                         }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                        Ok(format!("pong={name} pid={pid} region={rid} gen={generation}\n"))
+                    },
+                )
             }
             "check-auth" => {
                 let Some((name, more)) = sargs.split_first() else {
@@ -4368,11 +5662,18 @@ impl ShellState {
                 if !more.is_empty() {
                     return secret_as_word("fos service check-auth <name>", stderr);
                 }
-                let token = match self.secret("fos service check-auth", "token", stderr) {
+                let token = match self.secret(
+                    "fos service check-auth",
+                    "token",
+                    want_json,
+                    stdout,
+                    stderr,
+                ) {
                     Ok(secret) => secret,
                     Err(code) => return code,
                 };
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos service check-auth",
                     "operator",
                     "service.check-auth",
                     JsonVal::obj(vec![
@@ -4382,22 +5683,265 @@ impl ShellState {
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !want_json {
-                            let pid = rep.data.get("pid").and_then(JsonVal::as_i64).unwrap_or(0);
-                            stdout.push_str(&format!("AUTHORIZED {name} pid={pid}\n"));
+                    |rep| {
+                        let auth = req_bool(&rep.data, "authorized")?;
+                        let _rid = req_i64(&rep.data, "region_id")?;
+                        let pid = opt_i64(&rep.data, "pid")?
+                            .map_or_else(|| "-".to_string(), |p| p.to_string());
+                        if !auth {
+                            return Err("authorized".to_string());
                         }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                        Ok(format!("AUTHORIZED {name} pid={pid}\n"))
+                    },
+                )
             }
             other => {
                 stderr.push_str(&format!("fos service: unknown action `{other}`\n"));
                 2
             }
         }
+    }
+
+    fn call_hosted_plane_defer(
+        &mut self,
+        principal: &str,
+        method: &str,
+        args: JsonVal,
+        emit_err_json: bool,
+        stdout: &mut String,
+        stderr: &mut String,
+    ) -> Result<PlaneReply, i32> {
+        let mut args = args;
+        if let (Some(approval), JsonVal::Obj(fields)) = (&self.approval, &mut args)
+            && !fields.iter().any(|(k, _)| k == "approval_op_id")
+        {
+            fields.push(("approval_op_id".to_string(), JsonVal::s(approval)));
+        }
+        if self.dry_run.is_some()
+            && let JsonVal::Obj(fields) = &mut args
+            && !fields.iter().any(|(k, _)| k == "dry_run")
+        {
+            fields.push(("dry_run".to_string(), JsonVal::Bool(true)));
+        }
+        let recovery_ctx = RecoveryContext::from_call(method, &args);
+        let (reply, op_id) = match self.plane_client.as_mut() {
+            Some(client) => {
+                let reply = client.call(principal, method, args);
+                (reply, client.last_op_id().to_string())
+            }
+            None => (Err(PlaneError::NotConnected), String::new()),
+        };
+        let error = match reply {
+            Ok(rep) => return Ok(rep),
+            Err(error) => error,
+        };
+        let (class, line, envelope) = match error {
+            PlaneError::Remote {
+                code,
+                class,
+                message,
+                raw_envelope,
+            } => {
+                let mut line = format!("{}: {}", visible(&code), visible(&message));
+                if let Some(steps) = how_to_ask(&raw_envelope, principal, &op_id) {
+                    for step in steps.split('\n').skip(1) {
+                        line.push('\n');
+                        line.push_str(&visible(step));
+                    }
+                } else {
+                    append_fixes(&mut line, &fixes_in(&raw_envelope));
+                }
+                for warning in warnings_in(&raw_envelope) {
+                    line.push_str(&format!("\n{}", visible(&warning)));
+                }
+                (class, line, raw_envelope)
+            }
+            // The plane may have done it. Only a question can tell.
+            lost if lost.after_dispatch() && !only_reads_call(method, &recovery_ctx) => {
+                let plan = recovery_plan(principal, method, &recovery_ctx, &op_id);
+                let (message, fixes) = match plan {
+                    RecoveryPlan::Queries(fixes) => {
+                        let message = if let Some(retry_note) = self.mail_retry_cmd.as_deref() {
+                            format!(
+                                "no valid reply ({}). The change may have happened. {retry_note}",
+                                visible(&lost.to_string())
+                            )
+                        } else {
+                            format!(
+                                "no valid reply ({lost}). The change may have happened. Do not repeat it"
+                            )
+                        };
+                        (message, fixes)
+                    }
+                    RecoveryPlan::NoQuery(why) => (
+                        format!("no valid reply ({lost}). The change may have happened, and {why}"),
+                        Vec::new(),
+                    ),
+                };
+                let class = "unknown_outcome";
+                let envelope = refusal_with_fixes(
+                    "OUTCOME_UNKNOWN",
+                    class,
+                    &message,
+                    "unknown",
+                    false,
+                    &fixes,
+                );
+                let mut line = format!("OUTCOME_UNKNOWN: {}", visible(&message));
+                append_fixes(&mut line, &fixes_in(&envelope));
+                (class.into(), line, envelope)
+            }
+            other => {
+                let (code, class, again) = match other {
+                    PlaneError::NotConnected => ("PLANE_UNAVAILABLE", "unavailable", false),
+                    PlaneError::RequestTooLarge { .. } => ("REQUEST_TOO_LARGE", "usage", false),
+                    PlaneError::SocketPathTooLong(_) => ("SOCKET_PATH_TOO_LONG", "usage", false),
+                    PlaneError::MalformedReply(_) if self.dry_run.is_some() => {
+                        ("MALFORMED_REPLY", "integrity", false)
+                    }
+                    _ => ("TRANSPORT_INTERRUPTED", "unavailable", true),
+                };
+                let message = other.to_string();
+                let envelope = refusal(code, class, &message, "none", again, None);
+                (class.into(), format!("{code}: {message}"), envelope)
+            }
+        };
+        if emit_err_json {
+            stdout.push_str(&envelope);
+            stdout.push('\n');
+        } else {
+            stderr.push_str(&line);
+            stderr.push('\n');
+        }
+        Err(exit_for_class(&class))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_hosted_plane_outcome(
+        &mut self,
+        cmd: &str,
+        principal: &str,
+        method: &str,
+        args: JsonVal,
+        want_json: bool,
+        stdout: &mut String,
+        stderr: &mut String,
+        evaluate: impl FnOnce(&PlaneReply) -> CheckedOutcome,
+    ) -> i32 {
+        let dry_run_mode = self.dry_run;
+        let rep = match self
+            .call_hosted_plane_defer(principal, method, args, want_json, stdout, stderr)
+        {
+            Ok(rep) => rep,
+            Err(code) => return code,
+        };
+        if let Some(mode) = dry_run_mode {
+            if req_bool(&rep.data, "dry_run") != Ok(true) {
+                return emit_malformed_reply(
+                    cmd,
+                    "missing or invalid field `dry_run`",
+                    want_json,
+                    stdout,
+                    stderr,
+                );
+            }
+            if mode == DryRunSupport::EffectPreview {
+                let preview_text: Result<String, String> = (|| {
+                    let needs = opt_bool(&rep.data, "needs_approval")?;
+                    let (eff_method, eff_target) = match rep.data.get("effect") {
+                        None | Some(JsonVal::Null) => (method, "-"),
+                        Some(eff @ JsonVal::Obj(_)) => (
+                            opt_str(eff, "method")
+                                .map_err(|_| "effect.method".to_string())?
+                                .unwrap_or(method),
+                            opt_str(eff, "target")
+                                .map_err(|_| "effect.target".to_string())?
+                                .unwrap_or("-"),
+                        ),
+                        Some(_) => return Err("effect".to_string()),
+                    };
+                    let needs_str = needs.map_or("unknown", |b| if b { "true" } else { "false" });
+                    Ok(format!(
+                        "dry-run {cmd} method={eff_method} target={eff_target} needs_approval={needs_str}\n"
+                    ))
+                })();
+                let text = match preview_text {
+                    Ok(text) => text,
+                    Err(field) => {
+                        return emit_malformed_reply(
+                            cmd,
+                            &format!("missing or invalid field `{field}`"),
+                            want_json,
+                            stdout,
+                            stderr,
+                        );
+                    }
+                };
+                if want_json {
+                    stdout.push_str(&rep.raw_envelope);
+                    stdout.push('\n');
+                } else {
+                    for warning in warnings_in(&rep.raw_envelope) {
+                        stderr.push_str(&format!("{}\n", visible(&warning)));
+                    }
+                    stdout.push_str(&text);
+                }
+                return 0;
+            }
+        }
+        match evaluate(&rep) {
+            CheckedOutcome::Ok(text) => {
+                if want_json {
+                    stdout.push_str(&rep.raw_envelope);
+                    stdout.push('\n');
+                } else {
+                    for warning in warnings_in(&rep.raw_envelope) {
+                        stderr.push_str(&format!("{}\n", visible(&warning)));
+                    }
+                    stdout.push_str(&text);
+                }
+                0
+            }
+            CheckedOutcome::Malformed(field) => emit_malformed_reply(
+                cmd,
+                &format!("missing or invalid field `{field}`"),
+                want_json,
+                stdout,
+                stderr,
+            ),
+            CheckedOutcome::Refused {
+                code,
+                class,
+                message,
+            } => emit_shell_refusal(code, class, &message, want_json, stdout, stderr),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_hosted_plane_checked(
+        &mut self,
+        cmd: &str,
+        principal: &str,
+        method: &str,
+        args: JsonVal,
+        want_json: bool,
+        stdout: &mut String,
+        stderr: &mut String,
+        format_text: impl FnOnce(&PlaneReply) -> Result<String, String>,
+    ) -> i32 {
+        self.call_hosted_plane_outcome(
+            cmd,
+            principal,
+            method,
+            args,
+            want_json,
+            stdout,
+            stderr,
+            |rep| match format_text(rep) {
+                Ok(text) => CheckedOutcome::Ok(text),
+                Err(field) => CheckedOutcome::Malformed(field),
+            },
+        )
     }
 
     fn call_hosted_plane(
@@ -4409,81 +5953,17 @@ impl ShellState {
         stdout: &mut String,
         stderr: &mut String,
     ) -> Result<PlaneReply, i32> {
-        let mut args = args;
-        if let (Some(approval), JsonVal::Obj(fields)) = (&self.approval, &mut args) {
-            fields.push(("approval_op_id".to_string(), JsonVal::s(approval)));
-        }
-        let (reply, op_id) = match self.plane_client.as_mut() {
-            Some(client) => {
-                let reply = client.call(principal, method, args);
-                (reply, client.last_op_id().to_string())
-            }
-            None => (Err(PlaneError::NotConnected), String::new()),
-        };
-        let error = match reply {
-            Ok(rep) => {
-                if emit_raw_json {
-                    stdout.push_str(&rep.raw_envelope);
-                    stdout.push('\n');
-                } else {
-                    for warning in warnings_in(&rep.raw_envelope) {
-                        stderr.push_str(&format!("{}\n", visible(&warning)));
-                    }
-                }
-                return Ok(rep);
-            }
-            Err(error) => error,
-        };
-        let (class, line, envelope) = match error {
-            PlaneError::Remote {
-                code,
-                class,
-                message,
-                raw_envelope,
-            } => {
-                let mut line = format!("{code}: {message}");
-                if let Some(steps) = how_to_ask(&raw_envelope, principal, &op_id) {
-                    line.push_str(&steps);
-                }
-                for warning in warnings_in(&raw_envelope) {
-                    line.push_str(&format!("\n{}", visible(&warning)));
-                }
-                (class, line, raw_envelope)
-            }
-            // The plane may have done it. Only a question can tell.
-            lost if lost.after_dispatch() && !only_reads(method) => {
-                let query = recovery_query(principal, method, &op_id);
-                let message = format!(
-                    "no valid reply ({lost}). The change may have happened. Do not repeat it"
-                );
-                let mut line = format!("OUTCOME_UNKNOWN: {message}");
-                if let Some(query) = &query {
-                    line.push_str(&format!("\nask what became of it: {query}"));
-                }
-                let class = "unknown_outcome";
-                let fix = query.as_deref();
-                let envelope = refusal("OUTCOME_UNKNOWN", class, &message, "unknown", false, fix);
-                (class.into(), line, envelope)
-            }
-            other => {
-                let (code, class, again) = match other {
-                    PlaneError::NotConnected => ("PLANE_UNAVAILABLE", "unavailable", false),
-                    PlaneError::RequestTooLarge => ("REQUEST_TOO_LARGE", "usage", false),
-                    _ => ("TRANSPORT_INTERRUPTED", "unavailable", true),
-                };
-                let message = other.to_string();
-                let envelope = refusal(code, class, &message, "none", again, None);
-                (class.into(), format!("{code}: {message}"), envelope)
-            }
-        };
+        let rep =
+            self.call_hosted_plane_defer(principal, method, args, emit_raw_json, stdout, stderr)?;
         if emit_raw_json {
-            stdout.push_str(&envelope);
+            stdout.push_str(&rep.raw_envelope);
             stdout.push('\n');
         } else {
-            stderr.push_str(&line);
-            stderr.push('\n');
+            for warning in warnings_in(&rep.raw_envelope) {
+                stderr.push_str(&format!("{}\n", visible(&warning)));
+            }
         }
-        Err(exit_for_class(&class))
+        Ok(rep)
     }
 
     /// Do something for the person at this terminal, on the socket for people. An
@@ -4493,28 +5973,37 @@ impl ShellState {
     fn at_a_terminal(
         &mut self,
         name: &str,
+        want_json: bool,
+        stdout: &mut String,
         stderr: &mut String,
-        work: impl FnOnce(&mut Self, &mut Terminal) -> i32,
+        work: impl FnOnce(&mut Self, &mut Terminal, &mut String, &mut String) -> i32,
     ) -> i32 {
         let Some(agent) = self.plane_client.as_ref() else {
-            stderr.push_str(&format!(
-                "PLANE_UNAVAILABLE: {}\n",
-                PlaneError::NotConnected
-            ));
-            return exit_for_class("unavailable");
+            return emit_shell_refusal(
+                "PLANE_UNAVAILABLE",
+                "unavailable",
+                &PlaneError::NotConnected.to_string(),
+                want_json,
+                stdout,
+                stderr,
+            );
         };
         let opened = Terminal::open().and_then(|t| Ok((t, agent.for_a_person()?)));
         let (mut terminal, person) = match opened {
             Ok(both) => both,
             Err(e) => {
-                stderr.push_str(&format!(
-                    "TERMINAL_REQUIRED: a person does this at a terminal, and there is none: {e}\n"
-                ));
-                return exit_for_class("denied");
+                return emit_shell_refusal(
+                    "TERMINAL_REQUIRED",
+                    "denied",
+                    &format!("a person does this at a terminal, and there is none: {e}"),
+                    want_json,
+                    stdout,
+                    stderr,
+                );
             }
         };
         let agent = self.plane_client.replace(person);
-        let code = work(self, &mut terminal);
+        let code = work(self, &mut terminal, stdout, stderr);
         let person = std::mem::replace(&mut self.plane_client, agent);
         if let Some(mut person) = person.filter(|person| !person.last_op_id().is_empty()) {
             // If this gets lost, the session ends by itself.
@@ -4534,9 +6023,14 @@ impl ShellState {
         stderr: &mut String,
     ) -> i32 {
         let args = JsonVal::obj(vec![("operation_id", JsonVal::s(op_id))]);
-        let mut quiet = String::new();
-        let asked =
-            self.call_hosted_plane(reviewer, "approval.status", args, false, &mut quiet, stderr);
+        let asked = self.call_hosted_plane_defer(
+            reviewer,
+            "approval.status",
+            args,
+            want_json,
+            stdout,
+            stderr,
+        );
         let request = match asked {
             Ok(reply) => reply.data,
             Err(code) => return code,
@@ -4552,8 +6046,14 @@ impl ShellState {
             text("compensation_summary"),
             text("presence_nonce"),
         ) else {
-            stderr.push_str(&format!("NOT_FOUND: nobody asked for `{op_id}`\n"));
-            return exit_for_class("not_found");
+            return emit_shell_refusal(
+                "NOT_FOUND",
+                "not_found",
+                &format!("nobody asked for `{op_id}`"),
+                want_json,
+                stdout,
+                stderr,
+            );
         };
         let shown = [
             ("operation", JsonVal::s(op_id)),
@@ -4575,12 +6075,24 @@ impl ShellState {
             Ok("approve") => true,
             Ok("deny") => false,
             Ok(_) => {
-                stderr.push_str(&format!("NOT_DECIDED: `{op_id}` stays open\n"));
-                return exit_for_class("denied");
+                return emit_shell_refusal(
+                    "NOT_DECIDED",
+                    "denied",
+                    &format!("`{op_id}` stays open"),
+                    want_json,
+                    stdout,
+                    stderr,
+                );
             }
             Err(e) => {
-                stderr.push_str(&format!("TERMINAL_REQUIRED: no answer: {e}\n"));
-                return exit_for_class("denied");
+                return emit_shell_refusal(
+                    "TERMINAL_REQUIRED",
+                    "denied",
+                    &format!("no answer: {e}"),
+                    want_json,
+                    stdout,
+                    stderr,
+                );
             }
         };
         let args = JsonVal::obj(vec![
@@ -4590,40 +6102,33 @@ impl ShellState {
             ("presence_nonce", JsonVal::s(&nonce)),
             ("approved", JsonVal::Bool(approved)),
         ]);
-        let voted =
-            self.call_hosted_plane(reviewer, "approval.vote", args, want_json, stdout, stderr);
-        let reply = match voted {
-            Ok(reply) => reply.data,
-            Err(code) => return code,
-        };
-        if !want_json {
-            let count = reply.get("admitted_count").and_then(JsonVal::as_i64);
-            let ready = reply.get("ready_for_execution").and_then(JsonVal::as_bool);
-            stdout.push_str(&format!(
-                "vote op_id={op_id} reviewer={reviewer} approved={approved} admitted={} ready={}\n",
-                count.unwrap_or(0),
-                ready.unwrap_or(false)
-            ));
-        }
-        0
+        self.call_hosted_plane_checked(
+            "fos approval vote",
+            reviewer,
+            "approval.vote",
+            args,
+            want_json,
+            stdout,
+            stderr,
+            |rep| {
+                let count = req_i64(&rep.data, "admitted_count")?;
+                let ready = req_bool(&rep.data, "ready_for_execution")?;
+                Ok(format!(
+                    "vote op_id={op_id} reviewer={reviewer} approved={approved} admitted={count} ready={ready}\n"
+                ))
+            },
+        )
     }
 
     fn builtin_fos_plane(
         &mut self,
         sub: &str,
         rest: &[String],
+        want_json: bool,
         stdout: &mut String,
         stderr: &mut String,
     ) -> i32 {
-        let mut want_json = false;
-        let mut filtered: Vec<String> = Vec::with_capacity(rest.len());
-        for tok in rest {
-            if tok == "--json" {
-                want_json = true;
-            } else {
-                filtered.push(tok.clone());
-            }
-        }
+        let filtered = rest;
         match sub {
             "image" => {
                 let Some((action, iargs)) = filtered.split_first() else {
@@ -4653,49 +6158,30 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos image list",
                             "operator",
                             "oci.list",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let imgs = rep
-                                        .data
-                                        .get("images")
-                                        .and_then(JsonVal::as_array)
-                                        .unwrap_or(&[]);
-                                    stdout.push_str(&format!("oci_images={}\n", imgs.len()));
-                                    for img in imgs {
-                                        let name = img
-                                            .get("image")
-                                            .and_then(JsonVal::as_str)
-                                            .unwrap_or("-");
-                                        let lc = img
-                                            .get("layer_count")
-                                            .and_then(JsonVal::as_i64)
-                                            .unwrap_or(0);
-                                        let generation = img
-                                            .get("generation")
-                                            .and_then(JsonVal::as_i64)
-                                            .unwrap_or(0);
-                                        let dig = img
-                                            .get("digest")
-                                            .and_then(JsonVal::as_str)
-                                            .unwrap_or("-");
-                                        let short = prefix_utf8(dig, 16);
-                                        stdout.push_str(&format!(
-                                            "image name={name} layers={lc} gen={generation} digest={short}\n"
-                                        ));
-                                    }
+                            |rep| {
+                                let imgs = req_arr(&rep.data, "images")?;
+                                let mut out = format!("oci_images={}\n", imgs.len());
+                                for img in imgs {
+                                    let name = req_str(img, "image")?;
+                                    let lc = req_i64(img, "layer_count")?;
+                                    let generation = req_i64(img, "generation")?;
+                                    let dig = req_str(img, "digest")?;
+                                    let short = prefix_utf8(dig, 16);
+                                    out.push_str(&format!(
+                                        "image name={name} layers={lc} gen={generation} digest={short}\n"
+                                    ));
                                 }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                                Ok(out)
+                            },
+                        )
                     }
                     "import" => {
                         let Some((name, rem)) = iargs.split_first() else {
@@ -4733,10 +6219,14 @@ impl ShellState {
                                 let bytes = match fs::read(spec) {
                                     Ok(b) => b,
                                     Err(e) => {
-                                        stderr.push_str(&format!(
-                                            "fos image import: read `{spec}`: {e}\n"
-                                        ));
-                                        return NOT_FOUND;
+                                        return emit_shell_refusal(
+                                            "NOT_FOUND",
+                                            "not_found",
+                                            &format!("fos image import: read `{spec}`: {e}"),
+                                            want_json,
+                                            stdout,
+                                            stderr,
+                                        );
                                     }
                                 };
                                 (spec.clone(), sha256_hex(&bytes))
@@ -4753,56 +6243,27 @@ impl ShellState {
                         if let Some(ref d) = domain {
                             fields.push(("domain", JsonVal::s(d)));
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos image import",
                             "operator",
                             "oci.import",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let lc = rep
-                                        .data
-                                        .get("layer_count")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let ec = rep
-                                        .data
-                                        .get("entry_count")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let fc = rep
-                                        .data
-                                        .get("file_count")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let dc = rep
-                                        .data
-                                        .get("dir_count")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let elfs = rep
-                                        .data
-                                        .get("elf_entries")
-                                        .and_then(JsonVal::as_array)
-                                        .map(<[JsonVal]>::len)
-                                        .unwrap_or(0);
-                                    let dig = rep
-                                        .data
-                                        .get("digest")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    let short = prefix_utf8(dig, 16);
-                                    stdout.push_str(&format!(
-                                        "image imported name={name} layers={lc} entries={ec} files={fc} dirs={dc} elfs={elfs} digest={short}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let lc = req_i64(&rep.data, "layer_count")?;
+                                let ec = req_i64(&rep.data, "entry_count")?;
+                                let fc = req_i64(&rep.data, "file_count")?;
+                                let dc = req_i64(&rep.data, "dir_count")?;
+                                let elfs = req_arr(&rep.data, "elf_entries")?.len();
+                                let dig = req_str(&rep.data, "digest")?;
+                                let short = prefix_utf8(dig, 16);
+                                Ok(format!(
+                                    "image imported name={name} layers={lc} entries={ec} files={fc} dirs={dc} elfs={elfs} digest={short}\n"
+                                ))
+                            },
+                        )
                     }
                     other => {
                         stderr.push_str(&format!("fos image: unknown action `{other}`\n"));
@@ -4811,7 +6272,7 @@ impl ShellState {
                 }
             }
             "op" => {
-                let [action, principal, name] = filtered.as_slice() else {
+                let [action, principal, name] = filtered else {
                     stderr.push_str("usage: fos op status <principal> <op_id> [--json]\n");
                     return 2;
                 };
@@ -4819,27 +6280,20 @@ impl ShellState {
                     stderr.push_str(&format!("fos op: unknown action `{action}`\n"));
                     return 2;
                 }
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos op status",
                     principal,
                     "op.reconcile",
                     JsonVal::obj(vec![("op_id", JsonVal::s(name))]),
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !want_json {
-                            let text = |key| rep.data.get(key).and_then(JsonVal::as_str);
-                            stdout.push_str(&format!(
-                                "op={name} status={} method={}\n",
-                                text("status").unwrap_or("-"),
-                                text("method").unwrap_or("-"),
-                            ));
-                        }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                    |rep| {
+                        let status = req_str(&rep.data, "status")?;
+                        let method = opt_str(&rep.data, "method")?.unwrap_or("-");
+                        Ok(format!("op={name} status={status} method={method}\n"))
+                    },
+                )
             }
             "atlas" if filtered.first().map(String::as_str) == Some("rebuild") => {
                 let mut fields: Vec<(&str, JsonVal)> = Vec::new();
@@ -4861,37 +6315,34 @@ impl ShellState {
                     };
                     fields.push(field);
                 }
-                match self.call_hosted_plane(
+                let is_dry_run = self.dry_run.is_some();
+                self.call_hosted_plane_checked(
+                    "fos atlas rebuild",
                     "operator",
                     "atlas.rebuild",
                     JsonVal::obj(fields),
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !want_json {
-                            let told = |name: &str| {
-                                let value = rep.data.get(name);
-                                value.and_then(JsonVal::as_i64).map(|seq| seq.to_string())
-                            };
-                            let is = |name: &str| rep.data.get(name) == Some(&JsonVal::Bool(true));
-                            stdout.push_str(&format!(
-                                "atlas {} seq={} replaced={} matched={}\n",
-                                if is("dry_run") {
-                                    "would be rebuilt"
-                                } else {
-                                    "rebuilt"
-                                },
-                                told("applied_seq").as_deref().unwrap_or("-"),
-                                told("replaced_seq").as_deref().unwrap_or("-"),
-                                is("matched_live_cut"),
-                            ));
+                    |rep| {
+                        let applied = req_i64(&rep.data, "applied_seq")?;
+                        let replaced = opt_i64(&rep.data, "replaced_seq")?
+                            .map_or_else(|| "-".to_string(), |n| n.to_string());
+                        let matched = req_bool(&rep.data, "matched_live_cut")?;
+                        let dry_run = opt_bool(&rep.data, "dry_run")?.unwrap_or(false);
+                        if !is_dry_run && dry_run {
+                            return Err("dry_run".to_string());
                         }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                        Ok(format!(
+                            "atlas {} seq={applied} replaced={replaced} matched={matched}\n",
+                            if dry_run {
+                                "would be rebuilt"
+                            } else {
+                                "rebuilt"
+                            },
+                        ))
+                    },
+                )
             }
             "atlas" => {
                 const QUERY: &str =
@@ -4935,37 +6386,29 @@ impl ShellState {
                     }
                     i += 1;
                 }
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos atlas",
                     "operator",
                     "workspace.atlas",
                     JsonVal::obj(fields),
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !want_json {
-                            let count = rep
-                                .data
-                                .get("matched_records")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let cut = rep
-                                .data
-                                .get("atlas")
-                                .and_then(|a| a.get("cut_digest"))
-                                .and_then(JsonVal::as_str)
-                                .unwrap_or("-");
-                            let cut_short = prefix_utf8(cut, 16);
-                            stdout.push_str(&format!(
-                                "atlas matches={count} cut={cut_short} posture={}\n",
-                                rep.posture
-                            ));
-                        }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                    |rep| {
+                        let count = req_i64(&rep.data, "matched_records")?;
+                        let atlas = rep
+                            .data
+                            .get("atlas")
+                            .ok_or_else(|| "atlas.cut_digest".to_string())?;
+                        let cut = req_str(atlas, "cut_digest")
+                            .map_err(|_| "atlas.cut_digest".to_string())?;
+                        let cut_short = prefix_utf8(cut, 16);
+                        Ok(format!(
+                            "atlas matches={count} cut={cut_short} posture={}\n",
+                            rep.posture
+                        ))
+                    },
+                )
             }
             "budget" => {
                 if filtered.first().map(String::as_str) != Some("carve") || filtered.len() < 3 {
@@ -5008,7 +6451,8 @@ impl ShellState {
                     }
                     i += 1;
                 }
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos budget carve",
                     "operator",
                     "workspace.budget.carve",
                     JsonVal::obj(vec![
@@ -5020,17 +6464,15 @@ impl ShellState {
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(_) => {
-                        if !want_json {
-                            stdout.push_str(&format!(
-                                "budget carved agent={agent} amount={amount} cleanup={cleanup} final={final_turn}\n"
-                            ));
-                        }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                    |rep| {
+                        let confirmed_agent = req_str(&rep.data, "agent")?;
+                        let _avail = req_i64(&rep.data, "root_available_after")?;
+                        let _seq = req_i64(&rep.data, "witness_seq")?;
+                        Ok(format!(
+                            "budget carved agent={confirmed_agent} amount={amount} cleanup={cleanup} final={final_turn}\n"
+                        ))
+                    },
+                )
             }
             "lease" => {
                 let Some((action, largs)) = filtered.split_first() else {
@@ -5040,42 +6482,34 @@ impl ShellState {
                     return 2;
                 };
                 match action.as_str() {
-                    "list" => match self.call_hosted_plane(
+                    "list" => self.call_hosted_plane_checked(
+                        "fos lease list",
                         "operator",
                         "workspace.lease.list",
                         JsonVal::obj(vec![]),
                         want_json,
                         stdout,
                         stderr,
-                    ) {
-                        Ok(rep) => {
-                            if !want_json {
-                                let leases = rep
-                                    .data
-                                    .get("leases")
-                                    .and_then(JsonVal::as_array)
-                                    .unwrap_or(&[]);
-                                stdout.push_str(&format!("active_leases={}\n", leases.len()));
-                                for l in leases {
-                                    // The holder chose the path. It must not write to
-                                    // the terminal of the one who lists it.
-                                    let path = l.get("path").and_then(|p| p.get("value"));
-                                    let path = path.and_then(|p| p.get("untrusted"));
-                                    let p = path.and_then(JsonVal::as_str).unwrap_or("-");
-                                    let p = p.escape_debug();
-                                    let h =
-                                        l.get("holder").and_then(JsonVal::as_str).unwrap_or("-");
-                                    let tok =
-                                        l.get("fence_token").and_then(JsonVal::as_i64).unwrap_or(0);
-                                    stdout.push_str(&format!(
-                                        "lease path={p} holder={h} fence={tok}\n"
-                                    ));
-                                }
+                        |rep| {
+                            let leases = req_arr(&rep.data, "leases")?;
+                            let mut out = format!("active_leases={}\n", leases.len());
+                            for l in leases {
+                                // The holder chose the path. It must not write to
+                                // the terminal of the one who lists it.
+                                let path_str = l
+                                    .get("path")
+                                    .and_then(|p| p.get("value"))
+                                    .and_then(|p| p.get("untrusted"))
+                                    .and_then(JsonVal::as_str)
+                                    .ok_or_else(|| "path".to_string())?;
+                                let p = path_str.escape_debug();
+                                let h = req_str(l, "holder")?;
+                                let tok = req_i64(l, "fence_token")?;
+                                out.push_str(&format!("lease path={p} holder={h} fence={tok}\n"));
                             }
-                            0
-                        }
-                        Err(c) => c,
-                    },
+                            Ok(out)
+                        },
+                    ),
                     "acquire" => {
                         if largs.len() < 2 {
                             stderr.push_str(
@@ -5105,7 +6539,8 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos lease acquire",
                             agent,
                             "workspace.lease.acquire",
                             JsonVal::obj(vec![
@@ -5115,22 +6550,13 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let fence = rep
-                                        .data
-                                        .get("fence_token")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    stdout.push_str(&format!(
-                                        "lease acquired agent={agent} path={path} fence={fence}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let fence = req_i64(&rep.data, "fence_token")?;
+                                Ok(format!(
+                                    "lease acquired agent={agent} path={path} fence={fence}\n"
+                                ))
+                            },
+                        )
                     }
                     "release" => {
                         if largs.len() != 2 {
@@ -5139,24 +6565,22 @@ impl ShellState {
                         }
                         let agent = &largs[0];
                         let path = &largs[1];
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos lease release",
                             agent,
                             "workspace.lease.release",
                             JsonVal::obj(vec![("path", JsonVal::s(path))]),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(_) => {
-                                if !want_json {
-                                    stdout.push_str(&format!(
-                                        "lease released agent={agent} path={path}\n"
-                                    ));
+                            |rep| {
+                                if !req_bool(&rep.data, "released")? {
+                                    return Err("released".to_string());
                                 }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                                let _seq = req_i64(&rep.data, "witness_seq")?;
+                                Ok(format!("lease released agent={agent} path={path}\n"))
+                            },
+                        )
                     }
                     other => {
                         stderr.push_str(&format!("fos lease: unknown action `{other}`\n"));
@@ -5165,54 +6589,33 @@ impl ShellState {
                 }
             }
             "edit-status" => {
-                let Some((agent, key, json_out)) = edit_status_request(rest) else {
+                let Some((agent, key, req_json)) = edit_status_request(rest) else {
                     let usage = "usage: fos edit-status <agent> --idem <key> [--json]";
-                    emit_invalid_plane_arg(
-                        usage,
-                        rest.iter().any(|t| t == "--json"),
-                        stdout,
-                        stderr,
-                    );
+                    emit_invalid_plane_arg(usage, want_json, stdout, stderr);
                     return 2;
                 };
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos edit-status",
                     agent,
                     "workspace.edit.status",
                     JsonVal::obj(vec![("idempotency_key", JsonVal::s(key))]),
-                    json_out,
+                    want_json || req_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !json_out {
-                            let op = rep
-                                .data
-                                .get("op_id")
-                                .and_then(JsonVal::as_str)
-                                .unwrap_or_default();
-                            let seq = rep
-                                .data
-                                .get("witness_seq")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or_default();
-                            stdout.push_str(&format!(
-                                "edit replayed op_id={op} charged=0 witness_seq={seq}\n"
-                            ));
-                        }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                    |rep| {
+                        let op = req_str(&rep.data, "op_id")?;
+                        let seq = req_i64(&rep.data, "witness_seq")?;
+                        let charged = req_i64(&rep.data, "charged")?;
+                        Ok(format!(
+                            "edit replayed op_id={op} charged={charged} witness_seq={seq}\n"
+                        ))
+                    },
+                )
             }
             "edit" => {
                 let Some(req) = edit_request(rest) else {
                     let usage = "usage: fos edit <agent> <path> <content> [--cost <n>] [--idem <key>] [--json]";
-                    let err_json = if rest.len() >= 3 {
-                        rest[3..].iter().any(|t| t == "--json")
-                    } else {
-                        rest.iter().any(|t| t == "--json")
-                    };
-                    emit_invalid_plane_arg(usage, err_json, stdout, stderr);
+                    emit_invalid_plane_arg(usage, want_json, stdout, stderr);
                     return 2;
                 };
                 let mut fields = vec![
@@ -5223,47 +6626,45 @@ impl ShellState {
                 if let Some(k) = req.idem {
                     fields.push(("idempotency_key", JsonVal::s(k)));
                 }
-                match self.call_hosted_plane(
+                let is_dry_run = self.dry_run.is_some();
+                self.call_hosted_plane_checked(
+                    "fos edit",
                     req.agent,
                     "workspace.edit",
                     JsonVal::obj(fields),
-                    req.json,
+                    want_json || req.json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !req.json {
-                            let seq = rep
-                                .data
-                                .get("witness_seq")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let disposition = if rep.data.get("replayed").and_then(JsonVal::as_bool)
-                                == Some(true)
-                            {
-                                "replayed"
-                            } else {
-                                "committed"
+                    |rep| {
+                        let seq = req_i64(&rep.data, "witness_seq")?;
+                        if is_dry_run {
+                            let would_spend = match opt_i64(&rep.data, "would_spend")? {
+                                Some(n) => n,
+                                None => req_i64(&rep.data, "cost")?,
                             };
-                            let op = rep
-                                .data
-                                .get("op_id")
-                                .and_then(JsonVal::as_str)
-                                .unwrap_or_default();
-                            let charged = rep
-                                .data
-                                .get("charged")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or_default();
-                            stdout.push_str(&format!(
-                                "edit {disposition} agent={} path={} op_id={op} charged={charged} witness_seq={seq}\n",
+                            let charged = req_i64(&rep.data, "charged")?;
+                            if charged != 0 {
+                                return Err("charged".to_string());
+                            }
+                            let avail = req_i64(&rep.data, "budget_available_after")?;
+                            return Ok(format!(
+                                "edit would commit agent={} path={} would_spend={would_spend} charged={charged} budget_available_after={avail} witness_seq={seq}\n",
                                 req.agent, req.path
                             ));
                         }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                        let disposition = if req_bool(&rep.data, "replayed")? {
+                            "replayed"
+                        } else {
+                            "committed"
+                        };
+                        let op = req_str(&rep.data, "op_id")?;
+                        let charged = req_i64(&rep.data, "charged")?;
+                        Ok(format!(
+                            "edit {disposition} agent={} path={} op_id={op} charged={charged} witness_seq={seq}\n",
+                            req.agent, req.path
+                        ))
+                    },
+                )
             }
             "undo" => {
                 let mut actor = String::from("operator");
@@ -5305,72 +6706,50 @@ impl ShellState {
                     }
                     i += 1;
                 }
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos undo",
                     &actor,
                     "workspace.undo",
                     JsonVal::obj(fields),
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !want_json {
-                            let reverted = rep
-                                .data
-                                .get("undone_count")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let overridden = match rep.data.get("overridden_leases") {
-                                Some(JsonVal::Arr(leases)) => leases.len(),
-                                _ => 0,
-                            };
-                            stdout.push_str(&format!(
-                                "undo complete reverted={reverted} overridden_leases={overridden}\n"
-                            ));
-                        }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                    |rep| {
+                        let reverted = req_i64(&rep.data, "undone_count")?;
+                        let overridden = req_arr(&rep.data, "overridden_leases")?.len();
+                        Ok(format!(
+                            "undo complete reverted={reverted} overridden_leases={overridden}\n"
+                        ))
+                    },
+                )
             }
             "swarm" => {
-                let Some((actor, run_id, method, request, json_out)) = swarm_request(rest) else {
+                let Some((actor, run_id, method, request, req_json)) = swarm_request(rest) else {
                     let usage = "Use each option once and save the run ID for recovery. The minimum per-agent budget is 4.\n\
                                  fos swarm start --run-id <tag> [--agents <2..=12>] [--per-agent <n>] [--actor <name>] [--undo] [--json]\n\
                                  fos swarm status --run-id <tag> [--actor <name>] [--json]";
-                    emit_invalid_plane_arg(
-                        usage,
-                        rest.iter().any(|t| t == "--json"),
-                        stdout,
-                        stderr,
-                    );
+                    emit_invalid_plane_arg(usage, want_json, stdout, stderr);
                     return 2;
                 };
-                match self.call_hosted_plane(actor, method, request, json_out, stdout, stderr) {
-                    Ok(rep) => {
-                        if !json_out {
-                            let files = rep
-                                .data
-                                .get("files_written")
-                                .and_then(JsonVal::as_array)
-                                .map(<[JsonVal]>::len)
-                                .unwrap_or(0);
-                            let conflict = rep
-                                .data
-                                .get("lease_conflict_verified")
-                                .and_then(JsonVal::as_bool)
-                                .unwrap_or(false);
-                            stdout.push_str(&format!(
-                                "swarm completed run_id={run_id} agents={} files_written={files} lease_conflict_verified={conflict} undone={} replayed={}\n",
-                                rep.data.get("agent_count").and_then(JsonVal::as_i64).unwrap_or_default(),
-                                rep.data.get("undone").and_then(JsonVal::as_bool).unwrap_or_default(),
-                                rep.data.get("replayed").and_then(JsonVal::as_bool).unwrap_or_default(),
-                            ));
-                        }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                self.call_hosted_plane_checked(
+                    "fos swarm",
+                    actor,
+                    method,
+                    request,
+                    want_json || req_json,
+                    stdout,
+                    stderr,
+                    |rep| {
+                        let files = req_arr(&rep.data, "files_written")?.len();
+                        let conflict = req_bool(&rep.data, "lease_conflict_verified")?;
+                        let agents = req_i64(&rep.data, "agent_count")?;
+                        let undone = req_bool(&rep.data, "undone")?;
+                        let replayed = req_bool(&rep.data, "replayed")?;
+                        Ok(format!(
+                            "swarm completed run_id={run_id} agents={agents} files_written={files} lease_conflict_verified={conflict} undone={undone} replayed={replayed}\n"
+                        ))
+                    },
+                )
             }
             "fork" => {
                 let Some(branch) = filtered.first() else {
@@ -5393,22 +6772,21 @@ impl ShellState {
                     }
                     i += 1;
                 }
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos fork",
                     &actor,
                     "workspace.fork",
                     JsonVal::obj(vec![("branch", JsonVal::s(branch))]),
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(_) => {
-                        if !want_json {
-                            stdout.push_str(&format!("fork created branch={branch}\n"));
-                        }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                    |rep| {
+                        let b = req_str(&rep.data, "branch")?;
+                        let _st = req_str(&rep.data, "status")?;
+                        let _seq = req_i64(&rep.data, "witness_seq")?;
+                        Ok(format!("fork created branch={b}\n"))
+                    },
+                )
             }
             "fork-edit" => {
                 if filtered.len() < 4 {
@@ -5440,7 +6818,8 @@ impl ShellState {
                     }
                     i += 1;
                 }
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos fork-edit",
                     agent,
                     "workspace.fork.edit",
                     JsonVal::obj(vec![
@@ -5452,17 +6831,16 @@ impl ShellState {
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(_) => {
-                        if !want_json {
-                            stdout.push_str(&format!(
-                                "fork-edit committed branch={branch} agent={agent} path={path}\n"
-                            ));
-                        }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                    |rep| {
+                        let b = req_str(&rep.data, "branch")?;
+                        let ag = req_str(&rep.data, "agent")?;
+                        let p = req_str(&rep.data, "path")?;
+                        let _seq = req_i64(&rep.data, "witness_seq")?;
+                        Ok(format!(
+                            "fork-edit committed branch={b} agent={ag} path={p}\n"
+                        ))
+                    },
+                )
             }
             "compare" => {
                 let args = if filtered.is_empty() {
@@ -5473,28 +6851,19 @@ impl ShellState {
                         JsonVal::Arr(filtered.iter().map(|b| JsonVal::s(b)).collect()),
                     )])
                 };
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos compare",
                     "operator",
                     "workspace.compare",
                     args,
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !want_json {
-                            let count = rep
-                                .data
-                                .get("branches")
-                                .and_then(JsonVal::as_array)
-                                .map(<[JsonVal]>::len)
-                                .unwrap_or(0);
-                            stdout.push_str(&format!("compare branches={count}\n"));
-                        }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                    |rep| {
+                        let count = req_arr(&rep.data, "branches")?.len();
+                        Ok(format!("compare branches={count}\n"))
+                    },
+                )
             }
             "promote" => {
                 let Some(branch) = filtered.first() else {
@@ -5528,77 +6897,90 @@ impl ShellState {
                     ("branch", JsonVal::s(branch)),
                     ("force", JsonVal::Bool(force)),
                 ];
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos promote",
                     &actor,
                     "workspace.promote",
                     JsonVal::obj(fields),
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(_) => {
-                        if !want_json {
-                            stdout.push_str(&format!("fork promoted branch={branch}\n"));
-                        }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                    |rep| {
+                        let b = req_str(&rep.data, "branch")?;
+                        let _st = req_str(&rep.data, "status")?;
+                        let _seq = req_i64(&rep.data, "witness_seq")?;
+                        Ok(format!("fork promoted branch={b}\n"))
+                    },
+                )
             }
             "doctor" => {
                 if !filtered.is_empty() {
                     stderr.push_str("usage: fos doctor [--json]\n");
                     return 2;
                 }
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos doctor",
                     "operator",
                     "plane.doctor",
                     JsonVal::obj(vec![]),
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !want_json {
-                            let status = rep
-                                .data
-                                .get("overall_status")
-                                .and_then(JsonVal::as_str)
-                                .unwrap_or("unknown");
-                            let reads = rep
-                                .data
-                                .get("observed_reads")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let writes = rep
-                                .data
-                                .get("observed_writes")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let unchanged = rep
-                                .data
-                                .get("tree_unchanged")
-                                .and_then(JsonVal::as_bool)
-                                .unwrap_or(false);
-                            let findings = rep
-                                .data
-                                .get("findings")
-                                .and_then(JsonVal::as_array)
-                                .map(<[JsonVal]>::len)
-                                .unwrap_or(0);
-                            stdout.push_str(&format!(
-                                "doctor status={status} reads={reads} writes={writes} tree_unchanged={unchanged} findings={findings}\n"
-                            ));
+                    |rep| {
+                        let status = req_str(&rep.data, "overall_status")?;
+                        let services_ready = req_i64(&rep.data, "services_ready")?;
+                        let services_total = req_i64(&rep.data, "services_total")?;
+                        let reads = req_i64(&rep.data, "observed_reads")?;
+                        let writes = req_i64(&rep.data, "observed_writes")?;
+                        let unchanged = req_bool(&rep.data, "tree_unchanged")?;
+                        let findings = req_arr(&rep.data, "findings")?;
+                        type Issue<'a> =
+                            (&'a str, &'a str, &'a str, &'a str, &'a str, &'a str, Vec<&'a str>);
+                        let mut issues: Vec<Issue<'_>> = Vec::new();
+                        for f in findings {
+                            let cid = req_str(f, "check_id")?;
+                            let fst = req_str(f, "status")?;
+                            let inv = req_str(f, "invariant")?;
+                            let sev = req_str(f, "severity")?;
+                            let repair = opt_str(f, "repair_action")?.unwrap_or("-");
+                            let detail = req_str(f, "detail")?;
+                            let raw_missing = req_arr(f, "missing_prerequisites")?;
+                            let mut missing = Vec::with_capacity(raw_missing.len());
+                            for item in raw_missing {
+                                let s = item
+                                    .as_str()
+                                    .ok_or_else(|| "missing_prerequisites".to_string())?;
+                                missing.push(s);
+                            }
+                            if fst != "passed" {
+                                issues.push((cid, fst, inv, sev, repair, detail, missing));
+                            }
                         }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                        let mut out = format!(
+                            "doctor status={status} services_ready={services_ready}/{services_total} reads={reads} writes={writes} tree_unchanged={unchanged} checks={} issues={}\n",
+                            findings.len(),
+                            issues.len()
+                        );
+                        for (cid, fst, inv, sev, repair, detail, missing) in issues {
+                            if missing.is_empty() {
+                                out.push_str(&format!(
+                                    "finding check={cid} status={fst} invariant={inv} severity={sev} repair={repair} detail={detail}\n"
+                                ));
+                            } else {
+                                out.push_str(&format!(
+                                    "finding check={cid} status={fst} invariant={inv} severity={sev} repair={repair} missing=[{}] detail={detail}\n",
+                                    missing.join(",")
+                                ));
+                            }
+                        }
+                        Ok(out)
+                    },
+                )
             }
             "approval" => {
                 let Some((action, aargs)) = filtered.split_first() else {
                     stderr.push_str(
-                        "usage: fos approval <challenge|vote|status> [args...] [--json]\n",
+                        "usage: fos approval <challenge|vote|list|status> [args...] [--json]\n",
                     );
                     return 2;
                 };
@@ -5650,7 +7032,8 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos approval challenge",
                             &actor,
                             "approval.challenge",
                             JsonVal::obj(vec![
@@ -5664,128 +7047,104 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let dig = rep
-                                        .data
-                                        .get("canonical_digest")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    stdout.push_str(&format!(
-                                        "challenge op_id={op_id} proposer={actor} digest={dig}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let dig = req_str(&rep.data, "canonical_digest")?;
+                                Ok(format!(
+                                    "challenge op_id={op_id} proposer={actor} digest={dig}\n"
+                                ))
+                            },
+                        )
                     }
                     "vote" => {
                         let [op_id, flag, reviewer] = aargs else {
-                            stderr.push_str(
-                                "usage: fos approval vote <op_id> --reviewer <name> [--json]\nIt shows the request at your terminal and asks whether you approve\n",
+                            return emit_fos_usage_error(
+                                "usage: fos approval vote <op_id> --reviewer <name> [--json]\nIt shows the request at your terminal and asks whether you approve",
+                                None,
+                                want_json,
+                                stdout,
+                                stderr,
                             );
-                            return 2;
                         };
                         if flag != "--reviewer" {
-                            stderr
-                                .push_str(&format!("fos approval vote: unknown option `{flag}`\n"));
-                            return 2;
+                            return emit_fos_usage_error(
+                                &format!("fos approval vote: unknown option `{flag}`"),
+                                Some("usage: fos approval vote <op_id> --reviewer <name> [--json]"),
+                                want_json,
+                                stdout,
+                                stderr,
+                            );
                         }
-                        let mut refused = String::new();
-                        let code = self.at_a_terminal(reviewer, &mut refused, |sh, terminal| {
-                            sh.vote(terminal, op_id, reviewer, want_json, stdout, stderr)
-                        });
-                        stderr.push_str(&refused);
-                        code
+                        self.at_a_terminal(
+                            reviewer,
+                            want_json,
+                            stdout,
+                            stderr,
+                            |sh, terminal, out, err| {
+                                sh.vote(terminal, op_id, reviewer, want_json, out, err)
+                            },
+                        )
                     }
                     "list" => {
                         if !aargs.is_empty() {
                             stderr.push_str("usage: fos approval list [--json]\n");
                             return 2;
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos approval list",
                             "operator",
                             "approval.list",
                             JsonVal::obj(vec![]),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let num = |k: &str| {
-                                        rep.data
-                                            .get(k)
-                                            .and_then(|v| {
-                                                v.as_i64()
-                                                    .or_else(|| v.as_str()?.parse::<i64>().ok())
-                                            })
-                                            .unwrap_or(0)
-                                    };
-                                    let waiting = num("waiting_for_decision");
-                                    let ready = num("ready_to_use");
-                                    let total = num("total");
-                                    let others = num("others_count");
-                                    let truncated = rep
-                                        .data
-                                        .get("truncated")
-                                        .and_then(JsonVal::as_bool)
-                                        .unwrap_or(false);
-                                    stdout.push_str(&format!(
-                                        "approvals waiting={waiting} ready={ready} total={total} others={others} truncated={truncated}\n"
-                                    ));
+                            |rep| {
+                                let waiting = req_i64(&rep.data, "waiting_for_decision")?;
+                                let ready = req_i64(&rep.data, "ready_to_use")?;
+                                let total = req_i64(&rep.data, "total")?;
+                                let others = req_i64(&rep.data, "others_count")?;
+                                let truncated = req_bool(&rep.data, "truncated")?;
+                                let entries = req_arr(&rep.data, "entries")?;
+                                for entry in entries {
+                                    let _ready_exec = validate_approval_list_entry(entry)?;
                                 }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                                Ok(format!(
+                                    "approvals waiting={waiting} ready={ready} total={total} others={others} truncated={truncated}\n"
+                                ))
+                            },
+                        )
                     }
                     "status" => {
                         let Some(op_id) = aargs.first() else {
                             stderr.push_str("usage: fos approval status <op_id> [--json]\n");
                             return 2;
                         };
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos approval status",
                             "operator",
                             "approval.status",
                             JsonVal::obj(vec![("operation_id", JsonVal::s(op_id))]),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let count = rep
-                                        .data
-                                        .get("admitted_count")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let consumed = rep
-                                        .data
-                                        .get("consumed")
-                                        .and_then(JsonVal::as_bool)
-                                        .unwrap_or(false);
-                                    let ready = rep
-                                        .data
-                                        .get("ready_for_execution")
-                                        .and_then(JsonVal::as_bool)
-                                        .unwrap_or(false);
-                                    let effect = |key| {
-                                        let effect = rep.data.get("effect")?;
-                                        effect.get(key).and_then(JsonVal::as_str)
-                                    };
-                                    let method = effect("method").unwrap_or("-");
-                                    let target = effect("target").unwrap_or("-");
-                                    stdout.push_str(&format!(
-                                        "approval op_id={op_id} admitted={count} consumed={consumed} ready={ready} method={method} target={target}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let count = req_i64(&rep.data, "admitted_count")?;
+                                let consumed = req_bool(&rep.data, "consumed")?;
+                                let ready = req_bool(&rep.data, "ready_for_execution")?;
+                                let (method, target) = match rep.data.get("effect") {
+                                    Some(JsonVal::Null) => ("-", "-"),
+                                    Some(effect @ JsonVal::Obj(_)) => (
+                                        req_str(effect, "method")
+                                            .map_err(|_| "effect.method".to_string())?,
+                                        req_str(effect, "target")
+                                            .map_err(|_| "effect.target".to_string())?,
+                                    ),
+                                    _ => return Err("effect".to_string()),
+                                };
+                                Ok(format!(
+                                    "approval op_id={op_id} admitted={count} consumed={consumed} ready={ready} method={method} target={target}\n"
+                                ))
+                            },
+                        )
                     }
                     other => {
                         stderr.push_str(&format!("fos approval: unknown action `{other}`\n"));
@@ -5794,38 +7153,59 @@ impl ShellState {
                 }
             }
             "session" => {
-                let [action, name] = filtered.as_slice() else {
-                    stderr.push_str("usage: fos session end <name>\n");
-                    return 2;
-                };
-                if action != "end" {
-                    stderr.push_str(&format!("fos session: unknown action `{action}`\n"));
-                    return 2;
-                }
-                let mut refused = String::new();
-                let code = self.at_a_terminal("operator", &mut refused, |sh, terminal| {
-                    let shown = [("the session of", JsonVal::s(name))];
-                    let answer = terminal.ask(&shown, "Write `end` to end it: ");
-                    if !answer.is_ok_and(|answer| answer == "end") {
-                        stderr.push_str(&format!("NOT_DECIDED: `{name}` keeps its session\n"));
-                        return exit_for_class("denied");
-                    }
-                    let args = JsonVal::obj(vec![("name", JsonVal::s(name))]);
-                    let ended = sh.call_hosted_plane(
-                        "operator",
-                        "session.end",
-                        args,
+                let [action, name] = filtered else {
+                    return emit_fos_usage_error(
+                        "usage: fos session end <name> [--json]",
+                        None,
                         want_json,
                         stdout,
                         stderr,
                     );
-                    if ended.is_ok() && !want_json {
-                        stdout.push_str(&format!("ended session of={name}\n"));
-                    }
-                    ended.err().unwrap_or(0)
-                });
-                stderr.push_str(&refused);
-                code
+                };
+                if action != "end" {
+                    return emit_fos_usage_error(
+                        &format!("fos session: unknown action `{action}`"),
+                        Some("usage: fos session end <name> [--json]"),
+                        want_json,
+                        stdout,
+                        stderr,
+                    );
+                }
+                self.at_a_terminal(
+                    "operator",
+                    want_json,
+                    stdout,
+                    stderr,
+                    |sh, terminal, out, err| {
+                        let shown = [("the session of", JsonVal::s(name))];
+                        let answer = terminal.ask(&shown, "Write `end` to end it: ");
+                        if !answer.is_ok_and(|answer| answer == "end") {
+                            return emit_shell_refusal(
+                                "NOT_DECIDED",
+                                "denied",
+                                &format!("`{name}` keeps its session"),
+                                want_json,
+                                out,
+                                err,
+                            );
+                        }
+                        let args = JsonVal::obj(vec![("name", JsonVal::s(name))]);
+                        sh.call_hosted_plane_checked(
+                            "fos session end",
+                            "operator",
+                            "session.end",
+                            args,
+                            want_json,
+                            out,
+                            err,
+                            |rep| {
+                                let _sid = req_str(&rep.data, "session_id")?;
+                                let _seq = req_i64(&rep.data, "witness_seq")?;
+                                Ok(format!("ended session of={name}\n"))
+                            },
+                        )
+                    },
+                )
             }
             "secret" => {
                 let Some((action, sargs)) = filtered.split_first() else {
@@ -5862,30 +7242,34 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        let passphrase =
-                            match self.secret("fos secret unlock", "passphrase", stderr) {
-                                Ok(secret) => secret,
-                                Err(code) => return code,
-                            };
+                        let passphrase = match self.secret(
+                            "fos secret unlock",
+                            "passphrase",
+                            want_json,
+                            stdout,
+                            stderr,
+                        ) {
+                            Ok(secret) => secret,
+                            Err(code) => return code,
+                        };
                         let fields = vec![("passphrase", JsonVal::s(&passphrase))];
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos secret unlock",
                             &actor,
                             "secret.unlock",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(_) => {
-                                if !want_json {
-                                    stdout.push_str(&format!(
-                                        "vault unlocked operator={actor} seal=verified\n"
-                                    ));
+                            |rep| {
+                                if !req_bool(&rep.data, "unlocked")? {
+                                    return Err("unlocked".to_string());
                                 }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                                let op = req_str(&rep.data, "operator_id")?;
+                                let seal = req_str(&rep.data, "seal_status")?;
+                                Ok(format!("vault unlocked operator={op} seal={seal}\n"))
+                            },
+                        )
                     }
                     "add" => {
                         let Some(secret_id) = sargs.first() else {
@@ -5914,11 +7298,14 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        let value = match self.secret("fos secret add", "value", stderr) {
-                            Ok(secret) => secret,
-                            Err(code) => return code,
-                        };
-                        match self.call_hosted_plane(
+                        let value =
+                            match self.secret("fos secret add", "value", want_json, stdout, stderr)
+                            {
+                                Ok(secret) => secret,
+                                Err(code) => return code,
+                            };
+                        self.call_hosted_plane_checked(
+                            "fos secret add",
                             &actor,
                             "secret.add",
                             JsonVal::obj(vec![
@@ -5928,22 +7315,11 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let ver = rep
-                                        .data
-                                        .get("version")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    stdout.push_str(&format!(
-                                        "secret stored id={secret_id} version={ver}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let ver = req_i64(&rep.data, "version")?;
+                                Ok(format!("secret stored id={secret_id} version={ver}\n"))
+                            },
+                        )
                     }
                     "list" => {
                         let mut actor = String::from("operator");
@@ -5965,48 +7341,29 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos secret list",
                             &actor,
                             "secret.list",
                             JsonVal::obj(vec![]),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let list = rep
-                                        .data
-                                        .get("secrets")
-                                        .and_then(JsonVal::as_array)
-                                        .unwrap_or(&[]);
-                                    stdout.push_str(&format!("secrets={}\n", list.len()));
-                                    for item in list {
-                                        let id = item
-                                            .get("secret_id")
-                                            .and_then(JsonVal::as_str)
-                                            .unwrap_or("-");
-                                        let ver = item
-                                            .get("version")
-                                            .and_then(JsonVal::as_i64)
-                                            .unwrap_or(0);
-                                        let rev = item
-                                            .get("revoked")
-                                            .and_then(JsonVal::as_bool)
-                                            .unwrap_or(false);
-                                        let fp = item
-                                            .get("fingerprint_prefix")
-                                            .and_then(JsonVal::as_str)
-                                            .unwrap_or("-");
-                                        stdout.push_str(&format!(
-                                            "secret id={id} version={ver} revoked={rev} fp={fp}\n"
-                                        ));
-                                    }
+                            |rep| {
+                                let list = req_arr(&rep.data, "secrets")?;
+                                let mut out = format!("secrets={}\n", list.len());
+                                for item in list {
+                                    let id = req_str(item, "secret_id")?;
+                                    let ver = req_i64(item, "version")?;
+                                    let rev = req_bool(item, "revoked")?;
+                                    let fp = req_str(item, "fingerprint_prefix")?;
+                                    out.push_str(&format!(
+                                        "secret id={id} version={ver} revoked={rev} fp={fp}\n"
+                                    ));
                                 }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                                Ok(out)
+                            },
+                        )
                     }
                     "issue-ref" => {
                         if sargs.len() < 4 {
@@ -6054,7 +7411,8 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos secret issue-ref",
                             &actor,
                             "secret.issue-ref",
                             JsonVal::obj(vec![
@@ -6067,17 +7425,14 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(_) => {
-                                if !want_json {
-                                    stdout.push_str(&format!(
-                                        "credential-ref issued ref={ref_id} client={client_id} secret={secret_id} uses={uses}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let confirmed_ref = req_str(&rep.data, "ref_id")?;
+                                let rem = req_i64(&rep.data, "remaining_uses")?;
+                                Ok(format!(
+                                    "credential-ref issued ref={confirmed_ref} client={client_id} secret={secret_id} uses={rem}\n"
+                                ))
+                            },
+                        )
                     }
                     "sign" => {
                         let [ref_id, client_id, destination, payload_digest] = sargs else {
@@ -6086,7 +7441,8 @@ impl ShellState {
                             );
                             return 2;
                         };
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos secret sign",
                             client_id,
                             "secret.sign",
                             JsonVal::obj(vec![
@@ -6097,27 +7453,12 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let ver = rep
-                                        .data
-                                        .get("secret_version")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let sig = rep
-                                        .data
-                                        .get("signature_hex")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    stdout.push_str(&format!(
-                                        "signed ref={ref_id} version={ver} sig={sig}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let ver = req_i64(&rep.data, "secret_version")?;
+                                let sig = req_str(&rep.data, "signature_hex")?;
+                                Ok(format!("signed ref={ref_id} version={ver} sig={sig}\n"))
+                            },
+                        )
                     }
                     "rotate" => {
                         let Some(secret_id) = sargs.first() else {
@@ -6156,44 +7497,82 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        let value = match self.secret("fos secret rotate", "new value", stderr) {
+                        let value = match self.secret(
+                            "fos secret rotate",
+                            "new value",
+                            want_json,
+                            stdout,
+                            stderr,
+                        ) {
                             Ok(secret) => secret,
                             Err(code) => return code,
                         };
                         // Whoever types this means the version that is there now.
                         if version.is_none() {
-                            // The approval is for the rotation alone.
+                            // The approval and dry-run apply to the rotation alone, not the lookup.
                             let approval = self.approval.take();
-                            let mut listing = String::new();
-                            let listed = self.call_hosted_plane(
+                            let dry_run = self.dry_run.take();
+                            let listed = self.call_hosted_plane_defer(
                                 &actor,
                                 "secret.list",
                                 JsonVal::obj(vec![]),
                                 want_json,
-                                &mut listing,
+                                stdout,
                                 stderr,
                             );
                             self.approval = approval;
+                            self.dry_run = dry_run;
                             let listed = match listed {
                                 Ok(rep) => rep.data,
-                                Err(c) => {
-                                    stdout.push_str(&listing);
-                                    return c;
+                                Err(c) => return c,
+                            };
+                            let rows = match req_arr(&listed, "secrets") {
+                                Ok(rows) => rows,
+                                Err(f) => {
+                                    return emit_malformed_reply(
+                                        "fos secret rotate",
+                                        &format!("secret.list missing or invalid field `{f}`"),
+                                        want_json,
+                                        stdout,
+                                        stderr,
+                                    );
                                 }
                             };
-                            let rows = listed.get("secrets").and_then(JsonVal::as_array);
-                            let named = |row: &&JsonVal| {
-                                row.get("secret_id").and_then(JsonVal::as_str)
-                                    == Some(secret_id.as_str())
-                            };
-                            let row = rows.unwrap_or(&[]).iter().find(named);
-                            version = row
-                                .and_then(|row| row.get("version"))
-                                .and_then(JsonVal::as_i64)
-                                .and_then(|n| u64::try_from(n).ok());
+                            let mut matched_version: Option<u64> = None;
+                            for row in rows {
+                                let row_id = match req_str(row, "secret_id") {
+                                    Ok(id) => id,
+                                    Err(f) => {
+                                        return emit_malformed_reply(
+                                            "fos secret rotate",
+                                            &format!("secret.list missing or invalid field `{f}`"),
+                                            want_json,
+                                            stdout,
+                                            stderr,
+                                        );
+                                    }
+                                };
+                                let Some(row_ver) = req_i64(row, "version")
+                                    .ok()
+                                    .and_then(|n| u64::try_from(n).ok())
+                                else {
+                                    return emit_malformed_reply(
+                                        "fos secret rotate",
+                                        "secret.list missing or invalid field `version`",
+                                        want_json,
+                                        stdout,
+                                        stderr,
+                                    );
+                                };
+                                if row_id == secret_id.as_str() {
+                                    matched_version = Some(row_ver);
+                                }
+                            }
+                            version = matched_version;
                         }
                         let version = JsonVal::wide(version.unwrap_or(0));
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos secret rotate",
                             &actor,
                             "secret.rotate",
                             JsonVal::obj(vec![
@@ -6204,22 +7583,14 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let ver = rep
-                                        .data
-                                        .get("version")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    stdout.push_str(&format!(
-                                        "secret rotated id={secret_id} version={ver}\n"
-                                    ));
+                            |rep| {
+                                let ver = req_i64(&rep.data, "version")?;
+                                if !req_bool(&rep.data, "rotated")? {
+                                    return Err("rotated".to_string());
                                 }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                                Ok(format!("secret rotated id={secret_id} version={ver}\n"))
+                            },
+                        )
                     }
                     "revoke" => {
                         let Some(secret_id) = sargs.first() else {
@@ -6247,22 +7618,22 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos secret revoke",
                             &actor,
                             "secret.revoke",
                             JsonVal::obj(vec![("secret_id", JsonVal::s(secret_id))]),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(_) => {
-                                if !want_json {
-                                    stdout.push_str(&format!("secret revoked id={secret_id}\n"));
+                            |rep| {
+                                let id = req_str(&rep.data, "secret_id")?;
+                                if !req_bool(&rep.data, "revoked")? {
+                                    return Err("revoked".to_string());
                                 }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                                Ok(format!("secret revoked id={id}\n"))
+                            },
+                        )
                     }
                     "export-raw" => {
                         let Some(secret_id) = sargs.first() else {
@@ -6292,17 +7663,16 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos secret export-raw",
                             &actor,
                             "secret.export-raw",
                             JsonVal::obj(vec![("secret_id", JsonVal::s(secret_id))]),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(_) => 0,
-                            Err(c) => c,
-                        }
+                            |_| Err("unexpected ok:true on always-refused secret.export-raw".into()),
+                        )
                     }
                     other => {
                         stderr.push_str(&format!("fos secret: unknown action `{other}`\n"));
@@ -6315,35 +7685,23 @@ impl ShellState {
                     stderr.push_str(&format!("fos confinement: unknown option `{unknown}`\n"));
                     return 2;
                 }
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos confinement",
                     "operator",
                     "plane.confinement",
                     JsonVal::obj(vec![]),
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !want_json {
-                            let os = rep.data.get("os").and_then(JsonVal::as_str).unwrap_or("-");
-                            let lvl = rep
-                                .data
-                                .get("achieved_level")
-                                .and_then(JsonVal::as_str)
-                                .unwrap_or("-");
-                            let kf = rep
-                                .data
-                                .get("kernel_fencing")
-                                .and_then(JsonVal::as_bool)
-                                .unwrap_or(false);
-                            stdout.push_str(&format!(
-                                "confinement os={os} level={lvl} kernel_fencing={kf}\n"
-                            ));
-                        }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                    |rep| {
+                        let os = req_str(&rep.data, "os")?;
+                        let lvl = req_str(&rep.data, "achieved_level")?;
+                        let kf = req_bool(&rep.data, "kernel_fencing")?;
+                        Ok(format!(
+                            "confinement os={os} level={lvl} kernel_fencing={kf}\n"
+                        ))
+                    },
+                )
             }
             "config" => {
                 let Some((action, cargs)) = filtered.split_first() else {
@@ -6359,55 +7717,34 @@ impl ShellState {
                         } else {
                             vec![]
                         };
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos config get",
                             "operator",
                             "config.get",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let rev = rep
-                                        .data
-                                        .get("revision")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let head = rep
-                                        .data
-                                        .get("authority_head")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    stdout
-                                        .push_str(&format!("config revision={rev} head={head}\n"));
-                                    if let Some(entries) =
-                                        rep.data.get("entries").and_then(JsonVal::as_array)
-                                    {
-                                        for e in entries {
-                                            let k = e
-                                                .get("key")
-                                                .and_then(JsonVal::as_str)
-                                                .unwrap_or("-");
-                                            let owner = e
-                                                .get("owner")
-                                                .and_then(JsonVal::as_str)
-                                                .unwrap_or("-");
-                                            let v_str = match e.get("value") {
-                                                Some(JsonVal::Str(s)) => s.clone(),
-                                                Some(JsonVal::Int(n)) => n.to_string(),
-                                                Some(JsonVal::Bool(b)) => b.to_string(),
-                                                _ => "-".to_string(),
-                                            };
-                                            stdout
-                                                .push_str(&format!("{k}={v_str} owner={owner}\n"));
-                                        }
-                                    }
+                            |rep| {
+                                let rev = req_i64(&rep.data, "revision")?;
+                                let head = req_str(&rep.data, "authority_head")?;
+                                let entries = req_arr(&rep.data, "entries")?;
+                                let mut out = format!("config revision={rev} head={head}\n");
+                                for e in entries {
+                                    let k = req_str(e, "key")?;
+                                    let owner = req_str(e, "owner")?;
+                                    let v_str = match e.get("value") {
+                                        Some(JsonVal::Str(s)) => s.clone(),
+                                        Some(JsonVal::Int(n)) => n.to_string(),
+                                        Some(JsonVal::Bool(b)) => b.to_string(),
+                                        Some(JsonVal::Null) => "-".to_string(),
+                                        _ => return Err("value".to_string()),
+                                    };
+                                    out.push_str(&format!("{k}={v_str} owner={owner}\n"));
                                 }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                                Ok(out)
+                            },
+                        )
                     }
                     "set" => {
                         let mut expected_head: Option<String> = None;
@@ -6434,12 +7771,6 @@ impl ShellState {
                                         return 2;
                                     };
                                     actor = v.clone();
-                                }
-                                other if other.starts_with('-') => {
-                                    stderr.push_str(&format!(
-                                        "fos config set: unknown option `{other}`\n"
-                                    ));
-                                    return 2;
                                 }
                                 tok => {
                                     if let Some((k, v)) = tok.split_once('=') {
@@ -6478,34 +7809,20 @@ impl ShellState {
                             ("coerce_strings", JsonVal::Bool(true)),
                             ("changes", changes_obj),
                         ];
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos config set",
                             &actor,
                             "config.commit",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let rev = rep
-                                        .data
-                                        .get("revision")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let head = rep
-                                        .data
-                                        .get("new_head")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    stdout.push_str(&format!(
-                                        "config committed revision={rev} head={head}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let rev = req_i64(&rep.data, "revision")?;
+                                let head = req_str(&rep.data, "new_head")?;
+                                Ok(format!("config committed revision={rev} head={head}\n"))
+                            },
+                        )
                     }
                     "rollback" => {
                         let Some(rev_s) = cargs.first() else {
@@ -6542,34 +7859,22 @@ impl ShellState {
                             i += 1;
                         }
                         let fields = vec![("target_revision", JsonVal::wide(target_rev))];
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos config rollback",
                             &actor,
                             "config.rollback",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let rev = rep
-                                        .data
-                                        .get("revision")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let head = rep
-                                        .data
-                                        .get("new_head")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    stdout.push_str(&format!(
-                                        "config rolled-back revision={rev} restored_from={target_rev} head={head}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let rev = req_i64(&rep.data, "revision")?;
+                                let head = req_str(&rep.data, "new_head")?;
+                                Ok(format!(
+                                    "config rolled-back revision={rev} restored_from={target_rev} head={head}\n"
+                                ))
+                            },
+                        )
                     }
                     "trial-start" => {
                         if cargs.len() < 3 {
@@ -6632,7 +7937,8 @@ impl ShellState {
                         };
                         let changes_obj =
                             JsonVal::Obj(vec![(key.clone(), JsonVal::Str(val.clone()))]);
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos config trial-start",
                             &actor,
                             "config.trial.start",
                             JsonVal::obj(vec![
@@ -6645,31 +7951,24 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let rev = rep
-                                        .data
-                                        .get("trial_revision")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    stdout.push_str(&format!(
-                                        "config trial started id={trial_id} revision={rev} window_ms={window_ms}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let rev = req_i64(&rep.data, "trial_revision")?;
+                                let deadline_ms = req_i64(&rep.data, "deadline_ms")?;
+                                Ok(format!(
+                                    "config trial started id={trial_id} revision={rev} deadline_ms={deadline_ms}\n"
+                                ))
+                            },
+                        )
                     }
                     "trial-eval" => {
-                        let mut health = false;
+                        let mut saw_confirm = false;
+                        let mut saw_withhold = false;
                         let mut actor = String::from("operator");
                         let mut i = 0;
                         while i < cargs.len() {
                             match cargs[i].as_str() {
-                                "--confirm" => health = true,
-                                "--withhold" => health = false,
+                                "--confirm" => saw_confirm = true,
+                                "--withhold" => saw_withhold = true,
                                 "--actor" => {
                                     i += 1;
                                     let Some(v) = cargs.get(i) else {
@@ -6689,34 +7988,32 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        match self.call_hosted_plane(
+                        if saw_confirm && saw_withhold {
+                            return emit_fos_usage_error(
+                                "fos config trial-eval: cannot specify both `--confirm` and `--withhold`",
+                                Some(
+                                    "usage: fos config trial-eval [--confirm|--withhold] [--actor <p>] [--require-approval <op>] [--dry-run] [--json]",
+                                ),
+                                want_json,
+                                stdout,
+                                stderr,
+                            );
+                        }
+                        let health = saw_confirm;
+                        self.call_hosted_plane_checked(
+                            "fos config trial-eval",
                             &actor,
                             "config.trial.eval",
                             JsonVal::obj(vec![("health_credited", JsonVal::Bool(health))]),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let outc = rep
-                                        .data
-                                        .get("outcome")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    let rev = rep
-                                        .data
-                                        .get("revision")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    stdout.push_str(&format!(
-                                        "config trial outcome={outc} revision={rev}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let outc = req_str(&rep.data, "outcome")?;
+                                let rev = req_i64(&rep.data, "revision")?;
+                                Ok(format!("config trial outcome={outc} revision={rev}\n"))
+                            },
+                        )
                     }
                     "views" => {
                         let mut zone: Option<String> = None;
@@ -6743,39 +8040,27 @@ impl ShellState {
                         } else {
                             vec![]
                         };
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos config views",
                             "operator",
                             "config.views",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let rev = rep
-                                        .data
-                                        .get("revision")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let dig = rep
-                                        .data
-                                        .get("views_digest")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    let z = rep
-                                        .data
-                                        .get("synced_zone")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    stdout.push_str(&format!(
-                                        "config views revision={rev} synced_zone={z} digest={dig}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let rev = req_i64(&rep.data, "revision")?;
+                                let dig = req_str(&rep.data, "views_digest")?;
+                                let z = if zone.is_some() {
+                                    req_str(&rep.data, "synced_zone")?
+                                } else {
+                                    opt_str(&rep.data, "synced_zone")?.unwrap_or("-")
+                                };
+                                Ok(format!(
+                                    "config views revision={rev} synced_zone={z} digest={dig}\n"
+                                ))
+                            },
+                        )
                     }
                     "import-view" => {
                         if cargs.len() < 2 {
@@ -6784,7 +8069,8 @@ impl ShellState {
                             );
                             return 2;
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos config import-view",
                             "operator",
                             "config.import-view",
                             JsonVal::obj(vec![
@@ -6794,10 +8080,11 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(_) => 0,
-                            Err(c) => c,
-                        }
+                            |_| {
+                                Err("unexpected ok:true on always-refused config.import-view"
+                                    .into())
+                            },
+                        )
                     }
                     other => {
                         stderr.push_str(&format!("fos config: unknown action `{other}`\n"));
@@ -6867,73 +8154,43 @@ impl ShellState {
                         if let Some(ref s) = sink {
                             fields.push(("sink", JsonVal::s(s)));
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos audit record",
                             target_p,
                             "audit.record",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let seq =
-                                        rep.data.get("seq").and_then(JsonVal::as_i64).unwrap_or(0);
-                                    let root = rep
-                                        .data
-                                        .get("merkle_root")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    let short = prefix_utf8(root, 16);
-                                    stdout.push_str(&format!(
-                                        "audit recorded seq={seq} principal={target_p} kind={kind} merkle={short}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let seq = req_i64(&rep.data, "seq")?;
+                                let root = req_str(&rep.data, "merkle_root")?;
+                                let short = prefix_utf8(root, 16);
+                                Ok(format!(
+                                    "audit recorded seq={seq} principal={target_p} kind={kind} merkle={short}\n"
+                                ))
+                            },
+                        )
                     }
-                    "checkpoint" => match self.call_hosted_plane(
+                    "checkpoint" => self.call_hosted_plane_checked(
+                        "fos audit checkpoint",
                         "operator",
                         "audit.checkpoint",
                         JsonVal::obj(vec![]),
                         want_json,
                         stdout,
                         stderr,
-                    ) {
-                        Ok(rep) => {
-                            if !want_json {
-                                let s0 = rep
-                                    .data
-                                    .get("start_seq")
-                                    .and_then(JsonVal::as_i64)
-                                    .unwrap_or(0);
-                                let s1 = rep
-                                    .data
-                                    .get("end_seq")
-                                    .and_then(JsonVal::as_i64)
-                                    .unwrap_or(0);
-                                let root = rep
-                                    .data
-                                    .get("merkle_root")
-                                    .and_then(JsonVal::as_str)
-                                    .unwrap_or("-");
-                                let ret = rep
-                                    .data
-                                    .get("retired_handles")
-                                    .and_then(JsonVal::as_array)
-                                    .map(<[JsonVal]>::len)
-                                    .unwrap_or(0);
-                                let short = prefix_utf8(root, 16);
-                                stdout.push_str(&format!(
-                                    "audit checkpoint seq={s0}..{s1} merkle={short} retired={ret}\n"
-                                ));
-                            }
-                            0
-                        }
-                        Err(c) => c,
-                    },
+                        |rep| {
+                            let s0 = req_i64(&rep.data, "start_seq")?;
+                            let s1 = req_i64(&rep.data, "end_seq")?;
+                            let root = req_str(&rep.data, "merkle_root")?;
+                            let ret = req_arr(&rep.data, "retired_handles")?.len();
+                            let short = prefix_utf8(root, 16);
+                            Ok(format!(
+                                "audit checkpoint seq={s0}..{s1} merkle={short} retired={ret}\n"
+                            ))
+                        },
+                    ),
                     "use-cert" => {
                         let Some(root_p) = aargs.first() else {
                             stderr.push_str(
@@ -6964,7 +8221,8 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos audit use-cert",
                             "operator",
                             "audit.cert.use",
                             JsonVal::obj(vec![
@@ -6974,32 +8232,19 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let v = rep
-                                        .data
-                                        .get("verdict")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    let cnt = rep
-                                        .data
-                                        .get("receipt_count")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let reason = rep
-                                        .data
-                                        .get("reason")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    stdout.push_str(&format!(
-                                        "audit use-cert principal={root_p} verdict={v} receipts={cnt} reason={reason} covers=reported-sends\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let v = req_str(&rep.data, "verdict")?;
+                                let cnt = req_i64(&rep.data, "receipt_count")?;
+                                let reason = match rep.data.get("reason") {
+                                    Some(JsonVal::Str(s)) => s.as_str(),
+                                    Some(JsonVal::Null) if v == "Verified" => "-",
+                                    _ => return Err("reason".to_string()),
+                                };
+                                Ok(format!(
+                                    "audit use-cert principal={root_p} verdict={v} receipts={cnt} reason={reason} covers=reported-sends\n"
+                                ))
+                            },
+                        )
                     }
                     "non-use-cert" => {
                         if aargs.len() < 2 {
@@ -7020,39 +8265,27 @@ impl ShellState {
                             ("root_principal", JsonVal::s(root_p)),
                             ("protected_subtree", JsonVal::s(subtree)),
                         ];
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos audit non-use-cert",
                             "operator",
                             "audit.cert.non-use",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let v = rep
-                                        .data
-                                        .get("verdict")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    let cnt = rep
-                                        .data
-                                        .get("receipt_count")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let reason = rep
-                                        .data
-                                        .get("reason")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    stdout.push_str(&format!(
-                                        "audit non-use-cert principal={root_p} subtree={subtree} verdict={v} receipts={cnt} reason={reason} covers=changes-through-this-server\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let v = req_str(&rep.data, "verdict")?;
+                                let cnt = req_i64(&rep.data, "receipt_count")?;
+                                let reason = match rep.data.get("reason") {
+                                    Some(JsonVal::Str(s)) => s.as_str(),
+                                    Some(JsonVal::Null) if v == "Verified" => "-",
+                                    _ => return Err("reason".to_string()),
+                                };
+                                Ok(format!(
+                                    "audit non-use-cert principal={root_p} subtree={subtree} verdict={v} receipts={cnt} reason={reason} covers=changes-through-this-server\n"
+                                ))
+                            },
+                        )
                     }
                     other => {
                         stderr.push_str(&format!("fos audit: unknown action `{other}`\n"));
@@ -7068,64 +8301,35 @@ impl ShellState {
                     return 2;
                 };
                 match action.as_str() {
-                    "list" => match self.call_hosted_plane(
+                    "list" => self.call_hosted_plane_checked(
+                        "fos crash list",
                         "operator",
                         "crash.list",
                         JsonVal::obj(vec![]),
                         want_json,
                         stdout,
                         stderr,
-                    ) {
-                        Ok(rep) => {
-                            if !want_json {
-                                let cnt =
-                                    rep.data.get("count").and_then(JsonVal::as_i64).unwrap_or(0);
-                                let harv = rep
-                                    .data
-                                    .get("harvested_count")
-                                    .and_then(JsonVal::as_i64)
-                                    .unwrap_or(0);
-                                let unlocked = rep
-                                    .data
-                                    .get("vault_unlocked")
-                                    .and_then(JsonVal::as_bool)
-                                    .unwrap_or(false);
-                                let egress = rep
-                                    .data
-                                    .get("external_egress_bytes")
-                                    .and_then(JsonVal::as_i64)
-                                    .unwrap_or(0);
-                                stdout.push_str(&format!(
-                                    "crashes count={cnt} harvested={harv} vault_unlocked={unlocked} egress={egress}\n"
+                        |rep| {
+                            let cnt = req_i64(&rep.data, "count")?;
+                            let harv = req_i64(&rep.data, "harvested_count")?;
+                            let unlocked = req_bool(&rep.data, "vault_unlocked")?;
+                            let egress = req_i64(&rep.data, "external_egress_bytes")?;
+                            let arr = req_arr(&rep.data, "crashes")?;
+                            let mut out = format!(
+                                "crashes count={cnt} harvested={harv} vault_unlocked={unlocked} egress={egress}\n"
+                            );
+                            for c in arr {
+                                let id = req_str(c, "crash_id")?;
+                                let kind = req_str(c, "kind")?;
+                                let comp = req_str(c, "component")?;
+                                let trap = req_str(c, "trap_or_signal")?;
+                                out.push_str(&format!(
+                                    "{id} kind={kind} component={comp} trap={trap}\n"
                                 ));
-                                if let Some(arr) =
-                                    rep.data.get("crashes").and_then(JsonVal::as_array)
-                                {
-                                    for c in arr {
-                                        let id = c
-                                            .get("crash_id")
-                                            .and_then(JsonVal::as_str)
-                                            .unwrap_or("-");
-                                        let kind =
-                                            c.get("kind").and_then(JsonVal::as_str).unwrap_or("-");
-                                        let comp = c
-                                            .get("component")
-                                            .and_then(JsonVal::as_str)
-                                            .unwrap_or("-");
-                                        let trap = c
-                                            .get("trap_or_signal")
-                                            .and_then(JsonVal::as_str)
-                                            .unwrap_or("-");
-                                        stdout.push_str(&format!(
-                                            "{id} kind={kind} component={comp} trap={trap}\n"
-                                        ));
-                                    }
-                                }
                             }
-                            0
-                        }
-                        Err(c) => c,
-                    },
+                            Ok(out)
+                        },
+                    ),
                     "view" | "show" => {
                         let Some(crash_id) = crargs.first() else {
                             stderr.push_str(
@@ -7152,7 +8356,8 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos crash view",
                             "operator",
                             "crash.view",
                             JsonVal::obj(vec![
@@ -7162,43 +8367,33 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let comp = rep
-                                        .data
-                                        .get("component")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    let trap = rep
-                                        .data
-                                        .get("trap_or_signal")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    let rid = rep
-                                        .data
-                                        .get("region_id")
-                                        .and_then(JsonVal::as_i64)
-                                        .map_or_else(|| "-".to_string(), |v| v.to_string());
-                                    let fcnt = match rep.data.get("backtrace_state") {
-                                        Some(JsonVal::Str(state)) => state.clone(),
-                                        _ => rep
+                            |rep| {
+                                let comp = req_str(&rep.data, "component")?;
+                                let trap = req_str(&rep.data, "trap_or_signal")?;
+                                let rid = opt_i64(&rep.data, "region_id")?
+                                    .map_or_else(|| "-".to_string(), |v| v.to_string());
+                                let fcnt = match rep.data.get("backtrace_state") {
+                                    Some(JsonVal::Str(state)) => state.clone(),
+                                    None => match rep.data.get("symbolized_frames") {
+                                        Some(JsonVal::Arr(a)) => a.len().to_string(),
+                                        None if rep
                                             .data
-                                            .get("symbolized_frames")
-                                            .and_then(JsonVal::as_array)
-                                            .map_or_else(
-                                                || "-".to_string(),
-                                                |a| a.len().to_string(),
-                                            ),
-                                    };
-                                    stdout.push_str(&format!(
-                                        "crash {crash_id} clearance={clearance} component={comp} trap={trap} region={rid} frames={fcnt}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                                            .get("boot_slot")
+                                            .and_then(JsonVal::as_str)
+                                            .is_some() =>
+                                        {
+                                            "-".to_string()
+                                        }
+                                        Some(_) => return Err("symbolized_frames".to_string()),
+                                        None => return Err("backtrace_state".to_string()),
+                                    },
+                                    Some(_) => return Err("backtrace_state".to_string()),
+                                };
+                                Ok(format!(
+                                    "crash {crash_id} clearance={clearance} component={comp} trap={trap} region={rid} frames={fcnt}\n"
+                                ))
+                            },
+                        )
                     }
                     "seal-core" => {
                         let Some((crash_id, more)) = crargs.split_first() else {
@@ -7210,12 +8405,18 @@ impl ShellState {
                         if !more.is_empty() {
                             return secret_as_word("fos crash seal-core <crash_id>", stderr);
                         }
-                        let vault_key =
-                            match self.secret("fos crash seal-core", "vault key", stderr) {
+                        let vault_key = match self.secret(
+                            "fos crash seal-core",
+                            "vault key",
+                            want_json,
+                            stdout,
+                            stderr,
+                        ) {
                                 Ok(secret) => secret,
                                 Err(code) => return code,
                             };
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos crash seal-core",
                             "operator",
                             "crash.seal-core",
                             JsonVal::obj(vec![
@@ -7225,32 +8426,15 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let bytes = rep
-                                        .data
-                                        .get("ciphertext_bytes")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let absent = rep
-                                        .data
-                                        .get("plaintext_absent_in_blob")
-                                        .and_then(JsonVal::as_bool)
-                                        .unwrap_or(false);
-                                    let egress = rep
-                                        .data
-                                        .get("external_egress_bytes")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    stdout.push_str(&format!(
-                                        "crash sealed id={crash_id} bytes={bytes} plaintext_absent={absent} egress={egress}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let bytes = req_i64(&rep.data, "ciphertext_bytes")?;
+                                let absent = req_bool(&rep.data, "plaintext_absent_in_blob")?;
+                                let egress = req_i64(&rep.data, "external_egress_bytes")?;
+                                Ok(format!(
+                                    "crash sealed id={crash_id} bytes={bytes} plaintext_absent={absent} egress={egress}\n"
+                                ))
+                            },
+                        )
                     }
                     "harvest" => {
                         let mut slot = String::from("slot-a");
@@ -7277,7 +8461,8 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos crash harvest",
                             "operator",
                             "crash.harvest",
                             JsonVal::obj(vec![
@@ -7287,74 +8472,63 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let id = rep
-                                        .data
-                                        .get("crash_id")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    let total = rep
-                                        .data
-                                        .get("harvested_count")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let egress = rep
-                                        .data
-                                        .get("external_egress_bytes")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    stdout.push_str(&format!(
-                                        "crash harvested id={id} slot={slot} total={total} egress={egress}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let id = req_str(&rep.data, "crash_id")?;
+                                let total = req_i64(&rep.data, "harvested_count")?;
+                                let egress = req_i64(&rep.data, "external_egress_bytes")?;
+                                Ok(format!(
+                                    "crash harvested id={id} slot={slot} total={total} egress={egress}\n"
+                                ))
+                            },
+                        )
                     }
                     "unlock-vault" => {
                         if !crargs.is_empty() {
                             return secret_as_word("fos crash unlock-vault", stderr);
                         }
-                        let key = match self.secret("fos crash unlock-vault", "vault key", stderr) {
+                        let key = match self.secret(
+                            "fos crash unlock-vault",
+                            "vault key",
+                            want_json,
+                            stdout,
+                            stderr,
+                        ) {
                             Ok(secret) => secret,
                             Err(code) => return code,
                         };
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos crash unlock-vault",
                             "operator",
                             "crash.unlock-vault",
                             JsonVal::obj(vec![("vault_key", JsonVal::s(&key))]),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(_) => {
-                                if !want_json {
-                                    stdout.push_str("crash vault unlocked=true egress=0\n");
+                            |rep| {
+                                if !req_bool(&rep.data, "vault_unlocked")? {
+                                    return Err("vault_unlocked".to_string());
                                 }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                                let egress = req_i64(&rep.data, "external_egress_bytes")?;
+                                Ok(format!("crash vault unlocked=true egress={egress}\n"))
+                            },
+                        )
                     }
-                    "lock-vault" => match self.call_hosted_plane(
+                    "lock-vault" => self.call_hosted_plane_checked(
+                        "fos crash lock-vault",
                         "operator",
                         "crash.unlock-vault",
                         JsonVal::obj(vec![("lock", JsonVal::Bool(true))]),
                         want_json,
                         stdout,
                         stderr,
-                    ) {
-                        Ok(_) => {
-                            if !want_json {
-                                stdout.push_str("crash vault unlocked=false egress=0\n");
+                        |rep| {
+                            if req_bool(&rep.data, "vault_unlocked")? {
+                                return Err("vault_unlocked".to_string());
                             }
-                            0
-                        }
-                        Err(c) => c,
-                    },
+                            let egress = req_i64(&rep.data, "external_egress_bytes")?;
+                            Ok(format!("crash vault unlocked=false egress={egress}\n"))
+                        },
+                    ),
                     "open-harvest" => {
                         let Some(crash_id) = crargs.first() else {
                             stderr.push_str(
@@ -7399,46 +8573,36 @@ impl ShellState {
                             ("clearance", JsonVal::s(&clearance)),
                         ];
                         if with_key {
-                            let key =
-                                match self.secret("fos crash open-harvest", "vault key", stderr) {
+                            let key = match self.secret(
+                                "fos crash open-harvest",
+                                "vault key",
+                                want_json,
+                                stdout,
+                                stderr,
+                            ) {
                                     Ok(secret) => secret,
                                     Err(code) => return code,
                                 };
                             fields.push(("key", JsonVal::s(&key)));
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos crash open-harvest",
                             "operator",
                             "crash.open-harvest",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let comp = rep
-                                        .data
-                                        .get("component")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    let trap = rep
-                                        .data
-                                        .get("trap_or_signal")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    let rid = rep
-                                        .data
-                                        .get("region_id")
-                                        .and_then(JsonVal::as_i64)
-                                        .map_or_else(|| "-".to_string(), |v| v.to_string());
-                                    stdout.push_str(&format!(
-                                        "crash opened id={crash_id} clearance={clearance} component={comp} trap={trap} region={rid}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let comp = req_str(&rep.data, "component")?;
+                                let trap = req_str(&rep.data, "trap_or_signal")?;
+                                let rid = opt_i64(&rep.data, "region_id")?
+                                    .map_or_else(|| "-".to_string(), |v| v.to_string());
+                                Ok(format!(
+                                    "crash opened id={crash_id} clearance={clearance} component={comp} trap={trap} region={rid}\n"
+                                ))
+                            },
+                        )
                     }
                     other => {
                         stderr.push_str(&format!("fos crash: unknown action `{other}`\n"));
@@ -7464,7 +8628,8 @@ impl ShellState {
                         let id = &gargs[0];
                         let scope = &gargs[1];
                         let label = gargs.get(2).map(String::as_str).unwrap_or("");
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos graph add-node",
                             "operator",
                             "graph.add-node",
                             JsonVal::obj(vec![
@@ -7475,22 +8640,13 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let cut = rep
-                                        .data
-                                        .get("cut_generation")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    stdout.push_str(&format!(
-                                        "graph node added id={id} scope={scope} cut={cut}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let cut = req_i64(&rep.data, "cut_generation")?;
+                                Ok(format!(
+                                    "graph node added id={id} scope={scope} cut={cut}\n"
+                                ))
+                            },
+                        )
                     }
                     "add-edge" => {
                         if gargs.len() < 4 {
@@ -7503,7 +8659,8 @@ impl ShellState {
                         let to = &gargs[1];
                         let kind = &gargs[2];
                         let scope = &gargs[3];
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos graph add-edge",
                             "operator",
                             "graph.add-edge",
                             JsonVal::obj(vec![
@@ -7515,22 +8672,13 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let cut = rep
-                                        .data
-                                        .get("cut_generation")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    stdout.push_str(&format!(
-                                        "graph edge added {from}->{to} kind={kind} scope={scope} cut={cut}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let cut = req_i64(&rep.data, "cut_generation")?;
+                                Ok(format!(
+                                    "graph edge added {from}->{to} kind={kind} scope={scope} cut={cut}\n"
+                                ))
+                            },
+                        )
                     }
                     "query" => {
                         let Some(root) = gargs.first() else {
@@ -7564,7 +8712,8 @@ impl ShellState {
                             );
                             return 2;
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos graph query",
                             "operator",
                             "graph.query",
                             JsonVal::obj(vec![
@@ -7574,45 +8723,18 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let ncnt = rep
-                                        .data
-                                        .get("reachable_nodes")
-                                        .and_then(JsonVal::as_array)
-                                        .map(<[JsonVal]>::len)
-                                        .unwrap_or(0);
-                                    let ecnt = rep
-                                        .data
-                                        .get("reachable_edges")
-                                        .and_then(JsonVal::as_array)
-                                        .map(<[JsonVal]>::len)
-                                        .unwrap_or(0);
-                                    let fuel = rep
-                                        .data
-                                        .get("fuel_units")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let req = rep
-                                        .data
-                                        .get("reference_equivalent")
-                                        .and_then(JsonVal::as_bool)
-                                        .unwrap_or(false);
-                                    let dig = rep
-                                        .data
-                                        .get("digest")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    let short = prefix_utf8(dig, 16);
-                                    stdout.push_str(&format!(
-                                        "graph query root={root} nodes={ncnt} edges={ecnt} fuel={fuel} ref_eq={req} digest={short}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let ncnt = req_arr(&rep.data, "reachable_nodes")?.len();
+                                let ecnt = req_arr(&rep.data, "reachable_edges")?.len();
+                                let fuel = req_i64(&rep.data, "fuel_units")?;
+                                let req = req_bool(&rep.data, "reference_equivalent")?;
+                                let dig = req_str(&rep.data, "digest")?;
+                                let short = prefix_utf8(dig, 16);
+                                Ok(format!(
+                                    "graph query root={root} nodes={ncnt} edges={ecnt} fuel={fuel} ref_eq={req} digest={short}\n"
+                                ))
+                            },
+                        )
                     }
                     other => {
                         stderr.push_str(&format!("fos graph: unknown action `{other}`\n"));
@@ -7697,29 +8819,19 @@ impl ShellState {
                         if let Some(ref c) = chal {
                             fields.push(("host_challenge", JsonVal::s(c)));
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos identity enroll",
                             "operator",
                             "identity.enroll",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let ep = rep
-                                        .data
-                                        .get("auth_epoch")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    stdout.push_str(&format!(
-                                        "identity enrolled id={enroll_id} epoch={ep}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let ep = req_i64(&rep.data, "auth_epoch")?;
+                                Ok(format!("identity enrolled id={enroll_id} epoch={ep}\n"))
+                            },
+                        )
                     }
                     "password-login" => {
                         let user = match idargs {
@@ -7732,39 +8844,43 @@ impl ShellState {
                                 );
                             }
                         };
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos identity password-login",
                             user,
                             "identity.password-login",
                             JsonVal::obj(vec![("username", JsonVal::s(user))]),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(_) => 0,
-                            Err(c) => c,
-                        }
+                            |_| {
+                                Err(
+                                    "unexpected ok:true on always-refused identity.password-login"
+                                        .into(),
+                                )
+                            },
+                        )
                     }
                     "may-approve" => {
                         let Some(kid) = idargs.first() else {
                             stderr.push_str("usage: fos identity may-approve <key_id> [--json]\n");
                             return 2;
                         };
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos identity may-approve",
                             "operator",
                             "identity.may-approve",
                             JsonVal::obj(vec![("key_id", JsonVal::s(kid))]),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(_) => {
-                                if !want_json {
-                                    stdout.push_str(&format!("key {kid} may approve\n"));
+                            |rep| {
+                                let permitted = req_bool(&rep.data, "approval_permitted")?;
+                                if !permitted {
+                                    return Err("approval_permitted".to_string());
                                 }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                                Ok(format!("key {kid} may approve\n"))
+                            },
+                        )
                     }
                     "delegate" => {
                         if idargs.len() < 4 {
@@ -7773,7 +8889,8 @@ impl ShellState {
                             );
                             return 2;
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos identity delegate",
                             "operator",
                             "identity.delegate",
                             JsonVal::obj(vec![
@@ -7785,18 +8902,13 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(_) => {
-                                if !want_json {
-                                    stdout.push_str(&format!(
-                                        "identity delegated key={} agent={}\n",
-                                        idargs[1], idargs[2]
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let key = req_str(&rep.data, "key_id")?;
+                                let ag = req_str(&rep.data, "agent_principal")?;
+                                let _ep = req_i64(&rep.data, "auth_epoch")?;
+                                Ok(format!("identity delegated key={key} agent={ag}\n"))
+                            },
+                        )
                     }
                     "revoke" => {
                         let Some(kid) = idargs.first() else {
@@ -7825,29 +8937,22 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos identity revoke",
                             &actor,
                             "identity.revoke",
                             JsonVal::obj(vec![("key_id", JsonVal::s(kid))]),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let ep = rep
-                                        .data
-                                        .get("auth_epoch")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    stdout.push_str(&format!(
-                                        "identity revoked key={kid} epoch={ep}\n"
-                                    ));
+                            |rep| {
+                                if !req_bool(&rep.data, "revoked")? {
+                                    return Err("revoked".to_string());
                                 }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                                let ep = req_i64(&rep.data, "auth_epoch")?;
+                                Ok(format!("identity revoked key={kid} epoch={ep}\n"))
+                            },
+                        )
                     }
                     "auth" => {
                         let Some(kid) = idargs.first() else {
@@ -7898,34 +9003,22 @@ impl ShellState {
                         if let Some(ep) = epoch {
                             fields.push(("epoch", JsonVal::wide(ep)));
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos identity auth",
                             "operator",
                             "identity.auth",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let sid = rep
-                                        .data
-                                        .get("session_id")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    let ep = rep
-                                        .data
-                                        .get("auth_epoch")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    stdout.push_str(&format!(
-                                        "identity authenticated session={sid} key={kid} epoch={ep}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let sid = req_str(&rep.data, "session_id")?;
+                                let ep = req_i64(&rep.data, "auth_epoch")?;
+                                Ok(format!(
+                                    "identity authenticated session={sid} key={kid} epoch={ep}\n"
+                                ))
+                            },
+                        )
                     }
                     "bind-agent" => {
                         if idargs.len() < 3 {
@@ -7978,29 +9071,21 @@ impl ShellState {
                         if let Some(ref h) = local_sha {
                             fields.push(("local_sha256", JsonVal::s(h)));
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos identity bind-agent",
                             "operator",
                             "identity.bind-agent",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let sid = rep
-                                        .data
-                                        .get("session_id")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    stdout.push_str(&format!(
-                                        "agent session bound session={sid} key={kid} declared_model={declared}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let sid = req_str(&rep.data, "session_id")?;
+                                Ok(format!(
+                                    "agent session bound session={sid} key={kid} declared_model={declared}\n"
+                                ))
+                            },
+                        )
                     }
                     other => {
                         stderr.push_str(&format!("fos identity: unknown action `{other}`\n"));
@@ -8046,7 +9131,8 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos anchor as-of",
                             "operator",
                             "anchor.as-of",
                             JsonVal::obj(vec![
@@ -8056,27 +9142,14 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let outc = rep
-                                        .data
-                                        .get("outcome")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    let rkind = rep
-                                        .data
-                                        .get("reason_kind")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    stdout.push_str(&format!(
-                                        "anchor as-of cut={cut_seq} table={table} outcome={outc} reason={rkind}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let outc = req_str(&rep.data, "outcome")?;
+                                let rkind = opt_str(&rep.data, "reason_kind")?.unwrap_or("-");
+                                Ok(format!(
+                                    "anchor as-of cut={cut_seq} table={table} outcome={outc} reason={rkind}\n"
+                                ))
+                            },
+                        )
                     }
                     "capture" => {
                         let Some(aid) = anargs.first() else {
@@ -8114,35 +9187,21 @@ impl ShellState {
                         if let Some(c) = cut_seq {
                             fields.push(("cut_seq", JsonVal::wide(c)));
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos anchor capture",
                             "operator",
                             "anchor.capture",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let c = rep
-                                        .data
-                                        .get("cut_seq")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let dig = rep
-                                        .data
-                                        .get("anchor_digest")
-                                        .and_then(JsonVal::as_str)
-                                        .unwrap_or("-");
-                                    let short = prefix_utf8(dig, 16);
-                                    stdout.push_str(&format!(
-                                        "anchor captured id={aid} cut={c} digest={short}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let c = req_i64(&rep.data, "cut_seq")?;
+                                let dig = req_str(&rep.data, "anchor_digest")?;
+                                let short = prefix_utf8(dig, 16);
+                                Ok(format!("anchor captured id={aid} cut={c} digest={short}\n"))
+                            },
+                        )
                     }
                     "verify" => {
                         let Some(aid) = anargs.first() else {
@@ -8156,27 +9215,59 @@ impl ShellState {
                             return 2;
                         }
                         let fields = vec![("anchor_id", JsonVal::s(aid))];
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_outcome(
+                            "fos anchor verify",
                             "operator",
                             "anchor.verify",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let v = rep
-                                        .data
-                                        .get("verified")
-                                        .and_then(JsonVal::as_bool)
-                                        .unwrap_or(false);
-                                    stdout.push_str(&format!("anchor verified id={aid} ok={v}\n"));
+                            |rep| {
+                                let v = match req_bool(&rep.data, "verified") {
+                                    Ok(v) => v,
+                                    Err(f) => return CheckedOutcome::Malformed(f),
+                                };
+                                let outcome = match opt_str(&rep.data, "outcome") {
+                                    Ok(o) => o,
+                                    Err(f) => return CheckedOutcome::Malformed(f),
+                                };
+                                let detail = match opt_str(&rep.data, "detail") {
+                                    Ok(d) => d,
+                                    Err(f) => return CheckedOutcome::Malformed(f),
+                                };
+                                if outcome == Some("Unknown") {
+                                    if v {
+                                        return CheckedOutcome::Malformed("verified".to_string());
+                                    }
+                                    let detail_text =
+                                        detail.unwrap_or("anchor history no longer available");
+                                    return CheckedOutcome::Refused {
+                                        code: "ANCHOR_UNKNOWN",
+                                        class: "not_found",
+                                        message: format!(
+                                            "fos anchor verify: anchor `{aid}` outcome=Unknown detail={detail_text}"
+                                        ),
+                                    };
                                 }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                                if !v {
+                                    let message = match detail {
+                                        Some(d) => format!(
+                                            "fos anchor verify: anchor `{aid}` verification failed detail={d}"
+                                        ),
+                                        None => format!(
+                                            "fos anchor verify: anchor `{aid}` verification failed"
+                                        ),
+                                    };
+                                    return CheckedOutcome::Refused {
+                                        code: "ANCHOR_VERIFY_FAILED",
+                                        class: "integrity",
+                                        message,
+                                    };
+                                }
+                                CheckedOutcome::Ok(format!("anchor verified id={aid} ok=true\n"))
+                            },
+                        )
                     }
                     "export-verify" => {
                         let mut prefix_seq: Option<u64> = None;
@@ -8210,39 +9301,45 @@ impl ShellState {
                         if let Some(p) = prefix_seq {
                             fields.push(("prefix_seq", JsonVal::wide(p)));
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_outcome(
+                            "fos anchor export-verify",
                             "operator",
                             "anchor.export-verify",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let p = rep
-                                        .data
-                                        .get("prefix_seq")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let det = rep
-                                        .data
-                                        .get("deterministic_bytes")
-                                        .and_then(JsonVal::as_bool)
-                                        .unwrap_or(false);
-                                    let rest_ok = rep
-                                        .data
-                                        .get("fresh_restore_matches")
-                                        .and_then(JsonVal::as_bool)
-                                        .unwrap_or(false);
-                                    stdout.push_str(&format!(
-                                        "export verified prefix_seq={p} deterministic={det} restore_matches={rest_ok}\n"
-                                    ));
+                            |rep| {
+                                let p = match req_i64(&rep.data, "prefix_seq") {
+                                    Ok(v) => v,
+                                    Err(f) => return CheckedOutcome::Malformed(f),
+                                };
+                                let det = match req_bool(&rep.data, "deterministic_bytes") {
+                                    Ok(v) => v,
+                                    Err(f) => return CheckedOutcome::Malformed(f),
+                                };
+                                let offline = match req_bool(&rep.data, "offline_verified") {
+                                    Ok(v) => v,
+                                    Err(f) => return CheckedOutcome::Malformed(f),
+                                };
+                                let rest_ok = match req_bool(&rep.data, "fresh_restore_matches") {
+                                    Ok(v) => v,
+                                    Err(f) => return CheckedOutcome::Malformed(f),
+                                };
+                                if !det || !offline || !rest_ok {
+                                    return CheckedOutcome::Refused {
+                                        code: "EXPORT_VERIFY_FAILED",
+                                        class: "integrity",
+                                        message: format!(
+                                            "fos anchor export-verify: verification failed (prefix_seq={p} deterministic_bytes={det} offline_verified={offline} fresh_restore_matches={rest_ok})"
+                                        ),
+                                    };
                                 }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                                CheckedOutcome::Ok(format!(
+                                    "export verified prefix_seq={p} deterministic={det} restore_matches={rest_ok}\n"
+                                ))
+                            },
+                        )
                     }
                     other => {
                         stderr.push_str(&format!("fos anchor: unknown action `{other}`\n"));
@@ -8253,51 +9350,85 @@ impl ShellState {
             "exposure" => {
                 let Some((action, eargs)) = filtered.split_first() else {
                     stderr.push_str(
-                        "usage: fos exposure <status|reserve|cancel|reconcile> [args...] [--json]\n",
+                        "usage: fos exposure <status|grant|reserve|cancel|reconcile> [args...] [--json]\n",
                     );
                     return 2;
                 };
                 match action.as_str() {
-                    "status" => match self.call_hosted_plane(
+                    "status" => self.call_hosted_plane_checked(
+                        "fos exposure status",
                         "operator",
                         "exposure.status",
                         JsonVal::obj(vec![]),
                         want_json,
                         stdout,
                         stderr,
-                    ) {
-                        Ok(rep) => {
-                            if !want_json {
-                                let avail = rep
-                                    .data
-                                    .get("available")
-                                    .and_then(JsonVal::as_i64)
-                                    .unwrap_or(0);
-                                let spent =
-                                    rep.data.get("spent").and_then(JsonVal::as_i64).unwrap_or(0);
-                                let uns = rep
-                                    .data
-                                    .get("unsettled_exposure_total")
-                                    .and_then(JsonVal::as_i64)
-                                    .unwrap_or(0);
-                                let cons = rep
-                                    .data
-                                    .get("conserved")
-                                    .and_then(JsonVal::as_bool)
-                                    .unwrap_or(false);
-                                let seq = rep
-                                    .data
-                                    .get("live_capture_seq")
-                                    .and_then(JsonVal::as_i64)
-                                    .unwrap_or(0);
-                                stdout.push_str(&format!(
-                                    "exposure available={avail} spent={spent} unsettled={uns} conserved={cons} capture_seq={seq}\n"
-                                ));
+                        |rep| {
+                            let avail = req_i64(&rep.data, "available")?;
+                            let spent = req_i64(&rep.data, "spent")?;
+                            let uns = req_i64(&rep.data, "unsettled_exposure_total")?;
+                            let cons = req_bool(&rep.data, "conserved")?;
+                            let seq = req_i64(&rep.data, "live_capture_seq")?;
+                            Ok(format!(
+                                "exposure available={avail} spent={spent} unsettled={uns} conserved={cons} capture_seq={seq}\n"
+                            ))
+                        },
+                    ),
+                    "grant" => {
+                        let Some(amt_s) = eargs.first() else {
+                            stderr.push_str(
+                                "usage: fos exposure grant <amount> [--actor <p>] [--require-approval <op_id>] [--dry-run] [--json]\n",
+                            );
+                            return 2;
+                        };
+                        let Ok(amount) = amt_s.parse::<u64>() else {
+                            stderr.push_str("fos exposure grant: amount must be integer\n");
+                            return 2;
+                        };
+                        let mut actor = String::from("operator");
+                        let mut i = 1;
+                        while i < eargs.len() {
+                            match eargs[i].as_str() {
+                                "--actor" => {
+                                    i += 1;
+                                    let Some(v) = eargs.get(i).filter(|s| !s.is_empty()) else {
+                                        stderr.push_str(
+                                            "fos exposure grant: --actor requires value\n",
+                                        );
+                                        return 2;
+                                    };
+                                    actor = v.clone();
+                                }
+                                other => {
+                                    stderr.push_str(&format!(
+                                        "fos exposure grant: unknown option `{other}`\n"
+                                    ));
+                                    return 2;
+                                }
                             }
-                            0
+                            i += 1;
                         }
-                        Err(c) => c,
-                    },
+                        let fields = vec![("amount", JsonVal::wide(amount))];
+                        self.call_hosted_plane_checked(
+                            "fos exposure grant",
+                            &actor,
+                            "exposure.grant",
+                            JsonVal::obj(fields),
+                            want_json,
+                            stdout,
+                            stderr,
+                            |rep| {
+                                let granted = req_i64(&rep.data, "amount")?;
+                                let total = req_i64(&rep.data, "total_grant")?;
+                                let avail = req_i64(&rep.data, "available")?;
+                                let cons = req_bool(&rep.data, "conserved")?;
+                                let seq = req_i64(&rep.data, "live_capture_seq")?;
+                                Ok(format!(
+                                    "exposure granted amount={granted} total_grant={total} available={avail} conserved={cons} capture_seq={seq}\n"
+                                ))
+                            },
+                        )
+                    }
                     "reserve" => {
                         if eargs.len() < 2 {
                             stderr.push_str(
@@ -8309,7 +9440,8 @@ impl ShellState {
                             stderr.push_str("fos exposure reserve: max_exposure must be integer\n");
                             return 2;
                         };
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos exposure reserve",
                             "operator",
                             "exposure.reserve",
                             JsonVal::obj(vec![
@@ -8319,52 +9451,33 @@ impl ShellState {
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let avail = rep
-                                        .data
-                                        .get("available")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    stdout.push_str(&format!(
-                                        "exposure reserved id={} max={max_exp} available={avail}\n",
-                                        eargs[0]
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let avail = req_i64(&rep.data, "available")?;
+                                Ok(format!(
+                                    "exposure reserved id={} max={max_exp} available={avail}\n",
+                                    eargs[0]
+                                ))
+                            },
+                        )
                     }
                     "cancel" => {
                         let Some(rid) = eargs.first() else {
                             stderr.push_str("usage: fos exposure cancel <res_id> [--json]\n");
                             return 2;
                         };
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos exposure cancel",
                             "operator",
                             "exposure.cancel",
                             JsonVal::obj(vec![("res_id", JsonVal::s(rid))]),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let avail = rep
-                                        .data
-                                        .get("available")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    stdout.push_str(&format!(
-                                        "exposure cancelled id={rid} available={avail}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let avail = req_i64(&rep.data, "available")?;
+                                Ok(format!("exposure cancelled id={rid} available={avail}\n"))
+                            },
+                        )
                     }
                     "reconcile" => {
                         let Some(rid) = eargs.first() else {
@@ -8399,39 +9512,23 @@ impl ShellState {
                         if let Some(a) = actual {
                             fields.push(("actual_usage", JsonVal::wide(a)));
                         }
-                        match self.call_hosted_plane(
+                        self.call_hosted_plane_checked(
+                            "fos exposure reconcile",
                             "operator",
                             "exposure.reconcile",
                             JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                        ) {
-                            Ok(rep) => {
-                                if !want_json {
-                                    let sp = rep
-                                        .data
-                                        .get("actual_spent")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let rf = rep
-                                        .data
-                                        .get("refunded")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    let avail = rep
-                                        .data
-                                        .get("available")
-                                        .and_then(JsonVal::as_i64)
-                                        .unwrap_or(0);
-                                    stdout.push_str(&format!(
-                                        "exposure reconciled id={rid} spent={sp} refunded={rf} available={avail}\n"
-                                    ));
-                                }
-                                0
-                            }
-                            Err(c) => c,
-                        }
+                            |rep| {
+                                let sp = req_i64(&rep.data, "actual_spent")?;
+                                let rf = req_i64(&rep.data, "refunded")?;
+                                let avail = req_i64(&rep.data, "available")?;
+                                Ok(format!(
+                                    "exposure reconciled id={rid} spent={sp} refunded={rf} available={avail}\n"
+                                ))
+                            },
+                        )
                     }
                     other => {
                         stderr.push_str(&format!("fos exposure: unknown action `{other}`\n"));
@@ -8473,39 +9570,41 @@ impl ShellState {
                 if let Some(s) = expected_seq {
                     fields.push(("expected_capture_seq", JsonVal::wide(s)));
                 }
-                match self.call_hosted_plane(
+                self.call_hosted_plane_outcome(
+                    "fos capsule",
                     "operator",
                     "capsule.assemble",
                     JsonVal::obj(fields),
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(rep) => {
-                        if !want_json {
-                            let wseq = rep
-                                .data
-                                .get("witness_seq")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let cseq = rep
-                                .data
-                                .get("live_capture_seq")
-                                .and_then(JsonVal::as_i64)
-                                .unwrap_or(0);
-                            let ver = rep
-                                .data
-                                .get("receipt_verified")
-                                .and_then(JsonVal::as_bool)
-                                .unwrap_or(false);
-                            stdout.push_str(&format!(
-                                "capsule assembled clearance={clearance} witness_seq={wseq} capture_seq={cseq} verified={ver}\n"
-                            ));
+                    |rep| {
+                        let wseq = match req_i64(&rep.data, "witness_seq") {
+                            Ok(v) => v,
+                            Err(f) => return CheckedOutcome::Malformed(f),
+                        };
+                        let cseq = match req_i64(&rep.data, "live_capture_seq") {
+                            Ok(v) => v,
+                            Err(f) => return CheckedOutcome::Malformed(f),
+                        };
+                        let ver = match req_bool(&rep.data, "receipt_verified") {
+                            Ok(v) => v,
+                            Err(f) => return CheckedOutcome::Malformed(f),
+                        };
+                        if !ver {
+                            return CheckedOutcome::Refused {
+                                code: "CAPSULE_RECEIPT_FAILED",
+                                class: "findings",
+                                message: format!(
+                                    "fos capsule: receipt verification failed (clearance={clearance} witness_seq={wseq} capture_seq={cseq})"
+                                ),
+                            };
                         }
-                        0
-                    }
-                    Err(c) => c,
-                }
+                        CheckedOutcome::Ok(format!(
+                            "capsule assembled clearance={clearance} witness_seq={wseq} capture_seq={cseq} verified=true\n"
+                        ))
+                    },
+                )
             }
             "discard" => {
                 let Some(branch) = filtered.first() else {
@@ -8529,24 +9628,1010 @@ impl ShellState {
                     }
                     i += 1;
                 }
-                match self.call_hosted_plane(
+                self.call_hosted_plane_checked(
+                    "fos discard",
                     &actor,
                     "workspace.discard",
                     JsonVal::obj(vec![("branch", JsonVal::s(branch))]),
                     want_json,
                     stdout,
                     stderr,
-                ) {
-                    Ok(_) => {
-                        if !want_json {
-                            stdout.push_str(&format!("fork discarded branch={branch}\n"));
+                    |rep| {
+                        let b = req_str(&rep.data, "branch")?;
+                        let _st = req_str(&rep.data, "status")?;
+                        let _seq = req_i64(&rep.data, "witness_seq")?;
+                        Ok(format!("fork discarded branch={b}\n"))
+                    },
+                )
+            }
+            "mail" => self.builtin_fos_mail(filtered, want_json, stdout, stderr),
+            _ => unreachable!(),
+        }
+    }
+
+    fn read_mail_body_from_stdin(
+        &mut self,
+        command: &str,
+        want_json: bool,
+        stdout: &mut String,
+        stderr: &mut String,
+    ) -> Result<String, i32> {
+        const MAX_STDIN_MAIL_BYTES: u64 = 1024 * 1024;
+        if let Some(text) = self.given.take() {
+            return Ok(text);
+        }
+        let is_tty = self
+            .stdin_is_terminal
+            .unwrap_or_else(|| io::stdin().is_terminal());
+        if is_tty {
+            return Err(emit_fos_usage_error(
+                &format!(
+                    "{command}: no --body given and standard input is a terminal; pass --body <text> or pipe the body"
+                ),
+                None,
+                want_json,
+                stdout,
+                stderr,
+            ));
+        }
+        if self.commands_on_stdin {
+            return Err(emit_fos_usage_error(
+                &format!(
+                    "{command}: no --body given and commands come on standard input; pass --body <text> or pipe/redirect the body"
+                ),
+                None,
+                want_json,
+                stdout,
+                stderr,
+            ));
+        }
+        let mut buf = Vec::new();
+        match io::stdin()
+            .take(MAX_STDIN_MAIL_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+        {
+            Ok(_) => {
+                if buf.len() as u64 > MAX_STDIN_MAIL_BYTES {
+                    let excess = buf.len().saturating_sub(MAX_FRAME_BYTES);
+                    return Err(emit_fos_usage_error(
+                        &format!(
+                            "{command}: stdin body exceeds the {MAX_FRAME_BYTES}-byte frame limit by at least {excess} bytes; nothing was sent"
+                        ),
+                        None,
+                        want_json,
+                        stdout,
+                        stderr,
+                    ));
+                }
+                String::from_utf8(buf).map_err(|_| {
+                    emit_fos_usage_error(
+                        &format!("{command}: standard input body is not valid UTF-8"),
+                        None,
+                        want_json,
+                        stdout,
+                        stderr,
+                    )
+                })
+            }
+            Err(e) => Err(emit_fos_usage_error(
+                &format!("{command}: failed reading body from standard input: {e}"),
+                None,
+                want_json,
+                stdout,
+                stderr,
+            )),
+        }
+    }
+
+    fn builtin_fos_mail(
+        &mut self,
+        filtered: &[String],
+        want_json: bool,
+        stdout: &mut String,
+        stderr: &mut String,
+    ) -> i32 {
+        let Some((action, margs)) = filtered.split_first() else {
+            return emit_fos_usage_error(fos_parent_usage("mail"), None, want_json, stdout, stderr);
+        };
+        match action.as_str() {
+            "send" => {
+                let usage = "usage: fos mail send <recipient> <subject> [--body <text>] [--idem <key>] [--actor <name>] [--json]";
+                if margs.len() < 2 {
+                    return emit_fos_usage_error(usage, None, want_json, stdout, stderr);
+                }
+                let recipient = &margs[0];
+                let subject = &margs[1];
+                if recipient.is_empty() {
+                    return emit_fos_usage_error(
+                        "fos mail send: recipient cannot be empty",
+                        Some(usage),
+                        want_json,
+                        stdout,
+                        stderr,
+                    );
+                }
+                let mut body_opt: Option<String> = None;
+                let mut idem_opt: Option<String> = None;
+                let mut actor = String::from("operator");
+                let mut explicit_actor = false;
+                let mut i = 2;
+                while i < margs.len() {
+                    match margs[i].as_str() {
+                        "--body" => {
+                            i += 1;
+                            let Some(v) = margs.get(i) else {
+                                return emit_fos_usage_error(
+                                    "fos mail send: --body requires a value",
+                                    Some(usage),
+                                    want_json,
+                                    stdout,
+                                    stderr,
+                                );
+                            };
+                            body_opt = Some(v.clone());
                         }
-                        0
+                        "--idem" => {
+                            i += 1;
+                            let Some(v) = margs.get(i).filter(|s| !s.is_empty()) else {
+                                return emit_fos_usage_error(
+                                    "fos mail send: --idem requires a non-empty key",
+                                    Some(usage),
+                                    want_json,
+                                    stdout,
+                                    stderr,
+                                );
+                            };
+                            idem_opt = Some(v.clone());
+                        }
+                        "--actor" => {
+                            i += 1;
+                            let Some(v) = margs.get(i).filter(|s| !s.is_empty()) else {
+                                return emit_fos_usage_error(
+                                    "fos mail send: --actor requires a non-empty name",
+                                    Some(usage),
+                                    want_json,
+                                    stdout,
+                                    stderr,
+                                );
+                            };
+                            actor = v.clone();
+                            explicit_actor = true;
+                        }
+                        other => {
+                            return emit_fos_usage_error(
+                                &format!("fos mail send: unknown option `{other}`"),
+                                Some(usage),
+                                want_json,
+                                stdout,
+                                stderr,
+                            );
+                        }
                     }
-                    Err(c) => c,
+                    i += 1;
+                }
+                let body_from_stdin = body_opt.is_none();
+                let body = match body_opt {
+                    Some(b) => b,
+                    None => match self.read_mail_body_from_stdin(
+                        "fos mail send",
+                        want_json,
+                        stdout,
+                        stderr,
+                    ) {
+                        Ok(b) => b,
+                        Err(code) => return code,
+                    },
+                };
+                let idem = idem_opt.unwrap_or_else(new_mail_idem_key);
+                let retry = build_mail_retry_note(
+                    "fos mail send",
+                    &[recipient.as_str(), subject.as_str()],
+                    &[],
+                    Some((body.as_str(), body_from_stdin)),
+                    idem.as_str(),
+                    explicit_actor.then_some(actor.as_str()),
+                );
+                self.mail_retry_cmd = Some(retry);
+                self.call_hosted_plane_checked(
+                    "fos mail send",
+                    &actor,
+                    "mail.send",
+                    JsonVal::obj(vec![
+                        ("recipient", JsonVal::s(recipient)),
+                        ("idempotency_key", JsonVal::s(&idem)),
+                        ("subject", JsonVal::s(subject)),
+                        ("body", JsonVal::s(&body)),
+                    ]),
+                    want_json,
+                    stdout,
+                    stderr,
+                    |rep| {
+                        let mid = req_str(&rep.data, "message_id")?;
+                        let sender = req_str(&rep.data, "sender")?;
+                        let recip = req_str(&rep.data, "recipient")?;
+                        let key = req_str(&rep.data, "idempotency_key")?;
+                        let digest = req_str(&rep.data, "body_digest")?;
+                        let delivered = req_nonneg(&rep.data, "delivered_count")?;
+                        let replayed = req_bool(&rep.data, "replayed")?;
+                        let acked = req_bool(&rep.data, "acked")?;
+                        if delivered < 1 {
+                            return Err("delivered_count".to_string());
+                        }
+                        if sender != actor.as_str() {
+                            return Err("sender".to_string());
+                        }
+                        if recip != recipient.as_str() {
+                            return Err("recipient".to_string());
+                        }
+                        if key != idem.as_str() {
+                            return Err("idempotency_key".to_string());
+                        }
+                        let short = prefix_utf8(digest, 16);
+                        Ok(format!(
+                            "mail sent id={} from={} to={} key={} delivered={delivered} replayed={replayed} acked={acked} digest={}\n",
+                            visible(mid),
+                            visible(sender),
+                            visible(recip),
+                            visible(key),
+                            visible(short),
+                        ))
+                    },
+                )
+            }
+            "inbox" => {
+                let usage = "usage: fos mail inbox [--after <n>] [--limit <n>] [--no-bodies] [--actor <name>] [--json]";
+                let mut after_cursor: Option<u64> = None;
+                let mut limit: Option<u32> = None;
+                let mut include_bodies = true;
+                let mut actor = String::from("operator");
+                let mut explicit_actor = false;
+                let mut i = 0;
+                while i < margs.len() {
+                    match margs[i].as_str() {
+                        "--after" => {
+                            i += 1;
+                            let Some(v) = margs.get(i).and_then(|s| s.parse::<u64>().ok()) else {
+                                return emit_fos_usage_error(
+                                    "fos mail inbox: --after requires a non-negative integer",
+                                    Some(usage),
+                                    want_json,
+                                    stdout,
+                                    stderr,
+                                );
+                            };
+                            after_cursor = Some(v);
+                        }
+                        "--limit" => {
+                            i += 1;
+                            let Some(v) = margs
+                                .get(i)
+                                .and_then(|s| s.parse::<u32>().ok())
+                                .filter(|&n| n > 0)
+                            else {
+                                return emit_fos_usage_error(
+                                    "fos mail inbox: --limit requires a positive integer",
+                                    Some(usage),
+                                    want_json,
+                                    stdout,
+                                    stderr,
+                                );
+                            };
+                            limit = Some(v);
+                        }
+                        "--no-bodies" => include_bodies = false,
+                        "--actor" => {
+                            i += 1;
+                            let Some(v) = margs.get(i).filter(|s| !s.is_empty()) else {
+                                return emit_fos_usage_error(
+                                    "fos mail inbox: --actor requires a non-empty name",
+                                    Some(usage),
+                                    want_json,
+                                    stdout,
+                                    stderr,
+                                );
+                            };
+                            actor = v.clone();
+                            explicit_actor = true;
+                        }
+                        other => {
+                            return emit_fos_usage_error(
+                                &format!("fos mail inbox: unknown option `{other}`"),
+                                Some(usage),
+                                want_json,
+                                stdout,
+                                stderr,
+                            );
+                        }
+                    }
+                    i += 1;
+                }
+                let mut fields = vec![("include_bodies", JsonVal::Bool(include_bodies))];
+                if let Some(a) = after_cursor {
+                    fields.push(("after_cursor", JsonVal::wide(a)));
+                }
+                if let Some(l) = limit {
+                    fields.push(("limit", JsonVal::Int(i64::from(l))));
+                }
+                let rep = match self.call_hosted_plane_defer(
+                    &actor,
+                    "mail.inbox",
+                    JsonVal::obj(fields),
+                    want_json,
+                    stdout,
+                    stderr,
+                ) {
+                    Ok(rep) => rep,
+                    Err(code) => return code,
+                };
+                let requested_after = after_cursor.unwrap_or(0);
+                let parsed: Result<(String, Option<String>, Vec<String>), String> = (|| {
+                    let msgs = req_arr(&rep.data, "messages")?;
+                    let count = req_nonneg(&rep.data, "count")?;
+                    let pending = req_nonneg(&rep.data, "pending_count")?;
+                    let acked_cursor = req_nonneg(&rep.data, "acked_cursor")?;
+                    let latest_cursor = req_nonneg(&rep.data, "latest_cursor")?;
+                    let next_cursor = req_nonneg(&rep.data, "next_cursor")?;
+                    let truncated = req_bool(&rep.data, "truncated")?;
+                    if count != msgs.len() as u64 {
+                        return Err("count".to_string());
+                    }
+                    if truncated {
+                        if msgs.is_empty() {
+                            return Err("messages".to_string());
+                        }
+                        if next_cursor <= requested_after {
+                            return Err("next_cursor".to_string());
+                        }
+                    }
+                    let mut out = format!(
+                        "mail inbox count={count} pending={pending} acked_cursor={acked_cursor} latest_cursor={latest_cursor} next_cursor={next_cursor} truncated={truncated} (subjects and bodies are untrusted foreign text)\n"
+                    );
+                    let mut unknown_reasons: Vec<String> = Vec::new();
+                    for row in msgs {
+                        let mid = req_str(row, "message_id")?;
+                        let seq = req_nonneg(row, "event_seq")?;
+                        let sender = req_str(row, "sender")?;
+                        let recip = req_str(row, "recipient")?;
+                        let EpistemicText::Known(subj) =
+                            parse_epistemic_text(row.get("subject"), "messages.subject", false)?
+                        else {
+                            return Err("messages.subject".to_string());
+                        };
+                        let _digest = req_str(row, "body_digest")?;
+                        let reply_to = opt_str(row, "reply_to")?;
+                        let read = req_bool(row, "read")?;
+                        let acked = req_bool(row, "acked")?;
+                        let body_state = if include_bodies {
+                            Some(parse_epistemic_text(
+                                row.get("body"),
+                                "messages.body",
+                                true,
+                            )?)
+                        } else if let Some(bval) = row.get("body")
+                            && !matches!(bval, JsonVal::Null)
+                        {
+                            Some(parse_epistemic_text(Some(bval), "messages.body", true)?)
+                        } else {
+                            None
+                        };
+                        let reply_part = reply_to
+                            .map(|r| format!(" reply_to={}", visible(r)))
+                            .unwrap_or_default();
+                        out.push_str(&format!(
+                            "message seq={seq} id={} from={} to={} read={read} acked={acked}{reply_part} subject(untrusted)=\"{}\"\n",
+                            visible(mid),
+                            visible(sender),
+                            visible(recip),
+                            visible(&subj),
+                        ));
+                        match body_state {
+                            Some(EpistemicText::Known(body_text)) => {
+                                out.push_str("  body(untrusted):\n");
+                                for line in body_text.split('\n') {
+                                    out.push_str("  | ");
+                                    out.push_str(&visible(line));
+                                    out.push('\n');
+                                }
+                            }
+                            Some(EpistemicText::Unknown(reason)) => {
+                                out.push_str(&format!(
+                                    "  body=unknown reason=\"{}\"\n",
+                                    visible(&reason)
+                                ));
+                                unknown_reasons.push(format!(
+                                    "{}: {}",
+                                    visible(mid),
+                                    visible(&reason)
+                                ));
+                            }
+                            None => {}
+                        }
+                    }
+                    let next_cmd = if truncated {
+                        if explicit_actor && !visible_unchanged(&actor) {
+                            out.push_str(&format!(
+                                "next: repeat the same call with --after {next_cursor}\n"
+                            ));
+                            None
+                        } else {
+                            let mut cmd = format!("fos mail inbox --after {next_cursor}");
+                            if let Some(l) = limit {
+                                cmd.push_str(&format!(" --limit {l}"));
+                            }
+                            if !include_bodies {
+                                cmd.push_str(" --no-bodies");
+                            }
+                            if explicit_actor {
+                                cmd.push_str(&format!(" --actor {}", shell_quote_arg(&actor)));
+                            }
+                            out.push_str(&format!("next: {cmd}\n"));
+                            Some(cmd)
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((out, next_cmd, unknown_reasons))
+                })(
+                );
+                let (rendered, next_cmd, unknown_reasons) = match parsed {
+                    Ok(triple) => triple,
+                    Err(field) => {
+                        return emit_malformed_reply(
+                            "fos mail inbox",
+                            &format!("missing or invalid field `{field}`"),
+                            want_json,
+                            stdout,
+                            stderr,
+                        );
+                    }
+                };
+                if !unknown_reasons.is_empty() {
+                    let msg = format!(
+                        "one or more message bodies are unknown: {}",
+                        unknown_reasons.join("; ")
+                    );
+                    if want_json {
+                        let base_env = parse_json(&rep.raw_envelope).ok();
+                        let env_field = |key: &str, fallback: JsonVal| -> JsonVal {
+                            base_env
+                                .as_ref()
+                                .and_then(|e| e.get(key))
+                                .cloned()
+                                .unwrap_or(fallback)
+                        };
+                        let mut cmds_val = env_field("commands", JsonVal::Arr(Vec::new()));
+                        if let Some(ref cmd) = next_cmd {
+                            if let JsonVal::Arr(ref mut arr) = cmds_val {
+                                arr.push(JsonVal::s(cmd));
+                            } else {
+                                cmds_val = JsonVal::Arr(vec![JsonVal::s(cmd)]);
+                            }
+                        }
+                        let env = JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            (
+                                "tool_version",
+                                env_field("tool_version", JsonVal::s("0.1.0")),
+                            ),
+                            ("data", rep.data),
+                            (
+                                "meta",
+                                env_field(
+                                    "meta",
+                                    JsonVal::obj(vec![
+                                        ("embedding", JsonVal::s("Hosted")),
+                                        ("posture", JsonVal::s(&rep.posture)),
+                                    ]),
+                                ),
+                            ),
+                            ("warnings", env_field("warnings", JsonVal::Arr(Vec::new()))),
+                            ("commands", cmds_val),
+                            (
+                                "error",
+                                JsonVal::obj(vec![
+                                    ("code", JsonVal::s("MAIL_BODY_UNKNOWN")),
+                                    ("class", JsonVal::s("partial")),
+                                    ("message", JsonVal::s(&msg)),
+                                    ("wrote", JsonVal::s("none")),
+                                    ("retryable", JsonVal::Bool(false)),
+                                ]),
+                            ),
+                        ]);
+                        stdout.push_str(&env.to_json_string());
+                        stdout.push('\n');
+                    } else {
+                        for warning in warnings_in(&rep.raw_envelope) {
+                            stderr.push_str(&format!("{}\n", visible(&warning)));
+                        }
+                        stdout.push_str(&rendered);
+                        stderr.push_str(&format!("MAIL_BODY_UNKNOWN: {}\n", visible(&msg)));
+                    }
+                    return PARTIAL;
+                }
+                if want_json {
+                    if let Some(ref cmd) = next_cmd {
+                        stdout.push_str(&attach_json_next_command(&rep.raw_envelope, cmd));
+                    } else {
+                        stdout.push_str(&rep.raw_envelope);
+                    }
+                    stdout.push('\n');
+                } else {
+                    for warning in warnings_in(&rep.raw_envelope) {
+                        stderr.push_str(&format!("{}\n", visible(&warning)));
+                    }
+                    stdout.push_str(&rendered);
+                }
+                0
+            }
+            "events" => {
+                let usage =
+                    "usage: fos mail events [--after <n>] [--limit <n>] [--actor <name>] [--json]";
+                let mut after_cursor: Option<u64> = None;
+                let mut limit: Option<u32> = None;
+                let mut actor = String::from("operator");
+                let mut explicit_actor = false;
+                let mut i = 0;
+                while i < margs.len() {
+                    match margs[i].as_str() {
+                        "--after" => {
+                            i += 1;
+                            let Some(v) = margs.get(i).and_then(|s| s.parse::<u64>().ok()) else {
+                                return emit_fos_usage_error(
+                                    "fos mail events: --after requires a non-negative integer",
+                                    Some(usage),
+                                    want_json,
+                                    stdout,
+                                    stderr,
+                                );
+                            };
+                            after_cursor = Some(v);
+                        }
+                        "--limit" => {
+                            i += 1;
+                            let Some(v) = margs
+                                .get(i)
+                                .and_then(|s| s.parse::<u32>().ok())
+                                .filter(|&n| n > 0)
+                            else {
+                                return emit_fos_usage_error(
+                                    "fos mail events: --limit requires a positive integer",
+                                    Some(usage),
+                                    want_json,
+                                    stdout,
+                                    stderr,
+                                );
+                            };
+                            limit = Some(v);
+                        }
+                        "--actor" => {
+                            i += 1;
+                            let Some(v) = margs.get(i).filter(|s| !s.is_empty()) else {
+                                return emit_fos_usage_error(
+                                    "fos mail events: --actor requires a non-empty name",
+                                    Some(usage),
+                                    want_json,
+                                    stdout,
+                                    stderr,
+                                );
+                            };
+                            actor = v.clone();
+                            explicit_actor = true;
+                        }
+                        other => {
+                            return emit_fos_usage_error(
+                                &format!("fos mail events: unknown option `{other}`"),
+                                Some(usage),
+                                want_json,
+                                stdout,
+                                stderr,
+                            );
+                        }
+                    }
+                    i += 1;
+                }
+                let mut fields: Vec<(&str, JsonVal)> = Vec::new();
+                if let Some(a) = after_cursor {
+                    fields.push(("after_cursor", JsonVal::wide(a)));
+                }
+                if let Some(l) = limit {
+                    fields.push(("limit", JsonVal::Int(i64::from(l))));
+                }
+                let rep = match self.call_hosted_plane_defer(
+                    &actor,
+                    "mail.events",
+                    JsonVal::obj(fields),
+                    want_json,
+                    stdout,
+                    stderr,
+                ) {
+                    Ok(rep) => rep,
+                    Err(code) => return code,
+                };
+                let requested_after = after_cursor.unwrap_or(0);
+                let parsed: Result<(String, Option<String>), String> = (|| {
+                    let events = req_arr(&rep.data, "events")?;
+                    let count = req_nonneg(&rep.data, "count")?;
+                    let acked_cursor = req_nonneg(&rep.data, "acked_cursor")?;
+                    let latest_cursor = req_nonneg(&rep.data, "latest_cursor")?;
+                    let next_cursor = req_nonneg(&rep.data, "next_cursor")?;
+                    let truncated = req_bool(&rep.data, "truncated")?;
+                    if count != events.len() as u64 {
+                        return Err("count".to_string());
+                    }
+                    if truncated {
+                        if events.is_empty() {
+                            return Err("events".to_string());
+                        }
+                        if next_cursor <= requested_after {
+                            return Err("next_cursor".to_string());
+                        }
+                    }
+                    let mut out = format!(
+                        "mail events count={count} acked_cursor={acked_cursor} latest_cursor={latest_cursor} next_cursor={next_cursor} truncated={truncated} (subjects are untrusted foreign text)\n"
+                    );
+                    for row in events {
+                        let seq = req_nonneg(row, "event_seq")?;
+                        let kind = req_str(row, "kind")?;
+                        let mid = req_str(row, "message_id")?;
+                        let sender = req_str(row, "sender")?;
+                        let EpistemicText::Known(subj) =
+                            parse_epistemic_text(row.get("subject"), "events.subject", false)?
+                        else {
+                            return Err("events.subject".to_string());
+                        };
+                        let _digest = req_str(row, "body_digest")?;
+                        let reply_to = opt_str(row, "reply_to")?;
+                        let read = req_bool(row, "read")?;
+                        let acked = req_bool(row, "acked")?;
+                        let reply_part = reply_to
+                            .map(|r| format!(" reply_to={}", visible(r)))
+                            .unwrap_or_default();
+                        out.push_str(&format!(
+                            "event seq={seq} kind={} id={} from={} read={read} acked={acked}{reply_part} subject(untrusted)=\"{}\"\n",
+                            visible(kind),
+                            visible(mid),
+                            visible(sender),
+                            visible(&subj),
+                        ));
+                    }
+                    let next_cmd = if truncated {
+                        if explicit_actor && !visible_unchanged(&actor) {
+                            out.push_str(&format!(
+                                "next: repeat the same call with --after {next_cursor}\n"
+                            ));
+                            None
+                        } else {
+                            let mut cmd = format!("fos mail events --after {next_cursor}");
+                            if let Some(l) = limit {
+                                cmd.push_str(&format!(" --limit {l}"));
+                            }
+                            if explicit_actor {
+                                cmd.push_str(&format!(" --actor {}", shell_quote_arg(&actor)));
+                            }
+                            out.push_str(&format!("next: {cmd}\n"));
+                            Some(cmd)
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((out, next_cmd))
+                })();
+                let (rendered, next_cmd) = match parsed {
+                    Ok(pair) => pair,
+                    Err(field) => {
+                        return emit_malformed_reply(
+                            "fos mail events",
+                            &format!("missing or invalid field `{field}`"),
+                            want_json,
+                            stdout,
+                            stderr,
+                        );
+                    }
+                };
+                if want_json {
+                    if let Some(ref cmd) = next_cmd {
+                        stdout.push_str(&attach_json_next_command(&rep.raw_envelope, cmd));
+                    } else {
+                        stdout.push_str(&rep.raw_envelope);
+                    }
+                    stdout.push('\n');
+                } else {
+                    for warning in warnings_in(&rep.raw_envelope) {
+                        stderr.push_str(&format!("{}\n", visible(&warning)));
+                    }
+                    stdout.push_str(&rendered);
+                }
+                0
+            }
+            "reply" => {
+                let usage = "usage: fos mail reply <message_id> [--subject <text>] [--body <text>] [--idem <key>] [--actor <name>] [--json]";
+                let Some(message_id) = margs.first().filter(|s| !s.is_empty()) else {
+                    return emit_fos_usage_error(usage, None, want_json, stdout, stderr);
+                };
+                let mut subject_opt: Option<String> = None;
+                let mut body_opt: Option<String> = None;
+                let mut idem_opt: Option<String> = None;
+                let mut actor = String::from("operator");
+                let mut explicit_actor = false;
+                let mut i = 1;
+                while i < margs.len() {
+                    match margs[i].as_str() {
+                        "--subject" => {
+                            i += 1;
+                            let Some(v) = margs.get(i) else {
+                                return emit_fos_usage_error(
+                                    "fos mail reply: --subject requires a value",
+                                    Some(usage),
+                                    want_json,
+                                    stdout,
+                                    stderr,
+                                );
+                            };
+                            subject_opt = Some(v.clone());
+                        }
+                        "--body" => {
+                            i += 1;
+                            let Some(v) = margs.get(i) else {
+                                return emit_fos_usage_error(
+                                    "fos mail reply: --body requires a value",
+                                    Some(usage),
+                                    want_json,
+                                    stdout,
+                                    stderr,
+                                );
+                            };
+                            body_opt = Some(v.clone());
+                        }
+                        "--idem" => {
+                            i += 1;
+                            let Some(v) = margs.get(i).filter(|s| !s.is_empty()) else {
+                                return emit_fos_usage_error(
+                                    "fos mail reply: --idem requires a non-empty key",
+                                    Some(usage),
+                                    want_json,
+                                    stdout,
+                                    stderr,
+                                );
+                            };
+                            idem_opt = Some(v.clone());
+                        }
+                        "--actor" => {
+                            i += 1;
+                            let Some(v) = margs.get(i).filter(|s| !s.is_empty()) else {
+                                return emit_fos_usage_error(
+                                    "fos mail reply: --actor requires a non-empty name",
+                                    Some(usage),
+                                    want_json,
+                                    stdout,
+                                    stderr,
+                                );
+                            };
+                            actor = v.clone();
+                            explicit_actor = true;
+                        }
+                        other => {
+                            return emit_fos_usage_error(
+                                &format!("fos mail reply: unknown option `{other}`"),
+                                Some(usage),
+                                want_json,
+                                stdout,
+                                stderr,
+                            );
+                        }
+                    }
+                    i += 1;
+                }
+                let body_from_stdin = body_opt.is_none();
+                let body = match body_opt {
+                    Some(b) => b,
+                    None => match self.read_mail_body_from_stdin(
+                        "fos mail reply",
+                        want_json,
+                        stdout,
+                        stderr,
+                    ) {
+                        Ok(b) => b,
+                        Err(code) => return code,
+                    },
+                };
+                let idem = idem_opt.unwrap_or_else(new_mail_idem_key);
+                let mut extra_opts: Vec<(&str, &str)> = Vec::new();
+                if let Some(ref s) = subject_opt {
+                    extra_opts.push(("--subject", s.as_str()));
+                }
+                let retry = build_mail_retry_note(
+                    "fos mail reply",
+                    &[message_id.as_str()],
+                    &extra_opts,
+                    Some((body.as_str(), body_from_stdin)),
+                    idem.as_str(),
+                    explicit_actor.then_some(actor.as_str()),
+                );
+                self.mail_retry_cmd = Some(retry);
+                let mut fields = vec![
+                    ("message_id", JsonVal::s(message_id)),
+                    ("body", JsonVal::s(&body)),
+                    ("idempotency_key", JsonVal::s(&idem)),
+                ];
+                if let Some(ref subj) = subject_opt {
+                    fields.push(("subject", JsonVal::s(subj)));
+                }
+                self.call_hosted_plane_checked(
+                    "fos mail reply",
+                    &actor,
+                    "mail.reply",
+                    JsonVal::obj(fields),
+                    want_json,
+                    stdout,
+                    stderr,
+                    |rep| {
+                        let mid = req_str(&rep.data, "message_id")?;
+                        let reply_to = req_str(&rep.data, "reply_to")?;
+                        let sender = req_str(&rep.data, "sender")?;
+                        let recip = req_str(&rep.data, "recipient")?;
+                        let key = req_str(&rep.data, "idempotency_key")?;
+                        let digest = req_str(&rep.data, "body_digest")?;
+                        let delivered = req_nonneg(&rep.data, "delivered_count")?;
+                        let replayed = req_bool(&rep.data, "replayed")?;
+                        let acked = req_bool(&rep.data, "acked")?;
+                        if delivered < 1 {
+                            return Err("delivered_count".to_string());
+                        }
+                        if reply_to != message_id.as_str() {
+                            return Err("reply_to".to_string());
+                        }
+                        if sender != actor.as_str() {
+                            return Err("sender".to_string());
+                        }
+                        if key != idem.as_str() {
+                            return Err("idempotency_key".to_string());
+                        }
+                        let short = prefix_utf8(digest, 16);
+                        Ok(format!(
+                            "mail replied id={} reply_to={} from={} to={} key={} delivered={delivered} replayed={replayed} acked={acked} digest={}\n",
+                            visible(mid),
+                            visible(reply_to),
+                            visible(sender),
+                            visible(recip),
+                            visible(key),
+                            visible(short),
+                        ))
+                    },
+                )
+            }
+            "ack" | "mark-read" => {
+                let is_ack = action == "ack";
+                let cmd_label = if is_ack {
+                    "fos mail ack"
+                } else {
+                    "fos mail mark-read"
+                };
+                let usage = if is_ack {
+                    "usage: fos mail ack <message_id> [--idem <key>] [--actor <name>] [--json]"
+                } else {
+                    "usage: fos mail mark-read <message_id> [--idem <key>] [--actor <name>] [--json]"
+                };
+                let Some(message_id) = margs.first().filter(|s| !s.is_empty()) else {
+                    return emit_fos_usage_error(usage, None, want_json, stdout, stderr);
+                };
+                let mut idem_opt: Option<String> = None;
+                let mut actor = String::from("operator");
+                let mut explicit_actor = false;
+                let mut i = 1;
+                while i < margs.len() {
+                    match margs[i].as_str() {
+                        "--idem" => {
+                            i += 1;
+                            let Some(v) = margs.get(i).filter(|s| !s.is_empty()) else {
+                                return emit_fos_usage_error(
+                                    &format!("{cmd_label}: --idem requires a non-empty key"),
+                                    Some(usage),
+                                    want_json,
+                                    stdout,
+                                    stderr,
+                                );
+                            };
+                            idem_opt = Some(v.clone());
+                        }
+                        "--actor" => {
+                            i += 1;
+                            let Some(v) = margs.get(i).filter(|s| !s.is_empty()) else {
+                                return emit_fos_usage_error(
+                                    &format!("{cmd_label}: --actor requires a non-empty name"),
+                                    Some(usage),
+                                    want_json,
+                                    stdout,
+                                    stderr,
+                                );
+                            };
+                            actor = v.clone();
+                            explicit_actor = true;
+                        }
+                        other => {
+                            return emit_fos_usage_error(
+                                &format!("{cmd_label}: unknown option `{other}`"),
+                                Some(usage),
+                                want_json,
+                                stdout,
+                                stderr,
+                            );
+                        }
+                    }
+                    i += 1;
+                }
+                let idem = idem_opt.unwrap_or_else(new_mail_idem_key);
+                let retry = build_mail_retry_note(
+                    cmd_label,
+                    &[message_id.as_str()],
+                    &[],
+                    None,
+                    idem.as_str(),
+                    explicit_actor.then_some(actor.as_str()),
+                );
+                self.mail_retry_cmd = Some(retry);
+                let fields = vec![
+                    ("message_id", JsonVal::s(message_id)),
+                    ("idempotency_key", JsonVal::s(&idem)),
+                ];
+                if is_ack {
+                    self.call_hosted_plane_checked(
+                        cmd_label,
+                        &actor,
+                        "mail.ack",
+                        JsonVal::obj(fields),
+                        want_json,
+                        stdout,
+                        stderr,
+                        |rep| {
+                            let mid = req_str(&rep.data, "message_id")?;
+                            if mid != message_id.as_str() {
+                                return Err("message_id".to_string());
+                            }
+                            let seq = req_nonneg(&rep.data, "event_seq")?;
+                            let cursor = req_nonneg(&rep.data, "acked_cursor")?;
+                            let already = req_bool(&rep.data, "already_acked")?;
+                            Ok(format!(
+                                "mail acked id={} event_seq={seq} acked_cursor={cursor} already_acked={already}\n",
+                                visible(mid),
+                            ))
+                        },
+                    )
+                } else {
+                    self.call_hosted_plane_checked(
+                        cmd_label,
+                        &actor,
+                        "mail.mark_read",
+                        JsonVal::obj(fields),
+                        want_json,
+                        stdout,
+                        stderr,
+                        |rep| {
+                            let mid = req_str(&rep.data, "message_id")?;
+                            if mid != message_id.as_str() {
+                                return Err("message_id".to_string());
+                            }
+                            let seq = req_nonneg(&rep.data, "event_seq")?;
+                            let read = req_bool(&rep.data, "read")?;
+                            if !read {
+                                return Err("read".to_string());
+                            }
+                            let already = req_bool(&rep.data, "already_read")?;
+                            let cursor = req_nonneg(&rep.data, "acked_cursor")?;
+                            Ok(format!(
+                                "mail read id={} event_seq={seq} read={read} already_read={already} acked_cursor={cursor}\n",
+                                visible(mid),
+                            ))
+                        },
+                    )
                 }
             }
-            _ => unreachable!(),
+            other => emit_fos_usage_error(
+                &format!("fos mail: unknown action `{other}`"),
+                Some(fos_parent_usage("mail")),
+                want_json,
+                stdout,
+                stderr,
+            ),
         }
     }
 
@@ -8558,10 +10643,12 @@ impl ShellState {
     ) -> i32 {
         let Some((action, zargs)) = rest.split_first() else {
             stderr.push_str(
-                "usage: fos zone <create|list|status|token|install-elf|exec|destroy|check-auth> [args...]\n",
+                "usage: fos zone <create|list|status|install-elf|exec|destroy> [args...]\n",
             );
             return 2;
         };
+        const ZONE_CONFINEMENT: &str =
+            "confinement=builtin-jail spec=docs/spec/hosted-confinement.md";
         match action.as_str() {
             "create" => {
                 let Some(name) = zargs.first() else {
@@ -8626,11 +10713,7 @@ impl ShellState {
                     ));
                     return UNAVAILABLE;
                 }
-                let prev_gen = self.zones.zones.get(name).map_or(0, |z| z.generation);
-                let generation = prev_gen.saturating_add(1);
-                let rid = self.zones.next_region_id;
                 let root_path = format!("/zones/{name}");
-                let token = format!("zone:{name}:r{rid}:g{generation}:live");
                 let mut host_root: Option<String> = None;
                 let mut oci_root_reported: Option<String> = None;
                 let mut image_digest = None;
@@ -8664,19 +10747,32 @@ impl ShellState {
                         Err(code) => return code,
                     };
                     let Some(zroot) = rep.data.get("zone_root").and_then(JsonVal::as_str) else {
-                        stderr.push_str("fos zone create: oci.materialize missing zone_root\n");
-                        return INTERNAL;
+                        return emit_malformed_reply(
+                            "fos zone create",
+                            "oci.materialize missing or invalid field `zone_root`",
+                            false,
+                            stdout,
+                            stderr,
+                        );
                     };
                     if let Err(e) = validate_zone_host_root(zroot) {
-                        stderr.push_str(&format!(
-                            "fos zone create: oci.materialize returned invalid zone_root: {e}\n"
-                        ));
-                        return INTERNAL;
+                        return emit_malformed_reply(
+                            "fos zone create",
+                            &format!("oci.materialize returned invalid `zone_root`: {e}"),
+                            false,
+                            stdout,
+                            stderr,
+                        );
                     }
                     let digest = rep.data.get("tree_digest").and_then(JsonVal::as_str);
                     let Some(digest) = digest.filter(|digest| is_digest(digest)) else {
-                        stderr.push_str("fos zone create: oci.materialize named no tree_digest\n");
-                        return INTERNAL;
+                        return emit_malformed_reply(
+                            "fos zone create",
+                            "oci.materialize missing or invalid field `tree_digest`",
+                            false,
+                            stdout,
+                            stderr,
+                        );
                     };
                     image_digest = Some(digest.to_string());
                     oci_root_reported = Some(zroot.to_string());
@@ -8712,9 +10808,20 @@ impl ShellState {
                         stderr.push_str(&format!("fos zone create: ext4 seed failed: {e}\n"));
                         return INTERNAL;
                     }
+                } else {
+                    match self.fill_host_fixture_zone(name, &image, &rights, overwrite) {
+                        Ok(dir) => host_root = Some(dir),
+                        Err(e) => {
+                            stderr.push_str(&format!("{e}\n"));
+                            return if e.starts_with("ZONE_DIR_EXISTS") {
+                                CONFLICT
+                            } else {
+                                INTERNAL
+                            };
+                        }
+                    }
                 }
                 let before = self.zones.clone();
-                self.zones.next_region_id += 1;
                 self.zones.zones.insert(
                     name.clone(),
                     ZoneRecord {
@@ -8723,11 +10830,8 @@ impl ShellState {
                         root_path: root_path.clone(),
                         rights: rights.clone(),
                         state: "open".into(),
-                        region_id: rid,
-                        generation,
                         exec_count: 0,
                         last_exec_mode: "none".into(),
-                        active_token: Some(token.clone()),
                         host_root: host_root.clone(),
                         image_digest: image_digest.clone(),
                     },
@@ -8739,28 +10843,29 @@ impl ShellState {
                 }
                 if let (Some(hr), Some(digest)) = (&oci_root_reported, &image_digest) {
                     stdout.push_str(&format!(
-                        "created={name} image={image} image_digest={digest} root={root_path} oci_root={hr} rights={rights} region={rid} gen={generation} token={token}\n"
+                        "created={name} image={image} image_digest={digest} root={root_path} oci_root={hr} rights={rights} {ZONE_CONFINEMENT}\n"
+                    ));
+                } else if let Some(hr) = &host_root {
+                    stdout.push_str(&format!(
+                        "created={name} image={image} root={root_path} host_root={hr} lasts=this-shell rights={rights} {ZONE_CONFINEMENT}\n"
                     ));
                 } else {
                     stdout.push_str(&format!(
-                        "created={name} image={image} root={root_path} rights={rights} region={rid} gen={generation} token={token}\n"
+                        "created={name} image={image} root={root_path} rights={rights} {ZONE_CONFINEMENT}\n"
                     ));
                 }
                 0
             }
             "list" => {
                 for rec in self.zones.zones.values() {
-                    let tok = rec.active_token.as_deref().unwrap_or("-");
                     stdout.push_str(&format!(
-                        "{} state={} image={} image_digest={} root={} rights={} region={} gen={} execs={} last_exec_mode={} token={tok}\n",
+                        "{} state={} image={} image_digest={} root={} rights={} execs={} last_exec_mode={} {ZONE_CONFINEMENT}\n",
                         rec.name,
                         rec.state,
                         rec.image,
                         rec.image_digest.as_deref().unwrap_or("-"),
                         rec.root_path,
                         rec.rights,
-                        rec.region_id,
-                        rec.generation,
                         rec.exec_count,
                         rec.last_exec_mode
                     ));
@@ -8776,73 +10881,32 @@ impl ShellState {
                     stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
                     return NOT_FOUND;
                 };
-                let tok = rec.active_token.as_deref().unwrap_or("-");
-                stdout.push_str(&format!(
-                    "zone={} state={} image={} image_digest={} root={} rights={} region={} gen={} execs={} last_exec_mode={} token={tok}\n",
-                    rec.name,
-                    rec.state,
-                    rec.image,
-                    rec.image_digest.as_deref().unwrap_or("-"),
-                    rec.root_path,
-                    rec.rights,
-                    rec.region_id,
-                    rec.generation,
-                    rec.exec_count,
-                    rec.last_exec_mode
-                ));
+                if let Some(hr) = rec.host_root.as_deref() {
+                    stdout.push_str(&format!(
+                        "zone={} state={} image={} image_digest={} root={} host_root={hr} rights={} execs={} last_exec_mode={} {ZONE_CONFINEMENT}\n",
+                        rec.name,
+                        rec.state,
+                        rec.image,
+                        rec.image_digest.as_deref().unwrap_or("-"),
+                        rec.root_path,
+                        rec.rights,
+                        rec.exec_count,
+                        rec.last_exec_mode
+                    ));
+                } else {
+                    stdout.push_str(&format!(
+                        "zone={} state={} image={} image_digest={} root={} rights={} execs={} last_exec_mode={} {ZONE_CONFINEMENT}\n",
+                        rec.name,
+                        rec.state,
+                        rec.image,
+                        rec.image_digest.as_deref().unwrap_or("-"),
+                        rec.root_path,
+                        rec.rights,
+                        rec.exec_count,
+                        rec.last_exec_mode
+                    ));
+                }
                 0
-            }
-            "token" => {
-                let Some(name) = zargs.first() else {
-                    stderr.push_str("usage: fos zone token <name>\n");
-                    return 2;
-                };
-                match self
-                    .zones
-                    .zones
-                    .get(name)
-                    .and_then(|z| z.active_token.as_deref())
-                {
-                    Some(tok) => {
-                        stdout.push_str(tok);
-                        stdout.push('\n');
-                        0
-                    }
-                    None => {
-                        stderr.push_str(&format!("fos zone token: `{name}` has no active token\n"));
-                        NOT_FOUND
-                    }
-                }
-            }
-            "check-auth" => {
-                let Some((name, more)) = zargs.split_first() else {
-                    stderr.push_str("usage: fos zone check-auth <name>\n");
-                    return 2;
-                };
-                if !more.is_empty() {
-                    return secret_as_word("fos zone check-auth <name>", stderr);
-                }
-                let token = match self.secret("fos zone check-auth", "token", stderr) {
-                    Ok(secret) => secret,
-                    Err(code) => return code,
-                };
-                if self.zones.revoked_tokens.contains(&token) {
-                    stdout.push_str(&format!("REVOKED_AUTHORITY {name}\n"));
-                    return DENIED;
-                }
-                match self.zones.zones.get(name) {
-                    Some(rec)
-                        if rec.state == "open"
-                            && rec.active_token.as_deref() == Some(token.as_str()) =>
-                    {
-                        stdout.push_str(&format!("AUTHORIZED {name}\n"));
-                        0
-                    }
-                    _ => {
-                        stdout.push_str(&format!("DENIED {name}\n"));
-                        DENIED
-                    }
-                }
             }
             "install-elf" => {
                 if zargs.len() < 3 {
@@ -8998,20 +11062,15 @@ impl ShellState {
                     stderr.push_str("usage: fos zone destroy <name>\n");
                     return 2;
                 };
-                let (old_region, old_gen) = {
+                let was_open = {
                     let Some(rec) = self.zones.zones.get(name) else {
                         stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
                         return NOT_FOUND;
                     };
-                    (rec.region_id, rec.generation)
+                    rec.state == "open"
                 };
-                if old_region > 0
-                    && let Some(ref client) = self.ffsd_client
-                {
-                    let zone_cid = format!(
-                        "{}:zone:{name}:r{old_region}:g{old_gen}",
-                        client.client_id()
-                    );
+                if was_open && let Some(ref client) = self.ffsd_client {
+                    let zone_cid = format!("{}:zone:{name}", client.client_id());
                     if let Err(e) = client.cancel_client(&zone_cid) {
                         stderr.push_str(&format!(
                             "fos zone destroy: ffsd cancel_client failed: {e}\n"
@@ -9023,22 +11082,12 @@ impl ShellState {
                     stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
                     return NOT_FOUND;
                 };
-                let retired = rec.active_token.take();
                 rec.state = "closed".into();
-                rec.region_id = 0;
-                if let Some(ref tok) = retired
-                    && !self.zones.revoked_tokens.contains(tok)
-                {
-                    self.zones.revoked_tokens.push(tok.clone());
-                }
                 if let Err(e) = self.persist_zones_if_mounted() {
                     stderr.push_str(&format!("fos zone destroy: persist failed: {e}\n"));
                     return INTERNAL;
                 }
-                stdout.push_str(&format!(
-                    "destroyed={name} retired_region={old_region} retired_token={}\n",
-                    retired.as_deref().unwrap_or("-")
-                ));
+                stdout.push_str(&format!("destroyed={name}\n"));
                 0
             }
             other => {
@@ -9048,15 +11097,97 @@ impl ShellState {
         }
     }
 
+    fn ensure_host_zones_dir(&mut self) -> Result<PathBuf, String> {
+        static HOST_ZONE_BASE_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        if let Some(ref dir) = self.host_zones_dir {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("fos zone create: create host zones base: {e}"))?;
+            return Ok(dir.clone());
+        }
+        let tmp = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let seq = HOST_ZONE_BASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base = tmp.join(format!("fos-sh-zones-{}-{seq}-{nanos}", std::process::id()));
+        fs::create_dir_all(&base)
+            .map_err(|e| format!("fos zone create: create host zones base: {e}"))?;
+        let canonical = fs::canonicalize(&base).unwrap_or(base);
+        self.host_zones_dir = Some(canonical.clone());
+        Ok(canonical)
+    }
+
+    fn fill_host_fixture_zone(
+        &mut self,
+        name: &str,
+        image: &str,
+        rights: &str,
+        overwrite: bool,
+    ) -> Result<String, String> {
+        let base = self.ensure_host_zones_dir()?;
+        let target = base.join(name);
+        if target.exists() && !overwrite {
+            return Err(format!(
+                "ZONE_DIR_EXISTS: {} has the files of an earlier zone. No zone was created. Name another, or replace them with --overwrite",
+                target.display()
+            ));
+        }
+        let remove_if_present = |p: &Path| -> Result<(), String> {
+            match fs::remove_dir_all(p) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("remove `{}`: {e}", p.display())),
+            }
+        };
+        let stage = base.join(format!(".new.{name}"));
+        let old = base.join(format!(".old.{name}"));
+        remove_if_present(&stage).map_err(|e| format!("fos zone create: clear stage dir: {e}"))?;
+        remove_if_present(&old).map_err(|e| format!("fos zone create: clear backup dir: {e}"))?;
+        for sub in ["etc", "home/agent", "bin", "tmp"] {
+            fs::create_dir_all(stage.join(sub))
+                .map_err(|e| format!("fos zone create: host seed mkdir `{sub}`: {e}"))?;
+        }
+        let os_rel = format!(
+            "NAME=\"FrankenOS Zone\"\nZONE=\"{name}\"\nIMAGE=\"{image}\"\nRIGHTS=\"{rights}\"\n"
+        );
+        fs::write(stage.join("etc/os-release"), os_rel.as_bytes())
+            .map_err(|e| format!("fos zone create: host seed os-release: {e}"))?;
+        let had_target = target.exists();
+        if had_target {
+            fs::rename(&target, &old)
+                .map_err(|e| format!("fos zone create: stage old host zone: {e}"))?;
+        }
+        if let Err(e) = fs::rename(&stage, &target) {
+            let mut why = format!("fos zone create: place host zone dir: {e}");
+            if had_target && let Err(re) = fs::rename(&old, &target) {
+                why.push_str(&format!("; restore previous zone failed: {re}"));
+            }
+            if let Err(re) = remove_if_present(&stage) {
+                why.push_str(&format!("; cleanup stage failed: {re}"));
+            }
+            return Err(why);
+        }
+        if had_target {
+            remove_if_present(&old)
+                .map_err(|e| format!("fos zone create: remove old host zone: {e}"))?;
+        }
+        let canonical = fs::canonicalize(&target).unwrap_or(target);
+        let host_root = canonical
+            .to_str()
+            .ok_or_else(|| "fos zone create: non-utf8 host zone directory".to_string())?
+            .to_string();
+        validate_zone_host_root(&host_root)?;
+        Ok(host_root)
+    }
+
     fn make_confined_zone_shell(&self, rec: &ZoneRecord) -> Self {
         let mut child = Self::new();
         child.ext4_root_path = self.ext4_root_path.clone();
-        child.ffsd_client = self.ffsd_client.as_ref().map(|c| {
-            c.with_scoped_client_id(&format!(
-                "zone:{}:r{}:g{}",
-                rec.name, rec.region_id, rec.generation
-            ))
-        });
+        child.ffsd_client = self
+            .ffsd_client
+            .as_ref()
+            .map(|c| c.with_scoped_client_id(&format!("zone:{}", rec.name)));
         child.zone_jail_root = Some(rec.root_path.clone());
         child.zone_host_root = if self.has_ext4_root() {
             None
@@ -9254,16 +11385,46 @@ const NOT_FOUND: i32 = 3;
 const CONFLICT: i32 = 4;
 const DENIED: i32 = 5;
 const UNAVAILABLE: i32 = 7;
+const PARTIAL: i32 = 10;
+const FINDINGS: i32 = 13;
 const INTEGRITY: i32 = 14;
 const UNSUPPORTED: i32 = 15;
 const INTERNAL: i32 = 16;
+
+enum CheckedOutcome {
+    Ok(String),
+    Malformed(String),
+    Refused {
+        code: &'static str,
+        class: &'static str,
+        message: String,
+    },
+}
+
+fn emit_shell_refusal(
+    code: &str,
+    class: &str,
+    message: &str,
+    want_json: bool,
+    stdout: &mut String,
+    stderr: &mut String,
+) -> i32 {
+    let safe_msg = visible(message);
+    if want_json {
+        stdout.push_str(&refusal(code, class, &safe_msg, "none", false, None));
+        stdout.push('\n');
+    } else {
+        stderr.push_str(&format!("{code}: {safe_msg}\n"));
+    }
+    exit_for_class(class)
+}
 
 /// The exit code for a refusal of the file service or of a path, which starts
 /// with its code.
 pub(crate) fn ffsd_exit(refusal: &str) -> i32 {
     match refusal.split(':').next().unwrap_or_default() {
         "OUTCOME_UNKNOWN" => 11,
-        "BAD_REQUEST" | "FRAME_TOO_LARGE" => 2,
+        "BAD_REQUEST" | "FRAME_TOO_LARGE" | "SOCKET_PATH_TOO_LONG" => 2,
         "LEASE_NOT_FOUND" | "WATCH_NOT_FOUND" => NOT_FOUND,
         "IDEMPOTENCY_CONFLICT" | "LEASE_CONFLICT" | "STALE_MOUNT_GEN" => CONFLICT,
         "EACCES" | "PERMISSION_DENIED" => DENIED,
@@ -9272,6 +11433,617 @@ pub(crate) fn ffsd_exit(refusal: &str) -> i32 {
         "TRACE_UNAVAILABLE" | "UNKNOWN_OP" => 15,
         _ => UNAVAILABLE,
     }
+}
+
+struct ValidatedFos {
+    args: Vec<String>,
+    want_json: bool,
+    approval: Option<String>,
+    deadline: Option<Deadline>,
+    dry_run: Option<DryRunSupport>,
+}
+
+fn emit_fos_usage_error(
+    msg: &str,
+    usage: Option<&str>,
+    want_json: bool,
+    stdout: &mut String,
+    stderr: &mut String,
+) -> i32 {
+    let full = match usage {
+        Some(u) => format!("{msg}\n{u}"),
+        None => msg.to_string(),
+    };
+    if want_json {
+        stdout.push_str(&refusal(
+            "INVALID_ARGUMENT",
+            "usage",
+            &full,
+            "none",
+            false,
+            None,
+        ));
+        stdout.push('\n');
+    }
+    stderr.push_str(&full);
+    stderr.push('\n');
+    2
+}
+
+fn looks_like_negative_number(tok: &str) -> bool {
+    tok.len() >= 2 && tok.starts_with('-') && tok.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+}
+
+/// Central option and argument validator driven directly by `completion::FOS_COMMANDS`.
+/// Every `fos` invocation passes through this single gate before sending any request
+/// or mutating any local state.
+fn validate_fos_command(
+    args: &[String],
+    plane_connected: bool,
+    stdout: &mut String,
+    stderr: &mut String,
+) -> Result<ValidatedFos, i32> {
+    if args.is_empty() {
+        stderr.push_str(fos_parent_usage(""));
+        stderr.push('\n');
+        return Err(2);
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (spec, consumed) = match lookup_fos_command(&arg_refs) {
+        FosLookup::Found { spec, consumed } => (spec, consumed),
+        FosLookup::MissingAction { usage, .. } => {
+            let want_json = args.iter().any(|t| t == "--json");
+            return Err(emit_fos_usage_error(usage, None, want_json, stdout, stderr));
+        }
+        FosLookup::UnknownAction { sub, usage } => {
+            let bad = args.get(1).map(String::as_str).unwrap_or("");
+            let want_json = args.iter().any(|t| t == "--json");
+            let kind = if bad.starts_with('-') {
+                "option"
+            } else {
+                "action"
+            };
+            return Err(emit_fos_usage_error(
+                &format!("fos {sub}: unknown {kind} `{bad}`"),
+                Some(usage),
+                want_json,
+                stdout,
+                stderr,
+            ));
+        }
+        FosLookup::UnknownSubcommand => {
+            let bad = args[0].as_str();
+            let want_json = args.iter().any(|t| t == "--json");
+            let kind = if bad.starts_with('-') {
+                "option"
+            } else {
+                "subcommand"
+            };
+            return Err(emit_fos_usage_error(
+                &format!("fos: unknown {kind} `{bad}`"),
+                Some(fos_parent_usage("")),
+                want_json,
+                stdout,
+                stderr,
+            ));
+        }
+    };
+
+    let tail = &args[consumed..];
+    let cmd_name = spec.display_name();
+    let want_json_for_err = if spec.supports_json {
+        let mut found = false;
+        let mut j = 0;
+        let mut pre_pos = 0usize;
+        while j < tail.len() {
+            let t = tail[j].as_str();
+            if t == "--" {
+                break;
+            }
+            if spec.raw_content_pos == Some(pre_pos) && !t.starts_with("--") {
+                pre_pos += 1;
+                j += 1;
+                continue;
+            }
+            if t == "--json" {
+                found = true;
+                break;
+            }
+            if matches!(t, "--require-approval" | "--deadline") {
+                j += 2;
+                continue;
+            }
+            if let Some(opt) = spec.options.iter().find(|o| o.name == t) {
+                j += if matches!(opt.kind, FosOptKind::Value) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            if !t.starts_with('-') {
+                pre_pos += 1;
+                if spec.pass_through_after_dashdash && pre_pos == 2 {
+                    break;
+                }
+            }
+            j += 1;
+        }
+        found
+    } else {
+        false
+    };
+
+    let mut remaining: Vec<String> = Vec::with_capacity(args.len());
+    remaining.extend(args[..consumed].iter().cloned());
+    let mut positionals: Vec<String> = Vec::new();
+    let mut opt_tokens: Vec<String> = Vec::new();
+    let mut end_of_opts = false;
+    let mut passthrough_tail: Option<(bool, Vec<String>)> = None;
+
+    let mut seen_opts = vec![false; spec.options.len()];
+    let mut seen_json = false;
+    let mut seen_dry_run = false;
+    let mut approval: Option<String> = None;
+    let mut deadline: Option<Deadline> = None;
+    let mut pos_count: usize = 0;
+
+    let check_opt_conflict = |opt_idx: usize, seen_opts: &[bool]| -> Option<&'static str> {
+        let opt = &spec.options[opt_idx];
+        if opt.exclusive_group != 0 {
+            spec.options
+                .iter()
+                .enumerate()
+                .find(|(idx, o)| o.exclusive_group == opt.exclusive_group && seen_opts[*idx])
+                .map(|(_, o)| o.name)
+        } else if seen_opts[opt_idx] && !opt.repeatable {
+            Some(opt.name)
+        } else {
+            None
+        }
+    };
+
+    let mut i = 0;
+    while i < tail.len() {
+        let tok = tail[i].as_str();
+        if spec.pass_through_after_dashdash && tok == "--" {
+            let after = tail[i + 1..].to_vec();
+            pos_count = pos_count.saturating_add(after.len());
+            passthrough_tail = Some((true, after));
+            break;
+        }
+        if !spec.pass_through_after_dashdash && !end_of_opts && tok == "--" {
+            end_of_opts = true;
+            i += 1;
+            continue;
+        }
+        if end_of_opts {
+            if let Some(guard_label) = spec.secret_positional_guard
+                && spec.pos.max.is_some_and(|max| pos_count >= max)
+            {
+                let msg = secret_input::not_a_word(guard_label);
+                return Err(emit_fos_usage_error(
+                    &msg,
+                    None,
+                    want_json_for_err,
+                    stdout,
+                    stderr,
+                ));
+            }
+            if let Some(max) = spec.pos.max
+                && pos_count >= max
+            {
+                return Err(emit_fos_usage_error(
+                    &format!("{cmd_name}: unexpected argument `{tok}`"),
+                    Some(spec.usage),
+                    want_json_for_err,
+                    stdout,
+                    stderr,
+                ));
+            }
+            pos_count += 1;
+            positionals.push(tail[i].clone());
+            i += 1;
+            continue;
+        }
+        if spec.raw_content_pos == Some(pos_count) && !tok.starts_with("--") {
+            pos_count += 1;
+            positionals.push(tail[i].clone());
+            i += 1;
+            continue;
+        }
+        if tok.starts_with("--")
+            && let Some((opt_name, opt_val)) = tok.split_once('=')
+        {
+            if matches!(opt_name, "--json" | "--dry-run") {
+                return Err(emit_fos_usage_error(
+                    &format!("{cmd_name}: option `{opt_name}` does not take a value"),
+                    Some(spec.usage),
+                    want_json_for_err,
+                    stdout,
+                    stderr,
+                ));
+            }
+            if opt_name == "--require-approval" {
+                if !spec.supports_approval {
+                    return Err(emit_fos_usage_error(
+                        &format!("{cmd_name}: option `--require-approval` is not supported"),
+                        Some(spec.usage),
+                        want_json_for_err,
+                        stdout,
+                        stderr,
+                    ));
+                }
+                if approval.is_some() {
+                    return Err(emit_fos_usage_error(
+                        &format!("{cmd_name}: duplicate option `--require-approval`"),
+                        Some(spec.usage),
+                        want_json_for_err,
+                        stdout,
+                        stderr,
+                    ));
+                }
+                if opt_val.is_empty() || opt_val.starts_with("--") {
+                    return Err(emit_fos_usage_error(
+                        "fos: --require-approval requires the name of an approval",
+                        Some(spec.usage),
+                        want_json_for_err,
+                        stdout,
+                        stderr,
+                    ));
+                }
+                approval = Some(opt_val.to_string());
+                i += 1;
+                continue;
+            }
+            if opt_name == "--deadline" {
+                if !spec.uses_plane {
+                    return Err(emit_fos_usage_error(
+                        &format!("{cmd_name}: option `--deadline` is not supported"),
+                        Some(spec.usage),
+                        want_json_for_err,
+                        stdout,
+                        stderr,
+                    ));
+                }
+                if deadline.is_some() {
+                    return Err(emit_fos_usage_error(
+                        &format!("{cmd_name}: duplicate option `--deadline`"),
+                        Some(spec.usage),
+                        want_json_for_err,
+                        stdout,
+                        stderr,
+                    ));
+                }
+                let Some(d) = Deadline::parse(opt_val) else {
+                    return Err(emit_fos_usage_error(
+                        &format!("fos: --deadline takes {}", Deadline::FORM),
+                        Some(spec.usage),
+                        want_json_for_err,
+                        stdout,
+                        stderr,
+                    ));
+                };
+                if !plane_connected {
+                    return Err(emit_fos_usage_error(
+                        "fos: --deadline is for requests to a plane, and none is connected",
+                        Some(spec.usage),
+                        want_json_for_err,
+                        stdout,
+                        stderr,
+                    ));
+                }
+                deadline = Some(d);
+                i += 1;
+                continue;
+            }
+            if let Some(opt_idx) = spec.options.iter().position(|o| o.name == opt_name) {
+                let opt = &spec.options[opt_idx];
+                if let Some(prev) = check_opt_conflict(opt_idx, &seen_opts) {
+                    let msg = if prev == opt_name {
+                        format!("{cmd_name}: duplicate option `{opt_name}`")
+                    } else {
+                        format!("{cmd_name}: conflicting options `{prev}` and `{opt_name}`")
+                    };
+                    return Err(emit_fos_usage_error(
+                        &msg,
+                        Some(spec.usage),
+                        want_json_for_err,
+                        stdout,
+                        stderr,
+                    ));
+                }
+                match opt.kind {
+                    FosOptKind::Flag => {
+                        return Err(emit_fos_usage_error(
+                            &format!("{cmd_name}: option `{opt_name}` does not take a value"),
+                            Some(spec.usage),
+                            want_json_for_err,
+                            stdout,
+                            stderr,
+                        ));
+                    }
+                    FosOptKind::Value => {
+                        if opt_val.is_empty() {
+                            return Err(emit_fos_usage_error(
+                                &format!("{cmd_name}: option `{opt_name}` requires a value"),
+                                Some(spec.usage),
+                                want_json_for_err,
+                                stdout,
+                                stderr,
+                            ));
+                        }
+                        seen_opts[opt_idx] = true;
+                        opt_tokens.push(opt_name.to_string());
+                        opt_tokens.push(opt_val.to_string());
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if tok == "--json" {
+            if !spec.supports_json {
+                return Err(emit_fos_usage_error(
+                    &format!("{cmd_name}: option `--json` is not supported"),
+                    Some(spec.usage),
+                    false,
+                    stdout,
+                    stderr,
+                ));
+            }
+            if seen_json {
+                return Err(emit_fos_usage_error(
+                    &format!("{cmd_name}: duplicate option `--json`"),
+                    Some(spec.usage),
+                    true,
+                    stdout,
+                    stderr,
+                ));
+            }
+            seen_json = true;
+            i += 1;
+            continue;
+        }
+        if tok == "--dry-run" {
+            if !spec.supports_dry_run() {
+                return Err(emit_fos_usage_error(
+                    &format!("{cmd_name}: option `--dry-run` is not supported"),
+                    Some(spec.usage),
+                    want_json_for_err,
+                    stdout,
+                    stderr,
+                ));
+            }
+            if seen_dry_run {
+                return Err(emit_fos_usage_error(
+                    &format!("{cmd_name}: duplicate option `--dry-run`"),
+                    Some(spec.usage),
+                    want_json_for_err,
+                    stdout,
+                    stderr,
+                ));
+            }
+            seen_dry_run = true;
+            i += 1;
+            continue;
+        }
+        if tok == "--require-approval" {
+            if !spec.supports_approval {
+                return Err(emit_fos_usage_error(
+                    &format!("{cmd_name}: option `--require-approval` is not supported"),
+                    Some(spec.usage),
+                    want_json_for_err,
+                    stdout,
+                    stderr,
+                ));
+            }
+            if approval.is_some() {
+                return Err(emit_fos_usage_error(
+                    &format!("{cmd_name}: duplicate option `--require-approval`"),
+                    Some(spec.usage),
+                    want_json_for_err,
+                    stdout,
+                    stderr,
+                ));
+            }
+            let Some(val) = tail
+                .get(i + 1)
+                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            else {
+                return Err(emit_fos_usage_error(
+                    "fos: --require-approval requires the name of an approval",
+                    Some(spec.usage),
+                    want_json_for_err,
+                    stdout,
+                    stderr,
+                ));
+            };
+            approval = Some(val.clone());
+            i += 2;
+            continue;
+        }
+        if tok == "--deadline" {
+            if !spec.uses_plane {
+                return Err(emit_fos_usage_error(
+                    &format!("{cmd_name}: option `--deadline` is not supported"),
+                    Some(spec.usage),
+                    want_json_for_err,
+                    stdout,
+                    stderr,
+                ));
+            }
+            if deadline.is_some() {
+                return Err(emit_fos_usage_error(
+                    &format!("{cmd_name}: duplicate option `--deadline`"),
+                    Some(spec.usage),
+                    want_json_for_err,
+                    stdout,
+                    stderr,
+                ));
+            }
+            let parsed = tail.get(i + 1).and_then(|said| Deadline::parse(said));
+            let Some(d) = parsed else {
+                return Err(emit_fos_usage_error(
+                    &format!("fos: --deadline takes {}", Deadline::FORM),
+                    Some(spec.usage),
+                    want_json_for_err,
+                    stdout,
+                    stderr,
+                ));
+            };
+            if !plane_connected {
+                return Err(emit_fos_usage_error(
+                    "fos: --deadline is for requests to a plane, and none is connected",
+                    Some(spec.usage),
+                    want_json_for_err,
+                    stdout,
+                    stderr,
+                ));
+            }
+            deadline = Some(d);
+            i += 2;
+            continue;
+        }
+        if let Some(opt_idx) = spec.options.iter().position(|o| o.name == tok) {
+            let opt = &spec.options[opt_idx];
+            if let Some(prev) = check_opt_conflict(opt_idx, &seen_opts) {
+                let msg = if prev == tok {
+                    format!("{cmd_name}: duplicate option `{tok}`")
+                } else {
+                    format!("{cmd_name}: conflicting options `{prev}` and `{tok}`")
+                };
+                return Err(emit_fos_usage_error(
+                    &msg,
+                    Some(spec.usage),
+                    want_json_for_err,
+                    stdout,
+                    stderr,
+                ));
+            }
+            seen_opts[opt_idx] = true;
+            opt_tokens.push(tail[i].clone());
+            match opt.kind {
+                FosOptKind::Flag => {
+                    i += 1;
+                }
+                FosOptKind::Value => {
+                    let Some(val) = tail.get(i + 1) else {
+                        return Err(emit_fos_usage_error(
+                            &format!("{cmd_name}: option `{tok}` requires a value"),
+                            Some(spec.usage),
+                            want_json_for_err,
+                            stdout,
+                            stderr,
+                        ));
+                    };
+                    opt_tokens.push(val.clone());
+                    i += 2;
+                }
+            }
+            continue;
+        }
+        if let Some(guard_label) = spec.secret_positional_guard
+            && !tok.starts_with("--")
+            && spec.pos.max.is_some_and(|max| pos_count >= max)
+        {
+            let msg = secret_input::not_a_word(guard_label);
+            return Err(emit_fos_usage_error(
+                &msg,
+                None,
+                want_json_for_err,
+                stdout,
+                stderr,
+            ));
+        }
+        let is_numeric_pos = pos_count < 8
+            && (spec.numeric_pos_mask & (1u8 << pos_count)) != 0
+            && looks_like_negative_number(tok);
+        if tok.starts_with('-') && !is_numeric_pos {
+            return Err(emit_fos_usage_error(
+                &format!("{cmd_name}: unknown option `{tok}`"),
+                Some(spec.usage),
+                want_json_for_err,
+                stdout,
+                stderr,
+            ));
+        }
+        if let Some(max) = spec.pos.max
+            && pos_count >= max
+        {
+            return Err(emit_fos_usage_error(
+                &format!("{cmd_name}: unexpected argument `{tok}`"),
+                Some(spec.usage),
+                want_json_for_err,
+                stdout,
+                stderr,
+            ));
+        }
+        pos_count += 1;
+        positionals.push(tail[i].clone());
+        if spec.pass_through_after_dashdash && pos_count == 2 {
+            passthrough_tail = Some((false, tail[i + 1..].to_vec()));
+            break;
+        }
+        i += 1;
+    }
+    if pos_count < spec.pos.min {
+        return Err(emit_fos_usage_error(
+            spec.usage,
+            None,
+            want_json_for_err,
+            stdout,
+            stderr,
+        ));
+    }
+    if spec.sub == "zone"
+        && spec.action == Some("create")
+        && deadline.is_some()
+        && !opt_tokens.iter().any(|t| t == "--image")
+    {
+        return Err(emit_fos_usage_error(
+            "fos zone create: option `--deadline` requires `--image` (no plane request is made for the local fixture)",
+            Some(spec.usage),
+            want_json_for_err,
+            stdout,
+            stderr,
+        ));
+    }
+    if spec.pass_through_after_dashdash {
+        if let Some((saw_dd, after)) = passthrough_tail {
+            if let Some((zone_name, extra_pos)) = positionals.split_first() {
+                remaining.push(zone_name.clone());
+                remaining.extend(opt_tokens);
+                if saw_dd {
+                    remaining.push("--".to_string());
+                }
+                remaining.extend(extra_pos.iter().cloned());
+                remaining.extend(after);
+            } else if let Some((zone_name, rest_after)) = after.split_first() {
+                remaining.push(zone_name.clone());
+                remaining.extend(opt_tokens);
+                if saw_dd {
+                    remaining.push("--".to_string());
+                }
+                remaining.extend(rest_after.iter().cloned());
+            } else {
+                remaining.extend(opt_tokens);
+            }
+        } else {
+            remaining.extend(positionals);
+            remaining.extend(opt_tokens);
+        }
+    } else {
+        remaining.extend(positionals);
+        remaining.extend(opt_tokens);
+    }
+    Ok(ValidatedFos {
+        args: remaining,
+        want_json: seen_json,
+        approval,
+        deadline,
+        dry_run: seen_dry_run.then_some(spec.dry_run),
+    })
 }
 
 fn emit_invalid_plane_arg(usage: &str, want_json: bool, stdout: &mut String, stderr: &mut String) {
@@ -9289,6 +12061,284 @@ fn emit_invalid_plane_arg(usage: &str, want_json: bool, stdout: &mut String, std
         stderr.push_str(usage);
         stderr.push('\n');
     }
+}
+
+fn req_str<'a>(obj: &'a JsonVal, key: &str) -> Result<&'a str, String> {
+    obj.get(key)
+        .and_then(JsonVal::as_str)
+        .ok_or_else(|| key.to_string())
+}
+
+fn req_i64(obj: &JsonVal, key: &str) -> Result<i64, String> {
+    obj.get(key)
+        .and_then(JsonVal::as_i64)
+        .ok_or_else(|| key.to_string())
+}
+
+fn req_nonneg(obj: &JsonVal, key: &str) -> Result<u64, String> {
+    obj.get(key)
+        .and_then(JsonVal::as_u64)
+        .ok_or_else(|| key.to_string())
+}
+
+enum EpistemicText {
+    Known(String),
+    Unknown(String),
+}
+
+fn parse_epistemic_text(
+    val: Option<&JsonVal>,
+    field: &str,
+    allow_unknown: bool,
+) -> Result<EpistemicText, String> {
+    let Some(obj @ JsonVal::Obj(_)) = val else {
+        return Err(field.to_string());
+    };
+    let state = obj
+        .get("state")
+        .and_then(JsonVal::as_str)
+        .ok_or_else(|| format!("{field}.state"))?;
+    match state {
+        "Known" => {
+            let Some(inner @ JsonVal::Obj(_)) = obj.get("value") else {
+                return Err(format!("{field}.value"));
+            };
+            let text = inner
+                .get("untrusted")
+                .and_then(JsonVal::as_str)
+                .ok_or_else(|| format!("{field}.value.untrusted"))?;
+            let _origin = opt_str(inner, "origin").map_err(|_| format!("{field}.value.origin"))?;
+            let _label = opt_str(inner, "label").map_err(|_| format!("{field}.value.label"))?;
+            Ok(EpistemicText::Known(text.to_string()))
+        }
+        "Unknown" if allow_unknown => {
+            let reason = obj
+                .get("reason")
+                .and_then(JsonVal::as_str)
+                .filter(|r| !r.is_empty())
+                .ok_or_else(|| format!("{field}.reason"))?;
+            Ok(EpistemicText::Unknown(reason.to_string()))
+        }
+        _ => Err(format!("{field}.state")),
+    }
+}
+
+fn new_mail_idem_key() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "mail-{}-{:x}-{n}",
+        std::process::id(),
+        (nanos & 0xffff_ffff) as u32
+    )
+}
+
+fn visible_unchanged(text: &str) -> bool {
+    visible(text) == text
+}
+
+fn build_mail_retry_note(
+    head: &str,
+    positionals: &[&str],
+    extra_opts: &[(&str, &str)],
+    body: Option<(&str, bool)>,
+    idem: &str,
+    actor: Option<&str>,
+) -> String {
+    if !visible_unchanged(idem) {
+        // Another spelling is another key, and the letter would go out a second time.
+        return "Repeat exactly the call that you made, with its own key. The key has characters \
+                that cannot be shown here."
+            .to_string();
+    }
+    let meta_clean = positionals.iter().all(|p| visible_unchanged(p))
+        && extra_opts.iter().all(|(_, v)| visible_unchanged(v))
+        && actor.is_none_or(visible_unchanged);
+    if !meta_clean {
+        return format!("Repeat the same call with --idem {}", shell_quote_arg(idem));
+    }
+    let mut opts: Vec<(&str, &str)> = extra_opts.to_vec();
+    let mut need_stdin = false;
+    if let Some((body_text, from_stdin)) = body {
+        if !from_stdin && visible_unchanged(body_text) {
+            opts.push(("--body", body_text));
+        } else {
+            need_stdin = true;
+        }
+    }
+    opts.push(("--idem", idem));
+    let cmd = format_mail_retry_cmd(head, positionals, &opts, actor);
+    if need_stdin {
+        format!("Feed the same body on standard input. Repeat with the same key: {cmd}")
+    } else {
+        format!("Repeat with the same key: {cmd}")
+    }
+}
+
+fn format_mail_retry_cmd(
+    head: &str,
+    positionals: &[&str],
+    opts: &[(&str, &str)],
+    actor: Option<&str>,
+) -> String {
+    let needs_dd = positionals.iter().any(|p| p.starts_with('-'));
+    let mut out = String::from(head);
+    if !needs_dd {
+        for p in positionals {
+            out.push(' ');
+            out.push_str(&shell_quote_arg(p));
+        }
+    }
+    for (flag, val) in opts {
+        out.push(' ');
+        out.push_str(flag);
+        out.push(' ');
+        out.push_str(&shell_quote_arg(val));
+    }
+    if let Some(a) = actor {
+        out.push_str(" --actor ");
+        out.push_str(&shell_quote_arg(a));
+    }
+    if needs_dd {
+        out.push_str(" --");
+        for p in positionals {
+            out.push(' ');
+            out.push_str(&shell_quote_arg(p));
+        }
+    }
+    out
+}
+
+fn attach_json_next_command(raw_envelope: &str, next_cmd: &str) -> String {
+    if let Ok(JsonVal::Obj(mut fields)) = parse_json(raw_envelope) {
+        if let Some((_, cmds)) = fields.iter_mut().find(|(k, _)| k == "commands") {
+            if let JsonVal::Arr(arr) = cmds {
+                arr.push(JsonVal::s(next_cmd));
+            } else {
+                *cmds = JsonVal::Arr(vec![JsonVal::s(next_cmd)]);
+            }
+        } else {
+            fields.push((
+                "commands".to_string(),
+                JsonVal::Arr(vec![JsonVal::s(next_cmd)]),
+            ));
+        }
+        JsonVal::Obj(fields).to_json_string()
+    } else {
+        raw_envelope.to_string()
+    }
+}
+
+fn req_bool(obj: &JsonVal, key: &str) -> Result<bool, String> {
+    obj.get(key)
+        .and_then(JsonVal::as_bool)
+        .ok_or_else(|| key.to_string())
+}
+
+fn req_arr<'a>(obj: &'a JsonVal, key: &str) -> Result<&'a [JsonVal], String> {
+    obj.get(key)
+        .and_then(JsonVal::as_array)
+        .ok_or_else(|| key.to_string())
+}
+
+fn opt_i64(obj: &JsonVal, key: &str) -> Result<Option<i64>, String> {
+    match obj.get(key) {
+        None | Some(JsonVal::Null) => Ok(None),
+        Some(v) => v.as_i64().map(Some).ok_or_else(|| key.to_string()),
+    }
+}
+
+fn opt_str<'a>(obj: &'a JsonVal, key: &str) -> Result<Option<&'a str>, String> {
+    match obj.get(key) {
+        None | Some(JsonVal::Null) => Ok(None),
+        Some(v) => v.as_str().map(Some).ok_or_else(|| key.to_string()),
+    }
+}
+
+fn opt_bool(obj: &JsonVal, key: &str) -> Result<Option<bool>, String> {
+    match obj.get(key) {
+        None | Some(JsonVal::Null) => Ok(None),
+        Some(v) => v.as_bool().map(Some).ok_or_else(|| key.to_string()),
+    }
+}
+
+fn validate_approval_list_entry(e: &JsonVal) -> Result<bool, String> {
+    let _oid = req_str(e, "operation_id")?;
+    let _prop = req_str(e, "proposer_id")?;
+    let _adm = req_i64(e, "admitted_count")?;
+    let ready_exec = req_bool(e, "ready_for_execution")?;
+    let _target = e
+        .get("target")
+        .or_else(|| e.get("effect_identity"))
+        .and_then(JsonVal::as_str)
+        .ok_or_else(|| "effect_identity".to_string())?;
+    match e.get("method").or_else(|| e.get("effect_method")) {
+        Some(JsonVal::Str(_) | JsonVal::Null) => {}
+        _ => return Err("effect_method".to_string()),
+    }
+    Ok(ready_exec)
+}
+
+fn situation_err_reason(err: &PlaneError) -> String {
+    match err {
+        PlaneError::Remote { code, message, .. } => {
+            format!("{}: {}", visible(code), visible(message))
+        }
+        PlaneError::Transport(detail) => format!("TRANSPORT_INTERRUPTED: {}", visible(detail)),
+        other => visible(&other.to_string()),
+    }
+}
+
+fn emit_situation_integrity_err(
+    err: PlaneError,
+    want_json: bool,
+    stdout: &mut String,
+    stderr: &mut String,
+) -> i32 {
+    let (code, class, msg) = match &err {
+        PlaneError::MismatchedRequestId { .. } => {
+            ("MISMATCHED_REQUEST_ID", "unavailable", err.to_string())
+        }
+        PlaneError::MalformedReply(_) => ("MALFORMED_REPLY", "unavailable", err.to_string()),
+        PlaneError::RequestTooLarge { .. } => ("REQUEST_TOO_LARGE", "usage", err.to_string()),
+        PlaneError::SocketPathTooLong(_) => ("SOCKET_PATH_TOO_LONG", "usage", err.to_string()),
+        other => ("PLANE_UNAVAILABLE", "unavailable", other.to_string()),
+    };
+    let safe_msg = visible(&msg);
+    if want_json {
+        stdout.push_str(&refusal(code, class, &safe_msg, "none", false, None));
+        stdout.push('\n');
+    } else {
+        stderr.push_str(&format!("{code}: {safe_msg}\n"));
+    }
+    exit_for_class(class)
+}
+
+fn emit_malformed_reply(
+    cmd: &str,
+    detail: &str,
+    want_json: bool,
+    stdout: &mut String,
+    stderr: &mut String,
+) -> i32 {
+    let msg = format!("{cmd}: plane reply {detail}");
+    if want_json {
+        stdout.push_str(&refusal(
+            "MALFORMED_REPLY",
+            "integrity",
+            &msg,
+            "unknown",
+            false,
+            None,
+        ));
+        stdout.push('\n');
+    } else {
+        stderr.push_str(&format!("MALFORMED_REPLY: {msg}\n"));
+    }
+    INTEGRITY
 }
 
 fn valid_principal_tag(s: &str) -> bool {
@@ -9328,7 +12378,7 @@ fn edit_status_request(args: &[String]) -> Option<(&str, &str, bool)> {
         match flag {
             "--idem" if idem.is_none() => {
                 let k = tokens.next()?;
-                if k.is_empty() || k.starts_with("--") {
+                if k.is_empty() {
                     return None;
                 }
                 idem = Some(k);
@@ -9370,7 +12420,7 @@ fn edit_request(args: &[String]) -> Option<EditRequest<'_>> {
             }
             "--idem" if idem.is_none() => {
                 let k = tokens.next()?;
-                if k.is_empty() || k.starts_with("--") {
+                if k.is_empty() {
                     return None;
                 }
                 idem = Some(k);
@@ -9504,29 +12554,105 @@ fn builtin_printf(args: &[String], stdout: &mut String, stderr: &mut String) -> 
     0
 }
 
-fn builtin_tr(args: &[String], stdin: &str, stdout: &mut String) -> i32 {
-    if args.len() >= 2 && args[0] == "a-z" && args[1] == "A-Z" {
-        stdout.push_str(&stdin.to_ascii_uppercase());
-        return 0;
+fn expand_tr_chars(spec: &str) -> Result<Vec<char>, String> {
+    const MAX_TR_SET: usize = 4_096;
+    let chars: Vec<char> = spec.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if i + 2 < chars.len() && chars[i + 1] == '-' {
+            if chars[i] > chars[i + 2] {
+                return Err(format!(
+                    "tr: range endpoints `{}-{}` are in reverse order",
+                    chars[i],
+                    chars[i + 2]
+                ));
+            }
+            for c in chars[i]..=chars[i + 2] {
+                if out.len() >= MAX_TR_SET {
+                    return Err(format!("tr: character set exceeds {MAX_TR_SET} chars"));
+                }
+                out.push(c);
+            }
+            i += 3;
+        } else {
+            if out.len() >= MAX_TR_SET {
+                return Err(format!("tr: character set exceeds {MAX_TR_SET} chars"));
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
     }
-    if args.len() >= 2 && args[0] == "A-Z" && args[1] == "a-z" {
-        stdout.push_str(&stdin.to_ascii_lowercase());
-        return 0;
+    Ok(out)
+}
+
+fn builtin_tr(args: &[String], stdin: &str, stdout: &mut String, stderr: &mut String) -> i32 {
+    let mut delete = false;
+    let mut end_of_opts = false;
+    let mut sets: Vec<&str> = Vec::new();
+    for a in args {
+        if !end_of_opts && a == "--" {
+            end_of_opts = true;
+            continue;
+        }
+        if !end_of_opts && a == "-d" {
+            delete = true;
+        } else if !end_of_opts && a.starts_with('-') && a.len() > 1 {
+            stderr.push_str(&format!("tr: unknown option `{a}`\n"));
+            return 2;
+        } else {
+            sets.push(a.as_str());
+        }
     }
-    if args.len() >= 2 {
-        let from: Vec<char> = args[0].chars().collect();
-        let to: Vec<char> = args[1].chars().collect();
+    if delete {
+        if sets.len() != 1 {
+            stderr.push_str("tr: -d requires exactly one SET1 operand\n");
+            return 2;
+        }
+        let del = match expand_tr_chars(sets[0]) {
+            Ok(v) => v,
+            Err(e) => {
+                stderr.push_str(&format!("{e}\n"));
+                return 2;
+            }
+        };
         for ch in stdin.chars() {
-            if let Some(pos) = from.iter().position(|&c| c == ch) {
-                let rep = to.get(pos).or_else(|| to.last()).copied().unwrap_or(ch);
-                stdout.push(rep);
-            } else {
+            if !del.contains(&ch) {
                 stdout.push(ch);
             }
         }
         return 0;
     }
-    stdout.push_str(stdin);
+    if sets.len() != 2 {
+        stderr.push_str("tr: requires SET1 SET2 or -d SET1\n");
+        return 2;
+    }
+    let from = match expand_tr_chars(sets[0]) {
+        Ok(v) => v,
+        Err(e) => {
+            stderr.push_str(&format!("{e}\n"));
+            return 2;
+        }
+    };
+    let to = match expand_tr_chars(sets[1]) {
+        Ok(v) => v,
+        Err(e) => {
+            stderr.push_str(&format!("{e}\n"));
+            return 2;
+        }
+    };
+    if to.is_empty() {
+        stderr.push_str("tr: SET2 cannot be empty\n");
+        return 2;
+    }
+    for ch in stdin.chars() {
+        if let Some(pos) = from.iter().rposition(|&c| c == ch) {
+            let rep = to.get(pos).or_else(|| to.last()).copied().unwrap_or(ch);
+            stdout.push(rep);
+        } else {
+            stdout.push(ch);
+        }
+    }
     0
 }
 
@@ -10230,10 +13356,16 @@ impl ShellState {
             stderr.push_str(&format!("find: {root_arg}: No such file or directory\n"));
             return 1;
         }
+        let mut status = 0;
         let mut stack = vec![(start_host, root_arg.clone())];
         while let Some((hp, disp)) = stack.pop() {
-            let Ok(meta) = fs::symlink_metadata(&hp) else {
-                continue;
+            let meta = match fs::symlink_metadata(&hp) {
+                Ok(m) => m,
+                Err(e) => {
+                    stderr.push_str(&format!("find: {disp}: {e}\n"));
+                    status = 1;
+                    continue;
+                }
             };
             let ft = meta.file_type();
             let kind_ch = if ft.is_symlink() {
@@ -10247,25 +13379,42 @@ impl ShellState {
                 stdout.push_str(&disp);
                 stdout.push('\n');
             }
-            if ft.is_dir()
-                && let Ok(rd) = fs::read_dir(&hp)
-            {
-                let mut children: Vec<(String, PathBuf)> = rd
-                    .filter_map(Result::ok)
-                    .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
-                    .collect();
-                children.sort_by(|a, b| b.0.cmp(&a.0));
-                for (name, path) in children {
-                    let next_disp = if disp == "/" {
-                        format!("/{name}")
-                    } else {
-                        format!("{disp}/{name}")
-                    };
-                    stack.push((path, next_disp));
+            if ft.is_dir() {
+                match fs::read_dir(&hp) {
+                    Ok(rd) => {
+                        let mut children: Vec<(String, PathBuf)> = Vec::new();
+                        for entry_res in rd {
+                            match entry_res {
+                                Ok(e) => {
+                                    children.push((
+                                        e.file_name().to_string_lossy().to_string(),
+                                        e.path(),
+                                    ));
+                                }
+                                Err(e) => {
+                                    stderr.push_str(&format!("find: {disp}: {e}\n"));
+                                    status = 1;
+                                }
+                            }
+                        }
+                        children.sort_by(|a, b| b.0.cmp(&a.0));
+                        for (name, path) in children {
+                            let next_disp = if disp == "/" {
+                                format!("/{name}")
+                            } else {
+                                format!("{disp}/{name}")
+                            };
+                            stack.push((path, next_disp));
+                        }
+                    }
+                    Err(e) => {
+                        stderr.push_str(&format!("find: {disp}: {e}\n"));
+                        status = 1;
+                    }
                 }
             }
         }
-        0
+        status
     }
 }
 
@@ -10406,11 +13555,8 @@ mod zone_confinement_tests {
             root_path: "/zones/dev".into(),
             rights: "rw".into(),
             state: "open".into(),
-            region_id: 1,
-            generation: 1,
             exec_count: 0,
             last_exec_mode: "none".into(),
-            active_token: None,
             host_root: Some(files.display().to_string()),
             image_digest: digest.map(str::to_string),
         }
@@ -10956,11 +14102,8 @@ mod zone_confinement_tests {
                 root_path: "/zones/z".to_string(),
                 rights: "rw".to_string(),
                 state: "open".to_string(),
-                region_id: 100,
-                generation: 1,
                 exec_count: 0,
                 last_exec_mode: "none".to_string(),
-                active_token: None,
                 host_root: None,
                 image_digest: None,
             },
@@ -11108,11 +14251,8 @@ mod zone_confinement_tests {
             root_path: "/zones/dev".into(),
             rights: "rw".into(),
             state: "open".into(),
-            region_id: 1,
-            generation: 1,
             exec_count: 0,
             last_exec_mode: "none".into(),
-            active_token: None,
             host_root: Some(zone_dir.display().to_string()),
             image_digest: None,
         };
@@ -11125,6 +14265,35 @@ mod zone_confinement_tests {
         //  (c) UTF-8-safe prefix helper never panics on multi-byte inputs.
         assert_eq!(prefix_utf8("éééééééééé", 16), "éééééééé");
         assert_eq!(prefix_utf8("aééééééééé", 16), "aééééééé");
+
+        //  (d) `emit_situation_integrity_err` maps `RequestTooLarge` to `usage` (exit 2)
+        //      and never echoes peer `observed` request_id text.
+        let (mut out_big, mut err_big) = (String::new(), String::new());
+        let rc_big = emit_situation_integrity_err(
+            PlaneError::RequestTooLarge {
+                encoded_bytes: 70_000,
+                limit: MAX_FRAME_BYTES,
+            },
+            true,
+            &mut out_big,
+            &mut err_big,
+        );
+        assert_eq!(rc_big, 2);
+        assert!(out_big.contains("\"code\":\"REQUEST_TOO_LARGE\""));
+        assert!(out_big.contains("\"class\":\"usage\""));
+        let (mut out_mm, mut err_mm) = (String::new(), String::new());
+        let rc_mm = emit_situation_integrity_err(
+            PlaneError::MismatchedRequestId {
+                expected: "req-1".into(),
+                observed: "BAD\x1b[2JPEER".into(),
+            },
+            false,
+            &mut out_mm,
+            &mut err_mm,
+        );
+        assert_eq!(rc_mm, UNAVAILABLE);
+        assert!(err_mm.contains("MISMATCHED_REQUEST_ID"));
+        assert!(!err_mm.contains("PEER") && !err_mm.contains('\x1b'));
 
         fs::remove_dir_all(&base).unwrap();
     }

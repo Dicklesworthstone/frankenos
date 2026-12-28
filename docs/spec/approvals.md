@@ -144,7 +144,10 @@ ready again. It is written only if the effect was refused and the log shows that
 
 `fos approval challenge` and `fos approval vote` map onto `ApprovalBroker`. `fos approval vote
 <operation> --reviewer <name>` shows the request on the terminal of whoever runs it and asks. It
-writes control and direction characters of foreign texts as escapes. A challenge takes
+writes control and direction characters of foreign texts as escapes. If the reply to a vote is lost,
+it names `fos approval status <operation>`, whose `admitted_count` counts the approvals. A denial
+shows nowhere; a second answer to the same request is refused (`STALE_PRESENCE_REPLAY`), so the
+reviewer can safely answer again (`fos-ykkdu`). A challenge takes
 `effect_method` and `effect_args`, the arguments of that method as the text of a JSON object.
 `approval.status` states the effect, so a reviewer need not trust the words of the proposer. It
 gives the nonce on `oper.sock` only. `approval.list` returns active (unspent, unexpired, and not

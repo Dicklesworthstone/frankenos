@@ -16,14 +16,9 @@ use std::fs;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let n = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
-    let pid = std::process::id();
-    let dir = PathBuf::from(format!("/tmp/fos-h3-{pid}-{n}-{tag}"));
+    let dir = hosted_plane::witness::short_test_dir(tag);
     let _ = fs::create_dir_all(&dir);
     dir
 }

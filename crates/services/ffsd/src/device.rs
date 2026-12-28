@@ -41,12 +41,24 @@ pub enum FfsdError {
     /// A decided change may or may not survive a restart. The volume serves nothing until it is
     /// opened again.
     Stopped(String),
+    /// A Unix-domain socket path exceeds the operating system's `sockaddr_un.sun_path` limit.
+    SocketPathTooLong {
+        path: String,
+        len: usize,
+        limit: usize,
+    },
     Io(String),
 }
 
 impl std::fmt::Display for FfsdError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::SocketPathTooLong { path, len, limit } => write!(
+                f,
+                "Unix socket path `{path}` is {len} bytes, exceeding this system's {limit}-byte limit (sockaddr_un.sun_path); choose a shorter --sock path"
+            ),
+            other => write!(f, "{other:?}"),
+        }
     }
 }
 

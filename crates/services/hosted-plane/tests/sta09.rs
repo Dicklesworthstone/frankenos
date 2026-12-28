@@ -9,7 +9,7 @@ use std::process::Command;
 
 #[test]
 fn fos_f2qz_fos_pe87_scoped_graph_reference_parity_and_hidden_non_interference() {
-    let dir = env::temp_dir().join(format!("fos-sta09-unit-{}", std::process::id()));
+    let dir = hosted_plane::witness::short_test_dir("sta09");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp profile");
     let report = run_sta09_integrated(&dir, "unit-sta09", 1).expect("sta09 integrated");

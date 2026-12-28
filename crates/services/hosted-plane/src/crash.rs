@@ -2630,17 +2630,9 @@ mod unsettled_sync_tests {
     use super::*;
     use crate::witness::DiskStep;
     use crate::witness::settle_tests::fail;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn scratch_jail(tag: &str) -> (PathBuf, ProfileJail) {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "fos-crash-unsettled-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = crate::witness::short_test_dir(tag);
         if dir.exists() {
             fs::remove_dir_all(&dir).unwrap();
         }

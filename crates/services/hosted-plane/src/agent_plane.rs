@@ -757,7 +757,7 @@ pub fn run_agt08_agt09_integrated(
 #[cfg(test)]
 mod stranger_tests {
     use super::*;
-    use std::{env, fs};
+    use std::fs;
 
     /// Stranger audit Part 4 (Finding 11): `BudgetLedger::add_grant` (exposed via
     /// `exposure.grant`) accepts wide `u64` totals above `i64::MAX`, so
@@ -765,7 +765,7 @@ mod stranger_tests {
     /// losslessly instead of failing closed permanently.
     #[test]
     fn stranger_p4_wide_u64_budget_must_not_break_capsule_assembly() {
-        let dir = env::temp_dir().join(format!("fos-stranger-cap-wide-{}", std::process::id()));
+        let dir = crate::witness::short_test_dir("cap-wide");
         drop(fs::remove_dir_all(&dir));
         fs::create_dir_all(&dir).unwrap();
         let jail = ProfileJail::open(&dir).unwrap();

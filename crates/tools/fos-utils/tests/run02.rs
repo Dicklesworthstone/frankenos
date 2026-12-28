@@ -1269,3 +1269,228 @@ fn fos_lhhz_python_e2e_harness_passes() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn run02_ykkdu_point7_refuses_unused_dry_run_and_limit() {
+    let root = env::temp_dir().join(format!("fos-run02-ykkdu-pt7-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("mkdir root");
+    let f1 = root.join("alpha.txt");
+    let f2 = root.join("beta.txt");
+    fs::write(&f1, "line1\nline2\n").expect("write f1");
+    fs::write(&f2, "other\n").expect("write f2");
+    let f1_s = f1.display().to_string();
+    let root_s = root.display().to_string();
+
+    let mutators = ["cp", "mv", "rm", "mkdir", "ln"];
+
+    // 1. Every non-mutating utility (16 of 21) refuses `--dry-run` in both plain and `--json` mode.
+    let mut refused_dry_run = 0usize;
+    for &util in ALL_UTILITIES {
+        if mutators.contains(&util) {
+            continue;
+        }
+        refused_dry_run += 1;
+        let plain = run_utility(util, &["--dry-run".into()], Some("hello\n"));
+        assert_eq!(
+            plain.exit_code, 2,
+            "{util} --dry-run must exit 2, got out={:?} err={:?}",
+            plain.stdout, plain.stderr
+        );
+        assert!(
+            plain.stdout.is_empty(),
+            "{util} --dry-run plain stdout must be empty, got {:?}",
+            plain.stdout
+        );
+        assert!(
+            plain.stderr.contains("--dry-run") && plain.stderr.contains(util),
+            "{util} --dry-run stderr must name flag and utility: {:?}",
+            plain.stderr
+        );
+
+        let j = run_utility(
+            util,
+            &["--json".into(), "--dry-run".into()],
+            Some("hello\n"),
+        );
+        assert_eq!(
+            j.exit_code, 2,
+            "{util} --json --dry-run must exit 2, got out={:?} err={:?}",
+            j.stdout, j.stderr
+        );
+        assert!(
+            j.stdout.contains("\"ok\":false") && j.stdout.contains("\"USAGE_ERROR\""),
+            "{util} --json --dry-run must emit USAGE_ERROR envelope: {:?}",
+            j.stdout
+        );
+        assert!(
+            j.stderr.contains("--dry-run"),
+            "{util} --json --dry-run stderr must name --dry-run: {:?}",
+            j.stderr
+        );
+    }
+    assert_eq!(refused_dry_run, 16);
+
+    // Control: option values and `--`-escaped literals named `--dry-run` are NOT rejected.
+    let literal_file = root.join("--dry-run");
+    fs::write(&literal_file, "literal\n").expect("write --dry-run file");
+    let find_lit = run_utility(
+        "find",
+        &[root_s.clone(), "-name".into(), "--dry-run".into()],
+        None,
+    );
+    assert_eq!(find_lit.exit_code, 0, "find -name --dry-run must pass: {:?}", find_lit.stderr);
+    assert!(find_lit.stdout.contains("--dry-run"));
+    let grep_lit = run_utility(
+        "grep",
+        &["--json".into(), "--".into(), "--dry-run".into()],
+        Some("keep --dry-run line\n"),
+    );
+    assert_eq!(grep_lit.exit_code, 0, "grep -- --dry-run must pass: {:?}", grep_lit.stderr);
+
+    // 2. `tr` and `ssh` never use `--limit` and refuse it in both plain and `--json` mode.
+    for (util, base_args) in [
+        ("tr", vec!["a".to_string(), "b".to_string()]),
+        (
+            "ssh",
+            vec![
+                "--server".to_string(),
+                "fos-sshd".to_string(),
+                "--principal".to_string(),
+                "alice".to_string(),
+            ],
+        ),
+    ] {
+        let mut plain_args = vec!["--limit".to_string(), "1".to_string()];
+        plain_args.extend(base_args.iter().cloned());
+        let plain = run_utility(util, &plain_args, Some("aaa\n"));
+        assert_eq!(
+            plain.exit_code, 2,
+            "{util} --limit 1 must exit 2, got rc={} out={:?} err={:?}",
+            plain.exit_code, plain.stdout, plain.stderr
+        );
+        assert!(plain.stdout.is_empty());
+        assert!(
+            plain.stderr.contains("--limit") && plain.stderr.contains(util),
+            "{util} --limit 1 stderr: {:?}",
+            plain.stderr
+        );
+
+        let mut json_args = vec!["--json".to_string(), "--limit".to_string(), "1".to_string()];
+        json_args.extend(base_args);
+        let j = run_utility(util, &json_args, Some("aaa\n"));
+        assert_eq!(
+            j.exit_code, 2,
+            "{util} --json --limit 1 must exit 2, got rc={} out={:?} err={:?}",
+            j.exit_code, j.stdout, j.stderr
+        );
+        assert!(
+            j.stdout.contains("\"ok\":false") && j.stdout.contains("\"USAGE_ERROR\""),
+            "{util} --json --limit 1 stdout: {:?}",
+            j.stdout
+        );
+    }
+
+    // 3. Mutating utilities ignore `--limit` in plain mode (no output rows), so plain `--limit`
+    //    must fail closed with exit 2 and ZERO disk mutation, while `--json --limit 1` works.
+    let cp_dst = root.join("cp_dst.txt");
+    let cp_plain = run_utility(
+        "cp",
+        &[
+            "--limit".into(),
+            "1".into(),
+            f1_s.clone(),
+            cp_dst.display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(cp_plain.exit_code, 2, "plain cp --limit must exit 2");
+    assert!(cp_plain.stderr.contains("--limit"));
+    assert!(!cp_dst.exists(), "plain cp --limit must not copy file");
+
+    let mv_dst = root.join("mv_dst.txt");
+    let mv_plain = run_utility(
+        "mv",
+        &[
+            "--limit".into(),
+            "1".into(),
+            f2.display().to_string(),
+            mv_dst.display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(mv_plain.exit_code, 2, "plain mv --limit must exit 2");
+    assert!(f2.exists() && !mv_dst.exists(), "plain mv --limit must not move file");
+
+    let rm_plain = run_utility(
+        "rm",
+        &["--limit".into(), "1".into(), "--branch".into(), f2.display().to_string()],
+        None,
+    );
+    assert_eq!(rm_plain.exit_code, 2, "plain rm --limit must exit 2");
+    assert!(f2.exists(), "plain rm --limit must not unlink file");
+
+    let mk_dir = root.join("new_dir");
+    let mk_plain = run_utility(
+        "mkdir",
+        &["--limit".into(), "1".into(), mk_dir.display().to_string()],
+        None,
+    );
+    assert_eq!(mk_plain.exit_code, 2, "plain mkdir --limit must exit 2");
+    assert!(!mk_dir.exists(), "plain mkdir --limit must not create dir");
+
+    let ln_dst = root.join("new_link");
+    let ln_plain = run_utility(
+        "ln",
+        &[
+            "-s".into(),
+            "--limit".into(),
+            "1".into(),
+            f1_s.clone(),
+            ln_dst.display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(ln_plain.exit_code, 2, "plain ln --limit must exit 2");
+    assert!(!ln_dst.exists(), "plain ln --limit must not create symlink");
+
+    // Mutating utilities WITH `--json --limit 1` succeed and bound rows cleanly.
+    let mk_dir_a = root.join("json_dir_a");
+    let mk_dir_b = root.join("json_dir_b");
+    let mk_json = run_utility(
+        "mkdir",
+        &[
+            "--json".into(),
+            "--dry-run".into(),
+            "--limit".into(),
+            "1".into(),
+            mk_dir_a.display().to_string(),
+            mk_dir_b.display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(mk_json.exit_code, 0, "mkdir --json --dry-run --limit 1 failed: {:?}", mk_json.stderr);
+    assert!(
+        mk_json.stdout.contains("\"dry_run\":true") && mk_json.stdout.contains("\"truncated\":true"),
+        "mkdir --json --dry-run --limit 1 stdout: {:?}",
+        mk_json.stdout
+    );
+    assert!(!mk_dir_a.exists() && !mk_dir_b.exists());
+
+    // 4. Read-only utilities that honor `--limit` still accept `--limit 1` cleanly.
+    let ls_ok = run_utility("ls", &["--limit".into(), "1".into(), root_s.clone()], None);
+    assert_eq!(ls_ok.exit_code, 0, "ls --limit 1 failed: {:?}", ls_ok.stderr);
+    let cat_ok = run_utility("cat", &["--limit".into(), "1".into(), f1_s], None);
+    assert_eq!(cat_ok.exit_code, 0, "cat --limit 1 failed: {:?}", cat_ok.stderr);
+
+    // 5. Unknown utility with `--dry-run` still reports UNKNOWN_UTILITY (exit 2).
+    let bogus = run_utility("not-a-util", &["--json".into(), "--dry-run".into()], None);
+    assert_eq!(bogus.exit_code, 2);
+    assert!(
+        bogus.stdout.contains("\"UNKNOWN_UTILITY\""),
+        "unknown utility must report UNKNOWN_UTILITY, got {:?}",
+        bogus.stdout
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

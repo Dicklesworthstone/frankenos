@@ -2310,6 +2310,34 @@ mod tests {
 
         for seed in 1..=3 {
             let log = generated(seed, 160);
+            let mut swarm_principals = std::collections::BTreeSet::new();
+            let mut unlisted_principals = std::collections::BTreeSet::new();
+            let mut has_vote = false;
+            for rec in &log.records {
+                match rec.payload.get("method").and_then(JsonValue::as_str) {
+                    Some("workspace.swarm.run") => {
+                        swarm_principals.insert(rec.principal.clone());
+                    }
+                    Some("custom.unlisted") => {
+                        unlisted_principals.insert(rec.principal.clone());
+                    }
+                    Some("approval.vote") => has_vote = true,
+                    _ => {}
+                }
+            }
+            assert!(
+                swarm_principals.len() >= 2,
+                "seed {seed} must exercise workspace.swarm.run from several principals: {swarm_principals:?}"
+            );
+            assert!(
+                unlisted_principals.len() >= 2,
+                "seed {seed} must exercise unlisted methods from several principals: {unlisted_principals:?}"
+            );
+            assert!(
+                has_vote,
+                "seed {seed} must include operator-only approval.vote"
+            );
+
             let dir = write_log_profile(&format!("oracle-{seed}"), &log.records);
             let atlas = HostedAtlas::rebuild_from_records(&log.records).unwrap();
 
@@ -2351,8 +2379,13 @@ mod tests {
                             .collect()
                     };
 
-                    // Events must be densely numbered 1..=N without gaps.
+                    // Events must be densely numbered 1..=N without gaps and match oracle applied_seq.
                     let ev_rows = ask("SELECT seq FROM events ORDER BY seq");
+                    assert_eq!(
+                        ev_rows.len() as i64,
+                        want.get("applied_seq").and_then(JsonValue::as_i64).unwrap(),
+                        "applied_seq seed {seed} {principal} {sid:?}"
+                    );
                     for (idx, row) in ev_rows.iter().enumerate() {
                         assert_eq!(row[0], JsonValue::Int((idx + 1) as i64));
                     }
@@ -2457,9 +2490,11 @@ mod tests {
                         "roots seed {seed} {principal} {sid:?}"
                     );
 
-                    // Operations match oracle (apart from dense positions for intent_seq/commit_seq).
-                    let got_ops = ask("SELECT op_id, principal, method, state, executions \
-                         FROM operations WHERE valid_to_seq IS NULL ORDER BY op_id");
+                    // Operations match oracle, including dense positions for intent_seq/commit_seq.
+                    let got_ops = ask(
+                        "SELECT op_id, principal, method, state, intent_seq, commit_seq, executions \
+                         FROM operations WHERE valid_to_seq IS NULL ORDER BY op_id",
+                    );
                     let want_ops: Vec<Vec<JsonValue>> = want
                         .get("operations")
                         .and_then(JsonValue::as_array)
@@ -2471,6 +2506,8 @@ mod tests {
                                 o.get("principal").unwrap().clone(),
                                 o.get("method").unwrap().clone(),
                                 o.get("state").unwrap().clone(),
+                                o.get("intent_seq").unwrap().clone(),
+                                o.get("commit_seq").unwrap().clone(),
                                 o.get("execution_count").unwrap().clone(),
                             ]
                         })
@@ -2549,7 +2586,7 @@ mod tests {
                     "agent:ada",
                     &op,
                     WitnessKind::SessionEvent,
-                    JsonValue::obj(vec![("event", JsonValue::str_val("situation.read"))]),
+                    JsonValue::obj(vec![("event", JsonValue::str_val("log.cut"))]),
                 ),
                 _ => vis_log.add(
                     "agent:ada",
@@ -3513,5 +3550,310 @@ mod tests {
 
         drop(fs::remove_dir_all(&dir_a));
         drop(fs::remove_dir_all(&dir_b));
+    }
+
+    #[test]
+    fn scoped_query_hides_foreign_swarm_runs_and_unlisted_methods_with_and_without_session() {
+        use crate::hosted::tests::Log;
+        use hosted_plane::witness::WitnessKind;
+
+        let build = |with_restricted: bool| -> Vec<hosted_plane::witness::WitnessRecord> {
+            let mut log = Log::new();
+            for (who, op, sid) in [
+                ("agent:ann", "op-reg-ann", "s-ann-1"),
+                ("agent:bob", "op-reg-bob", "s-bob-1"),
+            ] {
+                log.add(
+                    who,
+                    op,
+                    WitnessKind::SessionRegister,
+                    JsonValue::obj(vec![
+                        ("session_id", JsonValue::str_val(sid)),
+                        ("alias", JsonValue::str_val(sid)),
+                        ("zone_id", JsonValue::str_val("zone:0")),
+                        ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
+                    ]),
+                );
+            }
+            if with_restricted {
+                // Ann's swarm run (`PrincipalOnly`): hidden from bob, visible to ann and operator.
+                log.add(
+                    "agent:ann",
+                    "op-ann-swarm",
+                    WitnessKind::OpIntent,
+                    JsonValue::obj(vec![
+                        ("method", JsonValue::str_val("workspace.swarm.run")),
+                        ("run_id", JsonValue::str_val("swarm-ann-1")),
+                    ]),
+                );
+                // Operator-only approval vote (`OperatorOnly`): hidden from both ann and bob.
+                log.add(
+                    "agent:ann",
+                    "op-vote-1",
+                    WitnessKind::OpCommit,
+                    JsonValue::obj(vec![
+                        ("method", JsonValue::str_val("approval.vote")),
+                        ("operation_id", JsonValue::str_val("ask-1")),
+                        ("reviewer_id", JsonValue::str_val("agent:ann")),
+                        ("approved", JsonValue::Bool(true)),
+                    ]),
+                );
+                // Unlisted methods fail closed to `OperatorOnly` for both principals.
+                for (who, op, secret) in [
+                    ("agent:ann", "op-unlisted-ann", "UNLISTED_ANN_SECRET"),
+                    ("agent:bob", "op-unlisted-bob", "UNLISTED_BOB_SECRET"),
+                ] {
+                    log.add(
+                        who,
+                        op,
+                        WitnessKind::OpIntent,
+                        JsonValue::obj(vec![("method", JsonValue::str_val("custom.unlisted_op"))]),
+                    );
+                    log.add(
+                        who,
+                        op,
+                        WitnessKind::OpCommit,
+                        JsonValue::obj(vec![
+                            ("method", JsonValue::str_val("custom.unlisted_op")),
+                            (
+                                "receipt",
+                                JsonValue::obj(vec![("secret", JsonValue::str_val(secret))]),
+                            ),
+                        ]),
+                    );
+                }
+                // Principal-only `SessionEvent`: hidden from bob, visible to ann and operator.
+                log.add(
+                    "agent:ann",
+                    "op-ann-vault",
+                    WitnessKind::SessionEvent,
+                    JsonValue::obj(vec![("event", JsonValue::str_val("crash.vault_opened"))]),
+                );
+            }
+            // Shared public records after/between restricted records.
+            log.add(
+                "agent:bob",
+                "op-pub-depot",
+                WitnessKind::DepotPublish,
+                JsonValue::obj(vec![
+                    ("domain", JsonValue::str_val("workspace")),
+                    ("root_name", JsonValue::str_val("shared")),
+                    ("digest", JsonValue::str_val("blake3:11")),
+                    ("generation", JsonValue::Int(1)),
+                ]),
+            );
+            if with_restricted {
+                log.add(
+                    "agent:ann",
+                    "op-ann-swarm",
+                    WitnessKind::OpCommit,
+                    JsonValue::obj(vec![
+                        ("method", JsonValue::str_val("workspace.swarm.run")),
+                        (
+                            "receipt",
+                            JsonValue::obj(vec![(
+                                "run_id",
+                                JsonValue::str_val("ANN_SWARM_SECRET_99"),
+                            )]),
+                        ),
+                    ]),
+                );
+            }
+            log.add(
+                "agent:bob",
+                "op-pub-lease",
+                WitnessKind::LeaseAcquire,
+                JsonValue::obj(vec![
+                    ("path", JsonValue::str_val("src/lib.rs")),
+                    ("lease_id", JsonValue::str_val("lease-1")),
+                    ("fence_token", JsonValue::Int(1)),
+                    ("reason", JsonValue::str_val("work")),
+                    ("expires_at_ms", JsonValue::Int(50_000)),
+                ]),
+            );
+            log.records
+        };
+
+        let rec_without = build(false);
+        let rec_with = build(true);
+        let dir_without = write_log_profile("swarm-without", &rec_without);
+        let dir_with = write_log_profile("swarm-with", &rec_with);
+
+        let run_on = |dir: &Path, extra: &[&str], sql: &str| -> (JsonValue, String) {
+            let mut args = vec!["--profile".to_owned(), dir.to_str().unwrap().to_owned()];
+            args.extend(extra.iter().map(|s| (*s).to_owned()));
+            args.push(sql.to_owned());
+            let rep = command(&args);
+            let wire = reply::to_wire(&rep);
+            (rep, wire)
+        };
+
+        // 1. Bob (both with `--session` and without `--session`): every answer on `rec_with`
+        //    must equal his answer on `rec_without` byte-for-byte.
+        let bob_queries = [
+            "SELECT op_id, principal, method, state, intent_seq, commit_seq, executions, receipt, valid_from_seq, valid_to_seq FROM operations ORDER BY op_id, valid_from_seq",
+            "SELECT seq, kind, principal, op_id, event, path, payload FROM events ORDER BY seq",
+            "SELECT COUNT(*) FROM operations",
+            "SELECT COUNT(*) FROM events",
+            "SELECT MAX(seq) FROM events",
+        ];
+        for bob_scope in [
+            &["--as", "agent:bob", "--session", "s-bob-1"][..],
+            &["--as", "agent:bob"][..],
+        ] {
+            for sql in bob_queries {
+                let (rep_a, wire_a) = run_on(&dir_without, bob_scope, sql);
+                let (_, wire_b) = run_on(&dir_with, bob_scope, sql);
+                assert_eq!(exit_code(&rep_a), 0, "{bob_scope:?} {sql}: {rep_a:?}");
+                assert_eq!(
+                    wire_a, wire_b,
+                    "bob saw hidden records for {bob_scope:?} sql={sql}\nwithout={wire_a}\nwith={wire_b}"
+                );
+                for forbidden in [
+                    "workspace.swarm.run",
+                    "ANN_SWARM_SECRET_99",
+                    "approval.vote",
+                    "custom.unlisted_op",
+                    "UNLISTED_ANN_SECRET",
+                    "UNLISTED_BOB_SECRET",
+                    "crash.vault_opened",
+                ] {
+                    assert!(
+                        !wire_b.contains(forbidden),
+                        "bob reply leaked `{forbidden}`: {wire_b}"
+                    );
+                }
+            }
+            // `--at` for bob uses bob's dense visible position (4 public records), never raw count.
+            let mut at_mid = bob_scope.to_vec();
+            at_mid.extend(["--at", "3"]);
+            let (_, wire_a_mid) = run_on(&dir_without, &at_mid, "SELECT MAX(seq) FROM events");
+            let (_, wire_b_mid) = run_on(&dir_with, &at_mid, "SELECT MAX(seq) FROM events");
+            assert_eq!(wire_a_mid, wire_b_mid);
+
+            let mut at_over = bob_scope.to_vec();
+            at_over.extend(["--at", "5"]);
+            let (rep_over, wire_over) = run_on(&dir_with, &at_over, "SELECT 1");
+            assert_eq!(exit_code(&rep_over), 3, "{wire_over}");
+            assert!(
+                wire_over.contains('4') && !wire_over.contains(&rec_with.len().to_string()),
+                "out-of-bounds --at must name bob's visible count (4), not raw count: {wire_over}"
+            );
+        }
+
+        // 2. Ann (both with `--session` and without `--session`): sees her own `workspace.swarm.run`
+        //    and `crash.vault_opened`, with dense positions (7 visible records: 2 sessions,
+        //    swarm intent, crash.vault_opened, depot, swarm commit, lease), and NEVER sees
+        //    `approval.vote` or `custom.unlisted_op` (even her own).
+        for ann_scope in [
+            &["--as", "agent:ann", "--session", "s-ann-1"][..],
+            &["--as", "agent:ann"][..],
+        ] {
+            let (ops_rep, ops_wire) = run_on(
+                &dir_with,
+                ann_scope,
+                "SELECT op_id, method, state, intent_seq, commit_seq, receipt FROM operations WHERE valid_to_seq IS NULL ORDER BY op_id",
+            );
+            assert_eq!(exit_code(&ops_rep), 0, "{ops_wire}");
+            assert_eq!(
+                ops_rep.get("data").and_then(|d| d.get("untrusted_rows")),
+                Some(&JsonValue::Array(vec![JsonValue::Array(vec![
+                    JsonValue::str_val("op-ann-swarm"),
+                    JsonValue::str_val("workspace.swarm.run"),
+                    JsonValue::str_val("Committed"),
+                    JsonValue::Int(3),
+                    JsonValue::Int(6),
+                    JsonValue::str_val("{\"run_id\":\"ANN_SWARM_SECRET_99\"}"),
+                ])])),
+                "ann must see her own swarm run with dense positions and no unlisted/vote ops: {ops_wire}"
+            );
+
+            let (ev_rep, ev_wire) = run_on(
+                &dir_with,
+                ann_scope,
+                "SELECT COUNT(*), MAX(seq) FROM events",
+            );
+            assert_eq!(exit_code(&ev_rep), 0, "{ev_wire}");
+            assert_eq!(
+                ev_rep.get("data").and_then(|d| d.get("untrusted_rows")),
+                Some(&JsonValue::Array(vec![JsonValue::Array(vec![
+                    JsonValue::Int(7),
+                    JsonValue::Int(7),
+                ])])),
+                "{ev_wire}"
+            );
+
+            let (_, all_ev_wire) = run_on(
+                &dir_with,
+                ann_scope,
+                "SELECT op_id, payload FROM events ORDER BY seq",
+            );
+            assert!(all_ev_wire.contains("ANN_SWARM_SECRET_99"));
+            assert!(all_ev_wire.contains("crash.vault_opened"));
+            for forbidden in [
+                "approval.vote",
+                "custom.unlisted_op",
+                "UNLISTED_ANN_SECRET",
+                "UNLISTED_BOB_SECRET",
+            ] {
+                assert!(
+                    !all_ev_wire.contains(forbidden),
+                    "ann reply leaked `{forbidden}`: {all_ev_wire}"
+                );
+            }
+
+            // `--at 3` cuts right after ann's swarm OpIntent (before commit at dense pos 6).
+            let mut ann_at = ann_scope.to_vec();
+            ann_at.extend(["--at", "3"]);
+            let (mid_rep, mid_wire) = run_on(
+                &dir_with,
+                &ann_at,
+                "SELECT op_id, state, intent_seq, commit_seq FROM operations WHERE valid_to_seq IS NULL",
+            );
+            assert_eq!(exit_code(&mid_rep), 0, "{mid_wire}");
+            assert_eq!(
+                mid_rep.get("data").and_then(|d| d.get("untrusted_rows")),
+                Some(&JsonValue::Array(vec![JsonValue::Array(vec![
+                    JsonValue::str_val("op-ann-swarm"),
+                    JsonValue::str_val("UnresolvedAfterDurableIntent"),
+                    JsonValue::Int(3),
+                    JsonValue::Null,
+                ])])),
+                "{mid_wire}"
+            );
+        }
+
+        // 3. Operator (unscoped): sees ann's swarm run, approval.vote, and both unlisted ops.
+        let (op_rep, op_wire) = run_on(
+            &dir_with,
+            &[],
+            "SELECT op_id, method FROM operations WHERE valid_to_seq IS NULL ORDER BY op_id",
+        );
+        assert_eq!(exit_code(&op_rep), 0, "{op_wire}");
+        assert_eq!(
+            op_rep.get("data").and_then(|d| d.get("untrusted_rows")),
+            Some(&JsonValue::Array(vec![
+                JsonValue::Array(vec![
+                    JsonValue::str_val("op-ann-swarm"),
+                    JsonValue::str_val("workspace.swarm.run"),
+                ]),
+                JsonValue::Array(vec![
+                    JsonValue::str_val("op-unlisted-ann"),
+                    JsonValue::str_val("custom.unlisted_op"),
+                ]),
+                JsonValue::Array(vec![
+                    JsonValue::str_val("op-unlisted-bob"),
+                    JsonValue::str_val("custom.unlisted_op"),
+                ]),
+                JsonValue::Array(vec![
+                    JsonValue::str_val("op-vote-1"),
+                    JsonValue::str_val("approval.vote"),
+                ]),
+            ])),
+            "operator must see all operations including unlisted methods and approval.vote: {op_wire}"
+        );
+
+        drop(fs::remove_dir_all(&dir_without));
+        drop(fs::remove_dir_all(&dir_with));
     }
 }

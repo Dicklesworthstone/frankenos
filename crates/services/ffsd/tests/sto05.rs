@@ -4186,3 +4186,182 @@ fn fos_7tr81_1000_sequential_pings_complete_without_accept_polling_delay() {
         srv_res.expect("serve returned clean Ok(())");
     });
 }
+
+#[test]
+fn fos_59656_ffsd_serve_and_client_socket_path_limit_exact_and_one_over() {
+    use ffsd::ext4_fs::Ext4Volume;
+    use ffsd::server::{
+        ServeOptions, SocketRequest, UNIX_SOCKET_PATH_MAX_BYTES, send_client_request,
+        serve_unix_socket_with_options,
+    };
+    use std::os::unix::ffi::OsStrExt;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+    let base = PathBuf::from(format!("/tmp/ffsd59656-{}", std::process::id()));
+    drop(fs::remove_dir_all(&base));
+    fs::create_dir_all(&base).expect("create ffsd boundary base");
+    let canon_base = fs::canonicalize(&base).expect("canonicalize base");
+
+    let img_path = canon_base.join("disk.img");
+    drop(Ext4Volume::create_file(&img_path, 64, "SOCKBND").expect("format ext4"));
+
+    let sock_name = "ffsd.sock";
+    let prefix_len = canon_base.as_os_str().as_bytes().len() + 1;
+    let suffix_len = 1 + sock_name.len();
+    assert!(
+        UNIX_SOCKET_PATH_MAX_BYTES > prefix_len + suffix_len,
+        "base dir {} too long for ffsd boundary test",
+        canon_base.display()
+    );
+    let exact_dir_len = UNIX_SOCKET_PATH_MAX_BYTES - prefix_len - suffix_len;
+    let exact_dir = canon_base.join("e".repeat(exact_dir_len));
+    let over_dir = canon_base.join("o".repeat(exact_dir_len + 1));
+    fs::create_dir_all(&exact_dir).expect("create exact_dir");
+    fs::create_dir_all(&over_dir).expect("create over_dir");
+    let exact_sock = exact_dir.join(sock_name);
+    let over_sock = over_dir.join(sock_name);
+
+    assert_eq!(
+        exact_sock.as_os_str().as_bytes().len(),
+        UNIX_SOCKET_PATH_MAX_BYTES
+    );
+    assert_eq!(
+        over_sock.as_os_str().as_bytes().len(),
+        UNIX_SOCKET_PATH_MAX_BYTES + 1
+    );
+
+    let limit_s = UNIX_SOCKET_PATH_MAX_BYTES.to_string();
+    let over_s = (UNIX_SOCKET_PATH_MAX_BYTES + 1).to_string();
+    let over_sock_s = over_sock.to_string_lossy().into_owned();
+    let bin = env!("CARGO_BIN_EXE_ffsd");
+
+    // 1. One byte over limit: library API refuses before creating any staging dir or socket.
+    let serve_err =
+        serve_unix_socket_with_options(&img_path, &over_sock, ServeOptions::default_for_mount(1))
+            .expect_err("serve_unix_socket_with_options must refuse 1-byte-over socket");
+    assert!(
+        matches!(
+            serve_err,
+            FfsdError::SocketPathTooLong { len, limit, .. }
+                if len == UNIX_SOCKET_PATH_MAX_BYTES + 1 && limit == UNIX_SOCKET_PATH_MAX_BYTES
+        ),
+        "expected SocketPathTooLong, got {serve_err:?}"
+    );
+    assert_eq!(
+        fs::read_dir(&over_dir).expect("read over_dir").count(),
+        0,
+        "serve must not create staging dir or socket before refusal"
+    );
+
+    let client_err = send_client_request(
+        &over_sock,
+        &SocketRequest {
+            op: "ping".to_owned(),
+            client_id: "c1".to_owned(),
+            mount_gen: Some(1),
+            ..SocketRequest::default()
+        },
+    )
+    .expect_err("send_client_request must refuse 1-byte-over socket");
+    assert!(matches!(
+        client_err,
+        FfsdError::SocketPathTooLong { len, limit, .. }
+            if len == UNIX_SOCKET_PATH_MAX_BYTES + 1 && limit == UNIX_SOCKET_PATH_MAX_BYTES
+    ));
+
+    // 2. Real `ffsd serve` and `ffsd client` binaries exit 2 (usage) naming path, len, limit,
+    //    and remediation, writing nothing in `over_dir` (and even refusing without a valid image).
+    let serve_out = Command::new(bin)
+        .args(["serve", "--image"])
+        .arg(&img_path)
+        .arg("--sock")
+        .arg(&over_sock)
+        .output()
+        .expect("run ffsd serve oversized");
+    let serve_stderr = String::from_utf8_lossy(&serve_out.stderr);
+    assert_eq!(
+        serve_out.status.code(),
+        Some(2),
+        "ffsd serve must exit 2: stderr={serve_stderr}"
+    );
+    assert!(
+        serve_stderr.contains("SOCKET_PATH_TOO_LONG"),
+        "{serve_stderr}"
+    );
+    assert!(serve_stderr.contains(&over_sock_s), "{serve_stderr}");
+    assert!(serve_stderr.contains(&over_s), "{serve_stderr}");
+    assert!(serve_stderr.contains(&limit_s), "{serve_stderr}");
+    assert!(serve_stderr.contains("shorter"), "{serve_stderr}");
+    assert_eq!(
+        fs::read_dir(&over_dir).expect("read over_dir").count(),
+        0,
+        "ffsd serve binary must not write anything into over_dir before refusal"
+    );
+
+    let client_out = Command::new(bin)
+        .args(["client", "--sock"])
+        .arg(&over_sock)
+        .arg("ping")
+        .output()
+        .expect("run ffsd client oversized");
+    let client_stderr = String::from_utf8_lossy(&client_out.stderr);
+    assert_eq!(
+        client_out.status.code(),
+        Some(2),
+        "ffsd client must exit 2: stderr={client_stderr}"
+    );
+    assert!(
+        client_stderr.contains("SOCKET_PATH_TOO_LONG"),
+        "{client_stderr}"
+    );
+    assert!(client_stderr.contains(&over_sock_s), "{client_stderr}");
+    assert!(client_stderr.contains(&over_s), "{client_stderr}");
+    assert!(client_stderr.contains(&limit_s), "{client_stderr}");
+    assert!(client_stderr.contains("shorter"), "{client_stderr}");
+
+    // 3. Exact fit (`len == UNIX_SOCKET_PATH_MAX_BYTES`): `ffsd serve` binds cleanly via its
+    //    short staging fallback, answers live `ffsd client ping`, and shuts down cleanly.
+    std::thread::scope(|scope| {
+        let img_ref = &img_path;
+        let sock_ref = &exact_sock;
+        let server = scope.spawn(move || {
+            serve_unix_socket_with_options(img_ref, sock_ref, ServeOptions::default_for_mount(1))
+        });
+        wait_for_socket_ready(sock_ref, &server);
+
+        let body_res = catch_unwind(AssertUnwindSafe(|| {
+            let ping_out = Command::new(bin)
+                .args(["client", "--sock"])
+                .arg(sock_ref)
+                .args(["--client", "exact-fit", "--mount-gen", "1", "ping"])
+                .output()
+                .expect("run ffsd client exact-fit ping");
+            let ping_stdout = String::from_utf8_lossy(&ping_out.stdout);
+            let ping_stderr = String::from_utf8_lossy(&ping_out.stderr);
+            assert_eq!(
+                ping_out.status.code(),
+                Some(0),
+                "exact-fit ffsd client ping failed: stdout={ping_stdout} stderr={ping_stderr}"
+            );
+            assert!(ping_stdout.contains("\"ok\":true"), "{ping_stdout}");
+        }));
+
+        let sd = send_client_request(
+            sock_ref,
+            &SocketRequest {
+                op: "shutdown".to_owned(),
+                client_id: "admin".to_owned(),
+                mount_gen: Some(1),
+                ..SocketRequest::default()
+            },
+        );
+        let srv_res = server.join().expect("join ffsd server");
+        if let Err(payload) = body_res {
+            resume_unwind(payload);
+        }
+        assert!(sd.expect("shutdown").contains("\"ok\":true"));
+        srv_res.expect("exact-fit ffsd serve must exit cleanly");
+    });
+
+    drop(fs::remove_dir_all(&base));
+}

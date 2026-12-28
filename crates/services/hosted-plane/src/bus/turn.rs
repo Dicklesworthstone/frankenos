@@ -557,7 +557,6 @@ pub(super) struct PendingRestart {
     pub(super) surface: String,
     pub(super) op_id: String,
     pub(super) caller: Caller,
-    pub(super) principal: String,
     pub(super) before: u64,
     pub(super) lost: u64,
     pub(super) doubtful: u64,
@@ -2782,5 +2781,120 @@ while True:
         assert_eq!(code(&reply), "OUTCOME_UNKNOWN", "{reply:?}");
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&ws).unwrap();
+    }
+
+    /// Mail #59587 (3B): when a `nerve.sock` `service.restart` finishes its second
+    /// turn after the caller's session ended in between, the restart still commits
+    /// and updates the live service, but the reply omits the live `active_token`
+    /// and reports it as an epistemic `Withheld` value with a reason.
+    #[test]
+    fn fos_59587_3b_nerve_restart_withholds_active_token_when_session_ends_between_turns() {
+        use crate::agent_plane::EpistemicValue;
+
+        let plane = Running::new("t-59587-3b-nerve");
+        let gate_dir = RemoveDir(plane.root.with_extension("gate"));
+        fs::create_dir(&gate_dir.0).unwrap();
+        let good_script = write_gated_worker_script(&gate_dir.0);
+
+        {
+            let mut state = plane.server.state().lock().unwrap();
+            state.faults.service_worker_bin = Some(good_script);
+            state.faults.service_worker_limit = Some(Duration::from_secs(10));
+        }
+        let started = roundtrip_unix(
+            plane.server.nerve_socket(),
+            &plane.frame(
+                ("ann", "op-3b-start"),
+                "service.start",
+                vec![("name", text("web"))],
+                JsonValue::Null,
+            ),
+        )
+        .unwrap();
+        assert_eq!(code(&started), "ok", "{started:?}");
+
+        let restart_gate = Arc::new(Gate::new());
+        plane
+            .server
+            .lines
+            .set_restart_gate(Arc::clone(&restart_gate));
+        let restart_frame = plane.frame(
+            ("ann", "op-3b-restart"),
+            "service.restart",
+            vec![("name", text("web"))],
+            JsonValue::Null,
+        );
+        let end_frame = plane.frame(("ann", "op-3b-end"), "session.end", vec![], JsonValue::Null);
+        let sock = plane.server.nerve_socket().to_owned();
+
+        let (ended, reply) = thread::scope(|scope| {
+            let req = scope.spawn(move || roundtrip_unix(&sock, &restart_frame).unwrap());
+            restart_gate.wait_arrived();
+            let ended = roundtrip_unix(plane.server.nerve_socket(), &end_frame).unwrap();
+            restart_gate.release();
+            (ended, req.join().unwrap())
+        });
+        assert_eq!(code(&ended), "ok", "{ended:?}");
+
+        assert_eq!(code(&reply), "ok", "{reply:?}");
+        let active_token = reply
+            .get("data")
+            .and_then(|d| d.get("active_token"))
+            .expect("active_token");
+        let parsed = EpistemicValue::from_json(active_token);
+        assert!(
+            matches!(&parsed, Some(EpistemicValue::Withheld { how }) if !how.is_empty()),
+            "ended session must receive Withheld active_token with a reason: {active_token:?}"
+        );
+        let live_token = plane
+            .server
+            .state()
+            .lock()
+            .unwrap()
+            .services
+            .get("web")
+            .and_then(|s| s.active_token.clone())
+            .expect("live service must keep newly minted token");
+        assert!(live_token.starts_with("svc:web:"));
+        assert!(
+            !reply.to_canonical_string().contains(&live_token),
+            "reply must not disclose newly minted token to ended session: {reply:?}"
+        );
+
+        let status = roundtrip_unix(
+            plane.server.nerve_socket(),
+            &plane.frame(
+                ("bob", "op-3b-status"),
+                "service.status",
+                vec![("name", text("web"))],
+                JsonValue::Null,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            status
+                .get("data")
+                .and_then(|d| d.get("state"))
+                .and_then(JsonValue::as_str),
+            Some("ready"),
+            "{status:?}"
+        );
+        let auth = roundtrip_unix(
+            plane.server.nerve_socket(),
+            &plane.frame(
+                ("bob", "op-3b-auth"),
+                "service.check-auth",
+                vec![("name", text("web")), ("token", text(&live_token))],
+                JsonValue::Null,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            auth.get("data").and_then(|d| d.get("authorized")),
+            Some(&JsonValue::Bool(true)),
+            "{auth:?}"
+        );
+
+        plane.remove();
     }
 }

@@ -4,10 +4,11 @@
 //! takes one job at a time, so that no query runs inside a half-applied batch, and a query names
 //! the prefix that it wants to see. Another prefix is an error, never an older or newer answer.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -49,9 +50,119 @@ enum Job {
     },
 }
 
+impl Job {
+    fn is_mutation(&self) -> bool {
+        matches!(self, Self::Apply { .. } | Self::Empty { .. })
+    }
+}
+
+struct CopyState {
+    queue: VecDeque<Job>,
+    running: bool,
+    running_mutation: bool,
+    alive: bool,
+    closed: bool,
+    cut: Option<Cut>,
+}
+
+impl CopyState {
+    fn new(start: Cut) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            running: false,
+            running_mutation: false,
+            alive: true,
+            closed: false,
+            cut: Some(start),
+        }
+    }
+
+    fn is_free(&self) -> bool {
+        self.alive && !self.running && self.queue.is_empty()
+    }
+
+    fn holds(&self, at: &Cut) -> bool {
+        self.cut.as_ref() == Some(at)
+    }
+
+    fn has_mutation(&self) -> bool {
+        self.running_mutation || self.queue.iter().any(Job::is_mutation)
+    }
+
+    fn could_satisfy(&self, at: &Cut) -> bool {
+        self.alive && !self.is_free() && (self.holds(at) || self.has_mutation())
+    }
+
+    fn mismatch_reason(&self, wanted: &Cut) -> StoreError {
+        if !self.alive {
+            return gone();
+        }
+        let Some(held) = self.cut.as_ref() else {
+            return StoreError::Unusable("copy prefix is unavailable".to_owned());
+        };
+        match held.seq.cmp(&wanted.seq) {
+            std::cmp::Ordering::Less => StoreError::Behind {
+                held: held.clone(),
+                wanted: wanted.clone(),
+            },
+            std::cmp::Ordering::Equal => StoreError::Diverged {
+                held: held.clone(),
+                wanted: wanted.clone(),
+            },
+            std::cmp::Ordering::Greater => StoreError::Ahead {
+                held: held.clone(),
+                wanted: wanted.clone(),
+            },
+        }
+    }
+}
+
+/// Shared dispatch state across replica threads.
+///
+/// Lock order: leaf lock (`state` is never held while calling `Store` methods,
+/// sending on channels, or acquiring `Replicas::latest`).
+struct Pool {
+    state: Mutex<Vec<CopyState>>,
+    work_ready: Condvar,
+    slot_changed: Condvar,
+}
+
+impl Pool {
+    fn new(count: usize, start: &Cut) -> Self {
+        let copies = (0..count).map(|_| CopyState::new(start.clone())).collect();
+        Self {
+            state: Mutex::new(copies),
+            work_ready: Condvar::new(),
+            slot_changed: Condvar::new(),
+        }
+    }
+}
+
+struct AliveGuard<'a> {
+    pool: &'a Pool,
+    id: usize,
+}
+
+impl Drop for AliveGuard<'_> {
+    fn drop(&mut self) {
+        let mut copies = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let copy = &mut copies[self.id];
+        copy.alive = false;
+        copy.running = false;
+        copy.running_mutation = false;
+        // Drop any queued jobs so callers blocked on `done` observe `Disconnected` immediately.
+        copy.queue.clear();
+        self.pool.slot_changed.notify_all();
+    }
+}
+
 struct Replica {
-    jobs: Option<Sender<Job>>,
-    busy: Arc<AtomicBool>,
+    id: usize,
+    pool: Arc<Pool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -111,6 +222,7 @@ impl std::error::Error for ReadError {}
 
 pub struct Replicas {
     copies: Vec<Replica>,
+    pool: Arc<Pool>,
     turn: AtomicUsize,
     /// The newest prefix that a copy holds.
     latest: Mutex<Cut>,
@@ -119,13 +231,17 @@ pub struct Replicas {
 impl Replicas {
     /// Starts `count` empty copies.
     pub fn start(schema: &'static Schema, count: usize) -> Result<Self, StoreError> {
-        let copies = (0..count.max(1))
-            .map(|n| Replica::start(schema, n))
+        let count = count.max(1);
+        let start = schema.start();
+        let pool = Arc::new(Pool::new(count, &start));
+        let copies = (0..count)
+            .map(|n| Replica::start(schema, n, Arc::clone(&pool)))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             copies,
+            pool,
             turn: AtomicUsize::new(0),
-            latest: Mutex::new(schema.start()),
+            latest: Mutex::new(start),
         })
     }
 
@@ -184,7 +300,8 @@ impl Replicas {
     }
 
     /// The rows of `sql` on the prefix `at`, enforced read-only and bounded by `limits`.
-    /// One deadline governs waiting for a free copy and running the query together.
+    /// Picks the first copy that holds `at` and is free; if none is free yet, waits on
+    /// `slot_changed` until a copy frees up holding `at` or the caller's deadline expires.
     pub fn read_limited(&self, at: &Cut, sql: &str, limits: Limits) -> Result<Vec<Row>, ReadError> {
         limits
             .validate()
@@ -199,36 +316,69 @@ impl Replicas {
         let deadline = Instant::now() + limits.time;
         let first = self.turn.fetch_add(1, Ordering::Relaxed);
         let len = self.copies.len();
-        // Try copies that appear idle first, then busy copies, in round-robin order.
-        let mut order: Vec<usize> = (0..len).map(|n| (first + n) % len).collect();
-        order.sort_by_key(|&idx| self.copies[idx].busy.load(Ordering::Acquire));
-        let mut reasons = Vec::new();
-        for idx in order {
+        let mut failed_reasons: Vec<Option<StoreError>> = (0..len).map(|_| None).collect();
+        loop {
+            let claimed = {
+                let mut copies = self
+                    .pool
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    let chosen = (0..len).map(|n| (first + n) % len).find(|&idx| {
+                        failed_reasons[idx].is_none()
+                            && copies[idx].is_free()
+                            && copies[idx].holds(at)
+                    });
+                    if let Some(idx) = chosen {
+                        let (done, result) = channel();
+                        let started = Arc::new(AtomicBool::new(false));
+                        copies[idx].queue.push_back(Job::Read {
+                            at: at.clone(),
+                            sql: sql.to_owned(),
+                            limits,
+                            deadline,
+                            started: Arc::clone(&started),
+                            done,
+                        });
+                        self.pool.work_ready.notify_all();
+                        break Ok((idx, result, started));
+                    }
+                    let any_possible = (0..len)
+                        .any(|idx| failed_reasons[idx].is_none() && copies[idx].could_satisfy(at));
+                    if !any_possible {
+                        let reasons = (0..len)
+                            .map(|n| {
+                                let idx = (first + n) % len;
+                                failed_reasons[idx]
+                                    .take()
+                                    .unwrap_or_else(|| copies[idx].mismatch_reason(at))
+                            })
+                            .collect();
+                        break Err(ReadError::NotHeld(reasons));
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break Err(ReadError::TimedOut {
+                            limit: limits.time,
+                            waiting_for_copy: true,
+                        });
+                    }
+                    let (guard, _) = self
+                        .pool
+                        .slot_changed
+                        .wait_timeout(copies, remaining)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    copies = guard;
+                }
+            };
+            let (idx, result, started) = claimed?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(ReadError::TimedOut {
                     limit: limits.time,
-                    waiting_for_copy: true,
+                    waiting_for_copy: !started.load(Ordering::Acquire),
                 });
-            }
-            let (done, result) = channel();
-            let started = Arc::new(AtomicBool::new(false));
-            let copy = &self.copies[idx];
-            let job = Job::Read {
-                at: at.clone(),
-                sql: sql.to_owned(),
-                limits,
-                deadline,
-                started: Arc::clone(&started),
-                done,
-            };
-            let sent = copy
-                .jobs
-                .as_ref()
-                .is_some_and(|jobs| jobs.send(job).is_ok());
-            if !sent {
-                reasons.push(gone());
-                continue;
             }
             match result.recv_timeout(remaining) {
                 Ok(Ok(rows)) => return Ok(rows),
@@ -238,34 +388,35 @@ impl Replicas {
                 ))) => {
                     return Err(ReadError::Query(error));
                 }
-                Ok(Err(ReadJobError::Store(error))) => reasons.push(error),
+                Ok(Err(ReadJobError::Store(error))) => {
+                    failed_reasons[idx] = Some(error);
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    failed_reasons[idx] = Some(gone());
+                }
                 Err(RecvTimeoutError::Timeout) => {
                     return Err(ReadError::TimedOut {
                         limit: limits.time,
                         waiting_for_copy: !started.load(Ordering::Acquire),
                     });
                 }
-                Err(RecvTimeoutError::Disconnected) => reasons.push(gone()),
             }
         }
-        Err(ReadError::NotHeld(reasons))
     }
 }
 
 impl Replica {
-    fn start(schema: &'static Schema, n: usize) -> Result<Self, StoreError> {
-        let (jobs, inbox) = channel();
+    fn start(schema: &'static Schema, id: usize, pool: Arc<Pool>) -> Result<Self, StoreError> {
         let (ready, started) = channel();
-        let busy = Arc::new(AtomicBool::new(false));
-        let busy_worker = Arc::clone(&busy);
+        let worker_pool = Arc::clone(&pool);
         let thread = thread::Builder::new()
-            .name(format!("atlas-copy-{n}"))
+            .name(format!("atlas-copy-{id}"))
             .stack_size(STACK)
-            .spawn(move || serve(schema, &inbox, &ready, &busy_worker))
+            .spawn(move || serve(schema, id, &worker_pool, &ready))
             .map_err(|error| StoreError::Unusable(format!("no thread: {error}")))?;
         let copy = Self {
-            jobs: Some(jobs),
-            busy,
+            id,
+            pool,
             thread: Some(thread),
         };
         started.recv().unwrap_or_else(|_| Err(gone()))?;
@@ -273,11 +424,22 @@ impl Replica {
     }
 
     fn ask<T>(&self, job: Job, answer: &Receiver<Result<T, StoreError>>) -> Result<T, StoreError> {
-        let sent = self
-            .jobs
-            .as_ref()
-            .is_some_and(|jobs| jobs.send(job).is_ok());
-        match sent {
+        let enqueued = {
+            let mut copies = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let copy = &mut copies[self.id];
+            if copy.alive && !copy.closed {
+                copy.queue.push_back(job);
+                self.pool.work_ready.notify_all();
+                true
+            } else {
+                false
+            }
+        };
+        match enqueued {
             true => answer.recv().unwrap_or_else(|_| Err(gone())),
             false => Err(gone()),
         }
@@ -286,8 +448,16 @@ impl Replica {
 
 impl Drop for Replica {
     fn drop(&mut self) {
-        // The thread ends when no one can send it a job any more.
-        self.jobs = None;
+        // Wake this worker thread so it ends once its queue drains.
+        {
+            let mut copies = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            copies[self.id].closed = true;
+            self.pool.work_ready.notify_all();
+        }
         if let Some(thread) = self.thread.take() {
             // A copy that panicked has already answered its callers with an error.
             drop(thread.join());
@@ -299,20 +469,46 @@ fn gone() -> StoreError {
     StoreError::Unusable("its thread has ended".to_owned())
 }
 
-fn serve(
-    schema: &'static Schema,
-    inbox: &Receiver<Job>,
-    ready: &Sender<Result<(), StoreError>>,
-    busy: &AtomicBool,
-) {
+fn finish_job(pool: &Pool, id: usize, updated_cut: Option<Option<Cut>>) {
+    let mut copies = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let copy = &mut copies[id];
+    if let Some(cut) = updated_cut {
+        copy.cut = cut;
+    }
+    copy.running = false;
+    copy.running_mutation = false;
+    pool.slot_changed.notify_all();
+}
+
+fn serve(schema: &'static Schema, id: usize, pool: &Pool, ready: &Sender<Result<(), StoreError>>) {
+    let _alive = AliveGuard { pool, id };
     // Whoever asked may have stopped waiting, so an answer that no one takes is no error.
     let mut store = match Store::new(schema) {
         Ok(store) => store,
         Err(error) => return drop(ready.send(Err(error))),
     };
     drop(ready.send(Ok(())));
-    for job in inbox {
-        busy.store(true, Ordering::Release);
+    loop {
+        let job = {
+            let mut copies = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if let Some(job) = copies[id].queue.pop_front() {
+                    copies[id].running = true;
+                    copies[id].running_mutation = job.is_mutation();
+                    break Some(job);
+                }
+                if copies[id].closed {
+                    break None;
+                }
+                copies = pool
+                    .work_ready
+                    .wait(copies)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let Some(job) = job else {
+            break;
+        };
         match job {
             Job::Apply {
                 from,
@@ -320,7 +516,10 @@ fn serve(
                 watch,
                 done,
             } => {
-                drop(done.send(store.apply(&from, &steps, watch)));
+                let res = store.apply(&from, &steps, watch);
+                let new_cut = store.cut().ok();
+                finish_job(pool, id, Some(new_cut));
+                drop(done.send(res));
             }
             Job::Read {
                 at,
@@ -379,14 +578,17 @@ fn serve(
                         }
                     }
                 };
+                let new_cut = store.cut().ok();
+                finish_job(pool, id, Some(new_cut));
                 drop(done.send(result));
             }
             Job::Empty { done } => {
                 let result = Store::new(schema).map(|empty| store = empty);
+                let new_cut = store.cut().ok();
+                finish_job(pool, id, Some(new_cut));
                 drop(done.send(result));
             }
         }
-        busy.store(false, Ordering::Release);
     }
 }
 

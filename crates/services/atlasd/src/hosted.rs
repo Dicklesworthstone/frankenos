@@ -8,7 +8,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use fsqlite::SqliteValue;
 use hosted_plane::approvals::{receipt_of_request, receipt_of_vote};
-use hosted_plane::atlas::{HOSTED_SCHEMA_VER, OpLifecycle, is_authority_kind, workspace_path};
+use hosted_plane::atlas::{
+    HOSTED_SCHEMA_VER, OpLifecycle, VisibilityPolicy, event_visibility_policy, is_authority_kind,
+    method_visibility_policy, workspace_path,
+};
 use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::witness::{GENESIS_HASH, WitnessKind, WitnessRecord};
 
@@ -1197,10 +1200,9 @@ pub fn assemble_scoped_with_cut(
         }
     }
 
-    // 2. Stream `operations` once; keep non-`mail.send` rows (excluding operator-only
-    //    `system/archive-importer` records) and caller-owned `mail.send` rows (both original
-    //    sends in `visible_mail_ops` and replays whose `receipt.message_id` is in
-    //    `visible_mail_ids`), skipping hidden rows without allocation.
+    // 2. Stream `operations` once; consult the plane's single `method_visibility_policy` table
+    //    (excluding operator-only `system/archive-importer`, `OperatorOnly`, foreign
+    //    `PrincipalOnly`, and foreign `MailSession` rows) without buffering hidden rows.
     let mut visible_ops: Vec<Row> = Vec::new();
     let mut visible_mail_send_ops: HashSet<String> = HashSet::new();
     full.stream(
@@ -1214,30 +1216,39 @@ pub fn assemble_scoped_with_cut(
                 return Ok(());
             }
             let method = col_str(&row[2], "operations.method")?;
-            if method == "mail.send" {
-                if visible_mail_ops.is_empty() && visible_mail_ids.is_empty() {
-                    return Ok(());
+            match method_visibility_policy(method) {
+                VisibilityPolicy::Public => {}
+                VisibilityPolicy::OperatorOnly => return Ok(()),
+                VisibilityPolicy::PrincipalOnly => {
+                    if principal != scope.principal {
+                        return Ok(());
+                    }
                 }
-                let op_id = col_str(&row[0], "operations.op_id")?;
-                let owns = visible_mail_ops.contains(op_id)
-                    || match &row[7] {
-                        SqliteValue::Text(receipt) => json_str_field(receipt, "message_id")
-                            .is_some_and(|mid| visible_mail_ids.contains(&mid)),
-                        _ => false,
-                    };
-                if !owns {
-                    return Ok(());
+                VisibilityPolicy::MailSession => {
+                    if visible_mail_ops.is_empty() && visible_mail_ids.is_empty() {
+                        return Ok(());
+                    }
+                    let op_id = col_str(&row[0], "operations.op_id")?;
+                    let owns = visible_mail_ops.contains(op_id)
+                        || match &row[7] {
+                            SqliteValue::Text(receipt) => json_str_field(receipt, "message_id")
+                                .is_some_and(|mid| visible_mail_ids.contains(&mid)),
+                            _ => false,
+                        };
+                    if !owns {
+                        return Ok(());
+                    }
+                    visible_mail_send_ops.insert(op_id.to_owned());
                 }
-                visible_mail_send_ops.insert(op_id.to_owned());
             }
             visible_ops.push(row.to_vec());
             Ok(())
         },
     )?;
 
-    // 3. Stream `events` once in `seq` order; keep only visible records and assign dense visible
-    //    positions `1, 2, 3, ...`, skipping operator-only (`system/archive-importer`) and hidden
-    //    mail records without buffering them.
+    // 3. Stream `events` once in `seq` order; consult the plane's shared
+    //    `method_visibility_policy` and `event_visibility_policy` tables, keep only visible
+    //    records, and assign dense visible positions `1, 2, 3, ...` without buffering hidden rows.
     let mut visible_raw_seqs: Vec<i64> = Vec::new();
     let mut seq_to_pos: HashMap<i64, i64> = HashMap::new();
     let mut visible_events: Vec<Row> = Vec::new();
@@ -1253,24 +1264,50 @@ pub fn assemble_scoped_with_cut(
             if principal == ARCHIVE_IMPORTER_PRINCIPAL {
                 return Ok(());
             }
+            let Some(wkind) = WitnessKind::parse(kind) else {
+                return Ok(());
+            };
             let op_id = col_str(&row[3], "events.op_id")?;
             let payload = col_str(&row[6], "events.payload")?;
-            let visible = match kind {
-                "MailIntent" | "MailDeliver" | "MailAck" => {
-                    !visible_mail_ids.is_empty()
-                        && principal == scope.principal
-                        && json_str_field(payload, "message_id")
-                            .is_some_and(|mid| visible_mail_ids.contains(&mid))
+            let policy = match wkind {
+                WitnessKind::SessionRegister
+                | WitnessKind::DepotPublish
+                | WitnessKind::LeaseAcquire
+                | WitnessKind::LeaseConflict => VisibilityPolicy::Public,
+                WitnessKind::MailIntent | WitnessKind::MailDeliver | WitnessKind::MailAck => {
+                    VisibilityPolicy::MailSession
                 }
-                _ => {
-                    if payload.contains("\"mail.send\"")
-                        && json_str_field(payload, "method").as_deref() == Some("mail.send")
-                    {
-                        visible_mail_send_ops.contains(op_id)
+                WitnessKind::OpIntent | WitnessKind::OpCommit => json_str_field(payload, "method")
+                    .as_deref()
+                    .map_or(VisibilityPolicy::OperatorOnly, method_visibility_policy),
+                WitnessKind::SessionEvent => {
+                    let ev_name: Option<&str> = match &row[4] {
+                        SqliteValue::Text(ev) => Some(ev),
+                        _ => None,
+                    };
+                    let method = if payload.contains("\"method\"") {
+                        json_str_field(payload, "method")
                     } else {
-                        true
-                    }
+                        None
+                    };
+                    ev_name.map_or(VisibilityPolicy::OperatorOnly, |ev| {
+                        event_visibility_policy(ev, method.as_deref())
+                    })
                 }
+            };
+            let visible = match policy {
+                VisibilityPolicy::Public => true,
+                VisibilityPolicy::OperatorOnly => false,
+                VisibilityPolicy::PrincipalOnly => principal == scope.principal,
+                VisibilityPolicy::MailSession => match wkind {
+                    WitnessKind::MailIntent | WitnessKind::MailDeliver | WitnessKind::MailAck => {
+                        !visible_mail_ids.is_empty()
+                            && principal == scope.principal
+                            && json_str_field(payload, "message_id")
+                                .is_some_and(|mid| visible_mail_ids.contains(&mid))
+                    }
+                    _ => visible_mail_send_ops.contains(op_id),
+                },
             };
             if !visible {
                 return Ok(());
@@ -1278,9 +1315,9 @@ pub fn assemble_scoped_with_cut(
             let pos = (visible_raw_seqs.len() as i64) + 1;
             visible_raw_seqs.push(raw_seq);
             seq_to_pos.insert(raw_seq, pos);
-            if kind == "OpIntent" && visible_mail_ops.contains(op_id) {
+            if wkind == WitnessKind::OpIntent && visible_mail_ops.contains(op_id) {
                 admission_intent_seq.insert(op_id.to_owned(), raw_seq);
-            } else if kind == "MailIntent" && visible_mail_ops.contains(op_id) {
+            } else if wkind == WitnessKind::MailIntent && visible_mail_ops.contains(op_id) {
                 admission_alloc_seq.insert(op_id.to_owned(), raw_seq);
             }
             if at.is_none_or(|wanted| (pos as usize) <= wanted) {
@@ -1584,7 +1621,7 @@ pub(crate) mod tests {
             let who = dice.pick(&AGENTS);
             let path = dice.pick(&PATHS);
             let own = format!("op-{n}");
-            match dice.roll(15) {
+            match dice.roll(18) {
                 0 => {
                     let id = format!("s-{}", dice.roll(4));
                     let payload = object(&[
@@ -1772,7 +1809,7 @@ pub(crate) mod tests {
                     }
                     log.add(who, &own, WitnessKind::OpCommit, payload);
                 }
-                roll => {
+                roll @ (13 | 14) => {
                     // Few names, so that an operation comes back after its intent or its commit.
                     let op = format!("{who}/{}", dice.roll(8));
                     let payload = object(&[("method", "lease.acquire")]);
@@ -1789,6 +1826,56 @@ pub(crate) mod tests {
                         ),
                     };
                     log.add(who, &op, kind, payload);
+                }
+                15 => {
+                    // Principal-only swarm run (`workspace.swarm.run`): hidden from strangers,
+                    // visible to `who` and operators.
+                    log.add(
+                        who,
+                        &own,
+                        WitnessKind::OpIntent,
+                        object(&[("method", "workspace.swarm.run")]),
+                    );
+                    let commit = with(
+                        object(&[("method", "workspace.swarm.run")]),
+                        "receipt",
+                        object(&[("run_id", &own)]),
+                    );
+                    log.add(who, &own, WitnessKind::OpCommit, commit);
+                }
+                16 => {
+                    // Principal-only `SessionEvent` (both `request.done` for a principal-only
+                    // method and a direct principal-only event).
+                    if n.is_multiple_of(2) {
+                        let done = with(
+                            object(&[("event", "request.done"), ("method", "secret.revoke")]),
+                            "receipt",
+                            object(&[("secret", &own)]),
+                        );
+                        log.add(who, &own, WitnessKind::SessionEvent, done);
+                    } else {
+                        log.add(
+                            who,
+                            &own,
+                            WitnessKind::SessionEvent,
+                            object(&[("event", "crash.vault_opened")]),
+                        );
+                    }
+                }
+                _ => {
+                    // Unlisted method fails closed to OperatorOnly for every principal.
+                    log.add(
+                        who,
+                        &own,
+                        WitnessKind::OpIntent,
+                        object(&[("method", "custom.unlisted")]),
+                    );
+                    let commit = with(
+                        object(&[("method", "custom.unlisted")]),
+                        "receipt",
+                        object(&[("tag", &own)]),
+                    );
+                    log.add(who, &own, WitnessKind::OpCommit, commit);
                 }
             }
         }
@@ -3081,7 +3168,7 @@ pub(crate) mod tests {
         );
 
         // 3. New import (`imp_mail_` + 32 hex WITH `imported` origin) to agent:bob.
-        //    Constructed directly via `Log::next` because lane 3 does not edit `atlas.rs`.
+        //    Constructed directly via `Log::next`.
         let new_id = "imp_mail_0123456789abcdef0123456789abcdef";
         let origin = sample_imported_origin(42, true);
         let new_import_payload = with(
@@ -3529,5 +3616,37 @@ pub(crate) mod tests {
             "SQL projector accepted live delivery msg_4 carrying imported origin"
         );
         assert_eq!(live_store.digest().unwrap(), live_before);
+    }
+
+    #[test]
+    fn assemble_scoped_refuses_public_operation_pointing_at_hidden_record() {
+        let mut log = Log::new();
+        register_session(&mut log, "agent:ann", "s-ann");
+        let req = JsonValue::obj(vec![
+            ("op_id", JsonValue::str_val("req-public-fork")),
+            ("principal", JsonValue::str_val("agent:ann")),
+            ("method", JsonValue::str_val("workspace.fork")),
+            ("digest", JsonValue::str_val("blake3:0")),
+        ]);
+        let child = with(object(&[("method", "custom.unlisted")]), "of_request", req);
+        log.add("agent:ann", "op-hidden-child", WitnessKind::OpIntent, child);
+        // Without a visible record after it, bob's view would end before the hidden one.
+        register_session(&mut log, "agent:bob", "s-bob");
+
+        let full = copy(&log.records, 4);
+        let err = assemble_scoped(
+            &full,
+            &Scope {
+                principal: "agent:bob".into(),
+                session: None,
+            },
+            None,
+        )
+        .err()
+        .expect("visible public operation referencing hidden record must be refused");
+        assert!(
+            matches!(err, AssembleError::Store(StoreError::Unusable(ref msg)) if msg.contains("references hidden record")),
+            "expected StoreError::Unusable referencing hidden record, got {err:?}"
+        );
     }
 }

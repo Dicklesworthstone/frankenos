@@ -17,7 +17,7 @@ use crate::hosted::{
 };
 use crate::json::{JsonValue, parse_canonical_u64_str, parse_json};
 use crate::parser::{BUILTIN_TYPES, parse_and_validate};
-use crate::plane_session::{Deadline, Next, PlaneSession, unique};
+use crate::plane_session::{Deadline, Next, PlaneSession, check_unix_socket_path, unique};
 use crate::secret_input;
 use crate::sha256::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -984,6 +984,8 @@ fn introduce(sock: &str, principal: &str, secret: &str) -> io::Result<JsonValue>
         ("session", jstr(secret)),
         ("args", jobj(vec![])),
     ]);
+    check_unix_socket_path(Path::new(sock))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let mut stream = UnixStream::connect(sock)?;
     stream.set_read_timeout(Some(Deadline::default().patience()))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -2262,6 +2264,20 @@ impl FosRuntime {
                 meta_full,
             );
         };
+        if let Err(err) = check_unix_socket_path(Path::new(&sock)) {
+            return self.err_reply(
+                2,
+                "SOCKET_PATH_TOO_LONG",
+                "usage",
+                &err.to_string(),
+                &spec.interface,
+                "none",
+                false,
+                "fos robot-docs guide",
+                format,
+                meta_full,
+            );
+        }
         if requested_embedding
             .as_deref()
             .is_some_and(|e| e != "Hosted")
@@ -3201,6 +3217,20 @@ impl FosRuntime {
         auth.attach(&mut req_fields);
         let request = jobj(req_fields);
         let reply = if let Some(path) = socket {
+            if let Err(err) = check_unix_socket_path(Path::new(path)) {
+                return Err(self.err_reply(
+                    2,
+                    "SOCKET_PATH_TOO_LONG",
+                    "usage",
+                    &err.to_string(),
+                    method,
+                    "none",
+                    false,
+                    "fos robot-docs guide",
+                    format,
+                    meta_full,
+                ));
+            }
             let Ok(stream) = UnixStream::connect(path) else {
                 return Err(self.err_reply(
                     7,
@@ -3643,6 +3673,20 @@ impl FosRuntime {
         auth.attach(&mut req_fields);
         let request = jobj(req_fields);
         let reply = if let Some(socket) = socket_path {
+            if let Err(err) = check_unix_socket_path(Path::new(socket)) {
+                return self.err_reply(
+                    2,
+                    "SOCKET_PATH_TOO_LONG",
+                    "usage",
+                    &err.to_string(),
+                    method,
+                    "none",
+                    false,
+                    "fos robot-docs guide",
+                    format,
+                    meta_full,
+                );
+            }
             let Ok(stream) = UnixStream::connect(socket) else {
                 return self.err_reply(
                     7,
@@ -4117,6 +4161,20 @@ impl FosRuntime {
         auth.attach(&mut req_fields);
         let request = jobj(req_fields);
         let reply = if let Some(sock) = socket {
+            if let Err(err) = check_unix_socket_path(Path::new(sock)) {
+                return self.err_reply(
+                    2,
+                    "SOCKET_PATH_TOO_LONG",
+                    "usage",
+                    &err.to_string(),
+                    "lease.revoke",
+                    "none",
+                    false,
+                    "fos robot-docs guide",
+                    format,
+                    meta_full,
+                );
+            }
             let Ok(stream) = UnixStream::connect(sock) else {
                 return self.err_reply(
                     7,
@@ -4843,6 +4901,7 @@ pub fn verify_cli_stream_with_options(
 /// Recover through a fresh client against the same Hosted service. Observe
 /// submissions at the receiver separately from the number of committed leases.
 pub fn run_fos_retry_scenario(lease_src: &str, sock_path: &Path) -> Result<JsonValue, String> {
+    check_unix_socket_path(sock_path).map_err(|e| format!("SOCKET_PATH_TOO_LONG: {e}"))?;
     let (_guard, submissions) = start_lease_sample(sock_path)?;
     let mut rt = FosRuntime::from_lease_nerve(lease_src, false, false)?;
     let s = |v: &str| v.to_string();

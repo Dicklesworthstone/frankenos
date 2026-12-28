@@ -1299,6 +1299,17 @@ fn record_unexpected_subtree(
 }
 
 fn scan_archive(archive: &Path, project_filter: Option<&str>) -> Result<ArchiveScan, PlaneError> {
+    let archive_id = dir_identity(archive)
+        .map_err(|e| {
+            PlaneError::InvalidInput(format!("archive {} is not readable: {e}", archive.display()))
+        })?
+        .ok_or_else(|| {
+            PlaneError::InvalidInput(format!(
+                "archive path is not a regular directory: {}",
+                archive.display()
+            ))
+        })?;
+    let archive_ancestors = extend_ancestors(&[], archive_id);
     let projects_dir = archive.join("projects");
     let projects_meta = fs::symlink_metadata(&projects_dir).map_err(|e| {
         PlaneError::InvalidInput(format!(
@@ -1313,7 +1324,7 @@ fn scan_archive(archive: &Path, project_filter: Option<&str>) -> Result<ArchiveS
         )));
     }
     let projects_ancestors = extend_ancestors(
-        &[],
+        &archive_ancestors,
         DirIdentity {
             path: projects_dir.clone(),
             dev: projects_meta.dev(),
@@ -1768,8 +1779,9 @@ struct ImportContext {
 }
 
 impl ImportContext {
-    /// Ensure the profile exists, both `server.lock` and `stores.lock` are held,
-    /// and `self.atlas` reflects what currently stands in `witness.log` under those locks.
+    /// Ensure the profile exists, both `server.lock` and the profile directory lock
+    /// (`lock_stores`) are held in `server.lock -> lock_stores` order, and `self.atlas`
+    /// reflects what currently stands in `witness.log` under those locks.
     fn ensure_locked_and_loaded(&mut self, profile: &Path) -> Result<(), PlaneError> {
         if self.existing_jail.is_none() {
             let jail = ProfileJail::open(profile)?;
@@ -1778,12 +1790,10 @@ impl ImportContext {
             let records = HostedWitness::verify_and_read_all(&jail, "witness.log")?;
             self.atlas = HostedAtlas::rebuild_from_records(&records)?;
             self.existing_jail = Some(jail);
-        } else if self.server_lock.is_none() {
-            let jail = self
-                .existing_jail
-                .as_ref()
-                .ok_or_else(|| PlaneError::Io("missing existing profile jail".into()))?;
-            self.server_lock = Some(lock_importer_server(jail)?);
+        } else if self.server_lock.is_none() || self.store_lock.is_none() {
+            return Err(PlaneError::Io(
+                "import context missing required profile locks".into(),
+            ));
         }
         Ok(())
     }
@@ -1791,9 +1801,21 @@ impl ImportContext {
 
 /// Shared Pass-1 setup for both `import-archive` and `import-transcripts`:
 /// validates the profile root, refuses any overlap with any canonicalized source
-/// directory, and if the profile already exists, locks `server.lock` (without
-/// creating it) and `stores.lock`, then rebuilds `HostedAtlas` from `witness.log`.
-fn open_import_context(profile: &Path, canon_sources: &[&Path]) -> Result<ImportContext, PlaneError> {
+/// directory, and if the profile already exists:
+/// - on a real run, locks `server.lock` FIRST (creating it if absent), then the
+///   profile directory lock (`lock_stores`), matching `HostedServer::claim`, before
+///   reading `witness.log`;
+/// - on `--dry-run`, creates zero files: locks existing `server.lock` if present,
+///   takes the profile directory lock (`lock_stores`, no file created) only around
+///   the `witness.log` read, drops it before Phase A (never holding it across
+///   `server.lock` checks), and re-checks `server.lock` after dropping `lock_stores`
+///   if `server.lock` did not exist beforehand so a server starting concurrently is
+///   still refused with `ServerRunning`.
+fn open_import_context(
+    profile: &Path,
+    canon_sources: &[&Path],
+    dry_run: bool,
+) -> Result<ImportContext, PlaneError> {
     ProfileJail::validate_root_path(profile)?;
     let profile_resolved = resolve_without_creating(profile)?;
     for source_canon in canon_sources {
@@ -1809,10 +1831,32 @@ fn open_import_context(profile: &Path, canon_sources: &[&Path]) -> Result<Import
     let mut store_lock: Option<WorkspaceLock> = None;
     let mut server_lock: Option<WorkspaceLock> = None;
     let atlas = if let Some(ref jail) = existing_jail {
-        server_lock = lock_existing_server(jail)?;
-        store_lock = Some(lock_stores(jail)?);
-        let records = HostedWitness::verify_and_read_all(jail, "witness.log")?;
-        HostedAtlas::rebuild_from_records(&records)?
+        if dry_run {
+            let server = lock_existing_server(jail)?;
+            let stores = match lock_stores(jail) {
+                Ok(lock) => lock,
+                Err(PlaneError::ProfileBusy(msg)) if server.is_none() => {
+                    // A server or real importer may have created and locked `server.lock`
+                    // between `lock_existing_server` (`NotFound`) and `lock_stores`.
+                    drop(lock_existing_server(jail)?);
+                    return Err(PlaneError::ProfileBusy(msg));
+                }
+                Err(e) => return Err(e),
+            };
+            let records = HostedWitness::verify_and_read_all(jail, "witness.log")?;
+            drop(stores);
+            if server.is_none() {
+                drop(lock_existing_server(jail)?);
+            }
+            drop(server);
+            HostedAtlas::rebuild_from_records(&records)?
+        } else {
+            // Always lock `server.lock` before `lock_stores`, matching `HostedServer::claim`.
+            server_lock = Some(lock_importer_server(jail)?);
+            store_lock = Some(lock_stores(jail)?);
+            let records = HostedWitness::verify_and_read_all(jail, "witness.log")?;
+            HostedAtlas::rebuild_from_records(&records)?
+        }
     } else {
         HostedAtlas::empty()
     };
@@ -1967,9 +2011,6 @@ where
         let stale_view = ctx.atlas.applied_seq > 0
             && HostedAtlas::saved_seq(jail, "atlas.view") != Some(ctx.atlas.applied_seq);
         if torn_tail || stale_view {
-            if ctx.server_lock.is_none() {
-                ctx.server_lock = Some(lock_importer_server(jail)?);
-            }
             if torn_tail {
                 drop(HostedWitness::open(jail, "witness.log")?);
             }
@@ -2021,7 +2062,7 @@ fn import_mail_archive_with(
         mut left_out,
         threads_files,
     } = scan_archive(&archive_root, options.project.as_deref())?;
-    let mut ctx = open_import_context(profile, &[archive_root.as_path()])?;
+    let mut ctx = open_import_context(profile, &[archive_root.as_path()], options.dry_run)?;
 
     // Phase A: read and validate one file at a time (bodies are hashed and dropped
     // immediately so memory never grows with body sizes). No profile files are created
@@ -2295,6 +2336,7 @@ struct TranscriptEntry {
     rel_path: String,
     abs_path: PathBuf,
     ancestors: Arc<[DirIdentity]>,
+    scan_len: u64,
 }
 
 struct TranscriptScan {
@@ -2304,6 +2346,7 @@ struct TranscriptScan {
 
 #[derive(Default)]
 struct TranscriptLineMeta {
+    duplicate_key: Option<String>,
     line_type: Option<String>,
     bad_line_type: bool,
     record_type: Option<String>,
@@ -2314,16 +2357,21 @@ struct TranscriptLineMeta {
     top_id: Option<String>,
     top_id_too_long: bool,
     top_id_invalid: bool,
+    top_id_bad_type: bool,
     too_long_id: Option<&'static str>,
     invalid_id: Option<&'static str>,
+    bad_type_id: Option<&'static str>,
     timestamp: Option<String>,
     bad_timestamp: bool,
     is_sidechain: Option<bool>,
+    bad_is_sidechain: bool,
     agent_id: Option<String>,
     payload_id: Option<String>,
     payload_id_too_long: bool,
     payload_id_invalid: bool,
+    payload_id_bad_type: bool,
     payload_session_id: Option<String>,
+    payload_session_id_bad_type: bool,
     payload_timestamp: Option<String>,
     payload_bad_timestamp: bool,
     has_codex_originator: bool,
@@ -2689,9 +2737,13 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
-    fn scan_object_fields<F>(&mut self, mut on_field: F) -> Result<(), String>
+    fn scan_object_fields<F>(
+        &mut self,
+        dup_key: &mut Option<String>,
+        mut on_field: F,
+    ) -> Result<(), String>
     where
-        F: FnMut(Option<&str>, &mut Self) -> Result<(), String>,
+        F: FnMut(Option<&str>, &mut Self, &mut Option<String>) -> Result<(), String>,
     {
         self.expect_byte(b'{')?;
         self.skip_ws();
@@ -2699,11 +2751,21 @@ impl<'a> JsonScanner<'a> {
             self.pos += 1;
             return Ok(());
         }
+        let mut seen_keys: BTreeSet<String> = BTreeSet::new();
         loop {
             let key = self.parse_small_string(64)?.into_value();
+            if let Some(ref k) = key
+                && seen_keys.contains(k.as_str())
+                && dup_key.is_none()
+            {
+                *dup_key = Some(k.clone());
+            }
             self.expect_byte(b':')?;
             self.skip_ws();
-            on_field(key.as_deref(), self)?;
+            on_field(key.as_deref(), self, dup_key)?;
+            if let Some(k) = key {
+                seen_keys.insert(k);
+            }
             self.skip_ws();
             match self.next() {
                 Some(b',') => continue,
@@ -2717,58 +2779,78 @@ impl<'a> JsonScanner<'a> {
 fn scan_transcript_line(line: &str) -> Result<TranscriptLineMeta, String> {
     let mut scanner = JsonScanner::new(line);
     let mut meta = TranscriptLineMeta::default();
-    scanner.scan_object_fields(|key, sc| {
+    let mut dup_key: Option<String> = None;
+    scanner.scan_object_fields(&mut dup_key, |key, sc, dup| {
         match key {
-            Some("type") if sc.peek() == Some(b'"') => match sc.parse_small_string(64)? {
-                SmallString::Value(s) => meta.line_type = Some(s),
-                SmallString::TooLong | SmallString::InvalidSurrogate => meta.bad_line_type = true,
-            },
-            Some("record_type") if sc.peek() == Some(b'"') => match sc.parse_small_string(64)? {
-                SmallString::Value(s) => meta.record_type = Some(s),
-                SmallString::TooLong | SmallString::InvalidSurrogate => {
-                    meta.bad_record_type = true;
+            Some("type") => {
+                if sc.peek() == Some(b'"') {
+                    match sc.parse_small_string(64)? {
+                        SmallString::Value(s) => meta.line_type = Some(s),
+                        SmallString::TooLong | SmallString::InvalidSurrogate => {
+                            meta.bad_line_type = true;
+                        }
+                    }
+                } else {
+                    meta.bad_line_type = true;
+                    sc.skip_value()?;
                 }
-            },
+            }
+            Some("record_type") => {
+                if sc.peek() == Some(b'"') {
+                    match sc.parse_small_string(64)? {
+                        SmallString::Value(s) => meta.record_type = Some(s),
+                        SmallString::TooLong | SmallString::InvalidSurrogate => {
+                            meta.bad_record_type = true;
+                        }
+                    }
+                } else {
+                    meta.bad_record_type = true;
+                    sc.skip_value()?;
+                }
+            }
             Some("sessionId") => {
                 meta.has_claude_session_id = true;
                 if sc.peek() == Some(b'"') {
                     match sc.parse_small_string(MAX_TRANSCRIPT_SESSION_ID_BYTES)? {
                         SmallString::Value(s) => meta.session_id = Some(s),
                         SmallString::TooLong => {
-                            if meta.too_long_id.is_none() {
-                                meta.too_long_id = Some("sessionId");
-                            }
+                            meta.too_long_id.get_or_insert("sessionId");
                         }
                         SmallString::InvalidSurrogate => {
-                            if meta.invalid_id.is_none() {
-                                meta.invalid_id = Some("sessionId");
-                            }
+                            meta.invalid_id.get_or_insert("sessionId");
                         }
                     }
                 } else {
+                    meta.bad_type_id.get_or_insert("sessionId");
                     sc.skip_value()?;
                 }
             }
-            Some("session_id") if sc.peek() == Some(b'"') => {
-                match sc.parse_small_string(MAX_TRANSCRIPT_SESSION_ID_BYTES)? {
-                    SmallString::Value(s) => meta.snake_session_id = Some(s),
-                    SmallString::TooLong => {
-                        if meta.too_long_id.is_none() {
-                            meta.too_long_id = Some("session_id");
+            Some("session_id") => {
+                if sc.peek() == Some(b'"') {
+                    match sc.parse_small_string(MAX_TRANSCRIPT_SESSION_ID_BYTES)? {
+                        SmallString::Value(s) => meta.snake_session_id = Some(s),
+                        SmallString::TooLong => {
+                            meta.too_long_id.get_or_insert("session_id");
+                        }
+                        SmallString::InvalidSurrogate => {
+                            meta.invalid_id.get_or_insert("session_id");
                         }
                     }
-                    SmallString::InvalidSurrogate => {
-                        if meta.invalid_id.is_none() {
-                            meta.invalid_id = Some("session_id");
-                        }
-                    }
+                } else {
+                    meta.bad_type_id.get_or_insert("session_id");
+                    sc.skip_value()?;
                 }
             }
-            Some("id") if sc.peek() == Some(b'"') => {
-                match sc.parse_small_string(MAX_TRANSCRIPT_SESSION_ID_BYTES)? {
-                    SmallString::Value(s) => meta.top_id = Some(s),
-                    SmallString::TooLong => meta.top_id_too_long = true,
-                    SmallString::InvalidSurrogate => meta.top_id_invalid = true,
+            Some("id") => {
+                if sc.peek() == Some(b'"') {
+                    match sc.parse_small_string(MAX_TRANSCRIPT_SESSION_ID_BYTES)? {
+                        SmallString::Value(s) => meta.top_id = Some(s),
+                        SmallString::TooLong => meta.top_id_too_long = true,
+                        SmallString::InvalidSurrogate => meta.top_id_invalid = true,
+                    }
+                } else {
+                    meta.top_id_bad_type = true;
+                    sc.skip_value()?;
                 }
             }
             Some("timestamp") => match sc.peek() {
@@ -2793,46 +2875,56 @@ fn scan_transcript_line(line: &str) -> Result<TranscriptLineMeta, String> {
                     sc.expect_lit(b"false")?;
                     meta.is_sidechain = Some(false);
                 }
-                _ => sc.skip_value()?,
+                _ => {
+                    meta.bad_is_sidechain = true;
+                    sc.skip_value()?;
+                }
             },
-            Some("agentId") if sc.peek() == Some(b'"') => {
-                match sc.parse_small_string(MAX_TRANSCRIPT_AGENT_ID_BYTES)? {
-                    SmallString::Value(s) => meta.agent_id = Some(s),
-                    SmallString::TooLong => {
-                        if meta.too_long_id.is_none() {
-                            meta.too_long_id = Some("agentId");
+            Some("agentId") => {
+                if sc.peek() == Some(b'"') {
+                    match sc.parse_small_string(MAX_TRANSCRIPT_AGENT_ID_BYTES)? {
+                        SmallString::Value(s) => meta.agent_id = Some(s),
+                        SmallString::TooLong => {
+                            meta.too_long_id.get_or_insert("agentId");
+                        }
+                        SmallString::InvalidSurrogate => {
+                            meta.invalid_id.get_or_insert("agentId");
                         }
                     }
-                    SmallString::InvalidSurrogate => {
-                        if meta.invalid_id.is_none() {
-                            meta.invalid_id = Some("agentId");
-                        }
-                    }
+                } else {
+                    meta.bad_type_id.get_or_insert("agentId");
+                    sc.skip_value()?;
                 }
             }
             Some("payload") if sc.peek() == Some(b'{') => {
-                sc.scan_object_fields(|pkey, psc| {
+                sc.scan_object_fields(dup, |pkey, psc, _| {
                     match pkey {
-                        Some("id") if psc.peek() == Some(b'"') => {
-                            match psc.parse_small_string(MAX_TRANSCRIPT_SESSION_ID_BYTES)? {
-                                SmallString::Value(s) => meta.payload_id = Some(s),
-                                SmallString::TooLong => meta.payload_id_too_long = true,
-                                SmallString::InvalidSurrogate => meta.payload_id_invalid = true,
+                        Some("id") => {
+                            if psc.peek() == Some(b'"') {
+                                match psc.parse_small_string(MAX_TRANSCRIPT_SESSION_ID_BYTES)? {
+                                    SmallString::Value(s) => meta.payload_id = Some(s),
+                                    SmallString::TooLong => meta.payload_id_too_long = true,
+                                    SmallString::InvalidSurrogate => meta.payload_id_invalid = true,
+                                }
+                            } else {
+                                meta.payload_id_bad_type = true;
+                                psc.skip_value()?;
                             }
                         }
-                        Some("session_id") if psc.peek() == Some(b'"') => {
-                            match psc.parse_small_string(MAX_TRANSCRIPT_SESSION_ID_BYTES)? {
-                                SmallString::Value(s) => meta.payload_session_id = Some(s),
-                                SmallString::TooLong => {
-                                    if meta.too_long_id.is_none() {
-                                        meta.too_long_id = Some("payload.session_id");
+                        Some("session_id") => {
+                            if psc.peek() == Some(b'"') {
+                                match psc.parse_small_string(MAX_TRANSCRIPT_SESSION_ID_BYTES)? {
+                                    SmallString::Value(s) => meta.payload_session_id = Some(s),
+                                    SmallString::TooLong => {
+                                        meta.too_long_id.get_or_insert("payload.session_id");
+                                    }
+                                    SmallString::InvalidSurrogate => {
+                                        meta.invalid_id.get_or_insert("payload.session_id");
                                     }
                                 }
-                                SmallString::InvalidSurrogate => {
-                                    if meta.invalid_id.is_none() {
-                                        meta.invalid_id = Some("payload.session_id");
-                                    }
-                                }
+                            } else {
+                                meta.payload_session_id_bad_type = true;
+                                psc.skip_value()?;
                             }
                         }
                         Some("timestamp") => match psc.peek() {
@@ -2858,7 +2950,7 @@ fn scan_transcript_line(line: &str) -> Result<TranscriptLineMeta, String> {
                 })?;
             }
             Some("snapshot") if sc.peek() == Some(b'{') => {
-                sc.scan_object_fields(|skey, ssc| {
+                sc.scan_object_fields(dup, |skey, ssc, _| {
                     match skey {
                         Some("timestamp") => match ssc.peek() {
                             Some(b'"') => match ssc.parse_small_string(64)? {
@@ -2882,6 +2974,7 @@ fn scan_transcript_line(line: &str) -> Result<TranscriptLineMeta, String> {
         }
         Ok(())
     })?;
+    meta.duplicate_key = dup_key;
     scanner.skip_ws();
     if scanner.pos != scanner.bytes.len() {
         return Err(format!("trailing bytes after JSON object at {}", scanner.pos));
@@ -2933,9 +3026,13 @@ struct TranscriptParseState {
     saw_claude: bool,
     saw_codex: bool,
     claude_session_ids: BTreeSet<String>,
+    snake_session_ids: BTreeSet<String>,
     claude_sidechain_agents: BTreeSet<String>,
-    claude_all_sidechain: Option<bool>,
+    saw_sidechain_true: bool,
+    saw_sidechain_false: bool,
     codex_session_ids: BTreeSet<String>,
+    pending_codex_payload_sids: BTreeSet<String>,
+    pending_codex_payload_bad_type: bool,
     first_time: Option<(u64, String)>,
     last_time: Option<(u64, String)>,
     line_counts: BTreeMap<String, u64>,
@@ -2943,9 +3040,15 @@ struct TranscriptParseState {
 
 impl TranscriptParseState {
     fn has_several_ids(&self) -> bool {
-        self.claude_session_ids.len() > 1
-            || (self.claude_all_sidechain == Some(true) && self.claude_sidechain_agents.len() > 1)
-            || self.codex_session_ids.len() > 1
+        let claude_n = self.claude_session_ids.union(&self.snake_session_ids).count();
+        let codex_n = self.codex_session_ids.union(&self.snake_session_ids).count();
+        (self.saw_claude && claude_n > 1)
+            || (self.saw_codex && codex_n > 1)
+            || (!self.saw_claude && !self.saw_codex && self.snake_session_ids.len() > 1)
+            || self.claude_sidechain_agents.len() > 1
+            || (self.saw_sidechain_true
+                && self.saw_sidechain_false
+                && !self.claude_sidechain_agents.is_empty())
     }
 
     fn record_time(&mut self, ts: &str) -> Result<(), (UnreadableReason, String)> {
@@ -2965,40 +3068,47 @@ impl TranscriptParseState {
     }
 
     fn add_prefix_target(
-        known_prev_bytes: &BTreeMap<(String, String), u64>,
+        known_prev_bytes: &BTreeMap<(String, String), BTreeSet<u64>>,
         target_bytes: &mut BTreeSet<u64>,
         prev_whole: u64,
         program: &str,
         sid: &str,
     ) {
-        if let Some(&t) = known_prev_bytes.get(&(program.to_owned(), sid.to_owned()))
-            && t > prev_whole
-        {
-            target_bytes.insert(t);
+        if let Some(targets) = known_prev_bytes.get(&(program.to_owned(), sid.to_owned())) {
+            for &t in targets {
+                if t > prev_whole {
+                    target_bytes.insert(t);
+                }
+            }
         }
     }
 
     fn push(
         &mut self,
         meta: TranscriptLineMeta,
-        known_prev_bytes: &BTreeMap<(String, String), u64>,
+        known_prev_bytes: &BTreeMap<(String, String), BTreeSet<u64>>,
         target_bytes: &mut BTreeSet<u64>,
         prev_whole: u64,
     ) -> Result<(), (UnreadableReason, String)> {
         let line_idx = self.lines;
         self.lines += 1;
 
+        if let Some(ref key) = meta.duplicate_key {
+            return Err((
+                UnreadableReason::InvalidJson,
+                format!("duplicate JSON key `{key}` in transcript line"),
+            ));
+        }
         if meta.bad_line_type {
             return Err((
                 UnreadableReason::InvalidField,
-                "transcript line `type` exceeds maximum length or has invalid unicode".into(),
+                "transcript line `type` must be a valid short string".into(),
             ));
         }
         if meta.bad_record_type {
             return Err((
                 UnreadableReason::InvalidField,
-                "transcript line `record_type` exceeds maximum length or has invalid unicode"
-                    .into(),
+                "transcript line `record_type` must be a valid short string".into(),
             ));
         }
         if meta.bad_timestamp {
@@ -3019,11 +3129,26 @@ impl TranscriptParseState {
                 format!("transcript `{field}` contains invalid unicode"),
             ));
         }
+        if let Some(field) = meta.bad_type_id {
+            return Err((
+                UnreadableReason::InvalidField,
+                format!("transcript `{field}` must be a string"),
+            ));
+        }
+        if meta.bad_is_sidechain {
+            return Err((
+                UnreadableReason::InvalidField,
+                "transcript `isSidechain` must be a boolean".into(),
+            ));
+        }
 
         let is_legacy_codex_header = line_idx == 0
             && meta.line_type.is_none()
             && meta.record_type.is_none()
-            && (meta.top_id.is_some() || meta.top_id_too_long || meta.top_id_invalid)
+            && (meta.top_id.is_some()
+                || meta.top_id_too_long
+                || meta.top_id_invalid
+                || meta.top_id_bad_type)
             && meta.timestamp.is_some()
             && !meta.has_claude_session_id;
 
@@ -3045,6 +3170,26 @@ impl TranscriptParseState {
                 UnreadableReason::InvalidField,
                 "mixed claude-code and codex lines in one transcript".into(),
             ));
+        }
+
+        if self.saw_codex {
+            if self.pending_codex_payload_bad_type {
+                return Err((
+                    UnreadableReason::InvalidField,
+                    "codex payload.session_id must be a string".into(),
+                ));
+            }
+            for sid in std::mem::take(&mut self.pending_codex_payload_sids) {
+                if self.codex_session_ids.insert(sid.clone()) {
+                    Self::add_prefix_target(
+                        known_prev_bytes,
+                        target_bytes,
+                        prev_whole,
+                        "codex",
+                        &sid,
+                    );
+                }
+            }
         }
 
         let kind = if let Some(lt) = meta.line_type.as_deref() {
@@ -3073,16 +3218,12 @@ impl TranscriptParseState {
         };
         *self.line_counts.entry(kind.clone()).or_insert(0) += 1;
 
-        if kind == "file-history-snapshot" && meta.snapshot_bad_timestamp {
-            return Err((
-                UnreadableReason::InvalidCreated,
-                "file-history-snapshot snapshot.timestamp is not a valid RFC 3339 string".into(),
-            ));
-        }
-
+        // Validate every present timestamp field independently (never skipping
+        // `payload.timestamp` or `snapshot.timestamp` when top-level `timestamp` exists).
         if let Some(ref ts) = meta.timestamp {
             self.record_time(ts)?;
-        } else if kind == "session_meta" {
+        }
+        if kind == "session_meta" {
             if meta.payload_bad_timestamp {
                 return Err((
                     UnreadableReason::InvalidCreated,
@@ -3092,30 +3233,28 @@ impl TranscriptParseState {
             if let Some(ref ts) = meta.payload_timestamp {
                 self.record_time(ts)?;
             }
-        } else if kind == "file-history-snapshot"
-            && let Some(ref ts) = meta.snapshot_timestamp
-        {
-            self.record_time(ts)?;
+        }
+        if kind == "file-history-snapshot" {
+            if meta.snapshot_bad_timestamp {
+                return Err((
+                    UnreadableReason::InvalidCreated,
+                    "file-history-snapshot snapshot.timestamp is not a valid RFC 3339 string"
+                        .into(),
+                ));
+            }
+            if let Some(ref ts) = meta.snapshot_timestamp {
+                self.record_time(ts)?;
+            }
         }
 
-        if let Some(sid) = meta.session_id.or(meta.snake_session_id) {
+        if let Some(sid) = meta.session_id {
             if !is_valid_transcript_session_id(&sid) {
                 return Err((
                     UnreadableReason::InvalidField,
                     "invalid `sessionId` value in transcript".into(),
                 ));
             }
-            if self.saw_codex {
-                if self.codex_session_ids.insert(sid.clone()) {
-                    Self::add_prefix_target(
-                        known_prev_bytes,
-                        target_bytes,
-                        prev_whole,
-                        "codex",
-                        &sid,
-                    );
-                }
-            } else if self.claude_session_ids.insert(sid.clone()) {
+            if self.claude_session_ids.insert(sid.clone()) {
                 Self::add_prefix_target(
                     known_prev_bytes,
                     target_bytes,
@@ -3138,15 +3277,56 @@ impl TranscriptParseState {
             }
         }
 
-        if !self.saw_codex
-            && let Some(sidechain) = meta.is_sidechain
-        {
-            match self.claude_all_sidechain {
-                None => self.claude_all_sidechain = Some(sidechain),
-                Some(prev) if prev != sidechain => self.claude_all_sidechain = Some(false),
-                Some(_) => {}
+        if let Some(sid) = meta.snake_session_id {
+            if !is_valid_transcript_session_id(&sid) {
+                return Err((
+                    UnreadableReason::InvalidField,
+                    "invalid `session_id` value in transcript".into(),
+                ));
             }
-            if sidechain && let Some(aid) = meta.agent_id {
+            if self.snake_session_ids.insert(sid.clone()) {
+                if !self.saw_codex {
+                    Self::add_prefix_target(
+                        known_prev_bytes,
+                        target_bytes,
+                        prev_whole,
+                        "claude-code",
+                        &sid,
+                    );
+                    for aid in &self.claude_sidechain_agents {
+                        let combined = format!("{sid}:agent:{aid}");
+                        if is_valid_transcript_session_id(&combined) {
+                            Self::add_prefix_target(
+                                known_prev_bytes,
+                                target_bytes,
+                                prev_whole,
+                                "claude-code",
+                                &combined,
+                            );
+                        }
+                    }
+                }
+                if !self.saw_claude {
+                    Self::add_prefix_target(
+                        known_prev_bytes,
+                        target_bytes,
+                        prev_whole,
+                        "codex",
+                        &sid,
+                    );
+                }
+            }
+        }
+
+        if !self.saw_codex {
+            if let Some(sidechain) = meta.is_sidechain {
+                if sidechain {
+                    self.saw_sidechain_true = true;
+                } else {
+                    self.saw_sidechain_false = true;
+                }
+            }
+            if let Some(aid) = meta.agent_id {
                 if aid.len() > MAX_TRANSCRIPT_AGENT_ID_BYTES || !is_valid_transcript_session_id(&aid)
                 {
                     return Err((
@@ -3154,8 +3334,10 @@ impl TranscriptParseState {
                         "invalid `agentId` value in transcript".into(),
                     ));
                 }
-                if self.claude_sidechain_agents.insert(aid.clone()) {
-                    for base in &self.claude_session_ids {
+                if meta.is_sidechain == Some(true)
+                    && self.claude_sidechain_agents.insert(aid.clone())
+                {
+                    for base in self.claude_session_ids.union(&self.snake_session_ids) {
                         let combined = format!("{base}:agent:{aid}");
                         if is_valid_transcript_session_id(&combined) {
                             Self::add_prefix_target(
@@ -3184,6 +3366,18 @@ impl TranscriptParseState {
                     "codex session_meta id contains invalid unicode".into(),
                 ));
             }
+            if meta.payload_id_bad_type || meta.top_id_bad_type {
+                return Err((
+                    UnreadableReason::InvalidField,
+                    "codex session_meta id must be a string".into(),
+                ));
+            }
+            if meta.payload_session_id_bad_type {
+                return Err((
+                    UnreadableReason::InvalidField,
+                    "codex payload.session_id must be a string".into(),
+                ));
+            }
             for sid in [meta.payload_id, meta.payload_session_id, meta.top_id]
                 .into_iter()
                 .flatten()
@@ -3204,23 +3398,52 @@ impl TranscriptParseState {
                     );
                 }
             }
-        } else if let Some(sid) = meta.payload_session_id
-            && self.saw_codex
-        {
-            if !is_valid_transcript_session_id(&sid) {
-                return Err((
-                    UnreadableReason::InvalidField,
-                    "invalid codex payload.session_id".into(),
-                ));
+        } else {
+            if meta.payload_session_id_bad_type {
+                if self.saw_codex {
+                    return Err((
+                        UnreadableReason::InvalidField,
+                        "codex payload.session_id must be a string".into(),
+                    ));
+                }
+                if !self.saw_claude {
+                    self.pending_codex_payload_bad_type = true;
+                }
             }
-            if self.codex_session_ids.insert(sid.clone()) {
-                Self::add_prefix_target(
-                    known_prev_bytes,
-                    target_bytes,
-                    prev_whole,
-                    "codex",
-                    &sid,
-                );
+            if let Some(sid) = meta.payload_session_id {
+                if self.saw_codex {
+                    if !is_valid_transcript_session_id(&sid) {
+                        return Err((
+                            UnreadableReason::InvalidField,
+                            "invalid codex payload.session_id".into(),
+                        ));
+                    }
+                    if self.codex_session_ids.insert(sid.clone()) {
+                        Self::add_prefix_target(
+                            known_prev_bytes,
+                            target_bytes,
+                            prev_whole,
+                            "codex",
+                            &sid,
+                        );
+                    }
+                } else if !self.saw_claude {
+                    if !is_valid_transcript_session_id(&sid) {
+                        return Err((
+                            UnreadableReason::InvalidField,
+                            "invalid payload.session_id value in transcript".into(),
+                        ));
+                    }
+                    if self.pending_codex_payload_sids.insert(sid.clone()) {
+                        Self::add_prefix_target(
+                            known_prev_bytes,
+                            target_bytes,
+                            prev_whole,
+                            "codex",
+                            &sid,
+                        );
+                    }
+                }
             }
         }
 
@@ -3228,7 +3451,7 @@ impl TranscriptParseState {
     }
 
     fn finish(
-        self,
+        mut self,
         file_stem: &str,
         bytes: u64,
         file_digest: String,
@@ -3244,6 +3467,7 @@ impl TranscriptParseState {
             ));
         }
         let (program, session_id) = if self.saw_claude {
+            self.claude_session_ids.extend(self.snake_session_ids);
             let base = match self.claude_session_ids.len() {
                 0 => {
                     return Err(TranscriptReadError::new(
@@ -3271,9 +3495,14 @@ impl TranscriptParseState {
                     }
                 }
             };
-            let sid = if self.claude_all_sidechain == Some(true)
-                && !self.claude_sidechain_agents.is_empty()
-            {
+            if self.saw_sidechain_true && self.saw_sidechain_false {
+                return Err(TranscriptReadError::new(
+                    UnreadableReason::InvalidField,
+                    "claude-code transcript mixes sidechain and non-sidechain lines".into(),
+                    had_several_ids,
+                ));
+            }
+            let sid = if self.saw_sidechain_true && !self.claude_sidechain_agents.is_empty() {
                 let aid = match self.claude_sidechain_agents.len() {
                     1 => self
                         .claude_sidechain_agents
@@ -3319,6 +3548,7 @@ impl TranscriptParseState {
             };
             ("claude-code", sid)
         } else if self.saw_codex {
+            self.codex_session_ids.extend(self.snake_session_ids);
             let sid = match self.codex_session_ids.len() {
                 0 => {
                     return Err(TranscriptReadError::new(
@@ -3477,7 +3707,7 @@ fn hash_line_with_targets(
 fn read_and_parse_transcript(
     path: &Path,
     ancestors: &[DirIdentity],
-    known_prev_bytes: &BTreeMap<(String, String), u64>,
+    known_prev_bytes: &BTreeMap<(String, String), BTreeSet<u64>>,
     file_stem: &str,
     after_file_read: Option<AfterFileRead<'_>>,
 ) -> Result<ParsedTranscript, TranscriptReadError> {
@@ -3657,24 +3887,28 @@ fn read_and_parse_transcript(
                 unfinished_last_line_bytes,
                 prefix_digests,
             )?;
-            // If a tampered file moved its session id past `target`, compute `0..target`
-            // from this SAME open descriptor (never opening the path a second time).
-            if let Some(&target) = known_prev_bytes
-                .get(&(parsed.program.to_owned(), parsed.session_id.clone()))
-                && target > 0
-                && target < parsed.bytes
-                && !parsed.prefix_digests.contains_key(&target)
+            // If a tampered file moved its session id past any target length, compute
+            // `0..target` from this SAME open descriptor (never opening the path twice).
+            if let Some(targets) =
+                known_prev_bytes.get(&(parsed.program.to_owned(), parsed.session_id.clone()))
             {
-                match hash_fd_prefix(&mut file, target) {
-                    Ok(dig) => {
-                        parsed.prefix_digests.insert(target, dig);
-                    }
-                    Err(e) => {
-                        return Err(TranscriptReadError::new(
-                            UnreadableReason::IoError,
-                            e.to_string(),
-                            parsed.had_several_ids,
-                        ));
+                for &target in targets {
+                    if target > 0
+                        && target < parsed.bytes
+                        && !parsed.prefix_digests.contains_key(&target)
+                    {
+                        match hash_fd_prefix(&mut file, target) {
+                            Ok(dig) => {
+                                parsed.prefix_digests.insert(target, dig);
+                            }
+                            Err(e) => {
+                                return Err(TranscriptReadError::new(
+                                    UnreadableReason::IoError,
+                                    e.to_string(),
+                                    parsed.had_several_ids,
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -3796,10 +4030,15 @@ fn walk_transcript_dir(
             }
         } else if kind.is_file() {
             if name.ends_with(".jsonl") {
+                let abs_path = entry.path();
+                let scan_len = fs::symlink_metadata(&abs_path)
+                    .map(|m| m.len())
+                    .unwrap_or(u64::MAX);
                 entries.push(TranscriptEntry {
                     rel_path: child_rel,
-                    abs_path: entry.path(),
+                    abs_path,
                     ancestors: Arc::clone(&ancestors),
+                    scan_len,
                 });
             } else {
                 left_out.record(
@@ -3822,8 +4061,21 @@ fn scan_transcript_sources(canon_sources: &[PathBuf]) -> Result<TranscriptScan, 
     let mut entries = Vec::new();
     let mut left_out = LeftOutTracker::default();
     let multi = canon_sources.len() > 1;
-    let empty_ancestors: Arc<[DirIdentity]> = Arc::from([]);
     for (idx, source) in canon_sources.iter().enumerate() {
+        let source_id = dir_identity(source)
+            .map_err(|e| {
+                PlaneError::InvalidInput(format!(
+                    "transcript source {} is not readable: {e}",
+                    source.display()
+                ))
+            })?
+            .ok_or_else(|| {
+                PlaneError::InvalidInput(format!(
+                    "transcript source path is not a regular directory: {}",
+                    source.display()
+                ))
+            })?;
+        let root_ancestors = extend_ancestors(&[], source_id);
         let prefix = if multi {
             format!("source-{idx}")
         } else {
@@ -3833,7 +4085,7 @@ fn scan_transcript_sources(canon_sources: &[PathBuf]) -> Result<TranscriptScan, 
             source,
             &prefix,
             0,
-            Arc::clone(&empty_ancestors),
+            root_ancestors,
             &mut entries,
             &mut left_out,
         );
@@ -3909,6 +4161,165 @@ pub fn import_transcripts(
     import_transcripts_with(profile, sources, options, &ImportHooks::default())
 }
 
+/// Check for conflicting snapshots of the same session within `parsed_files`
+/// (grouped by `(program, session_id)` and checked shortest-first) BEFORE creating
+/// a brand-new profile directory or lock file.
+fn check_in_run_transcript_conflicts(
+    parsed_files: &mut Vec<ParsedTranscriptFile>,
+    left_out: &mut LeftOutTracker,
+    files_with_several_ids: &mut usize,
+) -> ConflictTracker {
+    let mut conflicts = ConflictTracker::new("transcript");
+    let mut by_session: BTreeMap<(String, String), Vec<(ParsedTranscriptFile, u8)>> =
+        BTreeMap::new();
+    let total_cap = parsed_files.len();
+    for item in std::mem::take(parsed_files) {
+        let key = (item.parsed.program.to_owned(), item.parsed.session_id.clone());
+        by_session.entry(key).or_default().push((item, 0));
+    }
+    let mut retained = Vec::with_capacity(total_cap);
+
+    for (key, mut session_items) in by_session {
+        let mut prev: Option<(u64, String, String)> = None;
+        let mut seen_versions: BTreeSet<(u64, String)> = BTreeSet::new();
+        while !session_items.is_empty() {
+            session_items.sort_by(|(a, _), (b, _)| {
+                (
+                    b.parsed.bytes,
+                    b.parsed.file_digest.as_str(),
+                    b.entry.rel_path.as_str(),
+                )
+                    .cmp(&(
+                        a.parsed.bytes,
+                        a.parsed.file_digest.as_str(),
+                        a.entry.rel_path.as_str(),
+                    ))
+            });
+            let (mut item, reread_count) = session_items.pop().expect("non-empty checked");
+            let ver = (item.parsed.bytes, item.parsed.file_digest.clone());
+            if seen_versions.contains(&ver) {
+                retained.push(item);
+                continue;
+            }
+            let label = format!("{}/{}", item.parsed.program, item.parsed.session_id);
+            if let Some((p_bytes, ref p_digest, ref p_path)) = prev {
+                if item.parsed.bytes > p_bytes && !item.parsed.prefix_digests.contains_key(&p_bytes)
+                {
+                    let stem = item
+                        .entry
+                        .abs_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    let mut targets: BTreeMap<(String, String), BTreeSet<u64>> = BTreeMap::new();
+                    let target_set = targets.entry(key.clone()).or_default();
+                    target_set.insert(p_bytes);
+                    for (other, _) in &session_items {
+                        target_set.insert(other.parsed.bytes);
+                    }
+                    let prev_several = item.parsed.had_several_ids;
+                    let old_bytes = item.parsed.bytes;
+                    match read_and_parse_transcript(
+                        &item.entry.abs_path,
+                        &item.entry.ancestors,
+                        &targets,
+                        stem,
+                        None,
+                    ) {
+                        Ok(reread) => {
+                            if !prev_several && reread.had_several_ids {
+                                *files_with_several_ids += 1;
+                            }
+                            if (reread.program, reread.session_id.as_str())
+                                != (key.0.as_str(), key.1.as_str())
+                            {
+                                left_out.record(
+                                    item.entry.rel_path,
+                                    UnreadableReason::ChangedDuringRead,
+                                    "transcript identity changed while checking in-run conflicts"
+                                        .into(),
+                                );
+                                continue;
+                            }
+                            item.parsed = reread;
+                            if seen_versions
+                                .contains(&(item.parsed.bytes, item.parsed.file_digest.clone()))
+                            {
+                                retained.push(item);
+                                continue;
+                            }
+                            if item.parsed.bytes > old_bytes
+                                && reread_count < 2
+                                && session_items
+                                    .iter()
+                                    .any(|(other, _)| other.parsed.bytes < item.parsed.bytes)
+                            {
+                                session_items.push((item, reread_count + 1));
+                                continue;
+                            }
+                        }
+                        Err(err) => {
+                            if !prev_several && err.had_several_ids {
+                                *files_with_several_ids += 1;
+                            }
+                            left_out.record(item.entry.rel_path, err.reason, err.detail);
+                            continue;
+                        }
+                    }
+                }
+                if item.parsed.bytes > p_bytes {
+                    match item.parsed.prefix_digests.get(&p_bytes) {
+                        Some(prefix_digest) if prefix_digest == p_digest => {
+                            seen_versions
+                                .insert((item.parsed.bytes, item.parsed.file_digest.clone()));
+                            prev = Some((
+                                item.parsed.bytes,
+                                item.parsed.file_digest.clone(),
+                                item.entry.rel_path.clone(),
+                            ));
+                        }
+                        Some(prefix_digest) => {
+                            conflicts.record(
+                                &item.entry.rel_path,
+                                &label,
+                                format!(
+                                    "archive file `{p_path}` prefix digest {p_digest} (first {p_bytes} bytes)"
+                                ),
+                                prefix_digest,
+                            );
+                        }
+                        None => {
+                            left_out.record(
+                                item.entry.rel_path,
+                                UnreadableReason::ChangedDuringRead,
+                                "missing single-pass prefix digest for prior snapshot".into(),
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    conflicts.record(
+                        &item.entry.rel_path,
+                        &label,
+                        format!("archive file `{p_path}` digest {p_digest} ({p_bytes} bytes)"),
+                        &format!("{} ({} bytes)", item.parsed.file_digest, item.parsed.bytes),
+                    );
+                }
+            } else {
+                seen_versions.insert(ver);
+                prev = Some((
+                    item.parsed.bytes,
+                    item.parsed.file_digest.clone(),
+                    item.entry.rel_path.clone(),
+                ));
+            }
+            retained.push(item);
+        }
+    }
+    *parsed_files = retained;
+    conflicts
+}
+
 fn import_transcripts_with(
     profile: &Path,
     sources: &[PathBuf],
@@ -3932,25 +4343,31 @@ fn import_transcripts_with(
     }
 
     let TranscriptScan {
-        entries,
+        mut entries,
         mut left_out,
     } = scan_transcript_sources(&canon_sources)?;
     let source_refs: Vec<&Path> = canon_sources.iter().map(PathBuf::as_path).collect();
-    let mut ctx = open_import_context(profile, &source_refs)?;
+    let mut ctx = open_import_context(profile, &source_refs, options.dry_run)?;
 
     let files_seen = entries.len() + left_out.total;
-    let mut known_prev_bytes: BTreeMap<(String, String), u64> = ctx
-        .atlas
-        .transcripts
-        .iter()
-        .map(|(k, proj)| (k.clone(), proj.bytes))
-        .collect();
+    // Order Phase A shortest-first (`scan_len` ascending, then `rel_path`) so shorter
+    // snapshots of a session are read first and every longer snapshot computes all
+    // required prefix digests in ONE pass from ONE open descriptor regardless of
+    // `--transcripts` source-folder order or filenames.
+    entries.sort_by(|a, b| (a.scan_len, a.rel_path.as_str()).cmp(&(b.scan_len, b.rel_path.as_str())));
+    let mut known_prev_bytes: BTreeMap<(String, String), BTreeSet<u64>> = BTreeMap::new();
+    for (k, proj) in &ctx.atlas.transcripts {
+        known_prev_bytes
+            .entry(k.clone())
+            .or_default()
+            .insert(proj.bytes);
+    }
     let mut files_with_several_ids = 0usize;
     let mut parsed_files: Vec<ParsedTranscriptFile> = Vec::with_capacity(entries.len());
 
     // Phase A: read and parse each scanned file once from one descriptor.
     // No profile directory is created yet on a new profile so refused unreadable
-    // runs and `--dry-run` leave the filesystem untouched.
+    // runs, in-run conflicts, and `--dry-run` leave the filesystem untouched.
     for entry in entries {
         let stem = entry
             .abs_path
@@ -3970,8 +4387,8 @@ fn import_transcripts_with(
                 }
                 known_prev_bytes
                     .entry((parsed.program.to_owned(), parsed.session_id.clone()))
-                    .and_modify(|b| *b = (*b).max(parsed.bytes))
-                    .or_insert(parsed.bytes);
+                    .or_default()
+                    .insert(parsed.bytes);
                 parsed_files.push(ParsedTranscriptFile { entry, parsed });
             }
             Err(err) => {
@@ -3980,17 +4397,6 @@ fn import_transcripts_with(
                 }
                 left_out.record(entry.rel_path, err.reason, err.detail);
             }
-        }
-    }
-
-    // Refuse unreadable files before creating a brand-new profile; otherwise take
-    // the profile lock FIRST and reload what stands in witness.log before planning.
-    if ctx.existing_jail.is_none() {
-        if !options.skip_unreadable && left_out.total > 0 {
-            return Err(PlaneError::InvalidInput(left_out.summary_error()));
-        }
-        if !options.dry_run && !parsed_files.is_empty() {
-            ctx.ensure_locked_and_loaded(profile)?;
         }
     }
 
@@ -4014,9 +4420,29 @@ fn import_transcripts_with(
             ))
     });
 
-    // Phase B: plan every snapshot sequentially against what stands in `ctx.atlas`.
-    // `planned_latest` advances row by row so `previous` chains properly even inside
-    // a single batch after another importer raced on a new profile.
+    // Refuse in-run conflicts or unreadable files BEFORE creating a brand-new profile;
+    // otherwise take the profile locks (`server.lock`, then `stores.lock`) FIRST and
+    // reload what stands in witness.log before planning.
+    if ctx.existing_jail.is_none() {
+        let in_run_conflicts = check_in_run_transcript_conflicts(
+            &mut parsed_files,
+            &mut left_out,
+            &mut files_with_several_ids,
+        );
+        if in_run_conflicts.total > 0 {
+            return Err(PlaneError::OperationTaken(in_run_conflicts.summary_error()));
+        }
+        if !options.skip_unreadable && left_out.total > 0 {
+            return Err(PlaneError::InvalidInput(left_out.summary_error()));
+        }
+        if !options.dry_run && !parsed_files.is_empty() {
+            ctx.ensure_locked_and_loaded(profile)?;
+        }
+    }
+
+    // Phase B: plan every snapshot sequentially per session against what stands in
+    // `ctx.atlas`. `planned_latest` advances row by row so `previous` chains properly
+    // even inside a single batch after another importer raced on a new profile.
     let mut transcripts = 0usize;
     let mut new_count = 0usize;
     let mut grown_count = 0usize;
@@ -4044,25 +4470,217 @@ fn import_transcripts_with(
         .collect();
     let mut planned_versions: BTreeSet<(String, String, u64, String)> = BTreeSet::new();
     let mut to_write: Vec<PendingTranscriptRow> = Vec::new();
-
-    for mut item in parsed_files {
+    let mut by_session: BTreeMap<(String, String), Vec<(ParsedTranscriptFile, u8)>> =
+        BTreeMap::new();
+    for item in parsed_files {
         let key = (item.parsed.program.to_owned(), item.parsed.session_id.clone());
-        let label = format!("{}/{}", item.parsed.program, item.parsed.session_id);
+        by_session.entry(key).or_default().push((item, 0));
+    }
 
-        // Any snapshot matching ANY version already stored (or already planned in this run)
-        // with the exact same byte count and digest counts as `already_there`.
-        if ctx.atlas.has_transcript_version(
-            item.parsed.program,
-            &item.parsed.session_id,
-            item.parsed.bytes,
-            &item.parsed.file_digest,
-        ) || planned_versions.contains(&(
-            item.parsed.program.to_owned(),
-            item.parsed.session_id.clone(),
-            item.parsed.bytes,
-            item.parsed.file_digest.clone(),
-        )) {
-            already_there += 1;
+    for (key, mut session_items) in by_session {
+        while !session_items.is_empty() {
+            // Sort descending so `pop()` always yields the shortest pending snapshot.
+            session_items.sort_by(|(a, _), (b, _)| {
+                (
+                    b.parsed.bytes,
+                    b.parsed.file_digest.as_str(),
+                    b.entry.rel_path.as_str(),
+                )
+                    .cmp(&(
+                        a.parsed.bytes,
+                        a.parsed.file_digest.as_str(),
+                        a.entry.rel_path.as_str(),
+                    ))
+            });
+            let (mut item, reread_count) = session_items.pop().expect("non-empty checked");
+            let label = format!("{}/{}", item.parsed.program, item.parsed.session_id);
+
+            // Any snapshot matching ANY version already stored (or already planned in this run)
+            // with the exact same byte count and digest counts as `already_there`.
+            if ctx.atlas.has_transcript_version(
+                item.parsed.program,
+                &item.parsed.session_id,
+                item.parsed.bytes,
+                &item.parsed.file_digest,
+            ) || planned_versions.contains(&(
+                item.parsed.program.to_owned(),
+                item.parsed.session_id.clone(),
+                item.parsed.bytes,
+                item.parsed.file_digest.clone(),
+            )) {
+                already_there += 1;
+                record_accepted_transcript_stats(
+                    &item.parsed,
+                    &mut transcripts,
+                    &mut first_date,
+                    &mut last_date,
+                    &mut unfinished_last_line_files,
+                    &mut unfinished_last_line_bytes,
+                );
+                continue;
+            }
+
+            let previous = if let Some(prior) = planned_latest.get(&key) {
+                // Only reached when another importer created `prior` while this run was
+                // in Phase A on a brand-new profile (or on a rare `scan_len`/`whole_bytes`
+                // inversion): re-read this file once from one descriptor with `prior.bytes`
+                // and every pending snapshot length of this session as single-pass targets.
+                if item.parsed.bytes > prior.bytes
+                    && !item.parsed.prefix_digests.contains_key(&prior.bytes)
+                {
+                    let stem = item
+                        .entry
+                        .abs_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    let mut raced_targets: BTreeMap<(String, String), BTreeSet<u64>> =
+                        BTreeMap::new();
+                    let target_set = raced_targets.entry(key.clone()).or_default();
+                    target_set.insert(prior.bytes);
+                    for (other, _) in &session_items {
+                        target_set.insert(other.parsed.bytes);
+                    }
+                    let prev_several = item.parsed.had_several_ids;
+                    let old_bytes = item.parsed.bytes;
+                    match read_and_parse_transcript(
+                        &item.entry.abs_path,
+                        &item.entry.ancestors,
+                        &raced_targets,
+                        stem,
+                        None,
+                    ) {
+                        Ok(reread) => {
+                            if !prev_several && reread.had_several_ids {
+                                files_with_several_ids += 1;
+                            }
+                            item.parsed = reread;
+                        }
+                        Err(err) => {
+                            if !prev_several && err.had_several_ids {
+                                files_with_several_ids += 1;
+                            }
+                            left_out.record(item.entry.rel_path, err.reason, err.detail);
+                            continue;
+                        }
+                    }
+                    if (item.parsed.program, item.parsed.session_id.as_str())
+                        != (key.0.as_str(), key.1.as_str())
+                    {
+                        left_out.record(
+                            item.entry.rel_path,
+                            UnreadableReason::ChangedDuringRead,
+                            "transcript identity changed while resolving concurrent import".into(),
+                        );
+                        continue;
+                    }
+                    if ctx.atlas.has_transcript_version(
+                        item.parsed.program,
+                        &item.parsed.session_id,
+                        item.parsed.bytes,
+                        &item.parsed.file_digest,
+                    ) || planned_versions.contains(&(
+                        item.parsed.program.to_owned(),
+                        item.parsed.session_id.clone(),
+                        item.parsed.bytes,
+                        item.parsed.file_digest.clone(),
+                    )) {
+                        already_there += 1;
+                        record_accepted_transcript_stats(
+                            &item.parsed,
+                            &mut transcripts,
+                            &mut first_date,
+                            &mut last_date,
+                            &mut unfinished_last_line_files,
+                            &mut unfinished_last_line_bytes,
+                        );
+                        continue;
+                    }
+                    // If a live file grew past another pending snapshot of the same session
+                    // during the re-read, defer it behind the shorter snapshots so a genuine
+                    // intermediate snapshot never fails with a false `OP_ID_CONFLICT`.
+                    if item.parsed.bytes > old_bytes
+                        && reread_count < 2
+                        && session_items
+                            .iter()
+                            .any(|(other, _)| other.parsed.bytes < item.parsed.bytes)
+                    {
+                        session_items.push((item, reread_count + 1));
+                        continue;
+                    }
+                }
+
+                if item.parsed.bytes > prior.bytes {
+                    match item.parsed.prefix_digests.get(&prior.bytes) {
+                        Some(prefix_digest) if prefix_digest == &prior.file_digest => {
+                            Some(TranscriptPrevious {
+                                record_id: prior.record_id.clone(),
+                                bytes: prior.bytes,
+                                file_digest: prior.file_digest.clone(),
+                            })
+                        }
+                        Some(prefix_digest) => {
+                            conflicts.record(
+                                &item.entry.rel_path,
+                                &label,
+                                format!(
+                                    "{} prefix digest {} (first {} bytes)",
+                                    prior.origin_label, prior.file_digest, prior.bytes
+                                ),
+                                prefix_digest,
+                            );
+                            continue;
+                        }
+                        None => {
+                            left_out.record(
+                                item.entry.rel_path,
+                                UnreadableReason::ChangedDuringRead,
+                                "missing single-pass prefix digest for prior snapshot".into(),
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    conflicts.record(
+                        &item.entry.rel_path,
+                        &label,
+                        format!(
+                            "{} digest {} ({} bytes)",
+                            prior.origin_label, prior.file_digest, prior.bytes
+                        ),
+                        &format!("{} ({} bytes)", item.parsed.file_digest, item.parsed.bytes),
+                    );
+                    continue;
+                }
+            } else {
+                None
+            };
+
+            let record_id = imported_transcript_record_id(
+                item.parsed.program,
+                &item.parsed.session_id,
+                item.parsed.bytes,
+                &item.parsed.file_digest,
+            );
+            planned_versions.insert((
+                item.parsed.program.to_owned(),
+                item.parsed.session_id.clone(),
+                item.parsed.bytes,
+                item.parsed.file_digest.clone(),
+            ));
+            planned_latest.insert(
+                key.clone(),
+                PlannedTranscriptLatest {
+                    origin_label: format!("archive file `{}`", item.entry.rel_path),
+                    record_id: record_id.clone(),
+                    bytes: item.parsed.bytes,
+                    file_digest: item.parsed.file_digest.clone(),
+                },
+            );
+            new_count += 1;
+            if previous.is_some() {
+                grown_count += 1;
+            }
             record_accepted_transcript_stats(
                 &item.parsed,
                 &mut transcripts,
@@ -4071,163 +4689,18 @@ fn import_transcripts_with(
                 &mut unfinished_last_line_files,
                 &mut unfinished_last_line_bytes,
             );
-            continue;
-        }
-
-        let previous = if let Some(prior) = planned_latest.get(&key) {
-            // If another importer created `prior` while this run was in Phase A on a
-            // brand-new profile, re-read this file once from one descriptor with
-            // `prior.bytes` as the single-pass prefix target.
-            if item.parsed.bytes > prior.bytes
-                && !item.parsed.prefix_digests.contains_key(&prior.bytes)
-            {
-                let stem = item
-                    .entry
-                    .abs_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                let mut raced_targets = BTreeMap::new();
-                raced_targets.insert(key.clone(), prior.bytes);
-                match read_and_parse_transcript(
-                    &item.entry.abs_path,
-                    &item.entry.ancestors,
-                    &raced_targets,
-                    stem,
-                    None,
-                ) {
-                    Ok(reread) => {
-                        item.parsed = reread;
-                    }
-                    Err(err) => {
-                        left_out.record(item.entry.rel_path, err.reason, err.detail);
-                        continue;
-                    }
-                }
-                if (item.parsed.program, item.parsed.session_id.as_str())
-                    != (key.0.as_str(), key.1.as_str())
-                {
-                    left_out.record(
-                        item.entry.rel_path,
-                        UnreadableReason::ChangedDuringRead,
-                        "transcript identity changed while resolving concurrent import".into(),
-                    );
-                    continue;
-                }
-                if ctx.atlas.has_transcript_version(
-                    item.parsed.program,
-                    &item.parsed.session_id,
-                    item.parsed.bytes,
-                    &item.parsed.file_digest,
-                ) || planned_versions.contains(&(
-                    item.parsed.program.to_owned(),
-                    item.parsed.session_id.clone(),
-                    item.parsed.bytes,
-                    item.parsed.file_digest.clone(),
-                )) {
-                    already_there += 1;
-                    record_accepted_transcript_stats(
-                        &item.parsed,
-                        &mut transcripts,
-                        &mut first_date,
-                        &mut last_date,
-                        &mut unfinished_last_line_files,
-                        &mut unfinished_last_line_bytes,
-                    );
-                    continue;
-                }
-            }
-
-            if item.parsed.bytes > prior.bytes {
-                match item.parsed.prefix_digests.get(&prior.bytes) {
-                    Some(prefix_digest) if prefix_digest == &prior.file_digest => {
-                        Some(TranscriptPrevious {
-                            record_id: prior.record_id.clone(),
-                            bytes: prior.bytes,
-                            file_digest: prior.file_digest.clone(),
-                        })
-                    }
-                    Some(prefix_digest) => {
-                        conflicts.record(
-                            &item.entry.rel_path,
-                            &label,
-                            format!(
-                                "{} prefix digest {} (first {} bytes)",
-                                prior.origin_label, prior.file_digest, prior.bytes
-                            ),
-                            prefix_digest,
-                        );
-                        continue;
-                    }
-                    None => {
-                        left_out.record(
-                            item.entry.rel_path,
-                            UnreadableReason::ChangedDuringRead,
-                            "missing single-pass prefix digest for prior snapshot".into(),
-                        );
-                        continue;
-                    }
-                }
-            } else {
-                conflicts.record(
-                    &item.entry.rel_path,
-                    &label,
-                    format!(
-                        "{} digest {} ({} bytes)",
-                        prior.origin_label, prior.file_digest, prior.bytes
-                    ),
-                    &format!("{} ({} bytes)", item.parsed.file_digest, item.parsed.bytes),
-                );
-                continue;
-            }
-        } else {
-            None
-        };
-
-        let record_id = imported_transcript_record_id(
-            item.parsed.program,
-            &item.parsed.session_id,
-            item.parsed.bytes,
-            &item.parsed.file_digest,
-        );
-        planned_versions.insert((
-            item.parsed.program.to_owned(),
-            item.parsed.session_id.clone(),
-            item.parsed.bytes,
-            item.parsed.file_digest.clone(),
-        ));
-        planned_latest.insert(
-            key,
-            PlannedTranscriptLatest {
-                origin_label: format!("archive file `{}`", item.entry.rel_path),
-                record_id: record_id.clone(),
+            to_write.push(PendingTranscriptRow {
+                record_id,
+                program: item.parsed.program,
+                session_id: item.parsed.session_id,
+                first_time: item.parsed.first_time.map(|(_, s)| s),
+                last_time: item.parsed.last_time.map(|(_, s)| s),
+                line_counts: item.parsed.line_counts,
                 bytes: item.parsed.bytes,
-                file_digest: item.parsed.file_digest.clone(),
-            },
-        );
-        new_count += 1;
-        if previous.is_some() {
-            grown_count += 1;
+                file_digest: item.parsed.file_digest,
+                previous,
+            });
         }
-        record_accepted_transcript_stats(
-            &item.parsed,
-            &mut transcripts,
-            &mut first_date,
-            &mut last_date,
-            &mut unfinished_last_line_files,
-            &mut unfinished_last_line_bytes,
-        );
-        to_write.push(PendingTranscriptRow {
-            record_id,
-            program: item.parsed.program,
-            session_id: item.parsed.session_id,
-            first_time: item.parsed.first_time.map(|(_, s)| s),
-            last_time: item.parsed.last_time.map(|(_, s)| s),
-            line_counts: item.parsed.line_counts,
-            bytes: item.parsed.bytes,
-            file_digest: item.parsed.file_digest,
-            previous,
-        });
     }
 
     if conflicts.total > 0 {
@@ -6131,11 +6604,11 @@ mod tests {
         let (root, _) = profile("u8ad-principal-gate");
         let _cleanup = CleanupDir(root.clone());
 
-        let id32 = "imp_mail_0123456789abcdef0123456789abcdef";
+        let id32 = imported_mail_stable_id(MAIL_ARCHIVE_KIND, "p", 1, "Bob");
         let payload = JsonValue::obj(vec![
-            ("message_id", JsonValue::str_val(id32)),
+            ("message_id", JsonValue::str_val(&id32)),
             ("recipient", JsonValue::str_val("Bob")),
-            ("idempotency_key", JsonValue::str_val(id32)),
+            ("idempotency_key", JsonValue::str_val(&id32)),
             ("subject", JsonValue::str_val("s")),
             ("body_digest", JsonValue::str_val(blake3_hex(b"body"))),
             (
@@ -6195,7 +6668,7 @@ mod tests {
             .unwrap();
         let atlas = HostedAtlas::rebuild_from_witness(&ok_jail, "witness.log", "atlas.view")
             .expect("system/archive-importer must replay cleanly");
-        assert_eq!(atlas.mail[id32].sender, ARCHIVE_IMPORTER_PRINCIPAL);
+        assert_eq!(atlas.mail[&id32].sender, ARCHIVE_IMPORTER_PRINCIPAL);
     }
 
     #[test]
@@ -6601,18 +7074,33 @@ mod tests {
         }
 
         for who in ["Bob", "Carol"] {
-            // 1. `mail.inbox` and `mail.receipt` are not yet served methods and must not disclose bcc.
-            for method in ["mail.inbox", "mail.receipt"] {
+            // 1. Imported letters never enter a live mailbox, so neither bcc nor anything else
+            //    of them is in `mail.inbox` or `mail.events`. `mail.receipt` is not a method.
+            for (method, served) in [
+                ("mail.inbox", Some("messages")),
+                ("mail.events", Some("events")),
+                ("mail.receipt", None),
+            ] {
                 let res = fos
                     .call(who, true, &format!("op-{who}-{method}"), method, JsonValue::obj(vec![]))
                     .unwrap();
-                assert_eq!(
-                    res.get("error")
-                        .and_then(|e| e.get("code"))
-                        .and_then(JsonValue::as_str),
-                    Some("UNKNOWN_METHOD"),
-                    "{who} {method}: {res:?}"
-                );
+                match served {
+                    Some(rows) => assert_eq!(
+                        res.get("data")
+                            .and_then(|data| data.get(rows))
+                            .and_then(JsonValue::as_array)
+                            .map(|rows| rows.len()),
+                        Some(0),
+                        "{who} {method}: {res:?}"
+                    ),
+                    None => assert_eq!(
+                        res.get("error")
+                            .and_then(|e| e.get("code"))
+                            .and_then(JsonValue::as_str),
+                        Some("UNKNOWN_METHOD"),
+                        "{who} {method}: {res:?}"
+                    ),
+                }
                 let wire = res.to_canonical_string();
                 assert!(!wire.contains("SecretBccPrincipal") && !wire.contains("\"bcc\""));
             }
@@ -7453,7 +7941,15 @@ mod tests {
         }
         assert_eq!(
             live_targets,
-            BTreeSet::from(["lease.acquire", "mail.send"]),
+            BTreeSet::from([
+                "lease.acquire",
+                "mail.ack",
+                "mail.events",
+                "mail.inbox",
+                "mail.mark_read",
+                "mail.reply",
+                "mail.send",
+            ]),
             "live alias targets changed"
         );
         // Every remaining target in `resolve_compat_alias` is explicitly tracked here until
@@ -7464,15 +7960,10 @@ mod tests {
             "lease.release",
             "lease.renew",
             "lease.revoke",
-            "mail.ack",
             "mail.contact.list",
             "mail.contact.policy",
             "mail.contact.request",
             "mail.contact.respond",
-            "mail.events",
-            "mail.inbox",
-            "mail.mark_read",
-            "mail.reply",
             "mail.search",
             "session.start",
             "slot.acquire",
@@ -8462,7 +8953,7 @@ mod tests {
             .unwrap();
         let jail_pf = ProfileJail::open_existing(&prof_pf).unwrap();
         let log_before = fs::read(jail_pf.resolve_rel("witness.log").unwrap()).unwrap();
-        let ctx_pf = open_import_context(&prof_pf, &[src_all.as_path()]).unwrap();
+        let ctx_pf = open_import_context(&prof_pf, &[src_all.as_path()], false).unwrap();
         let v1_proj = ctx_pf.atlas.transcripts[&("codex".into(), "cx-both".into())].clone();
         let bad_prev = TranscriptPrevious {
             record_id: v1_proj.record_id.clone(),
@@ -9181,7 +9672,7 @@ mod tests {
             ])
         };
 
-        let id32 = "imp_mail_0123456789abcdef0123456789abcdef";
+        let id32 = imported_mail_stable_id(MAIL_ARCHIVE_KIND, "p", 1, "Bob");
 
         // 1. Empty recipient must be refused at replay.
         // 2. Unknown extra key in `imported` must be refused at replay.
@@ -9190,35 +9681,35 @@ mod tests {
         let bad_cases = [
             (
                 "empty-recipient",
-                make_payload(id32, "", base_origin(1, "2026-12-10T01:00:00Z", None)),
+                make_payload(&id32, "", base_origin(1, "2026-12-10T01:00:00Z", None)),
             ),
             (
                 "extra-origin-key",
                 make_payload(
-                    id32,
+                    &id32,
                     "Bob",
                     base_origin(1, "2026-12-10T01:00:00Z", Some(("body", "secret"))),
                 ),
             ),
             (
                 "negative-archive-id",
-                make_payload(id32, "Bob", base_origin(-1, "2026-12-10T01:00:00Z", None)),
+                make_payload(&id32, "Bob", base_origin(-1, "2026-12-10T01:00:00Z", None)),
             ),
             (
                 "feb-29-non-leap",
-                make_payload(id32, "Bob", base_origin(1, "2026-02-29T00:00:00Z", None)),
+                make_payload(&id32, "Bob", base_origin(1, "2026-02-29T00:00:00Z", None)),
             ),
             (
                 "feb-30",
-                make_payload(id32, "Bob", base_origin(1, "2026-02-30T00:00:00Z", None)),
+                make_payload(&id32, "Bob", base_origin(1, "2026-02-30T00:00:00Z", None)),
             ),
             (
                 "apr-31",
-                make_payload(id32, "Bob", base_origin(1, "2026-04-31T00:00:00Z", None)),
+                make_payload(&id32, "Bob", base_origin(1, "2026-04-31T00:00:00Z", None)),
             ),
             (
                 "not-a-date",
-                make_payload(id32, "Bob", base_origin(1, "not-a-date", None)),
+                make_payload(&id32, "Bob", base_origin(1, "not-a-date", None)),
             ),
         ];
         for (name, payload) in bad_cases {
@@ -9248,7 +9739,7 @@ mod tests {
             ARCHIVE_IMPORTER_PRINCIPAL,
             WitnessKind::MailDeliver,
             make_payload(
-                id32,
+                &id32,
                 "Bob",
                 base_origin(1, "2024-02-29T12:00:00.000000Z", None),
             ),
@@ -9395,7 +9886,7 @@ mod tests {
         };
 
         // 1. `--dry-run` on planted bad batch must refuse with the exact same error and write nothing.
-        let ctx_dry = open_import_context(&prof, &[src_v1.as_path()]).unwrap();
+        let ctx_dry = open_import_context(&prof, &[src_v1.as_path()], true).unwrap();
         let v1_proj = ctx_dry.atlas.transcripts[&("codex".into(), "cx-dry-pf".into())].clone();
         let dry_err = commit_import_records(
             &prof,
@@ -9416,7 +9907,7 @@ mod tests {
         );
 
         // 2. Real run on the exact same planted bad batch gives the exact same refusal and writes nothing.
-        let ctx_real = open_import_context(&prof, &[src_v1.as_path()]).unwrap();
+        let ctx_real = open_import_context(&prof, &[src_v1.as_path()], false).unwrap();
         let real_err = commit_import_records(
             &prof,
             ctx_real,
@@ -9436,7 +9927,7 @@ mod tests {
 
         // 3. Brand-new profile `--dry-run` with a planted bad mail row refuses and creates no dir.
         let new_prof = root.join("brand-new-dry-refused");
-        let ctx_new = open_import_context(&new_prof, &[src_v1.as_path()]).unwrap();
+        let ctx_new = open_import_context(&new_prof, &[src_v1.as_path()], true).unwrap();
         let bad_mail_row = PendingImportRow {
             stable_id: imported_mail_stable_id(MAIL_ARCHIVE_KIND, "p", 1, ""),
             project_slug: "p".into(),
@@ -9617,5 +10108,1026 @@ mod tests {
         )
         .expect_err("unrecorded shorter snapshot arriving in a later run must still conflict");
         assert!(matches!(conflict, PlaneError::OperationTaken(_)));
+    }
+
+    // -----------------------------------------------------------------------
+    // Repair verification tests for `#59544` (findings 1-9 of `#59537`).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn fos_u8ad_swapped_source_root_symlink_refused_for_transcripts_and_mail() {
+        let (root, _) = profile("u8ad-src-root-swap");
+        let _cleanup = CleanupDir(root.clone());
+
+        // 1. Transcript depth-0 root swap: `src/` itself becomes a symlink to `outside/`
+        //    between reading `01.jsonl` and `02.jsonl`.
+        let src = root.join("tr-src");
+        let moved = root.join("tr-moved");
+        let outside = root.join("tr-outside");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(
+            src.join("01.jsonl"),
+            codex_session_meta("cx-root-1", "2026-12-22T01:00:00Z", "ok").as_bytes(),
+        )
+        .unwrap();
+        fs::write(
+            src.join("02.jsonl"),
+            codex_session_meta("cx-root-2", "2026-12-22T01:00:00Z", "ok").as_bytes(),
+        )
+        .unwrap();
+        fs::write(
+            outside.join("02.jsonl"),
+            codex_session_meta("cx-escaped", "2026-12-22T01:00:00Z", "bad").as_bytes(),
+        )
+        .unwrap();
+
+        let swapped_tr = Cell::new(false);
+        let tr_hook = |path: &Path, _attempt: usize| {
+            if !swapped_tr.get() && path.ends_with("01.jsonl") {
+                swapped_tr.set(true);
+                fs::rename(&src, &moved).unwrap();
+                symlink(&outside, &src).unwrap();
+            }
+        };
+        let prof_tr = root.join("prof-tr");
+        let res_tr = import_transcripts_with(
+            &prof_tr,
+            std::slice::from_ref(&src),
+            &ImportOptions::default(),
+            &ImportHooks {
+                after_file_read: Some(&tr_hook),
+                stop_after_writes: None,
+                batch_size: None,
+            },
+        );
+        assert!(swapped_tr.get());
+        let err_tr = res_tr.expect_err("swapped transcript source root symlink must be refused");
+        assert!(
+            err_tr.to_string().contains("changed_during_read"),
+            "{err_tr}"
+        );
+        assert!(!prof_tr.exists());
+
+        // 2. Mail archive root swap: `archive/` itself becomes a symlink to `outside-arch/`
+        //    while preserving `projects/`'s `(dev, ino)` by moving it under `outside-arch/`.
+        let archive = root.join("mail-archive");
+        let moved_arch = root.join("mail-moved");
+        let outside_arch = root.join("mail-outside");
+        write_letter(
+            &archive,
+            "p",
+            ("2026", "01"),
+            "2026-01-01T00-00-00Z__a__1.md",
+            &format_letter(
+                1,
+                "Alice",
+                &["Bob"],
+                &[],
+                &[],
+                "inside-a",
+                "2026-01-01T00:00:00.000000Z",
+                None,
+                None,
+                "p",
+                "inside a\n",
+            ),
+        );
+        write_letter(
+            &archive,
+            "p",
+            ("2026", "02"),
+            "2026-02-01T00-00-00Z__b__2.md",
+            &format_letter(
+                2,
+                "Alice",
+                &["Bob"],
+                &[],
+                &[],
+                "inside-b",
+                "2026-02-01T00:00:00.000000Z",
+                None,
+                None,
+                "p",
+                "inside b\n",
+            ),
+        );
+        let evil_letter = format_letter(
+            2,
+            "Mallory",
+            &["Bob"],
+            &[],
+            &[],
+            "OUTSIDE_ARCHIVE_ROOT_ESCAPE",
+            "2026-02-01T00:00:00.000000Z",
+            None,
+            None,
+            "p",
+            "escaped\n",
+        );
+
+        let swapped_mail = Cell::new(false);
+        let mail_hook = |path: &Path, _attempt: usize| {
+            if !swapped_mail.get() && path.ends_with("2026-01-01T00-00-00Z__a__1.md") {
+                swapped_mail.set(true);
+                fs::rename(&archive, &moved_arch).unwrap();
+                fs::create_dir_all(&outside_arch).unwrap();
+                fs::rename(moved_arch.join("projects"), outside_arch.join("projects")).unwrap();
+                fs::write(
+                    outside_arch.join("projects/p/messages/2026/02/2026-02-01T00-00-00Z__b__2.md"),
+                    evil_letter.as_bytes(),
+                )
+                .unwrap();
+                symlink(&outside_arch, &archive).unwrap();
+            }
+        };
+        let prof_mail = root.join("prof-mail");
+        let res_mail = import_mail_archive_with(
+            &prof_mail,
+            &archive,
+            &ImportOptions::default(),
+            &ImportHooks {
+                after_file_read: Some(&mail_hook),
+                stop_after_writes: None,
+                batch_size: None,
+            },
+        );
+        assert!(swapped_mail.get());
+        let err_mail = res_mail.expect_err("swapped mail archive root symlink must be refused");
+        assert!(
+            err_mail.to_string().contains("changed_during_read"),
+            "{err_mail}"
+        );
+        assert!(!prof_mail.exists());
+    }
+
+    #[test]
+    fn fos_u8ad_transcript_single_open_reverse_order_and_live_growth_no_false_conflict() {
+        let (root, _) = profile("u8ad-single-open-live");
+        let _cleanup = CleanupDir(root.clone());
+
+        let l1 = codex_session_meta("cx-so", "2026-12-22T01:00:00Z", "instr");
+        let l2 = codex_event_line("2026-12-22T01:01:00Z", "in2", "out2");
+        let l3 = codex_event_line("2026-12-22T01:02:00Z", "in3", "out3");
+        let marker_big = codex_session_meta("cx-marker", "2026-12-22T01:05:00Z", &"m".repeat(512));
+
+        // 1. Reverse folder order `[dir_new, dir_old]` must open `a_v2.jsonl` ONLY ONCE:
+        //    removing `a_v2.jsonl` after Phase A finishes reading `z_marker.jsonl` fails
+        //    if Phase B attempts a second open of `a_v2.jsonl`.
+        let dir_new = root.join("dir-new");
+        let dir_old = root.join("dir-old");
+        fs::create_dir_all(&dir_new).unwrap();
+        fs::create_dir_all(&dir_old).unwrap();
+        let a_v2 = dir_new.join("a_v2.jsonl");
+        fs::write(&a_v2, format!("{l1}{l2}").as_bytes()).unwrap();
+        fs::write(dir_new.join("z_marker.jsonl"), marker_big.as_bytes()).unwrap();
+        fs::write(dir_old.join("b_v1.jsonl"), l1.as_bytes()).unwrap();
+
+        let removed_1 = Cell::new(false);
+        let hook_1 = |path: &Path, _attempt: usize| {
+            if !removed_1.get() && path.ends_with("z_marker.jsonl") {
+                removed_1.set(true);
+                fs::remove_file(&a_v2).unwrap();
+            }
+        };
+        let prof_1 = root.join("prof-rev");
+        let rep_1 = import_transcripts_with(
+            &prof_1,
+            &[dir_new, dir_old.clone()],
+            &ImportOptions::default(),
+            &ImportHooks {
+                after_file_read: Some(&hook_1),
+                stop_after_writes: None,
+                batch_size: None,
+            },
+        )
+        .expect("reverse folder order must not re-open a_v2.jsonl in Phase B");
+        assert!(removed_1.get());
+        assert_eq!(rep_1.get("new").and_then(JsonValue::as_u64), Some(3));
+        assert_eq!(rep_1.get("grown").and_then(JsonValue::as_u64), Some(1));
+
+        // 2. Existing profile holding `v1` + folder where `a_v3.jsonl` sorts before `b_v2.jsonl`:
+        //    neither file may be opened twice (known_prev_bytes must keep `v1` and `v2`).
+        let prof_2 = root.join("prof-existing-v1");
+        import_transcripts(
+            &prof_2,
+            std::slice::from_ref(&dir_old),
+            &ImportOptions::default(),
+        )
+        .unwrap();
+        let dir_23 = root.join("dir-23");
+        fs::create_dir_all(&dir_23).unwrap();
+        let p_v3 = dir_23.join("a_v3.jsonl");
+        let p_v2 = dir_23.join("b_v2.jsonl");
+        fs::write(&p_v3, format!("{l1}{l2}{l3}").as_bytes()).unwrap();
+        fs::write(&p_v2, format!("{l1}{l2}").as_bytes()).unwrap();
+        fs::write(dir_23.join("z_marker.jsonl"), marker_big.as_bytes()).unwrap();
+
+        let removed_2 = Cell::new(false);
+        let hook_2 = |path: &Path, _attempt: usize| {
+            if !removed_2.get() && path.ends_with("z_marker.jsonl") {
+                removed_2.set(true);
+                fs::remove_file(&p_v2).unwrap();
+                fs::remove_file(&p_v3).unwrap();
+            }
+        };
+        let rep_2 = import_transcripts_with(
+            &prof_2,
+            std::slice::from_ref(&dir_23),
+            &ImportOptions::default(),
+            &ImportHooks {
+                after_file_read: Some(&hook_2),
+                stop_after_writes: None,
+                batch_size: None,
+            },
+        )
+        .expect("existing v1 + reverse-named v3/v2 must open each file only once");
+        assert!(removed_2.get());
+        assert_eq!(rep_2.get("new").and_then(JsonValue::as_u64), Some(3));
+        assert_eq!(rep_2.get("grown").and_then(JsonValue::as_u64), Some(2));
+
+        // 3. Concurrent-importer race where a live file grows past an intermediate snapshot
+        //    and gains a second ID before Phase B's race re-read: must NOT fail with
+        //    OP_ID_CONFLICT and must update `files_with_several_ids`.
+        let l1_live = codex_session_meta("cx-live", "2026-12-22T02:00:00Z", "instr");
+        let l2_live = codex_event_line("2026-12-22T02:01:00Z", "in2", "out2");
+        let l3_live = codex_event_line("2026-12-22T02:02:00Z", "in3", "out3");
+        let l4_live_multi = "{\"timestamp\":\"2026-12-22T02:03:00Z\",\"type\":\"event_msg\",\"payload\":{\"session_id\":\"cx-extra-id\"}}\n";
+        let trig_big = codex_session_meta("cx-trig", "2026-12-22T02:04:00Z", &"t".repeat(700));
+
+        let src_v1 = root.join("live-v1");
+        let src_race = root.join("live-race");
+        fs::create_dir_all(&src_v1).unwrap();
+        fs::create_dir_all(&src_race).unwrap();
+        fs::write(src_v1.join("v1.jsonl"), l1_live.as_bytes()).unwrap();
+        let live_path = src_race.join("rollout-2026-12-22-cx-live.jsonl");
+        let v3_bytes = format!("{l1_live}{l2_live}{l3_live}");
+        let v4_bytes = format!("{v3_bytes}{l4_live_multi}");
+        fs::write(&live_path, format!("{l1_live}{l2_live}").as_bytes()).unwrap();
+        fs::write(src_race.join("c_v3.jsonl"), v3_bytes.as_bytes()).unwrap();
+        fs::write(src_race.join("z_trigger.jsonl"), trig_big.as_bytes()).unwrap();
+
+        let prof_live = root.join("prof-live-race");
+        let raced = Cell::new(false);
+        let race_hook = |path: &Path, _attempt: usize| {
+            if !raced.get() && path.ends_with("z_trigger.jsonl") {
+                raced.set(true);
+                import_transcripts(
+                    &prof_live,
+                    std::slice::from_ref(&src_v1),
+                    &ImportOptions::default(),
+                )
+                .unwrap();
+                // Grow live file past `c_v3.jsonl` and add a second ID matching filename stem.
+                fs::write(&live_path, v4_bytes.as_bytes()).unwrap();
+            }
+        };
+        let rep_live = import_transcripts_with(
+            &prof_live,
+            std::slice::from_ref(&src_race),
+            &ImportOptions::default(),
+            &ImportHooks {
+                after_file_read: Some(&race_hook),
+                stop_after_writes: None,
+                batch_size: None,
+            },
+        )
+        .expect("live growth during concurrent-race re-read must not falsely conflict with c_v3");
+        assert!(raced.get());
+        assert_eq!(rep_live.get("new").and_then(JsonValue::as_u64), Some(3));
+        assert_eq!(rep_live.get("grown").and_then(JsonValue::as_u64), Some(2));
+        assert_eq!(
+            rep_live
+                .get("files_with_several_ids")
+                .and_then(JsonValue::as_u64),
+            Some(1),
+            "re-read gaining a second ID must update files_with_several_ids"
+        );
+        let jail_live = ProfileJail::open_existing(&prof_live).unwrap();
+        let atlas_live =
+            HostedAtlas::rebuild_from_witness(&jail_live, "witness.log", "atlas.view").unwrap();
+        assert_eq!(
+            atlas_live.transcripts[&("codex".into(), "cx-live".into())].bytes,
+            v4_bytes.len() as u64
+        );
+        assert!(atlas_live.has_transcript_version(
+            "codex",
+            "cx-live",
+            v3_bytes.len() as u64,
+            &blake3_hex(v3_bytes.as_bytes()),
+        ));
+    }
+
+    #[test]
+    fn fos_u8ad_lock_order_existing_profile_without_server_lock_returns_server_running() {
+        let (root, _) = profile("u8ad-lock-order");
+        let _cleanup = CleanupDir(root.clone());
+        let ws = root.join("ws");
+        let prof = root.join("prof");
+        let tr_src = root.join("tr-src");
+        let mail_arch = root.join("mail-arch");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&tr_src).unwrap();
+        fs::write(ws.join("f.txt"), b"hi\n").unwrap();
+
+        // `workspace_init` creates an existing profile WITHOUT `server.lock`.
+        crate::workflow::workspace_init(&prof, &ws, 1000, 100, 100).unwrap();
+        assert!(
+            !prof.join("server.lock").exists(),
+            "workspace_init profile starts without server.lock"
+        );
+
+        fs::write(
+            tr_src.join("one.jsonl"),
+            codex_session_meta("cx-lock", "2026-12-22T01:00:00Z", "ok").as_bytes(),
+        )
+        .unwrap();
+        write_letter(
+            &mail_arch,
+            "p",
+            ("2026", "12"),
+            "2026-12-22T01-00-00Z__a__1.md",
+            &format_letter(
+                1,
+                "Alice",
+                &["Bob"],
+                &[],
+                &[],
+                "s",
+                "2026-12-22T01:00:00.000000Z",
+                None,
+                None,
+                "p",
+                "body\n",
+            ),
+        );
+
+        // 1. `--dry-run` on an existing profile without `server.lock` must create nothing.
+        import_transcripts(
+            &prof,
+            std::slice::from_ref(&tr_src),
+            &ImportOptions {
+                dry_run: true,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !prof.join("server.lock").exists(),
+            "--dry-run must not create server.lock"
+        );
+
+        // 2. While Importer 1 is in Phase A on a profile that started without `server.lock`,
+        //    Importer 1 already holds `server.lock` FIRST (then `stores.lock`), so a second
+        //    importer (transcript, mail, or dry-run) receives `ServerRunning`, NEVER `ProfileBusy`.
+        let checked = Cell::new(false);
+        let probe_hook = |_path: &Path, _attempt: usize| {
+            if !checked.get() {
+                checked.set(true);
+                let err_tr = import_transcripts(
+                    &prof,
+                    std::slice::from_ref(&tr_src),
+                    &ImportOptions::default(),
+                )
+                .expect_err("second transcript importer must be refused");
+                assert!(
+                    matches!(&err_tr, PlaneError::ServerRunning(m) if m == IMPORTER_LOCK_HELD_MSG),
+                    "expected ServerRunning, got {err_tr:?}"
+                );
+                let err_mail = import_mail_archive(&prof, &mail_arch, &ImportOptions::default())
+                    .expect_err("second mail importer must be refused");
+                assert!(
+                    matches!(&err_mail, PlaneError::ServerRunning(m) if m == IMPORTER_LOCK_HELD_MSG),
+                    "expected ServerRunning, got {err_mail:?}"
+                );
+                let err_dry = import_transcripts(
+                    &prof,
+                    std::slice::from_ref(&tr_src),
+                    &ImportOptions {
+                        dry_run: true,
+                        ..ImportOptions::default()
+                    },
+                )
+                .expect_err("dry-run during active real importer must see ServerRunning");
+                assert!(
+                    matches!(&err_dry, PlaneError::ServerRunning(m) if m == IMPORTER_LOCK_HELD_MSG),
+                    "expected ServerRunning on dry-run, got {err_dry:?}"
+                );
+            }
+        };
+        let rep = import_transcripts_with(
+            &prof,
+            std::slice::from_ref(&tr_src),
+            &ImportOptions::default(),
+            &ImportHooks {
+                after_file_read: Some(&probe_hook),
+                stop_after_writes: None,
+                batch_size: None,
+            },
+        )
+        .unwrap();
+        assert!(checked.get());
+        assert_eq!(rep.get("new").and_then(JsonValue::as_u64), Some(1));
+        assert!(prof.join("server.lock").exists());
+    }
+
+    #[test]
+    fn fos_u8ad_transcript_in_run_conflict_on_new_profile_creates_nothing() {
+        let (root, _) = profile("u8ad-conflict-leaves-nothing");
+        let _cleanup = CleanupDir(root.clone());
+
+        // Case A: same-length conflicting snapshots on a brand-new profile.
+        let src_same = root.join("src-same");
+        fs::create_dir_all(&src_same).unwrap();
+        fs::write(
+            src_same.join("a.jsonl"),
+            codex_session_meta("cx-conf", "2026-12-22T01:00:00Z", "aaa").as_bytes(),
+        )
+        .unwrap();
+        fs::write(
+            src_same.join("b.jsonl"),
+            codex_session_meta("cx-conf", "2026-12-22T01:00:00Z", "bbb").as_bytes(),
+        )
+        .unwrap();
+        let prof_same = root.join("prof-same");
+        let err_same = import_transcripts(
+            &prof_same,
+            std::slice::from_ref(&src_same),
+            &ImportOptions::default(),
+        )
+        .expect_err("conflicting same-length snapshots must refuse");
+        assert!(matches!(err_same, PlaneError::OperationTaken(_)));
+        assert!(
+            !prof_same.exists(),
+            "refused same-length transcript conflict must not create profile dir or server.lock"
+        );
+
+        // Case B: longer snapshot with modified beginning on a brand-new profile.
+        let src_pref = root.join("src-pref");
+        fs::create_dir_all(&src_pref).unwrap();
+        let l1a = codex_session_meta("cx-conf2", "2026-12-22T01:00:00Z", "aaa");
+        let l1b = codex_session_meta("cx-conf2", "2026-12-22T01:00:00Z", "bbb");
+        let l2 = codex_event_line("2026-12-22T01:01:00Z", "in", "out");
+        fs::write(src_pref.join("a.jsonl"), l1a.as_bytes()).unwrap();
+        fs::write(src_pref.join("b.jsonl"), format!("{l1b}{l2}").as_bytes()).unwrap();
+        let prof_pref = root.join("prof-pref");
+        let err_pref = import_transcripts(
+            &prof_pref,
+            std::slice::from_ref(&src_pref),
+            &ImportOptions::default(),
+        )
+        .expect_err("conflicting prefix snapshot must refuse");
+        assert!(matches!(err_pref, PlaneError::OperationTaken(_)));
+        assert!(
+            !prof_pref.exists(),
+            "refused prefix transcript conflict must not create profile dir or server.lock"
+        );
+    }
+
+    #[test]
+    fn fos_u8ad_transcript_strict_ids_duplicate_keys_and_all_timestamps_refused() {
+        let (root, _) = profile("u8ad-strict-tr");
+        let _cleanup = CleanupDir(root.clone());
+
+        let bad_files: &[(&str, &str, &str)] = &[
+            // Finding 5: duplicate JSON keys overwrite earlier IDs or invalid dates.
+            (
+                "dup-sid.jsonl",
+                "{\"type\":\"user\",\"sessionId\":\"sess-first\",\"sessionId\":\"sess-second\",\"timestamp\":\"2026-12-22T01:00:00Z\"}\n",
+                "duplicate JSON key",
+            ),
+            (
+                "dup-bad-mask.jsonl",
+                "{\"type\":\"user\",\"sessionId\":\"../bad\",\"sessionId\":\"sess-ok\",\"timestamp\":\"2026-02-30T00:00:00Z\",\"timestamp\":\"2026-12-22T01:00:00Z\"}\n",
+                "duplicate JSON key",
+            ),
+            (
+                "dup-payload.jsonl",
+                "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-22T01:00:00Z\",\"payload\":{\"id\":\"cx-1\",\"id\":\"cx-2\"}}\n",
+                "duplicate JSON key",
+            ),
+            // Finding 6: wrong-type metadata IDs and isSidechain.
+            (
+                "bad-type-agentid.jsonl",
+                "{\"type\":\"user\",\"sessionId\":\"parent\",\"isSidechain\":true,\"agentId\":12345,\"timestamp\":\"2026-12-22T01:00:00Z\"}\n",
+                "agentId",
+            ),
+            (
+                "bad-type-sid.jsonl",
+                "{\"type\":\"user\",\"sessionId\":12345,\"timestamp\":\"2026-12-22T01:00:00Z\"}\n{\"type\":\"assistant\",\"sessionId\":\"sess-ok\",\"timestamp\":\"2026-12-22T01:01:00Z\"}\n",
+                "sessionId",
+            ),
+            (
+                "bad-type-payload-id.jsonl",
+                "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-22T01:00:00Z\",\"payload\":{\"id\":999,\"session_id\":\"cx-ok\"}}\n",
+                "session_meta id",
+            ),
+            (
+                "bad-type-sidechain.jsonl",
+                "{\"type\":\"user\",\"sessionId\":\"parent\",\"isSidechain\":\"true\",\"agentId\":\"sub-1\",\"timestamp\":\"2026-12-22T01:00:00Z\"}\n",
+                "isSidechain",
+            ),
+            // Finding 7a: both `sessionId` and `session_id` on one line.
+            (
+                "both-bad-snake.jsonl",
+                "{\"type\":\"user\",\"sessionId\":\"sess-a\",\"session_id\":\"../evil\",\"timestamp\":\"2026-12-22T01:00:00Z\"}\n",
+                "session_id",
+            ),
+            (
+                "unrelated-both.jsonl",
+                "{\"type\":\"user\",\"sessionId\":\"sess-a\",\"session_id\":\"sess-b\",\"timestamp\":\"2026-12-22T01:00:00Z\"}\n",
+                "multiple claude-code sessionId",
+            ),
+            // Finding 7b: Codex ID on an earlier custom line before `session_meta`.
+            (
+                "pre-codex-snake.jsonl",
+                "{\"type\":\"custom_header\",\"session_id\":\"cx-first\",\"timestamp\":\"2026-12-22T01:00:00Z\"}\n{\"type\":\"session_meta\",\"payload\":{\"id\":\"cx-second\"},\"timestamp\":\"2026-12-22T01:01:00Z\"}\n",
+                "multiple codex session_id",
+            ),
+            (
+                "pre-codex-payload.jsonl",
+                "{\"type\":\"custom_header\",\"payload\":{\"session_id\":\"cx-first\"},\"timestamp\":\"2026-12-22T01:00:00Z\"}\n{\"type\":\"session_meta\",\"payload\":{\"id\":\"cx-second\"},\"timestamp\":\"2026-12-22T01:01:00Z\"}\n",
+                "multiple codex session_id",
+            ),
+            // Finding 7c: mixed `isSidechain: true` (multiple agentIds) and `isSidechain: false`.
+            (
+                "mixed-sidechain.jsonl",
+                "{\"type\":\"user\",\"sessionId\":\"sess-p\",\"isSidechain\":true,\"agentId\":\"sub-alpha\",\"timestamp\":\"2026-12-22T01:00:00Z\"}\n{\"type\":\"assistant\",\"sessionId\":\"sess-p\",\"isSidechain\":true,\"agentId\":\"sub-beta\",\"timestamp\":\"2026-12-22T01:01:00Z\"}\n{\"type\":\"user\",\"sessionId\":\"sess-p\",\"isSidechain\":false,\"timestamp\":\"2026-12-22T01:02:00Z\"}\n",
+                "mixes sidechain",
+            ),
+            // Finding 8: invalid `payload.timestamp` and string `snapshot.timestamp` with top-level `timestamp`.
+            (
+                "bad-payload-ts-num.jsonl",
+                "{\"timestamp\":\"2026-12-22T01:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"cx-1\",\"timestamp\":12345}}\n",
+                "payload.timestamp",
+            ),
+            (
+                "bad-payload-ts-date.jsonl",
+                "{\"timestamp\":\"2026-12-22T01:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"cx-1\",\"timestamp\":\"2026-02-30T00:00:00Z\"}}\n",
+                "2026-02-30",
+            ),
+            (
+                "bad-snap-ts-with-top.jsonl",
+                "{\"type\":\"user\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-22T01:00:00Z\"}\n{\"type\":\"file-history-snapshot\",\"timestamp\":\"2026-12-22T01:01:00Z\",\"snapshot\":{\"timestamp\":\"2026-02-30T00:00:00Z\"}}\n",
+                "2026-02-30",
+            ),
+        ];
+
+        for (idx, &(fname, body, expect_substr)) in bad_files.iter().enumerate() {
+            let src = root.join(format!("bad-{idx}"));
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join(fname), body.as_bytes()).unwrap();
+            let prof = root.join(format!("prof-bad-{idx}"));
+            let Err(err) =
+                import_transcripts(&prof, std::slice::from_ref(&src), &ImportOptions::default())
+            else {
+                panic!("case `{fname}` must be refused");
+            };
+            let msg = err.to_string();
+            assert!(
+                msg.contains(fname) && msg.contains(expect_substr),
+                "case `{fname}` expected `{expect_substr}`, got `{msg}`"
+            );
+            assert!(!prof.exists(), "refused `{fname}` must not create profile");
+        }
+
+        // Verify multi-ID files (`unrelated-both`, `pre-codex-snake`, `pre-codex-payload`,
+        // `mixed-sidechain`) are ALSO counted in `files_with_several_ids` when skipped.
+        let multi_src = root.join("multi-count-src");
+        fs::create_dir_all(&multi_src).unwrap();
+        for &(fname, body, _) in &bad_files[8..12] {
+            fs::write(multi_src.join(fname), body.as_bytes()).unwrap();
+        }
+        let rep_multi = import_transcripts(
+            &root.join("prof-multi-skip"),
+            std::slice::from_ref(&multi_src),
+            &ImportOptions {
+                skip_unreadable: true,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rep_multi
+                .get("files_with_several_ids")
+                .and_then(JsonValue::as_u64),
+            Some(4),
+            "all four multi-ID cases must be counted in files_with_several_ids"
+        );
+        assert_eq!(
+            rep_multi
+                .get("left_out")
+                .and_then(|l| l.get("total"))
+                .and_then(JsonValue::as_u64),
+            Some(4)
+        );
+
+        // Positive controls matching real Claude Code data on disk:
+        // (a) `sessionId == session_id` on one line -> 1 ID (`files_with_several_ids == 0`);
+        // (b) `sessionId != session_id` with filename matching `sessionId` -> resolved & counted;
+        // (c) `agentId` on a valid line without `isSidechain` -> accepted.
+        let ok_src = root.join("ok-real-shapes");
+        fs::create_dir_all(&ok_src).unwrap();
+        fs::write(
+            ok_src.join("same-both.jsonl"),
+            b"{\"type\":\"user\",\"sessionId\":\"sess-eq\",\"session_id\":\"sess-eq\",\"timestamp\":\"2026-12-22T01:00:00Z\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            ok_src.join("sess-match.jsonl"),
+            b"{\"type\":\"user\",\"sessionId\":\"sess-match\",\"session_id\":\"sess-other\",\"timestamp\":\"2026-12-22T01:00:00Z\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            ok_src.join("agent-sub-ok.jsonl"),
+            b"{\"type\":\"user\",\"sessionId\":\"sess-parent\",\"isSidechain\":true,\"agentId\":\"sub-ok\",\"timestamp\":\"2026-12-22T01:00:00Z\"}\n{\"type\":\"api-request\",\"sessionId\":\"sess-parent\",\"agentId\":\"sub-ok\",\"timestamp\":\"2026-12-22T01:01:00Z\"}\n",
+        )
+        .unwrap();
+        let prof_ok = root.join("prof-ok-shapes");
+        let rep_ok = import_transcripts(
+            &prof_ok,
+            std::slice::from_ref(&ok_src),
+            &ImportOptions::default(),
+        )
+        .expect("real-world Claude shapes must import cleanly");
+        assert_eq!(rep_ok.get("new").and_then(JsonValue::as_u64), Some(3));
+        assert_eq!(
+            rep_ok
+                .get("files_with_several_ids")
+                .and_then(JsonValue::as_u64),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn fos_u8ad_replay_refuses_tampered_imported_mail_top_keys_id_and_origin_values() {
+        let (root, _) = profile("u8ad-replay-mail-strict");
+        let _cleanup = CleanupDir(root.clone());
+
+        let valid_id = imported_mail_stable_id(MAIL_ARCHIVE_KIND, "p", 1, "Bob");
+        let valid_file_dig = blake3_hex(b"file");
+        let valid_body_dig = blake3_hex(b"body");
+
+        let make_origin = |archive_kind: &str,
+                           project_slug: &str,
+                           path: &str,
+                           file_digest: &str,
+                           claimed_sender: &str,
+                           recipient_kind: &str,
+                           importance: &str| {
+            JsonValue::obj(vec![
+                ("archive_kind", JsonValue::str_val(archive_kind)),
+                ("project_slug", JsonValue::str_val(project_slug)),
+                ("archive_message_id", JsonValue::Int(1)),
+                ("created", JsonValue::str_val("2026-12-10T01:00:00.000000Z")),
+                ("path", JsonValue::str_val(path)),
+                ("file_digest", JsonValue::str_val(file_digest)),
+                ("claimed_sender", JsonValue::str_val(claimed_sender)),
+                ("recipient_kind", JsonValue::str_val(recipient_kind)),
+                ("thread_id", JsonValue::Null),
+                ("topic", JsonValue::Null),
+                ("importance", JsonValue::str_val(importance)),
+                ("ack_required", JsonValue::Bool(false)),
+            ])
+        };
+
+        let valid_origin = make_origin(
+            MAIL_ARCHIVE_KIND,
+            "p",
+            "projects/p/messages/2026/12/a.md",
+            &valid_file_dig,
+            "Alice",
+            "to",
+            "normal",
+        );
+
+        let make_payload =
+            |id: &str, body_digest: &str, origin: JsonValue, extra_top: Option<(&str, &str)>| {
+            let mut fields = vec![
+                ("message_id", JsonValue::str_val(id)),
+                ("recipient", JsonValue::str_val("Bob")),
+                ("idempotency_key", JsonValue::str_val(id)),
+                ("subject", JsonValue::str_val("s")),
+                ("body_digest", JsonValue::str_val(body_digest)),
+                ("imported", origin),
+            ];
+            if let Some((k, v)) = extra_top {
+                fields.push((k, JsonValue::str_val(v)));
+            }
+            JsonValue::obj(fields)
+        };
+
+        // Control: canonical valid record replays cleanly.
+        let ok_jail = ProfileJail::open(&root.join("ok-valid")).unwrap();
+        let mut ok_w = HostedWitness::open(&ok_jail, "witness.log").unwrap();
+        ok_w.append(
+            &format!("op-{valid_id}"),
+            ARCHIVE_IMPORTER_PRINCIPAL,
+            WitnessKind::MailDeliver,
+            make_payload(&valid_id, &valid_body_dig, valid_origin.clone(), None),
+        )
+        .unwrap();
+        assert!(HostedAtlas::rebuild_from_witness(&ok_jail, "witness.log", "atlas.view").is_ok());
+
+        let wrong_id = "imp_mail_0123456789abcdef0123456789abcdef";
+        let bad_cases: Vec<(&str, &str, JsonValue)> = vec![
+            (
+                "extra-top-body-key",
+                valid_id.as_str(),
+                make_payload(
+                    &valid_id,
+                    &valid_body_dig,
+                    valid_origin.clone(),
+                    Some(("body", "LEAKED_SECRET_BODY")),
+                ),
+            ),
+            (
+                "mismatched-message-id",
+                wrong_id,
+                make_payload(wrong_id, &valid_body_dig, valid_origin.clone(), None),
+            ),
+            (
+                "invalid-body-digest",
+                valid_id.as_str(),
+                make_payload(&valid_id, "not-a-blake3-hash", valid_origin.clone(), None),
+            ),
+            (
+                "empty-archive-kind",
+                valid_id.as_str(),
+                make_payload(
+                    &valid_id,
+                    &valid_body_dig,
+                    make_origin(
+                        "",
+                        "p",
+                        "projects/p/messages/2026/12/a.md",
+                        &valid_file_dig,
+                        "Alice",
+                        "to",
+                        "normal",
+                    ),
+                    None,
+                ),
+            ),
+            (
+                "unknown-archive-kind",
+                valid_id.as_str(),
+                make_payload(
+                    &valid_id,
+                    &valid_body_dig,
+                    make_origin(
+                        "other-mail",
+                        "p",
+                        "projects/p/messages/2026/12/a.md",
+                        &valid_file_dig,
+                        "Alice",
+                        "to",
+                        "normal",
+                    ),
+                    None,
+                ),
+            ),
+            (
+                "empty-project-slug",
+                valid_id.as_str(),
+                make_payload(
+                    &valid_id,
+                    &valid_body_dig,
+                    make_origin(
+                        MAIL_ARCHIVE_KIND,
+                        "",
+                        "projects/p/messages/2026/12/a.md",
+                        &valid_file_dig,
+                        "Alice",
+                        "to",
+                        "normal",
+                    ),
+                    None,
+                ),
+            ),
+            (
+                "slash-project-slug",
+                valid_id.as_str(),
+                make_payload(
+                    &valid_id,
+                    &valid_body_dig,
+                    make_origin(
+                        MAIL_ARCHIVE_KIND,
+                        "../escape",
+                        "projects/p/messages/2026/12/a.md",
+                        &valid_file_dig,
+                        "Alice",
+                        "to",
+                        "normal",
+                    ),
+                    None,
+                ),
+            ),
+            (
+                "empty-path",
+                valid_id.as_str(),
+                make_payload(
+                    &valid_id,
+                    &valid_body_dig,
+                    make_origin(
+                        MAIL_ARCHIVE_KIND,
+                        "p",
+                        "",
+                        &valid_file_dig,
+                        "Alice",
+                        "to",
+                        "normal",
+                    ),
+                    None,
+                ),
+            ),
+            (
+                "invalid-file-digest",
+                valid_id.as_str(),
+                make_payload(
+                    &valid_id,
+                    &valid_body_dig,
+                    make_origin(
+                        MAIL_ARCHIVE_KIND,
+                        "p",
+                        "projects/p/messages/2026/12/a.md",
+                        "not-a-hash",
+                        "Alice",
+                        "to",
+                        "normal",
+                    ),
+                    None,
+                ),
+            ),
+            (
+                "empty-claimed-sender",
+                valid_id.as_str(),
+                make_payload(
+                    &valid_id,
+                    &valid_body_dig,
+                    make_origin(
+                        MAIL_ARCHIVE_KIND,
+                        "p",
+                        "projects/p/messages/2026/12/a.md",
+                        &valid_file_dig,
+                        "",
+                        "to",
+                        "normal",
+                    ),
+                    None,
+                ),
+            ),
+            (
+                "bogus-recipient-kind",
+                valid_id.as_str(),
+                make_payload(
+                    &valid_id,
+                    &valid_body_dig,
+                    make_origin(
+                        MAIL_ARCHIVE_KIND,
+                        "p",
+                        "projects/p/messages/2026/12/a.md",
+                        &valid_file_dig,
+                        "Alice",
+                        "bogus",
+                        "normal",
+                    ),
+                    None,
+                ),
+            ),
+            (
+                "empty-importance",
+                valid_id.as_str(),
+                make_payload(
+                    &valid_id,
+                    &valid_body_dig,
+                    make_origin(
+                        MAIL_ARCHIVE_KIND,
+                        "p",
+                        "projects/p/messages/2026/12/a.md",
+                        &valid_file_dig,
+                        "Alice",
+                        "to",
+                        "",
+                    ),
+                    None,
+                ),
+            ),
+        ];
+
+        for (name, id, payload) in bad_cases {
+            let j = ProfileJail::open(&root.join(name)).unwrap();
+            let mut w = HostedWitness::open(&j, "witness.log").unwrap();
+            w.append(
+                &format!("op-{id}"),
+                ARCHIVE_IMPORTER_PRINCIPAL,
+                WitnessKind::MailDeliver,
+                payload,
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    HostedAtlas::rebuild_from_witness(&j, "witness.log", "atlas.view"),
+                    Err(PlaneError::ChainTampered(_))
+                ),
+                "tampered imported mail case `{name}` must be refused at replay"
+            );
+        }
+    }
+
+    /// Finding 6 (Category 1 — remaining `stores.lock -> server.lock` inversion of `#59537` #4):
+    ///
+    /// On an existing profile that has no `server.lock` file yet (created offline),
+    /// `open_import_context` skips `server.lock` (`lock_existing_server` returns `Ok(None)`)
+    /// and acquires `stores.lock`, holding it across Phase A before `ensure_locked_and_loaded`
+    /// (`migration.rs:1786`) tries to acquire `server.lock` — the exact reverse of
+    /// `HostedServer::claim`'s `server.lock -> stores.lock` order (`bus.rs:11773-11774`).
+    #[test]
+    fn importer_on_profile_without_server_lock_inverts_stores_and_server_lock_order() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        let (root, _) = profile("mig-lock-inversion");
+        let _cleanup = CleanupDir(root.clone());
+        let prof = root.join("prof");
+        let jail = ProfileJail::open(&prof).unwrap();
+        drop(HostedWitness::open(&jail, "witness.log").unwrap());
+        assert!(
+            !prof.join("server.lock").exists(),
+            "existing offline profile must not have server.lock yet"
+        );
+
+        let archive_dir = root.join("archive");
+        let letter = format_letter(
+            1,
+            "Alice",
+            &["Bob"],
+            &[],
+            &[],
+            "lock-order",
+            "2026-12-22T04:16:18Z",
+            Some("t-1"),
+            None,
+            "lockproj",
+            "body",
+        );
+        write_letter(
+            &archive_dir,
+            "lockproj",
+            ("2026", "12"),
+            "2026-12-22T04-16-18Z__lock-order__1.md",
+            &letter,
+        );
+
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel::<()>();
+        let prof_c = prof.clone();
+        let archive_c = archive_dir.clone();
+        let importer = thread::spawn(move || {
+            let after = |_path: &Path, attempt: usize| {
+                if attempt == 0 {
+                    paused_tx.send(()).unwrap();
+                    let _resumed = resume_rx.recv_timeout(Duration::from_secs(4)).is_ok();
+                }
+            };
+            let hooks = ImportHooks {
+                after_file_read: Some(&after),
+                ..ImportHooks::default()
+            };
+            import_mail_archive_with(&prof_c, &archive_c, &ImportOptions::default(), &hooks)
+        });
+
+        paused_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("importer must pause in Phase A after reading archive file");
+
+        let (srv_tx, srv_rx) = mpsc::channel();
+        let jail_c = jail.clone();
+        let server_thread = thread::spawn(move || {
+            let res = HostedServer::start(jail_c);
+            drop(srv_tx.send(res));
+        });
+
+        // Under consistent lock order (`server.lock -> stores.lock` or releasing `stores.lock`
+        // during Phase A), `HostedServer::start` must not sit blocked holding `server.lock`
+        // waiting for the importer's `stores.lock`.
+        let srv_early = srv_rx.recv_timeout(Duration::from_millis(400));
+        let srv_returned_promptly = srv_early.is_ok();
+        drop(resume_tx);
+
+        let import_res = importer.join().expect("join importer");
+        let srv_res = match srv_early {
+            Ok(res) => Ok(res),
+            Err(_) => srv_rx.recv_timeout(Duration::from_secs(4)),
+        };
+        if let Ok(Ok(server)) = srv_res {
+            drop(server.shutdown());
+        }
+        drop(server_thread.join());
+
+        assert!(
+            srv_returned_promptly,
+            "HostedServer::start stood still holding server.lock in wait_for_stores while importer held stores.lock and then collided on server.lock in reverse order (import_res={import_res:?})"
+        );
     }
 }

@@ -87,16 +87,20 @@ pub fn run_run01_self_test(nerve_dir: Option<&Path>, canary: &str) -> String {
         );
 
     // 3. fos-jqm8: .nerve completion + whitespace/substitution path completion stays ONE safe arg + redacts history
-    let nerve_specs = nerve_dir
-        .and_then(|d| load_nerve_dir(d).ok())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| {
+    let (nerve_load_ok, nerve_specs) = match nerve_dir {
+        Some(d) => match load_nerve_dir(d) {
+            Ok(specs) => (!specs.is_empty(), specs),
+            Err(_) => (false, Vec::new()),
+        },
+        None => (
+            true,
             parse_nerve_schema(
                 "interface fos.lease@1;\nservice Lease {\n  /// Acquire lease\n  method acquire(dir: DirHandle, rel_path: RelPath) -> Lease {\n    effect R1;\n    dry_run;\n  }\n}\n",
-            )
-        });
+            ),
+        ),
+    };
     let nerve_cands = complete_line("fos lease acq", &nerve_specs, &[]);
-    let nerve_ok = nerve_cands.iter().any(|c| c.display == "acquire");
+    let nerve_ok = nerve_load_ok && nerve_cands.iter().any(|c| c.display == "acquire");
 
     let evil_path = "my notes $(echo PWNED) 'quoted'.txt";
     let path_cands = complete_line("printf '<%s>' my", &nerve_specs, &[evil_path]);

@@ -15,7 +15,7 @@ use std::process::Command;
 
 #[test]
 fn fos_nffg_fos_6165_authoritative_revocation_delegation_recovery_and_epistemic_tags() {
-    let dir = env::temp_dir().join(format!("fos-sec08-unit-{}", std::process::id()));
+    let dir = hosted_plane::witness::short_test_dir("sec08");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp profile");
     let report = run_sec08_integrated(&dir, "unit-sec08", 1).expect("sec08 integrated");
@@ -51,7 +51,7 @@ fn fos_nffg_fos_6165_authoritative_revocation_delegation_recovery_and_epistemic_
 
     // Regression: distinct key IDs & fingerprints, strict key-role separation, transitive
     // multi-hop delegator revocation, cold-restart Witness replay, and authority-unavailable fail-closed!
-    let dir2 = env::temp_dir().join(format!("fos-sec08-reg-{}", std::process::id()));
+    let dir2 = hosted_plane::witness::short_test_dir("sec08-reg");
     let _ = fs::remove_dir_all(&dir2);
     fs::create_dir_all(&dir2).unwrap();
     let jail = ProfileJail::open(&dir2).unwrap();
@@ -249,7 +249,7 @@ fn fos_nffg_fos_6165_authoritative_revocation_delegation_recovery_and_epistemic_
 
     // Regression: a forged Witness log attempting a second enroll or re-registering a revoked
     // delegated key ID MUST fail closed on replay rather than un-revoking keys!
-    let dir3 = env::temp_dir().join(format!("fos-sec08-replay-dup-{}", std::process::id()));
+    let dir3 = hosted_plane::witness::short_test_dir("sec08-dup");
     let _ = fs::remove_dir_all(&dir3);
     fs::create_dir_all(&dir3).unwrap();
     let jail3 = ProfileJail::open(&dir3).unwrap();
@@ -377,10 +377,7 @@ fn fos_nffg_fos_6165_authoritative_revocation_delegation_recovery_and_epistemic_
             "forged cascaded key",
         ),
     ] {
-        let d_bad = env::temp_dir().join(format!(
-            "fos-sec08-replay-{label}-{}",
-            std::process::id()
-        ));
+        let d_bad = hosted_plane::witness::short_test_dir(label);
         let _ = fs::remove_dir_all(&d_bad);
         fs::create_dir_all(&d_bad).unwrap();
         let j_bad = ProfileJail::open(&d_bad).unwrap();

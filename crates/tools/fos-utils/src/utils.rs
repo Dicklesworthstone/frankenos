@@ -71,6 +71,18 @@ impl CmdOutput {
     }
 }
 
+fn supports_dry_run(cmd: &str) -> bool {
+    matches!(cmd, "cp" | "mv" | "rm" | "mkdir" | "ln")
+}
+
+fn supports_limit(cmd: &str, json: bool) -> bool {
+    match cmd {
+        "tr" | "ssh" => false,
+        "cp" | "mv" | "rm" | "mkdir" | "ln" => json,
+        _ => true,
+    }
+}
+
 fn takes_value_opt(cmd: &str, opt: &str) -> bool {
     match cmd {
         "rm" => opt == "--quarantine",
@@ -103,6 +115,16 @@ pub fn run_utility(cmd: &str, args: &[String], stdin_override: Option<&str>) -> 
             continue;
         }
         scan += 1;
+    }
+
+    if !ALL_UTILITIES.contains(&cmd) {
+        return CmdOutput::err(
+            cmd,
+            json,
+            2,
+            "UNKNOWN_UTILITY",
+            &format!("unknown utility `{cmd}`"),
+        );
     }
 
     // Pass 2: parse shared robot flags (`--json`, `--dry-run`, `--limit <N>`) and catch
@@ -165,6 +187,24 @@ pub fn run_utility(cmd: &str, args: &[String], stdin_override: Option<&str>) -> 
         }
         filtered.push(args[i].clone());
         i += 1;
+    }
+
+    if dry_run && !supports_dry_run(cmd) {
+        return CmdOutput::err(
+            cmd,
+            json,
+            2,
+            "USAGE_ERROR",
+            &format!("option `--dry-run` is not supported by `{cmd}`"),
+        );
+    }
+    if limit.is_some() && !supports_limit(cmd, json) {
+        let msg = if supports_dry_run(cmd) {
+            format!("option `--limit` is only supported with `--json` on `{cmd}`")
+        } else {
+            format!("option `--limit` is not supported by `{cmd}`")
+        };
+        return CmdOutput::err(cmd, json, 2, "USAGE_ERROR", &msg);
     }
 
     match cmd {

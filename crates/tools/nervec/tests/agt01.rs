@@ -5783,3 +5783,177 @@ fn nervec_item3_parser_hostile_inputs_linear_bounded_and_fail_closed() {
 
     let _ = fs::remove_dir_all(&cli_dir);
 }
+
+#[test]
+fn fos_59528_nervec_fos_socket_path_limit_exact_and_one_over() {
+    use nervec::plane_session::UNIX_SOCKET_PATH_MAX_BYTES;
+    use std::os::unix::ffi::OsStrExt;
+
+    let base = socket_dir("bnd59528");
+    let canon_base = fs::canonicalize(&base).expect("canonicalize socket base");
+    let sock_name = "s.sock";
+    let prefix_len = canon_base.as_os_str().as_bytes().len() + 1;
+    let suffix_len = 1 + sock_name.len();
+    assert!(
+        UNIX_SOCKET_PATH_MAX_BYTES > prefix_len + suffix_len,
+        "socket base {} too long for boundary test",
+        canon_base.display()
+    );
+    let exact_dir_len = UNIX_SOCKET_PATH_MAX_BYTES - prefix_len - suffix_len;
+    let exact_dir = canon_base.join("e".repeat(exact_dir_len));
+    fs::create_dir_all(&exact_dir).expect("create exact socket dir");
+    let exact_sock = exact_dir.join(sock_name);
+    let over_sock = canon_base
+        .join("o".repeat(exact_dir_len + 1))
+        .join(sock_name);
+
+    assert_eq!(
+        exact_sock.as_os_str().as_bytes().len(),
+        UNIX_SOCKET_PATH_MAX_BYTES
+    );
+    assert_eq!(
+        over_sock.as_os_str().as_bytes().len(),
+        UNIX_SOCKET_PATH_MAX_BYTES + 1
+    );
+
+    let lease_nerve = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../nerve/lease.nerve");
+    let ws_nerve = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../nerve/workspace.nerve"
+    );
+    let limit_s = UNIX_SOCKET_PATH_MAX_BYTES.to_string();
+    let over_s = (UNIX_SOCKET_PATH_MAX_BYTES + 1).to_string();
+    let over_sock_s = over_sock.to_string_lossy().into_owned();
+
+    // 1. Exact-fit socket (len == UNIX_SOCKET_PATH_MAX_BYTES) binds and serves live `nervec fos`.
+    let (server, _submitted) =
+        start_lease_sample(&exact_sock).expect("exact-fit lease sample must start");
+    let ok_out = std::process::Command::new(env!("CARGO_BIN_EXE_nervec"))
+        .args([
+            "fos",
+            "--nerve",
+            lease_nerve,
+            "--format",
+            "json",
+            "--socket",
+        ])
+        .arg(&exact_sock)
+        .args(["lease", "list"])
+        .output()
+        .expect("run exact-fit nervec fos");
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "exact-fit socket must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json =
+        parse_json(String::from_utf8_lossy(&ok_out.stdout).trim()).expect("parse exact ok json");
+    assert_eq!(ok_json.get("ok").and_then(JsonValue::as_bool), Some(true));
+
+    // 2. One byte too long: both lease (`--socket`) and dynamic (`--plane-socket`) paths refuse
+    //    with exit 2 (usage), `SOCKET_PATH_TOO_LONG`, path, length, limit, and remediation,
+    //    never claiming the plane/service is unavailable.
+    let cases: [(&str, &[&str]); 3] = [
+        (
+            "lease list --socket",
+            &[
+                "fos",
+                "--nerve",
+                lease_nerve,
+                "--format",
+                "json",
+                "--socket",
+                &over_sock_s,
+                "lease",
+                "list",
+            ],
+        ),
+        (
+            "lease acquire --socket",
+            &[
+                "fos",
+                "--nerve",
+                lease_nerve,
+                "--format",
+                "json",
+                "--socket",
+                &over_sock_s,
+                "lease",
+                "acquire",
+                "src/a",
+                "--reason",
+                "test",
+                "--idempotency-key",
+                "k-59528",
+            ],
+        ),
+        (
+            "workspace situation --plane-socket",
+            &[
+                "fos",
+                "--nerve",
+                ws_nerve,
+                "workspace",
+                "situation",
+                "--plane-socket",
+                &over_sock_s,
+                "--format",
+                "json",
+            ],
+        ),
+    ];
+
+    for (label, args) in cases {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_nervec"))
+            .args(args)
+            .output()
+            .expect("run nervec fos oversized");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{label}: expected exit 2, got {:?}\nstdout={stdout}\nstderr={stderr}",
+            out.status.code()
+        );
+        let env = parse_json(stdout.trim())
+            .unwrap_or_else(|e| panic!("{label}: invalid json ({e}): {stdout}"));
+        assert_eq!(env.get("ok").and_then(JsonValue::as_bool), Some(false));
+        let err = env.get("error").expect("error object");
+        assert_eq!(
+            err.get("code").and_then(JsonValue::as_str),
+            Some("SOCKET_PATH_TOO_LONG"),
+            "{label}: {env:?}"
+        );
+        assert_eq!(
+            err.get("class").and_then(JsonValue::as_str),
+            Some("usage"),
+            "{label}: {env:?}"
+        );
+        assert_eq!(
+            err.get("wrote").and_then(JsonValue::as_str),
+            Some("none"),
+            "{label}: {env:?}"
+        );
+        assert_eq!(
+            err.get("retryable").and_then(JsonValue::as_bool),
+            Some(false),
+            "{label}: {env:?}"
+        );
+        let msg = err
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .expect("error message");
+        assert!(msg.contains(&over_sock_s), "{label}: {msg}");
+        assert!(msg.contains(&over_s), "{label}: {msg}");
+        assert!(msg.contains(&limit_s), "{label}: {msg}");
+        assert!(msg.contains("shorter"), "{label}: {msg}");
+        assert!(!msg.contains("UNAVAILABLE"), "{label}: {msg}");
+    }
+
+    // The guard wakes its listener through the socket, so the server ends before its folder goes.
+    drop(server);
+    drop(fs::remove_dir_all(&base));
+}

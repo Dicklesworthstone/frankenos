@@ -6,9 +6,9 @@
 //! be undone by a power cut. So a caller learns which of the two happened.
 
 use crate::witness::{DiskStep, PlaneError, disk};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -438,6 +438,20 @@ pub(crate) fn settle_zone_leftovers(zones_dir: &Path) -> Result<(), Failure> {
     }
 }
 
+/// Create one directory that only its owner may enter, durable in its parent. If that sync
+/// fails, the empty directory is taken away again. Otherwise the next caller would find it
+/// and trust a name that a power cut can still undo.
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+    DirBuilder::new().mode(0o700).create(path)?;
+    sync_dir_of(path).inspect_err(|_| {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the caller reports the failed sync, and a folder that got content stays"
+        )]
+        let _ = fs::remove_dir(path);
+    })
+}
+
 /// Create a directory and the missing ones above it, each durable in its parent.
 pub(crate) fn create_dirs(path: &Path) -> Result<(), Failure> {
     let mut missing = Vec::new();
@@ -464,8 +478,7 @@ mod tests {
     use crate::witness::settle_tests::{fail, fail_after};
 
     fn place(name: &str) -> PathBuf {
-        let name = format!("fos-durable-{name}-{}", std::process::id());
-        let dir = std::env::temp_dir().join(name);
+        let dir = crate::witness::short_test_dir(name);
         fs::create_dir(&dir).unwrap();
         dir
     }
@@ -519,6 +532,17 @@ mod tests {
             assert_eq!(gone, step == SyncDir);
             assert_eq!(file.exists(), !gone, "{step:?}");
         }
+
+        let own = dir.join("own");
+        fail(&[SyncDir]);
+        create_private_dir(&own).unwrap_err();
+        assert!(!own.exists(), "the next caller would trust this name");
+        create_private_dir(&own).unwrap();
+        let mode = fs::metadata(&own).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let again = create_private_dir(&own).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
+        assert!(own.is_dir(), "one that was there before stays");
 
         let deep = dir.join("a/b/c");
         fail(&[SyncDir]);
@@ -835,6 +859,7 @@ mod tests {
             ("json", include_str!("json.rs"), 0),
             // A scenario damages a log.
             ("lib", include_str!("lib.rs"), 1),
+            ("mail", include_str!("mail.rs"), 0),
             // The socket of a worker, which ends with the worker.
             ("main", include_str!("main.rs"), 3),
             ("methods", include_str!("methods.rs"), 0),

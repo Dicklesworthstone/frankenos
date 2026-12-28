@@ -1214,7 +1214,7 @@ mod tests {
 
     #[test]
     fn fos_c42v_crash_between_intent_and_commit_reserves_allowance_across_restore() {
-        let root = std::env::temp_dir().join(format!("fos-anc-crash-{}", std::process::id()));
+        let root = crate::witness::short_test_dir("anc-crash");
         if root.exists() {
             fs::remove_dir_all(&root).expect("clean prior dir");
         }
@@ -1304,7 +1304,7 @@ mod tests {
 
     #[test]
     fn fos_c42v_unresolved_allowance_names_pending_op_and_settles_on_replay() {
-        let root = std::env::temp_dir().join(format!("fos-anc-stuck-{}", std::process::id()));
+        let root = crate::witness::short_test_dir("anc-stuck");
         if root.exists() {
             fs::remove_dir_all(&root).expect("clean prior dir");
         }

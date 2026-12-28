@@ -21,6 +21,7 @@ mod durable;
 pub mod graph;
 pub mod identity;
 pub mod json;
+pub mod mail;
 mod methods;
 pub mod migration;
 pub mod reply;
@@ -35,7 +36,9 @@ pub use methods::schema_name;
 use crate::atlas::HostedAtlas;
 use crate::bus::{FosUnixClient, HostedServer, McpUnixClient, host_os_name};
 use crate::json::JsonValue;
-use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord};
+use crate::witness::{
+    HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord, check_profile_socket_paths,
+};
 use depotd::blake3_hex;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -74,6 +77,7 @@ pub fn run_hst02_integrated(
     run_id: &str,
     attempt: u64,
 ) -> Result<JsonValue, PlaneError> {
+    check_profile_socket_paths(profile_root)?;
     let jail = ProfileJail::open(profile_root)?;
     let server = HostedServer::start(jail.clone())?;
     // A lease stores its end. Each attempt has to give the same digests.
@@ -129,11 +133,11 @@ pub fn run_hst02_integrated(
         "mcp_tools_list",
         "COOPERATIVE_GATE",
         "none",
-        // No workspace belongs to this server. It lists the six core tools that
+        // No workspace belongs to this server. It lists the eleven core tools that
         // need none, and the two that search and call all others.
-        "tools=8",
+        "tools=13",
         &format!("tools={tool_count}"),
-        tool_count == 8,
+        tool_count == 13,
     );
 
     // Register a sibling pending call on BOTH clients, then spoof its ID on the active call!
@@ -756,6 +760,7 @@ pub fn run_hst02_negative_control(
     profile_root: &Path,
     fault: &str,
 ) -> Result<JsonValue, PlaneError> {
+    check_profile_socket_paths(profile_root)?;
     let jail = ProfileJail::open(profile_root)?;
     match fault {
         "live-path" => {
@@ -905,12 +910,11 @@ pub fn run_hst02_negative_control(
 mod tests {
     use super::run_hst02_integrated;
     use crate::json::JsonValue;
-    use std::env;
     use std::fs;
 
     #[test]
     fn hst02_integrated_preserves_attempt_above_i64_max() {
-        let dir = env::temp_dir().join(format!("fos-hst02-wide-{}", std::process::id()));
+        let dir = crate::witness::short_test_dir("hst02w");
         drop(fs::remove_dir_all(&dir));
         fs::create_dir_all(&dir).expect("create temp dir");
         let wide_attempt = i64::MAX as u64 + 1;

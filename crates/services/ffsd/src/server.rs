@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -31,6 +32,45 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 static NEXT_SOCKET_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Maximum byte length of a Unix-domain socket pathname (excluding the trailing NUL).
+///
+/// Source: published `unix(7)` manual page (`sockaddr_un.sun_path` is 108 bytes including
+/// the terminating NUL on Linux, leaving 107 path bytes) and BSD/macOS `unix(4)`
+/// (`sockaddr_un.sun_path` is 104 bytes including the terminating NUL, leaving 103 path bytes).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub const UNIX_SOCKET_PATH_MAX_BYTES: usize = 107;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub const UNIX_SOCKET_PATH_MAX_BYTES: usize = 103;
+
+/// Check before any filesystem effect, `bind`, or `connect` that a Unix-domain socket
+/// path fits within this operating system's `sockaddr_un.sun_path` limit.
+pub fn check_unix_socket_path(path: &Path) -> Result<(), FfsdError> {
+    let len = path.as_os_str().as_bytes().len();
+    if len > UNIX_SOCKET_PATH_MAX_BYTES {
+        return Err(FfsdError::SocketPathTooLong {
+            path: path.display().to_string(),
+            len,
+            limit: UNIX_SOCKET_PATH_MAX_BYTES,
+        });
+    }
+    Ok(())
+}
+
+fn socket_stage_parent(sock_path: &Path) -> &Path {
+    sock_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Check before opening the image or creating any staging directory that both
+/// `sock_path` and its minimal private staging socket (`<parent>/.f0/s`) fit
+/// within this operating system's `sockaddr_un.sun_path` limit.
+pub fn check_serve_unix_socket_path(sock_path: &Path) -> Result<(), FfsdError> {
+    check_unix_socket_path(sock_path)?;
+    check_unix_socket_path(&socket_stage_parent(sock_path).join(".f0").join("s"))
+}
 
 /// Hard upper bound on any single request or response JSON frame (16 MiB).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -1695,6 +1735,7 @@ pub fn serve_unix_socket_with_options(
     sock_path: &Path,
     opts: ServeOptions,
 ) -> Result<(), FfsdError> {
+    check_serve_unix_socket_path(sock_path)?;
     if sock_path.symlink_metadata().is_ok() {
         return Err(FfsdError::Io(format!(
             "refusing to clobber existing socket path: {}",
@@ -1895,20 +1936,41 @@ fn serve_with_io_timeout<V: ServedVolume>(
     max_clients: usize,
     io_timeout: Duration,
 ) -> Result<(), FfsdError> {
+    check_serve_unix_socket_path(sock_path)?;
     let check = server.volume().fsck_validate()?;
     // Bind inside a private `0o700` staging directory, set `0o600`, then atomically
     // publish via `hard_link` (fails closed with EEXIST on race; zero open-mode window).
-    let parent = sock_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = socket_stage_parent(sock_path);
     let seq = NEXT_SOCKET_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stage_dir = parent.join(format!(".f{:x}_{:x}", std::process::id(), seq));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&stage_dir)
-        .map_err(|e| FfsdError::Io(e.to_string()))?;
-    let staged_sock = stage_dir.join("s");
+    let pid_stage = parent.join(format!(".f{:x}_{:x}", std::process::id(), seq));
+    let (stage_dir, staged_sock) = if check_unix_socket_path(&pid_stage.join("s")).is_ok() {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&pid_stage)
+            .map_err(|e| FfsdError::Io(e.to_string()))?;
+        let sock = pid_stage.join("s");
+        (pid_stage, sock)
+    } else {
+        // When `sock_path` sits right at `UNIX_SOCKET_PATH_MAX_BYTES`, use a minimal
+        // 3-byte exclusive staging directory (`.f0`..`.fz`, `.f0/s` = 5 bytes) so an
+        // exact-fit socket path like `<dir>/ffsd.sock` binds safely without overflowing `sun_path`.
+        const SLOTS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let mut chosen = None;
+        for &slot in SLOTS {
+            let cand = parent.join(format!(".f{}", slot as char));
+            let cand_sock = cand.join("s");
+            check_unix_socket_path(&cand_sock)?;
+            match fs::DirBuilder::new().mode(0o700).create(&cand) {
+                Ok(()) => {
+                    chosen = Some((cand, cand_sock));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(FfsdError::Io(e.to_string())),
+            }
+        }
+        chosen.ok_or_else(|| FfsdError::Io("exhausted short socket staging slots".into()))?
+    };
     let listener = match UnixListener::bind(&staged_sock) {
         Ok(l) => l,
         Err(e) => {
@@ -2653,6 +2715,7 @@ fn send_client_request_with_timeout(
     req: &SocketRequest,
     io_timeout: Duration,
 ) -> Result<String, FfsdError> {
+    check_unix_socket_path(sock_path)?;
     let payload = encode_request_json(req);
     if payload.len() + 1 > MAX_FRAME_BYTES {
         return Err(FfsdError::Io(
@@ -4192,5 +4255,54 @@ mod tests {
             delivered_seqs, expected_seqs,
             "watch_poll dropped or reordered events across split replies"
         );
+    }
+
+    #[test]
+    fn fos_59656_ffsd_check_unix_socket_path_exact_and_one_over() {
+        let exact = format!("/{}", "a".repeat(UNIX_SOCKET_PATH_MAX_BYTES - 1));
+        assert_eq!(exact.len(), UNIX_SOCKET_PATH_MAX_BYTES);
+        check_unix_socket_path(Path::new(&exact)).expect("exact-fit path must be accepted");
+
+        let over = format!("/{}", "a".repeat(UNIX_SOCKET_PATH_MAX_BYTES));
+        assert_eq!(over.len(), UNIX_SOCKET_PATH_MAX_BYTES + 1);
+        let err = check_unix_socket_path(Path::new(&over))
+            .expect_err("path 1 byte over limit must be refused");
+        match &err {
+            FfsdError::SocketPathTooLong { path, len, limit } => {
+                assert_eq!(path, &over);
+                assert_eq!(*len, UNIX_SOCKET_PATH_MAX_BYTES + 1);
+                assert_eq!(*limit, UNIX_SOCKET_PATH_MAX_BYTES);
+            }
+            other => panic!("expected SocketPathTooLong, got {other:?}"),
+        }
+        let msg = err.to_string();
+        assert!(msg.contains(&over), "{msg}");
+        assert!(
+            msg.contains(&(UNIX_SOCKET_PATH_MAX_BYTES + 1).to_string()),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(&UNIX_SOCKET_PATH_MAX_BYTES.to_string()),
+            "{msg}"
+        );
+        assert!(msg.contains("shorter"), "{msg}");
+
+        // Serve preflight accepts an exact-fit `<dir>/ffsd.sock` (staging `<dir>/.f0/s`
+        // is 4 bytes shorter) and refuses a 1-byte-basename exact-fit path whose private
+        // staging socket `<dir>/.f0/s` would exceed `UNIX_SOCKET_PATH_MAX_BYTES`.
+        let exact_named = format!("/{}/ffsd.sock", "d".repeat(UNIX_SOCKET_PATH_MAX_BYTES - 11));
+        assert_eq!(exact_named.len(), UNIX_SOCKET_PATH_MAX_BYTES);
+        check_serve_unix_socket_path(Path::new(&exact_named))
+            .expect("exact-fit <dir>/ffsd.sock must pass serve preflight");
+
+        let tiny_basename = format!("/{}/s", "d".repeat(UNIX_SOCKET_PATH_MAX_BYTES - 3));
+        assert_eq!(tiny_basename.len(), UNIX_SOCKET_PATH_MAX_BYTES);
+        check_unix_socket_path(Path::new(&tiny_basename))
+            .expect("client connect accepts exact-fit path");
+        assert!(matches!(
+            check_serve_unix_socket_path(Path::new(&tiny_basename)),
+            Err(FfsdError::SocketPathTooLong { len, limit, .. })
+                if len == UNIX_SOCKET_PATH_MAX_BYTES + 4 && limit == UNIX_SOCKET_PATH_MAX_BYTES
+        ));
     }
 }

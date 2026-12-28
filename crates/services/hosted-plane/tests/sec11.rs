@@ -9,7 +9,7 @@ use std::process::Command;
 
 #[test]
 fn fos_apl0_fos_udx2_merkle_completeness_non_use_rebuild_and_gap_withholding() {
-    let dir = env::temp_dir().join(format!("fos-sec11-unit-{}", std::process::id()));
+    let dir = hosted_plane::witness::short_test_dir("sec11");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp profile");
     let report = run_sec11_integrated(&dir, "unit-sec11", 1).expect("sec11 integrated");
@@ -123,7 +123,7 @@ fn audit_hardening_leaf_digest_log_escape_merkle_odd_leaf_checkpoint_and_subtree
 
     // 2. Log serialization escapes `\n`, `\t`, `%`, and `Some("-")` losslessly (no log injection),
     //    and `rebuild_from_file` refuses non-contiguous sequence numbers.
-    let dir = env::temp_dir().join(format!("fos-sec11-hardening-{}", std::process::id()));
+    let dir = hosted_plane::witness::short_test_dir("sec11-h");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
     let log_path = dir.join("escape.log");

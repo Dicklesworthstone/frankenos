@@ -9,7 +9,7 @@ use std::process::Command;
 
 #[test]
 fn fos_3yqs_fos_bmkt_zero_write_diagnosis_and_missing_prerequisite_detection() {
-    let dir = env::temp_dir().join(format!("fos-rel05-unit-{}", std::process::id()));
+    let dir = hosted_plane::witness::short_test_dir("rel05");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp profile");
     let report = run_rel05_integrated(&dir, "unit-rel05", 1).expect("rel05 integrated");
