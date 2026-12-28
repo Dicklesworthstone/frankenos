@@ -56,6 +56,7 @@ from pathlib import Path
 import platform
 import random
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -616,6 +617,152 @@ def explore_fault_escapes(ops: list[str], steps: list) -> list[str]:
     return escapes
 
 
+def _decode_stream(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _decode_unique(raw: str) -> dict[str, Any]:
+    def no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            out[key] = value
+        return out
+
+    def reject_const(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant {token!r}")
+
+    try:
+        parsed = json.loads(raw, object_pairs_hook=no_dups, parse_constant=reject_const)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"expected JSON object, got {type(parsed).__name__}")
+    return parsed
+
+
+def strip_rust_comments_and_literals(text: str) -> str:
+    """Strip Rust line/block comments and string/raw-string literals while preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    block_depth = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            out.append("  ")
+            i += 2
+            continue
+        # Raw strings: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
+        raw_start = None
+        if ch == "r":
+            raw_start = i + 1
+        elif ch in ("b", "c") and nxt == "r":
+            raw_start = i + 2
+        if raw_start is not None:
+            j = raw_start
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                hashes = j - raw_start
+                out.append(" " * (j + 1 - i))
+                i = j + 1
+                closing = '"' + ("#" * hashes)
+                end_pos = text.find(closing, i)
+                if end_pos == -1:
+                    end_pos = n
+                    tail_end = n
+                else:
+                    tail_end = end_pos + len(closing)
+                for k in range(i, tail_end):
+                    out.append("\n" if text[k] == "\n" else " ")
+                i = tail_end
+                continue
+        if ch == '"' or (ch in ("b", "c") and nxt == '"'):
+            if ch != '"':
+                out.append(" ")
+                i += 1
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    out.append("\n" if text[i + 1] == "\n" else "  ")
+                    i += 2
+                    continue
+                if c == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _run_nuc12_cmd(bin_path: Path, argv: list[str], canary: str) -> tuple[int, str, str, int, bool]:
+    env = dict(os.environ, FOS_NUC12_CANARY=canary)
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [str(bin_path), *argv],
+            cwd=str(ROOT),
+            capture_output=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        out = _decode_stream(exc.stdout)
+        err = _decode_stream(exc.stderr)
+        leaked = canary in out or canary in err
+        if leaked:
+            return -1, "", "timed out after 30s (canary redacted)", elapsed_ms, True
+        return -1, "", "timed out after 30s", elapsed_ms, False
+    except OSError as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return -1, "", f"os error: {exc}", elapsed_ms, False
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    out = proc.stdout.decode("utf-8", errors="replace")
+    err = proc.stderr.decode("utf-8", errors="replace")
+    leaked = canary in out or canary in err
+    if leaked:
+        return proc.returncode, "", "", elapsed_ms, True
+    return proc.returncode, out, err, elapsed_ms, False
+
+
 def explore(bin_path: Path, canary: str, run_id: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Seeded orders through the driver, each step compared with the model's state."""
     case_id, unit = EXPLORE_CASE
@@ -627,38 +774,44 @@ def explore(bin_path: Path, canary: str, run_id: str) -> tuple[dict[str, Any], l
     escapes: list[str] = ["seed 0 did not run clean"]
     for seed in range(EXPLORE_SEEDS):
         ops = explore_ops(seed)
-        env = dict(os.environ, FOS_NUC12_CANARY=canary)
-        t0 = time.monotonic()
-        proc = subprocess.run([str(bin_path), "nuc12", "explore", *ops], cwd=str(ROOT),
-                              capture_output=True, env=env, check=False, timeout=30)
-        elapsed += int((time.monotonic() - t0) * 1000)
-        out = proc.stdout.decode("utf-8", errors="replace")
-        leaked |= canary in out or canary in proc.stderr.decode("utf-8", errors="replace")
-        try:
-            payload = json.loads(out)
-        except json.JSONDecodeError:
-            payload = {}
-        payload = payload if isinstance(payload, dict) else {}
+        rc, out, err, ms, lk = _run_nuc12_cmd(bin_path, ["nuc12", "explore", *ops], canary)
+        elapsed += ms
+        leaked |= lk
+        parse_err: str | None = None
+        payload: dict[str, Any] = {}
+        if not lk and rc == 0 and not err.strip():
+            try:
+                payload = _decode_unique(out)
+            except ValueError as exc:
+                parse_err = f"parse error: {exc}"
         expected = model_trace(ops)
-        observed = payload.get("steps")
+        observed = payload.get("steps") if not lk else None
         for index, want in enumerate(expected):
             got = observed[index] if isinstance(observed, list) and index < len(observed) else None
             got = tuple(got) if isinstance(got, list) else got
             rows.append({"run": run_id, "attempt": "attempt-1", "case": case_id, "unit": unit,
                          "seed": seed, "step": index, "op": want[0], "expected": want,
-                         "observed": got, "match": want == got})
+                         "observed": got, "match": (not lk) and (want == got)})
         for _, value in expected:
             seen[value.split(" | ")[0]] += 1
-        divergence = (f"exit {proc.returncode}" if proc.returncode != 0
-                      else f"unexpected check {payload.get('check')!r}" if payload.get("check") != "explore"
-                      else first_step_divergence(expected, payload))
+        divergence = (
+            "canary leaked" if lk
+            else f"exit {rc} err={err[:200]!r}" if rc != 0
+            else f"unexpected stderr {err[:200]!r}" if err.strip()
+            else parse_err if parse_err is not None
+            else f"unexpected check {payload.get('check')!r}" if payload.get("check") != "explore"
+            else first_step_divergence(expected, payload)
+        )
         if divergence and first is None:
             first = f"seed {seed} ops {' '.join(ops)}: {divergence}"
         if seed == 0 and not divergence:
-            replay = subprocess.run([str(bin_path), "nuc12", "explore", *ops], cwd=str(ROOT),
-                                    capture_output=True, check=False, timeout=30)
-            if (replay.returncode != 0 or replay.stdout != proc.stdout) and first is None:
-                first = f"seed 0 replay differs (rc={replay.returncode})"
+            r_rc, r_out, r_err, r_ms, r_lk = _run_nuc12_cmd(bin_path, ["nuc12", "explore", *ops], canary)
+            elapsed += r_ms
+            leaked |= r_lk
+            if r_lk and first is None:
+                first = "seed 0 replay leaked canary"
+            elif (r_rc != 0 or r_err.strip() or r_out != out) and first is None:
+                first = f"seed 0 replay differs (rc={r_rc} err={r_err[:120]!r})"
             escapes = explore_fault_escapes(ops, payload["steps"])
     unexercised = [want for want in EXPLORE_REQUIRED if seen[want] == 0]
     if first is None and escapes:
@@ -710,41 +863,29 @@ def git_tree_short() -> str:
         return "unbound"
 
 
-def unit_test_gaps() -> list[str]:
+def unit_test_gaps(test_file: Path = UNIT_TEST_FILE) -> list[str]:
     try:
-        text = UNIT_TEST_FILE.read_text()
+        text = strip_rust_comments_and_literals(test_file.read_text(encoding="utf-8"))
     except OSError as exc:
-        return [f"unreadable {UNIT_TEST_FILE}: {exc}"]
+        return [f"unreadable {test_file}: {exc}"]
     gaps = [f"{unit}: no focused unit tests" for _, unit in (*FROZEN_CASES, EXPLORE_CASE)
             if not UNIT_TESTS.get(unit)]
     for unit, tests in UNIT_TESTS.items():
         for test in tests:
             name = test.split("::", 1)[1]
-            if not re.search(rf"#\[test\]\s*(?:#\[[^\]]*\]\s*)*fn {name}\(", text):
+            if not re.search(rf"#\[test\]\s*(?:#\[[^\]]*\]\s*)*fn\s+{re.escape(name)}\s*\(", text):
                 gaps.append(f"{unit}: no test {test}")
     for suite in UNIT_SUITES:
-        if not re.search(rf"\nfn {suite}\(", text) or not re.search(rf"\n\s+{suite}\(\);", text):
+        if (
+            not re.search(rf"(?:^|\n)\s*(?:pub\s+)?fn\s+{re.escape(suite)}\s*\(", text)
+            or not re.search(rf"(?:^|\n)\s+{re.escape(suite)}\s*\(\s*\)\s*;", text)
+        ):
             gaps.append(f"unit suite {suite} is not defined and called")
     return gaps
 
 
 def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
-    env = os.environ.copy()
-    env["FOS_NUC12_CANARY"] = canary
-    t0 = time.monotonic()
-    proc = subprocess.run(
-        [str(bin_path), "nuc12", case_id],
-        cwd=str(ROOT),
-        capture_output=True,
-        env=env,
-        check=False,
-        timeout=30,
-    )
-    elapsed_ms = int((time.monotonic() - t0) * 1000)
-    out = proc.stdout.decode("utf-8", errors="replace")
-    err = proc.stderr.decode("utf-8", errors="replace")
-    leaked = canary in out or canary in err
-    return proc.returncode, out, err, elapsed_ms, leaked
+    return _run_nuc12_cmd(bin_path, ["nuc12", case_id], canary)
 
 
 def step_rows(run_id: str, attempt: str, case_id: str, unit: str, payload: object) -> list[dict[str, Any]]:
@@ -763,57 +904,72 @@ def step_rows(run_id: str, attempt: str, case_id: str, unit: str, payload: objec
     return rows
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="NUC.12 G1 Introspection & evidence rings E2E harness")
-    parser.add_argument("--bin", required=True, help="Path to compiled fos-nucleus-region binary")
-    args = parser.parse_args()
-    bin_path = Path(args.bin).resolve()
+def evaluate(
+    bin_path: Path,
+    scratch_base: Path | None = None,
+    fixtures: tuple[Path, ...] = FIXTURES,
+) -> tuple[int, dict[str, Any]]:
     run_id = f"nuc12-{uuid.uuid4().hex[:10]}"
     if not bin_path.is_file():
-        print(json.dumps({"status": "did-not-run", "run": run_id, "reason": f"missing binary {bin_path}"}))
-        return 2
+        return 2, {"status": "did-not-run", "run": run_id, "reason": f"missing binary {bin_path}"}
 
-    out_dir = safe_scratch_base() / f"nuc12-e2e-{run_id}"
+    base = scratch_base if scratch_base is not None else safe_scratch_base()
+    out_dir = base / f"nuc12-e2e-{run_id}"
     out_dir.mkdir(parents=True, exist_ok=True)
     events_path = out_dir / "events.jsonl"
     canary = f"CANARY_NUC12_{uuid.uuid4().hex[:10]}"
-    fixture_sha = {str(p.relative_to(ROOT)): sha256_file(p) for p in FIXTURES if p.is_file()}
+    fixture_sha: dict[str, str] = {}
+    fixture_gaps: list[str] = []
+    for p in fixtures:
+        try:
+            rel = str(p.relative_to(ROOT))
+        except ValueError:
+            rel = str(p)
+        if p.is_file():
+            fixture_sha[rel] = sha256_file(p)
+        else:
+            fixture_gaps.append(f"missing fixture: {rel}")
     fixture_digest = hashlib.sha256(json.dumps(fixture_sha, sort_keys=True).encode()).hexdigest()[:16]
     rows: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
 
     for case_id, unit in FROZEN_CASES:
         rc1, out1, err1, ms1, lk1 = invoke(bin_path, case_id, canary)
-        rc2, out2, _, ms2, lk2 = invoke(bin_path, case_id, canary)
+        rc2, out2, err2, ms2, lk2 = invoke(bin_path, case_id, canary)
         leaked = lk1 or lk2
         ok = False
         detail = "ok"
         escapes: list[str] = []
-        try:
-            p1 = json.loads(out1)
-            p2 = json.loads(out2)
-            if unit in EXPECTED_STEPS:
-                rows += step_rows(run_id, "attempt-1", case_id, unit, p1)
-                rows += step_rows(run_id, "attempt-2", case_id, unit, p2)
-            if rc1 != 0 or rc2 != 0:
-                detail = f"exit codes rc1={rc1} rc2={rc2} err={err1[:200]!r}"
-            elif p1 != p2:
-                detail = "non-deterministic replay"
-            elif unit not in EXPECTED_STEPS:
-                detail = f"no expectation table for {unit}"
-            elif p1.get("check") != unit:
-                detail = f"unexpected check {p1.get('check')!r}"
-            else:
-                divergence = first_step_divergence(EXPECTED_STEPS[unit], p1)
-                escapes = [] if divergence else seeded_fault_escapes(unit, p1)
-                if divergence:
-                    detail = divergence
-                elif escapes:
-                    detail = f"seeded faults not caught: {escapes}"
+        if leaked:
+            detail = "canary leaked"
+        elif rc1 != 0 or rc2 != 0:
+            detail = f"exit codes rc1={rc1} rc2={rc2} err1={err1[:200]!r} err2={err2[:200]!r}"
+        elif err1.strip() or err2.strip():
+            detail = f"unexpected stderr err1={err1[:200]!r} err2={err2[:200]!r}"
+        else:
+            try:
+                p1 = _decode_unique(out1)
+                p2 = _decode_unique(out2)
+                if unit in EXPECTED_STEPS:
+                    rows += step_rows(run_id, "attempt-1", case_id, unit, p1)
+                    rows += step_rows(run_id, "attempt-2", case_id, unit, p2)
+                if p1 != p2:
+                    detail = "non-deterministic replay"
+                elif unit not in EXPECTED_STEPS:
+                    detail = f"no expectation table for {unit}"
+                elif p1.get("check") != unit:
+                    detail = f"unexpected check {p1.get('check')!r}"
                 else:
-                    ok = True
-        except Exception as exc:
-            detail = f"parse error: {exc}; stdout={out1[:200]!r}; stderr={err1[:200]!r}"
+                    divergence = first_step_divergence(EXPECTED_STEPS[unit], p1)
+                    escapes = [] if divergence else seeded_fault_escapes(unit, p1)
+                    if divergence:
+                        detail = divergence
+                    elif escapes:
+                        detail = f"seeded faults not caught: {escapes}"
+                    else:
+                        ok = True
+            except ValueError as exc:
+                detail = f"parse error: {exc}; stdout={out1[:200]!r}; stderr={err1[:200]!r}"
 
         events.append({
             "run": run_id,
@@ -847,7 +1003,7 @@ def main() -> int:
     negative_controls = sum(
         1 for steps in EXPECTED_STEPS.values() for _, want in steps if want.startswith("Err(")
     )
-    gaps = unit_test_gaps()
+    gaps = fixture_gaps + unit_test_gaps()
     if negative_controls == 0:
         gaps.append("no negative controls")
     ok_all = (
@@ -858,7 +1014,7 @@ def main() -> int:
         and not duplicates
         and passed == len(all_cases)
     )
-    with events_path.open("w") as fh:
+    with events_path.open("w", encoding="utf-8") as fh:
         for row in rows + events:
             fh.write(json.dumps(row, sort_keys=True) + "\n")
 
@@ -883,8 +1039,143 @@ def main() -> int:
         "status": "passed" if ok_all else "failed",
         "events": events,
     }
+    return (0 if ok_all else 1), summary
+
+
+def _write_fake_bin(path: Path, body: str) -> Path:
+    path.write_text(f"#!{sys.executable}\n{body}\n", encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+def run_unit_tests() -> int:
+    # 1. Real unit_test_gaps() passes on the repo's nuc02.rs and rejects commented-out suites.
+    assert unit_test_gaps() == [], unit_test_gaps()
+    with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
+        tmp = Path(td)
+        commented = tmp / "commented.rs"
+        commented.write_text(
+            "// #[test] fn fos_vn5h_two_granule_hand_worked_12_unit_cost_trace() {}\n"
+            "/* fn verify_nuc12_and_sec02_unit_suite() {} verify_nuc12_and_sec02_unit_suite(); */\n"
+            'const S: &str = "fn verify_sec03_unit_suite() {}\\n verify_sec03_unit_suite();";\n',
+            encoding="utf-8",
+        )
+        cgaps = unit_test_gaps(commented)
+        assert len(cgaps) >= 3, cgaps
+
+        # 2. Seeded faults & explore faults are all caught on synthetic clean traces.
+        for unit, steps in EXPECTED_STEPS.items():
+            payload = {"check": unit, "steps": [[k, v] for k, v in steps]}
+            assert first_step_divergence(steps, payload) is None
+            assert seeded_fault_escapes(unit, payload) == []
+        seed0_ops = explore_ops(0)
+        seed0_steps = [[op, val] for op, val in model_trace(seed0_ops)]
+        assert explore_fault_escapes(seed0_ops, seed0_steps) == []
+
+        # 3. _decode_unique rejects duplicate keys, non-dict, NaN.
+        for bad in ('{"check":"fos-3c5l","check":"fos-14yn"}', "[]", '{"x":NaN}'):
+            try:
+                _decode_unique(bad)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"expected _decode_unique to reject {bad!r}")
+
+        # 4. Missing binary exits 2 (did-not-run).
+        rc, summary = evaluate(tmp / "missing", scratch_base=tmp)
+        assert rc == 2 and summary["status"] == "did-not-run", (rc, summary)
+
+        # 5. Clean mock binary passes all 5 cases (4 frozen + explore with 64 seeds & seed-0 replay).
+        mock_data = tmp / "mock_data.json"
+        mock_data.write_text(
+            json.dumps({
+                "frozen": {
+                    case_id: {"check": unit, "steps": [[k, v] for k, v in EXPECTED_STEPS[unit]]}
+                    for case_id, unit in FROZEN_CASES
+                },
+                "explore": {
+                    " ".join(explore_ops(s)): {
+                        "check": "explore",
+                        "steps": [[op, val] for op, val in model_trace(explore_ops(s))],
+                    }
+                    for s in range(EXPLORE_SEEDS)
+                },
+            }),
+            encoding="utf-8",
+        )
+        clean_bin = _write_fake_bin(
+            tmp / "clean.py",
+            f"import json, os, pathlib, sys\n"
+            f"DATA = json.loads(pathlib.Path({str(mock_data)!r}).read_text(encoding='utf-8'))\n"
+            "assert 'FOS_NUC12_CANARY' in os.environ\n"
+            "if sys.argv[2] == 'explore':\n"
+            "    print(json.dumps(DATA['explore'][' '.join(sys.argv[3:])]))\n"
+            "else:\n"
+            "    print(json.dumps(DATA['frozen'][sys.argv[2]]))\n",
+        )
+        rc, summary = evaluate(clean_bin, scratch_base=tmp)
+        assert rc == 0 and summary["cases_passed"] == 5 and summary["gaps"] == [], (rc, summary)
+
+        # 6. Missing fixture is recorded in gaps and fails the run (no silent skipping).
+        rc, summary = evaluate(clean_bin, scratch_base=tmp, fixtures=(*FIXTURES, tmp / "gone.rs"))
+        assert rc == 1 and any("missing fixture:" in g for g in summary["gaps"]), summary
+
+        # 7. Seed-0 replay canary leak is detected and never written into events.jsonl or summary.
+        state_file = tmp / "replay_count.txt"
+        replay_leak_bin = _write_fake_bin(
+            tmp / "replay_leak.py",
+            f"import json, os, pathlib, sys\n"
+            f"DATA = json.loads(pathlib.Path({str(mock_data)!r}).read_text(encoding='utf-8'))\n"
+            f"STATE = pathlib.Path({str(state_file)!r})\n"
+            "if sys.argv[2] == 'explore':\n"
+            "    key = ' '.join(sys.argv[3:])\n"
+            "    n = int(STATE.read_text()) if STATE.exists() else 0\n"
+            "    STATE.write_text(str(n + 1))\n"
+            "    if n == 1:\n"
+            "        sys.stderr.write(os.environ['FOS_NUC12_CANARY'])\n"
+            "    print(json.dumps(DATA['explore'][key]))\n"
+            "else:\n"
+            "    print(json.dumps(DATA['frozen'][sys.argv[2]]))\n",
+        )
+        rc, summary = evaluate(replay_leak_bin, scratch_base=tmp)
+        assert rc == 1 and summary["events"][-1]["leaked_canary"] is True, summary
+        assert "CANARY_NUC12_" not in json.dumps(summary), summary
+        assert "CANARY_NUC12_" not in Path(summary["events_path"]).read_text(encoding="utf-8")
+
+        # 8. Duplicate JSON key in frozen case fails closed.
+        dup_bin = _write_fake_bin(
+            tmp / "dup.py",
+            f"import json, pathlib, sys\n"
+            f"DATA = json.loads(pathlib.Path({str(mock_data)!r}).read_text(encoding='utf-8'))\n"
+            "if sys.argv[2] == 'explore':\n"
+            "    print(json.dumps(DATA['explore'][' '.join(sys.argv[3:])]))\n"
+            "elif sys.argv[2].startswith('fos-3c5l'):\n"
+            "    raw = json.dumps(DATA['frozen'][sys.argv[2]])\n"
+            "    print('{\"check\":\"bogus\",' + raw[1:])\n"
+            "else:\n"
+            "    print(json.dumps(DATA['frozen'][sys.argv[2]]))\n",
+        )
+        rc, summary = evaluate(dup_bin, scratch_base=tmp)
+        assert rc == 1 and summary["events"][0]["status"] == "failed", summary
+        assert "duplicate JSON key" in (summary["events"][0]["first_divergence"] or ""), summary
+
+    print(json.dumps({"unit": "test_nuc12_e2e", "status": "passed", "checks": 8}))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="NUC.12 G1 Introspection & evidence rings E2E harness")
+    parser.add_argument("--bin", help="Path to compiled fos-nucleus-region binary")
+    parser.add_argument("--unit", action="store_true", help="Run harness unit self-tests")
+    args = parser.parse_args()
+    if args.unit:
+        return run_unit_tests()
+    if not args.bin:
+        print(json.dumps({"status": "did-not-run", "reason": "--bin not provided"}))
+        return 2
+    rc, summary = evaluate(Path(args.bin).resolve())
     print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0 if ok_all else 1
+    return rc
 
 
 if __name__ == "__main__":

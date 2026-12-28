@@ -794,6 +794,87 @@ def source_tree() -> str | None:
     return None
 
 
+def strip_rust_comments_and_literals(source: str) -> str:
+    """Strip // comments, nested /* */ comments, string/raw-string literals, and char literals."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    block_depth = 0
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            i += 2
+            continue
+        if ch in ("r", "b") and (
+            (ch == "r" and (nxt == '"' or nxt == "#"))
+            or (ch == "b" and nxt == "r" and i + 2 < n and source[i + 2] in ('"', "#"))
+        ):
+            start = i + (2 if ch == "b" else 1)
+            hashes = 0
+            while start + hashes < n and source[start + hashes] == "#":
+                hashes += 1
+            if start + hashes < n and source[start + hashes] == '"':
+                out.append('""')
+                i = start + hashes + 1
+                closing = '"' + "#" * hashes
+                end = source.find(closing, i)
+                if end == -1:
+                    out.extend("\n" for c in source[i:] if c == "\n")
+                    break
+                out.extend("\n" for c in source[i:end] if c == "\n")
+                i = end + len(closing)
+                continue
+        if ch == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                c = source[i]
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if c == '"':
+                    out.append('"')
+                    i += 1
+                    break
+                if c == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if ch == "'":
+            if i + 2 < n and source[i + 1] == "\\":
+                end = source.find("'", i + 2)
+                if end != -1 and end - i <= 8:
+                    out.append("' '")
+                    i = end + 1
+                    continue
+            elif i + 2 < n and source[i + 2] == "'":
+                out.append("' '")
+                i += 3
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def check_unsafe_hygiene(crate_dir: Path) -> list[str]:
     """Static FOS-INV-01 check: `fos-nucleus-sched` must remain `#![no_std]` and
     `#![forbid(unsafe_code)]` with zero `unsafe` blocks or fns in `src/`."""
@@ -801,20 +882,19 @@ def check_unsafe_hygiene(crate_dir: Path) -> list[str]:
     lib_rs = crate_dir / "src" / "lib.rs"
     if not lib_rs.is_file():
         return [f"missing {lib_rs}"]
-    lib_text = lib_rs.read_text(encoding="utf-8")
-    if "#![no_std]" not in lib_text:
+    lib_cleaned = strip_rust_comments_and_literals(lib_rs.read_text(encoding="utf-8"))
+    if "#![no_std]" not in lib_cleaned:
         errors.append("src/lib.rs missing #![no_std]")
-    if "#![forbid(unsafe_code)]" not in lib_text:
+    if "#![forbid(unsafe_code)]" not in lib_cleaned:
         errors.append("src/lib.rs missing #![forbid(unsafe_code)]")
     unsafe_re = re.compile(r"\bunsafe\b")
-    for rs in sorted((crate_dir / "src").glob("*.rs")):
-        for lineno, line in enumerate(rs.read_text(encoding="utf-8").splitlines(), start=1):
-            stripped = line.strip()
-            if stripped.startswith("//"):
-                continue
-            code = stripped.split("//", 1)[0].replace("#![forbid(unsafe_code)]", "")
+    for rs in sorted((crate_dir / "src").rglob("*.rs")):
+        cleaned = strip_rust_comments_and_literals(rs.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(cleaned.splitlines(), start=1):
+            code = line.replace("#![forbid(unsafe_code)]", "")
             if unsafe_re.search(code):
-                errors.append(f"{rs.name}:{lineno}: unexpected unsafe token")
+                rel = rs.relative_to(crate_dir / "src")
+                errors.append(f"{rel}:{lineno}: unexpected unsafe token")
     return errors
 
 
@@ -968,8 +1048,10 @@ def run_attempt(path: Path, test: str, total: int, canary: str, subject: str) ->
     except (OSError, subprocess.TimeoutExpired) as error:
         # TimeoutExpired retains partial output even if the test never
         # returned a result. Keep a known leak or failure visible.
-        out, err = ((getattr(error, name, None) or b"").decode("utf-8", errors="replace")
-                    for name in ("stdout", "stderr"))
+        out, err = (
+            val.decode("utf-8", errors="replace") if isinstance(val, bytes) else (val or "")
+            for val in (getattr(error, "stdout", None), getattr(error, "stderr", None))
+        )
         rc, finished = 0, False
     more = {"elapsed_ms": int((time.monotonic() - begun) * 1000)}
     if canary in out or canary in err:
@@ -1361,8 +1443,27 @@ def run_self_test() -> int:
     """Negative-control verification of the harness itself using temp mock binaries."""
     if not __debug__:
         raise RuntimeError("self-test requires Python assertions")
-    with tempfile.TemporaryDirectory(prefix="nuc03-selftest-") as td:
+    with tempfile.TemporaryDirectory(
+        prefix="nuc03-selftest-", dir=os.getenv("BIG_SCRATCH") or None
+    ) as td:
         tmp = Path(td)
+        # Positive + planted-negative checks for `check_unsafe_hygiene` (including `//`-in-string,
+        # commented attributes, and nested `src/` subdirectories).
+        assert not check_unsafe_hygiene(CRATE_DIR)
+        bad_crate = tmp / "bad_hygiene"
+        (bad_crate / "src" / "sub").mkdir(parents=True)
+        (bad_crate / "src" / "lib.rs").write_text(
+            '// #![no_std]\n#![forbid(unsafe_code)]\npub fn f() { let _ = "a//b"; unsafe {} }\n',
+            encoding="utf-8",
+        )
+        (bad_crate / "src" / "sub" / "mod.rs").write_text(
+            "pub unsafe fn hidden() {}\n", encoding="utf-8"
+        )
+        hygiene_errs = check_unsafe_hygiene(bad_crate)
+        assert any("missing #![no_std]" in e for e in hygiene_errs), hygiene_errs
+        assert any("lib.rs:3" in e for e in hygiene_errs), hygiene_errs
+        assert any("sub/mod.rs:1" in e for e in hygiene_errs), hygiene_errs
+
         rc, s = evaluate(tmp / "does-not-exist")
         assert rc == 2 and s["status"] == "did-not-run", f"expected rc=2: {rc}, {s}"
 
@@ -1810,6 +1911,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--self-test",
+        "--unit",
+        dest="self_test",
         action="store_true",
         help="Run negative-control self-tests verifying the harness rejects missing/foreign/failing/leaking cases",
     )

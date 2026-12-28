@@ -28,11 +28,13 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import platform
 import tempfile
 import time
+import tomllib
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -397,32 +399,75 @@ EXPECTED_FIELDS: dict[str, dict[str, object]] = {
 }
 
 
+def _is_int(value: object) -> bool:
+    return type(value) is int
+
+
+def _decode_unique(text: str) -> dict:
+    def _unique(pairs: list[tuple[str, object]]) -> dict:
+        if len(pairs) != len(dict(pairs)):
+            raise ValueError("duplicate JSON key")
+        return dict(pairs)
+
+    def _reject_constant(token: str) -> object:
+        raise ValueError(f"non-standard JSON constant: {token}")
+
+    try:
+        decoded = json.loads(
+            text,
+            object_pairs_hook=_unique,
+            parse_constant=_reject_constant,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    if not isinstance(decoded, dict):
+        raise ValueError("expected JSON object")
+    return decoded
+
+
 def race_relations(p: dict) -> list[tuple[str, bool]]:
     """Scheduling decides the split, never the totals: the first half is published
     before the race, every grant is published or rejected once, each published
     grant is claimed once, and at most one grant in 8 is stalled."""
-    published, rejected = p.get("published", -1), p.get("rejected_during_race", -1)
+    published, rejected = p.get("published"), p.get("rejected_during_race")
+    claimed, stalled = p.get("claimed_once"), p.get("rev_stalled_observed")
+    if not all(_is_int(v) for v in (published, rejected, claimed, stalled)):
+        return [("integer race fields required", False)]
     return [
         ("published + rejected_during_race == mappings", published + rejected == RACE_MAPPINGS),
         ("published >= mappings / 2", published >= RACE_MAPPINGS // 2),
-        ("claimed_once == published", p.get("claimed_once") == published),
-        ("rev_stalled_observed <= ceil(mappings / 8)", 0 <= p.get("rev_stalled_observed", -1) <= -(-RACE_MAPPINGS // 8)),
+        ("claimed_once == published", claimed == published),
+        ("rev_stalled_observed <= ceil(mappings / 8)", 0 <= stalled <= -(-RACE_MAPPINGS // 8)),
         ("initial_sel_outcome in Draining|Retired", p.get("initial_sel_outcome") in ("Draining", "Retired")),
     ]
 
 
 def fuzz_relations(p: dict) -> list[tuple[str, bool]]:
-    accepted, refused = p.get("accepted", 0), p.get("refused", 0)
-    return [("accepted > 0 and refused > 0", accepted > 0 and refused > 0),
-            ("accepted + refused <= steps", accepted + refused <= FUZZ_STEPS)]
+    accepted, refused = p.get("accepted"), p.get("refused")
+    if not (_is_int(accepted) and _is_int(refused)):
+        return [("integer fuzz fields required", False)]
+    return [
+        ("accepted > 0 and refused > 0", accepted > 0 and refused > 0),
+        ("accepted + refused <= steps", accepted + refused <= FUZZ_STEPS),
+    ]
 
 
 def alias_fuzz_relations(p: dict) -> list[tuple[str, bool]]:
-    accepted, refused = p.get("accepted", 0), p.get("refused", 0)
+    vals = (
+        p.get("accepted"),
+        p.get("refused"),
+        p.get("forks"),
+        p.get("scm_transfers"),
+        p.get("stale_refusals"),
+        p.get("revoked_refusals"),
+    )
+    if not all(_is_int(v) for v in vals):
+        return [("integer alias-fuzz fields required", False)]
+    accepted, refused, forks, scm_transfers, stale_refusals, revoked_refusals = vals
     return [
         ("accepted > 0 and refused > 0", accepted > 0 and refused > 0),
-        ("forks > 0 and scm_transfers > 0", p.get("forks", 0) > 0 and p.get("scm_transfers", 0) > 0),
-        ("stale_refusals > 0 and revoked_refusals > 0", p.get("stale_refusals", 0) > 0 and p.get("revoked_refusals", 0) > 0),
+        ("forks > 0 and scm_transfers > 0", forks > 0 and scm_transfers > 0),
+        ("stale_refusals > 0 and revoked_refusals > 0", stale_refusals > 0 and revoked_refusals > 0),
     ]
 
 
@@ -433,12 +478,36 @@ RELATIONS = {
 }
 
 
+def _exact_json_eq(got: object, want: object) -> bool:
+    """Compare JSON values with strict bool-vs-int separation (recursively)."""
+    if isinstance(want, bool):
+        return isinstance(got, bool) and got is want
+    if isinstance(want, int):
+        return isinstance(got, int) and not isinstance(got, bool) and got == want
+    if isinstance(want, str):
+        return isinstance(got, str) and got == want
+    if isinstance(want, list):
+        return (
+            isinstance(got, list)
+            and len(got) == len(want)
+            and all(_exact_json_eq(a, b) for a, b in zip(got, want))
+        )
+    if isinstance(want, dict):
+        return (
+            isinstance(got, dict)
+            and got.keys() == want.keys()
+            and all(_exact_json_eq(got[k], want[k]) for k in want)
+        )
+    return got == want
+
+
 def first_field_divergence(name: str, payload: object) -> str | None:
     if not isinstance(payload, dict):
         return f"no payload: {payload!r}"
     for field, want in EXPECTED_FIELDS[name].items():
-        if payload.get(field) != want:
-            return f"{field}: expected {want!r}, observed {payload.get(field)!r}"
+        got = payload.get(field)
+        if not _exact_json_eq(got, want):
+            return f"{field}: expected {want!r}, observed {got!r}"
     for relation, holds in RELATIONS.get(name, lambda _: [])(payload):
         if not holds:
             return f"relation failed: {relation}"
@@ -508,12 +577,12 @@ UNIT_TESTS: dict[str, list[str]] = {
 
 
 def unit_test_gaps() -> list[str]:
-    tests = (CRATE_DIR / "tests" / "nuc01.rs").read_text(encoding="utf-8")
+    tests = strip_rust_comments_and_literals((CRATE_DIR / "tests" / "nuc01.rs").read_text(encoding="utf-8"))
     gate = (ROOT / "scripts" / "landing_gate.py").read_text(encoding="utf-8")
     gaps = []
     for case, names in UNIT_TESTS.items():
         for name in names:
-            if f"fn {name}(" not in tests:
+            if not re.search(rf"#\[test\]\s*(?:#\[[^\]]*\]\s*)*fn\s+{re.escape(name)}\s*\(", tests):
                 gaps.append(f"{case}: unit test {name} not in tests/nuc01.rs")
             elif f'"{name}"' not in gate:
                 gaps.append(f"{case}: unit test {name} not frozen in landing_gate.py")
@@ -566,6 +635,25 @@ def strip_rust_comments_and_literals(source: str) -> str:
             block_depth = 1
             i += 2
             continue
+        if ch in ("r", "b") and (
+            (ch == "r" and (nxt == '"' or nxt == "#"))
+            or (ch == "b" and nxt == "r" and i + 2 < n and source[i + 2] in ('"', "#"))
+        ):
+            start = i + (2 if ch == "b" else 1)
+            hashes = 0
+            while start + hashes < n and source[start + hashes] == "#":
+                hashes += 1
+            if start + hashes < n and source[start + hashes] == '"':
+                out.append('""')
+                i = start + hashes + 1
+                closing = '"' + "#" * hashes
+                end = source.find(closing, i)
+                if end == -1:
+                    out.extend("\n" for c in source[i:] if c == "\n")
+                    break
+                out.extend("\n" for c in source[i:end] if c == "\n")
+                i = end + len(closing)
+                continue
         if ch == '"':
             out.append('"')
             i += 1
@@ -599,34 +687,54 @@ def strip_rust_comments_and_literals(source: str) -> str:
     return "".join(out)
 
 
-def check_static_hygiene() -> list[str]:
+LOCAL_EDGES = {
+    "dependencies": {
+        "fos-frame-sync": "../../frame/fos-frame-sync",
+        "fos-nucleus-collections": "../fos-nucleus-collections",
+    },
+}
+
+
+def dependency_errors(source: str) -> list[str]:
+    try:
+        manifest = tomllib.loads(source)
+    except tomllib.TOMLDecodeError as exc:
+        return [f"Cargo.toml: invalid TOML ({exc})"]
     errors: list[str] = []
-    lib_path = CRATE_DIR / "src" / "lib.rs"
-    src = lib_path.read_text(encoding="utf-8")
-    if "#![no_std]" not in src:
+    for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+        paths = LOCAL_EDGES.get(kind, {})
+        actual = manifest.get(kind, {})
+        if not isinstance(actual, dict):
+            errors.append(f"Cargo.toml: invalid {kind} (§32.1)")
+            continue
+        for name in sorted(actual.keys() | paths.keys()):
+            if name not in paths or actual.get(name) != {"path": paths[name]}:
+                errors.append(f"Cargo.toml: missing or unexpected {kind}.{name} or source (§32.1)")
+    for key in ("target", "patch", "replace", "dev_dependencies", "build_dependencies"):
+        if manifest.get(key):
+            errors.append(f"Cargo.toml: unexpected [{key}] outside the local dependency graph (§32.1)")
+    return errors
+
+
+def check_static_hygiene(crate_dir: Path = CRATE_DIR) -> list[str]:
+    errors: list[str] = []
+    lib_path = crate_dir / "src" / "lib.rs"
+    src_cleaned = strip_rust_comments_and_literals(lib_path.read_text(encoding="utf-8"))
+    if "#![no_std]" not in src_cleaned:
         errors.append("src/lib.rs missing #![no_std]")
-    if "#![forbid(unsafe_code)]" not in src:
+    if "#![forbid(unsafe_code)]" not in src_cleaned:
         errors.append("src/lib.rs missing #![forbid(unsafe_code)]")
-    for rs_path in sorted((CRATE_DIR / "src").glob("*.rs")):
+    for rs_path in sorted((crate_dir / "src").rglob("*.rs")):
         if rs_path.name == "main.rs":
             continue
         cleaned = strip_rust_comments_and_literals(rs_path.read_text(encoding="utf-8"))
         for lineno, line in enumerate(cleaned.splitlines(), start=1):
             for pat, label in FORBIDDEN_ALLOC_PATTERNS:
                 if pat.search(line):
-                    errors.append(f"src/{rs_path.name}:{lineno}: forbidden infallible allocation ({label})")
+                    rel = rs_path.relative_to(crate_dir)
+                    errors.append(f"{rel}:{lineno}: forbidden infallible allocation ({label})")
 
-    cargo_toml = (CRATE_DIR / "Cargo.toml").read_text(encoding="utf-8")
-    in_deps = False
-    for raw in cargo_toml.splitlines():
-        line = raw.strip()
-        if line.startswith("["):
-            in_deps = line in ("[dependencies]", "[dev-dependencies]", "[build-dependencies]")
-            continue
-        if in_deps and line and not line.startswith("#"):
-            dep_name = line.split("=", 1)[0].strip()
-            if dep_name not in ("fos-frame-sync", "fos-nucleus-collections"):
-                errors.append(f"Cargo.toml: unexpected dependency '{dep_name}' (violates §32.1)")
+    errors.extend(dependency_errors((crate_dir / "Cargo.toml").read_text(encoding="utf-8")))
     return errors
 
 
@@ -677,23 +785,53 @@ def run_cli_case(binary: Path, name: str, args: list[str], canary: str = "") -> 
             "reason": "canary leaked" if leaked else "did not finish within 120s",
             "returncode": None,
             "payload": None,
-            "stderr": "did not finish within 120s",
+            "stderr": "" if leaked else "did not finish within 120s",
+        }
+    except OSError as exc:
+        return {
+            "case": name,
+            "command": [str(binary), *args],
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "status": "failed",
+            "reason": f"exec error: {exc}",
+            "returncode": None,
+            "payload": None,
+            "stderr": str(exc),
+        }
+    leaked = bool(canary) and (canary in proc.stdout or canary in proc.stderr)
+    if leaked:
+        return {
+            "case": name,
+            "command": [str(binary), *args],
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "status": "failed",
+            "reason": "canary leaked",
+            "returncode": proc.returncode,
+            "payload": None,
+            "stderr": "",
         }
     ok = proc.returncode == 0
     payload = None
-    if ok and proc.stdout.strip():
-        try:
-            payload = json.loads(proc.stdout.strip().splitlines()[-1])
-        except json.JSONDecodeError as exc:
+    parse_reason = None
+    if ok:
+        raw = proc.stdout.strip()
+        if not raw:
             ok = False
-            payload = {"parse_error": str(exc), "stdout": proc.stdout.strip()}
-    leaked = bool(canary) and (canary in proc.stdout or canary in proc.stderr)
+            parse_reason = "empty stdout"
+        else:
+            try:
+                # Require a single JSON object on stdout; preceding error/garbage lines fail closed.
+                payload = _decode_unique(raw)
+            except (ValueError, RecursionError) as exc:
+                ok = False
+                parse_reason = f"parse error: {exc}"
+                payload = {"parse_error": str(exc), "stdout": raw[:200]}
     return {
         "case": name,
         "command": [str(binary), *args],
         "elapsed_ms": int((time.monotonic() - started) * 1000),
-        "status": "passed" if ok and not leaked else "failed",
-        "reason": "canary leaked" if leaked else None,
+        "status": "passed" if ok else "failed",
+        "reason": parse_reason or ("command failed" if proc.returncode != 0 else None),
         "returncode": proc.returncode,
         "payload": payload,
         "stderr": proc.stderr.strip(),
@@ -749,7 +887,11 @@ def run_live_miri(target_dir: Path) -> dict:
             "stdout_tail": "",
             "stderr_tail": f"did not finish within {MIRI_TIMEOUT_S}s",
         }
-    ok = proc.returncode == 0 and "test result: ok." in proc.stdout
+    ok = (
+        proc.returncode == 0
+        and re.search(r"test result: ok\. [1-9]\d* passed; 0 failed;", proc.stdout) is not None
+        and "test result: FAILED." not in proc.stdout
+    )
     return {
         "case": "live_miri_weak_memory",
         "status": "passed" if ok else "failed",
@@ -757,6 +899,78 @@ def run_live_miri(target_dir: Path) -> dict:
         "stdout_tail": "\n".join(proc.stdout.strip().splitlines()[-12:]),
         "stderr_tail": "\n".join(proc.stderr.strip().splitlines()[-12:]),
     }
+
+
+def run_unit_tests() -> int:
+    """Positive and planted-negative controls for NUC.01 harness parsers & hygiene checks."""
+    # 1. JSON decoder: rejects duplicate keys, non-dict, NaN, and garbage prefix lines.
+    assert _decode_unique('{"check": "scenario", "ok": true}') == {"check": "scenario", "ok": True}
+    for bad in (
+        '{"a": 1, "a": 2}',
+        '["not", "dict"]',
+        '{"x": NaN}',
+        'garbage\n{"check": "scenario"}',
+        "",
+    ):
+        try:
+            _decode_unique(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for {bad!r}")
+
+    # 2. Bool-is-int rejection in field, nested-list, and relation checks.
+    assert not _exact_json_eq([True, 2], [1, 2])
+    assert _exact_json_eq([1, 2], [1, 2])
+    bad_scenario = dict(EXPECTED_FIELDS["fos_zkltf_scenario"], recv_slot_charge_before_release=True)
+    assert first_field_divergence("fos_zkltf_scenario", bad_scenario) is not None
+    assert first_field_divergence("fos_zkltf_scenario", dict(EXPECTED_FIELDS["fos_zkltf_scenario"])) is None
+    bad_fuzz = dict(EXPECTED_FIELDS["fos_93u_fuzz_rights_10000_steps"], accepted=True, refused=1)
+    assert first_field_divergence("fos_93u_fuzz_rights_10000_steps", bad_fuzz) is not None
+    good_fuzz = dict(EXPECTED_FIELDS["fos_93u_fuzz_rights_10000_steps"], accepted=10, refused=5)
+    assert first_field_divergence("fos_93u_fuzz_rights_10000_steps", good_fuzz) is None
+
+    # 3. TOML dependency hygiene: catches [target.*.dependencies], crates.io source, and [patch].
+    assert not dependency_errors((CRATE_DIR / "Cargo.toml").read_text(encoding="utf-8"))
+    for bad_toml in (
+        '[dependencies]\nfos-frame-sync = { version = "1.0" }\nfos-nucleus-collections = { path = "../fos-nucleus-collections" }\n',
+        '[dependencies]\nfos-frame-sync = { path = "../../frame/fos-frame-sync" }\nfos-nucleus-collections = { path = "../fos-nucleus-collections" }\n[target."cfg(unix)".dependencies]\ntokio = "1"\n',
+        '[dependencies]\nfos-frame-sync = { path = "../../frame/fos-frame-sync" }\nfos-nucleus-collections = { path = "../fos-nucleus-collections" }\n[patch.crates-io]\ntokio = { path = "../x" }\n',
+    ):
+        assert dependency_errors(bad_toml), f"expected dependency error for:\n{bad_toml}"
+
+    # 4. Static hygiene: real crate clean; catches commented #![no_std] and raw-string-hidden vec!.
+    assert not check_static_hygiene(CRATE_DIR)
+    assert not unit_test_gaps()
+    with tempfile.TemporaryDirectory(prefix="nuc01-unit-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+        tmp = Path(td)
+        fake_crate = tmp / "crate"
+        (fake_crate / "src").mkdir(parents=True)
+        (fake_crate / "Cargo.toml").write_text((CRATE_DIR / "Cargo.toml").read_text(encoding="utf-8"), encoding="utf-8")
+        (fake_crate / "src" / "lib.rs").write_text(
+            '// #![no_std]\n#![forbid(unsafe_code)]\npub fn f() { let _ = r#"""#; let _ = vec![1]; }\n',
+            encoding="utf-8",
+        )
+        errs = check_static_hygiene(fake_crate)
+        assert any("missing #![no_std]" in e for e in errs), errs
+        assert any("vec! macro" in e for e in errs), errs
+
+        # 5. CLI runner: garbage prefix fails closed; canary leak redacts payload & stderr.
+        garbage_bin = tmp / "garbage.py"
+        garbage_bin.write_text('#!/usr/bin/env python3\nprint("WARN: panic")\nprint(\'{"check":"scenario"}\')\n', encoding="utf-8")
+        garbage_bin.chmod(garbage_bin.stat().st_mode | stat.S_IXUSR)
+        ev = run_cli_case(garbage_bin, "fos_zkltf_scenario", ["scenario"], canary="CANARY_UNIT")
+        assert ev["status"] == "failed", ev
+
+        leak_bin = tmp / "leak.py"
+        leak_bin.write_text('#!/usr/bin/env python3\nimport json, os\nprint(json.dumps({"leak": os.environ["FOS_NUC01_CANARY"]}))\n', encoding="utf-8")
+        leak_bin.chmod(leak_bin.stat().st_mode | stat.S_IXUSR)
+        ev = run_cli_case(leak_bin, "fos_zkltf_scenario", ["scenario"], canary="CANARY_UNIT_SECRET")
+        assert ev["status"] == "failed" and ev["reason"] == "canary leaked", ev
+        assert "CANARY_UNIT_SECRET" not in json.dumps(ev), ev
+
+    print(json.dumps({"unit_tests": "passed", "harness": "test_nuc01_e2e.py"}, indent=2))
+    return 0
 
 
 def main() -> int:
@@ -767,7 +981,10 @@ def main() -> int:
         default="simulated",
     )
     parser.add_argument("--bin", dest="binary", type=Path, default=DEFAULT_BIN)
+    parser.add_argument("--unit", action="store_true", help="Run harness self-unit tests")
     args = parser.parse_args()
+    if args.unit:
+        return run_unit_tests()
 
     run_id = f"nuc01-{uuid.uuid4().hex[:8]}"
     out_dir = safe_scratch_base() / f"nuc01-e2e-{hashlib.sha256(run_id.encode()).hexdigest()[:10]}"

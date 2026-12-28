@@ -32,6 +32,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -115,6 +116,25 @@ def strip_rust_comments_and_literals(source: str) -> str:
             block_depth = 1
             i += 2
             continue
+        if ch in ("r", "b") and (
+            (ch == "r" and (nxt == '"' or nxt == "#"))
+            or (ch == "b" and nxt == "r" and i + 2 < n and source[i + 2] in ('"', "#"))
+        ):
+            start = i + (2 if ch == "b" else 1)
+            hashes = 0
+            while start + hashes < n and source[start + hashes] == "#":
+                hashes += 1
+            if start + hashes < n and source[start + hashes] == '"':
+                out.append('""')
+                i = start + hashes + 1
+                closing = '"' + "#" * hashes
+                end = source.find(closing, i)
+                if end == -1:
+                    out.extend("\n" for c in source[i:] if c == "\n")
+                    break
+                out.extend("\n" for c in source[i:end] if c == "\n")
+                i = end + len(closing)
+                continue
         if ch == '"':
             out.append('"')
             i += 1
@@ -196,14 +216,14 @@ def dependency_errors(crate: str, source: str) -> list[str]:
     return errors
 
 
-def check_static_hygiene() -> list[str]:
+def check_static_hygiene(region_crate: Path = REGION_CRATE, refine_crate: Path = REFINE_CRATE) -> list[str]:
     errors: list[str] = []
-    reg_lib = (REGION_CRATE / "src" / "lib.rs").read_text(encoding="utf-8")
-    if "#![no_std]" not in reg_lib:
-        errors.append("fos-nucleus-region/src/lib.rs missing #![no_std]")
-    if "#![forbid(unsafe_code)]" not in reg_lib:
-        errors.append("fos-nucleus-region/src/lib.rs missing #![forbid(unsafe_code)]")
+    reg_lib = (region_crate / "src" / "lib.rs").read_text(encoding="utf-8")
     cleaned = strip_rust_comments_and_literals(reg_lib)
+    if "#![no_std]" not in cleaned:
+        errors.append("fos-nucleus-region/src/lib.rs missing #![no_std]")
+    if "#![forbid(unsafe_code)]" not in cleaned:
+        errors.append("fos-nucleus-region/src/lib.rs missing #![forbid(unsafe_code)]")
     for lineno, line in enumerate(cleaned.splitlines(), start=1):
         for pat, label in FORBIDDEN_ALLOC_PATTERNS:
             if pat.search(line):
@@ -211,11 +231,11 @@ def check_static_hygiene() -> list[str]:
                     f"fos-nucleus-region/src/lib.rs:{lineno}: forbidden infallible allocation ({label})"
                 )
 
-    ref_lib = (REFINE_CRATE / "src" / "lib.rs").read_text(encoding="utf-8")
+    ref_lib = strip_rust_comments_and_literals((refine_crate / "src" / "lib.rs").read_text(encoding="utf-8"))
     if "#![forbid(unsafe_code)]" not in ref_lib:
         errors.append("fos-refine/src/lib.rs missing #![forbid(unsafe_code)]")
-    for crate in (REGION_CRATE, REFINE_CRATE):
-        errors.extend(dependency_errors(crate.name, (crate / "Cargo.toml").read_text(encoding="utf-8")))
+    for crate, key in ((region_crate, "fos-nucleus-region"), (refine_crate, "fos-refine")):
+        errors.extend(dependency_errors(key, (crate / "Cargo.toml").read_text(encoding="utf-8")))
     return errors
 
 
@@ -248,7 +268,17 @@ def _decode_unique(text: str) -> dict:
             raise ValueError("duplicate JSON key")
         return dict(pairs)
 
-    decoded = json.loads(text, object_pairs_hook=_unique)
+    def _reject_constant(token: str) -> object:
+        raise ValueError(f"non-standard JSON constant: {token}")
+
+    try:
+        decoded = json.loads(
+            text,
+            object_pairs_hook=_unique,
+            parse_constant=_reject_constant,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
     if not isinstance(decoded, dict):
         raise ValueError("expected JSON object")
     return decoded
@@ -624,12 +654,15 @@ def unit_tests_for(case: str) -> list[str] | None:
 
 def unit_test_gaps(cases: list[str]) -> list[str]:
     gate = (ROOT / "scripts" / "landing_gate.py").read_text(encoding="utf-8")
-    sources = {stem: path.read_text(encoding="utf-8") for stem, path in UNIT_TEST_FILES.items()}
+    sources = {
+        stem: strip_rust_comments_and_literals(path.read_text(encoding="utf-8"))
+        for stem, path in UNIT_TEST_FILES.items()
+    }
     gaps = []
     for case in cases:
         for entry in unit_tests_for(case) or []:
             stem, name = entry.split("::")
-            if f"fn {name}(" not in sources[stem]:
+            if not re.search(rf"#\[test\]\s*(?:#\[[^\]]*\]\s*)*fn\s+{re.escape(name)}\s*\(", sources[stem]):
                 gaps.append(f"{case}: unit test {name} not in tests/{stem}.rs")
             elif f'"{name}"' not in gate:
                 gaps.append(f"{case}: unit test {name} not frozen in landing_gate.py")
@@ -652,6 +685,16 @@ def first_step_divergence(expected: list[tuple[str, str]], payload: object) -> s
             return f"step {index}: expected {want!r}, observed {got!r}"
     return None
 
+def _eq_exact_int(value: object, want: int) -> bool:
+    return type(value) is int and value == want
+
+
+def _eq_exact_int_list(value: object, want: list[int]) -> bool:
+    return isinstance(value, list) and len(value) == len(want) and all(
+        type(got) is int and got == exp for got, exp in zip(value, want)
+    )
+
+
 def validate_cli_payload(name: str, payload: dict, expected_seeds: int) -> str | None:
     if name in EXPECTED_STEPS:
         return first_step_divergence(EXPECTED_STEPS[name], payload)
@@ -659,12 +702,12 @@ def validate_cli_payload(name: str, payload: dict, expected_seeds: int) -> str |
         if (
             payload.get("check") != "hand-worked"
             or payload.get("status") != "passed"
-            or payload.get("page_sizes") != [4096, 16384]
-            or payload.get("root_free") != 10
-            or payload.get("root_spent") != 2
-            or payload.get("tombstones") != 1
+            or not _eq_exact_int_list(payload.get("page_sizes"), [4096, 16384])
+            or not _eq_exact_int(payload.get("root_free"), 10)
+            or not _eq_exact_int(payload.get("root_spent"), 2)
+            or not _eq_exact_int(payload.get("tombstones"), 1)
             or payload.get("cost_trace_equal") is not True
-            or payload.get("replayed_profiles") != 2
+            or not _eq_exact_int(payload.get("replayed_profiles"), 2)
         ):
             return f"unexpected hand-worked region payload: {payload}"
     elif name == "fos_wcev_integrated_scenario":
@@ -680,11 +723,11 @@ def validate_cli_payload(name: str, payload: dict, expected_seeds: int) -> str |
         if (
             payload.get("check") != "permit-matrix"
             or payload.get("status") != "passed"
-            or payload.get("orders") != 120
-            or payload.get("commits") != 24
-            or payload.get("aborts") != 34
-            or payload.get("leaks") != 15
-            or payload.get("cutoff_reserved") != 47
+            or not _eq_exact_int(payload.get("orders"), 120)
+            or not _eq_exact_int(payload.get("commits"), 24)
+            or not _eq_exact_int(payload.get("aborts"), 34)
+            or not _eq_exact_int(payload.get("leaks"), 15)
+            or not _eq_exact_int(payload.get("cutoff_reserved"), 47)
         ):
             return f"unexpected permit-matrix payload: {payload}"
     elif name == "refine_hand_worked_and_seeded_faults":
@@ -701,9 +744,9 @@ def validate_cli_payload(name: str, payload: dict, expected_seeds: int) -> str |
         if (
             payload.get("check") != "hand-worked-diff"
             or payload.get("status") != "passed"
-            or payload.get("page_sizes") != [4096, 16384]
-            or payload.get("buffer_requests_per_profile") != 8
-            or payload.get("registered_slots") != [3, 5]
+            or not _eq_exact_int_list(payload.get("page_sizes"), [4096, 16384])
+            or not _eq_exact_int(payload.get("buffer_requests_per_profile"), 8)
+            or not _eq_exact_int_list(payload.get("registered_slots"), [3, 5])
             or payload.get("empty_rights_intersection_verified") is not True
             or payload.get("seeded_faults_caught") != expected_faults
         ):
@@ -784,8 +827,37 @@ def run_cli_case(
             "reason": "canary leaked" if leaked else f"did not finish within {timeout_s}s",
             "returncode": None,
             "payload": None,
-            "stderr": f"did not finish within {timeout_s}s",
+            "stderr": "" if leaked else f"did not finish within {timeout_s}s",
         }
+    except OSError as exc:
+        return {
+            "case": name,
+            "command": [str(binary), *args],
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "judged": judged,
+            "status": "failed",
+            "reason": f"exec error: {exc}",
+            "returncode": None,
+            "payload": None,
+            "stderr": str(exc),
+        }
+    leaked = bool(canary) and (canary in proc.stdout or canary in proc.stderr)
+    if leaked:
+        event = {
+            "case": name,
+            "command": [str(binary), *args],
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "judged": judged,
+            "status": "failed",
+            "reason": "canary leaked",
+            "returncode": proc.returncode,
+            "payload": None,
+            "stderr": "",
+            "first_divergence": "canary leaked",
+        }
+        if judged == "steps":
+            event["expected_steps"] = EXPECTED_STEPS[name]
+        return event
     ok = proc.returncode == 0
     payload = None
     validation_error = None
@@ -803,18 +875,18 @@ def run_cli_case(
                     ok = False
             except (ValueError, RecursionError) as exc:
                 ok = False
-                payload = {"parse_error": str(exc), "stdout": raw}
+                validation_error = f"parse error: {exc}"
+                payload = {"parse_error": str(exc), "stdout": raw[:200]}
     stderr_out = proc.stderr.strip()
     if validation_error:
         stderr_out = f"{stderr_out}\n{validation_error}".strip()
-    leaked = bool(canary) and (canary in proc.stdout or canary in proc.stderr)
     event = {
         "case": name,
         "command": [str(binary), *args],
         "elapsed_ms": int((time.monotonic() - started) * 1000),
         "judged": judged,
-        "status": "passed" if ok and not leaked else "failed",
-        "reason": "canary leaked" if leaked else ("command failed" if proc.returncode else None),
+        "status": "passed" if ok else "failed",
+        "reason": "command failed" if proc.returncode else None,
         "returncode": proc.returncode,
         "payload": payload,
         "stderr": stderr_out,
@@ -874,7 +946,11 @@ def run_live_miri(crate_dir: Path, name: str, target_dir: Path) -> dict:
             "stdout_tail": "",
             "stderr_tail": f"did not finish within {MIRI_TIMEOUT_S}s",
         }
-    ok = proc.returncode == 0 and "test result: ok." in proc.stdout
+    ok = (
+        proc.returncode == 0
+        and re.search(r"test result: ok\. [1-9]\d* passed; 0 failed;", proc.stdout) is not None
+        and "test result: FAILED." not in proc.stdout
+    )
     return {
         "case": name,
         "status": "passed" if ok else "failed",
@@ -884,6 +960,67 @@ def run_live_miri(crate_dir: Path, name: str, target_dir: Path) -> dict:
     }
 
 
+def run_unit_tests() -> int:
+    """Positive and planted-negative controls for NUC.02 harness parsers, hygiene & CLI."""
+    # 1. Strict JSON decoder rejects duplicate keys, non-dict, NaN.
+    assert _decode_unique('{"check": "scenario"}') == {"check": "scenario"}
+    for bad in ('{"a": 1, "a": 2}', '[]', '{"x": Infinity}', "not-json"):
+        try:
+            _decode_unique(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for {bad!r}")
+
+    # 2. Bool-is-int rejection in `validate_cli_payload`.
+    good_hw = {
+        "check": "hand-worked",
+        "status": "passed",
+        "page_sizes": [4096, 16384],
+        "root_free": 10,
+        "root_spent": 2,
+        "tombstones": 1,
+        "cost_trace_equal": True,
+        "replayed_profiles": 2,
+    }
+    assert validate_cli_payload("fos_vn5h_two_granule_hand_worked", good_hw, 16) is None
+    bad_hw = dict(good_hw, tombstones=True)
+    assert validate_cli_payload("fos_vn5h_two_granule_hand_worked", bad_hw, 16) is not None
+
+    # 3. Hygiene checks clean on real crates and reject commented #![no_std].
+    assert not check_static_hygiene(REGION_CRATE, REFINE_CRATE)
+    assert not unit_test_gaps([name for name, _ in REGION_CASES])
+    with tempfile.TemporaryDirectory(prefix="nuc02-unit-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+        tmp = Path(td)
+        fake_reg = tmp / "reg"
+        (fake_reg / "src").mkdir(parents=True)
+        (fake_reg / "Cargo.toml").write_text((REGION_CRATE / "Cargo.toml").read_text(encoding="utf-8"), encoding="utf-8")
+        (fake_reg / "src" / "lib.rs").write_text("// #![no_std]\n#![forbid(unsafe_code)]\n", encoding="utf-8")
+        errs = check_static_hygiene(fake_reg, REFINE_CRATE)
+        assert any("missing #![no_std]" in e for e in errs), errs
+
+        # 4. Canary leak redacts payload & stderr completely.
+        leak_bin = tmp / "leak.py"
+        leak_bin.write_text('#!/usr/bin/env python3\nimport json, os\nprint(json.dumps({"leak": os.environ["FOS_NUC02_CANARY"]}))\n', encoding="utf-8")
+        leak_bin.chmod(leak_bin.stat().st_mode | stat.S_IXUSR)
+        ev = run_cli_case(leak_bin, "fos_wcev_integrated_scenario", ["scenario"], canary="CANARY_NUC02_UNIT")
+        assert ev["status"] == "failed" and ev["reason"] == "canary leaked", ev
+        assert "CANARY_NUC02_UNIT" not in json.dumps(ev), ev
+
+        # 5. Non-positive --seeds fails closed (exit 1).
+        proc = subprocess.run(
+            [sys.executable, "-IB", str(Path(__file__).resolve()), "--seeds", "0", "--scope", "all"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        assert proc.returncode == 1 and '"status": "failed"' in proc.stdout, (proc.returncode, proc.stdout)
+
+    print(json.dumps({"unit_tests": "passed", "harness": "test_nuc02_e2e.py"}, indent=2))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="NUC.02 + fos-refine E2E verification harness")
     parser.add_argument("--lane", choices=("simulated", "miri", "full"), default="simulated")
@@ -891,9 +1028,27 @@ def main() -> int:
     parser.add_argument("--refine-bin", type=Path, default=DEFAULT_REFINE_BIN)
     parser.add_argument("--seeds", type=int, default=16384)
     parser.add_argument("--scope", choices=("all", "region"), default="all")
+    parser.add_argument("--unit", action="store_true", help="Run harness self-unit tests")
     args = parser.parse_args()
+    if args.unit:
+        return run_unit_tests()
 
     run_id = f"nuc02-{uuid.uuid4().hex[:8]}"
+    if args.seeds <= 0:
+        print(
+            json.dumps(
+                {
+                    "status": "failed",
+                    "lane": args.lane,
+                    "scope": args.scope,
+                    "error": f"--seeds must be positive, got {args.seeds}",
+                    "run": run_id,
+                },
+                indent=2,
+            )
+        )
+        return 1
+
     out_dir = safe_scratch_base() / f"nuc02-e2e-{hashlib.sha256(run_id.encode()).hexdigest()[:10]}"
     out_dir.mkdir(parents=True, exist_ok=True)
     events_path = out_dir / "events.jsonl"

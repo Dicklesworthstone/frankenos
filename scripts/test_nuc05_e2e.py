@@ -53,6 +53,7 @@ import tempfile
 import time
 import uuid
 from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 CRATE_DIR = ROOT / "crates" / "nucleus" / "fos-nucleus-vm"
@@ -193,6 +194,87 @@ def git_tree_short() -> str:
         return "unknown"
 
 
+def strip_rust_comments_and_literals(source: str) -> str:
+    """Strip // comments, nested /* */ comments, string/raw-string literals, and char literals."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    block_depth = 0
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            i += 2
+            continue
+        if ch in ("r", "b") and (
+            (ch == "r" and (nxt == '"' or nxt == "#"))
+            or (ch == "b" and nxt == "r" and i + 2 < n and source[i + 2] in ('"', "#"))
+        ):
+            start = i + (2 if ch == "b" else 1)
+            hashes = 0
+            while start + hashes < n and source[start + hashes] == "#":
+                hashes += 1
+            if start + hashes < n and source[start + hashes] == '"':
+                out.append('""')
+                i = start + hashes + 1
+                closing = '"' + "#" * hashes
+                end = source.find(closing, i)
+                if end == -1:
+                    out.extend("\n" for c in source[i:] if c == "\n")
+                    break
+                out.extend("\n" for c in source[i:end] if c == "\n")
+                i = end + len(closing)
+                continue
+        if ch == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                c = source[i]
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if c == '"':
+                    out.append('"')
+                    i += 1
+                    break
+                if c == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if ch == "'":
+            if i + 2 < n and source[i + 1] == "\\":
+                end = source.find("'", i + 2)
+                if end != -1 and end - i <= 8:
+                    out.append("' '")
+                    i = end + 1
+                    continue
+            elif i + 2 < n and source[i + 2] == "'":
+                out.append("' '")
+                i += 3
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def check_unsafe_hygiene(crate_dir: Path) -> list[str]:
     """Static FOS-INV-01 check: `fos-nucleus-vm` must remain `#![no_std]` and
     `#![forbid(unsafe_code)]` with zero `unsafe` blocks or fns in `src/`."""
@@ -200,37 +282,49 @@ def check_unsafe_hygiene(crate_dir: Path) -> list[str]:
     lib_rs = crate_dir / "src" / "lib.rs"
     if not lib_rs.is_file():
         return [f"missing {lib_rs}"]
-    lib_text = lib_rs.read_text(encoding="utf-8")
-    if "#![no_std]" not in lib_text:
+    lib_cleaned = strip_rust_comments_and_literals(lib_rs.read_text(encoding="utf-8"))
+    if "#![no_std]" not in lib_cleaned:
         errors.append("src/lib.rs missing #![no_std]")
-    if "#![forbid(unsafe_code)]" not in lib_text:
+    if "#![forbid(unsafe_code)]" not in lib_cleaned:
         errors.append("src/lib.rs missing #![forbid(unsafe_code)]")
     unsafe_re = re.compile(r"\bunsafe\b")
-    for rs in sorted((crate_dir / "src").glob("*.rs")):
-        for lineno, line in enumerate(rs.read_text(encoding="utf-8").splitlines(), start=1):
-            stripped = line.strip()
-            if stripped.startswith("//"):
-                continue
-            code = stripped.split("//", 1)[0].replace("#![forbid(unsafe_code)]", "")
+    for rs in sorted((crate_dir / "src").rglob("*.rs")):
+        cleaned = strip_rust_comments_and_literals(rs.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(cleaned.splitlines(), start=1):
+            code = line.replace("#![forbid(unsafe_code)]", "")
             if unsafe_re.search(code):
-                errors.append(f"{rs.name}:{lineno}: unexpected unsafe token")
+                rel = rs.relative_to(crate_dir / "src")
+                errors.append(f"{rel}:{lineno}: unexpected unsafe token")
     return errors
 
 
 def list_binary_tests(bin_path: Path) -> tuple[int, list[str], str]:
-    proc = subprocess.run(
-        [str(bin_path), "--list"],
-        cwd=str(ROOT),
-        capture_output=True,
-        check=False,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            [str(bin_path), "--list"],
+            cwd=str(ROOT),
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 1, [], f"list error: {exc}"
     out = proc.stdout.decode("utf-8", errors="replace")
     err = proc.stderr.decode("utf-8", errors="replace")
     names: list[str] = []
+    summary_re = re.compile(r"^\d+ tests?, 0 benchmarks$")
     for line in out.splitlines():
-        if line.endswith(": test"):
-            names.append(line[: -len(": test")].strip())
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.endswith(": test"):
+            names.append(stripped[: -len(": test")].strip())
+        elif summary_re.fullmatch(stripped):
+            continue
+        else:
+            return 1, names, f"unexpected --list line: {stripped[:120]!r}"
+    if err.strip():
+        return 1, names, f"unexpected --list stderr: {err.strip()[:160]!r}"
     return proc.returncode, names, err
 
 
@@ -240,14 +334,24 @@ def run_single_test(
     env = os.environ.copy()
     env["FOS_NUC05_CANARY"] = canary
     t0 = time.monotonic()
-    proc = subprocess.run(
-        [str(bin_path), "--exact", test_name, "--nocapture"],
-        cwd=str(ROOT),
-        capture_output=True,
-        env=env,
-        check=False,
-        timeout=60,
-    )
+    try:
+        proc = subprocess.run(
+            [str(bin_path), "--exact", test_name, "--nocapture"],
+            cwd=str(ROOT),
+            capture_output=True,
+            env=env,
+            check=False,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        leaked = canary in out or canary in err
+        return -1, "" if leaked else out, "" if leaked else "timed out after 60s", elapsed_ms, leaked
+    except OSError as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return -1, "", f"exec error: {exc}", elapsed_ms, False
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     out = proc.stdout.decode("utf-8", errors="replace")
     err = proc.stderr.decode("utf-8", errors="replace")
@@ -255,11 +359,22 @@ def run_single_test(
     return proc.returncode, out, err, elapsed_ms, leaked
 
 
-def parse_passed_one(stdout: str, test_name: str) -> bool:
-    return (
-        f"test {test_name} ... ok" in stdout
-        and "1 passed; 0 failed; 0 ignored" in stdout
+def parse_passed_one(stdout: str, test_name: str, stderr: str = "") -> bool:
+    if stderr.strip():
+        return False
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return False
+    if any(line.startswith("failures:") or line.endswith("... FAILED") for line in lines):
+        return False
+    ok_line = f"test {test_name} ... ok"
+    test_lines = [line for line in lines if line.startswith("test ") and not line.startswith("test result:")]
+    if test_lines != [ok_line]:
+        return False
+    summary_re = re.compile(
+        r"^test result: ok\. 1 passed; 0 failed; 0 ignored;(?: 0 measured; \d+ filtered out;(?: finished in \d+(?:\.\d+)?s)?)?$"
     )
+    return summary_re.fullmatch(lines[-1]) is not None
 
 
 def evaluate(
@@ -284,6 +399,19 @@ def evaluate(
     canary = f"CANARY_NUC05_{uuid.uuid4().hex[:10]}"
     hygiene_errors = check_unsafe_hygiene(crate_dir)
     gaps: list[str] = []
+    try:
+        initial_bin_sha = sha256_file(bin_path)
+    except OSError as exc:
+        return 2, {
+            "status": "did-not-run",
+            "reason": f"unreadable nuc05 test binary: {exc}",
+            "embedding": "Simulated",
+            "evidence_class": "Simulated+Static",
+            "cases_expected": len(FROZEN_ROWS),
+            "cases_passed": 0,
+            "cases_failed": 0,
+            "cases_unrun": len(FROZEN_ROWS),
+        }
 
     # 1. Verify frozen test roster on the compiled `nuc05` binary.
     list_rc, discovered_tests, list_err = list_binary_tests(bin_path)
@@ -329,15 +457,17 @@ def evaluate(
         rc1, out1, err1, ms1, lk1 = run_single_test(bin_path, test_name, canary)
         rc2, out2, err2, ms2, lk2 = run_single_test(bin_path, test_name, canary)
         leaked = lk1 or lk2
-        ok1 = rc1 == 0 and parse_passed_one(out1, test_name)
-        ok2 = rc2 == 0 and parse_passed_one(out2, test_name)
+        ok1 = rc1 == 0 and parse_passed_one(out1, test_name, err1)
+        ok2 = rc2 == 0 and parse_passed_one(out2, test_name, err2)
         divergence: str | None = None
         if leaked:
             divergence = "redaction canary leaked in output"
         elif not ok1 or not ok2:
+            err_msg = err1 if not ok1 else err2
+            out_msg = out1 if not ok1 else out2
             divergence = (
                 f"rc1={rc1} ok1={ok1} rc2={rc2} ok2={ok2} "
-                f"err={err1[:180]!r} out={out1[-180:]!r}"
+                f"err={err_msg[:180]!r} out={out_msg[-180:]!r}"
             )
         test_results[test_name] = {
             "ok": divergence is None,
@@ -407,9 +537,18 @@ def evaluate(
     unrun = sum(1 for ev in events if ev["status"] == "did-not-run")
     negative_controls = sum(len(r["seeded_controls"]) for r in FROZEN_ROWS)
 
+    try:
+        final_bin_sha = sha256_file(bin_path)
+    except OSError:
+        final_bin_sha = ""
+    binary_changed = final_bin_sha != initial_bin_sha
+    if binary_changed:
+        gaps.append("nuc05 binary changed between listing and replay")
+
     hard_errors = (
         failed > 0
         or list_rc != 0
+        or binary_changed
         or bool(hygiene_errors)
         or bool(unexpected_tests)
         or bool(duplicate_tests)
@@ -435,7 +574,7 @@ def evaluate(
         "target": f"{platform.machine()}-{platform.system().lower()}",
         "embedding": "Simulated",
         "evidence_class": "Simulated+Static",
-        "binary_sha256": sha256_file(bin_path),
+        "binary_sha256": initial_bin_sha,
         "fixture_sha256": fixture_digest,
         "cases_expected": len(FROZEN_ROWS),
         "cases_total": len(events),
@@ -471,8 +610,32 @@ def make_mock_bin(path: Path, body: str) -> Path:
 
 def run_self_test() -> int:
     """Negative-control verification of the harness itself using temp mock binaries."""
-    with tempfile.TemporaryDirectory(prefix="nuc05-selftest-") as td:
+    with tempfile.TemporaryDirectory(
+        prefix="nuc05-selftest-", dir=os.getenv("BIG_SCRATCH") or None
+    ) as td:
         tmp = Path(td)
+        # 0. Static hygiene positive + planted-negative checks (including `//`-in-string and subdirs).
+        assert not check_unsafe_hygiene(CRATE_DIR)
+        bad_crate = tmp / "bad_hygiene"
+        (bad_crate / "src" / "sub").mkdir(parents=True)
+        (bad_crate / "src" / "lib.rs").write_text(
+            '// #![no_std]\n#![forbid(unsafe_code)]\npub fn f() { let _ = "a//b"; unsafe {} }\n',
+            encoding="utf-8",
+        )
+        (bad_crate / "src" / "sub" / "mod.rs").write_text("pub unsafe fn h() {}\n", encoding="utf-8")
+        herrs = check_unsafe_hygiene(bad_crate)
+        assert any("missing #![no_std]" in e for e in herrs), herrs
+        assert any("lib.rs:3" in e for e in herrs), herrs
+        assert any("sub/mod.rs:1" in e for e in herrs), herrs
+
+        # 0b. Strict `parse_passed_one` rejects `"11 passed"`, `FAILED` alongside `ok`, and stderr.
+        t0 = FROZEN_NUC05_TESTS[0]
+        good_out = f"test {t0} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.01s"
+        assert parse_passed_one(good_out, t0)
+        assert not parse_passed_one(good_out.replace("1 passed", "11 passed"), t0)
+        assert not parse_passed_one(f"test other ... FAILED\n{good_out}", t0)
+        assert not parse_passed_one(good_out, t0, stderr="warning: unexpected")
+
         # 1. Missing binary -> did-not-run (rc=2)
         rc, s = evaluate(tmp / "does-not-exist")
         assert rc == 2 and s["status"] == "did-not-run", f"expected rc=2: {rc}, {s}"
@@ -566,7 +729,29 @@ print(f"test {{t}} ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored;")
         rc, s = evaluate(list_crash)
         assert rc == 1 and s["status"] == "failed", s
 
-    print(json.dumps({"self_test": "passed", "negative_controls_verified": 7}, indent=2))
+        # 8. Positive clean run -> passed (rc=0)
+        clean_bin = make_mock_bin(
+            tmp / "mock_clean",
+            f"""import sys
+tests = {list(FROZEN_NUC05_TESTS)!r}
+if "--list" in sys.argv:
+    for t in tests: print(f"{{t}}: test")
+    print(f"{{len(tests)}} tests, 0 benchmarks")
+    sys.exit(0)
+t = sys.argv[sys.argv.index("--exact") + 1]
+print(f"test {{t}} ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.01s")
+""",
+        )
+        rc, s = evaluate(clean_bin)
+        assert rc == 0 and s["status"] == "passed" and s["cases_passed"] == len(FROZEN_ROWS), s
+
+        # 9. Timeout during test run fails closed and catches canary leak in partial output.
+        timeout_exc = subprocess.TimeoutExpired("mock", 60, output=b"partial CANARY_NUC05_LEAK")
+        with mock.patch("subprocess.run", side_effect=timeout_exc):
+            trc, tout, terr, _, tlk = run_single_test(clean_bin, t0, "CANARY_NUC05_LEAK")
+        assert trc == -1 and tlk and "CANARY_NUC05_LEAK" not in tout and "CANARY_NUC05_LEAK" not in terr
+
+    print(json.dumps({"self_test": "passed", "negative_controls_verified": 11}, indent=2))
     return 0
 
 
@@ -588,6 +773,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--self-test",
+        "--unit",
+        dest="self_test",
         action="store_true",
         help="Run negative-control self-tests verifying the harness rejects missing/foreign/failing/leaking cases",
     )
