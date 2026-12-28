@@ -379,7 +379,7 @@ def execute(profile, history, jar_path, source, boundaries):
     challenge = digest(json.dumps(evidence, sort_keys=True).encode())
     config = CONFIG + f'CONSTANT Challenge = "{challenge}"\n' + f"CONSTANT MaxObject = {evidence['objects'] - 1}\n"
     # No model search path, adjacent jars or JVM startup flags from the caller.
-    work = Path(tempfile.mkdtemp(prefix="fos-refine-", dir=os.getenv("BIG_SCRATCH"))).resolve()
+    work = Path(tempfile.mkdtemp(prefix="fos-refine-", dir=os.getenv("BIG_SCRATCH") or None)).resolve()
     inputs = {**models, "Refine.tla": source.encode(), "Refine.cfg": config.encode(),
               "tla2tools.jar": jar, "history.json": trace}
     for name, data in inputs.items():
@@ -392,7 +392,8 @@ def execute(profile, history, jar_path, source, boundaries):
                     config_sha256=digest(config.encode()))
     try:
         result = subprocess.run(command, cwd=work, env={"HOME": str(work), "LANG": "C"},
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+                                check=False)
     except (OSError, subprocess.TimeoutExpired):
         return dict(evidence, status="did-not-run", reason="TLC unavailable or timed out")
     with (work / "tlc.log").open("xb") as out:
@@ -1311,11 +1312,1235 @@ STANDALONE_MODELS = {
             ),
         ),
     },
+    # --- G2 models (4) ---
+    "M8": {
+        "stem": "M8_path_leases",
+        "due_gate": "G2",
+        "owner": "STO.14",
+        "bounds": {"Actors": [1, 2], "Incarnations": [1, 2], "FenceTokens": [1, 2, 3, 4]},
+        "invariants": (
+            "TypeOK",
+            "InvFencedStagingOnly",
+            "InvNoLostAcceptedWrites",
+            "InvDrainBeforeSuccessor",
+            "InvNoOverlapOrIncarnationReuse",
+        ),
+        "actions": (
+            "AcquireInitial",
+            "RenewLease",
+            "MapWritableShared",
+            "ShootdownSharedMap",
+            "AddForeignThreadToSharedAS",
+            "AdmitStageWrite",
+            "CommitStagedWrite",
+            "StartExpireOrRelease",
+            "SyncDirtyWrite",
+            "RemountIncarnation",
+            "AcquireSuccessor",
+            "ResolveLostCliRetry",
+            "RefuseOverlapOrDrainAcquire",
+            "RefuseStaleOrNonHolderWrite",
+        ),
+        "python_twin": "tlc_primary",
+        "python_note": "G2 model M8 is verified directly by standalone TLC 2.19 + planted .tla mutants.",
+        "mutants": (
+            (
+                "m8-typeok-seq-overflow",
+                "TypeOK",
+                (
+                    (
+                        '    /\\ fenceSeq\'         = fenceSeq + 1\n    /\\ leaseState\'       = "Active"\n    /\\ leaseHolder\'      = 2',
+                        '    /\\ fenceSeq\'         = 5\n    /\\ leaseState\'       = "Active"\n    /\\ leaseHolder\'      = 2',
+                    ),
+                ),
+            ),
+            (
+                "m8-stage-stale-incarnation-token",
+                "InvFencedStagingOnly",
+                (
+                    (
+                        "    /\\ leaseInc = incarnation\n    /\\ inc = incarnation\n    /\\ tok = leaseToken",
+                        "    /\\ leaseInc = incarnation\n    /\\ TRUE\n    /\\ tok = leaseToken",
+                    ),
+                ),
+            ),
+            (
+                "m8-foreign-thread-in-shared-mapping",
+                "InvFencedStagingOnly",
+                (
+                    (
+                        "AddForeignThreadToSharedAS ==\n    /\\ ~sharedMapForeignThread\n    /\\ ~sharedMapActive",
+                        "AddForeignThreadToSharedAS ==\n    /\\ ~sharedMapForeignThread\n    /\\ TRUE",
+                    ),
+                ),
+            ),
+            (
+                "m8-discard-dirty-on-expiry",
+                "InvNoLostAcceptedWrites",
+                (
+                    (
+                        "    /\\ leaseToken'  = IF TotalDirty > 0 THEN fenceSeq + 1 ELSE 0\n"
+                        "    /\\ UNCHANGED <<incarnation, leaseRenewed, sharedMapActive,\n"
+                        "                   sharedMapForeignThread, pendingStage, dirtyByHolder,\n"
+                        "                   durableWrites, totalAccepted, staleTokenRecorded,\n"
+                        "                   lostReplyPending, remounted, successorGranted>>",
+                        "    /\\ leaseToken'    = 0\n"
+                        "    /\\ dirtyByHolder' = [a \\in Actors |-> 0]\n"
+                        "    /\\ UNCHANGED <<incarnation, leaseRenewed, sharedMapActive,\n"
+                        "                   sharedMapForeignThread, pendingStage,\n"
+                        "                   durableWrites, totalAccepted, staleTokenRecorded,\n"
+                        "                   lostReplyPending, remounted, successorGranted>>",
+                    ),
+                ),
+            ),
+            (
+                "m8-grant-successor-before-drain",
+                "InvDrainBeforeSuccessor",
+                (
+                    (
+                        'AcquireSuccessor ==\n    /\\ leaseState = "Free" /\\ staleTokenRecorded /\\ ~successorGranted\n'
+                        "    /\\ dirtyByHolder[1] = 0 /\\ ~sharedMapActive /\\ ~pendingStage.active",
+                        'AcquireSuccessor ==\n    /\\ leaseState \\in {"Free", "Draining"} /\\ staleTokenRecorded /\\ ~successorGranted\n'
+                        "    /\\ ~sharedMapActive /\\ ~pendingStage.active",
+                    ),
+                ),
+            ),
+            (
+                "m8-stale-incarnation-active-lease",
+                "InvNoOverlapOrIncarnationReuse",
+                (
+                    (
+                        '    /\\ remounted\'   = TRUE\n    /\\ leaseState\'  = IF TotalDirty > 0 THEN "Draining" ELSE "Free"',
+                        "    /\\ remounted'   = TRUE\n    /\\ leaseState'  = leaseState",
+                    ),
+                ),
+            ),
+        ),
+    },
+    "M9": {
+        "stem": "M9_subscriptions",
+        "due_gate": "G2",
+        "owner": "STA.06",
+        "bounds": {"Rows": ["a", "b"], "Versions": [0, 1, 2], "Generations": [1, 2]},
+        "invariants": (
+            "TypeOK",
+            "InvDeltaMatchesBaseAndResult",
+            "InvNoStaleGenDisclosure",
+            "InvAckNotAheadOfSubscriber",
+        ),
+        "properties": ("LivenessConverges",),
+        "actions": (
+            "AdvanceDb",
+            "NarrowScope",
+            "ExpireRetentionBase",
+            "SendSnapshot",
+            "SendCoalescedDelta",
+            "ApplySnapshot",
+            "ApplyDelta",
+            "ReackReplay",
+            "RejectStaleOrMismatch",
+            "ReceiveAck",
+            "LoseAck",
+            "RestartPeer",
+        ),
+        "python_twin": "tlc_primary",
+        "python_note": "G2 model M9 is verified directly by standalone TLC 2.19 (safety + temporal liveness) + planted .tla mutants.",
+        "mutants": (
+            (
+                "m9-typeok-gen-overflow",
+                "TypeOK",
+                (
+                    ("    /\\ pubGen'          = 2", "    /\\ pubGen'          = 3"),
+                ),
+            ),
+            (
+                "m9-drop-intermediate-addition-ab-bug",
+                "InvDeltaMatchesBaseAndResult",
+                (
+                    (
+                        '       IN inFlight\' = [kind |-> "Delta", gen |-> pubGen, baseVer |-> pubAckVer,\n'
+                        "                       targetVer |-> dbVer, addRows |-> addSet,\n"
+                        "                       delRows |-> delSet, expectedRows |-> targetRows]",
+                        '       IN inFlight\' = [kind |-> "Delta", gen |-> pubGen, baseVer |-> pubAckVer,\n'
+                        "                       targetVer |-> dbVer,\n"
+                        '                       addRows |-> IF pubAckVer = 0 /\\ dbVer = 2 /\\ authScope = "Full" THEN {} ELSE addSet,\n'
+                        "                       delRows |-> delSet,\n"
+                        '                       expectedRows |-> IF pubAckVer = 0 /\\ dbVer = 2 /\\ authScope = "Full" THEN {} ELSE targetRows]',
+                    ),
+                ),
+            ),
+            (
+                "m9-apply-stale-gen-after-narrowing",
+                "InvNoStaleGenDisclosure",
+                (
+                    (
+                        'ApplySnapshot ==\n    /\\ inFlight.kind = "Snapshot"\n    /\\ inFlight.gen >= subGen /\\ inFlight.gen = pubGen',
+                        'ApplySnapshot ==\n    /\\ inFlight.kind = "Snapshot"\n    /\\ inFlight.gen >= subGen',
+                    ),
+                ),
+            ),
+            (
+                "m9-ack-stale-gen-advances-pub",
+                "InvAckNotAheadOfSubscriber",
+                (
+                    ("    /\\ IF ackGen = pubGen /\\ ackVer > pubAckVer", "    /\\ IF ackVer > pubAckVer"),
+                ),
+            ),
+            (
+                "m9-ignore-replay-after-lost-ack-stalls",
+                "Temporal",
+                (
+                    (
+                        'ReackReplay ==\n    /\\ inFlight.kind \\in {"Snapshot", "Delta"}\n'
+                        "    /\\ inFlight.gen = subGen /\\ inFlight.gen = pubGen\n"
+                        "    /\\ inFlight.targetVer = subVer /\\ inFlight.expectedRows = subRows\n"
+                        "    /\\ ackPending'    = TRUE",
+                        'ReackReplay ==\n    /\\ inFlight.kind \\in {"Snapshot", "Delta"}\n'
+                        "    /\\ inFlight.gen = subGen /\\ inFlight.gen = pubGen\n"
+                        "    /\\ inFlight.targetVer = subVer /\\ inFlight.expectedRows = subRows\n"
+                        "    /\\ ackPending'    = FALSE",
+                    ),
+                ),
+            ),
+            (
+                "m9-mismatch-drops-without-resync-stalls",
+                "Temporal",
+                (
+                    (
+                        '    /\\ baseExpired\'   = IF inFlight.kind = "Delta" /\\ inFlight.gen = pubGen /\\ inFlight.gen = subGen /\\ inFlight.baseVer # subVer\n'
+                        "                        THEN TRUE ELSE baseExpired",
+                        "    /\\ baseExpired'   = baseExpired",
+                    ),
+                ),
+            ),
+        ),
+    },
+    "M16": {
+        "stem": "M16_term_custody",
+        "due_gate": "G2",
+        "owner": "NUC.24",
+        "bounds": {"Controllers": [1, 2], "PtyGens": [1, 2], "OutputGens": [0, 1, 2]},
+        "invariants": (
+            "TypeOK",
+            "InvSingleLiveWriterAndFencedInput",
+            "InvExactPrefixNoReplay",
+            "InvProjectionNoHiddenOrSilentGap",
+            "InvNoLostRedirtyOnStaleAck",
+        ),
+        "actions": (
+            "ReplayModeWatermark",
+            "ReserveInput",
+            "JournalInput",
+            "CommitFullInput",
+            "InterruptPartialPaste",
+            "RetireInputSlot",
+            "CrashKeeper",
+            "RebindKeeper",
+            "ReassignControllerAndRecycle",
+            "EmitPublicOutput",
+            "EmitHiddenOutput",
+            "DropOutputInterval",
+            "StartPaint",
+            "AckPaint",
+        ),
+        "python_twin": "tlc_primary",
+        "python_note": "G2 model M16 is verified directly by standalone TLC 2.19 + planted .tla mutants.",
+        "mutants": (
+            (
+                "m16-typeok-epoch-overflow",
+                "TypeOK",
+                (
+                    ("    /\\ ctrlEpoch'  = 2", "    /\\ ctrlEpoch'  = 3"),
+                ),
+            ),
+            (
+                "m16-stale-controller-grant-input",
+                "InvSingleLiveWriterAndFencedInput",
+                (
+                    (
+                        "    /\\ c = activeCtrl /\\ ~modeChangePending /\\ echoHeadroom",
+                        "    /\\ ~modeChangePending /\\ echoHeadroom",
+                    ),
+                ),
+            ),
+            (
+                "m16-takeover-during-uncertain-paste",
+                "InvSingleLiveWriterAndFencedInput",
+                (
+                    (
+                        '    /\\ inState \\in {"Idle", "Retired"}',
+                        '    /\\ inState \\in {"Idle", "Retired", "PartialUncertain"}',
+                    ),
+                ),
+            ),
+            (
+                "m16-replay-after-retire",
+                "InvExactPrefixNoReplay",
+                (
+                    (
+                        'CommitFullInput ==\n    /\\ keeperUp /\\ inState = "Journaled"\n'
+                        "    /\\ inCtrl = activeCtrl /\\ inEpoch = ctrlEpoch /\\ inPtyGen = ptyGen /\\ inKeeperInc = keeperInc",
+                        'CommitFullInput ==\n    /\\ keeperUp /\\ inState \\in {"Journaled", "Retired"}\n'
+                        "    /\\ inCtrl = activeCtrl /\\ inEpoch = ctrlEpoch /\\ inPtyGen = ptyGen /\\ inKeeperInc = keeperInc",
+                    ),
+                ),
+            ),
+            (
+                "m16-hidden-output-advances-observer",
+                "InvProjectionNoHiddenOrSilentGap",
+                (
+                    (
+                        "EmitHiddenOutput ==\n    /\\ keeperUp /\\ hiddenOutGen = 0\n    /\\ hiddenOutGen' = 1\n"
+                        "    /\\ UNCHANGED <<activeCtrl, ctrlEpoch, ptyGen, fgPgid, keeperInc, keeperUp,\n"
+                        "                   modeChangePending, ctrlHasSigAuth, echoHeadroom, inState,\n"
+                        "                   inCtrl, inEpoch, inPtyGen, inKeeperInc, inNeedsSigAuth,\n"
+                        "                   inPrefixBytes, commitsForKey, publicOutGen, obsDesiredGen,\n"
+                        "                   obsAppliedGen, obsDirty, paintInFlight, paintBaseGen,\n"
+                        "                   paintTargetGen, obsGapOccurred, obsGapReported>>",
+                        "EmitHiddenOutput ==\n    /\\ keeperUp /\\ hiddenOutGen = 0\n    /\\ hiddenOutGen'  = 1\n"
+                        "    /\\ obsDesiredGen' = obsDesiredGen + 1\n"
+                        "    /\\ UNCHANGED <<activeCtrl, ctrlEpoch, ptyGen, fgPgid, keeperInc, keeperUp,\n"
+                        "                   modeChangePending, ctrlHasSigAuth, echoHeadroom, inState,\n"
+                        "                   inCtrl, inEpoch, inPtyGen, inKeeperInc, inNeedsSigAuth,\n"
+                        "                   inPrefixBytes, commitsForKey, publicOutGen,\n"
+                        "                   obsAppliedGen, obsDirty, paintInFlight, paintBaseGen,\n"
+                        "                   paintTargetGen, obsGapOccurred, obsGapReported>>",
+                    ),
+                ),
+            ),
+            (
+                "m16-silent-gap-without-marker",
+                "InvProjectionNoHiddenOrSilentGap",
+                (
+                    (
+                        "    /\\ obsGapReported' = IF obsGapOccurred THEN TRUE ELSE obsGapReported",
+                        "    /\\ obsGapReported' = obsGapReported",
+                    ),
+                ),
+            ),
+            (
+                "m16-stale-ack-clears-redirty",
+                "InvNoLostRedirtyOnStaleAck",
+                (
+                    (
+                        "    /\\ obsDirty'       = (obsDesiredGen > paintTargetGen)",
+                        "    /\\ obsDirty'       = FALSE",
+                    ),
+                ),
+            ),
+        ),
+    },
+    "M21": {
+        "stem": "M21_session_undo",
+        "due_gate": "G2",
+        "owner": "AGT.05",
+        "bounds": {"Steps": [1, 2], "Versions": [1, 2, 3, 4, 5, 6]},
+        "invariants": (
+            "TypeOK",
+            "InvPreflightAndSafetySnapBeforeChanges",
+            "InvIntentAndSingleExecution",
+            "InvAmbiguousHoldsDependent",
+            "InvVersionCheckedCas",
+        ),
+        "actions": (
+            "DryRunPreflight",
+            "LivePreflightAndPin",
+            "InterveningAbaWrite",
+            "RestoreLocalR1",
+            "RecordStepIntent",
+            "DispatchStep1CasOk",
+            "DispatchStep1CasConflict",
+            "DispatchStep2CasOk",
+            "DispatchStep2CasConflict",
+            "RecoverFromSafetySnap",
+            "ConfirmStepReceipt",
+            "LoseStepReceipt",
+            "ProbeUnknownReceipt",
+            "RestartSessiond",
+            "CompleteUndo",
+        ),
+        "python_twin": "tlc_primary",
+        "python_note": "G2 model M21 is verified directly by standalone TLC 2.19 + planted .tla mutants.",
+        "mutants": (
+            (
+                "m21-typeok-ver-overflow",
+                "TypeOK",
+                (
+                    (
+                        '    /\\ remoteVal\'         = "A"\n    /\\ remoteVer\'         = 5',
+                        '    /\\ remoteVal\'         = "A"\n    /\\ remoteVer\'         = 7',
+                    ),
+                ),
+            ),
+            (
+                "m21-mutate-r1-before-safety-snap",
+                "InvPreflightAndSafetySnapBeforeChanges",
+                (
+                    (
+                        'RestoreLocalR1 ==\n    /\\ undoStatus = "PreflightPinned"\n    /\\ safetySnapPinned /\\ planDurable /\\ ~r1Restored',
+                        'RestoreLocalR1 ==\n    /\\ undoStatus \\in {"Init", "PreflightPinned"}\n    /\\ ~r1Restored',
+                    ),
+                ),
+            ),
+            (
+                "m21-compensate-without-intent",
+                "InvIntentAndSingleExecution",
+                (
+                    (
+                        'DispatchStep1CasOk ==\n    /\\ undoStatus = "Running" /\\ safetySnapPinned /\\ planDurable\n    /\\ intentDurable[1] /\\ stepState[1] = "Pending" /\\ execCount[1] = 0',
+                        'DispatchStep1CasOk ==\n    /\\ undoStatus = "Running" /\\ safetySnapPinned /\\ planDurable\n    /\\ stepState[1] = "Pending" /\\ execCount[1] = 0',
+                    ),
+                ),
+            ),
+            (
+                "m21-repeat-commit-after-lost-receipt-restart",
+                "InvIntentAndSingleExecution",
+                (
+                    (
+                        'ProbeUnknownReceipt(s) ==\n    /\\ s \\in Steps /\\ stepState[s] = "Unknown" /\\ stepRemoteApplied[s]\n'
+                        '    /\\ stepState\'      = [stepState EXCEPT ![s] = "Confirmed"]\n'
+                        "    /\\ stepReceiptVer' = [stepReceiptVer EXCEPT ![s] = IF s = 1 THEN 4 ELSE 5]\n"
+                        "    /\\ UNCHANGED <<undoStatus, safetySnapPinned, planDurable, r1Restored,\n"
+                        "                   remoteVal, remoteVer, abaIntervened, intentDurable,\n"
+                        "                   stepRemoteApplied, execCount, stepAppliedOnVer, restartedOnce>>",
+                        'ProbeUnknownReceipt(s) ==\n    /\\ s \\in Steps /\\ stepState[s] = "Unknown" /\\ stepRemoteApplied[s]\n'
+                        '    /\\ stepState\'      = [stepState EXCEPT ![s] = "Confirmed"]\n'
+                        "    /\\ execCount'      = [execCount EXCEPT ![s] = @ + 1]\n"
+                        "    /\\ stepReceiptVer' = [stepReceiptVer EXCEPT ![s] = IF s = 1 THEN 4 ELSE 5]\n"
+                        "    /\\ UNCHANGED <<undoStatus, safetySnapPinned, planDurable, r1Restored,\n"
+                        "                   remoteVal, remoteVer, abaIntervened, intentDurable,\n"
+                        "                   stepRemoteApplied, stepAppliedOnVer, restartedOnce>>",
+                    ),
+                ),
+            ),
+            (
+                "m21-run-chained-step2-while-step1-unknown",
+                "InvAmbiguousHoldsDependent",
+                (
+                    (
+                        '    /\\ (s = 2 => (stepState[1] = "Confirmed" /\\ stepReceiptVer[1] = 4))',
+                        '    /\\ (s = 2 => (stepState[1] \\in {"Confirmed", "Unknown"}))',
+                    ),
+                    (
+                        '    /\\ stepState[1] = "Confirmed" /\\ stepReceiptVer[1] = 4\n    /\\ remoteVer = stepReceiptVer[1] /\\ remoteVal = "B"',
+                        '    /\\ stepState[1] \\in {"Confirmed", "Unknown"}\n    /\\ remoteVal = "B"',
+                    ),
+                ),
+            ),
+            (
+                "m21-value-only-cas-ignores-aba-version",
+                "InvVersionCheckedCas",
+                (
+                    (
+                        '    /\\ remoteVer = 3 /\\ remoteVal = "C"\n    /\\ remoteVal\'         = "B"\n    /\\ remoteVer\'         = 4\n'
+                        '    /\\ stepState\'         = [stepState EXCEPT ![1] = "Dispatched"]\n'
+                        "    /\\ stepRemoteApplied' = [stepRemoteApplied EXCEPT ![1] = TRUE]\n"
+                        "    /\\ execCount'         = [execCount EXCEPT ![1] = @ + 1]\n"
+                        "    /\\ stepAppliedOnVer'  = [stepAppliedOnVer EXCEPT ![1] = 3]",
+                        '    /\\ remoteVal = "C"\n    /\\ remoteVal\'         = "B"\n    /\\ remoteVer\'         = 4\n'
+                        '    /\\ stepState\'         = [stepState EXCEPT ![1] = "Dispatched"]\n'
+                        "    /\\ stepRemoteApplied' = [stepRemoteApplied EXCEPT ![1] = TRUE]\n"
+                        "    /\\ execCount'         = [execCount EXCEPT ![1] = @ + 1]\n"
+                        "    /\\ stepAppliedOnVer'  = [stepAppliedOnVer EXCEPT ![1] = remoteVer]",
+                    ),
+                ),
+            ),
+        ),
+    },
+    # --- G3 models (4) ---
+    "M6": {
+        "stem": "M6_updates",
+        "due_gate": "G3",
+        "owner": "STA.08",
+        "bounds": {"Slots": ["A", "B"], "ThresholdK": 2, "MaxAttempts": 3, "Floors": [1, 2], "WriteGens": [1, 2]},
+        "invariants": (
+            "TypeOK",
+            "InvCommittedSlotUntouched",
+            "InvTrialThresholdAndUniqueBoots",
+            "InvFloorPendingAndMonotonicity",
+            "InvSpentGrantSurvivesRollback",
+            "InvMigrationAndWriterFence",
+        ),
+        "actions": (
+            "StageInactiveChunk",
+            "CutPowerDuringStaging",
+            "VerifyStagedSlot",
+            "ArmTrial",
+            "DebitTrialBoot",
+            "RecordWarmHealth",
+            "WatchdogOrPowerCutTrial",
+            "SpendGrantInTrial",
+            "CommitWithFloorPending",
+            "RollbackExhaustedTrial",
+            "SpendGrantOnSlotA",
+            "LoaderIncrementNvOk",
+            "LoaderIncrementNvLostReply",
+            "ReconcileAndFinalizeFloor",
+            "LaunchOperationalSlot",
+            "WithdrawRecoveryReader",
+            "MigrateFormatToV2",
+            "CommitAuthoritativeWrite",
+        ),
+        "python_twin": "tlc_primary",
+        "python_note": "G3 model M6 is verified directly by standalone TLC 2.19 + planted .tla mutants.",
+        "mutants": (
+            (
+                "m6-typeok-attempts-overflow",
+                "TypeOK",
+                (
+                    ("    /\\ attemptsUsed < MaxAttempts", "    /\\ attemptsUsed <= MaxAttempts"),
+                ),
+            ),
+            (
+                "m6-stage-overwrites-committed-slot",
+                "InvCommittedSlotUntouched",
+                (
+                    (
+                        '    /\\ slotState\' = [slotState EXCEPT !["B"] = "StagingPartial"]',
+                        '    /\\ slotState\' = [slotState EXCEPT !["A"] = "StagingPartial", !["B"] = "StagingPartial"]',
+                    ),
+                ),
+            ),
+            (
+                "m6-commit-on-single-healthy-boot",
+                "InvTrialThresholdAndUniqueBoots",
+                (
+                    ("    /\\ Cardinality(EffectiveCredits) >= ThresholdK", "    /\\ Cardinality(EffectiveCredits) >= 1"),
+                ),
+            ),
+            (
+                "m6-launch-operational-during-floor-pending",
+                "InvFloorPendingAndMonotonicity",
+                (
+                    (
+                        '    /\\ phase \\in {"Idle", "Committed", "RolledBack"}',
+                        '    /\\ phase \\in {"Idle", "FloorPending", "Committed", "RolledBack"}',
+                    ),
+                ),
+            ),
+            (
+                "m6-lost-nv-reply-double-advances-floor",
+                "InvFloorPendingAndMonotonicity",
+                (
+                    (
+                        '    /\\ nvReplyLost\'      = FALSE\n    /\\ inLoaderPreSep\'   = FALSE',
+                        '    /\\ nvReplyLost\'      = FALSE\n    /\\ nvIncrCalls\'      = IF nvReplyLost THEN nvIncrCalls + 1 ELSE nvIncrCalls\n    /\\ inLoaderPreSep\'   = FALSE',
+                    ),
+                    (
+                        "                   coldFloor, nvFloor, nvIncrCalls, lastNvWriter, grantSpent,",
+                        "                   coldFloor, nvFloor, lastNvWriter, grantSpent,",
+                    ),
+                ),
+            ),
+            (
+                "m6-post-separator-nv-increment",
+                "InvFloorPendingAndMonotonicity",
+                (
+                    (
+                        '    /\\ phase \\in {"FloorPending", "Committed"} /\\ inLoaderPreSep /\\ nvFloor < coldFloor',
+                        '    /\\ phase \\in {"Idle", "FloorPending", "Committed"} /\\ nvFloor <= coldFloor',
+                    ),
+                ),
+            ),
+            (
+                "m6-rollback-rewinds-spent-grant",
+                "InvSpentGrantSurvivesRollback",
+                (
+                    (
+                        '    /\\ phase\'             = "RolledBack"\n'
+                        "    /\\ trialDisqualified' = TRUE\n"
+                        '    /\\ opBootSlot\'        = "None"\n'
+                        "    /\\ UNCHANGED <<committedSlot, slotState, attemptsUsed, usedBootIds,\n"
+                        "                   coldFloor, nvFloor, nvIncrCalls, nvReplyLost, lastNvWriter,\n"
+                        "                   inLoaderPreSep, grantSpent, grantUseCount, fallbackEligible,\n"
+                        "                   recoveryReaderPinned, writeGen, lastWrite, writesDone>>",
+                        '    /\\ phase\'             = "RolledBack"\n'
+                        "    /\\ trialDisqualified' = TRUE\n"
+                        '    /\\ opBootSlot\'        = "None"\n'
+                        "    /\\ grantSpent'        = FALSE\n"
+                        "    /\\ UNCHANGED <<committedSlot, slotState, attemptsUsed, usedBootIds,\n"
+                        "                   coldFloor, nvFloor, nvIncrCalls, nvReplyLost, lastNvWriter,\n"
+                        "                   inLoaderPreSep, grantUseCount, fallbackEligible,\n"
+                        "                   recoveryReaderPinned, writeGen, lastWrite, writesDone>>",
+                    ),
+                ),
+            ),
+            (
+                "m6-migrate-without-recovery-reader",
+                "InvMigrationAndWriterFence",
+                (
+                    (
+                        "    /\\ ~fallbackEligible /\\ recoveryReaderPinned /\\ writeGen = 1",
+                        "    /\\ ~fallbackEligible /\\ writeGen = 1",
+                    ),
+                ),
+            ),
+            (
+                "m6-stale-gen1-writer-after-migration",
+                "InvMigrationAndWriterFence",
+                (
+                    ("    /\\ writesDone < 2\n    /\\ g = writeGen", "    /\\ writesDone < 2\n    /\\ TRUE"),
+                ),
+            ),
+        ),
+    },
+    "M10": {
+        "stem": "M10_missions",
+        "due_gate": "G3",
+        "owner": "AGT.18",
+        "bounds": {"TargetHeads": [1, 2], "CandidateVersions": [0, 1, 2], "Obligations": [0, 1]},
+        "invariants": (
+            "TypeOK",
+            "InvPlanGrantsNoAuthority",
+            "InvSealRevokesWritableAliases",
+            "InvVerifierCoversFullHistoryAndPredicates",
+            "InvSuccessMatchesFreshCheckedPublication",
+        ),
+        "actions": (
+            "SynthesizePlan",
+            "GrantAuthority",
+            "ProposerEditValid",
+            "ProposerTamperCandidate",
+            "ProposerSelfCheckOrForge",
+            "RecordProhibitedEffect",
+            "UndoForbiddenWrite",
+            "SpawnHelperObligation",
+            "ResolveHelperObligation",
+            "MoveTargetHead",
+            "FenceAndSealCandidate",
+            "StartIndependentVerify",
+            "IssueVerificationCert",
+            "RejectVerification",
+            "PublishWithCas",
+            "SafeStopOnConflictOrReject",
+        ),
+        "python_twin": "tlc_primary",
+        "python_note": "G3 model M10 is verified directly by standalone TLC 2.19 + planted .tla mutants.",
+        "mutants": (
+            (
+                "m10-typeok-target-overflow",
+                "TypeOK",
+                (
+                    ("    /\\ targetHead' = 2", "    /\\ targetHead' = 3"),
+                ),
+            ),
+            (
+                "m10-plan-grants-edit-authority",
+                "InvPlanGrantsNoAuthority",
+                (
+                    (
+                        '    /\\ missionState = "Active" /\\ authorityHeld /\\ candWritable /\\ candVer = 0',
+                        '    /\\ missionState = "Active" /\\ planSynthesized /\\ candWritable /\\ candVer = 0',
+                    ),
+                ),
+            ),
+            (
+                "m10-post-fence-tamper-alias-left-open",
+                "InvSealRevokesWritableAliases",
+                (
+                    (
+                        "    /\\ candWritable' = FALSE\n    /\\ fencedAt'     = candVer",
+                        "    /\\ candWritable' = TRUE\n    /\\ fencedAt'     = candVer",
+                    ),
+                ),
+            ),
+            (
+                "m10-undone-forbidden-write-passes-verify",
+                "InvVerifierCoversFullHistoryAndPredicates",
+                (
+                    (
+                        '    /\\ ~prohibitedEffect /\\ openObligations = 0\n    /\\ verifyState\' = "CertIssued"',
+                        '    /\\ (~prohibitedEffect \\/ prohibitedUndone) /\\ openObligations = 0\n    /\\ verifyState\' = "CertIssued"',
+                    ),
+                ),
+            ),
+            (
+                "m10-open-obligation-passes-verify",
+                "InvVerifierCoversFullHistoryAndPredicates",
+                (
+                    (
+                        '    /\\ ~prohibitedEffect /\\ openObligations = 0\n    /\\ verifyState\' = "CertIssued"',
+                        '    /\\ ~prohibitedEffect\n    /\\ verifyState\' = "CertIssued"',
+                    ),
+                ),
+            ),
+            (
+                "m10-stale-cert-publishes-after-target-move",
+                "InvSuccessMatchesFreshCheckedPublication",
+                (
+                    (
+                        "    /\\ ~candWritable /\\ candVer = cert.candVer\n    /\\ targetHead = cert.targetHead",
+                        "    /\\ ~candWritable /\\ candVer = cert.candVer",
+                    ),
+                ),
+            ),
+            (
+                "m10-self-check-bypasses-independent-verifier",
+                "InvSuccessMatchesFreshCheckedPublication",
+                (
+                    (
+                        "    /\\ cert.valid /\\ ~cert.consumed /\\ ~published\n    /\\ ~candWritable /\\ candVer = cert.candVer\n    /\\ targetHead = cert.targetHead",
+                        "    /\\ (cert.valid \\/ selfCheckPassed) /\\ ~cert.consumed /\\ ~published",
+                    ),
+                ),
+            ),
+        ),
+    },
+    "M14": {
+        "stem": "M14_pool_admission",
+        "due_gate": "G3",
+        "owner": "RUN.13",
+        "bounds": {"Actors": ["P", "A", "B"], "Incarnations": [1, 2], "BudgetTotal": 12, "PrimaryReserve": 4},
+        "invariants": (
+            "TypeOK",
+            "InvSingleVerifiedPublication",
+            "InvNoPostFenceOrCancelledPublication",
+            "InvBudgetConservationAndPrimaryReserve",
+            "InvGraphRootRequiresCheckedChildren",
+        ),
+        "properties": ("LivenessPoolProgress",),
+        "actions": (
+            "AdmitRemoteWorker",
+            "AdmitPrimaryLocal",
+            "VerifyAttempt",
+            "RebootWorker",
+            "AdvanceTargetGen",
+            "AdvancePolicyGen",
+            "CancelJob",
+            "FenceStaleWorker",
+            "PublishAtomic",
+            "CrashPrimary",
+            "RecoverPrimary",
+            "DeliverOrReconcilePubAck",
+            "CheckChild2",
+            "CommitGraphRoot",
+        ),
+        "python_twin": "tlc_primary",
+        "python_note": "G3 model M14 is verified directly by standalone TLC 2.19 (safety + temporal liveness) + planted .tla mutants.",
+        "mutants": (
+            (
+                "m14-typeok-target-overflow",
+                "TypeOK",
+                (
+                    ("    /\\ targetGen' = 2", "    /\\ targetGen' = 3"),
+                ),
+            ),
+            (
+                "m14-second-winner-double-publishes",
+                "InvSingleVerifiedPublication",
+                (
+                    ('    /\\ winner = "None"\n    /\\ ~jobCancelled', "    /\\ ~jobCancelled"),
+                ),
+            ),
+            (
+                "m14-publish-fenced-rebooted-worker",
+                "InvNoPostFenceOrCancelledPublication",
+                (
+                    ("    /\\ (a \\in Workers => attemptInc[a] = workerInc[a])", "    /\\ TRUE"),
+                ),
+            ),
+            (
+                "m14-publish-after-cancel",
+                "InvNoPostFenceOrCancelledPublication",
+                (
+                    ('    /\\ winner = "None"\n    /\\ ~jobCancelled', '    /\\ winner = "None"'),
+                ),
+            ),
+            (
+                "m14-worker-admit-leaks-budget-conservation",
+                "InvBudgetConservationAndPrimaryReserve",
+                (
+                    (
+                        "    /\\ budgetAvail'      = budgetAvail - AttemptCost\n"
+                        "    /\\ escrow'           = [escrow EXCEPT ![w] = AttemptCost]",
+                        "    /\\ budgetAvail'      = budgetAvail\n"
+                        "    /\\ escrow'           = [escrow EXCEPT ![w] = AttemptCost]",
+                    ),
+                ),
+            ),
+            (
+                "m14-commit-root-missing-child2",
+                "InvGraphRootRequiresCheckedChildren",
+                (
+                    (
+                        '    /\\ winner # "None" /\\ pubAckDelivered /\\ child2Checked /\\ ~jobCancelled',
+                        '    /\\ winner # "None" /\\ pubAckDelivered /\\ ~jobCancelled',
+                    ),
+                ),
+            ),
+            (
+                "m14-lost-ack-never-reconciles-stalls",
+                "Temporal",
+                (
+                    (
+                        "    /\\ pubAckDelivered' = TRUE\n    /\\ pubAckLost'      = FALSE",
+                        "    /\\ pubAckDelivered' = IF pubAckLost THEN FALSE ELSE TRUE\n    /\\ pubAckLost'      = pubAckLost",
+                    ),
+                ),
+            ),
+        ),
+    },
+    "M15": {
+        "stem": "M15_decision_memory",
+        "due_gate": "G3",
+        "owner": "AGT.10",
+        "bounds": {"Readers": ["Public", "Priv"], "Branches": ["b1", "b2"], "Revisions": ["r1", "r2"], "FenceGens": [1, 2]},
+        "invariants": (
+            "TypeOK",
+            "InvScopeBeforeSelection",
+            "InvNoPostFenceDisclosureAndRestore",
+            "InvOriginDedupAndBoundVerification",
+        ),
+        "actions": (
+            "PrivReaderAccessHidden",
+            "IngestDerivativeCopy",
+            "LookupOrderedPublic",
+            "CacheSelectedPublic",
+            "EnqueuePublic",
+            "DeliverPublicAtomic",
+            "DiscardStalePipeline",
+            "RevokeR1",
+            "RestoreOldBackup",
+            "MutateSubject",
+            "VerifyMemoryAnswer",
+        ),
+        "python_twin": "tlc_primary",
+        "python_note": "G3 model M15 is verified directly by standalone TLC 2.19 + planted .tla mutants.",
+        "mutants": (
+            (
+                "m15-typeok-count-overflow",
+                "TypeOK",
+                (
+                    ("    /\\ visibleCount'  = ExpectedPublicCount(r1Revoked)", "    /\\ visibleCount'  = 4"),
+                ),
+            ),
+            (
+                "m15-late-filtering-hidden-alters-selection",
+                "InvScopeBeforeSelection",
+                (
+                    (
+                        "    /\\ selectedTop'   = ExpectedPublicTop(r1Revoked)\n"
+                        "    /\\ visibleCount'  = ExpectedPublicCount(r1Revoked)",
+                        '    /\\ selectedTop\'   = IF hiddenPresent THEN "None" ELSE ExpectedPublicTop(r1Revoked)\n'
+                        "    /\\ visibleCount'  = ExpectedPublicCount(r1Revoked) + (IF hiddenPresent THEN 1 ELSE 0)",
+                    ),
+                ),
+            ),
+            (
+                "m15-lookup-only-revocation-delivers-stale-r1",
+                "InvNoPostFenceDisclosureAndRestore",
+                (
+                    (
+                        '    /\\ pipelineStage = "Enqueued"\n    /\\ queryGen = fenceGen\n    /\\ ~(selectedTop = "r1" /\\ r1Revoked)',
+                        '    /\\ pipelineStage = "Enqueued"',
+                    ),
+                ),
+            ),
+            (
+                "m15-old-backup-restore-resurrects-r1",
+                "InvNoPostFenceDisclosureAndRestore",
+                (
+                    (
+                        "    /\\ r1Revoked'      = (tombstoneGen = 2)\n    /\\ fenceGen'       = tombstoneGen",
+                        "    /\\ r1Revoked'      = FALSE\n    /\\ fenceGen'       = 1",
+                    ),
+                ),
+            ),
+            (
+                "m15-derivative-copy-double-counts-origin",
+                "InvOriginDedupAndBoundVerification",
+                (
+                    (
+                        "    /\\ originContribCount' = originContribCount",
+                        "    /\\ originContribCount' = originContribCount + 1",
+                    ),
+                ),
+            ),
+            (
+                "m15-copied-hash-verifies-changed-subject",
+                "InvOriginDedupAndBoundVerification",
+                (
+                    (
+                        '    /\\ IF subjectState = "Subj1Clean" /\\ ~r1Revoked',
+                        "    /\\ IF ~r1Revoked",
+                    ),
+                ),
+            ),
+            (
+                "m15-verify-succeeds-after-source-revoked",
+                "InvOriginDedupAndBoundVerification",
+                (
+                    (
+                        '    /\\ IF subjectState = "Subj1Clean" /\\ ~r1Revoked',
+                        '    /\\ IF subjectState = "Subj1Clean"',
+                    ),
+                ),
+            ),
+        ),
+    },
+    # --- G4 models (2) ---
+    "M11": {
+        "stem": "M11_noninterference",
+        "due_gate": "G4",
+        "owner": "SEC.15",
+        "bounds": {"Copies": [1, 2], "BudgetPerPartition": 10, "MaxPrivateAttempts": 2},
+        "invariants": (
+            "TypeOK",
+            "InvPublicTraceNoninterference",
+            "InvPublicDrainBeforePrivateBind",
+            "InvNoProbeReactivationAfterBind",
+        ),
+        "actions": (
+            "PublicEmitKitAndProbe",
+            "PublicResolveProbe",
+            "PublicFenceProbe",
+            "SealPublicBarrierAndImport",
+            "BindPrivateRoot",
+            "PrivateStepFixable",
+            "PrivateRetryMissingAsset",
+            "PrivateReleaseDepotCopy",
+            "CrashAndRestartCopy",
+            "ScheduledPublicJob2",
+        ),
+        "python_twin": "tlc_primary",
+        "python_note": "G4 model M11 (two-copy relational noninterference) is verified directly by standalone TLC 2.19 + planted .tla mutants.",
+        "mutants": (
+            (
+                "m11-typeok-attempts-overflow",
+                "TypeOK",
+                (
+                    (
+                        "    /\\ privAttempts' = [privAttempts EXCEPT ![c] = @ + 1]\n"
+                        '    /\\ privOutcome\'  = [privOutcome EXCEPT ![c] = IF privAttempts[c] + 1 = 2 THEN "LocalRefusal" ELSE "None"]',
+                        "    /\\ privAttempts' = [privAttempts EXCEPT ![c] = @ + 3]\n"
+                        '    /\\ privOutcome\'  = [privOutcome EXCEPT ![c] = IF privAttempts[c] + 1 = 2 THEN "LocalRefusal" ELSE "None"]',
+                    ),
+                ),
+            ),
+            (
+                "m11-private-failure-triggers-public-retry",
+                "InvPublicTraceNoninterference",
+                (
+                    (
+                        '    /\\ privOutcome\'  = [privOutcome EXCEPT ![c] = IF privAttempts[c] + 1 = 2 THEN "LocalRefusal" ELSE "None"]\n'
+                        "    /\\ UNCHANGED <<pubTrace, pubBudget, pubDepotLive, probeState, publicDrained,",
+                        '    /\\ privOutcome\'  = [privOutcome EXCEPT ![c] = IF privAttempts[c] + 1 = 2 THEN "LocalRefusal" ELSE "None"]\n'
+                        '    /\\ pubTrace\'     = [pubTrace EXCEPT ![c] = Append(@, [ev |-> "PubKit", rem |-> pubBudget[c], live |-> pubDepotLive[c]])]\n'
+                        "    /\\ UNCHANGED <<pubBudget, pubDepotLive, probeState, publicDrained,",
+                    ),
+                ),
+            ),
+            (
+                "m11-shared-budget-debit-leaks-to-pubjob2",
+                "InvPublicTraceNoninterference",
+                (
+                    (
+                        "    /\\ privBudget'   = [privBudget EXCEPT ![c] = @ - 2]\n"
+                        "    /\\ privAttempts' = [privAttempts EXCEPT ![c] = @ + 1]\n"
+                        '    /\\ privOutcome\'  = [privOutcome EXCEPT ![c] = IF privAttempts[c] + 1 = 2 THEN "LocalRefusal" ELSE "None"]\n'
+                        "    /\\ UNCHANGED <<pubTrace, pubBudget, pubDepotLive, probeState, publicDrained,",
+                        "    /\\ privBudget'   = [privBudget EXCEPT ![c] = @ - 2]\n"
+                        "    /\\ pubBudget'    = [pubBudget EXCEPT ![c] = @ - 1]\n"
+                        "    /\\ privAttempts' = [privAttempts EXCEPT ![c] = @ + 1]\n"
+                        '    /\\ privOutcome\'  = [privOutcome EXCEPT ![c] = IF privAttempts[c] + 1 = 2 THEN "LocalRefusal" ELSE "None"]\n'
+                        "    /\\ UNCHANGED <<pubTrace, pubDepotLive, probeState, publicDrained,",
+                    ),
+                ),
+            ),
+            (
+                "m11-shared-depot-gc-leaks-to-pubjob2",
+                "InvPublicTraceNoninterference",
+                (
+                    (
+                        "    /\\ privDepotPinned' = [privDepotPinned EXCEPT ![c] = FALSE]\n"
+                        "    /\\ UNCHANGED <<pubTrace, pubBudget, pubDepotLive, probeState, publicDrained,",
+                        "    /\\ privDepotPinned' = [privDepotPinned EXCEPT ![c] = FALSE]\n"
+                        "    /\\ pubDepotLive'    = [pubDepotLive EXCEPT ![c] = IF c = 2 THEN FALSE ELSE @]\n"
+                        "    /\\ UNCHANGED <<pubTrace, pubBudget, probeState, publicDrained,",
+                    ),
+                ),
+            ),
+            (
+                "m11-bind-private-before-probe-drain",
+                "InvPublicDrainBeforePrivateBind",
+                (
+                    (
+                        '    /\\ publicDrained[c] /\\ importBarrierSealed[c]\n    /\\ probeState[c] \\in {"Resolved", "Fenced"}',
+                        '    /\\ probeState[c] \\in {"Pending", "Resolved", "Fenced"}',
+                    ),
+                ),
+            ),
+            (
+                "m11-crash-reactivates-fenced-probe",
+                "InvNoProbeReactivationAfterBind",
+                (
+                    (
+                        "    /\\ privCrashed' = [privCrashed EXCEPT ![c] = TRUE]\n"
+                        "    /\\ UNCHANGED <<pubTrace, pubBudget, pubDepotLive, probeState, publicDrained,",
+                        "    /\\ privCrashed' = [privCrashed EXCEPT ![c] = TRUE]\n"
+                        '    /\\ probeState\'  = [probeState EXCEPT ![c] = "Pending"]\n'
+                        "    /\\ UNCHANGED <<pubTrace, pubBudget, pubDepotLive, publicDrained,",
+                    ),
+                ),
+            ),
+        ),
+    },
+    "M12": {
+        "stem": "M12_shared_work",
+        "due_gate": "G4",
+        "owner": "RUN.12",
+        "bounds": {"Waiters": [1, 2], "FundingModes": ["Independent", "MissionCofund"], "QuantumCost": 4},
+        "invariants": (
+            "TypeOK",
+            "InvOneChargeAndEscrowConservation",
+            "InvPerWaiterAuthAndDomain",
+            "InvNoPrematureRecycle",
+        ),
+        "actions": (
+            "AdmitWaiter",
+            "LaunchSharedByW1",
+            "CoalesceW2",
+            "RunIsolatedW2",
+            "CompleteSharedWork",
+            "FailSharedWork",
+            "DeliverSharedResult",
+            "CancelWaiter",
+            "RevokeWaiter",
+            "FinishDrain",
+            "RecycleBuffer",
+        ),
+        "python_twin": "tlc_primary",
+        "python_note": "G4 model M12 is verified directly by standalone TLC 2.19 + planted .tla mutants.",
+        "mutants": (
+            (
+                "m12-typeok-bufgen-overflow",
+                "TypeOK",
+                (
+                    ("    /\\ bufGen'    = 2", "    /\\ bufGen'    = 3"),
+                ),
+            ),
+            (
+                "m12-coalesce-double-charges-physical-unit",
+                "InvOneChargeAndEscrowConservation",
+                (
+                    (
+                        '    /\\ waiterState\'    = [waiterState EXCEPT ![2] = "Joined"]\n'
+                        "    /\\ liveWaiterPins' = liveWaiterPins \\cup {2}\n"
+                        "    /\\ UNCHANGED <<fundingMode, w2SameScopeAndClosure, authEpoch, waiterEscrow,\n"
+                        "                   commonReserve, physState, physCharge, settledCost, bufGen,",
+                        '    /\\ waiterState\'    = [waiterState EXCEPT ![2] = "Joined"]\n'
+                        "    /\\ liveWaiterPins' = liveWaiterPins \\cup {2}\n"
+                        "    /\\ physCharge'     = physCharge + 1\n"
+                        "    /\\ UNCHANGED <<fundingMode, w2SameScopeAndClosure, authEpoch, waiterEscrow,\n"
+                        "                   commonReserve, physState, settledCost, bufGen,",
+                    ),
+                ),
+            ),
+            (
+                "m12-coalesce-across-mismatched-domain-closure",
+                "InvPerWaiterAuthAndDomain",
+                (
+                    (
+                        '    /\\ waiterState[2] = "Escrowed" /\\ authEpoch[2] = 1\n    /\\ w2SameScopeAndClosure',
+                        '    /\\ waiterState[2] = "Escrowed" /\\ authEpoch[2] = 1',
+                    ),
+                ),
+            ),
+            (
+                "m12-deliver-to-revoked-waiter",
+                "InvPerWaiterAuthAndDomain",
+                (
+                    (
+                        '    /\\ waiterState[w] = "Joined" /\\ w \\in liveWaiterPins\n    /\\ authEpoch[w] = 1',
+                        '    /\\ waiterState[w] \\in {"Joined", "Revoked"}',
+                    ),
+                ),
+            ),
+            (
+                "m12-recycle-before-device-drain",
+                "InvNoPrematureRecycle",
+                (
+                    (
+                        "    /\\ liveWaiterPins = {} /\\ ~deviceInFlight /\\ bufGen = 1",
+                        "    /\\ liveWaiterPins = {} /\\ bufGen = 1",
+                    ),
+                ),
+            ),
+            (
+                "m12-recycle-while-waiter-pin-live",
+                "InvNoPrematureRecycle",
+                (
+                    (
+                        "    /\\ liveWaiterPins = {} /\\ ~deviceInFlight /\\ bufGen = 1",
+                        "    /\\ ~deviceInFlight /\\ bufGen = 1",
+                    ),
+                ),
+            ),
+        ),
+    },
+    # --- G5 model (1) ---
+    "M13": {
+        "stem": "M13_portable_authority",
+        "due_gate": "G5",
+        "owner": "NET.14",
+        "bounds": {"Peers": [1, 2, 3], "Terms": [1, 2], "TotalBudget": 10, "EffectCost": 4},
+        "invariants": (
+            "TypeOK",
+            "InvSingleCommittedPrefix",
+            "InvOneSpendAndGenerationOrder",
+            "InvEscrowConservation",
+        ),
+        "properties": ("LivenessMajorityRecovery",),
+        "actions": (
+            "AdmitAndCommitE1",
+            "DispatchE1AtBroker",
+            "ConfirmE1Reply",
+            "IsolatePeer1",
+            "ElectTerm2Majority",
+            "InstallBrokerFenceG2",
+            "RejoinStalePeer1",
+            "DelayedOldSenderE1",
+            "ReconcileUnknownE1AtBroker",
+            "AdmitAndCommitE2",
+            "DispatchAndConfirmE2",
+        ),
+        "python_twin": "tlc_primary",
+        "python_note": "G5 model M13 is verified directly by standalone TLC 2.19 (safety + temporal liveness) + planted .tla mutants.",
+        "mutants": (
+            (
+                "m13-typeok-term-overflow",
+                "TypeOK",
+                (
+                    (
+                        "    /\\ currentTerm' = [currentTerm EXCEPT ![2] = 2, ![3] = 2]",
+                        "    /\\ currentTerm' = [currentTerm EXCEPT ![2] = 3, ![3] = 3]",
+                    ),
+                ),
+            ),
+            (
+                "m13-lagging-peer-elected-loses-committed-prefix",
+                "InvSingleCommittedPrefix",
+                (
+                    (
+                        '    /\\ (logSlot1[OtherSurvivor(c)] # "None" => logSlot1[c] # "None")',
+                        "    /\\ TRUE",
+                    ),
+                ),
+            ),
+            (
+                "m13-generation-scoped-key-allows-duplicate-e1",
+                "InvOneSpendAndGenerationOrder",
+                (
+                    ('    /\\ IF "e1" \\in brokerSeenIds', "    /\\ IF FALSE"),
+                ),
+            ),
+            (
+                "m13-unfenced-old-sender-duplicates-e1",
+                "InvOneSpendAndGenerationOrder",
+                (
+                    ('    /\\ IF 1 >= brokerFenceGen /\\ "e1" \\notin brokerSeenIds', "    /\\ IF TRUE"),
+                ),
+            ),
+            (
+                "m13-takeover-acts-before-broker-fence",
+                "InvOneSpendAndGenerationOrder",
+                (
+                    (
+                        "    /\\ leaderOf[2] \\in Survivors /\\ peerUp[2] /\\ peerUp[3] /\\ brokerFenceGen = 2",
+                        "    /\\ leaderOf[2] \\in Survivors /\\ peerUp[2] /\\ peerUp[3]",
+                    ),
+                ),
+            ),
+            (
+                "m13-takeover-frees-unsettled-escrow",
+                "InvEscrowConservation",
+                (
+                    (
+                        "    /\\ brokerFenceGen' = 2\n"
+                        "    /\\ UNCHANGED <<peerUp, term1LeaderIsolated, currentTerm, votedFor, leaderOf,\n"
+                        "                   logSlot1, committedSlot1, brokerSeenIds, availBudget,\n"
+                        "                   escrowE1, escrowE2, spentTotal, e1Status, e1Dispatches,",
+                        "    /\\ brokerFenceGen' = 2\n"
+                        "    /\\ availBudget'    = TotalBudget\n"
+                        "    /\\ UNCHANGED <<peerUp, term1LeaderIsolated, currentTerm, votedFor, leaderOf,\n"
+                        "                   logSlot1, committedSlot1, brokerSeenIds,\n"
+                        "                   escrowE1, escrowE2, spentTotal, e1Status, e1Dispatches,",
+                    ),
+                ),
+            ),
+            (
+                "m13-broker-fence-never-installs-livelocks",
+                "Temporal",
+                (
+                    (
+                        '    /\\ committedSlot2\' = "FenceG2"\n    /\\ brokerFenceGen\' = 2',
+                        '    /\\ committedSlot2\' = "FenceG2"\n    /\\ brokerFenceGen\' = 1',
+                    ),
+                ),
+            ),
+        ),
+    },
 }
 
 G0_STANDALONE_MODELS = ("M1", "M2")
 G1_STANDALONE_MODELS = ("M3", "M4", "M5", "M17", "M18", "M19", "M20", "M22")
-ALL_STANDALONE_MODELS = G0_STANDALONE_MODELS + G1_STANDALONE_MODELS
+G2_STANDALONE_MODELS = ("M8", "M9", "M16", "M21")
+G3_STANDALONE_MODELS = ("M6", "M10", "M14", "M15")
+G4_STANDALONE_MODELS = ("M11", "M12")
+G5_STANDALONE_MODELS = ("M13",)
+G2_TO_G5_STANDALONE_MODELS = (
+    G2_STANDALONE_MODELS + G3_STANDALONE_MODELS + G4_STANDALONE_MODELS + G5_STANDALONE_MODELS
+)
+ALL_STANDALONE_MODELS = G0_STANDALONE_MODELS + G1_STANDALONE_MODELS + G2_TO_G5_STANDALONE_MODELS
+
+_CFG_KEYWORDS = frozenset(
+    {
+        "SPECIFICATION",
+        "INIT",
+        "NEXT",
+        "CONSTANTS",
+        "CONSTANT",
+        "INVARIANTS",
+        "INVARIANT",
+        "PROPERTIES",
+        "PROPERTY",
+        "SYMMETRY",
+        "CONSTRAINT",
+        "CONSTRAINTS",
+        "ACTION_CONSTRAINT",
+        "ACTION_CONSTRAINTS",
+        "CHECK_DEADLOCK",
+        "VIEW",
+        "ALIAS",
+        "POSTCONDITION",
+    }
+)
+
+
+def strip_tla_comments(text):
+    """Remove TLA+ block (* ... *) and line \\* ... comments safely."""
+    no_block = re.sub(r"\(\*.*?\*\)", " ", text, flags=re.DOTALL)
+    return re.sub(r"\\\*[^\n]*", "", no_block)
+
+
+def parse_cfg_directives(cfg_text):
+    """Parse uncommented TLC .cfg INVARIANTS, PROPERTIES, and SPECIFICATION tokens."""
+    cleaned = strip_tla_comments(cfg_text)
+    invariants = set()
+    properties = set()
+    specs = []
+    section = None
+    for tok in cleaned.split():
+        if tok in _CFG_KEYWORDS:
+            section = tok
+            continue
+        if section in ("INVARIANTS", "INVARIANT"):
+            invariants.add(tok)
+        elif section in ("PROPERTIES", "PROPERTY"):
+            properties.add(tok)
+        elif section in ("SPECIFICATION", "INIT", "NEXT"):
+            specs.append((section, tok))
+    return {"invariants": invariants, "properties": properties, "specs": specs}
 
 
 def apply_tla_mutant(source_text, replacements):
@@ -1331,11 +2556,11 @@ def apply_tla_mutant(source_text, replacements):
     return mutated
 
 
-def parse_standalone_tlc(log, code, module_name, *, expect_coverage=True):
-    """Parse TLC 2.19 -tool output for standalone model search or invariant violation."""
+def parse_standalone_tlc(log, code, module_name, *, expect_coverage=True, expect_temporal=False):
+    """Parse TLC 2.19 -tool output for standalone search, invariant (12), deadlock (11), or temporal (13)."""
     if code is None or (code == 0 and not log.strip()):
         return dict(status="did-not-run", reason="empty or timed-out TLC transcript")
-    if code not in (0, 11, 12):
+    if code not in (0, 11, 12, 13):
         raise Invalid(f"TLC exited with unexpected error code {code}")
     messages = re.findall(
         r"(?ms)^@!@!@STARTMSG (\d+):(\d+) @!@!@\n(.*?)\n@!@!@ENDMSG \1 @!@!@$", log
@@ -1368,20 +2593,33 @@ def parse_standalone_tlc(log, code, module_name, *, expect_coverage=True):
         or not init_msg
         or not init_msg.startswith("Finished computing initial states: ")
         or not stats_msg
-        or not depth_msg
+        or (code != 13 and not depth_msg)
     ):
         raise Invalid("unexpected TLC version, initialization, or summary")
     stats = re.fullmatch(
         r"(\d+) states generated, (\d+) distinct states found, (\d+) states left on queue\.",
         stats_msg,
     )
-    depth_m = re.fullmatch(r"The depth of the complete state graph search is (\d+)\.", depth_msg)
-    if not stats or not depth_m:
-        raise Invalid("malformed TLC state count or search depth")
+    if not stats:
+        raise Invalid("malformed TLC state count")
     generated, distinct, queued = map(int, stats.groups())
-    depth = int(depth_m.group(1))
-    if not (1 <= depth <= distinct <= generated):
-        raise Invalid("vacuous or inconsistent TLC state counts")
+    depth = None
+    if depth_msg is not None:
+        depth_m = re.fullmatch(r"The depth of the complete state graph search is (\d+)\.", depth_msg)
+        if not depth_m:
+            raise Invalid("malformed TLC search depth")
+        depth = int(depth_m.group(1))
+        if not (1 <= depth <= distinct <= generated):
+            raise Invalid("vacuous or inconsistent TLC state counts")
+    else:
+        if not (1 <= distinct <= generated):
+            raise Invalid("vacuous or inconsistent TLC state counts")
+        for num, _, body in reversed(messages):
+            if int(num) == 2200:
+                m_prog = re.match(r"Progress\((\d+)\)", body.strip())
+                if m_prog:
+                    depth = int(m_prog.group(1))
+                    break
 
     action_coverage = {}
     checked_invariants = []
@@ -1408,6 +2646,15 @@ def parse_standalone_tlc(log, code, module_name, *, expect_coverage=True):
     if expect_coverage and not action_coverage:
         raise Invalid("expected TLC action coverage (-coverage 1) but none observed")
 
+    temporal_started = first_msg(2192)
+    temporal_finished = first_msg(2267)
+    temporal_checked = bool(
+        temporal_started
+        and "temporal properties" in temporal_started
+        and temporal_finished
+        and temporal_finished.startswith("Finished checking temporal properties")
+    )
+
     if code == 0:
         sev_errors = [int(n) for n, sev, _ in messages if sev != "0" and n != "2217"]
         done_msg = first_msg(2193)
@@ -1418,6 +2665,8 @@ def parse_standalone_tlc(log, code, module_name, *, expect_coverage=True):
             or not done_msg.startswith("Model checking completed. No error has been found.")
         ):
             raise Invalid("TLC exit 0 without clean completion or zero queue")
+        if expect_temporal and not temporal_checked:
+            raise Invalid("expected TLC temporal liveness checking (2192/2267) but none observed")
         return {
             "status": "passed",
             "exit": 0,
@@ -1425,6 +2674,7 @@ def parse_standalone_tlc(log, code, module_name, *, expect_coverage=True):
             "distinct": distinct,
             "depth": depth,
             "queued": queued,
+            "temporal_checked": temporal_checked,
             "violated_invariant": None,
             "counterexample_states": 0,
             "action_coverage": action_coverage,
@@ -1448,7 +2698,30 @@ def parse_standalone_tlc(log, code, module_name, *, expect_coverage=True):
             "distinct": distinct,
             "depth": depth,
             "queued": queued,
+            "temporal_checked": temporal_checked,
             "violated_invariant": m_viol.group(1),
+            "counterexample_states": ce_states,
+            "action_coverage": action_coverage,
+            "checked_invariants": checked_invariants,
+        }
+
+    if code == 13:
+        temp_msgs = [body for num, sev, body in messages if int(num) == 2116 and sev == "1"]
+        if not temp_msgs or temp_msgs[0].strip() != "Temporal properties were violated.":
+            raise Invalid("TLC exit 13 without temporal violation message 2116")
+        ce_states = sum(1 for num, _, _ in messages if int(num) == 2217)
+        has_lasso = any(int(num) in (2218, 2264) for num, _, _ in messages)
+        if ce_states < 1 or not has_lasso:
+            raise Invalid("TLC temporal violation missing counterexample trace (2217/2218)")
+        return {
+            "status": "temporal_violated",
+            "exit": 13,
+            "generated": generated,
+            "distinct": distinct,
+            "depth": depth,
+            "queued": queued,
+            "temporal_checked": temporal_checked,
+            "violated_invariant": "Temporal",
             "counterexample_states": ce_states,
             "action_coverage": action_coverage,
             "checked_invariants": checked_invariants,
@@ -1465,6 +2738,7 @@ def parse_standalone_tlc(log, code, module_name, *, expect_coverage=True):
         "distinct": distinct,
         "depth": depth,
         "queued": queued,
+        "temporal_checked": temporal_checked,
         "violated_invariant": None,
         "counterexample_states": sum(1 for num, _, _ in messages if int(num) == 2217),
         "action_coverage": action_coverage,
@@ -1483,7 +2757,9 @@ def _git_tree():
         return "unbound"
 
 
-def _run_tlc_process(work, java, jar_bytes, stem, tla_bytes, cfg_bytes, *, coverage, timeout_s, xmx="512m"):
+def _run_tlc_process(
+    work, java, jar_bytes, stem, tla_bytes, cfg_bytes, *, coverage, timeout_s, xmx="512m", expect_temporal=False
+):
     work.mkdir(parents=True, exist_ok=True)
     inputs = {f"{stem}.tla": tla_bytes, f"{stem}.cfg": cfg_bytes, "tla2tools.jar": jar_bytes}
     for name, data in inputs.items():
@@ -1511,7 +2787,11 @@ def _run_tlc_process(work, java, jar_bytes, stem, tla_bytes, cfg_bytes, *, cover
     if any((work / name).read_bytes() != data for name, data in inputs.items()):
         raise Invalid("TLC mutated private input file")
     parsed = parse_standalone_tlc(
-        raw_log.decode(errors="replace"), code, stem, expect_coverage=coverage and code is not None
+        raw_log.decode(errors="replace"),
+        code,
+        stem,
+        expect_coverage=coverage and code is not None,
+        expect_temporal=expect_temporal and code == 0,
     )
     parsed.update(
         directory=str(work),
@@ -1543,6 +2823,15 @@ def _compare_with_python_twin(model_id, tlc_distinct):
                 if matched
                 else f"state-count divergence: TLC={tlc_distinct} vs Python={py_states}"
             ),
+        }
+    if mode == "tlc_primary":
+        return {
+            "mode": "tlc_authoritative_no_python_twin",
+            "python_status": "not_applicable",
+            "python_distinct": None,
+            "tlc_distinct": tlc_distinct,
+            "agreed": True,
+            "explanation": spec["python_note"],
         }
     return {
         "mode": "documented_bound_difference",
@@ -1604,16 +2893,21 @@ def run_model_check(
     tla_bytes = tla_path.read_bytes()
     cfg_bytes = cfg_path.read_bytes()
     cfg_text = cfg_bytes.decode("utf-8")
+    cfg_directives = parse_cfg_directives(cfg_text)
     for inv in spec["invariants"]:
-        if inv not in cfg_text:
+        if inv not in cfg_directives["invariants"]:
             raise Invalid(f"{cfg_path.name} missing required invariant {inv}")
+    req_props = tuple(spec.get("properties", ()))
+    for prop in req_props:
+        if prop not in cfg_directives["properties"]:
+            raise Invalid(f"{cfg_path.name} missing required temporal property {prop}")
 
-    scratch_base = os.getenv("BIG_SCRATCH")
+    scratch_base = os.getenv("BIG_SCRATCH") or None
     run_id = f"tlc-{model_id.lower()}-{uuid.uuid4().hex[:8]}"
     work_root = Path(tempfile.mkdtemp(prefix=f"{run_id}-", dir=scratch_base)).resolve()
     use_xmx = "1g" if model_id in G0_STANDALONE_MODELS else "512m"
     # On M1/M2 (~1M+ states), -coverage 1 slows TLC significantly; run clean search with
-    # coverage only when requested, and always run coverage on G1 models.
+    # coverage only when requested, and always run coverage on G1-G5 models.
     clean = _run_tlc_process(
         work_root / "clean",
         java,
@@ -1624,6 +2918,7 @@ def run_model_check(
         coverage=coverage,
         timeout_s=timeout_s,
         xmx=use_xmx,
+        expect_temporal=bool(req_props),
     )
     first_divergence = None
     unreachable_actions = []
@@ -1677,11 +2972,19 @@ def run_model_check(
                 timeout_s=min(timeout_s, 120),
                 xmx=use_xmx,
             )
-            mut_ok = (
-                m_res["status"] == "violated"
-                and m_res["exit"] == 12
-                and m_res["violated_invariant"] == expected_inv
-            )
+            if expected_inv == "Temporal":
+                mut_ok = (
+                    bool(req_props)
+                    and m_res["status"] == "temporal_violated"
+                    and m_res["exit"] == 13
+                    and m_res.get("counterexample_states", 0) >= 1
+                )
+            else:
+                mut_ok = (
+                    m_res["status"] == "violated"
+                    and m_res["exit"] == 12
+                    and m_res["violated_invariant"] == expected_inv
+                )
             if mut_ok:
                 covered_invariants.add(expected_inv)
             elif first_divergence is None:
@@ -1702,7 +3005,8 @@ def run_model_check(
                     "passed": mut_ok,
                 }
             )
-        missing_inv_mutants = [inv for inv in spec["invariants"] if inv not in covered_invariants]
+        required_targets = list(spec["invariants"]) + (["Temporal"] if req_props else [])
+        missing_inv_mutants = [inv for inv in required_targets if inv not in covered_invariants]
         if missing_inv_mutants and first_divergence is None:
             first_divergence = f"missing_invariant_mutants:{','.join(missing_inv_mutants)}"
 
@@ -1804,7 +3108,13 @@ def verify_model_receipt(receipt, *, models_dir=None):
     if receipt.get("status") != "passed":
         return {"status": "failed", "reason": "receipt_not_passed", "model": model_id}
     obs = receipt.get("observed")
-    if not isinstance(obs, dict) or obs.get("queued") != 0 or int(obs.get("distinct", 0)) < 1:
+    if (
+        not isinstance(obs, dict)
+        or type(obs.get("queued")) is not int
+        or obs["queued"] != 0
+        or type(obs.get("distinct")) is not int
+        or obs["distinct"] < 1
+    ):
         return {"status": "failed", "reason": "incomplete_search_receipt", "model": model_id}
     return {
         "status": "passed",
@@ -1829,8 +3139,8 @@ def run_model_suite(
     rows = []
     for mid in model_ids:
         # G0 models (M1/M2) have 1M+ distinct states; keep -coverage off on M1/M2 unless
-        # explicitly running a single model, while keeping full -coverage 1 on all G1 models.
-        use_cov = coverage if mid in G1_STANDALONE_MODELS else False
+        # explicitly running a single model, while keeping full -coverage 1 on all G1-G5 models.
+        use_cov = coverage if mid not in G0_STANDALONE_MODELS else False
         rows.append(
             run_model_check(
                 mid,
@@ -1877,7 +3187,7 @@ def main():
     inputs.add_argument("--model", choices=ALL_STANDALONE_MODELS)
     inputs.add_argument(
         "--models",
-        help="Run independent standalone TLC model checks: 'g1', 'g0', 'all', or comma-separated IDs",
+        help="Run independent standalone TLC model checks: 'g0', 'g1', 'g2', 'g3', 'g4', 'g5', 'g2-g5', 'all', or comma-separated IDs",
     )
     inputs.add_argument("--verify-receipt", type=Path)
     parser.add_argument("--jar", type=Path, default=os.getenv("FOS_TLC_JAR"))
@@ -1900,12 +3210,18 @@ def main():
             )
         elif args.models:
             raw = args.models.strip().lower()
-            if raw == "g1":
-                selected = G1_STANDALONE_MODELS
-            elif raw == "g0":
-                selected = G0_STANDALONE_MODELS
-            elif raw == "all":
-                selected = ALL_STANDALONE_MODELS
+            presets = {
+                "g0": G0_STANDALONE_MODELS,
+                "g1": G1_STANDALONE_MODELS,
+                "g2": G2_STANDALONE_MODELS,
+                "g3": G3_STANDALONE_MODELS,
+                "g4": G4_STANDALONE_MODELS,
+                "g5": G5_STANDALONE_MODELS,
+                "g2-g5": G2_TO_G5_STANDALONE_MODELS,
+                "all": ALL_STANDALONE_MODELS,
+            }
+            if raw in presets:
+                selected = presets[raw]
             else:
                 selected = tuple(tok.strip().upper() for tok in args.models.split(",") if tok.strip())
                 if not selected or any(m not in STANDALONE_MODELS for m in selected):

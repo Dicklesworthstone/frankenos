@@ -461,8 +461,9 @@ def execute_search(work: Path, java: str, jar: bytes, source: Path, config: byte
     with (work / "tlc.log").open("xb") as out:
         try:
             code = subprocess.run(command, cwd=work, env={"HOME": str(work), "LANG": "C"},
-                                  stdout=out, stderr=subprocess.STDOUT, timeout=seconds).returncode
-        except subprocess.TimeoutExpired:
+                                  stdout=out, stderr=subprocess.STDOUT, timeout=seconds,
+                                  check=False).returncode
+        except (subprocess.TimeoutExpired, OSError):
             code = None
     log = (work / "tlc.log").read_bytes()
     row.update(exit=code, log_sha256=sha256_bytes(log), elapsed_ms=int(1000 * (time.monotonic() - started)))
@@ -1144,6 +1145,95 @@ class Lab10UnitTests(unittest.TestCase):
             cleanup_scratch(sf, evf, rc)
             self.assertTrue((sf / "states" / "dump.bin").is_file())
             self.assertTrue(evf.is_file())
+
+    def test_protocol_actions_ignores_tla_comments_and_rejects_missing_protocol(self) -> None:
+        scratch = self._scratch()
+        tla = scratch / "Commented.tla"
+        tla.write_text(
+            "---- MODULE Commented ----\n"
+            "Protocol ==\n"
+            "  \\/ RealAction(1)\n"
+            "  \\* \\/ LineCommentedAction(2)\n"
+            "  (* \\/ BlockCommentedAction(3) *)\n\n"
+            "Idle == TRUE\n====\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(lab10.protocol_actions(tla), {"RealAction"})
+
+        missing = scratch / "Missing.tla"
+        missing.write_text("---- MODULE Missing ----\nNext == TRUE\n====\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "exactly one Protocol"):
+            lab10.protocol_actions(missing)
+
+    def test_probe_external_tools_rejects_directory_paths(self) -> None:
+        scratch = self._scratch()
+        with (
+            mock.patch.object(lab10.shutil, "which", return_value=None),
+            mock.patch.dict(os.environ, {"FOS_TLC_JAR": str(scratch), "FOS_GENMC": str(scratch)}),
+        ):
+            probed = lab10.probe_external_tools()
+            self.assertEqual(probed["external_tlc_detected"], "false")
+            self.assertEqual(probed["external_genmc_detected"], "false")
+
+    def test_manifest_rejects_absolute_input_path(self) -> None:
+        base = lab10.build_valid_g0_receipts(lab10.check_m1("none"), lab10.check_m2("none"))
+        forged = [dict(base[0], input_path=str(lab10.MODEL_FILES["M1"].resolve())), base[1]]
+        res = lab10.check_manifest(lab10.PROOF_MANIFEST_PATH, forged)
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(res["first_mismatch"]["code"], "WrongModelInputPath")
+
+    def test_full_22_model_manifest_and_negative_controls(self) -> None:
+        clean = lab10.check_full_manifest(lab10.PROOF_MANIFEST_PATH, ROOT)
+        self.assertEqual(clean["status"], "passed", clean)
+        self.assertEqual(clean["model_count"], 22)
+        self.assertEqual(clean["mismatch_count"], 0)
+
+        scratch = self._scratch()
+        orig = lab10.PROOF_MANIFEST_PATH.read_text(encoding="utf-8")
+        # 1. Missing G5 model M13 in manifest fails closed.
+        m13_idx = orig.index('[[models]]\nid = "M13"')
+        m14_idx = orig.index('[[models]]\nid = "M14"')
+        drop_m13 = scratch / "drop_m13.toml"
+        drop_m13.write_text(orig[:m13_idx] + orig[m14_idx:], encoding="utf-8")
+        res_drop = lab10.check_full_manifest(drop_m13, ROOT)
+        self.assertEqual(res_drop["status"], "failed")
+        self.assertEqual(res_drop["first_mismatch"]["code"], "ManifestInventory")
+
+        # 2. Wrong gate on M6 fails closed.
+        wrong_gate = scratch / "wrong_gate.toml"
+        wrong_gate.write_text(
+            orig.replace('id = "M6"\ntask = "STA.08"\ndue_gate = "G3"', 'id = "M6"\ntask = "STA.08"\ndue_gate = "G2"', 1),
+            encoding="utf-8",
+        )
+        res_gate = lab10.check_full_manifest(wrong_gate, ROOT)
+        self.assertEqual(res_gate["status"], "failed")
+        self.assertEqual(res_gate["first_mismatch"]["code"], "ManifestBinding")
+
+        # 3. Missing model file or commented-out .cfg TypeOK fails closed.
+        fake_root = scratch / "fake_root"
+        (fake_root / "models").mkdir(parents=True)
+        for p in (ROOT / "models").iterdir():
+            if p.is_file():
+                shutil.copyfile(p, fake_root / "models" / p.name)
+        m13_cfg = fake_root / "models" / "M13_portable_authority.cfg"
+        m13_cfg.write_text(
+            m13_cfg.read_text(encoding="utf-8").replace("TypeOK", "\\* TypeOK", 1),
+            encoding="utf-8",
+        )
+        res_cfg = lab10.check_full_manifest(lab10.PROOF_MANIFEST_PATH, fake_root)
+        self.assertEqual(res_cfg["status"], "failed")
+        self.assertEqual(res_cfg["first_mismatch"]["code"], "InvalidCfgDirectives")
+
+        # 4. Commented-out temporal property on M9 fails closed.
+        shutil.copyfile(ROOT / "models" / "M13_portable_authority.cfg", m13_cfg)
+        m9_cfg = fake_root / "models" / "M9_subscriptions.cfg"
+        m9_cfg.write_text(
+            m9_cfg.read_text(encoding="utf-8").replace("LivenessConverges", "\\* LivenessConverges", 1),
+            encoding="utf-8",
+        )
+        res_prop = lab10.check_full_manifest(lab10.PROOF_MANIFEST_PATH, fake_root)
+        self.assertEqual(res_prop["status"], "failed")
+        self.assertEqual(res_prop["first_mismatch"]["code"], "MissingTemporalProperty")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -216,7 +216,7 @@ def verify_m7_lean(model_path: Path = MODELS_DIR / "M7_labels.lean") -> dict[str
     """Run real Lean 4 type-checking on M7_labels.lean plus axiom audit & 3 negative controls."""
     display_path = _display_model_path(model_path)
     lean_bin = shutil.which("lean")
-    if not lean_bin or not Path(lean_bin).exists():
+    if not lean_bin or not Path(lean_bin).is_file():
         return {
             "status": "did-not-run",
             "reason": "lean not found on PATH",
@@ -228,67 +228,74 @@ def verify_m7_lean(model_path: Path = MODELS_DIR / "M7_labels.lean") -> dict[str
             "reason": "model file not found",
             "model_path": display_path,
         }
-    ver_proc = subprocess.run([lean_bin, "--version"], capture_output=True, text=True, check=False, timeout=15)
-    version_line = (ver_proc.stdout.splitlines() or ["unknown"])[0].strip()
+    try:
+        ver_proc = subprocess.run([lean_bin, "--version"], capture_output=True, text=True, check=False, timeout=15)
+        version_line = (ver_proc.stdout.splitlines() or ["unknown"])[0].strip()
 
-    raw_src = model_path.read_text(encoding="utf-8")
-    pos = subprocess.run([lean_bin, str(model_path)], capture_output=True, text=True, check=False, timeout=60)
-    pos_text = pos.stdout + "\n" + pos.stderr
-    sorry_free = "sorry" not in pos_text.lower()
+        raw_src = model_path.read_text(encoding="utf-8")
+        pos = subprocess.run([lean_bin, str(model_path)], capture_output=True, text=True, check=False, timeout=60)
+        pos_text = pos.stdout + "\n" + pos.stderr
+        sorry_free = "sorry" not in pos_text.lower()
 
-    # Positive witness & axiom audit across all 23 theorems (11 Label + 12 FullLabel).
-    witness_lines = [
-        raw_src,
-        "",
-        "example : FosLabelAlgebra.FlowStep FosLabelAlgebra.Public FosLabelAlgebra.Alpha :=",
-        "  .direct FosLabelAlgebra.Public FosLabelAlgebra.Alpha (by decide)",
-        "example : FosLabelAlgebra.FullFlowStep FosLabelAlgebra.FullPublicSystem FosLabelAlgebra.FullAlphaAgent :=",
-        "  .direct FosLabelAlgebra.FullPublicSystem FosLabelAlgebra.FullAlphaAgent (by decide)",
-        "example : FosLabelAlgebra.FullFlowStep FosLabelAlgebra.FullAlphaAgent FosLabelAlgebra.FullPublicAgentClean :=",
-        "  .declassify FosLabelAlgebra.FullAlphaAgent FosLabelAlgebra.FullPublicAgentClean 7 (by decide) (by decide)",
-        *(f"#print axioms {thm}" for thm in _M7_REQUIRED_THEOREMS),
-        "",
-    ]
-    witness = subprocess.run(
-        [lean_bin, "--stdin"],
-        input="\n".join(witness_lines),
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    witness_text = witness.stdout + "\n" + witness.stderr
-    axioms_clean = (
-        witness.returncode == 0
-        and "sorry" not in witness_text.lower()
-        and _check_m7_axioms_output(witness_text)
-    )
-    pos_ok = pos.returncode == 0 and sorry_free and axioms_clean
+        # Positive witness & axiom audit across all 23 theorems (11 Label + 12 FullLabel).
+        witness_lines = [
+            raw_src,
+            "",
+            "example : FosLabelAlgebra.FlowStep FosLabelAlgebra.Public FosLabelAlgebra.Alpha :=",
+            "  .direct FosLabelAlgebra.Public FosLabelAlgebra.Alpha (by decide)",
+            "example : FosLabelAlgebra.FullFlowStep FosLabelAlgebra.FullPublicSystem FosLabelAlgebra.FullAlphaAgent :=",
+            "  .direct FosLabelAlgebra.FullPublicSystem FosLabelAlgebra.FullAlphaAgent (by decide)",
+            "example : FosLabelAlgebra.FullFlowStep FosLabelAlgebra.FullAlphaAgent FosLabelAlgebra.FullPublicAgentClean :=",
+            "  .declassify FosLabelAlgebra.FullAlphaAgent FosLabelAlgebra.FullPublicAgentClean 7 (by decide) (by decide)",
+            *(f"#print axioms {thm}" for thm in _M7_REQUIRED_THEOREMS),
+            "",
+        ]
+        witness = subprocess.run(
+            [lean_bin, "--stdin"],
+            input="\n".join(witness_lines),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        witness_text = witness.stdout + "\n" + witness.stderr
+        axioms_clean = (
+            witness.returncode == 0
+            and "sorry" not in witness_text.lower()
+            and _check_m7_axioms_output(witness_text)
+        )
+        pos_ok = pos.returncode == 0 and sorry_free and axioms_clean
 
-    # 1. Seeded negative control: unauthorized downward confidentiality flow Alpha -> Public
-    neg_conf_ok, neg_conf_rc = _run_lean_negative_control(
-        lean_bin,
-        raw_src,
-        "example : FosLabelAlgebra.FlowStep FosLabelAlgebra.Alpha FosLabelAlgebra.Public :=\n"
-        "  .direct FosLabelAlgebra.Alpha FosLabelAlgebra.Public (by decide)",
-        "FosLabelAlgebra.flowsTo FosLabelAlgebra.Alpha FosLabelAlgebra.Public = true",
-    )
-    # 2. Seeded negative control: unauthorized integrity elevation untrusted -> agent via .direct
-    neg_int_ok, neg_int_rc = _run_lean_negative_control(
-        lean_bin,
-        raw_src,
-        "example : FosLabelAlgebra.FullFlowStep ⟨0#2, .untrusted, 0#2⟩ ⟨0#2, .agent, 0#2⟩ :=\n"
-        "  .direct ⟨0#2, .untrusted, 0#2⟩ ⟨0#2, .agent, 0#2⟩ (by decide)",
-        "FosLabelAlgebra.fullFlowsTo",
-    )
-    # 3. Seeded negative control: unauthorized taint stripping via .declassify (wrong exception axis!)
-    neg_taint_ok, neg_taint_rc = _run_lean_negative_control(
-        lean_bin,
-        raw_src,
-        "example : FosLabelAlgebra.FullFlowStep ⟨1#2, .agent, 1#2⟩ ⟨0#2, .agent, 0#2⟩ :=\n"
-        "  .declassify ⟨1#2, .agent, 1#2⟩ ⟨0#2, .agent, 0#2⟩ 9 (by decide) (by decide)",
-        "FosLabelAlgebra.bitSubset",
-    )
+        # 1. Seeded negative control: unauthorized downward confidentiality flow Alpha -> Public
+        neg_conf_ok, neg_conf_rc = _run_lean_negative_control(
+            lean_bin,
+            raw_src,
+            "example : FosLabelAlgebra.FlowStep FosLabelAlgebra.Alpha FosLabelAlgebra.Public :=\n"
+            "  .direct FosLabelAlgebra.Alpha FosLabelAlgebra.Public (by decide)",
+            "FosLabelAlgebra.flowsTo FosLabelAlgebra.Alpha FosLabelAlgebra.Public = true",
+        )
+        # 2. Seeded negative control: unauthorized integrity elevation untrusted -> agent via .direct
+        neg_int_ok, neg_int_rc = _run_lean_negative_control(
+            lean_bin,
+            raw_src,
+            "example : FosLabelAlgebra.FullFlowStep ⟨0#2, .untrusted, 0#2⟩ ⟨0#2, .agent, 0#2⟩ :=\n"
+            "  .direct ⟨0#2, .untrusted, 0#2⟩ ⟨0#2, .agent, 0#2⟩ (by decide)",
+            "FosLabelAlgebra.fullFlowsTo",
+        )
+        # 3. Seeded negative control: unauthorized taint stripping via .declassify (wrong exception axis!)
+        neg_taint_ok, neg_taint_rc = _run_lean_negative_control(
+            lean_bin,
+            raw_src,
+            "example : FosLabelAlgebra.FullFlowStep ⟨1#2, .agent, 1#2⟩ ⟨0#2, .agent, 0#2⟩ :=\n"
+            "  .declassify ⟨1#2, .agent, 1#2⟩ ⟨0#2, .agent, 0#2⟩ 9 (by decide) (by decide)",
+            "FosLabelAlgebra.bitSubset",
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "status": "did-not-run",
+            "reason": f"lean execution failed or timed out: {type(exc).__name__}",
+            "model_path": display_path,
+        }
 
     ok = pos_ok and neg_conf_ok and neg_int_ok and neg_taint_ok
     return {
@@ -315,9 +322,9 @@ def probe_external_tools(*, run_lean: bool = False) -> dict[str, Any]:
     lean_res: dict[str, Any] | None = verify_m7_lean() if (run_lean and lean_bin) else None
     out: dict[str, Any] = {
         "external_tlc_lane": "did-not-run",
-        "external_tlc_detected": "true" if (tlc_bin and Path(tlc_bin).exists()) else "false",
+        "external_tlc_detected": "true" if (tlc_bin and Path(tlc_bin).is_file()) else "false",
         "external_lean_lane": lean_res["status"] if lean_res is not None else "did-not-run",
-        "external_lean_detected": "true" if (lean_bin and Path(lean_bin).exists()) else "false",
+        "external_lean_detected": "true" if (lean_bin and Path(lean_bin).is_file()) else "false",
     }
     if lean_res is not None:
         out["external_lean_detail"] = lean_res
@@ -1960,8 +1967,12 @@ def check_g1_receipts(receipts: list[dict[str, Any]], root: Path = ROOT) -> dict
             mismatches.append({"code": "StaleToolDigest", "model_id": mid})
             continue
         expected_path: Path = meta["file"]
+        raw_input_path = rec.get("input_path")
+        if not isinstance(raw_input_path, str) or not raw_input_path or Path(raw_input_path).is_absolute():
+            mismatches.append({"code": "WrongModelInputPath", "model_id": mid})
+            continue
         resolved_root = root.resolve()
-        candidate = (resolved_root / str(rec.get("input_path", ""))).resolve()
+        candidate = (resolved_root / raw_input_path).resolve()
         if not candidate.is_relative_to(resolved_root) or not candidate.is_file():
             mismatches.append({"code": "MissingInputFile", "model_id": mid})
             continue

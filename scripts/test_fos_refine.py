@@ -150,7 +150,7 @@ class Trace(unittest.TestCase):
                       [dict(h[0], cost="12)"), *h[1:]], [dict(h[0], extra="private"), *h[1:]]):
             with self.subTest(size=len(trace)), self.assertRaises(refine.Invalid):
                 refine.query(trace)
-        directory = Path(tempfile.mkdtemp(prefix="refine-input-", dir=os.getenv("BIG_SCRATCH")))
+        directory = Path(tempfile.mkdtemp(prefix="refine-input-", dir=os.getenv("BIG_SCRATCH") or None))
         for n, raw in enumerate([b'{"cost": 1, "cost": 2}', b"[", b" " * 65537]):
             path = directory / str(n)
             with path.open("xb") as out:
@@ -160,7 +160,7 @@ class Trace(unittest.TestCase):
 
     def test_frozen_archive_and_missing_tool(self):
         proc = subprocess.run([sys.executable, "-IB", str(Path(refine.__file__))],
-                              capture_output=True, env={"PATH": os.defpath}, timeout=10)
+                              capture_output=True, env={"PATH": os.defpath}, timeout=10, check=False)
         self.assertEqual(proc.returncode, 2)
         try:
             result = json.loads(proc.stdout)
@@ -359,6 +359,74 @@ Finished in 900ms at (2026-12-21 16:00:01)
 @!@!@ENDMSG 2186 @!@!@
 """
 
+    TEMPORAL_CLEAN_LOG = """@!@!@STARTMSG 2262:0 @!@!@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+@!@!@ENDMSG 2262 @!@!@
+Semantic processing of module M13_portable_authority
+@!@!@STARTMSG 2190:0 @!@!@
+Finished computing initial states: 1 distinct state generated at 2026-12-28 01:55:15.
+@!@!@ENDMSG 2190 @!@!@
+@!@!@STARTMSG 2192:0 @!@!@
+Checking 2 branches of temporal properties for the complete state space with 212 total distinct states at (2026-12-28 01:55:15)
+@!@!@ENDMSG 2192 @!@!@
+@!@!@STARTMSG 2267:0 @!@!@
+Finished checking temporal properties in 00s at 2026-12-28 01:55:15
+@!@!@ENDMSG 2267 @!@!@
+@!@!@STARTMSG 2193:0 @!@!@
+Model checking completed. No error has been found.
+@!@!@ENDMSG 2193 @!@!@
+@!@!@STARTMSG 2772:0 @!@!@
+<AdmitAndCommitE1 line 93, col 1 to line 93, col 19 of module M13_portable_authority>: 2:2
+@!@!@ENDMSG 2772 @!@!@
+@!@!@STARTMSG 2199:0 @!@!@
+224 states generated, 106 distinct states found, 0 states left on queue.
+@!@!@ENDMSG 2199 @!@!@
+@!@!@STARTMSG 2194:0 @!@!@
+The depth of the complete state graph search is 10.
+@!@!@ENDMSG 2194 @!@!@
+@!@!@STARTMSG 2186:0 @!@!@
+Finished in 700ms at (2026-12-28 01:55:15)
+@!@!@ENDMSG 2186 @!@!@
+"""
+
+    TEMPORAL_VIOL_LOG = """@!@!@STARTMSG 2262:0 @!@!@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+@!@!@ENDMSG 2262 @!@!@
+Semantic processing of module M13_portable_authority
+@!@!@STARTMSG 2190:0 @!@!@
+Finished computing initial states: 1 distinct state generated at 2026-12-28 01:55:23.
+@!@!@ENDMSG 2190 @!@!@
+@!@!@STARTMSG 2200:0 @!@!@
+Progress(6) at 2026-12-28 01:55:24: 50 states generated, 30 distinct states found, 0 states left on queue.
+@!@!@ENDMSG 2200 @!@!@
+@!@!@STARTMSG 2192:0 @!@!@
+Checking 2 branches of temporal properties for the complete state space with 60 total distinct states at (2026-12-28 01:55:24)
+@!@!@ENDMSG 2192 @!@!@
+@!@!@STARTMSG 2116:1 @!@!@
+Temporal properties were violated.
+
+@!@!@ENDMSG 2116 @!@!@
+@!@!@STARTMSG 2264:1 @!@!@
+The following behavior constitutes a counter-example:
+
+@!@!@ENDMSG 2264 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+1: <Initial predicate>
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2218:4 @!@!@
+2: Stuttering
+@!@!@ENDMSG 2218 @!@!@
+@!@!@STARTMSG 2267:0 @!@!@
+Finished checking temporal properties in 00s at 2026-12-28 01:55:24
+@!@!@ENDMSG 2267 @!@!@
+@!@!@STARTMSG 2199:0 @!@!@
+50 states generated, 30 distinct states found, 0 states left on queue.
+@!@!@ENDMSG 2199 @!@!@
+@!@!@STARTMSG 2186:0 @!@!@
+Finished in 718ms at (2026-12-28 01:55:24)
+@!@!@ENDMSG 2186 @!@!@
+"""
+
     def test_parse_clean_violation_deadlock_and_malformed(self):
         parsed = refine.parse_standalone_tlc(self.CLEAN_LOG, 0, "M3_rings", expect_coverage=True)
         self.assertEqual(parsed["status"], "passed")
@@ -371,39 +439,81 @@ Finished in 900ms at (2026-12-21 16:00:01)
         self.assertEqual(viol["violated_invariant"], "InvNoCompletionAfterClose")
         self.assertEqual(viol["counterexample_states"], 2)
 
+        t_clean = refine.parse_standalone_tlc(
+            self.TEMPORAL_CLEAN_LOG, 0, "M13_portable_authority", expect_coverage=True, expect_temporal=True
+        )
+        self.assertEqual(t_clean["status"], "passed")
+        self.assertTrue(t_clean["temporal_checked"])
+        self.assertEqual((t_clean["generated"], t_clean["distinct"], t_clean["depth"]), (224, 106, 10))
+
+        t_viol = refine.parse_standalone_tlc(
+            self.TEMPORAL_VIOL_LOG, 13, "M13_portable_authority", expect_coverage=False
+        )
+        self.assertEqual(t_viol["status"], "temporal_violated")
+        self.assertEqual(t_viol["exit"], 13)
+        self.assertEqual(t_viol["violated_invariant"], "Temporal")
+        self.assertEqual(t_viol["counterexample_states"], 1)
+        self.assertEqual(t_viol["depth"], 6)
+
         self.assertEqual(refine.parse_standalone_tlc("", 0, "M3_rings")["status"], "did-not-run")
         self.assertEqual(refine.parse_standalone_tlc(self.CLEAN_LOG, None, "M3_rings")["status"], "did-not-run")
 
-        # Reject missing coverage, truncated log, foreign module, non-zero queue, wrong version, wrong exit.
-        for bad_log, bad_rc, bad_mod, want_cov in (
-            (self.CLEAN_LOG[: len(self.CLEAN_LOG) // 2], 0, "M3_rings", True),
-            (self.CLEAN_LOG, 0, "M4_pager", True),
-            (self.CLEAN_LOG.replace("0 states left on queue.", "2 states left on queue."), 0, "M3_rings", True),
-            (self.CLEAN_LOG.replace("2.19", "2.18"), 0, "M3_rings", True),
-            (self.CLEAN_LOG.replace("2772", "9999").replace("2773", "9998"), 0, "M3_rings", True),
-            (self.CLEAN_LOG, 12, "M3_rings", False),
-            (self.VIOL_LOG.replace("2217:4", "2218:4").replace("ENDMSG 2217", "ENDMSG 2218"), 12, "M3_rings", False),
-            (self.CLEAN_LOG, 99, "M3_rings", True),
+        # Reject missing coverage, missing temporal check, truncated log, foreign module,
+        # non-zero queue, wrong version, malformed temporal violation, and wrong exit.
+        for bad_log, bad_rc, bad_mod, want_cov, want_temp in (
+            (self.CLEAN_LOG[: len(self.CLEAN_LOG) // 2], 0, "M3_rings", True, False),
+            (self.CLEAN_LOG, 0, "M4_pager", True, False),
+            (self.CLEAN_LOG, 0, "M3_rings", True, True),
+            (self.CLEAN_LOG.replace("0 states left on queue.", "2 states left on queue."), 0, "M3_rings", True, False),
+            (self.CLEAN_LOG.replace("2.19", "2.18"), 0, "M3_rings", True, False),
+            (self.CLEAN_LOG.replace("2772", "9999").replace("2773", "9998"), 0, "M3_rings", True, False),
+            (self.CLEAN_LOG, 12, "M3_rings", False, False),
+            (self.VIOL_LOG.replace("2217:4", "2218:4").replace("ENDMSG 2217", "ENDMSG 2218"), 12, "M3_rings", False, False),
+            (self.TEMPORAL_VIOL_LOG.replace("2116:1", "2117:1").replace("ENDMSG 2116", "ENDMSG 2117"), 13, "M13_portable_authority", False, False),
+            (self.TEMPORAL_VIOL_LOG.replace("2217:4", "2219:4").replace("ENDMSG 2217", "ENDMSG 2219"), 13, "M13_portable_authority", False, False),
+            (self.CLEAN_LOG, 99, "M3_rings", True, False),
         ):
             with self.assertRaises(refine.Invalid):
-                refine.parse_standalone_tlc(bad_log, bad_rc, bad_mod, expect_coverage=want_cov)
+                refine.parse_standalone_tlc(
+                    bad_log, bad_rc, bad_mod, expect_coverage=want_cov, expect_temporal=want_temp
+                )
+
+    def test_parse_cfg_directives_rejects_comments_and_substrings(self):
+        cfg = (
+            "SPECIFICATION Spec\n"
+            "INVARIANTS\n"
+            "  TypeOK\n"
+            "  \\* InvCommentedOut\n"
+            "  (* InvBlockCommented *)\n"
+            "  InvPrefixOnlyExtra\n"
+            "PROPERTIES\n"
+            "  LivenessOk\n"
+            "  \\* LivenessCommented\n"
+        )
+        parsed = refine.parse_cfg_directives(cfg)
+        self.assertEqual(parsed["invariants"], {"TypeOK", "InvPrefixOnlyExtra"})
+        self.assertNotIn("InvCommentedOut", parsed["invariants"])
+        self.assertNotIn("InvBlockCommented", parsed["invariants"])
+        self.assertNotIn("InvPrefixOnly", parsed["invariants"])
+        self.assertEqual(parsed["properties"], {"LivenessOk"})
+        self.assertNotIn("LivenessCommented", parsed["properties"])
 
     def test_missing_jar_returns_did_not_run(self):
-        proc = subprocess.run(
-            [sys.executable, "-IB", str(Path(refine.__file__)), "--model", "M3"],
-            capture_output=True,
-            env={"PATH": os.defpath},
-            timeout=15,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 2)
-        try:
-            payload = json.loads(proc.stdout.decode("utf-8"))
-        except json.JSONDecodeError:
-            self.fail("missing jar did not produce a JSON verdict")
-        self.assertEqual(payload["status"], "did-not-run")
-        self.assertEqual(payload["model"], "M3")
-        self.assertEqual(proc.stderr, b"")
+        for flag, value in (("--model", "M3"), ("--models", "g2-g5")):
+            proc = subprocess.run(
+                [sys.executable, "-IB", str(Path(refine.__file__)), flag, value],
+                capture_output=True,
+                env={"PATH": os.defpath},
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2)
+            try:
+                payload = json.loads(proc.stdout.decode("utf-8"))
+            except json.JSONDecodeError:
+                self.fail("missing jar did not produce a JSON verdict")
+            self.assertEqual(payload["status"], "did-not-run")
+            self.assertEqual(proc.stderr, b"")
 
     def test_stale_m2_pre_e7195625_receipt_refused(self):
         m2_tla = (refine.ROOT / "models" / "M2_handles.tla").read_bytes()
@@ -440,7 +550,35 @@ Finished in 900ms at (2026-12-21 16:00:01)
         incomplete["observed"]["queued"] = 1
         self.assertEqual(refine.verify_model_receipt(incomplete)["reason"], "incomplete_search_receipt")
 
+        # Bool masquerading as int (False == 0, True == 1) MUST be rejected!
+        for forged_obs in ({"distinct": True, "queued": 0}, {"distinct": 10, "queued": False}):
+            forged = deepcopy(valid_receipt)
+            forged["observed"] = forged_obs
+            self.assertEqual(refine.verify_model_receipt(forged)["reason"], "incomplete_search_receipt")
+
+        # G2-G5 receipt check (M13) validates cleanly and rejects stale digests.
+        m13_tla = (refine.ROOT / "models" / "M13_portable_authority.tla").read_bytes()
+        m13_cfg = (refine.ROOT / "models" / "M13_portable_authority.cfg").read_bytes()
+        m13_receipt = {
+            "model": "M13",
+            "status": "passed",
+            "inputs": {
+                "tla_sha256": refine.digest(m13_tla),
+                "cfg_sha256": refine.digest(m13_cfg),
+                "jar_sha256": refine.JAR_SHA256,
+            },
+            "observed": {"distinct": 106, "depth": 10, "queued": 0},
+        }
+        self.assertEqual(refine.verify_model_receipt(m13_receipt)["status"], "passed")
+        stale_m13 = deepcopy(m13_receipt)
+        stale_m13["inputs"]["tla_sha256"] = "1" * 64
+        self.assertEqual(refine.verify_model_receipt(stale_m13)["reason"], "stale_model_digest")
+
     def test_catalog_covers_all_models_cfgs_and_invariants(self):
+        self.assertEqual(len(refine.G0_STANDALONE_MODELS), 2)
+        self.assertEqual(len(refine.G1_STANDALONE_MODELS), 8)
+        self.assertEqual(len(refine.G2_TO_G5_STANDALONE_MODELS), 11)
+        self.assertEqual(len(refine.ALL_STANDALONE_MODELS), 21)
         for mid in refine.ALL_STANDALONE_MODELS:
             spec = refine.STANDALONE_MODELS[mid]
             tla_path = refine.ROOT / "models" / f"{spec['stem']}.tla"
@@ -449,10 +587,15 @@ Finished in 900ms at (2026-12-21 16:00:01)
             self.assertTrue(cfg_path.is_file(), f"missing {cfg_path}")
             tla_text = tla_path.read_text(encoding="utf-8")
             cfg_text = cfg_path.read_text(encoding="utf-8")
+            cfg_dirs = refine.parse_cfg_directives(cfg_text)
             for inv in spec["invariants"]:
-                self.assertIn(inv, cfg_text, f"{mid} missing {inv} in .cfg")
-            mutant_invs = {exp for _, exp, _ in spec["mutants"]}
-            self.assertEqual(mutant_invs, set(spec["invariants"]), f"{mid} mutant coverage mismatch")
+                self.assertIn(inv, cfg_dirs["invariants"], f"{mid} missing {inv} in .cfg INVARIANTS")
+            props = tuple(spec.get("properties", ()))
+            for prop in props:
+                self.assertIn(prop, cfg_dirs["properties"], f"{mid} missing {prop} in .cfg PROPERTIES")
+            expected_targets = set(spec["invariants"]) | ({"Temporal"} if props else set())
+            mutant_targets = {exp for _, exp, _ in spec["mutants"]}
+            self.assertEqual(mutant_targets, expected_targets, f"{mid} mutant coverage mismatch")
             for mut_id, _, reps in spec["mutants"]:
                 mutated = refine.apply_tla_mutant(tla_text, reps)
                 self.assertNotEqual(mutated, tla_text, f"{mut_id} was a no-op")
@@ -461,7 +604,7 @@ Finished in 900ms at (2026-12-21 16:00:01)
 
 
 class StandaloneTLC(unittest.TestCase):
-    """Live TLC checks on all 8 G1 models (clean + coverage + Python parity + mutants) and M1/M2 mutants."""
+    """Live TLC checks on G1 (8 models), G2-G5 (11 models), and G0 M1/M2 mutants."""
 
     def test_g1_models_clean_coverage_python_parity_and_mutants(self):
         jar = os.environ["FOS_TLC_JAR"]
@@ -475,6 +618,20 @@ class StandaloneTLC(unittest.TestCase):
             self.assertTrue(row["python_comparison"]["agreed"], row)
             self.assertEqual(row["observed"]["mutants_passed"], len(row["mutants"]))
 
+    def test_g2_to_g5_models_clean_coverage_and_mutants(self):
+        jar = os.environ["FOS_TLC_JAR"]
+        res = refine.run_model_suite(refine.G2_TO_G5_STANDALONE_MODELS, jar)
+        self.assertEqual(res["status"], "passed", res)
+        self.assertEqual(res["counts"], {"expected": 11, "passed": 11, "failed": 0, "unrun": 0})
+        for row in res["models"]:
+            self.assertEqual(row["status"], "passed", row)
+            self.assertEqual(row["observed"]["queued"], 0)
+            self.assertEqual(row["observed"]["unreachable_actions"], [])
+            self.assertEqual(row["observed"]["mutants_passed"], len(row["mutants"]))
+            spec = refine.STANDALONE_MODELS[row["model"]]
+            if spec.get("properties"):
+                self.assertTrue(row["clean"]["temporal_checked"], row["model"])
+
     def test_g0_m1_and_m2_invariant_mutants_violate_exact_targets(self):
         jar_bytes = Path(os.environ["FOS_TLC_JAR"]).read_bytes()
         java = shutil.which("java")
@@ -487,7 +644,9 @@ class StandaloneTLC(unittest.TestCase):
                 with self.subTest(model=mid, mutant=mut_id):
                     mutated = refine.apply_tla_mutant(tla_text, reps)
                     work = Path(
-                        tempfile.mkdtemp(prefix=f"tlc-g0-mut-{mut_id}-", dir=os.getenv("BIG_SCRATCH"))
+                        tempfile.mkdtemp(
+                            prefix=f"tlc-g0-mut-{mut_id}-", dir=os.getenv("BIG_SCRATCH") or None
+                        )
                     ).resolve()
                     obs = refine._run_tlc_process(
                         work,

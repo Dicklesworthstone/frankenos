@@ -61,9 +61,9 @@ def probe_external_tools() -> dict[str, str]:
     genmc_bin = os.environ.get("FOS_GENMC") or shutil.which("genmc")
     return {
         "external_tlc_lane": "did-not-run",
-        "external_tlc_detected": "true" if (tlc_bin and Path(tlc_bin).exists()) else "false",
+        "external_tlc_detected": "true" if (tlc_bin and Path(tlc_bin).is_file()) else "false",
         "external_genmc_lane": "did-not-run",
-        "external_genmc_detected": "true" if (genmc_bin and Path(genmc_bin).exists()) else "false",
+        "external_genmc_detected": "true" if (genmc_bin and Path(genmc_bin).is_file()) else "false",
     }
 
 
@@ -105,9 +105,19 @@ def upstream_rules(action: str) -> tuple[str, ...]:
     return UPSTREAM_RULES[base]
 
 
+def _strip_tla_comments(text: str) -> str:
+    """Strip TLA+ block (* ... *) and line \\* ... comments before structural parsing."""
+    no_block = re.sub(r"\(\*.*?\*\)", " ", text, flags=re.DOTALL)
+    return re.sub(r"\\\*[^\n]*", "", no_block)
+
+
 def protocol_actions(model: Path) -> set[str]:
-    """The actions a TLA+ module's Protocol disjunction can take."""
-    body = model.read_text().split("\nProtocol ==", 1)[1].split("\n\n", 1)[0]
+    """The actions a TLA+ module's Protocol disjunction can take (comments stripped)."""
+    cleaned = _strip_tla_comments(model.read_text(encoding="utf-8")).replace("\r\n", "\n")
+    parts = cleaned.split("\nProtocol ==")
+    if len(parts) != 2:
+        raise ValueError(f"{model.name} must define exactly one Protocol == operator")
+    body = parts[1].split("\n\n", 1)[0]
     return set(re.findall(r"\b([A-Z][A-Za-z]*)\(", body))
 
 
@@ -119,7 +129,7 @@ def check_upstream_names() -> None:
         raise ValueError(f"TLA+ actions and upstream rule map differ: {sorted(actions ^ set(UPSTREAM_RULES))}")
     if sha256_file(UCR21_FIXTURE) != UCR21_FIXTURE_SHA256:
         raise ValueError(f"{UCR21_FIXTURE.name} differs from the qualified upstream fixture")
-    index = next((line.split()[1:] for line in UCR21_FIXTURE.read_text().splitlines()
+    index = next((line.split()[1:] for line in UCR21_FIXTURE.read_text(encoding="utf-8").splitlines()
                   if line.startswith("rules ")), [])
     cited = {name for names in UPSTREAM_RULES.values() for name in names if name.startswith("kp.")}
     if not index or not cited <= set(index):
@@ -1089,7 +1099,18 @@ def check_manifest(
                 }
             )
             continue
-        input_rel = str(rec.get("input_path", ""))
+        raw_input_rel = rec.get("input_path")
+        if not isinstance(raw_input_rel, str) or not raw_input_rel or Path(raw_input_rel).is_absolute():
+            mismatches.append(
+                {
+                    "code": "WrongModelInputPath",
+                    "model_id": mid,
+                    "expected": MODEL_FILES[mid].relative_to(ROOT).as_posix() if mid in MODEL_FILES else "relative path",
+                    "observed": repr(raw_input_rel),
+                }
+            )
+            continue
+        input_rel = raw_input_rel
         resolved_root = root.resolve()
         input_file = (resolved_root / input_rel).resolve()
         if not input_file.is_relative_to(resolved_root) or not input_file.is_file():
@@ -1165,6 +1186,175 @@ def check_manifest(
         "status": "passed" if not mismatches else "failed",
         "manifest_sha256": hashlib.sha256(data).hexdigest(),
         "due_models_checked": sorted(ids),
+        "mismatch_count": len(mismatches),
+        "first_mismatch": mismatches[0] if mismatches else None,
+        "mismatches": mismatches,
+    }
+
+
+# Full 22/22 proof-lane manifest catalog (M1-M22, plan §29.7 & registries/proof_manifest.toml).
+FULL_MANIFEST_SUBJECTS: dict[str, tuple[str, str, str, str, str | None, list[str], tuple[str, ...]]] = {
+    "M1": ("NUC.02", "G0", "TLA+", "models/M1_regions.tla", "models/M1_regions.cfg", ["FOS-INV-04", "FOS-INV-06", "FOS-INV-07"], ()),
+    "M2": ("NUC.01", "G0", "TLA+", "models/M2_handles.tla", "models/M2_handles.cfg", ["FOS-INV-02", "FOS-INV-03"], ()),
+    "M3": ("NUC.07", "G1", "TLA+", "models/M3_rings.tla", "models/M3_rings.cfg", ["FOS-INV-28"], ()),
+    "M4": ("NUC.09", "G1", "TLA+", "models/M4_pager.tla", "models/M4_pager.cfg", ["FOS-INV-16", "FOS-INV-31"], ()),
+    "M5": ("SEC.03", "G1", "TLA+", "models/M5_effects.tla", "models/M5_effects.cfg", ["FOS-INV-13", "FOS-INV-29"], ()),
+    "M6": ("STA.08", "G3", "TLA+", "models/M6_updates.tla", "models/M6_updates.cfg", ["FOS-INV-26"], ()),
+    "M7": ("SEC.04", "G1", "Lean", "models/M7_labels.lean", None, ["FOS-INV-12"], ()),
+    "M8": ("STO.14", "G2", "TLA+", "models/M8_path_leases.tla", "models/M8_path_leases.cfg", ["FOS-INV-18"], ()),
+    "M9": ("STA.06", "G2", "TLA+", "models/M9_subscriptions.tla", "models/M9_subscriptions.cfg", ["FOS-INV-40", "FOS-INV-43"], ("LivenessConverges",)),
+    "M10": ("AGT.18", "G3", "TLA+", "models/M10_missions.tla", "models/M10_missions.cfg", ["FOS-INV-44"], ()),
+    "M11": ("SEC.15", "G4", "TLA+", "models/M11_noninterference.tla", "models/M11_noninterference.cfg", ["FOS-INV-45"], ()),
+    "M12": ("RUN.12", "G4", "TLA+", "models/M12_shared_work.tla", "models/M12_shared_work.cfg", ["FOS-INV-46"], ()),
+    "M13": ("NET.14", "G5", "TLA+", "models/M13_portable_authority.tla", "models/M13_portable_authority.cfg", ["FOS-INV-47"], ("LivenessMajorityRecovery",)),
+    "M14": ("RUN.13", "G3", "TLA+", "models/M14_pool_admission.tla", "models/M14_pool_admission.cfg", ["FOS-INV-51"], ("LivenessPoolProgress",)),
+    "M15": ("AGT.10", "G3", "TLA+", "models/M15_decision_memory.tla", "models/M15_decision_memory.cfg", ["FOS-INV-53", "FOS-INV-54"], ()),
+    "M16": ("NUC.24", "G2", "TLA+", "models/M16_term_custody.tla", "models/M16_term_custody.cfg", ["FOS-INV-55", "FOS-INV-56"], ()),
+    "M17": ("NUC.05", "G1", "TLA+", "models/M17_vm_codevault.tla", "models/M17_vm_codevault.cfg", ["FOS-INV-11", "FOS-INV-27"], ()),
+    "M18": ("SEC.04", "G1", "TLA+", "models/M18_dynamic_labels.tla", "models/M18_dynamic_labels.cfg", ["FOS-INV-12"], ()),
+    "M19": ("NUC.19", "G1", "TLA+", "models/M19_dma_irq.tla", "models/M19_dma_irq.cfg", ["FOS-INV-24"], ()),
+    "M20": ("STO.04", "G1", "TLA+", "models/M20_fs_publish.tla", "models/M20_fs_publish.cfg", ["FOS-INV-50"], ()),
+    "M21": ("AGT.05", "G2", "TLA+", "models/M21_session_undo.tla", "models/M21_session_undo.cfg", ["FOS-INV-13", "FOS-INV-29"], ()),
+    "M22": ("LAB.14", "G1", "TLA+", "models/M22_contract_comp.tla", "models/M22_contract_comp.cfg", ["FOS-INV-57"], ()),
+}
+
+_CFG_KEYWORDS_FULL = frozenset(
+    {
+        "SPECIFICATION", "INIT", "NEXT", "CONSTANTS", "CONSTANT",
+        "INVARIANTS", "INVARIANT", "PROPERTIES", "PROPERTY",
+        "SYMMETRY", "CONSTRAINT", "CONSTRAINTS", "ACTION_CONSTRAINT",
+        "ACTION_CONSTRAINTS", "CHECK_DEADLOCK", "VIEW", "ALIAS", "POSTCONDITION",
+    }
+)
+
+
+def _parse_cfg_tokens(cfg_text: str) -> dict[str, set[str]]:
+    cleaned = _strip_tla_comments(cfg_text)
+    invs: set[str] = set()
+    props: set[str] = set()
+    specs: set[str] = set()
+    section: str | None = None
+    for tok in cleaned.split():
+        if tok in _CFG_KEYWORDS_FULL:
+            section = tok
+            continue
+        if section in ("INVARIANTS", "INVARIANT"):
+            invs.add(tok)
+        elif section in ("PROPERTIES", "PROPERTY"):
+            props.add(tok)
+        elif section in ("SPECIFICATION", "INIT", "NEXT"):
+            specs.add(tok)
+    return {"invariants": invs, "properties": props, "specs": specs}
+
+
+def check_full_manifest(manifest_path: Path = PROOF_MANIFEST_PATH, root: Path = ROOT) -> dict[str, object]:
+    """Verify all 22/22 proof_manifest.toml entries (G0-G5) and their on-disk model/cfg files."""
+    try:
+        data = manifest_path.read_bytes()
+    except OSError:
+        return {
+            "unit": "fos-lab10-manifest-22",
+            "evidence_class": "Static",
+            "status": "did-not-run",
+            "error_code": "ManifestUnavailable",
+            "models_checked": [],
+            "manifest_sha256": None,
+        }
+    try:
+        raw = tomllib.loads(data.decode("utf-8"))
+    except ValueError:
+        raw = {}
+
+    mismatches: list[dict[str, object]] = []
+    if type(raw.get("schema")) is not int or raw["schema"] != 1:
+        mismatches.append({"code": "InvalidSchema", "model_id": "*", "expected": 1, "observed": "invalid"})
+
+    models = raw.get("models")
+    rows = [r for r in models if isinstance(r, dict)] if isinstance(models, list) else []
+    ids = [str(r.get("id", "")) for r in rows]
+    expected_ids = sorted(FULL_MANIFEST_SUBJECTS)
+    if len(rows) != len(expected_ids) or sorted(ids) != expected_ids:
+        mismatches.append(
+            {
+                "code": "ManifestInventory",
+                "model_id": "*",
+                "expected": expected_ids,
+                "observed": sorted(ids),
+            }
+        )
+
+    by_id = {str(r.get("id", "")): r for r in rows if isinstance(r.get("id"), str)}
+    resolved_root = root.resolve()
+    digests: dict[str, dict[str, str | None]] = {}
+
+    for mid, (task, gate, tool, rel_src, rel_cfg, invs, req_props) in FULL_MANIFEST_SUBJECTS.items():
+        row = by_id.get(mid)
+        if row is None:
+            mismatches.append({"code": "MissingSubject", "model_id": mid, "expected": task, "observed": "missing"})
+            continue
+        refs = row.get("invariants")
+        if (
+            row.get("task") != task
+            or row.get("owner") != task
+            or row.get("due_gate") != gate
+            or row.get("receipt_gate") != gate
+            or row.get("tool") != tool
+            or row.get("receipt_status") != "pending"
+            or not isinstance(refs, list)
+            or not all(isinstance(x, str) for x in refs)
+            or sorted(refs) != sorted(invs)
+        ):
+            mismatches.append(
+                {
+                    "code": "ManifestBinding",
+                    "model_id": mid,
+                    "expected": f"{task}/{gate}/{tool}",
+                    "observed": f"{row.get('task')}/{row.get('due_gate')}/{row.get('tool')}",
+                }
+            )
+
+        src_file = (resolved_root / rel_src).resolve()
+        if not src_file.is_relative_to(resolved_root) or not src_file.is_file() or src_file.stat().st_size == 0:
+            mismatches.append({"code": "MissingModelFile", "model_id": mid, "expected": rel_src, "observed": "missing"})
+            continue
+        src_sha = sha256_file(src_file)
+        cfg_sha: str | None = None
+        if rel_cfg is not None:
+            cfg_file = (resolved_root / rel_cfg).resolve()
+            if not cfg_file.is_relative_to(resolved_root) or not cfg_file.is_file() or cfg_file.stat().st_size == 0:
+                mismatches.append({"code": "MissingCfgFile", "model_id": mid, "expected": rel_cfg, "observed": "missing"})
+                continue
+            cfg_sha = sha256_file(cfg_file)
+            tokens = _parse_cfg_tokens(cfg_file.read_text(encoding="utf-8"))
+            if not tokens["specs"] or "TypeOK" not in tokens["invariants"] or len(tokens["invariants"]) < 2:
+                mismatches.append(
+                    {
+                        "code": "InvalidCfgDirectives",
+                        "model_id": mid,
+                        "expected": "SPECIFICATION + TypeOK + semantic invariants",
+                        "observed": sorted(tokens["invariants"]),
+                    }
+                )
+            missing_props = [p for p in req_props if p not in tokens["properties"]]
+            if missing_props:
+                mismatches.append(
+                    {
+                        "code": "MissingTemporalProperty",
+                        "model_id": mid,
+                        "expected": list(req_props),
+                        "observed": sorted(tokens["properties"]),
+                    }
+                )
+        digests[mid] = {"source_sha256": src_sha, "cfg_sha256": cfg_sha}
+
+    return {
+        "unit": "fos-lab10-manifest-22",
+        "evidence_class": "Static",
+        "status": "passed" if not mismatches else "failed",
+        "manifest_sha256": hashlib.sha256(data).hexdigest(),
+        "models_checked": sorted(digests),
+        "model_count": len(digests),
+        "digests": digests,
         "mismatch_count": len(mismatches),
         "first_mismatch": mismatches[0] if mismatches else None,
         "mismatches": mismatches,
@@ -1482,6 +1672,8 @@ def main(argv: list[str] | None = None) -> int:
         default="valid",
     )
 
+    sub.add_parser("manifest-all-check", help="Verify all 22/22 proof_manifest.toml entries and on-disk model/cfg files")
+
     args = parser.parse_args(argv)
     ext = probe_external_tools()
 
@@ -1526,6 +1718,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.mutate == "false-count":
             receipts[1]["checked_states"] = 1
         res = check_manifest(PROOF_MANIFEST_PATH, receipts)
+    elif args.cmd == "manifest-all-check":
+        res = check_full_manifest(PROOF_MANIFEST_PATH, ROOT)
     elif args.cmd == "refine-check":
         hist = canonical_valid_history()
         if args.case == "empty":

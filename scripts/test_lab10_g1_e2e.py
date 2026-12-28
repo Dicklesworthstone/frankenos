@@ -35,6 +35,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import uuid
 from typing import Any, Callable
 
@@ -227,6 +228,8 @@ def reconcile_events(events: list[dict[str, Any]], expected_cases: list[str], ex
     passed = [str(e["case"]) for e in events if e.get("first_divergence") is None and e.get("leaked_canary") is False]
     failed = [str(e["case"]) for e in events if e.get("first_divergence") is not None or e.get("leaked_canary") is not False]
     errors: list[str] = []
+    if not expected_cases or len(set(expected_cases)) != len(expected_cases):
+        errors.append("empty or duplicate expected_cases")
     if duplicates:
         errors.append(f"duplicates: {duplicates}")
     if foreign_runs:
@@ -255,23 +258,32 @@ def run_e2e(*, run_tlc: bool = False) -> int:
     canary = f"CANARY_LAB10_G1_{uuid.uuid4().hex[:10]}"
     events: list[dict[str, Any]] = []
 
+    any_unavailable = False
+    any_failed = False
     for step, (case_id, cli_args, expected_exit) in enumerate(FROZEN_CASES, start=1):
         env = os.environ.copy()
         env["FOS_LAB10_G1_CANARY"] = canary
         t0 = time.monotonic()
-        proc = subprocess.run(
-            [sys.executable, "-IB", str(CHECKER_SCRIPT), *cli_args],
-            cwd=str(ROOT),
-            capture_output=True,
-            env=env,
-            check=False,
-            timeout=30,
-        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-IB", str(CHECKER_SCRIPT), *cli_args],
+                cwd=str(ROOT),
+                capture_output=True,
+                env=env,
+                check=False,
+                timeout=30,
+            )
+            rc_obs: int | None = proc.returncode
+            stdout_b, stderr_b = proc.stdout, proc.stderr
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            rc_obs = None
+            stdout_b = getattr(exc, "stdout", None) or b""
+            stderr_b = getattr(exc, "stderr", None) or b""
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
+        leaked = canary.encode() in stdout_b or canary.encode() in stderr_b
         payload: dict[str, Any] | None = None
         try:
-            parsed = json.loads(proc.stdout.decode("utf-8"))
+            parsed = json.loads(stdout_b.decode("utf-8"))
             if isinstance(parsed, dict):
                 payload = parsed
         except (ValueError, UnicodeDecodeError):
@@ -279,13 +291,21 @@ def run_e2e(*, run_tlc: bool = False) -> int:
 
         divergence: str | None = None
         if leaked:
+            any_failed = True
             divergence = "canary leaked"
-        elif proc.returncode != expected_exit:
-            divergence = f"exit expected {expected_exit}, observed {proc.returncode}"
+        elif rc_obs is None:
+            any_unavailable = True
+            divergence = "checker unavailable or timed out"
+        elif rc_obs != expected_exit:
+            any_failed = True
+            divergence = f"exit expected {expected_exit}, observed {rc_obs}"
         elif payload is None:
+            any_failed = True
             divergence = "missing or invalid JSON object"
         else:
             divergence = validate_case(case_id, payload)
+            if divergence is not None:
+                any_failed = True
 
         events.append({
             "run": run_id,
@@ -295,8 +315,8 @@ def run_e2e(*, run_tlc: bool = False) -> int:
             "fixture": sha256_bytes(f"{case_id}:{' '.join(cli_args)}".encode())[:16],
             "expected": {"exit": expected_exit},
             "observed": {
-                "exit": proc.returncode,
-                "status": payload.get("status") if payload else None,
+                "exit": rc_obs,
+                "status": "did-not-run" if rc_obs is None else (payload.get("status") if payload else None),
                 "violated_invariant": payload.get("violated_invariant") if payload else None,
             },
             "first_divergence": divergence,
@@ -337,10 +357,10 @@ def run_e2e(*, run_tlc: bool = False) -> int:
         }
     tlc_failed = run_tlc and tlc_status == "failed"
     tlc_unrun = run_tlc and tlc_status == "did-not-run"
-    if not reconciliation["ok"] or not lean_ok or tlc_failed:
+    if any_failed or not lean_ok or tlc_failed or (not any_unavailable and not reconciliation["ok"]):
         overall = "failed"
         rc = 1
-    elif tlc_unrun:
+    elif any_unavailable or tlc_unrun:
         overall = "did-not-run"
         rc = 2
     else:
@@ -427,12 +447,26 @@ class Lab10G1UnitTests(unittest.TestCase):
         self.assertEqual(bad7["status"], "failed")
         self.assertEqual(bad7["first_mismatch"]["code"], "MalformedReceipt")
 
+        bad_abs_path = [dict(r) for r in valid]
+        bad_abs_path[0]["input_path"] = str((lab10_g1.MODELS_DIR / "M3_rings.tla").resolve())
+        bad8 = lab10_g1.check_g1_receipts(bad_abs_path)
+        self.assertEqual(bad8["status"], "failed")
+        self.assertEqual(bad8["first_mismatch"]["code"], "WrongModelInputPath")
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(lab10_g1.shutil, "which", return_value=None),
+                mock.patch.dict(os.environ, {"FOS_TLC_JAR": td}),
+            ):
+                self.assertEqual(lab10_g1.probe_external_tools()["external_tlc_detected"], "false")
+
     def test_reconciler_rejects_missing_duplicate_foreign_and_canary_leak(self) -> None:
         base = [
             {"run": "r1", "case": "c1", "first_divergence": None, "leaked_canary": False},
             {"run": "r1", "case": "c2", "first_divergence": None, "leaked_canary": False},
         ]
         self.assertTrue(reconcile_events(base, ["c1", "c2"], "r1")["ok"])
+        self.assertFalse(reconcile_events([], [], "r1")["ok"])
         self.assertFalse(reconcile_events(base[:1], ["c1", "c2"], "r1")["ok"])
         self.assertFalse(reconcile_events(base + [base[0]], ["c1", "c2"], "r1")["ok"])
         self.assertFalse(reconcile_events([dict(base[0], run="foreign"), base[1]], ["c1", "c2"], "r1")["ok"])
