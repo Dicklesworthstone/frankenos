@@ -62,8 +62,8 @@ path = "scripts/check_lab07.py"
 disposition = "scheduled"
 owner = "LAB.07"
 cadence_days = 7
-last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
-last_pass_date = "2026-12-21"
+last_pass_commit = "825450f6f15664c2b343bd82d0e432aec8691dc2"
+last_pass_date = "2026-12-28"
 reason = "LAB.07 G1 readiness library exercised by scheduled scripts/test_lab07_e2e.py."
 
 [[scripts]]
@@ -71,8 +71,8 @@ path = "scripts/check_lab08.py"
 disposition = "scheduled"
 owner = "LAB.08"
 cadence_days = 7
-last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
-last_pass_date = "2026-12-21"
+last_pass_commit = "825450f6f15664c2b343bd82d0e432aec8691dc2"
+last_pass_date = "2026-12-28"
 reason = "LAB.08 G1 readiness library exercised by scheduled scripts/test_lab08_e2e.py."
 
 [[scripts]]
@@ -137,8 +137,8 @@ path = "scripts/check_sta02.py"
 disposition = "scheduled"
 owner = "STA.02"
 cadence_days = 7
-last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
-last_pass_date = "2026-12-21"
+last_pass_commit = "d82d33d77698d8f6d6dc20ae0fd82f490e16368d"
+last_pass_date = "2026-12-28"
 reason = "STA.02 G1 readiness library exercised by scheduled scripts/test_sta02_e2e.py."
 
 [[scripts]]
@@ -647,8 +647,8 @@ path = "scripts/test_lab07_e2e.py"
 disposition = "scheduled"
 owner = "LAB.07"
 cadence_days = 7
-last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
-last_pass_date = "2026-12-21"
+last_pass_commit = "825450f6f15664c2b343bd82d0e432aec8691dc2"
+last_pass_date = "2026-12-28"
 reason = "LAB.07 G1 readiness conformance suite (3.9s); scheduled weekly."
 
 [[scripts]]
@@ -656,8 +656,8 @@ path = "scripts/test_lab08_e2e.py"
 disposition = "scheduled"
 owner = "LAB.08"
 cadence_days = 7
-last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
-last_pass_date = "2026-12-21"
+last_pass_commit = "825450f6f15664c2b343bd82d0e432aec8691dc2"
+last_pass_date = "2026-12-28"
 reason = "LAB.08 G1 readiness fixture suite; scheduled weekly."
 
 [[scripts]]
@@ -693,8 +693,8 @@ path = "scripts/test_lab10_g1_e2e.py"
 disposition = "scheduled"
 owner = "LAB.10"
 cadence_days = 7
-last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
-last_pass_date = "2026-12-21"
+last_pass_commit = "825450f6f15664c2b343bd82d0e432aec8691dc2"
+last_pass_date = "2026-12-28"
 reason = "Bounded G1 model checker + M7 Lean kernel proof (18.6s); scheduled weekly beside TLC lane."
 
 [[scripts]]
@@ -1037,8 +1037,8 @@ path = "scripts/test_sta02_e2e.py"
 disposition = "scheduled"
 owner = "STA.02"
 cadence_days = 7
-last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
-last_pass_date = "2026-12-21"
+last_pass_commit = "d82d33d77698d8f6d6dc20ae0fd82f490e16368d"
+last_pass_date = "2026-12-28"
 reason = "STA.02 G1 readiness suite; scheduled weekly."
 runs = ["--unit --e2e --atlasd {bin:crates/services/atlasd:atlasd}"]
 
