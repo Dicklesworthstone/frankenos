@@ -119,10 +119,33 @@ def verified_lanes(manifest: dict, output: str, code: int) -> dict:
 
     # check.sh reconstructs these inventories from the committed export before
     # emitting any verdict. Aggregate build commands cannot support a claim.
-    subjects = {**manifest["fixtures"], **manifest["mir_fixtures"], **manifest["subjects"]}
-    for package in manifest["isolated"].values():
-        subjects.update(package["fixtures"])
-    due = set(subjects) | set(manifest["commands"]) | {"fos-mir-gate-test"}
+    subjects: dict = {}
+    for bucket_name in ("fixtures", "mir_fixtures", "subjects"):
+        bucket = manifest.get(bucket_name)
+        if not isinstance(bucket, dict):
+            raise StatusError("GateReport", "lanes", "InvalidInventory")
+        for key, value in bucket.items():
+            if not isinstance(value, dict) or key in subjects:
+                raise StatusError("GateReport", "lanes", "InvalidInventory")
+            subjects[key] = value
+    isolated = manifest.get("isolated")
+    if not isinstance(isolated, dict):
+        raise StatusError("GateReport", "lanes", "InvalidInventory")
+    for package in isolated.values():
+        if not isinstance(package, dict) or not isinstance(package.get("fixtures"), dict):
+            raise StatusError("GateReport", "lanes", "InvalidInventory")
+        for key, value in package["fixtures"].items():
+            if not isinstance(value, dict) or key in subjects:
+                raise StatusError("GateReport", "lanes", "InvalidInventory")
+            subjects[key] = value
+    commands = manifest.get("commands")
+    if not isinstance(commands, dict):
+        raise StatusError("GateReport", "lanes", "InvalidInventory")
+    if ((set(subjects) & set(commands))
+            or "fos-mir-gate-test" in subjects
+            or "fos-mir-gate-test" in commands):
+        raise StatusError("GateReport", "lanes", "InvalidInventory")
+    due = set(subjects) | set(commands) | {"fos-mir-gate-test"}
     lanes = {}
     for line in lines[1:-1]:
         verdict, _, name = line.partition("  ")
@@ -131,8 +154,14 @@ def verified_lanes(manifest: dict, output: str, code: int) -> dict:
         if name not in due or name in lanes:
             raise StatusError("GateReport", "lanes", "InvalidInventory")
         subject = subjects.get(name, {})
+        raw_cases = subject.get("cases", [])
+        if (not isinstance(raw_cases, list)
+                or any(not isinstance(c, str) or not c.strip() for c in raw_cases)
+                or len(set(raw_cases)) != len(raw_cases)):
+            reason = "InvalidBootTarget" if name in BOOT_LANES else "InvalidInventory"
+            raise StatusError("GateReport", name, reason)
         lanes[name] = dict(verdict=verdict, embedding=subject.get("embedding"),
-                           commit=commit, tree=tree, cases=len(subject.get("cases", [])))
+                           commit=commit, tree=tree, cases=len(raw_cases))
     counts = Counter(row["verdict"] for row in lanes.values())
     trailer = "  ".join(f"{state}={counts[state]}" for state in VALID_STATUSES)
     expected = 1 if counts["failed"] else 2 if counts["did not run"] else 0
@@ -140,7 +169,7 @@ def verified_lanes(manifest: dict, output: str, code: int) -> dict:
         raise StatusError("GateReport", "verifier", "IncompleteVerdicts")
     boot_case_sets: dict[str, set[str]] = {}
     for name, arch in BOOT_LANES.items():
-        row = subjects.get(name, {})
+        row = manifest["subjects"].get(name, {})
         cases = row.get("cases")
         expected_inc = "FRM.02" if arch == "x86_64" else "FRM.03"
         expected_script = "scripts/test_frm02_e2e.py" if arch == "x86_64" else "scripts/test_frm03_e2e.py"
@@ -208,7 +237,10 @@ def verify_current(path: Path, commit: str | None, root: Path, inputs: Path, *,
             (inputs / name).parent.mkdir(parents=True, exist_ok=True)
             (inputs / name).write_bytes(committed(name))
         # The gate finds the run in the name of the file. A report that somebody kept may have another name.
-        copy = inputs / f"{uuid.UUID(manifest.get('run'))}.json"
+        run_id = manifest.get("run")
+        if not isinstance(run_id, str) or str(uuid.UUID(run_id)) != run_id:
+            raise StatusError("GateReport", "verifier", "VerificationFailed")
+        copy = inputs / f"{run_id}.json"
         copy.write_text(json.dumps(report), encoding="utf-8")
         # The committed wrapper, never one of a dirty checkout. Its export goes away with `inputs`.
         result = subprocess.run(["bash", "-s", "--", "--commit", base, "--verify", str(copy)],
@@ -506,18 +538,19 @@ def check_readme_status(text: str, claims: list[dict], targets: list[dict], summ
             values.append((op, re.sub(r"\s+", "", amount[0])))
         return values
 
-    for line in text.splitlines():
-        amounts = quantities(line)
-        if not amounts:
-            continue
-        if "[TARGET]" in line and line not in status_section:
-            ids = re.findall(r"(?<![\w-])TGT-[\w-]+", line)
-            if (ids and len(ids) == len(set(ids)) and all(op for op, _ in amounts)
-                    and all(t in registered and cited(line, registered[t]["gate"]) for t in ids)
-                    and amounts == [q for t in ids for q in quantities(registered[t]["label"])]):
+    for in_status, block in ((False, before), (True, status_section), (False, after)):
+        for line in block.splitlines():
+            amounts = quantities(line)
+            if not amounts:
                 continue
-        if not any(cited(line, c["id"]) and cited(line, c["ledger_row"]) for c in measurements):
-            raise StatusError("Readme", "Status", "UnledgeredMeasurement")
+            if "[TARGET]" in line and not in_status:
+                ids = re.findall(r"(?<![\w-])TGT-[\w-]+", line)
+                if (ids and len(ids) == len(set(ids)) and all(op for op, _ in amounts)
+                        and all(t in registered and cited(line, registered[t]["gate"]) for t in ids)
+                        and amounts == [q for t in ids for q in quantities(registered[t]["label"])]):
+                    continue
+            if not any(cited(line, c["id"]) and cited(line, c["ledger_row"]) for c in measurements):
+                raise StatusError("Readme", "Status", "UnledgeredMeasurement")
     if status_section.strip() != summary:
         raise StatusError("Readme", "Status", "ReadmeStatusMismatch")
     # Reconcile key scope and convergence callouts outside ## Status (fos-yc53m lines 16, 492, 692).
@@ -547,15 +580,37 @@ def parse_negative_evidence(path: Path) -> list[tuple[str, str, str]]:
 def check_preflight(path: Path, candidate: str) -> None:
     entries = parse_negative_evidence(path)
     norm = candidate.strip().lower()
+    if not norm:
+        raise StatusError("Preflight", "candidate", "EmptyCandidate")
+    norm_canon = re.sub(r"[\s_-]+", "-", norm)
     for dnr_id, predicate, _ in entries:
-        if predicate.lower() == norm or predicate.lower() in norm:
+        pred_low = predicate.lower()
+        pred_canon = re.sub(r"[\s_-]+", "-", pred_low)
+        id_low = dnr_id.lower()
+        if (pred_low in norm
+                or pred_canon in norm_canon
+                or id_low == norm
+                or re.search(r"(?<![\w-])" + re.escape(id_low) + r"(?![\w-])", norm)):
             raise StatusError("Preflight", dnr_id, "DoNotRetryMatched")
 
 
 def generate_release_notes(old_dir: Path, new_dir: Path) -> str:
     def id_set(root: Path, filename: str, table_key: str, id_field: str = "id") -> set[str]:
         data = load_toml(root / "registries" / filename, filename)
-        return {str(r[id_field]) for r in data.get(table_key, []) if id_field in r}
+        rows = data.get(table_key, [])
+        if not isinstance(rows, list):
+            raise StatusError(filename, table_key, "InvalidInventory")
+        seen: set[str] = set()
+        for idx, row in enumerate(rows, 1):
+            if not isinstance(row, dict):
+                raise StatusError(filename, f"{table_key}[{idx}]", "InvalidRow")
+            raw_id = row.get(id_field)
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                raise StatusError(filename, f"{table_key}[{idx}]", "MissingId")
+            if raw_id in seen:
+                raise StatusError(filename, raw_id, "DuplicateId")
+            seen.add(raw_id)
+        return seen
 
     sections = [
         ("Claims", "claims.toml", "claims", "id"),
@@ -652,9 +707,20 @@ def main() -> int:
 
 
 def write(path: Path, text: str) -> None:
-    part = path.parent / f".{path.name}.{os.getpid()}.tmp"
-    part.write_text(text, encoding="utf-8")
-    os.replace(part, path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 if __name__ == "__main__":

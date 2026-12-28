@@ -152,6 +152,22 @@ class Rel02UnitControls(unittest.TestCase):
             bad["subjects"][ARM][field] = value
             with self.subTest(field=field), self.assertRaisesRegex(rs.StatusError, "InvalidBootTarget"):
                 rs.verified_lanes(bad, output, 2)
+        # Non-list / blank / duplicate `cases` on any subject, duplicate inventory keys,
+        # and boot lanes smuggled into `fixtures` instead of `subjects` must fail closed.
+        for bad_cases in ("fake-string", ["", "ok"], ["dup", "dup"]):
+            bad, out = self.paired_output()
+            bad["fixtures"]["extra"] = dict(embedding="Simulated", cases=bad_cases)
+            out_extra = out.replace("did not run  fos-mir-gate-test\n",
+                                    "passed  extra\ndid not run  fos-mir-gate-test\n", 1)
+            out_extra = out_extra.replace("passed=2", "passed=3", 1)
+            with self.subTest(bad_cases=bad_cases):
+                self.refuses("extra", "InvalidInventory", rs.verified_lanes, bad, out_extra, 2)
+        dup_key, out = self.paired_output()
+        dup_key["fixtures"][X86] = dict(embedding="Native", cases=["z1"])
+        self.refuses("lanes", "InvalidInventory", rs.verified_lanes, dup_key, out, 2)
+        smuggled, out = self.paired_output()
+        smuggled["fixtures"][ARM] = smuggled["subjects"].pop(ARM)
+        self.refuses(ARM, "InvalidBootTarget", rs.verified_lanes, smuggled, out, 2)
 
     def test_swapped_boot_targets_and_overlapping_cases_rejected(self):
         manifest, output = self.paired_output()
@@ -300,7 +316,12 @@ class Rel02UnitControls(unittest.TestCase):
 
     def test_preflight_blocks_do_not_retry_and_admits_clean(self):
         ne = ROOT / "docs/NEGATIVE_EVIDENCE.md"
-        self.refuses("DNR-001", "DoNotRetryMatched", rs.check_preflight, ne, "global-kernel-lock")
+        for blocked in ("global-kernel-lock", "global_kernel_lock", "global kernel lock", "DNR-001"):
+            with self.subTest(blocked=blocked):
+                self.refuses("DNR-001", "DoNotRetryMatched", rs.check_preflight, ne, blocked)
+        for blank in ("", "   "):
+            with self.subTest(blank=blank):
+                self.refuses("candidate", "EmptyCandidate", rs.check_preflight, ne, blank)
         rs.check_preflight(ne, "per-core-runqueue-batching")
 
     def test_only_the_status_section_of_the_readme_is_generated(self):
@@ -350,6 +371,15 @@ class Rel02UnitControls(unittest.TestCase):
                 with self.subTest(root=root.name):
                     self.refuses("root", "ForeignRoot", rs.verify_current, path, COMMIT, root, Path(td),
                                  controlled_fixture=fixture)
+            # Duplicate or missing IDs in release-notes registry diffs must fail closed.
+            old_dir, new_dir = Path(td) / "rn_old", Path(td) / "rn_new"
+            for side in (old_dir, new_dir):
+                (side / "registries").mkdir(parents=True)
+                for name in ("claims.toml", "invariants.toml", "proof_manifest.toml", "unsafe_ledger.toml"):
+                    shutil.copy2(ROOT / "registries" / name, side / "registries" / name)
+            with (new_dir / "registries/claims.toml").open("a", encoding="utf-8") as fh:
+                fh.write('\n[[claims]]\nid = "CLM-01"\n')
+            self.refuses("CLM-01", "DuplicateId", rs.generate_release_notes, old_dir, new_dir)
 
 
 def _signed_rch_log(command: list[str], body: str, manifest_files: dict, worker: str = "trj") -> str:
