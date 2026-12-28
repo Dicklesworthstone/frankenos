@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 import uuid
 
 
@@ -33,8 +34,12 @@ TESTS = {
 
 def darwin_binary(log, target):
     """Select only Cargo's newly built test inside this attempt's private target."""
-    artifacts = [gate.decode(line) for line in log.splitlines()
-                 if line.startswith('{"reason":"compiler-artifact"')]
+    artifacts = []
+    for line in log.splitlines():
+        if line.startswith("{") and '"compiler-artifact"' in line:
+            parsed = gate.decode(line)
+            if isinstance(parsed, dict) and parsed.get("reason") == "compiler-artifact":
+                artifacts.append(parsed)
     binaries = [a for a in artifacts if a.get("executable")]
     gate.require(len(binaries) == 1, "missing or ambiguous executable")
     artifact = binaries[0]
@@ -149,7 +154,54 @@ def evaluate(host, rc, log, fixture):
     return verdict, events
 
 
+def _scratch_parent():
+    return os.getenv("BIG_SCRATCH") or None
+
+
+class Hst01UnitTests(unittest.TestCase):
+    def test_darwin_binary_handles_reordered_json_keys_and_scratch_empty_env(self):
+        # Empty BIG_SCRATCH must fall back to None (system tempdir), never CWD.
+        saved = os.environ.get("BIG_SCRATCH")
+        try:
+            os.environ["BIG_SCRATCH"] = ""
+            self.assertIsNone(_scratch_parent())
+        finally:
+            if saved is None:
+                os.environ.pop("BIG_SCRATCH", None)
+            else:
+                os.environ["BIG_SCRATCH"] = saved
+
+        # Reordered JSON keys with "reason":"compiler-artifact" not first must still be recognized
+        # and fail closed on wrong Mach-O magic instead of silently failing as "missing executable".
+        with tempfile.TemporaryDirectory(prefix="fos-hst01-u-", dir=_scratch_parent()) as td:
+            root = Path(td).resolve()
+            target = root / "target"
+            exe = target / DARWIN / "debug" / "deps" / ("services-" + ("a" * 16))
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"NOT_MACHO" * 16)
+            reordered = json.dumps({
+                "executable": str(exe),
+                "fresh": False,
+                "profile": {"test": True},
+                "reason": "compiler-artifact",
+                "target": {
+                    "kind": ["test"],
+                    "name": "services",
+                    "src_path": "/repo/crates/lab/fos-seam-hosted/tests/services.rs",
+                },
+            })
+            with self.assertRaisesRegex(ValueError, "wrong Mach-O architecture"):
+                darwin_binary(reordered, target)
+            # Duplicate JSON key inside compiler-artifact line fails closed.
+            with self.assertRaises(ValueError):
+                darwin_binary('{"reason":"compiler-artifact","reason":"compiler-artifact"}', target)
+
+
 def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "--unit":
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Hst01UnitTests)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
     parser = argparse.ArgumentParser()
     parser.add_argument("base")
     parser.add_argument("tree")
@@ -160,7 +212,7 @@ def main():
     gate.require(set(TESTS.values()) <= set(fixture["cases"]), "unmapped host test")
     run = str(uuid.uuid4())
     replay = "bash scripts/check.sh " + ("--staged " if args.mode == "staged" else "") + "--hosted"
-    root = Path(tempfile.mkdtemp(prefix="fos-hst01-", dir=os.getenv("BIG_SCRATCH"))).resolve()
+    root = Path(tempfile.mkdtemp(prefix="fos-hst01-", dir=_scratch_parent())).resolve()
     results, builds = [], set()
     print(f"events={root / 'events.jsonl'}", flush=True)
     with (root / "events.jsonl").open("x", encoding="utf-8") as stream:
@@ -181,7 +233,7 @@ def main():
                 counts = Counter(event["result"] for event in events)
                 first = next((f"{e['case']}/{e['step']}" for e in events
                               if e["result"] == gate.FAIL), None)
-                if first is None and any(e["observed"] for e in events):
+                if first is None and any(e["observed"] is not None for e in events):
                     first = next((f"{e['case']}/{e['step']}" for e in events
                                   if e["observed"] is None), None)
                 if verdict != gate.PASS and first is None:
@@ -197,9 +249,9 @@ def main():
                                passed=counts[gate.PASS], failed=counts[gate.FAIL],
                                unrun=counts[gate.MISSING])
                 for event in events:
-                    print(json.dumps(dict(**common, **event)), file=stream)
-                print(json.dumps(summary), file=stream, flush=True)
-                print(json.dumps(summary), flush=True)
+                    print(json.dumps(dict(**common, **event), allow_nan=False), file=stream)
+                print(json.dumps(summary, allow_nan=False), file=stream, flush=True)
+                print(json.dumps(summary, allow_nan=False), flush=True)
     return gate.verdict(results)
 
 

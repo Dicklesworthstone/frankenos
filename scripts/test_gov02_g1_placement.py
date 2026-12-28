@@ -74,10 +74,60 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _loads_strict_dict(raw: str) -> dict:
+    def _unique_pairs(pairs: list[tuple[str, object]]) -> dict:
+        out: dict = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"expected JSON object, got {type(data).__name__}")
+    return data
+
+
+def _exact_int(value: object) -> int | None:
+    return value if type(value) is int else None
+
+
+def _select_scratch_base() -> Path:
+    candidates: list[Path] = []
+    raw_env = os.environ.get("BIG_SCRATCH")
+    if raw_env:
+        candidates.append(Path(raw_env))
+    candidates.append(Path(tempfile.gettempdir()))
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved != ROOT and ROOT not in resolved.parents:
+            try:
+                resolved.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                continue
+            if resolved.is_dir():
+                return resolved
+    return Path("/tmp")
+
+
 def git_head(root: Path) -> str:
-    res = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, timeout=15
-    )
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, timeout=15, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unbound"
     return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else "unbound"
 
 
@@ -110,9 +160,21 @@ def run_checker(
     ]
     if extra_args:
         cmd.extend(extra_args)
-    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60)
+    try:
+        proc = subprocess.run(  # ubs:ignore — argv list (shell=False) invoking verified registry-check binary on validated scratch dir
+            cmd, cwd=root, capture_output=True, text=True, timeout=60, check=False
+        )
+    except subprocess.TimeoutExpired as exc:
+        return 2, f"status=unavailable reason=CheckerTimeout timeout={exc.timeout}", None
+    except OSError as exc:
+        return 2, f"status=unavailable reason=CheckerExecError detail={exc}", None
     diag = (proc.stdout + proc.stderr).strip()
-    report = json.loads(json_out.read_text(encoding="utf-8")) if json_out.is_file() else None
+    report: dict | None = None
+    if json_out.is_file():
+        try:
+            report = _loads_strict_dict(json_out.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            return 2, f"status=unavailable reason=MalformedPlacementJson detail={exc}", None
     return proc.returncode, diag, report
 
 
@@ -120,8 +182,11 @@ def load_presplit_fixture() -> tuple[dict, dict[str, str], list[tuple[str, str, 
     """Load and cryptographically verify the immutable 988a1f0 pre-split control."""
     if not PRESPLIT_FIXTURE.is_file():
         raise FileNotFoundError(f"missing pinned pre-split fixture: {PRESPLIT_FIXTURE}")
-    meta = json.loads(PRESPLIT_FIXTURE.read_text(encoding="utf-8"))
-    if meta.get("schema") != 1:
+    try:
+        meta = _loads_strict_dict(PRESPLIT_FIXTURE.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"malformed pre-split fixture JSON: {exc}") from exc
+    if _exact_int(meta.get("schema")) != 1:
         raise ValueError(f"unsupported pre-split fixture schema: {meta.get('schema')}")
 
     bundle_lzma = base64.b64decode(meta["source_bundle_lzma_b64"].encode("ascii"))
@@ -131,7 +196,10 @@ def load_presplit_fixture() -> tuple[dict, dict[str, str], list[tuple[str, str, 
         raise ValueError(
             f"pre-split bundle SHA-256 mismatch: {actual_bundle_sha} != {meta['source_bundle_sha256']}"
         )
-    files_map: dict[str, str] = json.loads(bundle_bytes.decode("utf-8"))
+    try:
+        files_map: dict[str, str] = _loads_strict_dict(bundle_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"malformed pre-split source bundle JSON: {exc}") from exc
     for rel, expected_sha in meta["verbatim_finding_files"].items():
         if rel not in files_map:
             raise ValueError(f"missing verbatim finding file in fixture: {rel}")
@@ -167,15 +235,23 @@ def materialize_tree(dest: Path, files_map: dict[str, str]) -> str:
 def old_legacy_judge(gate_rc: int, inv_rc: int, inv_env: dict) -> dict:
     """Legacy brittle judge (pre-fos-gmu0o.1): required live workspace to retain >=15/6/1 defects."""
     first_edge = inv_env.get("first_prohibited_edge") or {}
+    svc = _exact_int(inv_env.get("misplaced_service_modules"))
+    gft = _exact_int(inv_env.get("misplaced_graft_modules"))
+    lab = _exact_int(inv_env.get("misplaced_lab_modules"))
     accepted = (
-        gate_rc == 1
+        type(gate_rc) is int
+        and gate_rc == 1
+        and type(inv_rc) is int
         and inv_rc == 0
         and inv_env.get("status") == "inventory"
         and inv_env.get("checker_verdict") == "failed"
         and first_edge.get("package") in ("fos-boot", "fos-nucleus-region")
-        and inv_env.get("misplaced_service_modules", 0) >= 15
-        and inv_env.get("misplaced_graft_modules", 0) >= 6
-        and inv_env.get("misplaced_lab_modules", 0) >= 1
+        and svc is not None
+        and svc >= 15
+        and gft is not None
+        and gft >= 6
+        and lab is not None
+        and lab >= 1
     )
     return {
         "verdict": "accepted" if accepted else "rejected",
@@ -228,7 +304,7 @@ def new_candidate_boundary_judge(
         and gate_env.get("status") == "passed"
         and inv_env.get("status") == "inventory"
         and inv_env.get("checker_verdict") == "passed"
-        and gate_env.get("violations_count") == 0
+        and _exact_int(gate_env.get("violations_count")) == 0
     ):
         verdict = "accepted"
         reason = "zero_forbidden_reachability_all_profiles_complete"
@@ -444,36 +520,44 @@ def try_rustc_unpretty_expanded(src_path: Path, out_path: Path, work_dir: Path) 
     stub_src = work_dir / "stub_fos_nucleus_object.rs"
     stub_rlib = work_dir / "libfos_nucleus_object.rlib"
     stub_src.write_text("#![no_std]\npub struct ObjectManager;\n", encoding="utf-8")
-    stub_proc = subprocess.run(
-        [
-            rustc,
-            "--edition=2024",
-            "--crate-type=rlib",
-            "--crate-name=fos_nucleus_object",
-            str(stub_src),
-            "-o",
-            str(stub_rlib),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    try:
+        stub_proc = subprocess.run(
+            [
+                rustc,
+                "--edition=2024",
+                "--crate-type=rlib",
+                "--crate-name=fos_nucleus_object",
+                str(stub_src),
+                "-o",
+                str(stub_rlib),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"stub rlib build unavailable: {exc}"
     if stub_proc.returncode != 0:
         return False, f"stub rlib build failed: {stub_proc.stderr.strip()}"
-    proc = subprocess.run(
-        [
-            rustc,
-            "--edition=2024",
-            "-Zunpretty=expanded",
-            "--crate-type=lib",
-            "--extern",
-            f"fos_nucleus_object={stub_rlib}",
-            str(src_path),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            [
+                rustc,
+                "--edition=2024",
+                "-Zunpretty=expanded",
+                "--crate-type=lib",
+                "--extern",
+                f"fos_nucleus_object={stub_rlib}",
+                str(src_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"rustc -Zunpretty=expanded unavailable: {exc}"
     if proc.returncode != 0 or not proc.stdout.strip():
         return False, (proc.stderr.strip() or f"exit={proc.returncode}")
     out_path.write_text(proc.stdout, encoding="utf-8")
@@ -551,7 +635,12 @@ def evaluate_paired_name_controls(binary: Path, case_dir: Path) -> tuple[bool, d
         frc, fdiag, frep = run_checker(binary, fdir, rows)
         p_findings = (prep or {}).get("findings", [])
         f_findings = (frep or {}).get("findings", [])
-        perm_ok = prc == 0 and prep is not None and prep.get("violations_count") == 0 and not p_findings
+        perm_ok = (
+            prc == 0
+            and prep is not None
+            and _exact_int(prep.get("violations_count")) == 0
+            and not p_findings
+        )
         proh_ok = frc == 1 and frep is not None and bool(f_findings) and bool(check_proh(f_findings))
         ok = perm_ok and proh_ok
         all_ok = all_ok and ok
@@ -774,7 +863,7 @@ def evaluate_paired_name_controls(binary: Path, case_dir: Path) -> tuple[bool, d
             p6_raw_refused
             and rc_ep == 0
             and rep_ep is not None
-            and rep_ep.get("violations_count") == 0
+            and _exact_int(rep_ep.get("violations_count")) == 0
             and rc_ef == 1
             and len([f for f in ef_findings if f["reason"] == "GraftPrivateKernelImport"]) >= 2
         )
@@ -784,6 +873,7 @@ def evaluate_paired_name_controls(binary: Path, case_dir: Path) -> tuple[bool, d
     all_ok = all_ok and p6_ok
     pairs_out["pair6_include_and_macro_expansion"] = {
         "matched": p6_ok,
+        "unavailable": (not (ok_exp_p and ok_exp_f)) and p6_raw_refused,
         "raw_include_refused": p6_raw_refused,
         "raw_diag": p6_raw_diag,
         "rustc_expanded_ran": ok_exp_p and ok_exp_f,
@@ -932,8 +1022,8 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
             observed_rc == 0
             and rep is not None
             and rep["status"] == "passed"
-            and rep["violations_count"] == 0
-            and rep["authorized_mechanism_modules"] == 5
+            and _exact_int(rep.get("violations_count")) == 0
+            and _exact_int(rep.get("authorized_mechanism_modules")) == 5
         )
         detail = diag
 
@@ -953,7 +1043,11 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
             ("fos-lab", "lib", "fos_lab", "Simulated", "host", "0", "fos_nucleus_region,wardend,fos_reference", "crate::model_adapter", "crates/lab/fos-lab/src/model_adapter.rs"),
         ]
         observed_rc, diag, rep = run_checker(binary, case_dir, rows)
-        matched = observed_rc == 0 and rep is not None and rep["violations_count"] == 0
+        matched = (
+            observed_rc == 0
+            and rep is not None
+            and _exact_int(rep.get("violations_count")) == 0
+        )
         detail = diag
 
     elif case_id == "positive-permitted-kernel-endpoint-and-reviewed-init-programs":
@@ -1053,7 +1147,14 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
         )
 
         observed_rc = 0 if (rc_ep == 0 and init_canonical_ok and sneaky_caught and rc_bad == 2) else 1
-        matched = rc_ep == 0 and rep_ep is not None and rep_ep["violations_count"] == 0 and init_canonical_ok and sneaky_caught and rc_bad == 2
+        matched = (
+            rc_ep == 0
+            and rep_ep is not None
+            and _exact_int(rep_ep.get("violations_count")) == 0
+            and init_canonical_ok
+            and sneaky_caught
+            and rc_bad == 2
+        )
         extra["init_program_owners"] = sorted({f["owner"] for f in init_findings})
         extra["contradictory_manifest_rc"] = rc_bad
         detail = f"ep=[{diag_ep}] init=[{diag_init}] sneaky=[{diag_sn}] bad_manifest=[{diag_bad}]"
@@ -1293,13 +1394,15 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
         else:
             rc_exp, diag_exp = 2, f"rustc unavailable: {rustc_note}"
         observed_rc = 1 if (rc_raw == 1 and rc_exp == 1) else rc_exp
+        raw_ok = rc_raw == 1 and "reason=MacroBypassImport" in diag_raw
         matched = (
             rustc_ok
-            and rc_raw == 1
-            and "reason=MacroBypassImport" in diag_raw
+            and raw_ok
             and rc_exp == 1
             and "reason=GraftPrivateKernelImport" in diag_exp
         )
+        if not rustc_ok and raw_ok:
+            extra["case_status"] = "did-not-run"
         detail = f"raw=[{diag_raw}] expanded({rustc_note})=[{diag_exp}]"
 
     elif case_id == "negative-pinned-presplit-988a1f0-control":
@@ -1316,13 +1419,18 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
             case_dir, missing_bin, [], [], "all", None, inventory_only=False
         )
         bad_tsv = write_fixture(case_dir, "bad.tsv", "only_two\tcolumns\n")
-        proc_bad = subprocess.run(
-            [str(binary), "--root", str(case_dir), "--placement-targets-tsv", str(bad_tsv)],
-            cwd=case_dir,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        try:
+            proc_bad = subprocess.run(
+                [str(binary), "--root", str(case_dir), "--placement-targets-tsv", str(bad_tsv)],
+                cwd=case_dir,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            bad_tsv_rc = proc_bad.returncode
+        except (subprocess.TimeoutExpired, OSError):
+            bad_tsv_rc = -1
         # Malformed/missing subject source file referenced by TSV -> rc=2 unavailable, NOT rc=1 placement fail!
         missing_src_rows = [
             ("fos-nucleus-region", "lib", "fos_nucleus_region", "Native", "x86_64-unknown-uefi", "0", "-", "crate", "crates/nucleus/fos-nucleus-region/src/nonexistent.rs"),
@@ -1331,16 +1439,16 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
         ok_controls = (
             rc_missing == 2
             and env_missing.get("status") == "unavailable"
-            and proc_bad.returncode == 2
+            and bad_tsv_rc == 2
             and rc_nosrc == 2
             and "status=unavailable" in diag_nosrc
         )
         observed_rc = 1 if ok_controls else 0
         matched = ok_controls
         extra["missing_bin_rc"] = rc_missing
-        extra["malformed_tsv_rc"] = proc_bad.returncode
+        extra["malformed_tsv_rc"] = bad_tsv_rc
         extra["missing_source_rc"] = rc_nosrc
-        detail = f"missing_bin={rc_missing} bad_tsv={proc_bad.returncode} missing_src={rc_nosrc}({diag_nosrc})"
+        detail = f"missing_bin={rc_missing} bad_tsv={bad_tsv_rc} missing_src={rc_nosrc}({diag_nosrc})"
 
     elif case_id == "negative-missing-profile-and-empty-graph-withhold-credit":
         write_fixture(case_dir, "crates/nucleus/fos-nucleus-region/src/lib.rs", "pub mod channel;\n")
@@ -1563,19 +1671,21 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
                 first = new_res.get("first_prohibited_edge") or {}
                 step_ok = (
                     step_ok
-                    and new_res["misplaced_service_modules"] == 1
-                    and new_res["misplaced_graft_modules"] == 0
-                    and new_res["misplaced_lab_modules"] == 0
+                    and _exact_int(new_res.get("misplaced_service_modules")) == 1
+                    and _exact_int(new_res.get("misplaced_graft_modules")) == 0
+                    and _exact_int(new_res.get("misplaced_lab_modules")) == 0
                     and first.get("edge") == "fos-nucleus-region::warden"
                 )
             if name == "clean_last_move_with_unrelated_violation":
                 first = new_res.get("first_prohibited_edge") or {}
+                vc = _exact_int(new_res.get("violations_count"))
                 step_ok = (
                     step_ok
-                    and new_res["misplaced_service_modules"] == 0
-                    and new_res["misplaced_graft_modules"] == 0
-                    and new_res["misplaced_lab_modules"] == 0
-                    and new_res["violations_count"] >= 1
+                    and _exact_int(new_res.get("misplaced_service_modules")) == 0
+                    and _exact_int(new_res.get("misplaced_graft_modules")) == 0
+                    and _exact_int(new_res.get("misplaced_lab_modules")) == 0
+                    and vc is not None
+                    and vc >= 1
                     and first.get("package") == "hosted-plane"
                 )
             all_ok = all_ok and step_ok
@@ -1616,8 +1726,18 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
 
     elif case_id == "paired-name-resolution-and-reexport-controls":
         ok_pairs, pair_details = evaluate_paired_name_controls(binary, case_dir)
-        observed_rc = 0 if ok_pairs else 1
+        only_unavail = (
+            not ok_pairs
+            and all(
+                v.get("matched") or v.get("unavailable")
+                for v in pair_details.values()
+            )
+            and any(v.get("unavailable") for v in pair_details.values())
+        )
+        observed_rc = 0 if ok_pairs else (2 if only_unavail else 1)
         matched = ok_pairs
+        if only_unavail:
+            extra["case_status"] = "did-not-run"
         extra["pairs"] = {
             k: {fk: fv for fk, fv in v.items() if fk not in ("permitted_findings", "prohibited_findings")}
             for k, v in pair_details.items()
@@ -1657,71 +1777,106 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
         detail = f"symlink=[{diag_sym}] dir_symlink=[{diag_dir_sym}] missing_manifest=[{diag_man}]"
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
+    case_status = extra.pop("case_status", "passed" if matched else "failed")
     return {
         "case": case_id,
         "expected": expected_rc,
         "observed": observed_rc,
         "matched": matched,
+        "status": case_status,
         "elapsed_ms": elapsed_ms,
         "diagnostic": detail,
         **extra,
     }
 
 
+def _classify_live_verdict(gate_rc: int, inv_rc: int, inv_data: dict) -> str:
+    # A checker that was killed or left no count has not looked either.
+    if not {gate_rc, inv_rc} <= {0, 1} or _exact_int(inv_data.get("violations_count")) is None:
+        return "unavailable"
+    if (
+        gate_rc == 0
+        and inv_rc == 0
+        and inv_data.get("status") == "inventory"
+        and inv_data.get("checker_verdict") == "passed"
+        and _exact_int(inv_data.get("violations_count")) == 0
+    ):
+        return "passed"
+    return "failed"
+
+
+def _compute_exit_code(
+    failed: list[str], unrun: list[str], live_gate_failed: bool, live_unrun: bool
+) -> int:
+    if failed or live_gate_failed:
+        return 1
+    if unrun or live_unrun:
+        return 2
+    return 0
+
+
 def observe_live_candidate(binary: Path, candidate_root: Path, profile: str, scratch: Path) -> dict:
     """Run independent gate + inventory observation on the live candidate without minimum-defect floors."""
     inv_json = scratch / "live_candidate_inventory.json"
-    gate_proc = subprocess.run(
-        [
-            sys.executable,
-            "-IB",
-            str(INVENTORY_SCRIPT),
-            "--root",
-            str(candidate_root),
-            "--bin",
-            str(binary),
-            "--profile",
-            profile,
-        ],
-        cwd=candidate_root,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    inv_proc = subprocess.run(
-        [
-            sys.executable,
-            "-IB",
-            str(INVENTORY_SCRIPT),
-            "--root",
-            str(candidate_root),
-            "--bin",
-            str(binary),
-            "--profile",
-            profile,
-            "--inventory-only",
-            "--json",
-            str(inv_json),
-        ],
-        cwd=candidate_root,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    inv_data = json.loads(inv_json.read_text(encoding="utf-8")) if inv_json.is_file() else {}
-    # A checker that was killed or left no count has not looked either.
-    if not {gate_proc.returncode, inv_proc.returncode} <= {0, 1} or type(inv_data.get("violations_count")) is not int:
-        verdict = "unavailable"
-    elif (
-        gate_proc.returncode == 0
-        and inv_proc.returncode == 0
-        and inv_data.get("status") == "inventory"
-        and inv_data.get("checker_verdict") == "passed"
-        and inv_data.get("violations_count") == 0
-    ):
-        verdict = "passed"
-    else:
-        verdict = "failed"
+    try:
+        gate_proc = subprocess.run(
+            [
+                sys.executable,
+                "-IB",
+                str(INVENTORY_SCRIPT),
+                "--root",
+                str(candidate_root),
+                "--bin",
+                str(binary),
+                "--profile",
+                profile,
+            ],
+            cwd=candidate_root,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        inv_proc = subprocess.run(
+            [
+                sys.executable,
+                "-IB",
+                str(INVENTORY_SCRIPT),
+                "--root",
+                str(candidate_root),
+                "--bin",
+                str(binary),
+                "--profile",
+                profile,
+                "--inventory-only",
+                "--json",
+                str(inv_json),
+            ],
+            cwd=candidate_root,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {
+            "verdict": "unavailable",
+            "profile": profile,
+            "error": f"live observation failed: {exc}",
+        }
+    inv_data: dict = {}
+    if inv_json.is_file():
+        try:
+            inv_data = _loads_strict_dict(inv_json.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            return {
+                "verdict": "unavailable",
+                "profile": profile,
+                "gate_rc": gate_proc.returncode,
+                "inventory_rc": inv_proc.returncode,
+                "error": f"malformed inventory json: {exc}",
+            }
+    verdict = _classify_live_verdict(gate_proc.returncode, inv_proc.returncode, inv_data)
     return {
         "verdict": verdict,
         "profile": profile,
@@ -1744,9 +1899,95 @@ def observe_live_candidate(binary: Path, candidate_root: Path, profile: str, scr
     }
 
 
+def _inventory_findings_or_error(rc: int, env: dict, label: str) -> tuple[list[dict] | None, str | None, int]:
+    if rc != 0 or env.get("status") != "inventory" or not isinstance(env.get("findings"), list):
+        err_rc = 2 if rc == 2 or env.get("status") == "unavailable" else 1
+        return None, f"{label}: rc={rc} status={env.get('status')!r}", err_rc
+    return env["findings"], None, 0
+
+
+def _run_unit_tests() -> int:
+    import unittest
+
+    class Gov02G1PlacementUnitTests(unittest.TestCase):
+        def test_old_legacy_judge_rejects_bool_as_int_coercion(self) -> None:
+            valid = {
+                "status": "inventory",
+                "checker_verdict": "failed",
+                "first_prohibited_edge": {"package": "fos-boot"},
+                "misplaced_service_modules": 15,
+                "misplaced_graft_modules": 6,
+                "misplaced_lab_modules": 1,
+            }
+            self.assertEqual(old_legacy_judge(1, 0, valid)["verdict"], "accepted")
+            # True >= 1 in Python, but bool must NEVER count as misplaced_lab_modules == 1.
+            self.assertEqual(
+                old_legacy_judge(1, 0, {**valid, "misplaced_lab_modules": True})["verdict"],
+                "rejected",
+            )
+            self.assertEqual(old_legacy_judge(True, 0, valid)["verdict"], "rejected")
+
+        def test_live_verdict_and_three_state_exit_codes(self) -> None:
+            self.assertEqual(
+                _classify_live_verdict(
+                    0, 0, {"status": "inventory", "checker_verdict": "passed", "violations_count": 0}
+                ),
+                "passed",
+            )
+            # bool False == 0 must NOT pass as violations_count == 0.
+            self.assertEqual(
+                _classify_live_verdict(
+                    0, 0, {"status": "inventory", "checker_verdict": "passed", "violations_count": False}
+                ),
+                "unavailable",
+            )
+            self.assertEqual(_compute_exit_code([], [], False, False), 0)
+            self.assertEqual(_compute_exit_code([], ["macro-case"], False, False), 2)
+            self.assertEqual(_compute_exit_code(["real-fail"], ["macro-case"], False, False), 1)
+            self.assertEqual(_compute_exit_code([], [], False, True), 2)
+            self.assertEqual(_compute_exit_code([], [], True, False), 1)
+
+        def test_strict_json_and_scratch_base_reject_bad_inputs(self) -> None:
+            self.assertEqual(_loads_strict_dict('{"v": 0}')["v"], 0)
+            for bad in ('{"v": 0, "v": 1}', '{"v": NaN}', "[]", "null"):
+                with self.assertRaises(ValueError):
+                    _loads_strict_dict(bad)
+            old = os.environ.get("BIG_SCRATCH")
+            try:
+                os.environ["BIG_SCRATCH"] = ""
+                chosen_empty = _select_scratch_base()
+                self.assertNotEqual(chosen_empty, ROOT)
+                self.assertNotIn(ROOT, chosen_empty.parents)
+                os.environ["BIG_SCRATCH"] = str(ROOT)
+                chosen_root = _select_scratch_base()
+                self.assertNotEqual(chosen_root, ROOT)
+                self.assertNotIn(ROOT, chosen_root.parents)
+            finally:
+                if old is None:
+                    os.environ.pop("BIG_SCRATCH", None)
+                else:
+                    os.environ["BIG_SCRATCH"] = old
+
+        def test_inventory_findings_guard_rejects_unavailable_or_failed_comparison(self) -> None:
+            findings, err, rc = _inventory_findings_or_error(2, {"status": "unavailable"}, "old_pin")
+            self.assertIsNone(findings)
+            self.assertIsNotNone(err)
+            self.assertEqual(rc, 2)
+            findings_ok, err_ok, rc_ok = _inventory_findings_or_error(
+                0, {"status": "inventory", "findings": []}, "new_pin"
+            )
+            self.assertEqual(findings_ok, [])
+            self.assertIsNone(err_ok)
+            self.assertEqual(rc_ok, 0)
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(Gov02G1PlacementUnitTests)
+    res = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if res.wasSuccessful() else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="GOV.02 G1 placement E2E suite")
-    parser.add_argument("--bin", dest="binary", type=Path, required=True)
+    parser.add_argument("--bin", dest="binary", type=Path, default=None)
     parser.add_argument(
         "--compare-old-bin",
         dest="old_binary",
@@ -1766,7 +2007,21 @@ def main() -> int:
         action="store_true",
         help="Skip invoking cargo metadata on --candidate-root (for pure isolated fixture replay)",
     )
+    parser.add_argument(
+        "--keep-artifacts",
+        action="store_true",
+        help="Retain materialized scratch fixture subdirectories after run",
+    )
+    parser.add_argument(
+        "--unit",
+        action="store_true",
+        help="Run offline unit tests for placement judge and verdict helpers",
+    )
     args = parser.parse_args()
+    if args.unit:
+        return _run_unit_tests()
+    if args.binary is None:
+        parser.error("--bin is required unless --unit is specified")
 
     binary = args.binary.resolve()
     if not binary.is_file():
@@ -1776,143 +2031,184 @@ def main() -> int:
         )
         return 2
 
-    run_id = f"gov02-g1-{uuid.uuid4().hex}"
-    scratch_base = Path(os.environ.get("BIG_SCRATCH", tempfile.gettempdir()))
-    scratch_base.mkdir(parents=True, exist_ok=True)
-    scratch = Path(tempfile.mkdtemp(prefix="gov02-g1-e2e-", dir=scratch_base))
-    events_path = scratch / "events.jsonl"
-
-    rows = []
-    failed = []
-    for step, case_id in enumerate(FROZEN_CASES, start=1):
-        res = run_case(case_id, binary, scratch)
-        res["step"] = step
-        res["run"] = run_id
-        res["embedding"] = "Static"
-        rows.append(res)
-        if not res["matched"]:
-            failed.append(case_id)
-
-    live_obs = None
-    live_gate_failed = False
-    if not args.skip_live_observation:
-        try:
-            live_obs = observe_live_candidate(binary, args.candidate_root.resolve(), args.profile, scratch)
-        except subprocess.TimeoutExpired as error:
-            live_obs = {"verdict": "unavailable", "error": f"no answer in {error.timeout} s"}
-        live_gate_failed = live_obs["verdict"] == "failed" and not args.live_may_fail
-
-    before_after_diff = None
+    old_bin: Path | None = None
     if args.old_binary is not None:
         old_bin = args.old_binary.resolve()
         if not old_bin.is_file():
-            print(json.dumps({"status": "unavailable", "error": f"missing --compare-old-bin: {old_bin}"}), file=sys.stderr)
+            print(
+                json.dumps({"status": "unavailable", "error": f"missing --compare-old-bin: {old_bin}"}),
+                file=sys.stderr,
+            )
             return 2
-        cmp_dir = scratch / "before_after_comparison"
-        cmp_dir.mkdir(parents=True, exist_ok=True)
-        # 1. Pinned 988a1f0 control multiset diff
-        meta, files_map, prows = load_presplit_fixture()
-        pin_tree = cmp_dir / "pinned_988a1f0"
-        materialize_tree(pin_tree, files_map)
-        _, old_pin_env, _ = inv_driver.run_inventory_rows(
-            pin_tree, old_bin, prows, [], "all", None, inventory_only=True, source_commit_override=meta["source_commit"]
-        )
-        _, new_pin_env, _ = inv_driver.run_inventory_rows(
-            pin_tree, binary, prows, [], "all", None, inventory_only=True, source_commit_override=meta["source_commit"]
-        )
-        # 2. Paired controls old vs new
-        old_pairs_ok, old_pairs = evaluate_paired_name_controls(old_bin, cmp_dir / "old_pairs")
-        new_pairs_ok, new_pairs = evaluate_paired_name_controls(binary, cmp_dir / "new_pairs")
-        pair_diffs = {
-            k: {
-                "old_matched": old_pairs[k]["matched"],
-                "new_matched": new_pairs[k]["matched"],
-                "old_permitted_violations": old_pairs[k].get("permitted_violations", old_pairs[k].get("permitted_expanded_rc")),
-                "new_permitted_violations": new_pairs[k].get("permitted_violations", new_pairs[k].get("permitted_expanded_rc")),
-                "old_prohibited_violations": old_pairs[k].get("prohibited_violations", old_pairs[k].get("prohibited_expanded_violations")),
-                "new_prohibited_violations": new_pairs[k].get("prohibited_violations", new_pairs[k].get("prohibited_expanded_violations")),
-            }
-            for k in sorted(new_pairs)
-        }
-        # 3. Optional live candidate multiset diff
-        live_diff = None
+
+    run_id = f"gov02-g1-{uuid.uuid4().hex}"
+    scratch_base = _select_scratch_base()
+    scratch = Path(tempfile.mkdtemp(prefix="gov02-g1-e2e-", dir=scratch_base))
+    events_path = scratch / "events.jsonl"
+
+    try:
+        rows = []
+        failed: list[str] = []
+        unrun: list[str] = []
+        for step, case_id in enumerate(FROZEN_CASES, start=1):
+            res = run_case(case_id, binary, scratch)
+            res["step"] = step
+            res["run"] = run_id
+            res["embedding"] = "Static"
+            rows.append(res)
+            if res.get("status") == "did-not-run":
+                unrun.append(case_id)
+            elif not res["matched"]:
+                failed.append(case_id)
+
+        live_obs = None
+        live_gate_failed = False
         if not args.skip_live_observation:
-            _, old_live_env, _ = inv_driver.run_inventory(
-                args.candidate_root.resolve(), old_bin, args.profile, None, inventory_only=True
+            live_obs = observe_live_candidate(binary, args.candidate_root.resolve(), args.profile, scratch)
+            live_gate_failed = live_obs["verdict"] == "failed" and not args.live_may_fail
+
+        before_after_diff = None
+        comparison_error_rc = 0
+        if old_bin is not None:
+            cmp_dir = scratch / "before_after_comparison"
+            cmp_dir.mkdir(parents=True, exist_ok=True)
+            # 1. Pinned 988a1f0 control multiset diff
+            meta, files_map, prows = load_presplit_fixture()
+            pin_tree = cmp_dir / "pinned_988a1f0"
+            materialize_tree(pin_tree, files_map)
+            old_pin_rc, old_pin_env, _ = inv_driver.run_inventory_rows(
+                pin_tree, old_bin, prows, [], "all", None, inventory_only=True, source_commit_override=meta["source_commit"]
             )
-            _, new_live_env, _ = inv_driver.run_inventory(
-                args.candidate_root.resolve(), binary, args.profile, None, inventory_only=True
+            new_pin_rc, new_pin_env, _ = inv_driver.run_inventory_rows(
+                pin_tree, binary, prows, [], "all", None, inventory_only=True, source_commit_override=meta["source_commit"]
             )
-            live_diff = compare_finding_multisets(
-                old_live_env.get("findings") or [], new_live_env.get("findings") or []
+            old_pin_findings, old_pin_err, old_pin_erc = _inventory_findings_or_error(
+                old_pin_rc, old_pin_env, "old_pinned_988a1f0"
             )
-        before_after_diff = {
-            "old_checker_sha256": sha256_file(old_bin),
-            "new_checker_sha256": sha256_file(binary),
-            "pinned_988a1f0_multiset_diff": compare_finding_multisets(
-                old_pin_env.get("findings") or [], new_pin_env.get("findings") or []
+            new_pin_findings, new_pin_err, new_pin_erc = _inventory_findings_or_error(
+                new_pin_rc, new_pin_env, "new_pinned_988a1f0"
+            )
+            # 2. Paired controls old vs new
+            old_pairs_ok, old_pairs = evaluate_paired_name_controls(old_bin, cmp_dir / "old_pairs")
+            new_pairs_ok, new_pairs = evaluate_paired_name_controls(binary, cmp_dir / "new_pairs")
+            pair_diffs = {
+                k: {
+                    "old_matched": old_pairs[k]["matched"],
+                    "new_matched": new_pairs[k]["matched"],
+                    "old_permitted_violations": old_pairs[k].get("permitted_violations", old_pairs[k].get("permitted_expanded_rc")),
+                    "new_permitted_violations": new_pairs[k].get("permitted_violations", new_pairs[k].get("permitted_expanded_rc")),
+                    "old_prohibited_violations": old_pairs[k].get("prohibited_violations", old_pairs[k].get("prohibited_expanded_violations")),
+                    "new_prohibited_violations": new_pairs[k].get("prohibited_violations", new_pairs[k].get("prohibited_expanded_violations")),
+                }
+                for k in sorted(new_pairs)
+            }
+            # 3. Optional live candidate multiset diff
+            live_diff = None
+            cmp_errors = [e for e in (old_pin_err, new_pin_err) if e]
+            cmp_rcs = [r for r in (old_pin_erc, new_pin_erc) if r]
+            if not args.skip_live_observation:
+                old_live_rc, old_live_env, _ = inv_driver.run_inventory(
+                    args.candidate_root.resolve(), old_bin, args.profile, None, inventory_only=True
+                )
+                new_live_rc, new_live_env, _ = inv_driver.run_inventory(
+                    args.candidate_root.resolve(), binary, args.profile, None, inventory_only=True
+                )
+                old_live_findings, old_live_err, old_live_erc = _inventory_findings_or_error(
+                    old_live_rc, old_live_env, "old_live_candidate"
+                )
+                new_live_findings, new_live_err, new_live_erc = _inventory_findings_or_error(
+                    new_live_rc, new_live_env, "new_live_candidate"
+                )
+                cmp_errors.extend(e for e in (old_live_err, new_live_err) if e)
+                cmp_rcs.extend(r for r in (old_live_erc, new_live_erc) if r)
+                if old_live_findings is not None and new_live_findings is not None:
+                    live_diff = compare_finding_multisets(old_live_findings, new_live_findings)
+            if cmp_rcs:
+                comparison_error_rc = 1 if 1 in cmp_rcs else 2
+            before_after_diff = {
+                "old_checker_sha256": sha256_file(old_bin),
+                "new_checker_sha256": sha256_file(binary),
+                "comparison_errors": cmp_errors,
+                "pinned_988a1f0_multiset_diff": (
+                    compare_finding_multisets(old_pin_findings, new_pin_findings)
+                    if old_pin_findings is not None and new_pin_findings is not None
+                    else None
+                ),
+                "paired_controls_old_all_matched": old_pairs_ok,
+                "paired_controls_new_all_matched": new_pairs_ok,
+                "paired_controls_diff": pair_diffs,
+                "live_candidate_multiset_diff": live_diff,
+            }
+
+        with events_path.open("w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r, sort_keys=True, allow_nan=False) + "\n")
+
+        transition_row = next(
+            (r for r in rows if r["case"] == "transition-old-vs-new-judge-unsplit-partial-clean"),
+            {},
+        )
+        presplit_row = next(
+            (r for r in rows if r["case"] == "negative-pinned-presplit-988a1f0-control"),
+            {},
+        )
+        # Nobody looked at the live workspace if cargo or the checker could not.
+        live_unrun = live_obs is not None and live_obs["verdict"] == "unavailable"
+        exit_code = _compute_exit_code(
+            failed,
+            unrun,
+            live_gate_failed or comparison_error_rc == 1,
+            live_unrun or comparison_error_rc == 2,
+        )
+        summary = {
+            "status": ("passed", "failed", "did-not-run")[exit_code],
+            "run": run_id,
+            "embedding": "Static",
+            "source_commit": git_head(args.candidate_root.resolve()),
+            "profile": args.profile,
+            "checker_sha256": sha256_file(binary),
+            "runner_sha256": sha256_file(Path(__file__).resolve()),
+            "presplit_fixture_sha256": sha256_file(PRESPLIT_FIXTURE) if PRESPLIT_FIXTURE.is_file() else None,
+            "cases_total": len(FROZEN_CASES),
+            "cases_passed": len(FROZEN_CASES) - len(failed) - len(unrun),
+            "cases_failed": len(failed),
+            "cases_unrun": len(unrun),
+            "failed_cases": failed,
+            "unrun_cases": unrun,
+            "first_mismatch": next((r for r in rows if not r["matched"]), None),
+            "pinned_presplit_control": {
+                "source_commit": presplit_row.get("source_commit"),
+                "targets_scanned": presplit_row.get("targets_scanned"),
+                "files_scanned": presplit_row.get("files_scanned"),
+                "edges_observed": presplit_row.get("edges_observed"),
+                "violations_count": presplit_row.get("violations_count"),
+                "first_prohibited_edge": presplit_row.get("first_prohibited_edge"),
+                "init_program_owners": presplit_row.get("init_program_owners"),
+            },
+            "judge_comparison": transition_row.get("judge_comparison"),
+            "paired_controls": next(
+                (r.get("pairs") for r in rows if r["case"] == "paired-name-resolution-and-reexport-controls"),
+                None,
             ),
-            "paired_controls_old_all_matched": old_pairs_ok,
-            "paired_controls_new_all_matched": new_pairs_ok,
-            "paired_controls_diff": pair_diffs,
-            "live_candidate_multiset_diff": live_diff,
+            "before_after_comparison": before_after_diff,
+            "live_candidate_observation": live_obs,
+            "live_may_fail": args.live_may_fail,
+            "events_path": str(events_path),
+            "repro_cmd": (
+                f"python3 -IB scripts/test_gov02_g1_placement.py --bin {args.binary}"
+                + (" --live-may-fail" if args.live_may_fail else "")
+            ),
         }
-
-    with events_path.open("w", encoding="utf-8") as fh:
-        for r in rows:
-            fh.write(json.dumps(r, sort_keys=True) + "\n")
-
-    transition_row = next(
-        (r for r in rows if r["case"] == "transition-old-vs-new-judge-unsplit-partial-clean"),
-        {},
-    )
-    presplit_row = next(
-        (r for r in rows if r["case"] == "negative-pinned-presplit-988a1f0-control"),
-        {},
-    )
-    # Nobody looked at the live workspace if cargo or the checker could not.
-    live_unrun = live_obs is not None and live_obs["verdict"] == "unavailable"
-    exit_code = 1 if failed or live_gate_failed else 2 if live_unrun else 0
-    summary = {
-        "status": ("passed", "failed", "did-not-run")[exit_code],
-        "run": run_id,
-        "embedding": "Static",
-        "source_commit": git_head(args.candidate_root.resolve()),
-        "profile": args.profile,
-        "checker_sha256": sha256_file(binary),
-        "runner_sha256": sha256_file(Path(__file__).resolve()),
-        "presplit_fixture_sha256": sha256_file(PRESPLIT_FIXTURE) if PRESPLIT_FIXTURE.is_file() else None,
-        "cases_total": len(FROZEN_CASES),
-        "cases_passed": len(FROZEN_CASES) - len(failed),
-        "cases_failed": len(failed),
-        "cases_unrun": 0,
-        "failed_cases": failed,
-        "first_mismatch": next((r for r in rows if not r["matched"]), None),
-        "pinned_presplit_control": {
-            "source_commit": presplit_row.get("source_commit"),
-            "targets_scanned": presplit_row.get("targets_scanned"),
-            "files_scanned": presplit_row.get("files_scanned"),
-            "edges_observed": presplit_row.get("edges_observed"),
-            "violations_count": presplit_row.get("violations_count"),
-            "first_prohibited_edge": presplit_row.get("first_prohibited_edge"),
-            "init_program_owners": presplit_row.get("init_program_owners"),
-        },
-        "judge_comparison": transition_row.get("judge_comparison"),
-        "paired_controls": next(
-            (r.get("pairs") for r in rows if r["case"] == "paired-name-resolution-and-reexport-controls"),
-            None,
-        ),
-        "before_after_comparison": before_after_diff,
-        "live_candidate_observation": live_obs,
-        "live_may_fail": args.live_may_fail,
-        "events_path": str(events_path),
-        "repro_cmd": (
-            f"python3 -IB scripts/test_gov02_g1_placement.py --bin {args.binary}"
-            + (" --live-may-fail" if args.live_may_fail else "")
-        ),
-    }
-    print(json.dumps(summary, indent=2, sort_keys=True))
-    return exit_code
+        print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
+        return exit_code
+    finally:
+        if not args.keep_artifacts:
+            for child in scratch.iterdir():
+                if child != events_path:
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

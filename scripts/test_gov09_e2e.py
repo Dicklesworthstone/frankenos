@@ -400,14 +400,55 @@ def tree_identity() -> str:
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip()
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         pass
     return "snapshot"
 
 
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _loads_strict_dict(raw: str) -> dict[str, object]:
+    def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"expected JSON object, got {type(data).__name__}")
+    return data
+
+
+def _select_scratch_dir() -> str | None:
+    raw = os.getenv("BIG_SCRATCH")
+    if not raw:
+        return None
+    try:
+        cand = Path(raw).resolve()
+    except OSError:
+        return None
+    if cand.is_dir() and cand != ROOT and ROOT not in cand.parents:
+        return str(cand)
+    return None
+
+
+def _stream_ok(stdout: str, stderr: str, expected_rc: int) -> bool:
+    if expected_rc == 0:
+        return bool(stdout.strip()) and not stderr.strip()
+    return not stdout.strip() and bool(stderr.strip())
+
+
 def extract_receipt(output: str) -> str:
     receipts = [tok[8:] for tok in output.split() if tok.startswith("receipt=")]
-    if len(receipts) == 1 and re.fullmatch("[a-f0-9]{64}", receipts[0]):
+    if len(receipts) == 1 and re.fullmatch("[a-f0-9]{64}", receipts[0]) and receipts[0] != "0" * 64:
         return receipts[0]
     return ""
 
@@ -428,7 +469,7 @@ def contains_diagnostics(output: str, required: tuple[str, ...]) -> bool:
 
 def fixture_digests(run: str) -> dict[str, str]:
     """Materialize just the inputs, before launching Cargo and on offline replay."""
-    with tempfile.TemporaryDirectory(prefix="fos-mir-inputs-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="fos-mir-inputs-", dir=_select_scratch_dir()) as tmp:
         result = {}
         for case in CASES:
             path = Path(tmp) / case
@@ -701,20 +742,69 @@ def prepare_case(
     raise ValueError(f"unhandled case: {case}")
 
 
+def _run_unit_tests() -> int:
+    import unittest
+
+    class Gov09UnitTests(unittest.TestCase):
+        def test_extract_receipt_rejects_zeros_duplicates_and_bad_hex(self) -> None:
+            valid = "a" * 64
+            self.assertEqual(extract_receipt(f"fos-mir-gate status=passed receipt={valid}"), valid)
+            self.assertEqual(extract_receipt("fos-mir-gate status=passed receipt=" + "0" * 64), "")
+            self.assertEqual(extract_receipt(f"receipt={valid} receipt={valid}"), "")
+            self.assertEqual(extract_receipt("receipt=" + "g" * 64), "")
+            self.assertEqual(extract_receipt("receipt=" + "a" * 63), "")
+
+        def test_stream_ok_enforces_clean_stderr_on_success(self) -> None:
+            self.assertTrue(_stream_ok("fos-mir-gate status=passed\n", "", 0))
+            self.assertFalse(_stream_ok("fos-mir-gate status=passed\n", "warning\n", 0))
+            self.assertFalse(_stream_ok("", "", 0))
+            self.assertTrue(_stream_ok("", "fos-mir-gate status=failed\n", 1))
+            self.assertFalse(_stream_ok("stray\n", "fos-mir-gate status=failed\n", 1))
+
+        def test_strict_json_and_scratch_dir_validation(self) -> None:
+            self.assertEqual(_loads_strict_dict('{"a": 1}')["a"], 1)
+            for bad in ('{"a": 1, "a": 2}', '{"a": NaN}', "[]", "null"):
+                with self.assertRaises(ValueError):
+                    _loads_strict_dict(bad)
+            old = os.environ.get("BIG_SCRATCH")
+            try:
+                os.environ["BIG_SCRATCH"] = str(ROOT)
+                self.assertIsNone(_select_scratch_dir())
+                os.environ["BIG_SCRATCH"] = str(ROOT / "nonexistent_dir_gov09")
+                self.assertIsNone(_select_scratch_dir())
+                os.environ["BIG_SCRATCH"] = ""
+                self.assertIsNone(_select_scratch_dir())
+            finally:
+                if old is None:
+                    os.environ.pop("BIG_SCRATCH", None)
+                else:
+                    os.environ["BIG_SCRATCH"] = old
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(Gov09UnitTests)
+    res = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if res.wasSuccessful() else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="GOV.09 integrated E2E verifier (fos-3j8)")
-    parser.add_argument("--bin", dest="binary", type=Path, required=True, help="Path to fos-mir-gate binary")
+    parser.add_argument("--bin", dest="binary", type=Path, default=None, help="Path to fos-mir-gate binary")
     parser.add_argument("--keep-artifacts", action="store_true", help="Keep isolated temp fixture directory after run")
+    parser.add_argument("--unit", action="store_true", help="Run offline unit tests for verifier helpers")
     args = parser.parse_args()
+    if args.unit:
+        return _run_unit_tests()
+    if args.binary is None:
+        parser.error("--bin is required unless --unit is specified")
     binary = args.binary.resolve()
     if not binary.is_file():
         print(json.dumps(dict(status="unavailable", error="fos-mir-gate binary not found")), file=sys.stderr)
         return 2
 
     tree = tree_identity()
-    run_id = str(uuid.UUID(os.environ["FOS_MIR_RUN"])) if "FOS_MIR_RUN" in os.environ else str(uuid.uuid4())
+    env_run = os.environ.get("FOS_MIR_RUN")
+    run_id = str(uuid.UUID(env_run)) if env_run else str(uuid.uuid4())
     canary = hashlib.sha256(run_id.encode()).hexdigest()
-    scratch_base = os.getenv("BIG_SCRATCH") or None
+    scratch_base = _select_scratch_dir()
     work_dir = Path(tempfile.mkdtemp(prefix="fos-gov09-e2e-", dir=scratch_base))
     events_path = work_dir / "events.jsonl"
     replay_cmd = "python3 -IB scripts/test_gov09_e2e.py --bin crates/lab/fos-mir-gate/target/debug/fos-mir-gate"
@@ -731,12 +821,23 @@ def main() -> int:
                 case_dir.mkdir()
                 cli_args = prepare_case(case, case_dir, canary, saved_receipts)
                 fixture_digest = sha_tree(case_dir)
-                proc = subprocess.run([str(binary), *cli_args], capture_output=True, text=True, timeout=120)
+                try:
+                    proc = subprocess.run([str(binary), *cli_args], capture_output=True, text=True, timeout=120, check=False)
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    print(
+                        json.dumps(
+                            dict(status="unavailable", case=case, error=f"fos-mir-gate execution failed: {exc}"),
+                            sort_keys=True,
+                        ),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return 1 if failed else 2
                 combined = (proc.stdout + "\n" + proc.stderr).strip()
                 leaked_canary = canary in combined
                 joined_lines = " ; ".join(line.strip() for line in combined.splitlines() if line.strip())
                 tokens_ok = contains_diagnostics(joined_lines, required_tokens)
-                stream_ok = (bool(proc.stdout.strip()) == (expected_rc == 0))
+                stream_ok = _stream_ok(proc.stdout, proc.stderr, expected_rc)
                 matched = (proc.returncode == expected_rc) and tokens_ok and stream_ok and not leaked_canary
                 if proc.returncode == 0:
                     rcpt = extract_receipt(proc.stdout)
@@ -776,8 +877,11 @@ def main() -> int:
                     "first_divergence": failed[0] if failed else None,
                     "replay_cmd": replay_cmd,
                 }
-                print(json.dumps(event, sort_keys=True), file=events, flush=True)
-                print("row=gov09 " + json.dumps(event, sort_keys=True, separators=(",", ":")), flush=True)
+                print(json.dumps(event, sort_keys=True, allow_nan=False), file=events, flush=True)
+                print(
+                    "row=gov09 " + json.dumps(event, sort_keys=True, separators=(",", ":"), allow_nan=False),
+                    flush=True,
+                )
                 print(
                     f"step={step:02d} case={case} expected={expected_rc} observed={proc.returncode} "
                     f"{'matched' if matched else 'DIVERGED'} | {safe_diag}",
@@ -785,7 +889,19 @@ def main() -> int:
                 )
 
         # Reconcile terminal JSONL events against frozen case inventory (rejecting duplicate/foreign/missing).
-        recorded = [json.loads(ln) for ln in events_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        try:
+            recorded = [
+                _loads_strict_dict(ln)
+                for ln in events_path.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            print(
+                json.dumps(dict(status="failed", error=f"corrupt events.jsonl: {exc}"), sort_keys=True),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
         seen: set[str] = set()
         duplicates: list[str] = []
         foreign: list[str] = []
@@ -816,7 +932,7 @@ def main() -> int:
             "events": events_path.name,
             "replay_cmd": replay_cmd,
         }
-        print("row=gov09-summary " + json.dumps(summary, sort_keys=True), flush=True)
+        print("row=gov09-summary " + json.dumps(summary, sort_keys=True, allow_nan=False), flush=True)
         if failed or duplicates or foreign or passed_count != len(seen):
             return 1
         if missing or len(CASES) == 0:

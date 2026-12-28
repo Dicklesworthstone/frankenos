@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -282,16 +283,115 @@ def tree_identity() -> str:
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip()
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         pass
     return "snapshot"
 
 
+G1_EXACT_PREFIXES = (
+    "status=",
+    "rule=",
+    "reason=",
+    "conflict_ranges=",
+    "trace_events=",
+    "owner=",
+    "target=",
+)
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _loads_strict_dict(raw: str) -> dict[str, object]:
+    def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"expected JSON object, got {type(data).__name__}")
+    return data
+
+
+def _select_scratch_dir() -> str | None:
+    raw = os.getenv("BIG_SCRATCH")
+    if not raw:
+        return None
+    try:
+        cand = Path(raw).resolve()
+    except OSError:
+        return None
+    if cand.is_dir() and cand != ROOT and ROOT not in cand.parents:
+        return str(cand)
+    return None
+
+
+def _stream_ok(stdout: str, stderr: str, expected_rc: int) -> bool:
+    if expected_rc == 0:
+        return bool(stdout.strip()) and not stderr.strip()
+    return not stdout.strip() and bool(stderr.strip())
+
+
 def extract_receipt(output: str) -> str:
-    for tok in output.split():
-        if tok.startswith("receipt="):
-            return tok.split("=", 1)[1].strip()
+    receipts = [tok[8:] for tok in output.split() if tok.startswith("receipt=")]
+    if len(receipts) == 1 and re.fullmatch("[a-f0-9]{64}", receipts[0]) and receipts[0] != "0" * 64:
+        return receipts[0]
     return ""
+
+
+def g1_tokens_ok(output: str, required: tuple[str, ...], expected_rc: int) -> bool:
+    if not isinstance(output, str):
+        return False
+    fields = set(output.split())
+    if expected_rc != 0 and "status=passed" in fields:
+        return False
+    if expected_rc == 0 and ("status=failed" in fields or "status=unavailable" in fields):
+        return False
+    expanded = set(output.replace(" detail=", " ").split())
+    detail_vals = [f[len("detail="):] for f in output.split() if f.startswith("detail=")]
+    for tok in required:
+        if tok == "receipt=":
+            if not extract_receipt(output):
+                return False
+        elif tok.startswith(G1_EXACT_PREFIXES):
+            if tok not in fields:
+                return False
+        elif tok.startswith(("kind=", "callee=")):
+            if tok not in expanded:
+                return False
+        elif tok == "step=2_":
+            if not (tok in fields or any(d.startswith("step=2_") for d in detail_vals)):
+                return False
+        elif tok.startswith(("expected=", "observed=", "unexpected_observed=")):
+            pat = (
+                r"(?:^|_)"
+                + re.escape(tok)
+                + r"(?:$|_(?:expected|observed|unexpected_observed)=)"
+            )
+            if not (tok in fields or any(re.search(pat, d) for d in detail_vals)):
+                return False
+        elif tok not in expanded:
+            return False
+    return True
+
+
+def stale_receipt_diag_ok(joined_lines: str, prior_receipt: str) -> bool:
+    if not prior_receipt or prior_receipt == "0" * 64 or not re.fullmatch("[a-f0-9]{64}", prior_receipt):
+        return False
+    m = re.fullmatch(
+        r"fos-mir-gate status=failed rule=STALE_RECEIPT target=fos-frame-sync/lib/subject "
+        r"owner=<crate> span=receipt detail=expected=([a-f0-9]{64}) observed=([a-f0-9]{64})",
+        joined_lines,
+    )
+    return bool(m and m.group(1) == prior_receipt and m.group(2) != prior_receipt and m.group(2) != "0" * 64)
 
 
 def write_sync_ledger(path: Path, sites: int) -> None:
@@ -593,7 +693,7 @@ def prepare_case(
                 "--target-name", "subject",
                 "--unsafe-crates", str(allow),
                 "--unsafe-ledger", str(ledger),
-                "--expected-receipt", saved.get("clean-receipt", "0" * 64),
+                "--expected-receipt", saved.get("clean-receipt", ""),
                 "--export-conflicts", str(conflicts_out),
                 "--export-trace", str(trace_out),
             ],
@@ -719,11 +819,80 @@ def prepare_case(
     raise ValueError(f"unhandled G1 case: {case}")
 
 
+def _run_unit_tests() -> int:
+    import unittest
+
+    class Gov09G1UnitTests(unittest.TestCase):
+        def test_extract_receipt_rejects_zeros_duplicates_and_non_hex(self) -> None:
+            good = "a" * 64
+            self.assertEqual(extract_receipt(f"status=passed receipt={good}"), good)
+            self.assertEqual(extract_receipt("status=passed receipt=" + "0" * 64), "")
+            self.assertEqual(extract_receipt(f"receipt={good} receipt={good}"), "")
+            self.assertEqual(extract_receipt("receipt=xyz"), "")
+
+        def test_g1_tokens_ok_rejects_prefix_collisions_and_bad_receipts(self) -> None:
+            good = "a" * 64
+            line = f"fos-mir-gate status=passed conflict_ranges=1 trace_events=1 receipt={good}"
+            req = CASES["g1-summarized-opaque-ffi-conflict-range"][1]
+            self.assertTrue(g1_tokens_ok(line, req, 0))
+            # Prefix collision: conflict_ranges=10 must NOT match conflict_ranges=1.
+            self.assertFalse(g1_tokens_ok(line.replace("conflict_ranges=1", "conflict_ranges=10"), req, 0))
+            # Bad or missing receipt must fail on passing cases.
+            self.assertFalse(g1_tokens_ok(line.replace(good, "0" * 64), req, 0))
+            self.assertFalse(g1_tokens_ok(line.replace(good, "bad"), req, 0))
+            self.assertFalse(g1_tokens_ok(line + f" receipt={good}", req, 0))
+            # Contradictory status=passed on non-zero exit must fail.
+            fail_req = CASES["g1-empty-annotations-rejected"][1]
+            self.assertFalse(
+                g1_tokens_ok("fos-mir-gate status=passed status=unavailable reason=InvalidAnnotations", fail_req, 2)
+            )
+            self.assertFalse(
+                g1_tokens_ok("fos-mir-gate status=unavailable reason=InvalidAnnotationsExtra", fail_req, 2)
+            )
+            # Multi-defect trace boundary check.
+            md_req = CASES["g1-multi-defect-trace-reports-earliest-divergence"][1]
+            md_ok = (
+                "fos-mir-gate status=failed rule=TRACE_MISMATCH owner=publish_two "
+                "detail=step=2_expected=AtomicStore/Release/Write/flag_observed=AtomicStore/Release/Write/other"
+            )
+            self.assertTrue(g1_tokens_ok(md_ok, md_req, 1))
+            self.assertFalse(g1_tokens_ok(md_ok.replace("flag", "flag2"), md_req, 1))
+
+        def test_stale_receipt_diag_ok_rejects_missing_or_zero_prior_and_equal_observed(self) -> None:
+            prior = "a" * 64
+            obs = "b" * 64
+            diag = (
+                "fos-mir-gate status=failed rule=STALE_RECEIPT target=fos-frame-sync/lib/subject "
+                f"owner=<crate> span=receipt detail=expected={prior} observed={obs}"
+            )
+            self.assertTrue(stale_receipt_diag_ok(diag, prior))
+            self.assertFalse(stale_receipt_diag_ok(diag, ""))
+            self.assertFalse(stale_receipt_diag_ok(diag, "0" * 64))
+            self.assertFalse(stale_receipt_diag_ok(diag, "c" * 64))
+            self.assertFalse(stale_receipt_diag_ok(diag.replace(obs, prior), prior))
+            self.assertFalse(stale_receipt_diag_ok(diag.replace(obs, "0" * 64), prior))
+
+        def test_strict_json_rejects_duplicate_keys_and_nan(self) -> None:
+            self.assertEqual(_loads_strict_dict('{"k": 1}')["k"], 1)
+            for bad in ('{"k": 1, "k": 2}', '{"k": NaN}', "[]", "null"):
+                with self.assertRaises(ValueError):
+                    _loads_strict_dict(bad)
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(Gov09G1UnitTests)
+    res = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if res.wasSuccessful() else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="GOV.09 G1 integrated E2E verifier (fos-s65)")
-    parser.add_argument("--bin", dest="binary", type=Path, required=True, help="Path to fos-mir-gate binary")
+    parser.add_argument("--bin", dest="binary", type=Path, default=None, help="Path to fos-mir-gate binary")
     parser.add_argument("--keep-artifacts", action="store_true", help="Keep isolated temp fixture directory after run")
+    parser.add_argument("--unit", action="store_true", help="Run offline unit tests for verifier helpers")
     args = parser.parse_args()
+    if args.unit:
+        return _run_unit_tests()
+    if args.binary is None:
+        parser.error("--bin is required unless --unit is specified")
     binary = args.binary.resolve()
     if not binary.is_file():
         print(json.dumps(dict(status="unavailable", error="fos-mir-gate binary not found")), file=sys.stderr)
@@ -732,7 +901,7 @@ def main() -> int:
     tree = tree_identity()
     run_id = str(uuid.uuid4())
     canary = hashlib.sha256(run_id.encode()).hexdigest()
-    scratch_base = os.getenv("BIG_SCRATCH") or None
+    scratch_base = _select_scratch_dir()
     work_dir = Path(tempfile.mkdtemp(prefix="fos-gov09-g1-e2e-", dir=scratch_base))
     events_path = work_dir / "events.jsonl"
     replay_cmd = "python3 -IB scripts/test_gov09_g1_e2e.py --bin crates/lab/fos-mir-gate/target/debug/fos-mir-gate"
@@ -749,26 +918,42 @@ def main() -> int:
                 case_dir.mkdir()
                 cli_args, conflicts_path, trace_path = prepare_case(case, case_dir, canary, saved)
                 fixture_digest = sha_tree(case_dir)
-                proc = subprocess.run([str(binary), *cli_args], capture_output=True, text=True, timeout=120)
+                try:
+                    proc = subprocess.run([str(binary), *cli_args], capture_output=True, text=True, timeout=120, check=False)
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    print(
+                        json.dumps(
+                            dict(status="unavailable", case=case, error=f"fos-mir-gate execution failed: {exc}"),
+                            sort_keys=True,
+                        ),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return 1 if failed else 2
                 combined = (proc.stdout + "\n" + proc.stderr).strip()
-                exported_conflicts = conflicts_path.read_text(encoding="utf-8") if conflicts_path.is_file() else ""
-                exported_trace = trace_path.read_text(encoding="utf-8") if trace_path.is_file() else ""
+                canary_bytes = canary.encode("ascii")
+                raw_conflicts_bytes = conflicts_path.read_bytes() if conflicts_path.is_file() else b""
+                raw_trace_bytes = trace_path.read_bytes() if trace_path.is_file() else b""
+                read_ok = True
+                try:
+                    exported_conflicts = raw_conflicts_bytes.decode("utf-8")
+                    exported_trace = raw_trace_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    exported_conflicts, exported_trace, read_ok = "", "", False
                 leaked_canary = (
                     (canary in combined)
-                    or (canary in exported_conflicts)
-                    or (canary in exported_trace)
+                    or (canary_bytes in raw_conflicts_bytes)
+                    or (canary_bytes in raw_trace_bytes)
                 )
                 joined_lines = " ; ".join(line.strip() for line in combined.splitlines() if line.strip())
-                tokens_ok = all(tok in joined_lines for tok in required_tokens)
-                stream_ok = (bool(proc.stdout.strip()) == (expected_rc == 0))
+                tokens_ok = g1_tokens_ok(joined_lines, required_tokens, expected_rc)
+                stream_ok = _stream_ok(proc.stdout, proc.stderr, expected_rc)
 
                 try:
-                    conflict_rows = [json.loads(ln) for ln in exported_conflicts.splitlines() if ln.strip()]
-                    trace_rows = [json.loads(ln) for ln in exported_trace.splitlines() if ln.strip()]
-                    json_rows_ok = all(isinstance(r, dict) for r in conflict_rows) and all(
-                        isinstance(r, dict) for r in trace_rows
-                    )
-                except json.JSONDecodeError:
+                    conflict_rows = [_loads_strict_dict(ln) for ln in exported_conflicts.splitlines() if ln.strip()]
+                    trace_rows = [_loads_strict_dict(ln) for ln in exported_trace.splitlines() if ln.strip()]
+                    json_rows_ok = read_ok
+                except ValueError:
                     conflict_rows, trace_rows, json_rows_ok = [], [], False
                 export_ok = json_rows_ok and (len(conflict_rows) == expected_conflicts) and (len(trace_rows) == expected_conflicts)
                 if case in COLLISIONS:
@@ -791,17 +976,15 @@ def main() -> int:
                     )
                 if case == "g1-multi-defect-trace-reports-earliest-divergence":
                     export_ok &= ("step=3_" not in joined_lines)
-                if case == "g1-clean-atomic-and-unsafecell-control" and proc.returncode == 0:
-                    rcpt = extract_receipt(proc.stdout)
-                    export_ok &= len(rcpt) == 64 and all(c in "0123456789abcdef" for c in rcpt)
-                    if export_ok:
-                        saved["clean-receipt"] = rcpt
-                    saved["clean-conflicts"] = exported_conflicts
-                    saved["clean-trace"] = exported_trace
+                if case == "g1-ordering-mutation-invalidates-receipt":
+                    export_ok &= stale_receipt_diag_ok(joined_lines, saved.get("clean-receipt", ""))
+                rcpt = extract_receipt(proc.stdout) if proc.returncode == 0 else ""
+                if case == "g1-clean-atomic-and-unsafecell-control":
+                    export_ok &= bool(rcpt)
                 if case == "g1-repeat-clean-determinism-control":
                     export_ok &= (
                         bool(saved.get("clean-receipt"))
-                        and extract_receipt(proc.stdout) == saved.get("clean-receipt")
+                        and rcpt == saved.get("clean-receipt")
                         and exported_conflicts == saved.get("clean-conflicts", "")
                         and exported_trace == saved.get("clean-trace", "")
                     )
@@ -813,6 +996,10 @@ def main() -> int:
                     and export_ok
                     and not leaked_canary
                 )
+                if case == "g1-clean-atomic-and-unsafecell-control" and matched:
+                    saved["clean-receipt"] = rcpt
+                    saved["clean-conflicts"] = exported_conflicts
+                    saved["clean-trace"] = exported_trace
                 if not matched:
                     failed.append(case)
                 safe_diag = "<redacted-canary-leak>" if leaked_canary else joined_lines
@@ -835,15 +1022,30 @@ def main() -> int:
                     "first_divergence": failed[0] if failed else None,
                     "replay_cmd": replay_cmd,
                 }
-                print(json.dumps(event, sort_keys=True), file=events, flush=True)
-                print("row=gov09-g1 " + json.dumps(event, sort_keys=True, separators=(",", ":")), flush=True)
+                print(json.dumps(event, sort_keys=True, allow_nan=False), file=events, flush=True)
+                print(
+                    "row=gov09-g1 " + json.dumps(event, sort_keys=True, separators=(",", ":"), allow_nan=False),
+                    flush=True,
+                )
                 print(
                     f"step={step:02d} case={case} expected={expected_rc} observed={proc.returncode} "
                     f"{'matched' if matched else 'DIVERGED'} | {safe_diag}",
                     flush=True,
                 )
 
-        recorded = [json.loads(ln) for ln in events_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        try:
+            recorded = [
+                _loads_strict_dict(ln)
+                for ln in events_path.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            print(
+                json.dumps(dict(status="failed", error=f"corrupt events.jsonl: {exc}"), sort_keys=True),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
         seen: set[str] = set()
         duplicates: list[str] = []
         foreign: list[str] = []
@@ -873,7 +1075,7 @@ def main() -> int:
             "events": events_path.name,
             "replay_cmd": replay_cmd,
         }
-        print("row=gov09-g1-summary " + json.dumps(summary, sort_keys=True), flush=True)
+        print("row=gov09-g1-summary " + json.dumps(summary, sort_keys=True, allow_nan=False), flush=True)
         if failed or duplicates or foreign or passed_count != len(seen):
             return 1
         if missing or len(CASES) == 0:

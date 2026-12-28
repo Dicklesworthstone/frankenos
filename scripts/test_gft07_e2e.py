@@ -863,7 +863,7 @@ def check_terminal(arch, case, event):
     def require_hashes(*names):
         for name in names:
             value = event.get(name + "_sha256")
-            if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+            if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value) or value == "0" * 64:
                 raise NetworkDivergence(f"missing or invalid {name} digest")
 
     def count(key):
@@ -924,9 +924,14 @@ def check_terminal(arch, case, event):
             raise NetworkDivergence("missing blocked write observation")
     elif case != "deny":
         require_hashes("file")
-        if (count("file_bytes") != count("expected_bytes") or event["file_sha256"] != event.get("expected_file_sha256")
-                or not event["file_bytes"]):
+        fixed_sizes = {"fetch": len(DOWNLOAD), "short": 65536, "echo": UPLOAD}
+        if (count("file_bytes") != count("expected_bytes") or count("file_bytes") != fixed_sizes[case]
+                or event["file_sha256"] != event.get("expected_file_sha256") or not event["file_bytes"]):
             raise NetworkDivergence("incomplete client output comparison")
+        if case in ("fetch", "short"):
+            want_sha = digest(DOWNLOAD if case == "fetch" else DOWNLOAD[:65536])
+            if event["file_sha256"] != want_sha:
+                raise NetworkDivergence("unexpected client output digest")
 
 
 def native(tool: Path, images: dict[str, Path | None], timeout: float) -> int:
@@ -958,7 +963,8 @@ def native(tool: Path, images: dict[str, Path | None], timeout: float) -> int:
                 event["first_divergence"] = str(exc)
             except subprocess.TimeoutExpired:
                 event.update(status="did-not-run", first_divergence="timeout")
-            except (OSError, KeyError, TypeError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            except (OSError, KeyError, IndexError, TypeError, RuntimeError, ValueError, struct.error,
+                    subprocess.SubprocessError) as exc:
                 event["first_divergence"] = type(exc).__name__
             else:
                 event["status"] = "passed"
@@ -992,16 +998,125 @@ def send_piece(data):
     sys.stdout.buffer.flush()
 
 
+def _run_unit_tests() -> int:
+    import io
+    import unittest
+    from unittest import mock
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import test_tier0_e2e as tier
+
+    class Gft07UnitTests(unittest.TestCase):
+        def _sample_event(self, case: str) -> dict[str, Any]:
+            arch = "aarch64"
+            ref = tier.reference()[arch]["busybox"]
+            argv = ("/data/" + tier.BUSYBOX_PATH, *shell(case))
+            ev: dict[str, Any] = {
+                k + "_sha256": "b" * 64
+                for k in (
+                    "efi", "builder", "firmware", "vars_template", "selector",
+                    "before", "after", "expected_disk", "wire", "console", "expected_console",
+                    "request", "response",
+                )
+            }
+            ev.update(
+                arch=arch,
+                case=case,
+                launch=ref["launch"],
+                argv_sha256=client_argv_sha256(case, argv),
+                program_sha256=ref["program_sha256"],
+                volume_sha256=ref["volume_sha256"],
+                linux_trace_sha256=LINUX_TRACES[arch][case],
+                host_checks=[
+                    "reject-missing-pin", "repeat-build", "verify",
+                    "reject-wrong-pin", "reject-changed-esp", "verify-after-shutdown",
+                ],
+                stop="exit",
+                returncode=0,
+                audit_count={"fetch": 4, "short": 4, "echo": 5}[case],
+                destinations=["arp", "tcp 10.0.2.2:7"],
+                request_segments=2,
+                response_segments=3,
+                response_fragments=2,
+                request_fin_acked=True,
+                response_fin_acked=True,
+            )
+            if case == "fetch":
+                payload = DOWNLOAD
+            elif case == "short":
+                payload = DOWNLOAD[:65536]
+            else:
+                payload = b"x" * UPLOAD
+            ev.update(
+                file_bytes=len(payload),
+                expected_bytes=len(payload),
+                file_sha256=digest(payload),
+                expected_file_sha256=digest(payload),
+            )
+            return ev
+
+        def test_check_terminal_pins_output_sizes_digests_and_rejects_all_zero_hashes(self) -> None:
+            for case in ("fetch", "short", "echo"):
+                ev = self._sample_event(case)
+                check_terminal("aarch64", case, ev)
+                # All-zero sentinel digest must be rejected.
+                with self.assertRaises(NetworkDivergence):
+                    check_terminal("aarch64", case, {**ev, "efi_sha256": "0" * 64})
+                # Self-consistent forged size must be rejected against fixed independent size.
+                with self.assertRaises(NetworkDivergence):
+                    check_terminal("aarch64", case, {**ev, "file_bytes": 1, "expected_bytes": 1})
+                if case in ("fetch", "short"):
+                    # Self-consistent forged digest must be rejected against fixed DOWNLOAD digest.
+                    forged = "c" * 64
+                    with self.assertRaises(NetworkDivergence):
+                        check_terminal("aarch64", case, {**ev, "file_sha256": forged, "expected_file_sha256": forged})
+
+        def test_native_catches_struct_error_and_index_error_without_aborting_campaign(self) -> None:
+            def boom(case, *_args, **_kwargs):
+                if case == "fetch":
+                    raise struct.error("corrupt header")
+                if case == "echo":
+                    raise IndexError("truncated bitmap")
+                raise FileNotFoundError("not built")
+
+            out = io.StringIO()
+            with (
+                mock.patch.object(tier, "source_tree", return_value="a" * 40),
+                mock.patch.object(tier, "binary_digest", return_value="b" * 64),
+                mock.patch(f"{__name__}.client_case", side_effect=boom),
+                mock.patch.object(sys, "stdout", out),
+            ):
+                rc = native(Path("builder"), {"aarch64": Path("efi")}, 1.0)
+            try:
+                rep = json.loads(out.getvalue())
+            except json.JSONDecodeError as exc:
+                self.fail(f"invalid native JSON output: {exc}")
+            self.assertEqual(rc, 1)
+            self.assertEqual(rep["cases_total"], 6)
+            self.assertEqual(rep["cases_failed"], 2)
+            self.assertEqual(rep["cases_missing"], 4)
+            by_case = {row["case"]: row for row in rep["events"]}
+            self.assertEqual(by_case["fetch"]["first_divergence"], "error")
+            self.assertEqual(by_case["echo"]["first_divergence"], "IndexError")
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(Gft07UnitTests)
+    res = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if res.wasSuccessful() else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="GFT.07 G1 Graft sockets & BusyBox TCP/HTTP E2E harness")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--bin", help="Path to compiled fos-nucleus-region binary (Simulated)")
     mode.add_argument("--image-tool", type=Path, help="Host fos-image for signed guest disks (Native)")
     mode.add_argument("--peer", choices=("fetch", "echo", "short"), help=argparse.SUPPRESS)
+    mode.add_argument("--unit", action="store_true", help="Run offline unit tests for verifier controls")
     parser.add_argument("--timeout", type=float)
     parser.add_argument("--efi-x86_64", type=Path)
     parser.add_argument("--efi-aarch64", type=Path)
     args = parser.parse_args()
+    if args.unit:
+        return _run_unit_tests()
     if args.timeout is None:
         args.timeout = 30.0 if args.bin else 300.0
     if not 0 < args.timeout < math.inf:

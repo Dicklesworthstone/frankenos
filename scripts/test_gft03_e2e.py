@@ -29,6 +29,7 @@ import subprocess
 import struct
 import sys
 import time
+import unittest
 import uuid
 from typing import Any
 
@@ -207,17 +208,28 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant {token!r}")
+
+
 def model_mismatch(out: bytes, expected: dict[str, Any]) -> str | None:
     from test_tier0_e2e import unique_fields
 
     try:
-        actual = json.loads(out.decode("utf-8"), object_pairs_hook=unique_fields)
+        actual = json.loads(
+            out.decode("utf-8"),
+            object_pairs_hook=unique_fields,
+            parse_constant=_reject_json_constant,
+        )
         if not isinstance(actual, dict) or actual.keys() != expected.keys():
             return "wrong fields"
         # Compare the JSON types even inside arrays. False and 0 compare
         # equal as Python values, as do 0.0 and 0.
         for name, wanted in expected.items():
-            if json.dumps(actual[name], allow_nan=False) != json.dumps(wanted):
+            if (
+                json.dumps(actual[name], sort_keys=True, allow_nan=False)
+                != json.dumps(wanted, sort_keys=True, allow_nan=False)
+            ):
                 return f"wrong {name}"
     except (ValueError, RecursionError):
         return "invalid JSON"
@@ -293,7 +305,7 @@ def run_models(binary: Path, timeout: float, group, cases, units, inputs) -> int
         if binary_digest(binary) != program:
             status, reason = "failed", "binary changed during replay"
         event.update(status=status, first_divergence=reason, attempts=attempts, expected=expected,
-                     fixture=digest(json.dumps(expected, sort_keys=True).encode()),
+                     fixture=digest(json.dumps(expected, sort_keys=True, allow_nan=False).encode()),
                      elapsed_ms=sum(a["elapsed_ms"] for a in attempts),
                      leaked_canary=any(a["leaked_canary"] for a in attempts))
         if status == "passed":
@@ -346,7 +358,7 @@ class LifetimeMismatch(ValueError):
 
 
 def answers_digest(answers):
-    return digest(json.dumps(answers, sort_keys=True, separators=(",", ":")).encode())
+    return digest(json.dumps(answers, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
 
 
 def lifetime_inputs(arch):
@@ -452,7 +464,7 @@ def check_lifetime_terminal(arch, event):
     elf, volume, a, b, answers, table = LINUX_LIFETIME[arch]
     for name in ("efi", "builder", "firmware", "vars_template", "selector", "before", "after", "file"):
         value = event.get(name + "_sha256")
-        if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+        if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value) or value == "0" * 64:
             raise LifetimeMismatch(f"missing or invalid {name} digest")
     if (event.get("host_checks") != ["reject-missing-pin", "repeat-build", "verify", "reject-wrong-pin",
                                     "reject-changed-esp", "verify-after-shutdown"]
@@ -517,20 +529,58 @@ def native(tool, images, timeout):
     return {"passed": 0, "failed": 1, "did-not-run": 2}[status]
 
 
+class Gft03UnitTests(unittest.TestCase):
+    def test_model_mismatch_and_lifetime_terminal_controls(self) -> None:
+        exp = model_inputs("fos-kbxa-raw-trap-enosys-and-gap-record", "fos-kbxa")
+        self.assertIsNone(model_mismatch(json.dumps(exp).encode("utf-8"), exp))
+        # Reject duplicate keys, NaN constants, and bool/int type confusion.
+        self.assertEqual(model_mismatch(b'{"case":"a","case":"b"}', exp), "invalid JSON")
+        self.assertEqual(model_mismatch(b'{"remaining_ms":NaN}', {"remaining_ms": 1}), "invalid JSON")
+        self.assertEqual(model_mismatch(json.dumps({"n": True}).encode(), {"n": 1}), "wrong n")
+        # Nested dict key order must compare canonically.
+        self.assertIsNone(model_mismatch(b'{"m":{"b":2,"a":1}}', {"m": {"a": 1, "b": 2}}))
+
+        # All-zero placeholder digest in check_lifetime_terminal must fail closed.
+        import test_tier0_e2e as tier
+
+        elf, volume, a, b, answers, table = LINUX_LIFETIME["x86_64"]
+        row = dict(
+            arch="x86_64", launch=tier.PROGRAM_PATH, program_sha256=elf, volume_sha256=volume,
+            host_checks=["reject-missing-pin", "repeat-build", "verify", "reject-wrong-pin",
+                         "reject-changed-esp", "verify-after-shutdown"],
+            stop="exit", returncode=0, console_sha256=digest(tier.DONE),
+            linux_raw_sha256=(a, b), linux_answers_sha256=answers, answers_sha256=answers,
+            linux_table_sha256=table, table_sha256=table,
+            file_bytes=21824, audit_count=1, returns=64, buffers=56,
+        )
+        for name in ("efi", "builder", "firmware", "vars_template", "selector", "before", "after", "file"):
+            row[name + "_sha256"] = digest(name.encode())
+        row["expected_disk_sha256"] = row["after_sha256"]
+        check_lifetime_terminal("x86_64", row)
+        bad_zero = {**row, "firmware_sha256": "0" * 64}
+        with self.assertRaises(LifetimeMismatch):
+            check_lifetime_terminal("x86_64", bad_zero)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="GFT.03 G1 Tier 0 syscall E2E harness")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--bin", type=Path, help="Compiled fos-nucleus-region binary (Simulated)")
     mode.add_argument("--image-tool", type=Path, help="Host fos-image for signed guest disks (Native)")
+    mode.add_argument("--unit", action="store_true", help="Run offline unit tests")
     parser.add_argument("--efi-x86_64", type=Path)
     parser.add_argument("--efi-aarch64", type=Path)
     parser.add_argument("--timeout", type=float)
     args = parser.parse_args()
+    sys.path.insert(0, str(ROOT / "scripts"))
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Gft03UnitTests)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
     if args.timeout is None:
         args.timeout = 30 if args.bin else 300
     if not 0 < args.timeout < math.inf:
         parser.error("timeout must be positive and finite")
-    sys.path.insert(0, str(ROOT / "scripts"))
     images = {"x86_64": args.efi_x86_64, "aarch64": args.efi_aarch64}
     selected = {arch: path for arch, path in images.items() if path is not None}
     if args.image_tool:

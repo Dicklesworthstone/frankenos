@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -1759,7 +1760,11 @@ def registry(root: Path = ROOT) -> dict[str, Any]:
 
 def tier0_calls(arch: str, rows: dict[str, Any]) -> list[str]:
     """The frozen denominator."""
-    return sorted(row["name"] for row in rows["syscalls"] if row.get("target_tier") == 0 and f"{arch}_nr" in row)
+    return sorted(
+        row["name"]
+        for row in rows["syscalls"]
+        if type(row.get("target_tier")) is int and row["target_tier"] == 0 and f"{arch}_nr" in row
+    )
 
 
 def unique_fields(pairs):
@@ -2189,6 +2194,25 @@ def probe_observation(event, result, elf, probes):
         raise ValueError("different Tier 0 probe console")
 
 
+_SCRATCH_ROOTS: dict[int, list[str]] = {}
+
+
+def _cleanup_scratch_root(raw_root: str) -> None:
+    """Remove a passed Tier 0 guest scratch dir only when strictly inside safe_scratch_base()."""
+    import test_frm02_e2e as frame
+
+    try:
+        path = Path(raw_root)
+        if path.is_symlink() or not path.is_dir():
+            return
+        base = frame.safe_scratch_base().resolve()
+        resolved = path.resolve()
+        if resolved != base and base in resolved.parents:
+            shutil.rmtree(resolved, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def boot(tool: Path, efi: Path, event: dict[str, Any], elf: bytes, timeout_s: float,
          *, child: bool = False, applet: dict[str, Any] | None = None,
          probes: tuple[str, ...] = ()) -> bytes | None:
@@ -2205,6 +2229,8 @@ def boot(tool: Path, efi: Path, event: dict[str, Any], elf: bytes, timeout_s: fl
     try:
         guest = signed_guest(tool, efi, sample, elf, timeout_s, launch, extra, done, volume)
     finally:
+        if isinstance(sample.get("root"), str) and sample["root"]:
+            _SCRATCH_ROOTS.setdefault(id(event), []).append(sample["root"])
         for key in ("efi_sha256", "program_sha256", "volume_sha256", "before_sha256", "after_sha256",
                     "stop", "returncode", "firmware_sha256", "vars_template_sha256", "selector_sha256",
                     "host_checks", "stack_depth", "held_ms"):
@@ -2250,15 +2276,21 @@ def check_child(tool, efi, timeout_s, rows, event, sample):
 
     child = child_program(event["arch"], rows)
     event["child_sha256"] = hashlib.sha256(child.elf).hexdigest()
-    data = boot(tool, efi, sample, child.elf, timeout_s, child=True)
-    if data is None:
-        raise FileNotFoundError(sample["detail"])
-    if sample["efi_sha256"] != event["efi_sha256"] or sample["program_sha256"] != event["child_sha256"]:
-        raise ValueError("child boot used different inputs")
-    event["child_clock"] = sample["child_clock"]
-    event["child_hz"] = child.table.CLK_TCK
-    event["child_usages"] = child_times(child, data)
-    frame.frame_evidence.child_cpu(event["child_usages"], event["child_hz"])
+    _SCRATCH_ROOTS.pop(id(sample), None)
+    try:
+        data = boot(tool, efi, sample, child.elf, timeout_s, child=True)
+        if data is None:
+            raise FileNotFoundError(sample["detail"])
+        if sample["efi_sha256"] != event["efi_sha256"] or sample["program_sha256"] != event["child_sha256"]:
+            raise ValueError("child boot used different inputs")
+        event["child_clock"] = sample["child_clock"]
+        event["child_hz"] = child.table.CLK_TCK
+        event["child_usages"] = child_times(child, data)
+        frame.frame_evidence.child_cpu(event["child_usages"], event["child_hz"])
+        for root in _SCRATCH_ROOTS.pop(id(sample), ()):
+            _cleanup_scratch_root(root)
+    finally:
+        _SCRATCH_ROOTS.pop(id(sample), None)
 
 
 def check_programs(tool, efi, timeout_s, rows, event):
@@ -2271,19 +2303,25 @@ def check_programs(tool, efi, timeout_s, rows, event):
             if kind == "child":
                 check_child(tool, efi, timeout_s, rows, event, sample)
             else:
-                data = boot(tool, efi, sample, applet_program(arch), timeout_s, applet=event["applet"])
-                if data is None:
-                    raise FileNotFoundError(sample["detail"])
-                if sample["efi_sha256"] != event["efi_sha256"]:
-                    raise ValueError("BusyBox boot used a different EFI")
-                event["applet_lines"] = sample["applet_lines"]
+                _SCRATCH_ROOTS.pop(id(sample), None)
+                try:
+                    data = boot(tool, efi, sample, applet_program(arch), timeout_s, applet=event["applet"])
+                    if data is None:
+                        raise FileNotFoundError(sample["detail"])
+                    if sample["efi_sha256"] != event["efi_sha256"]:
+                        raise ValueError("BusyBox boot used a different EFI")
+                    event["applet_lines"] = sample["applet_lines"]
+                    for root in _SCRATCH_ROOTS.pop(id(sample), ()):
+                        _cleanup_scratch_root(root)
+                finally:
+                    _SCRATCH_ROOTS.pop(id(sample), None)
             sample["status"] = "passed"
         except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
             detail = "host command timed out" if isinstance(exc, subprocess.TimeoutExpired) else "missing input or guest"
             sample.update(status="did-not-run", detail=detail)
             if event["status"] == "passed":
                 event.update(status="did-not-run", detail=detail)
-        except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+        except (KeyError, OSError, TypeError, ValueError, struct.error, subprocess.SubprocessError) as exc:
             detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
             sample.update(wrong(sample, detail))
             if sample["status"] == "failed":
@@ -2310,29 +2348,40 @@ def check_table(tool, efi, timeout_s, rows, program, entry, event):
         missing = "fos-image" if event["builder_sha256"] is None else f"{arch} EFI image"
         event.update(status="did-not-run", detail=f"missing {missing}")
         return
+    _SCRATCH_ROOTS.pop(id(event), None)
     try:
-        event["efi_sha256"] = hashlib.sha256(efi.read_bytes()).hexdigest()
-        data = boot(tool, efi, event, program.elf, timeout_s, probes=tuple(program.table.rows))
-    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-        detail = "host command timed out" if isinstance(exc, subprocess.TimeoutExpired) else "missing input or guest"
-        event.update(status="did-not-run", detail=detail)
-        return
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        event.update(wrong(event, str(exc) if isinstance(exc, ValueError) else type(exc).__name__))
-        return
-    if data is None:
-        event["status"] = "did-not-run"
-        return
-    try:
-        found, event["console_sha256"] = compare_guest(program, data, entry)
-    except (KeyError, OSError, TypeError, ValueError) as exc:
-        event.update(wrong(event, str(exc)))
-        return
-    problems = verdict(found, entry["open"])
-    event.update(problems=problems, counts=counts(arch, found, rows),
-                 changed=[name for name, why in found.items() if (name in entry["open"]) != bool(why)],
-                 differences={name: why for name, why in found.items() if why},
-                 **(wrong(event, problems[0]) if problems else dict(status="passed", detail="ok")))
+        try:
+            event["efi_sha256"] = hashlib.sha256(efi.read_bytes()).hexdigest()
+            data = boot(tool, efi, event, program.elf, timeout_s, probes=tuple(program.table.rows))
+        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+            detail = "host command timed out" if isinstance(exc, subprocess.TimeoutExpired) else "missing input or guest"
+            event.update(status="did-not-run", detail=detail)
+            return
+        except (KeyError, OSError, TypeError, ValueError, struct.error, subprocess.SubprocessError) as exc:
+            event.update(wrong(event, str(exc) if isinstance(exc, ValueError) else type(exc).__name__))
+            return
+        if data is None:
+            event["status"] = "did-not-run"
+            return
+        try:
+            found, event["console_sha256"] = compare_guest(program, data, entry)
+        except FileNotFoundError:
+            event.update(status="did-not-run", detail="missing Linux layouts")
+            return
+        except (KeyError, OSError, TypeError, ValueError, struct.error) as exc:
+            detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            event.update(wrong(event, detail))
+            return
+        problems = verdict(found, entry["open"])
+        event.update(problems=problems, counts=counts(arch, found, rows),
+                     changed=[name for name, why in found.items() if (name in entry["open"]) != bool(why)],
+                     differences={name: why for name, why in found.items() if why},
+                     **(wrong(event, problems[0]) if problems else dict(status="passed", detail="ok")))
+        if not problems:
+            for root in _SCRATCH_ROOTS.pop(id(event), ()):
+                _cleanup_scratch_root(root)
+    finally:
+        _SCRATCH_ROOTS.pop(id(event), None)
     check_programs(tool, efi, timeout_s, rows, event)
 
 
@@ -2365,7 +2414,7 @@ def run(tool: Path | None, images: dict[str, Path | None], timeout_s: float) -> 
             continue
         try:
             check_table(tool, efi, timeout_s, rows, program, record[arch], event)
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, struct.error):
             event.update(status="failed", detail="invalid Tier 0 observation")
         if event["status"] == "passed" and not inputs.matches(arch, event):
             event.update(status="failed", detail="source, builder or EFI changed during observation")
@@ -2391,16 +2440,111 @@ def record_linux(images: dict[str, Path], kernel: str) -> dict[str, Any]:
     return record
 
 
+def _run_unit_tests() -> int:
+    import unittest
+    from unittest import mock
+
+    import test_frm02_e2e as frame
+
+    class Tier0UnitTests(unittest.TestCase):
+        def test_tier0_calls_rejects_bool_and_float_target_tier(self) -> None:
+            fake = {
+                "syscalls": [
+                    {"name": "read", "target_tier": 0, "x86_64_nr": 0},
+                    {"name": "write", "target_tier": False, "x86_64_nr": 1},
+                    {"name": "close", "target_tier": 0.0, "x86_64_nr": 3},
+                ]
+            }
+            self.assertEqual(tier0_calls("x86_64", fake), ["read"])
+
+        def test_check_table_redacts_oserror_and_marks_missing_layouts_did_not_run(self) -> None:
+            rows = registry()
+            rec = reference()["x86_64"]
+            prog = build("x86_64", rows)
+            with tempfile.TemporaryDirectory(dir=frame.safe_scratch_base()) as td:
+                efi = Path(td) / "x.efi"
+                efi.write_bytes(b"efi")
+                # 1. FileNotFoundError during compare_guest (missing linux_abi_layouts.json) -> did-not-run, no host path leak.
+                ev_missing: dict[str, Any] = {
+                    "arch": "x86_64",
+                    "case": "dev-linux",
+                    "attempt": "t-1",
+                    "status": "failed",
+                    "builder_sha256": "a" * 64,
+                }
+                with (
+                    mock.patch(f"{__name__}.boot", return_value=b"data"),
+                    mock.patch(
+                        f"{__name__}.compare_guest",
+                        side_effect=FileNotFoundError("/SECRET/PATH/linux_abi_layouts.json"),
+                    ),
+                ):
+                    check_table(Path("tool"), efi, 1.0, rows, prog, rec, ev_missing)
+                self.assertEqual(ev_missing["status"], "did-not-run")
+                self.assertNotIn("/SECRET/PATH", ev_missing["detail"])
+
+                # 2. PermissionError / OSError during compare_guest -> failed with redacted type name, no host path leak.
+                ev_perm: dict[str, Any] = {
+                    "arch": "x86_64",
+                    "case": "dev-linux",
+                    "attempt": "t-2",
+                    "status": "failed",
+                    "builder_sha256": "a" * 64,
+                }
+                with (
+                    mock.patch(f"{__name__}.boot", return_value=b"data"),
+                    mock.patch(
+                        f"{__name__}.compare_guest",
+                        side_effect=PermissionError("/SECRET/PATH/linux_abi_layouts.json"),
+                    ),
+                ):
+                    check_table(Path("tool"), efi, 1.0, rows, prog, rec, ev_perm)
+                self.assertEqual(ev_perm["status"], "failed")
+                self.assertEqual(ev_perm["detail"], "PermissionError")
+                self.assertNotIn("/SECRET/PATH", ev_perm["detail"])
+
+                # 3. struct.error during boot does NOT crash check_table / run across arches.
+                ev_struct: dict[str, Any] = {
+                    "arch": "x86_64",
+                    "case": "dev-linux",
+                    "attempt": "t-3",
+                    "status": "failed",
+                    "builder_sha256": "a" * 64,
+                }
+                with mock.patch(f"{__name__}.boot", side_effect=struct.error("bad gpt")):
+                    check_table(Path("tool"), efi, 1.0, rows, prog, rec, ev_struct)
+                self.assertEqual(ev_struct["status"], "failed")
+                self.assertEqual(ev_struct["detail"], "error")
+
+        def test_cleanup_scratch_root_only_deletes_children_inside_safe_scratch_base(self) -> None:
+            base = frame.safe_scratch_base()
+            inside = Path(tempfile.mkdtemp(prefix="tier0-unit-", dir=base))
+            (inside / "guest.img").write_bytes(b"x")
+            _cleanup_scratch_root(str(inside))
+            self.assertFalse(inside.exists())
+            # Must NEVER delete paths outside safe_scratch_base (or non-existent /PRIVATE).
+            _cleanup_scratch_root("/PRIVATE")
+            _cleanup_scratch_root(str(ROOT))
+            self.assertTrue(ROOT.is_dir())
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tier0UnitTests)
+    res = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if res.wasSuccessful() else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--bin", type=Path, help="the host's fos-image")
     parser.add_argument("--timeout", type=float, default=240.0, help="longest run of a guest, in seconds")
     parser.add_argument("--write-programs", type=Path, metavar="DIR", help="only write tier0-<arch> to this directory")
     parser.add_argument("--record", metavar="KERNEL", help="write the Linux record from the volumes of a run on KERNEL")
+    parser.add_argument("--unit", action="store_true", help="run offline unit tests for verifier controls")
     for arch in ARCHES:
         parser.add_argument(f"--efi-{arch}", type=Path)
         parser.add_argument(f"--linux-volume-{arch}", type=Path, help="with --record")
     args = parser.parse_args()
+    if args.unit:
+        return _run_unit_tests()
     if not 0 < args.timeout < math.inf:
         parser.error("--timeout takes a positive number of seconds")
     if args.write_programs:

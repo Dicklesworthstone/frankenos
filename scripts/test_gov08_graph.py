@@ -63,10 +63,10 @@ TITLE_TASK_RE = re.compile(r"^([A-Z]{3}\.\d{2})\b")
 TITLE_UCR_RE = re.compile(r"^(UCR-\d{2})\b")
 UPSTREAM_RE = re.compile(r"•\s+([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)")
 WAITS_ON_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])waits-on:\s*([A-Za-z0-9._-]+(?:\s+G[0-5])?)",
+    r"(?<![A-Za-z0-9_-])waits-on:[ \t]*([A-Za-z0-9._-]+)(?:[ \t]+(G[0-5])(?![A-Za-z0-9_-]))?",
     re.IGNORECASE,
 )
-WAITS_ON_TASK_RE = re.compile(r"^([A-Z]{3}\.\d{2})(?:\s+G([0-5]))?$")
+WAITS_ON_TASK_RE = re.compile(r"^([A-Z]{3}\.\d{2})$")
 
 ALLOWED_PROSE_DEPS = frozenset({
     ("GOV.08", "review rounds (§36)"),
@@ -106,7 +106,10 @@ def _strict_json_loads(raw: str) -> object:
             out[k] = v
         return out
 
-    return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
+    try:
+        return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
 
 
 def _git_source_identity(repo_root: Path) -> tuple[str, str]:
@@ -128,7 +131,7 @@ def _git_source_identity(repo_root: Path) -> tuple[str, str]:
                     tree = proc.stdout.strip()
                 else:
                     rev = proc.stdout.strip()
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
     return rev, tree
 
@@ -203,48 +206,70 @@ def parse_plan_tasks(plan_text: str) -> dict[str, dict[str, Any]]:
 
 
 def parse_plan_s331(plan_text: str, plan_tasks: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Dynamically parse §33.1 split tables, readiness/exception rules, and §33.2 gate list."""
+    """Dynamically parse §33.1 split tables, readiness/exception rules, and §33.2 gate/terminal tables."""
     m331 = re.search(r"^### 33\.1 .*?\n(.*?)(?=^### 33\.2 |\Z)", plan_text, re.M | re.S)
     if m331 is None:
-        return dict(present=False)
+        raise GraphParseError("missing '### 33.1' section in plan_text")
     s331 = m331.group(1)
 
-    def _extract_table(header_prefix: str) -> list[list[str]]:
-        start = s331.find(header_prefix)
+    def _require_known_tasks(text: str, context: str, *, exclude: str | None = None) -> list[str]:
+        tokens = TASK_TOKEN_RE.findall(text)
+        unknown = [t for t in tokens if t not in plan_tasks]
+        if unknown:
+            raise GraphParseError(f"unknown task ID(s) {unknown} in {context}")
+        return [t for t in tokens if t != exclude]
+
+    def _extract_table(section_text: str, header_prefix: str, min_cols: int, label: str) -> list[list[str]]:
+        start = section_text.find(header_prefix)
         if start == -1:
-            raise GraphParseError(f"missing §33.1 table starting with {header_prefix!r}")
-        end = s331.find("\n\n", start)
-        block = s331[start : (end if end != -1 else len(s331))]
+            raise GraphParseError(f"missing {label} table starting with {header_prefix!r}")
+        end = section_text.find("\n\n", start)
+        block = section_text[start : (end if end != -1 else len(section_text))]
         rows_out: list[list[str]] = []
         for ln in block.splitlines()[2:]:
             if not ln.strip().startswith("|"):
                 continue
-            rows_out.append([c.strip() for c in ln.strip().strip("|").split("|")])
+            cols = [c.strip() for c in ln.strip().strip("|").split("|")]
+            if len(cols) < min_cols:
+                raise GraphParseError(
+                    f"malformed {label} table row (expected >= {min_cols} cols): {ln.strip()}"
+                )
+            rows_out.append(cols)
+        if not rows_out:
+            raise GraphParseError(f"empty {label} table starting with {header_prefix!r}")
         return rows_out
 
     # Table 1: arrow splits (first 4 rows at G0, remaining 5 rows at G1 per §33.1 prose).
     arrow_splits: list[dict[str, Any]] = []
-    for idx, cols in enumerate(_extract_table("| Prerequisite | Evidence that unlocks consumers")):
+    for idx, cols in enumerate(
+        _extract_table(s331, "| Prerequisite | Evidence that unlocks consumers", 3, "§33.1")
+    ):
         gate = 0 if idx < 4 else 1
-        steps = [TASK_TOKEN_RE.findall(part) for part in cols[0].split("→")]
-        extra_col = [t for t in TASK_TOKEN_RE.findall(cols[2]) if t in plan_tasks]
+        steps = [_require_known_tasks(part, f"§33.1 table 1 row {idx + 1}") for part in cols[0].split("→")]
+        extra_col = _require_known_tasks(cols[2], f"§33.1 table 1 extra col row {idx + 1}")
         arrow_splits.append(dict(gate=gate, steps=steps, extra_col=extra_col, raw_arrow=cols[0]))
 
     # Table 2: additional acceptance rules.
     extra_rules: list[dict[str, Any]] = []
-    for cols in _extract_table("| Gate and producer | Readiness consumed"):
+    for cols in _extract_table(s331, "| Gate and producer | Readiness consumed", 3, "§33.1"):
         gm = re.search(r"G([0-5])", cols[0])
         tm = TASK_TOKEN_RE.search(cols[0])
         if gm is None or tm is None:
             raise GraphParseError(f"malformed §33.1 table 2 row: {cols}")
         gate = int(gm.group(1))
         prod = tm.group(1)
+        if prod not in plan_tasks:
+            raise GraphParseError(f"unknown producer task {prod!r} in §33.1 table 2")
         is_split = "No early" not in cols[1]
         all_consumers_ready = (
             "All direct" in cols[1] or "every direct" in cols[1].lower()
         )
-        ready_extra_consumers = [t for t in TASK_TOKEN_RE.findall(cols[1]) if t in plan_tasks and t != prod]
-        extra_subjects = [t for t in TASK_TOKEN_RE.findall(cols[2]) if t in plan_tasks and t != prod]
+        ready_extra_consumers = _require_known_tasks(
+            cols[1], f"§33.1 table 2 readiness col ({prod})", exclude=prod
+        )
+        extra_subjects = _require_known_tasks(
+            cols[2], f"§33.1 table 2 subjects col ({prod})", exclude=prod
+        )
         include_all_same_gate_consumers = "every G1 consumer" in cols[2]
         extra_rules.append(
             dict(
@@ -260,16 +285,19 @@ def parse_plan_s331(plan_text: str, plan_tasks: dict[str, dict[str, Any]]) -> di
 
     # Table 3: checks that consume subjects they qualify.
     split_table3: list[dict[str, Any]] = []
-    for cols in _extract_table("| Gate | Split producer | Extra integration subjects |"):
+    for cols in _extract_table(s331, "| Gate | Split producer | Extra integration subjects |", 3, "§33.1"):
         gm = re.search(r"G([0-5])", cols[0])
         tm = TASK_TOKEN_RE.search(cols[1])
         if gm is None or tm is None:
             raise GraphParseError(f"malformed §33.1 table 3 row: {cols}")
+        prod = tm.group(1)
+        if prod not in plan_tasks:
+            raise GraphParseError(f"unknown producer task {prod!r} in §33.1 table 3")
         split_table3.append(
             dict(
                 gate=int(gm.group(1)),
-                producer=tm.group(1),
-                extra_subjects=[t for t in TASK_TOKEN_RE.findall(cols[2]) if t in plan_tasks],
+                producer=prod,
+                extra_subjects=_require_known_tasks(cols[2], f"§33.1 table 3 ({prod})"),
             )
         )
 
@@ -284,6 +312,11 @@ def parse_plan_s331(plan_text: str, plan_tasks: dict[str, dict[str, Any]]) -> di
         "`REL.07` consumes the individual G3 results" in s331
         and "never takes its own verdict or the G3 verdict as an input" in s331
     )
+    rel07_row = plan_tasks.get("REL.07")
+    if rel07_row is not None and rel07_row.get("prose_deps") and not rel07_exception:
+        raise GraphParseError(
+            "REL.07 declares §33.1 prose dependency but §33.1 REL.07 exception prose was not found"
+        )
     upstream_alternatives_rule = "**Upstream alternatives.**" in s331
     three_lab_gft03_rtm01 = (
         "Each of the three final lab checks feeding `GFT.03` consumes both full `GFT.03` and `RTM.01`"
@@ -295,19 +328,46 @@ def parse_plan_s331(plan_text: str, plan_tasks: dict[str, dict[str, Any]]) -> di
     m_lbc07 = re.search(r"`LBC\.07`[^\n]+G3 increment additionally consumes ([^\n]+?)\.\s", s331)
     if m_lbc07:
         prose_g3_additions.append(
-            ("LBC.07", 3, [t for t in TASK_TOKEN_RE.findall(m_lbc07.group(1)) if t in plan_tasks])
+            ("LBC.07", 3, _require_known_tasks(m_lbc07.group(1), "§33.1 LBC.07 G3 addition"))
         )
     m_rel05 = re.search(r"`REL\.05`[^\n]+then consumes ([^\n]+?)\s+at G3", s331)
     if m_rel05:
         prose_g3_additions.append(
-            ("REL.05", 3, [t for t in TASK_TOKEN_RE.findall(m_rel05.group(1)) if t in plan_tasks])
+            ("REL.05", 3, _require_known_tasks(m_rel05.group(1), "§33.1 REL.05 G3 addition"))
         )
 
-    # Parse §33.2 gate headers dynamically.
+    # Parse §33.2 gate headers and normative terminal-task table dynamically.
     m332 = re.search(r"^### 33\.2 Gates\n(.*?)(?=^### 33\.3 |\Z)", plan_text, re.M | re.S)
-    gates_found = sorted(
-        {int(g) for g in re.findall(r"^\*\*G([0-5])\s*—", m332.group(1), re.M)}
-    ) if m332 else list(range(6))
+    if m332 is None:
+        raise GraphParseError("missing '### 33.2 Gates' section in plan_text")
+    s332 = m332.group(1)
+    gates_found = sorted({int(g) for g in re.findall(r"^\*\*G([0-5])\s*—", s332, re.M)})
+    required_gates = sorted(
+        {gi for row in plan_tasks.values() for gi in range(row["gate_start"], row["gate_end"] + 1)}
+    )
+    missing_gates = sorted(set(required_gates) - set(gates_found))
+    if missing_gates:
+        raise GraphParseError(
+            f"missing §33.2 gate header(s) for gates used in §33.4: {[f'G{g}' for g in missing_gates]}"
+        )
+
+    s332_terminals: list[tuple[str, int, str]] = []
+    seen_s332_terminals: set[str] = set()
+    for cols in _extract_table(s332, "| Final gate | Terminal tasks |", 2, "§33.2"):
+        gm = GATE_LABEL_RE.match(cols[0])
+        if gm is None:
+            raise GraphParseError(f"malformed §33.2 terminal table gate cell: {cols[0]!r}")
+        gi = int(gm.group(1))
+        for tok in cols[1].split():
+            if not TASK_ID_RE.match(tok):
+                raise GraphParseError(f"malformed §33.2 terminal table task token: {tok!r}")
+            if tok not in plan_tasks:
+                raise GraphParseError(f"unknown §33.2 terminal table task: {tok!r}")
+            if tok in seen_s332_terminals:
+                raise GraphParseError(f"duplicate §33.2 terminal table task: {tok!r}")
+            seen_s332_terminals.add(tok)
+            s332_terminals.append((tok, gi, "full"))
+    s332_terminals.sort()
 
     return dict(
         present=True,
@@ -321,6 +381,7 @@ def parse_plan_s331(plan_text: str, plan_tasks: dict[str, dict[str, Any]]) -> di
         three_lab_gft03_rtm01=three_lab_gft03_rtm01,
         prose_g3_additions=prose_g3_additions,
         gates=gates_found,
+        s332_terminals=s332_terminals,
     )
 
 
@@ -478,6 +539,16 @@ def derive_expected_canonical_graph(
         for tid, row in plan_tasks.items()
         if tid not in direct_dep_targets
     )
+    if s331.get("present"):
+        s332_terminals = s331.get("s332_terminals", [])
+        if s332_terminals != expected_plan_terminals:
+            missing_t = sorted(set(expected_plan_terminals) - set(s332_terminals))
+            extra_t = sorted(set(s332_terminals) - set(expected_plan_terminals))
+            raise GraphParseError(
+                "§33.2 terminal table diverges from §33.4 leaves: "
+                f"missing={[_fmt_node(k) for k in missing_t[:5]]} "
+                f"unexpected={[_fmt_node(k) for k in extra_t[:5]]}"
+            )
     has_consumer = {prod for (_cons, prod) in edge_roles}
     expected_expanded_terminals = sorted(n for n in expected_nodes if n not in has_consumer)
 
@@ -636,6 +707,14 @@ def build_typed_bead_graph(
         raw_deps = row.get("dependencies")
         if raw_deps is not None and not isinstance(raw_deps, list):
             raise GraphParseError(f"bead {bid!r} dependencies must be a list")
+        raw_labels = row.get("labels")
+        if raw_labels is not None and (
+            not isinstance(raw_labels, list) or any(not isinstance(lbl, str) for lbl in raw_labels)
+        ):
+            raise GraphParseError(f"bead {bid!r} labels must be a list of strings")
+        raw_title = row.get("title")
+        if raw_title is not None and not isinstance(raw_title, str):
+            raise GraphParseError(f"bead {bid!r} title must be a string")
         by_id[bid] = row
 
     blocks_adj: dict[str, list[str]] = {bid: [] for bid in by_id}
@@ -710,7 +789,9 @@ def extract_readiness_splits(
 
     missing_peer: list[tuple[str, str]] = []
     disconnected: list[tuple[str, str, list[str]]] = []
-    for (tid, gi), int_id in sorted(integrations):
+    for (tid, gi), int_id in sorted(
+        integrations, key=lambda item: (item[0][0], -1 if item[0][1] is None else item[0][1], item[1])
+    ):
         peers = readiness_by_key.get((tid, gi), [])
         label_k = f"{tid}@G{gi}" if gi is not None else tid
         if not peers:
@@ -1302,19 +1383,21 @@ def verify_plan_vs_beads(
             continue
         test_parents = parent_adj.get(test_id, [])
         actual_owner = test_parents[0] if len(test_parents) == 1 else None
-        if decl_owner is not None and actual_owner is not None and decl_owner != actual_owner:
-            msg = f"e2e_assignment_owner_mismatch:{test_id}:declared={decl_owner}:actual={actual_owner}:unit={unit_id}"
+        if decl_owner is not None and actual_owner != decl_owner:
+            actual_disp = actual_owner if actual_owner is not None else test_parents
+            msg = f"e2e_assignment_owner_mismatch:{test_id}:declared={decl_owner}:actual={actual_disp}:unit={unit_id}"
             e2e_failures.append(msg)
             structured_e2e_mismatches.append(
-                dict(code="e2e_assignment_owner_mismatch", test=test_id, declared_owner=decl_owner, actual_owner=actual_owner, unit=unit_id)
+                dict(code="e2e_assignment_owner_mismatch", test=test_id, declared_owner=decl_owner, actual_owner=actual_disp, unit=unit_id)
             )
             continue
         unit_parents = parent_adj.get(unit_id, [])
-        if decl_owner is not None and len(unit_parents) == 1 and unit_parents[0] != decl_owner:
-            msg = f"e2e_unit_owner_mismatch:{test_id}:declared={decl_owner}:unit_parent={unit_parents[0]}:unit={unit_id}"
+        if decl_owner is not None and (len(unit_parents) != 1 or unit_parents[0] != decl_owner):
+            unit_parent_disp = unit_parents[0] if len(unit_parents) == 1 else unit_parents
+            msg = f"e2e_unit_owner_mismatch:{test_id}:declared={decl_owner}:unit_parent={unit_parent_disp}:unit={unit_id}"
             e2e_failures.append(msg)
             structured_e2e_mismatches.append(
-                dict(code="e2e_unit_owner_mismatch", test=test_id, declared_owner=decl_owner, unit_parent=unit_parents[0], unit=unit_id)
+                dict(code="e2e_unit_owner_mismatch", test=test_id, declared_owner=decl_owner, unit_parent=unit_parent_disp, unit=unit_id)
             )
             continue
 
@@ -1556,13 +1639,14 @@ def check_waits_on_prerequisites(
         seen_targets: set[str] = set()
         for text in sources:
             for match in WAITS_ON_RE.finditer(text):
-                raw = match.group(1).strip().rstrip(".,;:")
+                raw_tok = match.group(1).strip().rstrip(".,;:")
+                gate_tok = match.group(2)
                 targets: list[str] = []
-                if raw in by_id:
-                    targets.append(raw)
-                elif tm := WAITS_ON_TASK_RE.match(raw):
+                if raw_tok in by_id:
+                    targets.append(raw_tok)
+                elif tm := WAITS_ON_TASK_RE.match(raw_tok.upper()):
                     t_code = tm.group(1)
-                    t_gate = int(tm.group(2)) if tm.group(2) is not None else None
+                    t_gate = int(gate_tok[1]) if gate_tok is not None else None
                     for (ntask, ngate, _nrole), nid in sorted(obs_nodes.items()):
                         if ntask != t_code:
                             continue
@@ -1598,33 +1682,69 @@ def verify_ucr_reciprocal_links(
     links_checked = 0
     verified = 0
     failures: list[str] = []
-    cache: dict[Path, dict[str, str]] = {}
+    cache: dict[Path, dict[str, str] | str] = {}
+    projects_root = projects_dir.resolve()
 
-    def lookup(repo: str, pid: str) -> str | None:
+    def _safe_beads_path(repo_name: str) -> Path | None:
+        if not repo_name or repo_name in (".", "..") or "/" in repo_name or "\\" in repo_name:
+            return None
+        repo_dir = projects_root / repo_name
+        beads_dir = repo_dir / ".beads"
+        jp = beads_dir / "issues.jsonl"
+        try:
+            if repo_dir.is_symlink() or beads_dir.is_symlink() or jp.is_symlink():
+                return None
+            resolved_jp = jp.resolve()
+            if not resolved_jp.is_relative_to(projects_root):
+                return None
+        except OSError:
+            return None
+        return jp
+
+    def _has_exact_token(text: str, tok: str) -> bool:
+        return bool(re.search(rf"(?<![A-Za-z0-9_-]){re.escape(tok)}(?![A-Za-z0-9_-])", text))
+
+    def lookup(repo: str, pid: str) -> tuple[str | None, str | None]:
         if override_producers is not None:
-            return override_producers.get((repo, pid))
-        candidates = [projects_dir / repo / ".beads" / "issues.jsonl"]
+            return override_producers.get((repo, pid)), None
+        repo_names = [repo]
         if repo == "fastmcp_rust":
-            candidates.append(projects_dir / "fastmcp_rust-relwave" / ".beads" / "issues.jsonl")
-        for jp in candidates:
+            repo_names.append("fastmcp_rust-relwave")
+        saw_unsafe = False
+        first_err: str | None = None
+        for rname in repo_names:
+            jp = _safe_beads_path(rname)
+            if jp is None:
+                saw_unsafe = True
+                continue
             if not jp.is_file():
                 continue
             if jp not in cache:
                 idx: dict[str, str] = {}
-                with jp.open(encoding="utf-8", errors="ignore") as fh:
-                    for line in fh:
-                        if not line.strip():
-                            continue
-                        try:
+                try:
+                    with jp.open(encoding="utf-8") as fh:
+                        for line_no, line in enumerate(fh, start=1):
+                            if not line.strip():
+                                continue
                             obj = _strict_json_loads(line)
-                        except ValueError:
-                            continue
-                        if isinstance(obj, dict) and isinstance(obj.get("id"), str):
-                            idx[obj["id"]] = line
-                cache[jp] = idx
-            if pid in cache[jp]:
-                return cache[jp][pid]
-        return None
+                            if not isinstance(obj, dict):
+                                raise ValueError(f"line {line_no} is not a JSON object")
+                            if isinstance(obj.get("id"), str):
+                                idx[obj["id"]] = line
+                    cache[jp] = idx
+                except (OSError, UnicodeError, ValueError) as exc:
+                    cache[jp] = f"corrupt_or_unreadable_producer:{rname}:{exc}"
+            cached = cache[jp]
+            if isinstance(cached, str):
+                first_err = first_err or cached
+                continue
+            if pid in cached:
+                return cached[pid], None
+        if first_err is not None:
+            return None, first_err
+        if saw_unsafe:
+            return None, f"unsafe_producer_path:{repo}/{pid}"
+        return None, None
 
     for row in sorted(ucrs, key=lambda r: r["title"]):
         ucr_id = TITLE_UCR_RE.match(row["title"]).group(1)
@@ -1635,10 +1755,12 @@ def verify_ucr_reciprocal_links(
             continue
         for repo, pid in matches:
             links_checked += 1
-            raw = lookup(repo, pid)
-            if raw is None:
+            raw, err = lookup(repo, pid)
+            if err is not None:
+                failures.append(f"{err}:{row['id']}:{ucr_id}")
+            elif raw is None:
                 failures.append(f"missing_producer:{row['id']}:{ucr_id}:{repo}/{pid}")
-            elif row["id"] in raw or ucr_id in raw:
+            elif _has_exact_token(raw, row["id"]) or _has_exact_token(raw, ucr_id):
                 verified += 1
             else:
                 failures.append(f"missing_reciprocal_ref:{row['id']}:{ucr_id}:{repo}/{pid}")
@@ -1662,7 +1784,16 @@ def inspect_owner_decision(agents_path: Path) -> dict[str, Any]:
             excerpt=None,
             distinct_from_graph_validation=True,
         )
-    text = agents_path.read_text(encoding="utf-8")
+    try:
+        text = agents_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        return dict(
+            recorded=False,
+            source=str(agents_path),
+            excerpt=None,
+            error=str(exc),
+            distinct_from_graph_validation=True,
+        )
     m = re.search(
         r"The owner approved moving from plan review to OS implementation on [^\n*]+", text
     )
@@ -2243,8 +2374,16 @@ def run_exhaustive_single_defect_audit(
     total_mut = sum(c["total"] for c in classes.values())
     total_exact = sum(c["exact_caught"] for c in classes.values())
     total_legacy = sum(c["legacy_caught"] for c in classes.values())
+    empty_class = next((name for name, c in classes.items() if not c["all_caught"]), None)
+    if first_missed is None and empty_class is not None:
+        first_missed = f"empty_or_failed_mutation_class:{empty_class}"
     return dict(
-        ok=(first_missed is None and total_exact == total_mut and total_mut > 0),
+        ok=(
+            first_missed is None
+            and total_exact == total_mut
+            and total_mut > 0
+            and all(c["all_caught"] for c in classes.values())
+        ),
         total_mutations=total_mut,
         exact_caught=total_exact,
         legacy_caught=total_legacy,
@@ -2574,7 +2713,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        plan_text = args.plan.read_text(encoding="utf-8")
+        plan_bytes = args.plan.read_bytes()
+        plan_sha = hashlib.sha256(plan_bytes).hexdigest()
+        plan_text = plan_bytes.decode("utf-8")
         plan_tasks = parse_plan_tasks(plan_text)
     except (GraphParseError, UnicodeError, OSError) as exc:
         print(json.dumps(dict(status="failed", run=run_id, error=f"invalid plan: {exc}"), indent=2))
@@ -2582,29 +2723,31 @@ def main(argv: list[str] | None = None) -> int:
 
     beads: list[dict[str, Any]] = []
     try:
-        with args.beads.open(encoding="utf-8") as fh:
-            for line_no, line in enumerate(fh, start=1):
-                if not line.strip():
-                    continue
-                try:
-                    row = _strict_json_loads(line)
-                except ValueError as exc:
-                    print(
-                        json.dumps(
-                            dict(status="failed", run=run_id, error=f"invalid JSONL line {line_no}: {exc}"),
-                            indent=2,
-                        )
+        beads_bytes = args.beads.read_bytes()
+        beads_sha = hashlib.sha256(beads_bytes).hexdigest()
+        beads_text = beads_bytes.decode("utf-8")
+        for line_no, line in enumerate(beads_text.splitlines(), start=1):
+            if not line.strip():
+                continue
+            try:
+                row = _strict_json_loads(line)
+            except ValueError as exc:
+                print(
+                    json.dumps(
+                        dict(status="failed", run=run_id, error=f"invalid JSONL line {line_no}: {exc}"),
+                        indent=2,
                     )
-                    return 1
-                if not isinstance(row, dict):
-                    print(
-                        json.dumps(
-                            dict(status="failed", run=run_id, error=f"invalid JSONL line {line_no}: expected JSON object"),
-                            indent=2,
-                        )
+                )
+                return 1
+            if not isinstance(row, dict):
+                print(
+                    json.dumps(
+                        dict(status="failed", run=run_id, error=f"invalid JSONL line {line_no}: expected JSON object"),
+                        indent=2,
                     )
-                    return 1
-                beads.append(row)
+                )
+                return 1
+            beads.append(row)
         graph = verify_plan_vs_beads(plan_tasks, beads, plan_text=plan_text)
         legacy = verify_plan_vs_beads_legacy(plan_tasks, beads)
     except (GraphParseError, UnicodeError, OSError) as exc:
@@ -2630,17 +2773,26 @@ def main(argv: list[str] | None = None) -> int:
     owner = inspect_owner_decision(args.agents)
     mutation_audit = (
         run_exhaustive_single_defect_audit(plan_tasks, beads, plan_text)
-        if args.full_mutation_audit
-        else None
+        if args.full_mutation_audit and graph["ok"]
+        else (
+            dict(ok=False, first_missed_by_exact="skipped_due_to_base_graph_failure", classes={})
+            if args.full_mutation_audit
+            else None
+        )
     )
     integrated_coverage_audit = (
         run_integrated_coverage_mutation_audit(plan_tasks, beads, plan_text)
-        if args.full_mutation_audit
-        else None
+        if args.full_mutation_audit and graph["ok"]
+        else (
+            dict(ok=False, first_missed="skipped_due_to_base_graph_failure")
+            if args.full_mutation_audit
+            else None
+        )
     )
 
     graph_ok = bool(
         graph["ok"]
+        and graph["exact_mode"]
         and ucr["ok"]
         and controls["ok"]
         and (mutation_audit is None or mutation_audit["ok"])
@@ -2649,6 +2801,7 @@ def main(argv: list[str] | None = None) -> int:
     status = "passed" if graph_ok else "failed"
     first_mismatch = (
         graph["first_failing_path"]
+        or (None if graph["exact_mode"] else "exact_mode_disabled")
         or ucr["first_failing_path"]
         or next(
             (f"negative_control_missed:{k}" for k, v in controls["cases"].items() if not v["caught"]),
@@ -2668,11 +2821,11 @@ def main(argv: list[str] | None = None) -> int:
             plan=str(args.plan.relative_to(ROOT)) if ROOT in args.plan.parents else str(args.plan),
             beads=str(args.beads.relative_to(ROOT)) if ROOT in args.beads.parents else str(args.beads),
             agents=str(args.agents.relative_to(ROOT)) if ROOT in args.agents.parents else str(args.agents),
-            plan_sha256=sha256_file(args.plan),
-            beads_jsonl_sha256=sha256_file(args.beads),
+            plan_sha256=plan_sha,
+            beads_jsonl_sha256=beads_sha,
         ),
-        plan_sha256=sha256_file(args.plan),
-        beads_jsonl_sha256=sha256_file(args.beads),
+        plan_sha256=plan_sha,
+        beads_jsonl_sha256=beads_sha,
         nonzero_counts=dict(
             plan_tasks=graph["plan_tasks"],
             due_increments=graph["due_increments_observed"],
@@ -3145,6 +3298,119 @@ class Gov08GraphUnitTests(unittest.TestCase):
             any("missing_required_edge:G1:readiness_to_full:FRM.06" in e for e in res_bad["edge_failures"]),
             f"expected missing_required_edge:G1:readiness_to_full:FRM.06, got {res_bad['edge_failures']}",
         )
+
+    def test_planted_negatives_detached_owner_waits_on_variants_ucr_hardening_and_s332_table(self) -> None:
+        """Planted-negative regressions for Wave 5 GOV.08 graph audit findings."""
+        import os
+        import tempfile
+
+        plan_text = DEFAULT_PLAN.read_text(encoding="utf-8")
+        plan_tasks = parse_plan_tasks(plan_text)
+        beads: list[dict[str, Any]] = []
+        with DEFAULT_BEADS.open(encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    beads.append(_strict_json_loads(line))  # type: ignore[arg-type]
+
+        # 1. Detached parent-child on a declared-owner work-unit MUST fail closed.
+        mut_detached_unit = _clone_beads(beads)
+        target_unit = next(
+            b for b in mut_detached_unit
+            if b["id"] == "fos-01nn"
+        )
+        target_unit["dependencies"] = [
+            d for d in target_unit.get("dependencies", []) if d.get("type") != "parent-child"
+        ]
+        r_du = verify_plan_vs_beads(plan_tasks, mut_detached_unit, plan_text=plan_text)
+        self.assertFalse(r_du["ok"])
+        self.assertTrue(any("e2e_unit_owner_mismatch" in e for e in r_du["e2e_failures"]), r_du["e2e_failures"])
+
+        # 2. Detached parent-child on a readiness-control test bead MUST fail closed.
+        mut_detached_test = _clone_beads(beads)
+        target_test = next(b for b in mut_detached_test if b["id"] == "fos-5jsv")
+        target_test["dependencies"] = [
+            d for d in target_test.get("dependencies", []) if d.get("type") != "parent-child"
+        ]
+        r_dt = verify_plan_vs_beads(plan_tasks, mut_detached_test, plan_text=plan_text)
+        self.assertFalse(r_dt["ok"])
+        self.assertTrue(
+            any("e2e_assignment_owner_mismatch" in e for e in r_dt["e2e_failures"]),
+            r_dt["e2e_failures"],
+        )
+
+        # 3. WAITS_ON_RE variants: bead-ID + gate suffix, newline + gate, and lowercase task/gate.
+        for variant in (
+            "waits-on: fos-902ae G1",
+            "waits-on: fos-902ae\nG1 follow-up",
+            "waits-on: FRM.07 g1",
+            "waits-on: frm.07",
+        ):
+            mut_w = _clone_beads(beads)
+            frm06_rdy = next(b for b in mut_w if b["id"] == "fos-5530c")
+            frm06_rdy["status"] = "open"
+            frm06_rdy["notes"] = variant
+            r_w = verify_plan_vs_beads(plan_tasks, mut_w, plan_text=plan_text)
+            self.assertFalse(r_w["ok"], f"variant {variant!r} failed open")
+            self.assertTrue(r_w["waits_on_failures"], f"variant {variant!r} had no waits_on_failures")
+
+        # 4. Normative §33.2 terminal table mismatch MUST raise GraphParseError.
+        mut_plan_s332 = plan_text.replace("GOV.05 GOV.08 REL.02", "GOV.05 GOV.08 GOV.01", 1)
+        self.assertNotEqual(mut_plan_s332, plan_text)
+        with self.assertRaises(GraphParseError):
+            verify_plan_vs_beads(plan_tasks, beads, plan_text=mut_plan_s332)
+
+        # 5. Missing ### 33.1 header or missing §33.2 gate header MUST raise GraphParseError (no silent fallback).
+        with self.assertRaises(GraphParseError):
+            parse_plan_s331(plan_text.replace("### 33.1 ", "### 33.X ", 1), plan_tasks)
+        with self.assertRaises(GraphParseError):
+            parse_plan_s331(plan_text.replace("**G1 —", "**Gate1 —", 1), plan_tasks)
+
+        # 6. Malformed labels / title types MUST raise GraphParseError instead of uncaught TypeError or spoof.
+        for bad_row in (
+            dict(id="b1", title="GOV.01 G0", labels=123, dependencies=[]),
+            dict(id="b1", title="GOV.01 G0", labels="not-terminal", dependencies=[]),
+            dict(id="b1", title=123, labels=["G0"], dependencies=[]),
+        ):
+            with self.assertRaises(GraphParseError):
+                build_typed_bead_graph([bad_row])
+
+        # 7. extract_readiness_splits handles mixed None and int gates without TypeError.
+        mixed_beads = [
+            dict(id="b-r", title="GOV.01 G0", labels=["G0", "readiness"], dependencies=[]),
+            dict(id="b-i1", title="GOV.01 G0", labels=["G0", "integration"], dependencies=[]),
+            dict(id="b-i2", title="GOV.01", labels=["integration"], dependencies=[]),
+        ]
+        split_res = extract_readiness_splits(mixed_beads, {"b-r": [], "b-i1": ["b-r"], "b-i2": []})
+        self.assertFalse(split_res["ok"])
+        self.assertTrue(split_res["missing_peer"])
+
+        # 8. UCR reciprocal link hardening: reject prefix spoof (fos-12 inside fos-123), path traversal, and corrupt JSONL.
+        spoof_ucr = [dict(id="fos-12", title="UCR-01 upstream", description="• demo/p-1")]
+        r_spoof = verify_ucr_reciprocal_links(
+            spoof_ucr, Path("/tmp"), override_producers={("demo", "p-1"): '{"id":"p-1","notes":"refs fos-123 and UCR-010"}'}
+        )
+        self.assertFalse(r_spoof["ok"])
+        r_exact = verify_ucr_reciprocal_links(
+            spoof_ucr, Path("/tmp"), override_producers={("demo", "p-1"): '{"id":"p-1","notes":"refs fos-12"}'}
+        )
+        self.assertTrue(r_exact["ok"])
+
+        scratch_parent = os.getenv("BIG_SCRATCH") or None
+        with tempfile.TemporaryDirectory(dir=scratch_parent) as td:
+            root = Path(td)
+            trav_ucr = [dict(id="fos-12", title="UCR-01 upstream", description="• ../escape/p-1")]
+            r_trav = verify_ucr_reciprocal_links(trav_ucr, root)
+            self.assertFalse(r_trav["ok"])
+            corrupt_dir = root / "badrepo" / ".beads"
+            corrupt_dir.mkdir(parents=True)
+            (corrupt_dir / "issues.jsonl").write_text('{"id":"p-1","a":1,"a":2}\n', encoding="utf-8")
+            corrupt_ucr = [dict(id="fos-12", title="UCR-01 upstream", description="• badrepo/p-1")]
+            r_corrupt = verify_ucr_reciprocal_links(corrupt_ucr, root)
+            self.assertFalse(r_corrupt["ok"])
+            self.assertTrue(
+                any("corrupt_or_unreadable_producer" in f for f in r_corrupt["failures"]),
+                r_corrupt["failures"],
+            )
 
 
 if __name__ == "__main__":
