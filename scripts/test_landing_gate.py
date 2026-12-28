@@ -4007,11 +4007,24 @@ class Landing(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "foreign or incomplete manifest"):
             gate.judge(dict(manifest, tree="another"), dict(manifest=manifest, receipts=[row]))
         # A lane that never asked rch has no such end, and cannot get one by printing rch's words.
-        here = dict(manifest, commands={"fmt": ["cargo", "fmt", "--all", "--check"]})
+        here = dict(manifest, commands={"fmt": ["python3", "fmt"]},
+                    files={name: ["hash", 1, False] for name in ("a.rs", "b/c.rs", "d.py")})
         for log in ("", lost_completion(), f"Error: {selection()}\n"):
             self.assertEqual(judged(("fmt", 1, log), manifest=here)["fmt"], gate.FAIL)
         with self.assertRaisesRegex(ValueError, "offload end of a local lane"):
             judged(("fmt", 1, "", waiting), manifest=here)
+        # The format lane passes only if it looked at every Rust file of the export (fos-4yd9l).
+        loose = gate.STILL_UNFORMATTED
+        done = f"fmt: 2 files, {loose} of them still unformatted\n"
+        self.assertEqual(judged(("fmt", 0, done), manifest=here)["fmt"], gate.PASS)
+        for log in ("", done * 2, done.replace("2 files", "1 files"), done.replace("fmt: ", "fmt:")):
+            self.assertEqual(judged(("fmt", 0, log), manifest=here)["fmt"], gate.MISSING, log)
+        for other in (loose - 1, loose + 1):
+            log = done.replace(f"{loose} of them", f"{other} of them")
+            self.assertEqual(judged(("fmt", 0, log), manifest=here)["fmt"], gate.FAIL)
+        self.assertEqual(judged(("fmt", 124, "fmt: did not run: x\n"), manifest=here)["fmt"], gate.MISSING)
+        self.assertEqual(judged(("fmt", 1, done), manifest=here)["fmt"], gate.FAIL)
+        self.assertIn("a.rs", gate.record(here, "fmt", 1, "fmt: not formatted: a.rs (repair)\n")["log"], "the report names it")
         # A counterexample that the log holds is kept when contact was lost afterwards.
         lost = dict(waiting, end="completion_unconfirmed", state=None, phase=None)
         failing = self.log.replace("test refuse ... ok", "test refuse ... FAILED").replace(

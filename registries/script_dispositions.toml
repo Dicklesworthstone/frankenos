@@ -31,6 +31,12 @@ owner = "LAB.11"
 entry = "exec:scripts/landing_gate.py"
 
 [[scripts]]
+path = "scripts/check_format.py"
+disposition = "gated"
+owner = "GOV.05"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
 path = "scripts/check_frm01.py"
 disposition = "gated"
 owner = "FRM.01"

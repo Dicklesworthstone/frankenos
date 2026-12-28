@@ -2677,8 +2677,11 @@ ISOLATED = {
         },
     ),
 }
+# How many files scripts/check_format.py excuses. Whoever formats some lowers it, and nobody raises it.
+STILL_UNFORMATTED = 63
 PYTHON_SUITES = {
     "runner-controls": ("scripts/test_landing_gate.py", "Landing", 123),
+    "format-controls": ("scripts/check_format.py", "FormatControls", 5),
     "gate-runs": ("scripts/test_gate_runs.py", "GateRuns", 5),
     "gate-runs-repository": ("scripts/test_gate_runs.py", "GateRunsOnARepository", 9),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
@@ -2743,6 +2746,7 @@ PENDING_G0_OBLIGATIONS = {
 
 PYTHON_INCREMENTS = {
     "runner-controls": ("G0", "GOV.05"),
+    "format-controls": ("G1", "GOV.05"),
     "gate-runs": ("G1", "GOV.05"),
     "gate-runs-repository": ("G1", "GOV.05"),
     "security-spec": ("G0", "SEC.01"),
@@ -5728,7 +5732,11 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
         elif target in lanes:
             results[target] = non_cargo(lanes[target], log, mode=mode)
         elif target == "fmt":
-            results[target] = PASS
+            # It says how many files it looked at. That has to be every Rust file of the export.
+            files = sum(path.endswith(".rs") for path in expected["files"])
+            looked_at = re.findall(r"(?m)^fmt: (\d+) files, (\d+) of them still unformatted$", log)
+            results[target] = MISSING if not files or [seen for seen, _ in looked_at] != [str(files)] else (
+                PASS if int(looked_at[0][1]) == STILL_UNFORMATTED else FAIL)
         else:
             results[target] = PASS if (
                 re.search(r"(?m)^\[RCH\] remote \S+ \([\d.]+s\)$", log)
@@ -5788,7 +5796,7 @@ def record(manifest, target, rc, log, ended=None):
         r"^(?:\[RCH\] (?:source content receipt: |remote )|\s*(?:Finished |Running |Doc-tests )"
         r"|running \d+ tests?|test .+ \.\.\. |test result: |source=Linux isa="
         r"|test_\w+ \(__main__\.|Ran \d+ tests? in |OK\b|FAILED\b|runner timeout"
-        r"|working overlay |AssertionError\b|row=|FOS_BOOT:|obligation="
+        r"|working overlay |AssertionError\b|row=|FOS_BOOT:|obligation=|fmt: "
         r"|\{\"status\": \"unavailable\")")
     lines = []
     canary = (hashlib.sha256(manifest["run"].encode()).hexdigest()
@@ -6523,7 +6531,7 @@ def build_manifest(base, tree, mode, run, lab02_target, remote, *,
     commands = {
         **{name: python_suite_command(path, suite, *opts)
            for name, (path, suite, _, *opts) in PYTHON_SUITES.items()},
-        "fmt": ["cargo", "fmt", "--all", "--check"],
+        "fmt": ["python3", "-IB", "scripts/check_format.py"],
         "check": remote + ["check", *flags, "--all-targets"],
         "clippy": remote + ["clippy", *flags, "--all-targets", "--", "-D", "warnings"],
     }

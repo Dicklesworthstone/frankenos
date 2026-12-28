@@ -58,6 +58,7 @@ INDEPENDENT_PENDING_G0 = (
 
 INDEPENDENT_OTHER_DUE = (
     "runner-controls",
+    "format-controls",
     "gate-runs",
     "gate-runs-repository",
     "security-spec",
@@ -519,7 +520,8 @@ def build_complete_positive_receipts(manifest, verifiers, lab10_stdout):
             log += f"Ran {len(cases)} tests in 0.01s\n\nOK\n"
             receipts.append(gate.record(manifest, name, 0, log))
         elif name == "fmt":
-            receipts.append(gate.record(manifest, name, 0, ""))
+            rust = sum(path.endswith(".rs") for path in files)
+            receipts.append(gate.record(manifest, name, 0, f"fmt: {rust} files, {gate.STILL_UNFORMATTED} of them still unformatted\n"))
         elif name in ("check", "clippy", "fos-mir-gate-clippy", gate.G2_BUILD) or name.endswith("-clippy"):
             log = signed_rch_log(cmd, "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.2s\n", files)
             receipts.append(gate.record(manifest, name, 0, log))
@@ -887,7 +889,7 @@ def main(only_offload_ends=False):
     )
     record_event(
         "independent-obligation-pinning",
-        dict(pending_g0=0, other_due=39, total=39, product_qualified_g0=5),
+        dict(pending_g0=0, other_due=40, total=40, product_qualified_g0=5),
         dict(pending_g0=len(gate.G0), other_due=len(gate.FROZEN_OBLIGATIONS) - len(gate.G0),
              total=len(gate.FROZEN_OBLIGATIONS), product_qualified_g0=len(gate.QUALIFIED_G0_VERIFIERS)),
         pin_ok,
