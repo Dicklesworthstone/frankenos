@@ -662,6 +662,30 @@ fn metered_storage_charges_once_at_dispatch_and_preserves_the_sync_point() {
         Err(DeviceError::DeviceDisappeared)
     );
     assert_eq!(vanishing.flush(), Err(DeviceError::DeviceDisappeared));
+    assert_eq!(vanishing.raw_sector(0), Err(DeviceError::DeviceDisappeared));
+    assert_eq!(
+        vanishing.raw_read_verified(0),
+        Err(DeviceError::DeviceDisappeared)
+    );
+    assert_eq!(
+        vanishing.recover_durable_prefix(),
+        Err(DeviceError::DeviceDisappeared)
+    );
+
+    // Zero-length tear and zero-mask bit-flip must not falsely report torn sectors.
+    let mut zero_fault = SimulatedBlockDevice::new(
+        2,
+        128,
+        BlockFaultPlan {
+            tear_last_unflushed_at: Some(0),
+            bit_flip: Some((0, 16, 0x00)),
+            ..BlockFaultPlan::default()
+        },
+    );
+    let zcap = zero_fault.payload_capacity();
+    zero_fault.write_block(0, &vec![0x55u8; zcap]).unwrap();
+    assert!(zero_fault.inject_power_loss().is_empty());
+    assert_eq!(zero_fault.raw_read_verified(0), Ok(None));
 
     // LAB-1 & LAB-2: crashed uncommitted reordered write must never resurrect after a
     // post-crash flush on another LBA, and InvalidBlockSize must not advance next_seq.
@@ -797,6 +821,21 @@ fn metered_streams_charge_short_transfers_and_preserve_refused_bytes() {
     let mut mutated = obs_b;
     mutated.swap(0, 1);
     assert!(verify_net_replay_parity(&obs_a, &mutated).is_err());
+
+    // Reverse-order send under reorder_pair still delivers `second` strictly before `first`.
+    let mut rev_link = SimulatedNetLink::new(
+        7,
+        NetFaultPlan {
+            reorder_pair: Some((1, 2)),
+            ..NetFaultPlan::default()
+        },
+    );
+    rev_link.send(2, 20, b"second-first".to_vec()).unwrap();
+    rev_link.send(1, 10, b"first-later".to_vec()).unwrap();
+    let rev_obs = rev_link.drain_all().to_vec();
+    let rp1 = rev_obs.iter().find(|o| o.seq == 1).unwrap();
+    let rp2 = rev_obs.iter().find(|o| o.seq == 2).unwrap();
+    assert!(rp2.deliver_tick < rp1.deliver_tick);
 }
 
 #[test]

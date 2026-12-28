@@ -105,8 +105,35 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-fn contains_unredacted_secret(text: &str) -> bool {
-    text.contains("CANARY_") || text.contains("SECRET_") || text.contains("BEARER ")
+pub(crate) fn contains_unredacted_secret(text: &str) -> bool {
+    if text.contains("CANARY_") || text.contains("SECRET_") || text.contains("BEARER ") {
+        return true;
+    }
+    if let Some(begin_pos) = text.find("-----BEGIN ")
+        && text[begin_pos..].contains("PRIVATE KEY-----")
+    {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    let needle = b"bearer";
+    let mut i = 0usize;
+    while i + needle.len() + 1 < bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if prev_ok && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            let sep = bytes[i + needle.len()];
+            if sep == b' ' || sep == b'\t' {
+                let mut j = i + needle.len() + 1;
+                while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && !bytes[j].is_ascii_whitespace() {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
@@ -596,6 +623,14 @@ impl CrashpackManifest {
                 return Err(format!("invalid sha256 for `{name}`"));
             }
         }
+        if embedding != CrashpackEmbedding::Native
+            && replayable != (embedding == CrashpackEmbedding::Simulated)
+        {
+            return Err(format!(
+                "manifest replayable={replayable} contradicts embedding={}",
+                embedding.as_str()
+            ));
+        }
         Ok(Self {
             schema,
             embedding,
@@ -867,6 +902,16 @@ pub fn replay_crashpack(dir: &Path) -> Result<CrashpackReplayResult, CrashpackEr
 /// write a new verified crashpack to `out_dir`, and confirm `out_dir` replays cleanly (`fos-z8o` + `fos-4yc`).
 pub fn shrink_crashpack(in_dir: &Path, out_dir: &Path) -> Result<ShrinkResult, CrashpackError> {
     let verified = verify_crashpack_before_exec(in_dir)?;
+    let same_dir = in_dir == out_dir
+        || matches!(
+            (fs::canonicalize(in_dir), fs::canonicalize(out_dir)),
+            (Ok(a), Ok(b)) if a == b
+        );
+    if same_dir {
+        return Err(CrashpackError::Io(
+            "shrink_crashpack refuses to overwrite input directory in place".to_string(),
+        ));
+    }
     if verified.manifest.embedding == CrashpackEmbedding::SimulatedNegativeFixture {
         return Err(CrashpackError::NonReplayableFixture);
     }
@@ -1174,6 +1219,12 @@ pub struct ExecReductionReport {
 pub fn reduce_executable_replay(
     capture: &ExecReplayCapture,
 ) -> Result<ExecReductionReport, String> {
+    if capture.arch != "x86_64" && capture.arch != "aarch64" {
+        return Err(format!(
+            "unsupported architecture `{}` (expected x86_64 or aarch64)",
+            capture.arch
+        ));
+    }
     let original_capture_sha256 = capture.digest();
     let run1 = judge_exec_replay(&capture.arch, &capture.inputs);
     let run2 = judge_exec_replay(&capture.arch, &capture.inputs);

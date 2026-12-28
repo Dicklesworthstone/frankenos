@@ -1978,6 +1978,30 @@ fn pct_spin_wait_finishes_and_turn_limit_is_inconclusive() {
     assert_eq!(
         PctCampaignReport {
             planted_defect_pct_hits: 0,
+            ..base.clone()
+        }
+        .claimed_depth(),
+        None
+    );
+    assert_eq!(
+        PctCampaignReport {
+            defects_found_in_long_runs: 1,
+            ..base.clone()
+        }
+        .claimed_depth(),
+        None
+    );
+    assert_eq!(
+        PctCampaignReport {
+            required_pct_runs: Some(59),
+            ..base.clone()
+        }
+        .claimed_depth(),
+        None
+    );
+    assert_eq!(
+        PctCampaignReport {
+            required_pct_runs: None,
             ..base
         }
         .claimed_depth(),
@@ -2138,4 +2162,120 @@ fn pct_unified_scheduler_counts_all_participants_and_replays_mode() {
     assert_eq!(uni_run.participants, 4);
     assert!(uni_run.replay_cmd().contains("--mode uniform --seed 11"));
     assert_eq!(replay_unified(1, 11, &uni_run, setup, work), Ok(uni_run));
+
+    check_unified_probe_precedence_and_metadata_replay();
+}
+
+fn check_unified_probe_precedence_and_metadata_replay() {
+    use fos_lab::cpu::ScheduleMode;
+    use fos_lab::cpu::scheduler::{
+        EventKind, SchedulerStop, explore_unified, explore_unified_with_mode,
+        replay_unified_with_mode,
+    };
+
+    // Single-runner violation must never be masked by a subsequent callback error.
+    let cpu_masked = explore_unified(
+        1,
+        7,
+        8,
+        |_| Ok(()),
+        |cpu| {
+            let handle = cpu.scheduler().clone();
+            let refused = std::thread::spawn(move || handle.note("rogue"))
+                .join()
+                .unwrap();
+            assert!(matches!(refused, Err(SchedulerStop::ForeignRunner { .. })));
+            Err(SchedulerStop::Cpu(Stop::Incomplete))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        cpu_masked,
+        SchedulerStop::ForeignRunner {
+            operation: "note",
+            holder: Some(EventKind::Cpu(0)),
+        }
+    );
+
+    let setup_masked = explore_unified(
+        1,
+        7,
+        8,
+        |h| {
+            let handle = h.clone();
+            let refused = std::thread::spawn(move || handle.note("rogue-setup"))
+                .join()
+                .unwrap();
+            assert!(matches!(refused, Err(SchedulerStop::ForeignRunner { .. })));
+            Err(SchedulerStop::Cpu(Stop::Incomplete))
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(
+        setup_masked,
+        SchedulerStop::ForeignRunner {
+            operation: "note",
+            holder: None,
+        }
+    );
+
+    let timer_masked = explore_unified(
+        1,
+        7,
+        8,
+        |h| {
+            h.schedule_timer(1, 5, |_, h2| {
+                let handle = h2.clone();
+                let refused = std::thread::spawn(move || handle.note("rogue-timer"))
+                    .join()
+                    .unwrap();
+                assert!(matches!(refused, Err(SchedulerStop::ForeignRunner { .. })));
+                Err(SchedulerStop::Cpu(Stop::Incomplete))
+            })
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(
+        timer_masked,
+        SchedulerStop::ForeignRunner {
+            operation: "note",
+            holder: Some(EventKind::RuntimeTimer(1)),
+        }
+    );
+
+    // Replay must verify participants and exceeded_max_steps metadata fail-closed.
+    let tight_pct = ScheduleMode::pct(2, 1).unwrap();
+    let setup = |h: &fos_lab::cpu::scheduler::SchedulerHandle| {
+        h.schedule_timer(1, 5, |_, h2| h2.note("t1"))
+    };
+    let long_run = explore_unified_with_mode(1, tight_pct, 3, 8, setup, |_| Ok(())).unwrap();
+    assert_eq!(long_run.participants, 2);
+    assert!(long_run.exceeded_max_steps);
+    assert_eq!(
+        replay_unified_with_mode(1, tight_pct, 3, &long_run, setup, |_| Ok(())),
+        Ok(long_run.clone())
+    );
+
+    let mut forged_participants = long_run.clone();
+    forged_participants.participants = 1;
+    let err_part =
+        replay_unified_with_mode(1, tight_pct, 3, &forged_participants, setup, |_| Ok(()))
+            .unwrap_err();
+    assert!(matches!(
+        err_part,
+        SchedulerStop::ReplayMismatch { step, ref detail }
+            if step == long_run.decisions.len() && detail.contains("participants")
+    ));
+
+    let mut forged_bound = long_run.clone();
+    forged_bound.exceeded_max_steps = false;
+    let err_bound =
+        replay_unified_with_mode(1, tight_pct, 3, &forged_bound, setup, |_| Ok(())).unwrap_err();
+    assert!(matches!(
+        err_bound,
+        SchedulerStop::ReplayMismatch { step, ref detail }
+            if step == long_run.decisions.len() && detail.contains("exceeded_max_steps")
+    ));
 }

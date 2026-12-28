@@ -349,10 +349,13 @@ impl PctCampaignReport {
             return None;
         }
         let required = required_pct_runs(self.participants, self.configured_k, self.target_depth)?;
-        if self.pct_runs < required {
+        if self.required_pct_runs != Some(required) || self.pct_runs < required {
             return None;
         }
-        if self.long_runs > 0 || self.max_observed_steps > self.configured_k {
+        if self.long_runs > 0
+            || self.max_observed_steps > self.configured_k
+            || self.defects_found_in_long_runs > 0
+        {
             return None;
         }
         if self.inconclusive_runs > 0 {
@@ -524,6 +527,8 @@ fn pct_corpus(tree: &str, record: Option<&str>) -> Result<String, String> {
     let mut h_uniform_hits = 0usize;
     let mut h_pct_hits = 0usize;
     let mut h_max_steps = 0usize;
+    let mut h_long_runs = 0usize;
+    let mut h_long_defects = 0usize;
 
     for seed in 0..h_uniform_runs as u64 {
         let (run, hit) = run_planted_holdback_probe(h_n, h_steps, ScheduleMode::Uniform, seed, 64)
@@ -544,6 +549,10 @@ fn pct_corpus(tree: &str, record: Option<&str>) -> Result<String, String> {
             .map_err(|e| format!("holdback pct seed={seed}: {e:?}"))?;
         h_pct_hits += usize::from(hit);
         h_max_steps = h_max_steps.max(run.turns.len());
+        if run.exceeded_max_steps {
+            h_long_runs += 1;
+            h_long_defects += usize::from(hit);
+        }
         if seed < 16 {
             trace.emit(format!(
                 "sample case=holdback-2cpu-16 mode=pct(d=2,K={h_k}) seed={seed} n={h_n} K={h_k} d=2 steps={} defect={hit} schedule={}",
@@ -563,9 +572,9 @@ fn pct_corpus(tree: &str, record: Option<&str>) -> Result<String, String> {
         pct_runs: h_pct_runs,
         required_pct_runs: Some(h_pct_runs),
         max_observed_steps: h_max_steps,
-        long_runs: usize::from(h_max_steps > h_k),
+        long_runs: h_long_runs,
         inconclusive_runs: 0,
-        defects_found_in_long_runs: 0,
+        defects_found_in_long_runs: h_long_defects,
         planted_defect_uniform_hits: h_uniform_hits,
         planted_defect_pct_hits: h_pct_hits,
     };
@@ -585,6 +594,8 @@ fn pct_corpus(tree: &str, record: Option<&str>) -> Result<String, String> {
     let mut d2_uniform_hits = 0usize;
     let mut d2_pct_hits = 0usize;
     let mut d2_max_steps = 0usize;
+    let mut d2_long_runs = 0usize;
+    let mut d2_long_defects = 0usize;
 
     for seed in 0..d2_uniform_runs as u64 {
         let (run, hit) = run_planted_depth2_probe(d2_n, d2_steps, ScheduleMode::Uniform, seed, 64)
@@ -605,6 +616,10 @@ fn pct_corpus(tree: &str, record: Option<&str>) -> Result<String, String> {
             .map_err(|e| format!("depth2 pct seed={seed}: {e:?}"))?;
         d2_pct_hits += usize::from(hit);
         d2_max_steps = d2_max_steps.max(run.turns.len());
+        if run.exceeded_max_steps {
+            d2_long_runs += 1;
+            d2_long_defects += usize::from(hit);
+        }
         if seed < 16 {
             trace.emit(format!(
                 "sample case=depth2-4cpu-8 mode=pct(d=2,K={d2_k}) seed={seed} n={d2_n} K={d2_k} d=2 steps={} defect={hit} schedule={}",
@@ -624,9 +639,9 @@ fn pct_corpus(tree: &str, record: Option<&str>) -> Result<String, String> {
         pct_runs: d2_pct_runs,
         required_pct_runs: Some(d2_pct_runs),
         max_observed_steps: d2_max_steps,
-        long_runs: usize::from(d2_max_steps > d2_k),
+        long_runs: d2_long_runs,
         inconclusive_runs: 0,
-        defects_found_in_long_runs: 0,
+        defects_found_in_long_runs: d2_long_defects,
         planted_defect_uniform_hits: d2_uniform_hits,
         planted_defect_pct_hits: d2_pct_hits,
     };

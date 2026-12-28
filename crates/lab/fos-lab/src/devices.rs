@@ -209,6 +209,9 @@ impl SimulatedBlockDevice {
     }
 
     pub fn raw_sector(&self, lba: usize) -> Result<&[u8], DeviceError> {
+        if self.disappeared {
+            return Err(DeviceError::DeviceDisappeared);
+        }
         self.media
             .get(lba)
             .map(Vec::as_slice)
@@ -325,15 +328,19 @@ impl SimulatedBlockDevice {
             self.dropped_completions.push(last.seq);
             if let Some(split) = self.fault_plan.tear_last_unflushed_at {
                 let cut = split.min(self.block_size);
-                // Preserve old durable tail while overwriting only the prefix `[0..cut]` -> torn block!
-                let mut torn = self.media[last.lba].clone();
-                torn[..cut].copy_from_slice(&last.framed_bytes[..cut]);
-                self.media[last.lba] = torn;
-                torn_lbas.push(last.lba);
-                self.trace.push(format!(
-                    "torn_write seq={} lba={} cut={cut}",
-                    last.seq, last.lba
-                ));
+                if cut > 0 {
+                    // Preserve old durable tail while overwriting only the prefix `[0..cut]` -> torn block!
+                    let mut torn = self.media[last.lba].clone();
+                    torn[..cut].copy_from_slice(&last.framed_bytes[..cut]);
+                    self.media[last.lba] = torn;
+                    if cut < self.block_size {
+                        torn_lbas.push(last.lba);
+                    }
+                    self.trace.push(format!(
+                        "torn_write seq={} lba={} cut={cut}",
+                        last.seq, last.lba
+                    ));
+                }
             }
         }
         // If write reordering is enabled, persist one earlier unflushed write out-of-order onto
@@ -359,6 +366,7 @@ impl SimulatedBlockDevice {
             self.next_epoch = self.next_epoch.saturating_add(1);
         }
         if let Some((lba, off, mask)) = self.fault_plan.bit_flip
+            && mask != 0
             && lba < self.sector_count
             && off < self.block_size
         {
@@ -376,6 +384,9 @@ impl SimulatedBlockDevice {
     /// frame checksum & committed epoch (`committed_epochs`), falling back to the last
     /// durable barrier image for any torn/uncommitted/bit-flipped sector (`fos-mmz`).
     pub fn recover_durable_prefix(&self) -> Result<BTreeMap<usize, Vec<u8>>, DeviceError> {
+        if self.disappeared {
+            return Err(DeviceError::DeviceDisappeared);
+        }
         let mut recovered = BTreeMap::new();
         for lba in 0..self.sector_count {
             let raw = &self.media[lba];
@@ -542,6 +553,11 @@ impl SimulatedNetLink {
         if let Some((first, second)) = self.fault_plan.reorder_pair {
             if seq == first {
                 deliver_tick = sent_tick.saturating_add(4);
+                for (s_dt, _, s_pkt) in &self.in_flight {
+                    if s_pkt.seq == second && deliver_tick <= *s_dt {
+                        deliver_tick = s_dt.saturating_add(2);
+                    }
+                }
             } else if seq == second {
                 deliver_tick = sent_tick.saturating_add(1);
                 // Guarantee `first` arrives strictly after `second` even when `sent_tick` is spaced apart.

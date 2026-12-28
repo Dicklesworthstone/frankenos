@@ -656,13 +656,14 @@ fn drive_unified<'a>(
         }
     }
     let driver = thread::current().id();
-    {
+    let setup_res = {
         let _baton = probe.hand_to(driver, None)?;
-        setup(&handle)?;
-    }
+        setup(&handle)
+    };
     if let Some(stop) = probe.violation() {
         return Err(stop);
     }
+    setup_res?;
 
     let take_notes = || -> Result<Vec<String>, SchedulerStop> {
         let mut q = state.lock().map_err(|_| Stop::Disconnected)?;
@@ -749,12 +750,17 @@ fn drive_unified<'a>(
                         let _guard = probe.enter(chosen)?;
                         let (start, event, carrier) = &workers[id];
                         let _baton = probe.hand_to(*carrier, Some(chosen))?;
-                        start.send(tick).map_err(|_| Stop::Disconnected)?;
-                        let b = event.recv().map_err(|_| Stop::Disconnected)??;
+                        let step_res = match start.send(tick) {
+                            Ok(()) => match event.recv() {
+                                Ok(res) => res,
+                                Err(_) => Err(Stop::Disconnected.into()),
+                            },
+                            Err(_) => Err(Stop::Disconnected.into()),
+                        };
                         if let Some(stop) = probe.violation() {
                             return Err(stop);
                         }
-                        b
+                        step_res?
                     };
                     let mut q = state.lock().map_err(|_| Stop::Disconnected)?;
                     match boundary {
@@ -784,10 +790,11 @@ fn drive_unified<'a>(
                     };
                     let _guard = probe.enter(chosen)?;
                     let _baton = probe.hand_to(driver, Some(chosen))?;
-                    action(tick, &handle)?;
+                    let action_res = action(tick, &handle);
                     if let Some(stop) = probe.violation() {
                         return Err(stop);
                     }
+                    action_res?;
                     match chosen {
                         EventKind::RuntimeTimer(_) => EventOutcome::TimerFired,
                         EventKind::IoCompletion(_) => EventOutcome::IoCompleted,
@@ -814,24 +821,45 @@ fn drive_unified<'a>(
             next_tick = tick.checked_add(1);
         }
 
-        if let Mode::Replay(run) = &mode
-            && decisions.len() != run.decisions.len()
-        {
-            return Err(SchedulerStop::ReplayMismatch {
-                step: decisions.len(),
-                detail: format!(
-                    "truncated replay: observed {} steps, expected {}",
-                    decisions.len(),
-                    run.decisions.len()
-                ),
-            });
+        if let Mode::Replay(run) = &mode {
+            if decisions.len() != run.decisions.len() {
+                return Err(SchedulerStop::ReplayMismatch {
+                    step: decisions.len(),
+                    detail: format!(
+                        "truncated replay: observed {} steps, expected {}",
+                        decisions.len(),
+                        run.decisions.len()
+                    ),
+                });
+            }
+            if chooser.participants_seen() != run.participants {
+                return Err(SchedulerStop::ReplayMismatch {
+                    step: decisions.len(),
+                    detail: format!(
+                        "participants recorded={}, observed={}",
+                        run.participants,
+                        chooser.participants_seen()
+                    ),
+                });
+            }
+            if chooser.exceeded_bound() != run.exceeded_max_steps {
+                return Err(SchedulerStop::ReplayMismatch {
+                    step: decisions.len(),
+                    detail: format!(
+                        "exceeded_max_steps recorded={}, observed={}",
+                        run.exceeded_max_steps,
+                        chooser.exceeded_bound()
+                    ),
+                });
+            }
         }
 
         Ok(decisions)
-    })?;
+    });
     if let Some(stop) = probe.violation() {
         return Err(stop);
     }
+    let decisions = decisions?;
 
     Ok(UnifiedRun {
         mode: schedule_mode,

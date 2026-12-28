@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use crate::crashpack::{ct_eq_bytes, sha256_hex};
+use crate::crashpack::{contains_unredacted_secret, ct_eq_bytes, sha256_hex};
 
 pub const CAPTURE_SCHEMA_V2: u32 = 2;
 pub const CAPTURE_ORIGIN_QEMU_TCG: &str = "qemu_tcg_icount";
@@ -24,10 +24,6 @@ pub const SIGNING_LOCAL_CONTROLLED: &str = "local_controlled_boot_image";
 pub const ORACLE_V2: &str = "lab06-marker-order-oracle-v2";
 pub const ORACLE_V3_STRICT_GUARD: &str = "lab06-marker-order-oracle-v3-strict-guard";
 pub const REQUIRED_STAGES: [&str; 6] = ["loader", "handoff", "mmu", "trap", "timer", "ready"];
-
-fn contains_unredacted_secret(text: &str) -> bool {
-    text.contains("CANARY_") || text.contains("SECRET_") || text.contains("BEARER ")
-}
 
 fn is_hex(s: &str, expected_len: usize) -> bool {
     s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -1223,13 +1219,14 @@ pub fn verify_qemu_capture_dir(
         ));
     }
     if manifest.emulator_version.trim().is_empty()
+        || manifest.cpu.trim().is_empty()
         || manifest.devices.trim().is_empty()
         || !manifest.devices.contains("blkreplay")
         || manifest.fault_policy.trim().is_empty()
         || manifest.replay_gap.trim().is_empty()
     {
         return Err(QemuCaptureError::MalformedManifest(
-            "missing emulator_version, blkreplay device binding, fault_policy, or replay_gap"
+            "missing emulator_version, cpu, blkreplay device binding, fault_policy, or replay_gap"
                 .to_string(),
         ));
     }
@@ -1433,6 +1430,12 @@ pub fn verify_qemu_capture_dir(
         });
     }
 
+    if manifest.checkpoint_stage == "cold" && manifest.checkpoint_icount != 0 {
+        return Err(QemuCaptureError::InvalidRestorePosition {
+            detail: "cold checkpoint requires checkpoint_icount == 0".to_string(),
+        });
+    }
+
     let (checkpoint_verdict, checkpoint_reproduced) = match &cold_verdict {
         GuestBootVerdict::Passed { .. } => {
             if policy.require_failing {
@@ -1482,6 +1485,7 @@ pub fn verify_qemu_capture_dir(
         }
         GuestBootVerdict::Failed {
             violated_transition,
+            first_bad_event_index,
             stages_before_divergence,
             ..
         } => {
@@ -1521,8 +1525,25 @@ pub fn verify_qemu_capture_dir(
             match &ck_v {
                 GuestBootVerdict::Failed {
                     violated_transition: ck_trans,
+                    first_bad_event_index: ck_idx,
+                    stages_before_divergence: ck_stages,
                     ..
-                } if ck_trans == violated_transition => (Some(ck_v), true),
+                } if ck_trans == violated_transition
+                    && ck_idx == first_bad_event_index
+                    && ck_stages == stages_before_divergence =>
+                {
+                    let ckpt_markers = extract_boot_marker_lines(&serial_ckpt);
+                    let expected_suffix = extracted_markers
+                        .get(pre_ckpt_stages.len()..)
+                        .unwrap_or(&[]);
+                    if ckpt_markers.as_slice() != expected_suffix {
+                        return Err(QemuCaptureError::CheckpointDiverged {
+                            expected: format!("{expected_suffix:?}"),
+                            observed: format!("{ckpt_markers:?}"),
+                        });
+                    }
+                    (Some(ck_v), true)
+                }
                 other => {
                     return Err(QemuCaptureError::CheckpointDiverged {
                         expected: violated_transition.clone(),
@@ -1701,9 +1722,13 @@ pub fn verify_qemu_minimization(
     }
     if mini.manifest.emulator_version != orig.manifest.emulator_version
         || mini.manifest.machine != orig.manifest.machine
+        || mini.manifest.cpu != orig.manifest.cpu
+        || mini.manifest.devices != orig.manifest.devices
+        || mini.manifest.fault_policy != orig.manifest.fault_policy
     {
         return Err(QemuCaptureError::MalformedManifest(
-            "minimized capture changed emulator_version or machine".to_string(),
+            "minimized capture changed emulator_version, machine, cpu, devices, or fault_policy"
+                .to_string(),
         ));
     }
     if mini.inputs.is_empty() || mini.inputs.len() >= orig.inputs.len() {

@@ -182,7 +182,7 @@ fn run_lab05_cmd(tree: &str, args: &[String]) -> Option<ExitCode> {
                 return Some(ExitCode::from(2));
             }
             let dir_str = &rest[0];
-            if !Path::new(dir_str).exists() {
+            if !Path::new(dir_str).is_dir() {
                 println!(
                     "{{\"status\":\"unavailable\",\"code\":\"IO_ERROR\",\"message\":\"crashpack directory not found\"}}"
                 );
@@ -218,7 +218,7 @@ fn run_lab05_cmd(tree: &str, args: &[String]) -> Option<ExitCode> {
                 );
                 return Some(ExitCode::from(2));
             }
-            if !Path::new(&rest[0]).exists() {
+            if !Path::new(&rest[0]).is_dir() {
                 println!(
                     "{{\"status\":\"unavailable\",\"code\":\"IO_ERROR\",\"message\":\"input crashpack not found\"}}"
                 );
@@ -253,6 +253,15 @@ fn run_lab05_cmd(tree: &str, args: &[String]) -> Option<ExitCode> {
                 );
                 return Some(ExitCode::from(2));
             };
+            if arch.as_str() != "x86_64" && arch.as_str() != "aarch64" {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+                    jesc(&format!(
+                        "unsupported arch `{arch}` (expected x86_64 or aarch64)"
+                    ))
+                );
+                return Some(ExitCode::from(2));
+            }
             let mut smp_gap = false;
             let mut decoy = false;
             for flag in &rest[1..] {
@@ -312,7 +321,7 @@ fn run_lab05_cmd(tree: &str, args: &[String]) -> Option<ExitCode> {
                 );
                 return Some(ExitCode::from(2));
             };
-            if !Path::new(dir_str).exists() {
+            if !Path::new(dir_str).is_dir() {
                 println!(
                     "{{\"status\":\"unavailable\",\"code\":\"IO_ERROR\",\"message\":\"capture directory not found\"}}"
                 );
@@ -385,7 +394,7 @@ fn run_lab05_cmd(tree: &str, args: &[String]) -> Option<ExitCode> {
                 );
                 return Some(ExitCode::from(2));
             }
-            if !Path::new(&rest[0]).exists() || !Path::new(&rest[1]).exists() {
+            if !Path::new(&rest[0]).is_dir() || !Path::new(&rest[1]).is_dir() {
                 println!(
                     "{{\"status\":\"unavailable\",\"code\":\"IO_ERROR\",\"message\":\"capture directory not found\"}}"
                 );

@@ -1619,7 +1619,127 @@ fn crashpack_never_grants_native_provenance_from_flags_or_generated_bytes() {
         "checkpoint after loader must preserve saw_loader so paging succeeds"
     );
 
+    check_crashpack_fail_closed_hardening(&tmp);
+
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn check_crashpack_fail_closed_hardening(tmp: &std::path::Path) {
+    use fos_lab::crashpack::{
+        CrashpackEmbedding, CrashpackError, CrashpackManifest, CrashpackSpec,
+        build_padded_three_step_race, reduce_executable_replay, replay_crashpack,
+        seeded_boot_order_capture, serialize_schedule, shrink_crashpack,
+        verify_crashpack_before_exec, write_crashpack,
+    };
+
+    // 1. Contradictory embedding/replayable manifests must fail closed as MalformedManifest,
+    //    never misclassified as NativeNotReplayable.
+    let sim_dir = tmp.join("sim_contradictory");
+    let race_events = build_padded_three_step_race(8);
+    let race_sched = serialize_schedule(&race_events);
+    let sim_m = write_crashpack(
+        &sim_dir,
+        &CrashpackSpec {
+            embedding: CrashpackEmbedding::Simulated,
+            build_id: "unbound",
+            seed: 5,
+            oracle_fired: "double_fetch_length_oracle_v1",
+            first_bad_transition: "DoubleFetchLengthOverflow",
+            config: "non_secret_digests=ok\n",
+            schedule_text: &race_sched,
+            fault_plan: "f\n",
+            trace: "t\n",
+        },
+    )
+    .unwrap();
+    let sim_false_txt = sim_m
+        .to_canonical_text()
+        .replace("replayable=true", "replayable=false");
+    assert!(CrashpackManifest::from_canonical_text(&sim_false_txt).is_err());
+    let neg_true_txt = sim_m
+        .to_canonical_text()
+        .replace("embedding=Simulated", "embedding=SimulatedNegativeFixture");
+    assert!(CrashpackManifest::from_canonical_text(&neg_true_txt).is_err());
+    let bad_sim_dir = tmp.join("sim_replayable_false");
+    std::fs::create_dir_all(&bad_sim_dir).unwrap();
+    for file in ["config.txt", "schedule.txt", "fault_plan.txt", "trace.txt"] {
+        std::fs::copy(sim_dir.join(file), bad_sim_dir.join(file)).unwrap();
+    }
+    std::fs::write(bad_sim_dir.join("manifest.txt"), &sim_false_txt).unwrap();
+    assert!(matches!(
+        verify_crashpack_before_exec(&bad_sim_dir),
+        Err(CrashpackError::MalformedManifest(_))
+    ));
+    assert!(matches!(
+        replay_crashpack(&bad_sim_dir),
+        Err(CrashpackError::MalformedManifest(_))
+    ));
+
+    // 2. shrink_crashpack must refuse in-place overwrite and preserve original provenance.
+    assert!(matches!(
+        shrink_crashpack(&sim_dir, &sim_dir),
+        Err(CrashpackError::Io(_))
+    ));
+    let preserved = replay_crashpack(&sim_dir).unwrap();
+    assert_eq!(preserved.schedule_len, race_events.len());
+
+    // 3. Mixed-case Bearer tokens and PEM private keys must be refused before writing.
+    assert_eq!(
+        write_crashpack(
+            &tmp.join("bearer_title"),
+            &CrashpackSpec {
+                embedding: CrashpackEmbedding::Simulated,
+                build_id: "unbound",
+                seed: 5,
+                oracle_fired: "o",
+                first_bad_transition: "t",
+                config: "c\n",
+                schedule_text: "0:noop:0\n",
+                fault_plan: "Authorization: Bearer tok_live_123\n",
+                trace: "t\n",
+            },
+        ),
+        Err(CrashpackError::UnredactedSecret {
+            file: "fault_plan.txt"
+        })
+    );
+    assert_eq!(
+        write_crashpack(
+            &tmp.join("pem_secret"),
+            &CrashpackSpec {
+                embedding: CrashpackEmbedding::Simulated,
+                build_id: "unbound",
+                seed: 5,
+                oracle_fired: "o",
+                first_bad_transition: "t",
+                config: "c\n",
+                schedule_text: "0:noop:0\n",
+                fault_plan: "f\n",
+                trace: "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n",
+            },
+        ),
+        Err(CrashpackError::UnredactedSecret { file: "trace.txt" })
+    );
+
+    // 4. Unsupported architecture must fail closed in both library and CLI (never exit 0!).
+    let bad_arch_cap = seeded_boot_order_capture("riscv64", false);
+    assert!(reduce_executable_replay(&bad_arch_cap).is_err());
+    let cli_bad_arch = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+        .args(["reduce-exec-replay", "riscv64"])
+        .output()
+        .unwrap();
+    assert_eq!(cli_bad_arch.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&cli_bad_arch.stdout).contains("\"INVALID_ARG\""));
+
+    // 5. Regular file passed to directory-taking CLI command must exit 2 (unavailable IO_ERROR).
+    let regular = tmp.join("not_a_directory.txt");
+    std::fs::write(&regular, "plain file\n").unwrap();
+    let cli_not_dir = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+        .args(["replay-crashpack", regular.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(cli_not_dir.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&cli_not_dir.stdout).contains("\"IO_ERROR\""));
 }
 
 #[test]
@@ -1907,10 +2027,7 @@ fn qemu_capture_verifies_identity_restore_position_gaps_and_access_refusal() {
         ));
 
         // 12. LAB-4: total=u64::MAX must fail closed with MalformedInputLog without overflow panic!
-        let max_total_inputs = format!(
-            "version=1 arch={arch} attempt={attempt} seed=77 total={} head_sha256={good_head}\n",
-            u64::MAX
-        );
+        let max_total_inputs = format!("total={} head_sha256={good_head}\n", u64::MAX);
         assert!(matches!(
             fos_lab::qemu_capture::parse_and_verify_permitted_inputs(
                 &max_total_inputs,
@@ -1920,6 +2037,131 @@ fn qemu_capture_verifies_identity_restore_position_gaps_and_access_refusal() {
             ),
             Err(QemuCaptureError::MalformedInputLog(_))
         ));
+
+        // 13. Tampered failing checkpoint marker metadata must fail closed with CheckpointDiverged!
+        let ckpt_drift_dir = tmp.join(format!("ckpt-drift-{arch}"));
+        let ckpt_mutated =
+            format!("FOS_BOOT:ready arch={arch} attempt={attempt} fault=forged_metadata ok\n");
+        write_test_qemu_bundle(
+            &ckpt_drift_dir,
+            arch,
+            &attempt,
+            &inputs,
+            &cold,
+            &cold,
+            &ckpt_mutated,
+            "loader",
+            912_345,
+            "none",
+            ClearanceTier::Operator,
+        );
+        assert!(matches!(
+            verify_qemu_capture_dir(&ckpt_drift_dir, &policy).unwrap_err(),
+            QemuCaptureError::CheckpointDiverged { .. }
+        ));
+
+        // 14. Empty cpu field fails closed, and cold checkpoint with nonzero icount fails closed
+        //     while cold checkpoint with icount=0 passes under allow-pass policy.
+        let empty_cpu_dir = tmp.join(format!("empty-cpu-{arch}"));
+        let mut empty_cpu_m = write_test_qemu_bundle(
+            &empty_cpu_dir,
+            arch,
+            &attempt,
+            &inputs,
+            &cold,
+            &cold,
+            &ckpt,
+            "loader",
+            912_345,
+            "none",
+            ClearanceTier::Operator,
+        );
+        empty_cpu_m.cpu.clear();
+        std::fs::write(
+            empty_cpu_dir.join("capture_manifest.txt"),
+            empty_cpu_m.to_canonical_text(),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_qemu_capture_dir(&empty_cpu_dir, &policy).unwrap_err(),
+            QemuCaptureError::MalformedManifest(_)
+        ));
+
+        let pass_cold = format!(
+            "FOS_BOOT:loader arch={arch} attempt={attempt} slot=0 trial=0 exit_boot_services=1 ok\n\
+             FOS_BOOT:handoff arch={arch} attempt={attempt} granule=4096 ok\n\
+             FOS_BOOT:mmu arch={arch} attempt={attempt} wx=enforced ok\n\
+             FOS_BOOT:trap arch={arch} attempt={attempt} protected=4 ok\n\
+             FOS_BOOT:timer arch={arch} attempt={attempt} irqs=1 ok\n\
+             FOS_BOOT:ready arch={arch} attempt={attempt} status=brought_up ok\n"
+        );
+        let mut allow_pass_pol = policy.clone();
+        allow_pass_pol.require_failing = false;
+        let cold_ok_dir = tmp.join(format!("cold-ok-{arch}"));
+        write_test_qemu_bundle(
+            &cold_ok_dir,
+            arch,
+            &attempt,
+            &inputs,
+            &pass_cold,
+            &pass_cold,
+            &pass_cold,
+            "cold",
+            0,
+            "none",
+            ClearanceTier::Operator,
+        );
+        assert!(verify_qemu_capture_dir(&cold_ok_dir, &allow_pass_pol).is_ok());
+
+        let cold_nz_dir = tmp.join(format!("cold-nz-{arch}"));
+        write_test_qemu_bundle(
+            &cold_nz_dir,
+            arch,
+            &attempt,
+            &inputs,
+            &pass_cold,
+            &pass_cold,
+            &pass_cold,
+            "cold",
+            42,
+            "none",
+            ClearanceTier::Operator,
+        );
+        assert!(matches!(
+            verify_qemu_capture_dir(&cold_nz_dir, &allow_pass_pol).unwrap_err(),
+            QemuCaptureError::InvalidRestorePosition { .. }
+        ));
+
+        // 15. Mixed-case Bearer token and PEM private key in serial_cold.txt fail closed!
+        for (tag, leak_line) in [
+            ("bearer", "Authorization: Bearer live_tok_99\n"),
+            (
+                "pem",
+                "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n",
+            ),
+        ] {
+            let sdir = tmp.join(format!("leak-{tag}-{arch}"));
+            let bad_cold = format!("{cold}{leak_line}");
+            write_test_qemu_bundle(
+                &sdir,
+                arch,
+                &attempt,
+                &inputs,
+                &bad_cold,
+                &bad_cold,
+                &ckpt,
+                "loader",
+                912_345,
+                "none",
+                ClearanceTier::Operator,
+            );
+            assert_eq!(
+                verify_qemu_capture_dir(&sdir, &policy).unwrap_err(),
+                QemuCaptureError::UnredactedSecret {
+                    file: "serial_cold.txt"
+                }
+            );
+        }
     }
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -2057,6 +2299,38 @@ fn qemu_minimization_rejects_same_exit_decoy_changed_oracle_and_preserves_smp_ga
             v3_verdict.violated_transition(),
             Some(format!("StrictOrderGuardMissing:{arch}:loader_missing_order_guard").as_str())
         );
+
+        // Changing cpu, devices, or fault_policy in the minimized bundle MUST be refused!
+        for field in ["cpu", "devices", "fault_policy"] {
+            let drift_dir = tmp.join(format!("min-drift-{field}-{arch}"));
+            let mut drift_m = write_test_qemu_bundle(
+                &drift_dir,
+                arch,
+                &attempt,
+                &min_inputs,
+                &cold_order,
+                &cold_order,
+                &ckpt_order,
+                "loader",
+                420_000,
+                "none",
+                ClearanceTier::Operator,
+            );
+            match field {
+                "cpu" => drift_m.cpu = "qemu64,-smep".to_string(),
+                "devices" => drift_m.devices = "virtio-blk-blkreplay,serial-stdio".to_string(),
+                _ => drift_m.fault_policy = "altered_fault_policy_v2".to_string(),
+            }
+            std::fs::write(
+                drift_dir.join("capture_manifest.txt"),
+                drift_m.to_canonical_text(),
+            )
+            .unwrap();
+            assert!(matches!(
+                verify_qemu_minimization(&orig_dir, &drift_dir, &policy).unwrap_err(),
+                QemuCaptureError::MalformedManifest(_)
+            ));
+        }
 
         // Unmodeled physical SMP gap on the minimized bundle while orig had replay_gap="none"
         // MUST be refused with UnmodeledGapCannotExtractSim!
