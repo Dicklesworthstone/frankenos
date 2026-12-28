@@ -3552,4 +3552,132 @@ fn verify_fos_37ycc_descriptor_aliases_unit_suite() {
     dm.close_fd(&mut mgr, &mut ledger, p_a, f_scm_b, &mut budget)
         .unwrap();
     assert_eq!(dm.verify_invariants(), Ok(()));
+    pane5_descriptor_ensure_slot_oom_and_scm_aliasing_and_max_fds();
+}
+
+fn pane5_descriptor_ensure_slot_oom_and_scm_aliasing_and_max_fds() {
+    let mut budget = AllocBudget::unlimited();
+    let mut ledger = SimpleRegionLedger::new_root(128, 128, 128, true, &mut budget).unwrap();
+    let r_a = ledger.open_child(0, 1, 32, 0, 32, &mut budget).unwrap();
+    let r_b = ledger.open_child(0, 2, 32, 0, 32, &mut budget).unwrap();
+    let mut mgr = ObjectManager::new(true);
+    let t_a = mgr.create_table(1, 16, u64::MAX, &mut budget).unwrap();
+    let t_b = mgr.create_table(2, 16, u64::MAX, &mut budget).unwrap();
+    let mut dm = DescriptorAliasManager::new();
+
+    // Negative: on 64-bit, `max_fds` above `u32::MAX + 1` must fail closed instead of
+    // silently truncating `Fd = u32` later.
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(
+        dm.create_process(&mgr, 99, t_a, r_a, (u32::MAX as usize) + 2, &mut budget),
+        Err(DescriptorError::FdTableFull)
+    );
+
+    let p_a = dm
+        .create_process(&mgr, 1, t_a, r_a, 32, &mut budget)
+        .unwrap();
+    let p_b = dm
+        .create_process(&mgr, 2, t_b, r_b, 8, &mut budget)
+        .unwrap();
+    let h0 = mgr
+        .create_object(
+            &mut ledger,
+            t_a,
+            r_a,
+            CreateOptions::memory_object(42, 0),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let f0 = dm
+        .install_handle(&mgr, p_a, h0, false, &mut budget)
+        .unwrap();
+    let ofd0 = dm.ofd_id(p_a, f0).unwrap();
+
+    // Planted negative: `dup2` growing slots across multiple reallocations under OOM must
+    // fail atomically without partially mutating slot state or refcounts; positive retry succeeds.
+    assert_eq!(
+        dm.dup2(
+            &mut mgr,
+            &mut ledger,
+            p_a,
+            f0,
+            24,
+            true,
+            &mut AllocBudget::fail_on(1)
+        ),
+        Err(DescriptorError::Object(ObjectError::OutOfMemory))
+    );
+    assert_eq!(dm.ofd_refcount(ofd0), Some(1));
+    assert_eq!(dm.fd_generation(p_a, 3), None);
+    assert_eq!(dm.fd_generation(p_a, 24), None);
+    assert_eq!(dm.verify_invariants(), Ok(()));
+    assert_eq!(
+        dm.dup2(&mut mgr, &mut ledger, p_a, f0, 24, true, &mut budget),
+        Ok(24)
+    );
+    assert_eq!(dm.ofd_refcount(ofd0), Some(2));
+    dm.close_fd(&mut mgr, &mut ledger, p_a, 24, &mut budget)
+        .unwrap();
+
+    // Planted negative: when an SCM_RIGHTS channel's flight_table aliases `p_a`'s table `t_a`,
+    // `install_handle` MUST reject wrapping the in-flight handle into an OFD so closing the fd
+    // cannot release the handle out from under the channel.
+    let chan_same_table = dm
+        .create_scm_channel(&mgr, t_a, r_a, 2, &mut budget)
+        .unwrap();
+    dm.scm_send_fd(
+        &mut mgr,
+        &mut ledger,
+        chan_same_table,
+        p_a,
+        f0,
+        None,
+        &mut budget,
+    )
+    .unwrap();
+    // `h0` occupied slot 0 in `t_a`; the duplicated in-flight handle sits in slot 1 of `t_a`.
+    let flight_handle = HandleValue::new(1, 1);
+    assert_eq!(
+        dm.install_handle(&mgr, p_a, flight_handle, false, &mut budget),
+        Err(DescriptorError::Object(ObjectError::Busy))
+    );
+    assert_eq!(dm.verify_invariants(), Ok(()));
+
+    // Positive: a distinct live handle in the same table installs cleanly, and the queued
+    // flight handle still delivers intact to `p_b`.
+    let h_distinct = mgr
+        .create_object(
+            &mut ledger,
+            t_a,
+            r_a,
+            CreateOptions::memory_object(99, 0),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let f_distinct = dm
+        .install_handle(&mgr, p_a, h_distinct, false, &mut budget)
+        .unwrap();
+    assert_eq!(dm.read_fd(&mgr, &ledger, p_a, f_distinct), Ok(99));
+    let f_recv = dm
+        .scm_recv_fd(
+            &mut mgr,
+            &mut ledger,
+            chan_same_table,
+            p_b,
+            false,
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(dm.read_fd(&mgr, &ledger, p_b, f_recv), Ok(42));
+    dm.scm_close_channel(&mut mgr, &mut ledger, chan_same_table, &mut budget)
+        .unwrap();
+    dm.close_fd(&mut mgr, &mut ledger, p_b, f_recv, &mut budget)
+        .unwrap();
+    dm.close_fd(&mut mgr, &mut ledger, p_a, f_distinct, &mut budget)
+        .unwrap();
+    dm.close_fd(&mut mgr, &mut ledger, p_a, f0, &mut budget)
+        .unwrap();
+    assert_eq!(dm.verify_invariants(), Ok(()));
 }

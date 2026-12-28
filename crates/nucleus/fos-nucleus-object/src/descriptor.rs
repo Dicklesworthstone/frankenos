@@ -107,6 +107,12 @@ impl DescriptorProcess {
         if idx >= self.max_fds {
             return Err(DescriptorError::BadFd);
         }
+        let needed = (idx + 1).saturating_sub(self.slots.len());
+        if needed > 0 {
+            self.slots
+                .try_reserve(needed, budget)
+                .map_err(DescriptorError::from)?;
+        }
         while self.slots.len() <= idx {
             self.slots
                 .try_push(
@@ -205,6 +211,9 @@ impl DescriptorAliasManager {
         budget: &mut AllocBudget,
     ) -> Result<DescProcessId, DescriptorError> {
         let _ = mgr.table(table_id)?;
+        if max_fds > (u32::MAX as usize).saturating_add(1) {
+            return Err(DescriptorError::FdTableFull);
+        }
         let proc_id = self.processes.len();
         self.processes.try_push(
             DescriptorProcess {
@@ -238,13 +247,24 @@ impl DescriptorAliasManager {
         };
         // Ensure handle is actually live in this process's handle table (fails closed on StaleHandle).
         let _ = mgr.table(table_id)?.lookup_raw(handle)?;
-        // Reject wrapping the same live Nucleus handle in two distinct OFDs; otherwise closing the
-        // first OFD would release the handle out from under the second.
+        // Reject wrapping the same live Nucleus handle in two distinct OFDs OR aliasing a
+        // handle currently in flight in an SCM_RIGHTS channel sharing `table_id`; otherwise
+        // closing one would release the handle out from under the other.
         if self
             .ofds
             .as_slice()
             .iter()
             .any(|o| o.refcount > 0 && o.table_id == table_id && o.handle == handle)
+            || self.channels.as_slice().iter().any(|ch| {
+                !ch.closed
+                    && ch.flight_table == table_id
+                    && (0..ch.len).any(|off| {
+                        ch.ring
+                            .get((ch.head + off) % ch.capacity)
+                            .and_then(|slot| *slot)
+                            .is_some_and(|entry| entry.handle == handle)
+                    })
+            })
         {
             return Err(DescriptorError::Object(ObjectError::Busy));
         }
@@ -1256,6 +1276,18 @@ impl DescriptorAliasManager {
         for ch in self.channels.as_slice() {
             if ch.len > ch.capacity || (ch.closed && ch.len != 0) {
                 return Err(DescriptorError::ChannelClosed);
+            }
+            for off in 0..ch.len {
+                let entry = ch
+                    .ring
+                    .get((ch.head + off) % ch.capacity)
+                    .and_then(|slot| *slot)
+                    .ok_or(DescriptorError::ChannelClosed)?;
+                if self.ofds.as_slice().iter().any(|o| {
+                    o.refcount > 0 && o.table_id == ch.flight_table && o.handle == entry.handle
+                }) {
+                    return Err(DescriptorError::BadFd);
+                }
             }
         }
         Ok(())
