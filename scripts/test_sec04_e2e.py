@@ -40,41 +40,171 @@ FROZEN_CASES: tuple[tuple[str, str], ...] = (
 )
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key}")
+        out[key] = value
+    return out
+
+
+def parse_json_object(raw: str) -> dict[str, Any]:
+    parsed = json.loads(raw, object_pairs_hook=_unique_json_object)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"expected JSON object payload: {parsed!r}")
+    return parsed
+
+
+def _coerce_bytes_or_str(value: bytes | str | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
 def current_source_tree() -> str:
-    proc = subprocess.run(
-        ["git", "rev-parse", "HEAD^{tree}"],
-        cwd=str(ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=10,
-    )
-    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unbound"
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD^{tree}"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unbound"
+    except (OSError, subprocess.TimeoutExpired):
+        return "unbound"
 
 
 def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()
     env["FOS_SEC04_CANARY"] = canary
     t0 = time.monotonic()
-    proc = subprocess.run(
-        [str(bin_path), "sec04", case_id],
-        cwd=str(ROOT),
-        capture_output=True,
-        env=env,
-        check=False,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            [str(bin_path), "sec04", case_id],
+            cwd=str(ROOT),
+            capture_output=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+        rc = proc.returncode
+        out = proc.stdout.decode("utf-8", errors="replace")
+        err = proc.stderr.decode("utf-8", errors="replace")
+    except subprocess.TimeoutExpired as exc:
+        rc = -1
+        out = _coerce_bytes_or_str(exc.stdout)
+        err = _coerce_bytes_or_str(exc.stderr)
+        err = f"{err}\ncommand timed out after 30s".strip() if err else "command timed out after 30s"
+    except OSError as exc:
+        rc = -1
+        out = ""
+        err = f"failed to execute binary: {exc}"
     elapsed_ms = int((time.monotonic() - t0) * 1000)
-    out = proc.stdout.decode("utf-8", errors="replace")
-    err = proc.stderr.decode("utf-8", errors="replace")
     leaked = canary in out or canary in err
-    return proc.returncode, out, err, elapsed_ms, leaked
+    return rc, out, err, elapsed_ms, leaked
+
+
+def check_unit_invariants(unit: str, p1: dict[str, Any]) -> str | None:
+    if unit == "fos-ifso":
+        if not (
+            type(p1.get("edges_cut")) is int
+            and p1["edges_cut"] >= 1
+            and p1.get("forbidden_publish_blocked") is True
+        ):
+            return f"missing fos-ifso invariants: {p1}"
+    elif unit == "fos-yevt":
+        if not (
+            p1.get("untrusted_denied") is True
+            and p1.get("mismatch_denied") is True
+            and p1.get("scoped_endorsement_allowed") is True
+            and type(p1.get("sink_outputs")) is int
+            and p1["sink_outputs"] == 1
+        ):
+            return f"missing fos-yevt invariants: {p1}"
+    elif unit == "fos-gmu0o.19":
+        if not (
+            p1.get("refusals_preserved") is True
+            and p1.get("oom_allowed_sink_failed_closed") is True
+            and type(p1.get("lost_total")) is int
+            and p1["lost_total"] == 4
+            and type(p1.get("recovered_seq")) is int
+            and p1["recovered_seq"] == 5
+            and type(p1.get("next_seq")) is int
+            and p1["next_seq"] == 6
+        ):
+            return f"missing fos-gmu0o.19 OOM label audit invariants: {p1}"
+    else:
+        return f"unrecognized unit: {unit}"
+    return None
+
+
+def format_observed(ok: bool, leaked: bool, detail: str) -> str:
+    if leaked:
+        return "canary leaked"
+    return "passed" if ok else detail
+
+
+def run_unit_self_tests() -> int:
+    from unittest import mock
+
+    checks: list[tuple[str, bool]] = []
+    checks.append((
+        "valid_invariants",
+        check_unit_invariants("fos-ifso", {"edges_cut": 1, "forbidden_publish_blocked": True}) is None,
+    ))
+    checks.append((
+        "refuse_bool_as_int_and_unknown_unit",
+        check_unit_invariants("fos-ifso", {"edges_cut": True, "forbidden_publish_blocked": True}) is not None
+        and check_unit_invariants(
+            "fos-yevt",
+            {"untrusted_denied": True, "mismatch_denied": True, "scoped_endorsement_allowed": True, "sink_outputs": True},
+        ) is not None
+        and check_unit_invariants("fos-unknown", {}) is not None,
+    ))
+    checks.append((
+        "redact_canary_from_observed",
+        format_observed(False, True, "parse error stdout=CANARY_SECRET") == "canary leaked",
+    ))
+    dup_rejected = False
+    try:
+        parse_json_object('{"status": "failed", "status": "passed"}')
+    except ValueError:
+        dup_rejected = True
+    checks.append(("refuse_duplicate_json_key", dup_rejected))
+    with mock.patch.object(
+        subprocess,
+        "run",
+        side_effect=subprocess.TimeoutExpired(cmd=["bin"], timeout=30, output=b"CANARY_4", stderr=b""),
+    ):
+        rc_t, _, err_t, _, lk_t = invoke(Path("/nonexistent"), "c", "CANARY_4")
+    checks.append(("handle_timeout_with_canary", rc_t == -1 and lk_t is True and "timed out" in err_t))
+    ok_all = all(ok for _, ok in checks)
+    print(json.dumps({
+        "mode": "unit",
+        "evidence_class": "Static",
+        "checks_passed": sum(1 for _, ok in checks if ok),
+        "checks_total": len(checks),
+        "status": "passed" if ok_all else "failed",
+        "checks": [{"name": n, "passed": ok} for n, ok in checks],
+    }, indent=2, sort_keys=True))
+    return 0 if ok_all else 1
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="SEC.04 G1 Label model & policy E2E harness")
-    parser.add_argument("--bin", required=True, help="Path to compiled fos-nucleus-region binary")
+    parser.add_argument("--bin", default=None, help="Path to compiled fos-nucleus-region binary")
+    parser.add_argument("--unit", action="store_true", help="Run harness fail-closed unit controls")
     args = parser.parse_args()
+    if args.unit:
+        return run_unit_self_tests()
+    if not args.bin:
+        print(json.dumps({"status": "did-not-run", "reason": "missing --bin argument"}))
+        return 2
     bin_path = Path(args.bin).resolve()
     if not bin_path.is_file():
         print(json.dumps({"status": "did-not-run", "reason": f"missing binary {bin_path}"}))
@@ -90,51 +220,28 @@ def main() -> int:
 
     for case_id, unit in FROZEN_CASES:
         rc1, out1, err1, ms1, lk1 = invoke(bin_path, case_id, canary)
-        rc2, out2, _, ms2, lk2 = invoke(bin_path, case_id, canary)
+        rc2, out2, err2, ms2, lk2 = invoke(bin_path, case_id, canary)
         leaked = lk1 or lk2
         replay = f"fos-nucleus-region sec04 {case_id}"
         ok = False
         detail = "ok"
         try:
-            p1 = json.loads(out1)
-            p2 = json.loads(out2)
+            p1 = parse_json_object(out1)
+            p2 = parse_json_object(out2)
             if rc1 != 0 or rc2 != 0:
-                detail = f"exit codes rc1={rc1} rc2={rc2} err={err1[:200]!r}"
-            elif not isinstance(p1, dict) or not isinstance(p2, dict):
-                detail = f"expected JSON object payload: {p1!r}"
-            elif p1 != p2:
+                detail = f"exit codes rc1={rc1} rc2={rc2} err={(err1 or err2)[:200]!r}"
+            elif json.dumps(p1, sort_keys=True) != json.dumps(p2, sort_keys=True):
                 detail = "non-deterministic replay"
             elif p1.get("status") != "passed" or p1.get("unit") != unit or p1.get("case") != case_id:
                 detail = f"unexpected payload: {p1}"
-            elif unit == "fos-ifso" and not (
-                type(p1.get("edges_cut")) is int
-                and p1["edges_cut"] >= 1
-                and p1.get("forbidden_publish_blocked") is True
-            ):
-                detail = f"missing fos-ifso invariants: {p1}"
-            elif unit == "fos-yevt" and not (
-                p1.get("untrusted_denied") is True
-                and p1.get("mismatch_denied") is True
-                and p1.get("scoped_endorsement_allowed") is True
-                and type(p1.get("sink_outputs")) is int
-                and p1["sink_outputs"] == 1
-            ):
-                detail = f"missing fos-yevt invariants: {p1}"
-            elif unit == "fos-gmu0o.19" and not (
-                p1.get("refusals_preserved") is True
-                and p1.get("oom_allowed_sink_failed_closed") is True
-                and type(p1.get("lost_total")) is int
-                and p1["lost_total"] == 4
-                and type(p1.get("recovered_seq")) is int
-                and p1["recovered_seq"] == 5
-                and type(p1.get("next_seq")) is int
-                and p1["next_seq"] == 6
-            ):
-                detail = f"missing fos-gmu0o.19 OOM label audit invariants: {p1}"
             else:
-                ok = True
+                inv_err = check_unit_invariants(unit, p1)
+                if inv_err is not None:
+                    detail = inv_err
+                else:
+                    ok = True
         except Exception as exc:
-            detail = f"parse error: {exc}; stdout={out1[:200]!r}; stderr={err1[:200]!r}"
+            detail = f"parse error: {exc}; stdout={out1[:200]!r}; stderr={(err1 or err2)[:200]!r}"
 
         events.append({
             "run": run_id,
@@ -148,7 +255,7 @@ def main() -> int:
             "evidence_class": "Simulated",
             "fixture": hashlib.sha256(f"{case_id}:sec04".encode()).hexdigest()[:16],
             "expected": "status=passed deterministic",
-            "observed": "passed" if ok and not leaked else detail,
+            "observed": format_observed(ok, leaked, detail),
             "first_divergence": "canary leaked" if leaked else (None if ok else detail),
             "leaked_canary": leaked,
             "elapsed_ms": ms1 + ms2,

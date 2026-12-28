@@ -24,25 +24,54 @@ def canonical(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key}")
+        out[key] = value
+    return out
+
+
+def _coerce_bytes_or_str(value: bytes | str | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
 def run_attempt(bin_path: Path, run_id: str, attempt: int, canary: str) -> tuple[dict[str, Any], str]:
-    with tempfile.TemporaryDirectory(prefix=f"sec06-a{attempt}-") as td:
+    scratch = os.getenv("BIG_SCRATCH") or None
+    with tempfile.TemporaryDirectory(prefix=f"sec06-a{attempt}-", dir=scratch) as td:
         env = os.environ.copy()
         env["FOS_SEC06_CANARY"] = canary
         t0 = time.monotonic()
-        proc = subprocess.run(
-            [str(bin_path), "sec06", "--profile", td, "--run", run_id, "--attempt", str(attempt)],
-            capture_output=True,
-            env=env,
-            check=False,
-            timeout=30,
-        )
+        try:
+            proc = subprocess.run(
+                [str(bin_path), "sec06", "--profile", td, "--run", run_id, "--attempt", str(attempt)],
+                capture_output=True,
+                env=env,
+                check=False,
+                timeout=30,
+            )
+            rc = proc.returncode
+            raw_out = proc.stdout.decode("utf-8", "replace")
+            raw_err = proc.stderr.decode("utf-8", "replace")
+        except subprocess.TimeoutExpired as exc:
+            rc = -1
+            raw_out = _coerce_bytes_or_str(exc.stdout)
+            raw_err = _coerce_bytes_or_str(exc.stderr)
+            raw_err = f"{raw_err}\ncommand timed out after 30s".strip() if raw_err else "command timed out after 30s"
+        except OSError as exc:
+            rc = -1
+            raw_out = ""
+            raw_err = f"failed to execute binary: {exc}"
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        raw_out = proc.stdout.decode("utf-8", "replace")
-        raw_err = proc.stderr.decode("utf-8", "replace")
         leaked = canary in raw_out or canary in raw_err
         payload: dict[str, Any] | None = None
         try:
-            parsed = json.loads(raw_out)
+            parsed = json.loads(raw_out, object_pairs_hook=_unique_json_object)
             if isinstance(parsed, dict):
                 payload = parsed
         except ValueError:
@@ -51,8 +80,8 @@ def run_attempt(bin_path: Path, run_id: str, attempt: int, canary: str) -> tuple
         divergence: str | None = None
         if leaked:
             divergence = "canary leaked"
-        elif proc.returncode != 0:
-            divergence = f"exit expected 0, observed {proc.returncode}: {raw_err.strip()}"
+        elif rc != 0:
+            divergence = f"exit expected 0, observed {rc}: {raw_err.strip()}"
         elif (
             payload is None
             or payload.get("all_passed") is not True
@@ -70,7 +99,7 @@ def run_attempt(bin_path: Path, run_id: str, attempt: int, canary: str) -> tuple
             "case": "sec06-integrated",
             "evidence_class": "Hosted",
             "expected": {"exit": 0, "all_passed": True},
-            "observed": {"exit": proc.returncode, "digest": dig},
+            "observed": {"exit": rc, "digest": dig},
             "first_divergence": divergence,
             "leaked_canary": leaked,
             "elapsed_ms": elapsed_ms,
@@ -78,10 +107,65 @@ def run_attempt(bin_path: Path, run_id: str, attempt: int, canary: str) -> tuple
         }, dig
 
 
+def run_unit_self_tests() -> int:
+    from unittest import mock
+
+    checks: list[tuple[str, bool]] = []
+    with tempfile.TemporaryDirectory(prefix="sec06-unit-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+        with mock.patch.dict(os.environ, {"BIG_SCRATCH": td}, clear=False):
+            good = subprocess.CompletedProcess(
+                ["bin"], 0, b'{"all_passed": true, "fos_2hpa": true, "fos_x5o8": true}', b""
+            )
+            with mock.patch.object(subprocess, "run", return_value=good):
+                ev_ok, _ = run_attempt(Path("/fake"), "r1", 1, "CANARY_6")
+            checks.append(("accept_valid_payload", ev_ok["first_divergence"] is None and ev_ok["leaked_canary"] is False))
+
+            dup = subprocess.CompletedProcess(
+                ["bin"], 0, b'{"all_passed": false, "all_passed": true, "fos_2hpa": true, "fos_x5o8": true}', b""
+            )
+            with mock.patch.object(subprocess, "run", return_value=dup):
+                ev_dup, _ = run_attempt(Path("/fake"), "r1", 1, "CANARY_6")
+            checks.append(("refuse_duplicate_json_key", ev_dup["first_divergence"] is not None))
+
+            with mock.patch.object(
+                subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["bin"], timeout=30, output=b"CANARY_6", stderr=b""),
+            ):
+                ev_to, _ = run_attempt(Path("/fake"), "r1", 1, "CANARY_6")
+            checks.append((
+                "handle_timeout_and_redact_canary",
+                ev_to["observed"]["exit"] == -1
+                and ev_to["leaked_canary"] is True
+                and ev_to["first_divergence"] == "canary leaked",
+            ))
+
+            with mock.patch.object(subprocess, "run", side_effect=OSError("missing bin")):
+                ev_os, _ = run_attempt(Path("/fake"), "r1", 1, "CANARY_6")
+            checks.append(("handle_oserror", ev_os["observed"]["exit"] == -1 and ev_os["first_divergence"] is not None))
+
+    ok_all = all(ok for _, ok in checks)
+    print(json.dumps({
+        "mode": "unit",
+        "evidence_class": "Static",
+        "checks_passed": sum(1 for _, ok in checks if ok),
+        "checks_total": len(checks),
+        "status": "passed" if ok_all else "failed",
+        "checks": [{"name": n, "passed": ok} for n, ok in checks],
+    }, indent=2, sort_keys=True))
+    return 0 if ok_all else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SEC.06 G2 Approvals E2E harness")
-    parser.add_argument("--bin", required=True, help="Path to compiled hosted-plane binary")
+    parser.add_argument("--bin", default=None, help="Path to compiled hosted-plane binary")
+    parser.add_argument("--unit", action="store_true", help="Run harness fail-closed unit controls")
     args = parser.parse_args(argv)
+    if args.unit:
+        return run_unit_self_tests()
+    if not args.bin:
+        print(json.dumps({"status": "did-not-run", "code": "MISSING_HOSTED_PLANE_BIN"}, indent=2))
+        return 2
     bin_path = Path(args.bin)
     if not bin_path.is_file():
         print(json.dumps({"status": "did-not-run", "code": "MISSING_HOSTED_PLANE_BIN"}, indent=2))
@@ -95,7 +179,10 @@ def main(argv: list[str] | None = None) -> int:
     deterministic = dig1 == dig2
     failed = sum(1 for e in events if e["first_divergence"] is not None) + (0 if deterministic else 1)
 
-    with tempfile.NamedTemporaryFile(prefix="sec06-", suffix=".jsonl", mode="w", delete=False) as fh:
+    scratch = os.getenv("BIG_SCRATCH") or None
+    with tempfile.NamedTemporaryFile(
+        prefix="sec06-", suffix=".jsonl", mode="w", encoding="utf-8", dir=scratch, delete=False
+    ) as fh:
         for ev in events:
             fh.write(canonical(ev) + "\n")
         events_path = fh.name

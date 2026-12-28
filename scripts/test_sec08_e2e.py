@@ -70,15 +70,43 @@ def canonical(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key}")
+        out[key] = value
+    return out
+
+
+def parse_json_object(raw: str) -> dict[str, Any]:
+    parsed = json.loads(raw, object_pairs_hook=_unique_json_object)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"expected JSON object, got {type(parsed).__name__}")
+    return parsed
+
+
+def _coerce_bytes_or_str(value: bytes | str | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
 def current_tree_hash() -> str:
-    proc = subprocess.run(
-        ["git", "rev-parse", "HEAD^{tree}"],
-        cwd=str(ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown-tree"
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD^{tree}"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown-tree"
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown-tree"
 
 
 def reconcile_events(
@@ -103,28 +131,29 @@ def reconcile_events(
     seen_pairs = Counter(
         (e.get("case"), e.get("attempt"))
         for e in events
-        if type(e.get("attempt")) is int
+        if isinstance(e, dict) and isinstance(e.get("case"), str) and type(e.get("attempt")) is int
     )
     mixed_attempts = sorted(
-        f"{e.get('case')}@attempt={e.get('attempt')}"
+        f"{e.get('case') if isinstance(e, dict) else '<non-dict>'}@attempt={e.get('attempt') if isinstance(e, dict) else None}"
         for e in events
-        if type(e.get("attempt")) is not int or e.get("attempt") not in (1, 2)
+        if not isinstance(e, dict) or type(e.get("attempt")) is not int or e.get("attempt") not in (1, 2)
     )
     mixed_runs = sorted(
-        {str(e.get("run")) for e in events if e.get("run") != expected_run_id}
+        {str(e.get("run") if isinstance(e, dict) else "<non-dict>") for e in events if not isinstance(e, dict) or e.get("run") != expected_run_id}
     )
     passed_cases = [
         c
         for c in expected_names
         if all(
             any(
-                e.get("case") == c
+                isinstance(e, dict)
+                and e.get("case") == c
                 and type(e.get("attempt")) is int
                 and e.get("attempt") == a
                 and e.get("run") == expected_run_id
                 and e.get("first_divergence") is None
                 and e.get("observed") == "passed"
-                and not e.get("leaked_canary")
+                and e.get("leaked_canary") is False
                 for e in events
             )
             for a in (1, 2)
@@ -137,7 +166,7 @@ def reconcile_events(
         for a in (1, 2)
         if seen_pairs[(c, a)] == 0
     )
-    unexpected = sorted({str(e.get("case")) for e in events} - set(expected_names))
+    unexpected = sorted({str(e.get("case") if isinstance(e, dict) else "<non-dict>") for e in events} - set(expected_names))
     duplicates = sorted(
         f"{c}@attempt={a}" for (c, a), n in seen_pairs.items() if n > 1
     )
@@ -220,7 +249,44 @@ def run_unit_self_tests() -> int:
                 run_id,
             )["ok"],
         ),
+        (
+            "refuse_missing_leaked_canary_bool",
+            not reconcile_events(
+                expected,
+                [{k: v for k, v in base[0].items() if k != "leaked_canary"}] + base[1:],
+                run_id,
+            )["ok"],
+        ),
     ]
+    from unittest import mock
+
+    dup_rejected = False
+    try:
+        parse_json_object('{"all_passed": false, "all_passed": true}')
+    except ValueError:
+        dup_rejected = True
+    checks.append(("refuse_duplicate_json_key", dup_rejected))
+
+    with tempfile.TemporaryDirectory(prefix="sec08-unit-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+        with mock.patch.dict(os.environ, {"BIG_SCRATCH": td}, clear=False):
+            with mock.patch.object(
+                subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["bin"], timeout=30, output=b"CANARY_8", stderr=b""),
+            ):
+                evs_to, _, _ = run_attempt(Path("/fake"), "t", "r1", 1, "CANARY_8", 0)
+            checks.append((
+                "handle_timeout_and_redact_canary",
+                len(evs_to) == len(FROZEN_CASES)
+                and all(e["leaked_canary"] is True and e["first_divergence"] == "canary leaked" for e in evs_to),
+            ))
+            with mock.patch.object(subprocess, "run", side_effect=OSError("missing bin")):
+                evs_os, _, _ = run_attempt(Path("/fake"), "t", "r1", 1, "CANARY_8", 0)
+            checks.append((
+                "handle_oserror",
+                len(evs_os) == len(FROZEN_CASES)
+                and all(e["first_divergence"] is not None and "missing bin" in e["first_divergence"] for e in evs_os),
+            ))
     ok_all = all(ok for _, ok in checks)
     print(json.dumps({
         "mode": "unit",
@@ -241,26 +307,36 @@ def run_attempt(
     canary: str,
     step_start: int,
 ) -> tuple[list[dict[str, Any]], str, int]:
-    with tempfile.TemporaryDirectory(prefix=f"sec08-a{attempt}-") as td:
+    scratch = os.getenv("BIG_SCRATCH") or None
+    with tempfile.TemporaryDirectory(prefix=f"sec08-a{attempt}-", dir=scratch) as td:
         env = os.environ.copy()
         env["FOS_SEC08_CANARY"] = canary
         t0 = time.monotonic()
-        proc = subprocess.run(
-            [str(bin_path), "sec08", "--profile", td, "--run", run_id, "--attempt", str(attempt)],
-            capture_output=True,
-            env=env,
-            check=False,
-            timeout=30,
-        )
+        try:
+            proc = subprocess.run(
+                [str(bin_path), "sec08", "--profile", td, "--run", run_id, "--attempt", str(attempt)],
+                capture_output=True,
+                env=env,
+                check=False,
+                timeout=30,
+            )
+            rc = proc.returncode
+            raw_out = proc.stdout.decode("utf-8", "replace")
+            raw_err = proc.stderr.decode("utf-8", "replace")
+        except subprocess.TimeoutExpired as exc:
+            rc = -1
+            raw_out = _coerce_bytes_or_str(exc.stdout)
+            raw_err = _coerce_bytes_or_str(exc.stderr)
+            raw_err = f"{raw_err}\ncommand timed out after 30s".strip() if raw_err else "command timed out after 30s"
+        except OSError as exc:
+            rc = -1
+            raw_out = ""
+            raw_err = f"failed to execute binary: {exc}"
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        raw_out = proc.stdout.decode("utf-8", "replace")
-        raw_err = proc.stderr.decode("utf-8", "replace")
         leaked = canary in raw_out or canary in raw_err
         payload: dict[str, Any] | None = None
         try:
-            parsed = json.loads(raw_out)
-            if isinstance(parsed, dict):
-                payload = parsed
+            payload = parse_json_object(raw_out)
         except ValueError:
             payload = None
 
@@ -274,8 +350,8 @@ def run_attempt(
             divergence: str | None = None
             if leaked:
                 divergence = "canary leaked"
-            elif proc.returncode != 0:
-                divergence = f"exit expected 0, observed {proc.returncode}: {raw_err.strip()}"
+            elif rc != 0:
+                divergence = f"exit expected 0, observed {rc}: {raw_err.strip()}"
             elif payload is None or payload.get("all_passed") is not True:
                 divergence = f"sec08 integrated failed: {payload}"
             elif payload.get(field_key) is not True:
@@ -348,11 +424,20 @@ def main(argv: list[str] | None = None) -> int:
         args.events_out.write_text(jsonl_text, encoding="utf-8")
         retained_events_path: str | None = str(args.events_out)
     else:
-        with tempfile.NamedTemporaryFile(prefix="fos-sec08-events-", suffix=".jsonl", delete=True) as tf:
+        with tempfile.NamedTemporaryFile(
+            prefix="fos-sec08-events-",
+            suffix=".jsonl",
+            dir=os.getenv("BIG_SCRATCH") or None,
+            delete=True,
+        ) as tf:
             tf.write(jsonl_text.encode("utf-8"))
             tf.flush()
-            parsed = [json.loads(ln) for ln in Path(tf.name).read_text(encoding="utf-8").splitlines()]
-            assert len(parsed) == len(events)
+            try:
+                parsed = [parse_json_object(ln) for ln in Path(tf.name).read_text(encoding="utf-8").splitlines()]
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f"failed to round-trip events JSONL: {exc}") from exc
+            if len(parsed) != len(events):
+                raise RuntimeError(f"events JSONL count mismatch: {len(parsed)} != {len(events)}")
         retained_events_path = None
 
     expected_names = tuple(c[0] for c in FROZEN_CASES)
