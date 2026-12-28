@@ -394,18 +394,20 @@ def _run_blackbox_probe_child(
 def record_stock_linux_pair(census_path: Path = ABI_CENSUS) -> dict[str, Any]:
     """Record two independent black-box runs on stock Linux under `strace -n` (ptrace)."""
     if sys.platform != "linux":
-        raise RuntimeError(f"--record-stock-linux requires stock Linux host/guest, got {sys.platform}")
+        raise RecorderUnavailableError(f"--record-stock-linux requires stock Linux host/guest, got {sys.platform}")
     strace_bin = shutil.which("strace")
     if not strace_bin:
-        raise RuntimeError("strace not found on PATH (required for ptrace syscall capture)")
+        raise RecorderUnavailableError("strace not found on PATH (required for ptrace syscall capture)")
     isa = platform.machine()
     if isa not in ("x86_64", "aarch64"):
-        raise RuntimeError(f"unsupported Linux ISA: {isa}")
+        raise RecorderUnavailableError(f"unsupported Linux ISA: {isa}")
 
     census = json.loads(census_path.read_text(encoding="utf-8"))
     census_syscalls: dict[str, int] = census[isa]["syscalls"]
 
-    strace_ver_proc = subprocess.run([strace_bin, "--version"], capture_output=True, text=True, check=False)
+    strace_ver_proc = subprocess.run(
+        [strace_bin, "--version"], capture_output=True, text=True, check=False, timeout=30
+    )
     strace_version = (strace_ver_proc.stdout.splitlines() or ["unknown"])[0].strip()
 
     runs: list[dict[str, Any]] = []
@@ -581,46 +583,104 @@ def verify_sentinel_observation(obs: dict[str, Any]) -> tuple[bool, str | None, 
     }
 
 
+COMPARE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("call", "CALL_MISMATCH"),
+    ("errno", "REFUSAL_DIVERGENCE"),
+    ("result", "RESULT_DIVERGENCE"),
+    ("buffers_out", "SIDE_EFFECT_DIVERGENCE"),
+    ("side_effects", "SIDE_EFFECT_DIVERGENCE"),
+    ("signals", "SIGNAL_DIVERGENCE"),
+    ("arguments", "ARGUMENT_DIVERGENCE"),
+    ("buffers_in", "BUFFER_IN_DIVERGENCE"),
+    ("thread", "THREAD_DIVERGENCE"),
+)
+COMPARE_FIELD_NAMES: frozenset[str] = frozenset(name for name, _ in COMPARE_FIELDS)
+DOTTED_SUBFIELD_ROOTS: frozenset[str] = frozenset({"arguments", "buffers_in", "buffers_out"})
+
+
+def _is_valid_divergence_field(field: Any) -> bool:
+    if not isinstance(field, str) or not field:
+        return False
+    if field in COMPARE_FIELD_NAMES:
+        return True
+    root, sep, rest = field.partition(".")
+    if not sep or root not in DOTTED_SUBFIELD_ROOTS:
+        return False
+    parts = rest.split(".")
+    return all(bool(p) and p.strip() == p for p in parts)
+
+
 def normalize_trace(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Normalize allowed nondeterministic symbol classes at first appearance (`fos-c7e8`).
 
     CRITICAL INVARIANT: `call`, `result` (when non-symbol or error), `errno`,
     `signals`, `buffers_in`, `buffers_out`, and `side_effects` are NEVER erased!
     Only explicitly tagged values in `NORMALIZER_SYMBOL_CLASSES` are bound to
-    stable first-appearance symbols `<class>#<n>`.
+    stable first-appearance typed symbol markers `{"$sym": "<class>#<n>"}` so
+    plain literal strings like `"<rand#1>"` can never spoof a normalized symbol.
     """
+    if not isinstance(records, list):
+        raise TypeError("trace must be a list of syscall records")
     tables: dict[str, dict[Any, str]] = {cls: {} for cls in NORMALIZER_SYMBOL_CLASSES}
 
-    def bind(cls: str, raw: Any) -> str:
+    def bind(cls: str, raw: Any) -> dict[str, str]:
         tbl = tables[cls]
         key = json.dumps(raw, sort_keys=True, separators=(",", ":"), allow_nan=False)
         if key not in tbl:
             tbl[key] = f"<{cls}#{len(tbl) + 1}>"
-        return tbl[key]
+        return {"$sym": tbl[key]}
 
     def norm_val(val: Any) -> Any:
         if isinstance(val, dict):
             # Explicit typed nondeterminism wrapper: {"sym": "<class>", "val": ...}
-            if set(val.keys()) == {"sym", "val"} and val["sym"] in tables:
+            if set(val.keys()) == {"sym", "val"} and isinstance(val["sym"], str) and val["sym"] in tables:
                 return bind(val["sym"], val["val"])
-            return {k: norm_val(v) for k, v in sorted(val.items())}
+            out = {k: norm_val(v) for k, v in sorted(val.items())}
+            # Escape user dicts carrying internal marker keys so raw dicts cannot spoof `$sym`.
+            if "$sym" in out or "$lit" in out:
+                return {"$lit": out}
+            return out
         if isinstance(val, list):
             return [norm_val(x) for x in val]
         return val
 
     normalized: list[dict[str, Any]] = []
     for rec in records:
+        if not isinstance(rec, dict):
+            raise TypeError("syscall record must be an object")
+        seq = rec["sequence"]
+        if type(seq) is not int or seq < 1:
+            raise ValueError(f"sequence must be a positive integer, got {seq!r}")
+        call = rec["call"]
+        if not isinstance(call, str) or not call.strip():
+            raise ValueError(f"call must be a non-empty string, got {call!r}")
+        arguments = rec.get("arguments", {})
+        buffers_in = rec.get("buffers_in", {})
+        buffers_out = rec.get("buffers_out", {})
+        side_effects = rec.get("side_effects", [])
+        signals = rec.get("signals", [])
+        if (
+            not isinstance(arguments, dict)
+            or not isinstance(buffers_in, dict)
+            or not isinstance(buffers_out, dict)
+            or not isinstance(side_effects, list)
+            or not isinstance(signals, list)
+        ):
+            raise TypeError("arguments/buffers_* must be objects and side_effects/signals must be lists")
+        err_val = rec.get("errno")
+        if err_val is not None and (not isinstance(err_val, str) or not err_val.strip()):
+            raise ValueError(f"errno must be null or a non-empty string, got {err_val!r}")
         norm_rec = {
             "thread": bind("tid", rec["thread"]),
-            "sequence": rec["sequence"],
-            "call": rec["call"],
-            "arguments": norm_val(rec.get("arguments", {})),
-            "buffers_in": norm_val(rec.get("buffers_in", {})),
+            "sequence": seq,
+            "call": call,
+            "arguments": norm_val(arguments),
+            "buffers_in": norm_val(buffers_in),
             "result": norm_val(rec.get("result")),
-            "errno": rec.get("errno"),  # NEVER normalized away!
-            "buffers_out": norm_val(rec.get("buffers_out", {})),
-            "side_effects": norm_val(rec.get("side_effects", [])),
-            "signals": list(rec.get("signals", [])),
+            "errno": err_val,  # NEVER normalized away!
+            "buffers_out": norm_val(buffers_out),
+            "side_effects": norm_val(side_effects),
+            "signals": list(signals),
         }
         normalized.append(norm_rec)
     return normalized
@@ -628,6 +688,10 @@ def normalize_trace(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 class UnknownCaseError(ValueError):
     """Raised when CLI --case names an unrecognized LAB.13 case ID."""
+
+
+class RecorderUnavailableError(RuntimeError):
+    """Raised when --record-stock-linux cannot start due to host OS/ISA/tool prerequisites."""
 
 
 def load_divergence_registry(
@@ -649,24 +713,41 @@ def load_divergence_registry(
     if not isinstance(raw_entries, list) or not raw_entries:
         raise ValueError("graft_divergences registry must contain a non-empty [[divergence]] list")
     rows: dict[tuple[str, str], dict[str, Any]] = {}
+    seen_ids: set[str] = set()
     for entry in raw_entries:
         if not isinstance(entry, dict):
             raise ValueError("malformed [[divergence]] entry")
+        row_id = entry.get("id")
+        if not isinstance(row_id, str) or not row_id.strip():
+            raise ValueError("[[divergence]] entry missing non-empty string 'id'")
+        if row_id in seen_ids:
+            raise ValueError(f"duplicate divergence id {row_id!r}")
+        seen_ids.add(row_id)
+        decision = entry.get("decision")
+        if not isinstance(decision, str) or not decision.strip():
+            raise ValueError(f"{row_id}: missing non-empty string 'decision'")
         source = entry.get("source", "")
         if not isinstance(source, str) or not any(source.startswith(p) for p in PERMITTED_PROVENANCE_PREFIXES):
-            raise ValueError(f"unpermitted clean-room source in {entry.get('id')}: {source}")
-        call = entry["syscall"]
+            raise ValueError(f"unpermitted clean-room source in {row_id}: {source}")
+        call = entry.get("syscall")
+        field = entry.get("field")
+        if not isinstance(call, str) or not call.strip():
+            raise ValueError(f"{row_id}: missing non-empty string 'syscall'")
+        if not _is_valid_divergence_field(field):
+            raise ValueError(f"{row_id}: unsupported divergence field {field!r}")
+        if "linux_observed" not in entry or "graft_expected" not in entry:
+            raise ValueError(f"{row_id}: must declare both 'linux_observed' and 'graft_expected'")
         if abi_by_name is not None:
             if call not in abi_by_name:
-                raise ValueError(f"{entry.get('id')}: syscall `{call}` not present in registries/linux_abi.toml")
+                raise ValueError(f"{row_id}: syscall `{call}` not present in registries/linux_abi.toml")
             abi_row = abi_by_name[call]
-            if entry["field"] == "errno" and abi_row.get("status") == "refused":
+            if field == "errno" and abi_row.get("status") == "refused":
                 if abi_row.get("refusal_errno") != entry.get("graft_expected"):
                     raise ValueError(
-                        f"{entry.get('id')}: graft_expected={entry.get('graft_expected')} "
+                        f"{row_id}: graft_expected={entry.get('graft_expected')} "
                         f"disagrees with linux_abi.toml refusal_errno={abi_row.get('refusal_errno')}"
                     )
-        key = (call, entry["field"])
+        key = (call, field)
         if key in rows:
             raise ValueError(f"duplicate divergence registration for {key!r}")
         rows[key] = entry
@@ -685,7 +766,10 @@ def _strict_json_loads(raw: str) -> Any:
     def _reject_constant(token: str) -> Any:
         raise ValueError(f"non-finite JSON constant {token!r}")
 
-    return json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    try:
+        return json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"malformed JSON: {exc}") from exc
 
 
 def load_captured_linux_traces(path: Path = LINUX_TRACES) -> dict[str, Any]:
@@ -752,20 +836,8 @@ def compare_traces(
             "retained_candidate": norm_cand,
         }
 
-    compare_fields = (
-        ("call", "CALL_MISMATCH"),
-        ("errno", "REFUSAL_DIVERGENCE"),
-        ("result", "RESULT_DIVERGENCE"),
-        ("buffers_out", "SIDE_EFFECT_DIVERGENCE"),
-        ("side_effects", "SIDE_EFFECT_DIVERGENCE"),
-        ("signals", "SIGNAL_DIVERGENCE"),
-        ("arguments", "ARGUMENT_DIVERGENCE"),
-        ("buffers_in", "BUFFER_IN_DIVERGENCE"),
-        ("thread", "THREAD_DIVERGENCE"),
-    )
-
     for idx, (r_rec, c_rec) in enumerate(zip(norm_ref, norm_cand)):
-        for field, code in compare_fields:
+        for field, code in COMPARE_FIELDS:
             if _exact_equal(r_rec[field], c_rec[field]):
                 continue
             reg = registry.get((r_rec["call"], field))
@@ -783,6 +855,40 @@ def compare_traces(
                     "decision": reg["decision"],
                 })
                 continue
+            # Also support dotted subfield registrations (e.g. `buffers_out.sysname`) when every
+            # differing key of a dict field is explicitly registered and keys match identically.
+            if (
+                field in DOTTED_SUBFIELD_ROOTS
+                and isinstance(r_rec[field], dict)
+                and isinstance(c_rec[field], dict)
+                and set(r_rec[field].keys()) == set(c_rec[field].keys())
+            ):
+                sub_hits: list[dict[str, Any]] = []
+                all_sub_registered = True
+                for sub_k in sorted(r_rec[field].keys()):
+                    if _exact_equal(r_rec[field][sub_k], c_rec[field][sub_k]):
+                        continue
+                    sub_field = f"{field}.{sub_k}"
+                    sub_reg = registry.get((r_rec["call"], sub_field))
+                    if (
+                        sub_reg is not None
+                        and _exact_equal(sub_reg.get("linux_observed"), r_rec[field][sub_k])
+                        and _exact_equal(sub_reg.get("graft_expected"), c_rec[field][sub_k])
+                    ):
+                        sub_hits.append({
+                            "id": sub_reg["id"],
+                            "index": idx,
+                            "sequence": r_rec["sequence"],
+                            "syscall": r_rec["call"],
+                            "field": sub_field,
+                            "decision": sub_reg["decision"],
+                        })
+                    else:
+                        all_sub_registered = False
+                        break
+                if all_sub_registered and sub_hits:
+                    registered_hits.extend(sub_hits)
+                    continue
             return {
                 "verdict": "failed",
                 "reason_code": code,
@@ -1082,9 +1188,17 @@ def main() -> int:
     if args.record_stock_linux:
         try:
             payload = record_stock_linux_pair()
-        except Exception as exc:  # noqa: BLE001
+        except (RecorderUnavailableError, FileNotFoundError) as exc:
             print(json.dumps({"verdict": "did_not_run", "reason": str(exc)}, sort_keys=True))
             return 2
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            print(
+                json.dumps(
+                    {"verdict": "failed", "reason_code": "RECORDER_VERIFICATION_FAILED", "reason": str(exc)},
+                    sort_keys=True,
+                )
+            )
+            return 1
         text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
         if args.out is not None:
             args.out.write_text(text, encoding="utf-8")

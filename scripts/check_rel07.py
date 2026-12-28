@@ -224,9 +224,19 @@ def fixture_signer(key_id: Any, keys: dict[str, str]) -> bool:
             or isinstance(material, str) and hmac.compare_digest(material.encode(), PUBLIC_FIXTURE_KEY.encode()))
 
 
+def _valid_prereq_list(raw: Any) -> list[str] | None:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(type(item) is str and item.strip() for item in raw):
+        return None
+    return list(raw)
+
+
 def sign_evidence_row(row: dict[str, Any], *, secret: str, key_id: str = DEFAULT_FIXTURE_HMAC_KEY_ID) -> str:
     """Compute a deterministic HMAC-SHA256 attestation over the evidence row's bound identity fields."""
+    prereqs = _valid_prereq_list(row.get("prerequisites"))
     payload = {
+        "row_id": row.get("row_id"),
         "row_kind": row.get("row_kind"),
         "subject_id": row.get("subject_id"),
         "target": row.get("target"),
@@ -240,7 +250,7 @@ def sign_evidence_row(row: dict[str, Any], *, secret: str, key_id: str = DEFAULT
         "failed_count": row.get("failed_count"),
         "unrun_count": row.get("unrun_count"),
         "denominator": row.get("denominator"),
-        "prerequisites": sorted(row.get("prerequisites") or []) if isinstance(row.get("prerequisites"), list) else [],
+        "prerequisites": sorted(prereqs) if prereqs is not None else None,
         "signer_key_id": key_id,
     }
     msg = canonical(payload).encode("utf-8")
@@ -251,6 +261,8 @@ def verify_evidence_signature(row: dict[str, Any], *, keyring: dict[str, str]) -
     key_id = row.get("signer_key_id")
     sig = row.get("signature_hex")
     if type(key_id) is not str or key_id not in keyring or not is_hex64(sig):
+        return False
+    if _valid_prereq_list(row.get("prerequisites")) is None:
         return False
     expected = sign_evidence_row(row, secret=keyring[key_id], key_id=key_id)
     return hmac.compare_digest(expected, sig)
@@ -263,41 +275,64 @@ def _detect_prerequisite_cycles(
     """Detect direct self-references and multi-hop prerequisite cycles naming this report (`fos-xal`)."""
     self_tokens = {report_id, "REL.07", "REL.07:verdict", f"report:{report_id}"}
     graph: dict[str, list[str]] = {}
+    alias_to_canon: dict[str, str] = {}
+    raw_edges: list[tuple[str, list[str]]] = []
     findings: list[dict[str, Any]] = []
 
-    for row in rows:
+    for idx, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
-        node = str(row.get("row_id") or f"{row.get('row_kind')}:{row.get('subject_id')}:{row.get('target')}")
-        if node in self_tokens:
+        rkind = row.get("row_kind")
+        subj = row.get("subject_id")
+        target = row.get("target")
+        canon = (
+            f"{rkind}:{subj}:{target}"
+            if isinstance(rkind, str) and isinstance(subj, str) and isinstance(target, str)
+            else f"row[{idx}]"
+        )
+        raw_row_id = row.get("row_id")
+        if raw_row_id is not None and (not isinstance(raw_row_id, str) or not raw_row_id.strip()):
+            findings.append({
+                "code": "INVALID_ROW_ID",
+                "subject": canon,
+                "detail": "row_id must be a non-empty string when present",
+            })
+            continue
+        node = canon
+        if isinstance(raw_row_id, str):
+            alias_to_canon[raw_row_id] = canon
+        alias_to_canon[canon] = canon
+        if node in self_tokens or (isinstance(raw_row_id, str) and raw_row_id in self_tokens):
+            bad_id = raw_row_id if isinstance(raw_row_id, str) and raw_row_id in self_tokens else node
             findings.append({
                 "code": "CIRCULAR_VERDICT_PREREQUISITE",
                 "subject": node,
-                "prerequisite": node,
-                "detail": f"evidence row masquerades as own report/verdict {node!r}",
+                "prerequisite": bad_id,
+                "detail": f"evidence row masquerades as own report/verdict {bad_id!r}",
             })
             continue
-        prereqs = row.get("prerequisites")
-        if prereqs is None:
-            prereqs = []
-        if not isinstance(prereqs, list):
+        clean_p = _valid_prereq_list(row.get("prerequisites"))
+        if clean_p is None:
             findings.append({
                 "code": "INVALID_PREREQUISITE_LIST",
                 "subject": node,
-                "detail": "prerequisites must be a list of IDs",
+                "detail": "prerequisites must be a list of non-empty strings",
             })
             continue
-        clean_p = [str(p) for p in prereqs]
-        graph.setdefault(node, []).extend(clean_p)
+        raw_edges.append((node, clean_p))
+
+    for node, clean_p in raw_edges:
+        resolved = [alias_to_canon.get(p, p) for p in clean_p]
+        graph.setdefault(node, []).extend(resolved)
         # REL.07 report itself depends on every evidence row.
         graph.setdefault(report_id, []).append(node)
-        for p in clean_p:
-            if p in self_tokens or p == node:
+        for orig_p, res_p in zip(clean_p, resolved):
+            if orig_p in self_tokens or res_p in self_tokens or res_p == node:
                 findings.append({
                     "code": "CIRCULAR_VERDICT_PREREQUISITE",
                     "subject": node,
-                    "prerequisite": p,
-                    "detail": f"evidence row {node} cites own report/verdict {p!r} as prerequisite",
+                    "prerequisite": orig_p,
+                    "detail": f"evidence row {node} cites own report/verdict {orig_p!r} as prerequisite",
                 })
 
     if findings:
@@ -441,15 +476,18 @@ def evaluate_g3_qualification(
         if not isinstance(row, dict):
             add_violation("MALFORMED_EVIDENCE_ROW", f"row[{idx}]", "evidence row must be an object")
             continue
-        rkind = str(row.get("row_kind") or "")
-        subj = str(row.get("subject_id") or "")
-        target = str(row.get("target") or "")
-        platform = str(row.get("platform") or "")
-        embedding = str(row.get("embedding") or "")
-        row_tree = str(row.get("source_tree") or "")
-        art_sha = str(row.get("artifact_sha256") or "")
-        stage = str(row.get("verification_stage") or "")
-        verdict = str(row.get("verdict") or "")
+        def _req_str(val: Any) -> str:
+            return val if type(val) is str else ""
+
+        rkind = _req_str(row.get("row_kind"))
+        subj = _req_str(row.get("subject_id"))
+        target = _req_str(row.get("target"))
+        platform = _req_str(row.get("platform"))
+        embedding = _req_str(row.get("embedding"))
+        row_tree = _req_str(row.get("source_tree"))
+        art_sha = _req_str(row.get("artifact_sha256"))
+        stage = _req_str(row.get("verification_stage"))
+        verdict = _req_str(row.get("verdict"))
         p_cnt = row.get("passed_count")
         f_cnt = row.get("failed_count")
         u_cnt = row.get("unrun_count")

@@ -288,6 +288,65 @@ class Lab14UnitTests(unittest.TestCase):
             "VOLATILE_AS_DURABLE",
         )
 
+    def test_verdict_for_hard_fault_never_downgrades_to_did_not_run_and_leases_malformed_types(self) -> None:
+        subjects = {name: lab14.sha256_bytes(name.encode()) for name in lab14.SUBJECTS}
+        empty_history = {"status": "did-not-run", "transitions": 0}
+        fault = {"code": "EFFECT_ABOVE_BOUND", "where": "ipc_binding.rs", "detail": "tampered"}
+        # Hard bundle fault or missing subject digest MUST remain "failed" even when history is "did-not-run"!
+        v_fault = lab14.verdict_for([fault], empty_history, subjects)
+        self.assertEqual(v_fault["status"], "failed")
+        self.assertEqual(v_fault["first_divergence"], fault)
+        v_absent = lab14.verdict_for([], empty_history, {**subjects, "client": ""})
+        self.assertEqual(v_absent["status"], "failed")
+        self.assertEqual(v_absent["first_divergence"]["code"], "UNKNOWN_EVIDENCE")
+        # Clean bundle + empty history still honestly reports "did-not-run".
+        v_unrun = lab14.verdict_for([], empty_history, subjects)
+        self.assertEqual(v_unrun["status"], "did-not-run")
+
+        # Non-string principal and bool effects count must return MALFORMED_HISTORY cleanly (no AssertionError).
+        contract = lab14.read_contract(LEASE_NERVE.read_text(encoding="utf-8"))
+        bad_principal = history_by_hand()
+        bad_principal[0]["ask"]["principal"] = 123
+        res_p = lab14.judge_history(contract, bad_principal, 0)
+        self.assertEqual((res_p["status"], res_p["code"]), ("failed", "MALFORMED_HISTORY"))
+
+        bad_effects = history_by_hand()
+        bad_effects[5]["count"] = True
+        res_e = lab14.judge_history(contract, bad_effects, 0)
+        self.assertEqual((res_e["status"], res_e["code"]), ("failed", "MALFORMED_HISTORY"))
+
+    def test_independent_parser_strips_comments_rejects_duplicate_methods_and_durable_class_requires_proof(self) -> None:
+        src = LEASE_NERVE.read_text(encoding="utf-8")
+        commented = src + "\n// method phantom() -> bool { effect R0; }\n/* method block_phantom() -> bool { effect R0; } */\n"
+        parsed = lab14.parse_nerve_contract_independently(commented)
+        self.assertNotIn("phantom", parsed["methods"])
+        self.assertNotIn("block_phantom", parsed["methods"])
+
+        dup = src + "\nmethod acquire() -> bool { effect R0; }\n"
+        with self.assertRaises(ValueError):
+            lab14.parse_nerve_contract_independently(dup)
+
+        # Claiming durability_class="Durable" without live proof must fail VOLATILE_AS_DURABLE even if claims_durable_commit=False.
+        contract = lab14.parse_nerve_contract_independently(src)
+        live = lab14.make_clean_live_digests(contract)
+        sneaky = lab14.make_clean_binding(contract, live)
+        sneaky["methods"]["acquire"]["durability_claim"] = {
+            "claims_durable_commit": False,
+            "durability_class": "Durable",
+            "certified_publication_proof": "",
+        }
+        self.assertEqual(lab14.validate_binding(contract, sneaky, live)["code"], "VOLATILE_AS_DURABLE")
+
+        ref = lab14.reference_m22_commit_history()
+        sneaky_ev = [dict(ev) for ev in ref]
+        sneaky_ev[4]["claims_durable"] = False
+        sneaky_ev[4]["durability_class"] = "Durable"
+        sneaky_ev[4]["publication_proof"] = ""
+        self.assertEqual(
+            lab14.verify_m22_history(sneaky_ev, ref, admitted_code_digest=live["binary_sha256"])["code"],
+            "VOLATILE_AS_DURABLE",
+        )
+
 
 def invoke_checker(case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()
@@ -335,7 +394,7 @@ def run_e2e() -> int:
                 detail = f"case failed: {p1}"
             else:
                 ok = True
-        except Exception as exc:
+        except (ValueError, KeyError, TypeError) as exc:
             detail = f"parse error: {exc}; stdout={out1[:200]!r}"
 
         events.append({
@@ -438,17 +497,23 @@ class Binding:
         self.frames: list[tuple[Any, Any, bool]] = []
         self.near = home / "near.sock"
         self.listener = socket.socket(socket.AF_UNIX)
-        self.listener.bind(str(self.near))
-        self.listener.listen(8)
-        self.start()
+        try:
+            self.listener.bind(str(self.near))
+            self.listener.listen(8)
+            self.start()
+        except BaseException:
+            self.listener.close()
+            raise
         threading.Thread(target=self.relay, daemon=True).start()
 
     def __enter__(self) -> "Binding":
         return self
 
     def __exit__(self, *_: Any) -> None:
-        self.listener.close()
-        self.stop()
+        try:
+            self.listener.close()
+        finally:
+            self.stop()
 
     def start(self) -> None:
         store = ("--store", str(self.home / "store.json")) if self.durable else ()
@@ -456,17 +521,30 @@ class Binding:
             [str(self.tools["nervec"]), "hosted-sample", "--serve", *store, "--counter-file",
              str(self.home / "count.json"), "--clock-ms", str(NOW_MS)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        assert self.server.stdout is not None
-        self.far = json.loads(self.server.stdout.readline())["socket"]
-        self.began = (self.home / "count.json").read_bytes()
+        try:
+            assert self.server.stdout is not None
+            self.far = json.loads(self.server.stdout.readline())["socket"]
+            self.began = (self.home / "count.json").read_bytes()
+        except BaseException:
+            self.stop(kill=True)
+            raise
 
     def stop(self, kill: bool = False) -> None:
         if kill:
             self.server.kill()
-        assert self.server.stdin is not None and self.server.stdout is not None
-        self.server.stdin.close()
-        self.server.wait(20)
-        self.server.stdout.close()
+        if self.server.stdin is not None:
+            try:
+                self.server.stdin.close()
+            except OSError:
+                pass
+        try:
+            self.server.wait(20)
+        except subprocess.TimeoutExpired:
+            self.server.kill()
+            self.server.wait(10)
+        finally:
+            if self.server.stdout is not None:
+                self.server.stdout.close()
 
     def restart(self) -> None:
         self.effects()
@@ -482,15 +560,19 @@ class Binding:
             except OSError:
                 return
             with near:
-                ask = json.loads(near.makefile("rb").readline())
+                near.settimeout(20)
+                with near.makefile("rb") as near_in:
+                    ask = json.loads(near_in.readline())
                 sent, answer = copy.deepcopy(ask), None
                 if self.adapter:
                     sent, answer = self.adapter(sent, None)
                 if sent is not None:
                     with socket.socket(socket.AF_UNIX) as far:
+                        far.settimeout(20)
                         far.connect(self.far)
                         far.sendall(json.dumps(sent).encode() + b"\n")
-                        answer = json.loads(far.makefile("rb").readline())
+                        with far.makefile("rb") as far_in:
+                            answer = json.loads(far_in.readline())
                     if self.adapter:
                         _, answer = self.adapter(copy.deepcopy(ask), answer)
                 if self.lose_next:

@@ -75,6 +75,7 @@ def current_tree_hash() -> str:
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown-tree"
 
@@ -291,6 +292,7 @@ class Lab13UnitTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=30,
             )
             self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
             self.assertEqual(json.loads(proc_ok.stdout)["verdict"], "passed")
@@ -305,6 +307,7 @@ class Lab13UnitTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=30,
             )
             self.assertEqual(proc_bad.returncode, 1)
             rep_bad = json.loads(proc_bad.stdout)
@@ -336,6 +339,82 @@ class Lab13UnitTests(unittest.TestCase):
         self.assertFalse(
             reconcile_events(mixed, expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"]
         )
+
+    def test_literal_symbol_string_cannot_spoof_normalized_symbol_and_malformed_types_rejected(self) -> None:
+        reg = lab13.load_divergence_registry()
+        ref, cand = lab13.sample_pair_all_7_classes("x86_64")
+        # Candidate emits literal string "<rand#1>" instead of real random-tagged bytes -> MUST diverge!
+        spoof_str = json.loads(json.dumps(cand))
+        spoof_str[5]["buffers_out"]["bytes"] = "<rand#1>"
+        rep_str = lab13.compare_traces(ref, spoof_str, reg)
+        self.assertEqual((rep_str["verdict"], rep_str["reason_code"]), ("failed", "SIDE_EFFECT_DIVERGENCE"))
+
+        # Candidate emits literal dict {"$sym": "<rand#1>"} -> MUST be escaped and diverge!
+        spoof_dict = json.loads(json.dumps(cand))
+        spoof_dict[5]["buffers_out"]["bytes"] = {"$sym": "<rand#1>"}
+        rep_dict = lab13.compare_traces(ref, spoof_dict, reg)
+        self.assertEqual((rep_dict["verdict"], rep_dict["reason_code"]), ("failed", "SIDE_EFFECT_DIVERGENCE"))
+
+        # Malformed types: string signals ("SIGSEGV") and bool sequence (True) must fail MALFORMED_TRACE.
+        for bad_mut in (
+            lambda t: t[0].__setitem__("signals", "SIGSEGV"),
+            lambda t: t[0].__setitem__("sequence", True),
+            lambda t: t[0].__setitem__("call", ""),
+        ):
+            bad_cand = json.loads(json.dumps(cand))
+            bad_mut(bad_cand)
+            rep_bad = lab13.compare_traces(ref, bad_cand, reg)
+            self.assertEqual((rep_bad["verdict"], rep_bad["reason_code"]), ("failed", "MALFORMED_TRACE"))
+
+    def test_divergence_registry_rejects_missing_fields_unknown_field_and_duplicate_id(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fos-lab13-schema-") as td:
+            cases = (
+                # Missing linux_observed (would previously match None == succeeding syscall!)
+                'schema_version = 1\n[[divergence]]\nid = "DIV-1"\nsyscall = "kexec_load"\n'
+                'field = "errno"\ngraft_expected = "ENOSYS"\nsource = "man 2 kexec_load"\ndecision = "DEC-16"\n',
+                # Unknown field typo ("erno") and empty dotted subfield ("buffers_out.")
+                'schema_version = 1\n[[divergence]]\nid = "DIV-2"\nsyscall = "kexec_load"\n'
+                'field = "erno"\nlinux_observed = "EPERM"\ngraft_expected = "ENOSYS"\n'
+                'source = "man 2 kexec_load"\ndecision = "DEC-16"\n',
+                'schema_version = 1\n[[divergence]]\nid = "DIV-2B"\nsyscall = "uname"\n'
+                'field = "buffers_out."\nlinux_observed = "Linux"\ngraft_expected = "Linux"\n'
+                'source = "man 2 uname"\ndecision = "DEC-16"\n',
+                # Duplicate id across distinct (syscall, field) pairs
+                'schema_version = 1\n'
+                '[[divergence]]\nid = "DIV-DUP"\nsyscall = "kexec_load"\nfield = "errno"\n'
+                'linux_observed = "EPERM"\ngraft_expected = "ENOSYS"\nsource = "man 2 kexec_load"\ndecision = "DEC-16"\n'
+                '[[divergence]]\nid = "DIV-DUP"\nsyscall = "openat"\nfield = "errno"\n'
+                'linux_observed = "ENOENT"\ngraft_expected = "EACCES"\nsource = "man 2 openat"\ndecision = "DEC-16"\n',
+                # Missing decision
+                'schema_version = 1\n[[divergence]]\nid = "DIV-3"\nsyscall = "kexec_load"\n'
+                'field = "errno"\nlinux_observed = "EPERM"\ngraft_expected = "ENOSYS"\nsource = "man 2 kexec_load"\n',
+            )
+            for idx, body in enumerate(cases):
+                p = Path(td) / f"bad_{idx}.toml"
+                p.write_text(body, encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"case {idx} should fail"):
+                    lab13.load_divergence_registry(p)
+
+        # Dotted subfield registration (e.g. buffers_out.release) matches registered key only;
+        # an unregistered sibling key in buffers_out still fails SIDE_EFFECT_DIVERGENCE!
+        dotted_reg = {
+            ("uname", "buffers_out.release"): {
+                "id": "DIV-DOTTED",
+                "syscall": "uname",
+                "field": "buffers_out.release",
+                "linux_observed": "6.12.121",
+                "graft_expected": "6.12.121-frankenos",
+                "decision": "DEC-16",
+            }
+        }
+        ref_u = [{"thread": 1, "sequence": 1, "call": "uname", "result": 0, "buffers_out": {"sysname": "Linux", "release": "6.12.121"}}]
+        cand_ok = [{"thread": 2, "sequence": 1, "call": "uname", "result": 0, "buffers_out": {"sysname": "Linux", "release": "6.12.121-frankenos"}}]
+        rep_ok = lab13.compare_traces(ref_u, cand_ok, dotted_reg)
+        self.assertEqual(rep_ok["verdict"], "registered_divergence")
+        self.assertEqual(rep_ok["registered_divergences"][0]["field"], "buffers_out.release")
+        cand_bad_sib = [{"thread": 2, "sequence": 1, "call": "uname", "result": 0, "buffers_out": {"sysname": "Other", "release": "6.12.121-frankenos"}}]
+        rep_bad_sib = lab13.compare_traces(ref_u, cand_bad_sib, dotted_reg)
+        self.assertEqual((rep_bad_sib["verdict"], rep_bad_sib["reason_code"]), ("failed", "SIDE_EFFECT_DIVERGENCE"))
 
 
 def run_case_subprocess(case_id: str, canary: str) -> tuple[int, str, str, int, bool]:

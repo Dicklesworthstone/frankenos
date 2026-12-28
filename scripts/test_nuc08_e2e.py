@@ -25,6 +25,7 @@ import platform
 import subprocess
 import sys
 import time
+import unittest
 import uuid
 from typing import Any
 
@@ -63,6 +64,51 @@ def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, in
     return proc.returncode, out, err, elapsed_ms, leaked
 
 
+def _strict_json_loads(raw: str) -> Any:
+    def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant {token!r}")
+
+    try:
+        return json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"malformed JSON: {exc}") from exc
+
+
+def _exact_equal(lhs: Any, rhs: Any) -> bool:
+    """Type-preserving JSON equality (distinguishes bool from int and int from float)."""
+    try:
+        return json.dumps(lhs, sort_keys=True, separators=(",", ":"), allow_nan=False) == json.dumps(
+            rhs, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _validate_case_pair(rc1: int, out1: str, err1: str, rc2: int, out2: str, case_id: str, unit: str) -> tuple[bool, str]:
+    try:
+        p1 = _strict_json_loads(out1)
+        p2 = _strict_json_loads(out2)
+        if rc1 != 0 or rc2 != 0:
+            return False, f"exit codes rc1={rc1} rc2={rc2} err={err1[:200]!r}"
+        if not isinstance(p1, dict) or not isinstance(p2, dict):
+            return False, f"expected JSON object payload: {p1!r}"
+        if not _exact_equal(p1, p2):
+            return False, "non-deterministic replay"
+        if p1.get("status") != "passed" or p1.get("unit") != unit or p1.get("case") != case_id:
+            return False, f"unexpected payload: {p1}"
+        return True, "ok"
+    except (ValueError, KeyError, TypeError) as exc:
+        return False, f"parse error: {exc}; stdout={out1[:200]!r}; stderr={err1[:200]!r}"
+
+
 def git_source_tree() -> str:
     try:
         head = subprocess.run(
@@ -75,15 +121,51 @@ def git_source_tree() -> str:
         )
         if head.returncode == 0 and head.stdout.strip():
             return head.stdout.strip()
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         pass
     return "unknown"
 
 
-def main() -> int:
+class Nuc08UnitTests(unittest.TestCase):
+    def test_validate_case_pair_enforces_strict_json_types_and_determinism(self) -> None:
+        good = json.dumps({"status": "passed", "unit": "fos-3f4p", "case": "c1", "n": 1})
+        self.assertEqual(_validate_case_pair(0, good, "", 0, good, "c1", "fos-3f4p"), (True, "ok"))
+        # Bool-as-int drift between attempt 1 and attempt 2 must be caught as non-deterministic.
+        bool_drift = json.dumps({"status": "passed", "unit": "fos-3f4p", "case": "c1", "n": True})
+        ok_b, msg_b = _validate_case_pair(0, good, "", 0, bool_drift, "c1", "fos-3f4p")
+        self.assertFalse(ok_b)
+        self.assertEqual(msg_b, "non-deterministic replay")
+        # Duplicate JSON key or non-finite NaN or non-dict root must fail closed.
+        for bad in (
+            '{"status":"passed","status":"failed","unit":"fos-3f4p","case":"c1"}',
+            '{"status":"passed","unit":"fos-3f4p","case":"c1","x":NaN}',
+            '["not", "an", "object"]',
+        ):
+            ok_x, _ = _validate_case_pair(0, bad, "", 0, bad, "c1", "fos-3f4p")
+            self.assertFalse(ok_x, bad)
+
+    def test_missing_binary_exits_2_did_not_run(self) -> None:
+        import contextlib
+        import io
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = main(["--bin", "/nonexistent/fos-nucleus-region"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(_strict_json_loads(buf.getvalue())["status"], "did-not-run")
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="NUC.08 G1 Completion Rings E2E harness")
-    parser.add_argument("--bin", required=True, help="Path to compiled fos-nucleus-region binary")
-    args = parser.parse_args()
+    parser.add_argument("--unit", action="store_true", help="Run offline unit controls and exit")
+    parser.add_argument("--bin", help="Path to compiled fos-nucleus-region binary")
+    args = parser.parse_args(argv)
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Nuc08UnitTests)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
+    if not args.bin:
+        parser.error("the following arguments are required: --bin (or pass --unit)")
     bin_path = Path(args.bin).resolve()
     if not bin_path.is_file():
         print(json.dumps({
@@ -115,21 +197,7 @@ def main() -> int:
         rc2, out2, _, ms2, lk2 = invoke(bin_path, case_id, canary)
         leaked = lk1 or lk2
         replay = f"fos-nucleus-region nuc08 {case_id}"
-        ok = False
-        detail = "ok"
-        try:
-            p1 = json.loads(out1)
-            p2 = json.loads(out2)
-            if rc1 != 0 or rc2 != 0:
-                detail = f"exit codes rc1={rc1} rc2={rc2} err={err1[:200]!r}"
-            elif p1 != p2:
-                detail = "non-deterministic replay"
-            elif p1.get("status") != "passed" or p1.get("unit") != unit or p1.get("case") != case_id:
-                detail = f"unexpected payload: {p1}"
-            else:
-                ok = True
-        except Exception as exc:
-            detail = f"parse error: {exc}; stdout={out1[:200]!r}; stderr={err1[:200]!r}"
+        ok, detail = _validate_case_pair(rc1, out1, err1, rc2, out2, case_id, unit)
 
         events.append({
             "run": run_id,

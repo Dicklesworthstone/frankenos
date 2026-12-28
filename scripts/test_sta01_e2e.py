@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 import uuid
 from typing import Any
 
@@ -89,6 +90,52 @@ def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, in
 
 def _eq_int(v: object, expected: int) -> bool:
     return type(v) is int and v == expected
+
+
+def _strict_json_loads(raw: str) -> Any:
+    def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant {token!r}")
+
+    try:
+        return json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"malformed JSON: {exc}") from exc
+
+
+def _exact_equal(lhs: Any, rhs: Any) -> bool:
+    """Type-preserving JSON equality (distinguishes bool from int and int from float)."""
+    try:
+        return json.dumps(lhs, sort_keys=True, separators=(",", ":"), allow_nan=False) == json.dumps(
+            rhs, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _validate_hosted_bench_payload(payload: Any) -> bool:
+    return (
+        isinstance(payload, dict)
+        and payload.get("ok") is True
+        and payload.get("embedding") == "Hosted"
+        and payload.get("linux_ratio_claimed") is False
+        and _eq_int(payload.get("durability_barriers"), 2)
+        and type(payload.get("slot_bytes")) is int
+        and 1 <= payload["slot_bytes"] <= 512
+        and type(payload.get("p50_us")) is int
+        and type(payload.get("p95_us")) is int
+        and type(payload.get("p99_us")) is int
+        and 0 <= payload["p50_us"] <= payload["p95_us"] <= payload["p99_us"]
+        and type(payload.get("throughput_ops_s")) is int
+        and payload["throughput_ops_s"] >= 1
+    )
 
 
 def check_unit_invariants(unit: str, case_id: str, p: dict[str, Any]) -> str | None:
@@ -158,11 +205,15 @@ def check_unit_invariants(unit: str, case_id: str, p: dict[str, Any]) -> str | N
                 and p.get("ring_overflow_gap_recorded") is True
             ):
                 return f"missing fos-gmu0o.5 crash-cuts/torn-slot/gap invariants: {p}"
+        else:
+            return f"unknown fos-gmu0o.5 case_id: {case_id!r}"
+    else:
+        return f"unknown unit: {unit!r}"
     return None
 
 
 def run_hosted_bench(hosted_bin: Path) -> tuple[bool, dict[str, Any]]:
-    with tempfile.TemporaryDirectory(prefix="fos-sta01-hosted-bench-") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="fos-sta01-hosted-bench-", dir=os.getenv("BIG_SCRATCH")) as tmpdir:
         proc = subprocess.run(
             [
                 str(hosted_bin),
@@ -187,28 +238,14 @@ def run_hosted_bench(hosted_bin: Path) -> tuple[bool, dict[str, Any]]:
                 "error": proc.stderr[:240],
             }
         try:
-            payload = json.loads(proc.stdout)
-        except json.JSONDecodeError as exc:
+            payload = _strict_json_loads(proc.stdout)
+        except ValueError as exc:
             return False, {
                 "embedding": "Hosted",
                 "status": "failed",
                 "error": f"invalid json: {exc}",
             }
-        ok = (
-            isinstance(payload, dict)
-            and payload.get("ok") is True
-            and payload.get("embedding") == "Hosted"
-            and payload.get("linux_ratio_claimed") is False
-            and _eq_int(payload.get("durability_barriers"), 2)
-            and isinstance(payload.get("slot_bytes"), int)
-            and payload["slot_bytes"] <= 512
-            and isinstance(payload.get("p50_us"), int)
-            and isinstance(payload.get("p95_us"), int)
-            and isinstance(payload.get("p99_us"), int)
-            and payload["p50_us"] <= payload["p95_us"] <= payload["p99_us"]
-            and isinstance(payload.get("throughput_ops_s"), int)
-            and payload["throughput_ops_s"] >= 1
-        )
+        ok = _validate_hosted_bench_payload(payload)
         return ok, {
             "embedding": "Hosted",
             "status": "passed" if ok else "failed",
@@ -235,14 +272,59 @@ def run_perf_ledger_check(reg_bin: Path) -> tuple[bool, dict[str, Any]]:
     }
 
 
-def main() -> int:
+class Sta01UnitTests(unittest.TestCase):
+    def test_hosted_bench_rejects_bool_as_int_and_non_positive_slot_or_negative_latency(self) -> None:
+        good = {
+            "ok": True,
+            "embedding": "Hosted",
+            "linux_ratio_claimed": False,
+            "durability_barriers": 2,
+            "slot_bytes": 128,
+            "p50_us": 10,
+            "p95_us": 20,
+            "p99_us": 30,
+            "throughput_ops_s": 500,
+        }
+        self.assertTrue(_validate_hosted_bench_payload(good))
+        for bad in (
+            dict(good, slot_bytes=True),
+            dict(good, slot_bytes=0),
+            dict(good, slot_bytes=-8),
+            dict(good, p50_us=False),
+            dict(good, p50_us=-1),
+            dict(good, p95_us=True, p50_us=0, p99_us=5),
+            dict(good, p99_us=True, p50_us=0, p95_us=0),
+            dict(good, throughput_ops_s=True),
+            dict(good, throughput_ops_s=0),
+        ):
+            self.assertFalse(_validate_hosted_bench_payload(bad), bad)
+
+    def test_unit_invariants_fail_closed_on_unknown_and_strict_json_rejects_duplicates_and_bool_int(self) -> None:
+        self.assertIsNotNone(check_unit_invariants("unknown-unit", "any", {}))
+        self.assertIsNotNone(check_unit_invariants("fos-gmu0o.5", "unknown-case", {}))
+        with self.assertRaises(ValueError):
+            _strict_json_loads('{"ok": true, "ok": false}')
+        with self.assertRaises(ValueError):
+            _strict_json_loads('{"p50_us": NaN}')
+        self.assertFalse(_exact_equal({"v": 1}, {"v": True}))
+        self.assertTrue(_exact_equal({"v": 1}, {"v": 1}))
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="STA.01 G1 Witness E2E harness")
-    parser.add_argument("--bin", required=True, help="Path to compiled fos-nucleus-region binary")
+    parser.add_argument("--unit", action="store_true", help="Run offline unit controls and exit")
+    parser.add_argument("--bin", help="Path to compiled fos-nucleus-region binary")
     parser.add_argument("--hosted-bin", help="Optional path to compiled hosted-plane binary")
     parser.add_argument(
         "--registry-check-bin", help="Optional path to compiled registry-check binary"
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Sta01UnitTests)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
+    if not args.bin:
+        parser.error("the following arguments are required: --bin (or pass --unit)")
     bin_path = Path(args.bin).resolve()
     if not bin_path.is_file():
         print(json.dumps({"status": "did-not-run", "reason": f"missing binary {bin_path}"}))
@@ -273,13 +355,13 @@ def main() -> int:
         ok = False
         detail = "ok"
         try:
-            p1 = json.loads(out1)
-            p2 = json.loads(out2)
+            p1 = _strict_json_loads(out1)
+            p2 = _strict_json_loads(out2)
             if rc1 != 0 or rc2 != 0:
                 detail = f"exit codes rc1={rc1} rc2={rc2} err={err1[:200]!r}"
             elif not isinstance(p1, dict) or not isinstance(p2, dict):
                 detail = f"expected JSON object payload: {p1!r}"
-            elif p1 != p2:
+            elif not _exact_equal(p1, p2):
                 detail = "non-deterministic replay"
             elif p1.get("status") != "passed" or p1.get("unit") != unit or p1.get("case") != case_id:
                 detail = f"unexpected payload: {p1}"
@@ -289,7 +371,7 @@ def main() -> int:
                     detail = inv_err
                 else:
                     ok = True
-        except Exception as exc:
+        except (ValueError, KeyError, TypeError) as exc:
             detail = f"parse error: {exc}; stdout={out1[:200]!r}; stderr={err1[:200]!r}"
 
         events.append({

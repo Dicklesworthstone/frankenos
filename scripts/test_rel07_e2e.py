@@ -554,6 +554,48 @@ class Rel07UnitTests(unittest.TestCase):
                 self.assertEqual(row["code"], "EXPOSURE_RECONCILIATION_MISMATCH" if expected == 1
                                  else "INSUFFICIENT_INDEPENDENT_ABBA_CLUSTERS")
 
+    def test_row_id_tamper_mixed_prereqs_and_non_string_metadata_fail_closed(self) -> None:
+        # 1. Mutating row_id without re-signing MUST fail signature verification!
+        bundle = rel07.build_clean_fixture_bundle()
+        bundle["evidence_rows"][0]["row_id"] = "benign-alias"
+        res_sig = rel07.evaluate_g3_qualification(bundle)
+        self.assertEqual(res_sig["status"], "failed")
+        self.assertIn("INVALID_EVIDENCE_SIGNATURE", {v["code"] for v in res_sig["violations"]})
+
+        # 2. Renaming row_id (even WITH re-signing!) cannot hide a 2-hop cycle referencing canonical IDs.
+        mcyc = rel07.build_clean_fixture_bundle(report_id="rel07-rpt-alias-cycle")
+        canon0 = f"{mcyc['evidence_rows'][0]['row_kind']}:{mcyc['evidence_rows'][0]['subject_id']}:{mcyc['evidence_rows'][0]['target']}"
+        canon1 = f"{mcyc['evidence_rows'][1]['row_kind']}:{mcyc['evidence_rows'][1]['subject_id']}:{mcyc['evidence_rows'][1]['target']}"
+        mcyc["evidence_rows"][0]["row_id"] = "renamed-node-a"
+        mcyc["evidence_rows"][0]["prerequisites"] = [canon1]
+        mcyc["evidence_rows"][1]["prerequisites"] = [canon0]
+        for idx in (0, 1):
+            mcyc["evidence_rows"][idx]["signature_hex"] = rel07.sign_evidence_row(
+                mcyc["evidence_rows"][idx], secret=rel07.PUBLIC_FIXTURE_KEY
+            )
+        res_cyc = rel07.evaluate_g3_qualification(mcyc)
+        self.assertEqual(res_cyc["status"], "failed")
+        self.assertIn("CIRCULAR_VERDICT_PREREQUISITE", {v["code"] for v in res_cyc["violations"]})
+
+        # 3. Mixed-type prerequisites ["a", 1] must fail closed cleanly (no uncaught TypeError in sorted()).
+        bad_pr = rel07.build_clean_fixture_bundle()
+        bad_pr["evidence_rows"][0]["prerequisites"] = ["a", 1]
+        res_pr = rel07.evaluate_g3_qualification(bad_pr)
+        self.assertEqual(res_pr["status"], "failed")
+        codes_pr = {v["code"] for v in res_pr["violations"]}
+        self.assertIn("INVALID_PREREQUISITE_LIST", codes_pr)
+        self.assertIn("INVALID_EVIDENCE_SIGNATURE", codes_pr)
+
+        # 4. Non-string row metadata (e.g. integer platform=123) must not coerce to "123".
+        bad_meta = rel07.build_clean_fixture_bundle()
+        bad_meta["evidence_rows"][0]["platform"] = 123
+        bad_meta["evidence_rows"][0]["signature_hex"] = rel07.sign_evidence_row(
+            bad_meta["evidence_rows"][0], secret=rel07.PUBLIC_FIXTURE_KEY
+        )
+        res_meta = rel07.evaluate_g3_qualification(bad_meta)
+        self.assertEqual(res_meta["status"], "failed")
+        self.assertIn("MISSING_PLATFORM_OR_STAGE", {v["code"] for v in res_meta["violations"]})
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="REL.07 G3 integrated unit + E2E harness")

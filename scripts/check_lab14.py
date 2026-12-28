@@ -53,9 +53,51 @@ def canonical_digest(obj: Any) -> str:
     return sha256_bytes(json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8"))
 
 
+def _strip_nerve_comments(src: str) -> str:
+    """Remove `// ...` and `/* ... */` comments outside quoted strings before regex parsing."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                out.append(src[i])
+                if src[i] == "\\" and i + 1 < n:
+                    out.append(src[i + 1])
+                    i += 2
+                    continue
+                if src[i] == '"':
+                    i += 1
+                    break
+                i += 1
+        elif ch == "/" and nxt == "/":
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "/" and nxt == "*":
+            out.extend("  ")
+            i += 2
+            while i < n:
+                if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    out.extend("  ")
+                    i += 2
+                    break
+                out.append("\n" if src[i] == "\n" else " ")
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def parse_nerve_contract_independently(src: str) -> dict[str, Any]:
     """Minimal independent parser for `.nerve` interface specs (zero shared code with nervec)."""
-    iface_m = re.search(r"interface\s+([a-zA-Z0-9_.]+)@(\d+)\s*;", src)
+    cleaned = _strip_nerve_comments(src)
+    iface_m = re.search(r"\binterface\s+([a-zA-Z0-9_.]+)@(\d+)\s*;", cleaned)
     if not iface_m:
         raise ValueError("missing interface header in nerve source")
     iface_name = iface_m.group(1)
@@ -66,8 +108,10 @@ def parse_nerve_contract_independently(src: str) -> dict[str, Any]:
         r"\bmethod\s+([a-zA-Z0-9_]+)\s*\([^)]*\)\s*(?:->\s*[^{]+)?\{([^}]*)\}",
         re.DOTALL,
     )
-    for m in block_re.finditer(src):
+    for m in block_re.finditer(cleaned):
         mname, body = m.group(1), m.group(2)
+        if mname in methods:
+            raise ValueError(f"duplicate method `{mname}` in nerve source")
         eff = re.search(r"\beffect\s+(R[0-3])\s*;", body)
         if not eff:
             raise ValueError(f"method `{mname}` missing required effect class")
@@ -359,7 +403,7 @@ def validate_binding(
                 "detail": "missing or malformed durability_claim",
                 "step": step,
             }
-        if dclaim["claims_durable_commit"]:
+        if dclaim["claims_durable_commit"] or dclaim.get("durability_class") == "Durable":
             proof = dclaim.get("certified_publication_proof")
             # A proof is the digest of evidence that is here, and not any text.
             live = live_digests.get(f"publication:{mname}")
@@ -369,7 +413,7 @@ def validate_binding(
                     "code": "VOLATILE_AS_DURABLE",
                     "method": mname,
                     "detail": (
-                        f"claims_durable_commit=true without Durable class and the live publication proof "
+                        f"durable commit/class claimed without Durable class and live publication proof "
                         f"(observed class={dclaim.get('durability_class')!r})"
                     ),
                     "step": step,
@@ -675,7 +719,7 @@ def verify_m22_history(
                 "observed_event": ev,
                 "minimized_reproducer": [observed[0], ev],
             }
-        if ev.get("claims_durable") is True:
+        if ev.get("claims_durable") is True or ev.get("durability_class") == "Durable":
             proof = ev.get("publication_proof")
             if ev.get("durability_class") != "Durable" or not isinstance(proof, str) or not proof.strip():
                 return {
@@ -1265,9 +1309,11 @@ class Leases:
             self.restarted = True
         elif event["kind"] == "effects":
             # The server counts what it did. More than the answers say is an effect that nobody was told of.
-            expect(event["count"] >= self.effects, "EFFECT_LOST", f"{event['count']} for {self.effects} receipts")
-            expect(event["count"] <= self.effects + len(self.unseen), "HIDDEN_EFFECT",
-                   f"{event['count']} for {self.effects} receipts and {len(self.unseen)} lost answers")
+            count = event.get("count")
+            expect(type(count) is int and count >= 0, "MALFORMED_HISTORY", f"effects count {count!r} is not an int")
+            expect(count >= self.effects, "EFFECT_LOST", f"{count} for {self.effects} receipts")
+            expect(count <= self.effects + len(self.unseen), "HIDDEN_EFFECT",
+                   f"{count} for {self.effects} receipts and {len(self.unseen)} lost answers")
         elif event["kind"] == "call":
             self.call(event["ask"], event["answer"], event.get("server_saw", True))
             if "client" in event:
@@ -1277,8 +1323,8 @@ class Leases:
 
     def call(self, ask: dict[str, Any], answer: dict[str, Any] | None, server_saw: bool) -> None:
         method, principal, args = ask.get("method"), ask.get("principal"), ask.get("args")
-        expect(isinstance(args, dict) and principal, "MALFORMED_HISTORY", "a request without arguments or caller")
-        assert isinstance(args, dict) and isinstance(principal, str)
+        expect(isinstance(args, dict) and isinstance(principal, str) and bool(principal),
+               "MALFORMED_HISTORY", "a request without arguments or string caller")
         key = (principal, args.get("operation", method), args.get("idempotency_key", ""))
         if method != "status" and method not in self.contract["methods"]:
             raise Illegal("UNDECLARED_METHOD", method)
@@ -1520,7 +1566,12 @@ def verdict_for(faults: list[dict[str, str]], history: dict[str, Any], subjects:
         first: dict[str, Any] | None = {"code": "UNKNOWN_EVIDENCE", "where": absent[0]}
     else:
         first = faults[0] if faults else None if history["status"] == "passed" else history
-    status = "passed" if first is None else "did-not-run" if history["status"] == "did-not-run" else "failed"
+    if first is None:
+        status = "passed"
+    elif absent or faults or history["status"] == "failed":
+        status = "failed"
+    else:
+        status = "did-not-run"
     return {"status": status, "validator_version": VALIDATOR_VERSION, "subjects": dict(subjects),
             "faults": len(faults), "transitions": history["transitions"], "first_divergence": first}
 

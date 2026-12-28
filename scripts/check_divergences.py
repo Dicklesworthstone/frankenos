@@ -152,15 +152,35 @@ def strip_rust_comments_and_strings(source: str) -> str:
 
 
 def discover_rust_tests(source: str) -> dict[str, bool]:
-    """Return `{fn_name: is_ignored}` for top-level `#[test]` functions in a Rust test file."""
+    """Return `{fn_name: is_ignored}` for active top-level `#[test]` functions in a Rust test file.
+
+    Tracks brace nesting so functions inside nested `mod inner { ... }` blocks are NOT
+    misreported as top-level tests, and excludes compile-disabled `#[cfg(any())]` / `#[cfg(false)]`
+    functions.
+    """
     cleaned = strip_rust_comments_and_strings(source)
+    # Build brace depth at each character offset so only depth-0 items match.
+    depths: list[int] = [0] * (len(cleaned) + 1)
+    depth = 0
+    for idx, ch in enumerate(cleaned):
+        depths[idx] = depth
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+    depths[len(cleaned)] = depth
+
     pattern = re.compile(
-        r"((?:#\[[^\]]*\]\s*)+)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+        r"((?:#\[[^\]]*\]\s*)+)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
     )
     found: dict[str, bool] = {}
     for match in pattern.finditer(cleaned):
+        if depths[match.start()] != 0:
+            continue
         attrs, fn_name = match.group(1), match.group(2)
-        if re.search(r"#\[\s*(?:core::prelude::v1::)?test\s*\]", attrs):
+        if re.search(r"#\[\s*cfg\s*\(\s*(?:any\s*\(\s*\)|false)\s*\)\s*\]", attrs):
+            continue
+        if re.search(r"#\[\s*(?:(?:core|std)::prelude::v1::)?test\s*\]", attrs):
             ignored = bool(re.search(r"#\[\s*ignore(?:\s*=|\s*\])", attrs))
             found[fn_name] = ignored
     return found
@@ -480,12 +500,27 @@ def validate_registry(
                 )
             )
         ran_counts = Counter(parsed["passed_tests"])
+        parsed_by_target: dict[str, Counter[str]] = {"divergences": ran_counts}
         for row_id, target, fn_name in row_tests:
-            if target == "divergences" and ran_counts[fn_name] != 1:
+            if target not in parsed_by_target:
+                other = parse_cargo_test_log(cargo_test_log, target)
+                if (
+                    other["banner_count"] != 1
+                    or other["malformed"]
+                    or other["failed_or_ignored"]
+                    or other["summary_status"] != "ok"
+                    or other["summary_failed"] != 0
+                    or other["summary_ignored"] != 0
+                ):
+                    parsed_by_target[target] = Counter()
+                else:
+                    parsed_by_target[target] = Counter(other["passed_tests"])
+            target_counts = parsed_by_target[target]
+            if target_counts[fn_name] != 1:
                 errors.append(
                     dict(
                         code="UnrunTest",
-                        detail=f"{row_id}: test {target}::{fn_name} passed {ran_counts[fn_name]} times (expected 1)",
+                        detail=f"{row_id}: test {target}::{fn_name} passed {target_counts[fn_name]} times (expected 1)",
                     )
                 )
         for extra_ran in sorted(set(ran_counts) - named_div):
@@ -521,6 +556,20 @@ def validate_differential_campaign(
     seen_pages: set[int] = set()
     seen_coverages: dict[int, str] = {}
     granule_verdicts: dict[int, str] = {p: "did_not_run" for p in required_page_sizes}
+    if type(expected_seeds) is not int or expected_seeds <= 0:
+        return dict(
+            status="failed",
+            page_sizes=[],
+            granule_verdicts=granule_verdicts,
+            expected_seeds=expected_seeds,
+            expected_steps_per_granule=0,
+            errors=[
+                dict(
+                    code="UnexpectedSeedCount",
+                    detail=f"expected_seeds must be a positive integer, got {expected_seeds!r}",
+                )
+            ],
+        )
     expected_steps = expected_seeds * STEPS_PER_SEED
 
     for idx, payload in enumerate(payloads, 1):
@@ -1015,6 +1064,86 @@ subject_gate = "G1 (FRM.06)"
         self.assertEqual(len(controls), 4)
         self.assertTrue(all(c["caught"] for c in controls), controls)
 
+    def test_discover_rust_tests_ignores_nested_mod_and_disabled_cfg_tests(self) -> None:
+        src = (
+            "#[test]\nfn top_live() {}\n"
+            "#[cfg(any())]\n#[test]\nfn cfg_any_disabled() {}\n"
+            "#[cfg(false)]\n#[test]\nfn cfg_false_disabled() {}\n"
+            "mod nested {\n"
+            "    #[test]\n"
+            "    fn hidden_inside_mod() {}\n"
+            "}\n"
+            "#[std::prelude::v1::test]\nunsafe fn top_std_unsafe() {}\n"
+        )
+        found = discover_rust_tests(src)
+        self.assertEqual(found, {"top_live": False, "top_std_unsafe": False})
+
+    def test_partial_campaign_hard_defects_zero_seeds_and_other_target_log_fail_closed(self) -> None:
+        import contextlib
+        import io
+        import tempfile
+
+        # Non-positive expected_seeds must never pass a 0-step campaign.
+        p4k = _sample_campaign_payload(4096)
+        p16k = _sample_campaign_payload(16384)
+        for bad_seeds in (0, -1, True):
+            r_seed = validate_differential_campaign([p4k, p16k], expected_seeds=bad_seeds)  # type: ignore[arg-type]
+            self.assertEqual(r_seed["status"], "failed")
+            self.assertIn("UnexpectedSeedCount", {e["code"] for e in r_seed["errors"]})
+
+        # Non-divergences target in a row must STILL be verified against --test-log!
+        other_toml = self.registry_toml.replace(
+            'test = "divergences::div_asy_01_forced_finalization_at_trap_boundaries"',
+            'test = "lifetime::div_asy_01_forced_finalization_at_trap_boundaries"',
+        )
+        r_other = validate_registry(
+            other_toml,
+            {
+                "divergences": {
+                    k: v
+                    for k, v in self.div_tests.items()
+                    if k != "div_asy_01_forced_finalization_at_trap_boundaries"
+                },
+                "lifetime": {"div_asy_01_forced_finalization_at_trap_boundaries": False},
+            },
+            cargo_test_log=_synthetic_pass_log(
+                [k for k in sorted(self.div_tests) if k != "div_asy_01_forced_finalization_at_trap_boundaries"]
+            ),
+        )
+        self.assertEqual(r_other["status"], "failed")
+        self.assertIn("UnrunTest", {e["code"] for e in r_other["errors"]})
+
+        # Partial CLI run with missing 16k MUST still exit 1 (not exit 2!) when 4k has oracle_faults=1 or bool divergences!
+        with tempfile.TemporaryDirectory(prefix="fos-div-partial-") as td:
+            for bad_payload in (
+                dict(p4k, oracle_faults=1),
+                dict(p4k, divergences=False),
+                dict(p4k, total_steps=10),
+            ):
+                p4_path = Path(td) / "r4k.json"
+                p4_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = main([
+                        "--registry", str(REGISTRY_PATH),
+                        "--test-file", str(DIVERGENCE_TEST_FILE),
+                        "--refine-4k-json", str(p4_path),
+                        "--refine-16k-json", str(Path(td) / "missing_16k.json"),
+                    ])
+                self.assertEqual(rc, 1, bad_payload)
+            # Clean 4k with missing 16k still honestly exits 2 (did-not-run).
+            p4_clean = Path(td) / "r4k_clean.json"
+            p4_clean.write_text(json.dumps(p4k), encoding="utf-8")
+            buf_clean = io.StringIO()
+            with contextlib.redirect_stdout(buf_clean):
+                rc_clean = main([
+                    "--registry", str(REGISTRY_PATH),
+                    "--test-file", str(DIVERGENCE_TEST_FILE),
+                    "--refine-4k-json", str(p4_clean),
+                    "--refine-16k-json", str(Path(td) / "missing_16k.json"),
+                ])
+            self.assertEqual(rc_clean, 2)
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1099,14 +1228,20 @@ def main(argv: list[str] | None = None) -> int:
             def _reject_const(token: str) -> object:
                 raise ValueError(f"non-finite JSON constant {token!r}")
 
-            return json.loads(
-                path.read_text(encoding="utf-8"),
-                object_pairs_hook=_unique,
-                parse_constant=_reject_const,
-            )
+            try:
+                return json.loads(
+                    path.read_text(encoding="utf-8"),
+                    object_pairs_hook=_unique,
+                    parse_constant=_reject_const,
+                )
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"malformed JSON: {exc}") from exc
 
-        loaded_partials: list[dict[str, object]] = []
-        for label, p in (("4k", args.refine_4k_json), ("16k", args.refine_16k_json)):
+        loaded_partials: list[tuple[int, dict[str, object]]] = []
+        for label, expected_page, p in (
+            ("4k", 4096, args.refine_4k_json),
+            ("16k", 16384, args.refine_16k_json),
+        ):
             if p is None or not p.is_file():
                 missing_inputs.append(f"missing --refine-{label}-json")
             else:
@@ -1114,27 +1249,27 @@ def main(argv: list[str] | None = None) -> int:
                     loaded = _load_strict(p)
                     if not isinstance(loaded, dict):
                         raise ValueError("campaign payload must be a JSON object")
-                    loaded_partials.append(loaded)
+                    loaded_partials.append((expected_page, loaded))
                 except (OSError, UnicodeDecodeError, ValueError) as exc:
                     campaign_invalid_error = f"invalid refine campaign JSON ({label}): {exc}"
 
         if campaign_invalid_error is None and len(loaded_partials) == 2:
-            campaign_payloads = loaded_partials
+            campaign_payloads = [payload for _, payload in loaded_partials]
             campaign_report = validate_differential_campaign(
                 campaign_payloads, expected_seeds=args.seeds
             )
         elif campaign_invalid_error is None and loaded_partials:
-            for partial in loaded_partials:
-                divs = partial.get("divergences")
-                if (
-                    partial.get("status") != "passed"
-                    or (type(divs) is int and divs > 0)
-                    or partial.get("first_divergence")
-                ):
+            for expected_page, partial in loaded_partials:
+                partial_report = validate_differential_campaign(
+                    [partial],
+                    expected_seeds=args.seeds,
+                    required_page_sizes=(expected_page,),
+                )
+                if partial_report["status"] != "passed":
+                    first_err = partial_report["errors"][0] if partial_report["errors"] else {}
                     campaign_invalid_error = (
-                        f"hard divergence in partial refine payload: "
-                        f"status={partial.get('status')!r} divergences={divs!r} "
-                        f"first_divergence={partial.get('first_divergence')!r}"
+                        f"hard failure in partial refine payload ({expected_page}B): "
+                        f"{first_err.get('code', 'InvalidPayload')}: {first_err.get('detail', '')}"
                     )
                     break
 
