@@ -1220,8 +1220,9 @@ class Lab06UnitTests(unittest.TestCase):
             fake.chmod(0o755)
 
             def boot(how):
+                # `late` ends by itself after 8 s. With 10 s for all of it, a loaded host had 2 s to start Python.
                 return x86.run_qemu_case("aarch64", "virt", str(fake), "fw.fd", Path(scratch) / f"{how}.img", "max",
-                                         ["how=" + how], "one", timeout_s=5.0, cap_s=10.0)
+                                         ["how=" + how], "one", timeout_s=5.0, cap_s=60.0 if how == "late" else 10.0)
 
             ends = {"read": (None, 31_000), "write": (None, 31_000), "flush": (None, 31_000), "split": (None, 31_000), "below": (None, 29_000),
                     "again": (None, 0), "noise": (None, 0),
