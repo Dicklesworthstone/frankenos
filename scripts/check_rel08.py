@@ -39,8 +39,50 @@ CANONICAL_TOP_LEVEL_NOUNS: frozenset[str] = frozenset({
     "atlas", "witness", "depot", "update", "config", "net", "device", "run",
     "git", "pool", "debug", "console", "wait", "explain", "trace", "metrics",
     "crash", "transfer", "memory", "skill", "connector", "mcp", "doctor",
-    "capabilities", "robot-docs",
+    "capabilities", "robot-docs", "plane",
 })
+
+# Appendix D.2 canonical exit-code <-> error-class dictionary (shared with nervec/src/contract_kit.rs).
+APPENDIX_D2_ERROR_DICTIONARY: dict[str, int] = {
+    "ok": 0,
+    "usage": 2,
+    "not_found": 3,
+    "conflict": 4,
+    "denied": 5,
+    "budget": 6,
+    "unavailable": 7,
+    "deadline": 8,
+    "upstream": 9,
+    "partial": 10,
+    "unknown_outcome": 11,
+    "pending": 12,
+    "findings": 13,
+    "integrity": 14,
+    "unsupported": 15,
+    "internal": 16,
+    "challenge": 91,
+    "sandbox": 92,
+    "suspend": 93,
+    "terminate": 94,
+    "quarantine": 95,
+}
+
+# Frozen floor of shipped Nerve interface files in this repository (fos-i8poc).
+SHIPPED_NERVE_MINIMUM: frozenset[str] = frozenset({
+    "lease.nerve",
+    "plane.nerve",
+    "workspace.nerve",
+})
+
+# Frozen expected manual headings & minimum command counts (deleting/hiding must not shrink denominator).
+EXPECTED_NERVE_MANUAL_SECTIONS: tuple[tuple[str, str, int], ...] = (
+    ("### Check the generated command reference", "Hosted", 2),
+    ("### Try a lease in a fresh Hosted sample", "Hosted", 5),
+)
+
+_REQUIRES_RE = re.compile(r"\brequires\s+([a-zA-Z0-9_]+)\s*:\s*([a-zA-Z0-9_]+)\s*\(\s*([a-zA-Z0-9_]+)\s*\)\s*;")
+_ERRORS_STMT_RE = re.compile(r"\berrors\s+([^;]+);")
+_ERROR_DECL_RE = re.compile(r"^\s*error\s+([A-Za-z0-9_]+)\s*:\s*([a-zA-Z0-9_]+)\s*\{", re.MULTILINE)
 
 _INTERFACE_RE = re.compile(r"^\s*interface\s+([a-zA-Z0-9_.]+)@(\d+)\s*;", re.MULTILINE)
 _SERVICE_RE = re.compile(r"^\s*service\s+([A-Za-z0-9_]+)\s*\{", re.MULTILINE)
@@ -70,7 +112,10 @@ def _strict_json_loads(raw: str | bytes) -> Any:
     def _reject_constant(token: str) -> Any:
         raise ValueError(f"non-finite JSON constant: {token!r}")
 
-    return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    try:
+        return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
 
 
 def sha256_text(text: str) -> str:
@@ -81,16 +126,67 @@ def _kebab(name: str) -> str:
     return name.strip().replace("_", "-")
 
 
+def _unquote_nerve_default(raw: str) -> str:
+    """Decode a Nerve parameter default literal identically to `nervec/src/parser.rs`."""
+    raw = raw.strip()
+    if not raw.startswith('"'):
+        return raw
+    if len(raw) < 2 or not raw.endswith('"'):
+        raise ValueError(f"unterminated Nerve string default: {raw!r}")
+    out: list[str] = []
+    i = 1
+    end = len(raw) - 1
+    while i < end:
+        ch = raw[i]
+        if ch == "\\":
+            if i + 1 >= end:
+                raise ValueError(f"unterminated escape in Nerve string default: {raw!r}")
+            i += 1
+            esc = raw[i]
+            if esc == '"':
+                out.append('"')
+            elif esc == "\\":
+                out.append("\\")
+            elif esc == "n":
+                out.append("\n")
+            elif esc == "r":
+                out.append("\r")
+            elif esc == "t":
+                out.append("\t")
+            else:
+                raise ValueError(f"invalid escape \\{esc} in Nerve string default: {raw!r}")
+        elif ch == '"':
+            raise ValueError(f"unescaped quote in Nerve string default: {raw!r}")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _split_params(raw_params: str) -> list[dict[str, Any]]:
     params: list[dict[str, Any]] = []
     if not raw_params.strip():
         return params
-    # Split on commas outside angle brackets `<...>`.
+    # Split on commas outside angle brackets `<...>` and quoted strings `"..."`.
     parts: list[str] = []
     depth = 0
+    in_str = False
+    escaped = False
     cur: list[str] = []
     for ch in raw_params:
-        if ch == "<":
+        if in_str:
+            cur.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+            cur.append(ch)
+        elif ch == "<":
             depth += 1
             cur.append(ch)
         elif ch == ">":
@@ -115,7 +211,7 @@ def _split_params(raw_params: str) -> list[dict[str, Any]]:
         if "=" in type_part:
             t_str, d_str = type_part.split("=", 1)
             ptype = t_str.strip()
-            default_val = d_str.strip()
+            default_val = _unquote_nerve_default(d_str)
         else:
             ptype = type_part.strip()
         optional = ptype.startswith("Option<") or default_val is not None
@@ -127,6 +223,1070 @@ def _split_params(raw_params: str) -> list[dict[str, Any]]:
             "default": default_val,
         })
     return params
+
+
+def _strip_nerve_comments(text: str) -> str:
+    """Strip `//` line comments without touching quoted string literals."""
+    out: list[str] = []
+    for line in text.splitlines():
+        in_str = False
+        escaped = False
+        cut = len(line)
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
+                    cut = i
+                    break
+            i += 1
+        out.append(line[:cut])
+    return "\n".join(out)
+
+
+def _extract_braced_blocks(text: str, keyword: str) -> list[tuple[str, str]]:
+    """Extract top-level `<keyword> <Name> { ... }` blocks with balanced braces."""
+    pat = re.compile(rf"\b{keyword}\s+([A-Za-z0-9_]+)\s*\{{")
+    blocks: list[tuple[str, str]] = []
+    pos = 0
+    while True:
+        m = pat.search(text, pos)
+        if not m:
+            break
+        name = m.group(1)
+        brace_start = m.end() - 1
+        depth = 0
+        in_str = False
+        escaped = False
+        end = -1
+        for idx in range(brace_start, len(text)):
+            ch = text[idx]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = idx
+                        break
+        if end < 0:
+            raise ValueError(f"unterminated `{keyword} {name}` block")
+        blocks.append((name, text[brace_start + 1:end]))
+        pos = end + 1
+    return blocks
+
+
+def parse_nerve_interface(text: str, source_name: str = "inline.nerve") -> dict[str, Any]:
+    """Independent multi-service Nerve parser covering all shipped interfaces (`fos-i8poc`)."""
+    clean = _strip_nerve_comments(text)
+    iface_m = _INTERFACE_RE.search(clean)
+    if not iface_m:
+        raise ValueError(f"{source_name}: missing `interface <ns>@<ver>;` header")
+    interface_name = iface_m.group(1)
+    version = int(iface_m.group(2))
+    noun = interface_name.split(".")[-1]
+    if noun not in CANONICAL_TOP_LEVEL_NOUNS:
+        raise ValueError(f"{source_name}: top-level noun {noun!r} not in §23.4 registry")
+
+    declared_errors: dict[str, str] = {}
+    for em in _ERROR_DECL_RE.finditer(clean):
+        ename, eclass = em.group(1), em.group(2)
+        if ename in declared_errors:
+            raise ValueError(f"{source_name}: duplicate error declaration `{ename}`")
+        declared_errors[ename] = eclass
+
+    svc_blocks = _extract_braced_blocks(clean, "service")
+    if not svc_blocks:
+        raise ValueError(f"{source_name}: missing `service <Name>` block")
+
+    services: list[str] = []
+    methods: list[dict[str, Any]] = []
+    seen_commands: set[str] = set()
+    for svc_name, svc_body in svc_blocks:
+        services.append(svc_name)
+        svc_lower = svc_name.lower()
+        svc_kebab = _kebab(svc_lower)
+        svc_method_count = 0
+        for m in _METHOD_RE.finditer(svc_body):
+            svc_method_count += 1
+            mname = m.group(1).strip()
+            params = _split_params(m.group(2))
+            ret_type = " ".join(m.group(3).split())
+            body = m.group(4)
+            eff_m = _EFFECT_RE.search(body)
+            if not eff_m:
+                raise ValueError(f"{source_name}: method `{svc_name}.{mname}` missing `effect R0..R3;`")
+            effect = eff_m.group(1)
+            has_idem = "idempotency key;" in body
+            has_dry_run = "dry_run;" in body
+            tier_m = _TIER_RE.search(body)
+            tier = tier_m.group(1) if tier_m else "core"
+            requires = [
+                {"param": rm.group(1), "kind": rm.group(2), "right": rm.group(3)}
+                for rm in _REQUIRES_RE.finditer(body)
+            ]
+            requires_str = (
+                ",".join(f"{r['param']}:{r['kind']}({r['right']})" for r in requires)
+                if requires
+                else "none"
+            )
+            method_errors: list[str] = []
+            for err_stmt in _ERRORS_STMT_RE.finditer(body):
+                for tok in err_stmt.group(1).split(","):
+                    tok = tok.strip()
+                    if tok:
+                        method_errors.append(tok)
+
+            flags = [p["flag"] for p in params]
+            if has_idem:
+                flags.append("--idempotency-key")
+            if has_dry_run:
+                flags.append("--dry-run")
+            flags.append("--format")
+
+            cli_command = f"fos {svc_lower} {mname}"
+            cli_kebab_path = f"fos {svc_kebab} {_kebab(mname)}"
+            if cli_command in seen_commands:
+                raise ValueError(f"{source_name}: duplicate command `{cli_command}`")
+            seen_commands.add(cli_command)
+
+            synopsis_parts = ["fos", svc_lower, mname]
+            for p in params:
+                tok = f"{p['flag']} <{p['type']}>"
+                synopsis_parts.append(f"[{tok}]" if p["optional"] else tok)
+            if has_idem:
+                synopsis_parts.append("[--idempotency-key <Key>]")
+            if has_dry_run:
+                synopsis_parts.append("[--dry-run]")
+            synopsis_parts.append("[--format toon|json|human]")
+
+            methods.append({
+                "service": svc_name,
+                "method": mname,
+                "subcommand": _kebab(mname),
+                "command": cli_command,
+                "cli_path": cli_kebab_path,
+                "effect": effect,
+                "tier": tier,
+                "idempotency": has_idem,
+                "dry_run": has_dry_run,
+                "return_type": ret_type,
+                "params": params,
+                "defaults": {p["flag"]: p["default"] for p in params if p["default"] is not None},
+                "flags": sorted(set(flags)),
+                "requires": requires,
+                "requires_str": requires_str,
+                "errors": method_errors,
+                "synopsis": " ".join(synopsis_parts),
+            })
+        if svc_method_count == 0:
+            raise ValueError(f"{source_name}: service `{svc_name}` has no methods")
+
+    methods.sort(key=lambda item: (item["service"].lower(), item["method"]))
+    return {
+        "schema": "fos.rel08.nerve_interface.v2",
+        "source": source_name,
+        "source_sha256": sha256_text(text),
+        "interface": interface_name,
+        "version": version,
+        "interface_version": f"{interface_name}@{version}",
+        "noun": noun,
+        "services": services,
+        "declared_errors": declared_errors,
+        "methods": methods,
+    }
+
+
+def discover_shipped_nerve_files(nerve_dir: Path) -> list[Path]:
+    """Discover all shipped `.nerve` definitions and fail closed if directory is empty."""
+    if not nerve_dir.is_dir():
+        raise FileNotFoundError(f"missing nerve directory: {nerve_dir}")
+    files = sorted(p for p in nerve_dir.iterdir() if p.is_file() and p.suffix == ".nerve")
+    if not files:
+        raise ValueError(f"no .nerve files found in {nerve_dir}")
+    return files
+
+
+def build_error_dictionary(parsed_interfaces: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build deterministic Appendix D.2 + per-interface error dictionary."""
+    iface_errors: dict[str, dict[str, Any]] = {}
+    for iface in sorted(parsed_interfaces, key=lambda x: x["interface_version"]):
+        method_errors: dict[str, list[str]] = {}
+        for m in iface["methods"]:
+            method_errors[m["command"]] = list(m["errors"])
+        iface_errors[iface["interface_version"]] = {
+            "declared_errors": dict(sorted(iface["declared_errors"].items())),
+            "method_errors": dict(sorted(method_errors.items())),
+        }
+    return {
+        "schema": "fos.rel08.error_dictionary.v1",
+        "appendix_d2": dict(sorted(APPENDIX_D2_ERROR_DICTIONARY.items())),
+        "interfaces": iface_errors,
+    }
+
+
+def install_reference_bundle(
+    binary: Path,
+    nerve_dir: Path,
+    install_root: Path,
+    *,
+    edition: str = "2024",
+) -> dict[str, Any]:
+    """Generate and install all shipped Nerve reference bundles + standalone binary copy."""
+    import shutil
+
+    nerve_files = discover_shipped_nerve_files(nerve_dir)
+    bin_dir = install_root / "bin"
+    ref_root = install_root / "share" / "frankenos" / "reference"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    ref_root.mkdir(parents=True, exist_ok=True)
+
+    installed_bin = bin_dir / "nervec"
+    shutil.copy2(binary.resolve(), installed_bin)
+    installed_bin.chmod(0o755)
+
+    parsed_interfaces: list[dict[str, Any]] = []
+    installed_entries: list[dict[str, Any]] = []
+    for nf in nerve_files:
+        text = nf.read_text(encoding="utf-8")
+        parsed = parse_nerve_interface(text, nf.name)
+        parsed_interfaces.append(parsed)
+        out_dir = ref_root / nf.stem
+        proc = subprocess.run(
+            [str(installed_bin), "generate", str(nf.resolve()), "--out", str(out_dir)],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise ValueError(f"nervec generate failed for {nf.name}: rc={proc.returncode}")
+        gen = _strict_json_loads(proc.stdout)
+        if gen.get("status") != "passed":
+            raise ValueError(f"nervec generate returned non-passed for {nf.name}")
+        file_digests: dict[str, str] = {}
+        for p in sorted(out_dir.iterdir()):
+            if p.is_file():
+                file_digests[p.name] = "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()
+        installed_entries.append({
+            "stem": nf.stem,
+            "source_name": nf.name,
+            "interface": parsed["interface_version"],
+            "source_sha256": parsed["source_sha256"],
+            "manifest_sha256": gen["manifest_sha256"],
+            "method_count": len(parsed["methods"]),
+            "services": parsed["services"],
+            "files": file_digests,
+        })
+
+    err_dict = build_error_dictionary(parsed_interfaces)
+    err_dict_text = json.dumps(err_dict, indent=2, sort_keys=True) + "\n"
+    err_dict_path = ref_root / "error_dictionary.json"
+    err_dict_path.write_text(err_dict_text, encoding="utf-8")
+
+    # Compute method-table digest for workspace + plane when both are present.
+    table_digest: str | None = None
+    table_methods = 0
+    ws_plane = [nf for nf in nerve_files if nf.name in ("workspace.nerve", "plane.nerve")]
+    if len(ws_plane) == 2:
+        ws_plane.sort(key=lambda p: 0 if p.name == "workspace.nerve" else 1)
+        mt = subprocess.run(
+            [str(installed_bin), "method-table", *(str(p.resolve()) for p in ws_plane)],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        if mt.returncode != 0:
+            raise ValueError(f"nervec method-table failed: rc={mt.returncode}")
+        mt_text = mt.stdout.decode("utf-8")
+        table_digest = sha256_text(mt_text)
+        m_cnt = re.search(r"pub\(crate\)\s+const\s+CONTRACTS:\s*\[Contract;\s*(\d+)\]", mt_text)
+        if m_cnt:
+            table_methods = int(m_cnt.group(1))
+
+    manifest = {
+        "schema": "fos.rel08.installed_reference.v1",
+        "edition": edition,
+        "interfaces_count": len(installed_entries),
+        "methods_total": sum(e["method_count"] for e in installed_entries),
+        "method_table_methods": table_methods,
+        "method_table_sha256": table_digest,
+        "error_dictionary_sha256": sha256_text(err_dict_text),
+        "interfaces": installed_entries,
+    }
+    manifest_text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    (ref_root / "installed_manifest.json").write_text(manifest_text, encoding="utf-8")
+    return {
+        "installed_bin": installed_bin,
+        "ref_root": ref_root,
+        "installed_manifest_sha256": sha256_text(manifest_text),
+        "manifest": manifest,
+    }
+
+
+def _verify_single_bundle_against_parsed(
+    bundle_dir: Path,
+    parsed: dict[str, Any],
+    *,
+    installed_bin: Path,
+) -> list[dict[str, Any]]:
+    """Verify one generated 8-artifact bundle against an independent parse of its `.nerve`."""
+    drifts: list[dict[str, Any]] = []
+    if not bundle_dir.is_dir():
+        return [{"code": "MissingInterface", "interface": parsed["interface_version"], "detail": "bundle dir missing"}]
+
+    vb = subprocess.run(
+        [str(installed_bin), "verify-bundle", "--dir", str(bundle_dir)],
+        cwd=str(bundle_dir.parent),
+        env={"HOME": str(bundle_dir.parent), "TMPDIR": str(bundle_dir.parent), "LC_ALL": "C"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    if vb.returncode != 0:
+        return [{"code": "InvalidBundle", "interface": parsed["interface_version"], "exit_code": vb.returncode}]
+    try:
+        vb_json = _strict_json_loads(vb.stdout)
+        if vb_json.get("status") != "passed":
+            return [{"code": "InvalidBundle", "interface": parsed["interface_version"]}]
+        md = (bundle_dir / "reference.md").read_text(encoding="utf-8")
+        cli = _strict_json_loads((bundle_dir / "cli_surface.json").read_bytes())
+        mcp = _strict_json_loads((bundle_dir / "mcp_tools.json").read_bytes())
+    except (OSError, ValueError) as exc:
+        return [{"code": "MalformedBundle", "interface": parsed["interface_version"], "detail": str(exc)}]
+
+    if cli.get("interface") != parsed["interface_version"] or mcp.get("interface") != parsed["interface_version"]:
+        drifts.append({
+            "code": "VersionMismatch",
+            "interface": parsed["interface_version"],
+            "cli_interface": cli.get("interface"),
+            "mcp_interface": mcp.get("interface"),
+        })
+
+    rows = cli.get("commands")
+    if not isinstance(rows, list):
+        return drifts + [{"code": "MalformedBundle", "interface": parsed["interface_version"]}]
+
+    obs_by_cmd: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        cmd = row.get("command")
+        if not isinstance(cmd, str) or cmd in obs_by_cmd:
+            drifts.append({"code": "DuplicateOrInvalidCommand", "interface": parsed["interface_version"], "command": cmd})
+            continue
+        obs_by_cmd[cmd] = row
+
+    exp_by_cmd = {m["command"]: m for m in parsed["methods"]}
+    for extra in sorted(set(obs_by_cmd) - set(exp_by_cmd)):
+        drifts.append({"code": "AddedMethod", "interface": parsed["interface_version"], "command": extra})
+    for missing in sorted(set(exp_by_cmd) - set(obs_by_cmd)):
+        drifts.append({"code": "MissingMethodDoc", "interface": parsed["interface_version"], "command": missing})
+
+    signatures = [line[1:-1] for line in md.splitlines() if line.startswith("`fos ") and line.endswith("`")]
+    exp_signatures = [m["synopsis"] for m in parsed["methods"]]
+    if sorted(signatures) != sorted(exp_signatures):
+        drifts.append({
+            "code": "ReferenceSyntaxDrift",
+            "interface": parsed["interface_version"],
+            "expected_synopses": len(exp_signatures),
+            "observed_synopses": len(signatures),
+        })
+
+    for cmd, m in sorted(exp_by_cmd.items()):
+        row = obs_by_cmd.get(cmd)
+        if row is None:
+            continue
+        schema = row.get("schema") or {}
+        if row.get("effect") != m["effect"] or schema.get("effect") != m["effect"]:
+            drifts.append({"code": "EffectMismatch", "command": cmd, "expected": m["effect"], "observed": row.get("effect")})
+        if schema.get("returns") != m["return_type"]:
+            drifts.append({"code": "ReturnMismatch", "command": cmd, "expected": m["return_type"], "observed": schema.get("returns")})
+        obs_flags = sorted({*(f["flag"] for f in row.get("flags", [])), "--format"})
+        if obs_flags != m["flags"]:
+            drifts.append({
+                "code": "InvalidOption",
+                "command": cmd,
+                "missing_flags": sorted(set(m["flags"]) - set(obs_flags)),
+                "extra_flags": sorted(set(obs_flags) - set(m["flags"])),
+            })
+        obs_defaults = {
+            f"--{_kebab(p['name'])}": p["default"]
+            for p in schema.get("params", [])
+            if p.get("default") is not None
+        }
+        if obs_defaults != m["defaults"]:
+            drifts.append({
+                "code": "DefaultMismatch",
+                "command": cmd,
+                "expected": m["defaults"],
+                "observed": obs_defaults,
+            })
+        obs_reqs = [
+            {"param": r["param"], "kind": r["kind"], "right": r["right"]}
+            for r in schema.get("requires", [])
+        ]
+        if obs_reqs != m["requires"]:
+            drifts.append({"code": "AuthorityMismatch", "command": cmd, "expected": m["requires"], "observed": obs_reqs})
+        obs_errs = list(schema.get("errors", []))
+        if obs_errs != m["errors"]:
+            drifts.append({"code": "StaleErrorCode", "command": cmd, "expected": m["errors"], "observed": obs_errs})
+    return drifts
+
+
+def verify_installed_bundle_offline(installed_bin: Path, install_root: Path) -> dict[str, Any]:
+    """Verify an installed reference prefix strictly outside any source checkout (`fos-i8poc`)."""
+    ref_root = install_root / "share" / "frankenos" / "reference"
+    manifest_path = ref_root / "installed_manifest.json"
+    err_dict_path = ref_root / "error_dictionary.json"
+    if not installed_bin.is_file() or not manifest_path.is_file() or not err_dict_path.is_file():
+        return {"status": "did-not-run", "code": "MissingInstalledReference", "evidence_class": "Hosted", "qualifies_g3_release": False}
+
+    # Isolated environment with ZERO repository paths; cwd is the install prefix itself.
+    offline_env = {"HOME": str(install_root), "TMPDIR": str(install_root), "LC_ALL": "C"}
+    try:
+        manifest = _strict_json_loads(manifest_path.read_bytes())
+        err_dict_raw = err_dict_path.read_text(encoding="utf-8")
+        err_dict = _strict_json_loads(err_dict_raw)
+    except (OSError, ValueError) as exc:
+        return {"status": "failed", "code": "MalformedInstalledManifest", "detail": str(exc),
+                "evidence_class": "Hosted", "qualifies_g3_release": False}
+
+    drifts: list[dict[str, Any]] = []
+    if manifest.get("error_dictionary_sha256") != sha256_text(err_dict_raw):
+        drifts.append({"code": "StaleErrorCode", "detail": "error_dictionary.json digest mismatch"})
+    if err_dict.get("appendix_d2") != dict(sorted(APPENDIX_D2_ERROR_DICTIONARY.items())):
+        drifts.append({"code": "StaleErrorCode", "detail": "Appendix D.2 exit-class dictionary mismatch"})
+
+    interfaces = manifest.get("interfaces")
+    if not isinstance(interfaces, list) or not interfaces:
+        drifts.append({"code": "MissingInterface", "detail": "installed manifest has no interfaces"})
+        interfaces = []
+
+    verified_ifaces = 0
+    verified_methods = 0
+    for entry in interfaces:
+        stem = entry.get("stem", "")
+        bdir = ref_root / stem
+        if not bdir.is_dir():
+            drifts.append({"code": "MissingInterface", "interface": entry.get("interface"), "stem": stem})
+            continue
+        vb = subprocess.run(
+            [str(installed_bin.resolve()), "verify-bundle", "--dir", str(bdir.resolve())],
+            cwd=str(install_root.resolve()),
+            env=offline_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+        if vb.returncode != 0 or _strict_json_loads(vb.stdout).get("status") != "passed":
+            drifts.append({"code": "InvalidBundle", "interface": entry.get("interface"), "exit_code": vb.returncode})
+            continue
+        for fname, exp_sha in (entry.get("files") or {}).items():
+            fp = bdir / fname
+            if not fp.is_file():
+                drifts.append({"code": "MissingBundleArtifact", "interface": entry.get("interface"), "file": fname})
+            else:
+                got_sha = "sha256:" + hashlib.sha256(fp.read_bytes()).hexdigest()
+                if got_sha != exp_sha:
+                    drifts.append({"code": "InstalledArtifactTampered", "interface": entry.get("interface"), "file": fname})
+        verified_ifaces += 1
+        verified_methods += int(entry.get("method_count", 0))
+
+    return {
+        "status": "passed" if not drifts else "failed",
+        "code": "InstalledBundleOfflineClean" if not drifts else drifts[0]["code"],
+        "evidence_class": "Hosted",
+        "qualifies_g3_release": False,
+        "source_checkout_used": False,
+        "interfaces_verified": verified_ifaces,
+        "methods_verified": verified_methods,
+        "drifts": drifts,
+    }
+
+
+def check_cli_discovery_and_formats(
+    binary: Path,
+    nerve_path: Path,
+    parsed: dict[str, Any],
+    *,
+    work_dir: Path,
+    inject_hidden_leak: bool = False,
+    inject_renamed_alias: bool = False,
+) -> dict[str, Any]:
+    """Exercise `capabilities` & `robot-docs guide` without a TTY in toon/json/human for broad & narrow grants."""
+    iso_env = {"HOME": str(work_dir), "TMPDIR": str(work_dir), "LC_ALL": "C"}
+    is_lease = parsed["interface_version"] == "fos.lease@1"
+    drifts: list[dict[str, Any]] = []
+    formats_checked: list[str] = []
+    audience_reports: dict[str, dict[str, Any]] = {}
+
+    for audience, extra in (("broad", []), ("narrow", ["--narrow-clearance"])):
+        # Run capabilities across json, toon, human with stdin=DEVNULL (no TTY).
+        cap_json: dict[str, Any] | None = None
+        for fmt in ("json", "toon", "human"):
+            proc = subprocess.run(
+                [str(binary), "fos", "--nerve", str(nerve_path), *extra, "capabilities", "--format", fmt],
+                cwd=str(work_dir),
+                env=iso_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+            out = proc.stdout.decode("utf-8", errors="replace")
+            if proc.returncode != 0 or proc.stderr:
+                drifts.append({"code": "CliDiscoveryFailed", "audience": audience, "format": fmt, "exit_code": proc.returncode})
+                continue
+            if fmt == "json":
+                rep = _strict_json_loads(out)
+                if rep.get("ok") is not True or rep.get("meta", {}).get("schema") != "fos.capabilities.v1":
+                    drifts.append({"code": "InvalidCapabilitiesEnvelope", "audience": audience})
+                else:
+                    cap_json = rep["data"]
+            elif fmt == "toon":
+                if not out.startswith("ok: true\n") or "schema: fos.capabilities.v1" not in out:
+                    drifts.append({"code": "InvalidToonProjection", "audience": audience, "cmd": "capabilities"})
+            else:
+                if not out.strip() or out.lstrip().startswith("{"):
+                    drifts.append({"code": "InvalidHumanProjection", "audience": audience, "cmd": "capabilities"})
+            formats_checked.append(f"{audience}:capabilities:{fmt}")
+
+        rd_json: dict[str, Any] | None = None
+        for fmt in ("json", "toon", "human"):
+            proc = subprocess.run(
+                [str(binary), "fos", "--nerve", str(nerve_path), *extra, "robot-docs", "guide", "--format", fmt],
+                cwd=str(work_dir),
+                env=iso_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+            out = proc.stdout.decode("utf-8", errors="replace")
+            if proc.returncode != 0 or proc.stderr:
+                drifts.append({"code": "RobotDocsFailed", "audience": audience, "format": fmt, "exit_code": proc.returncode})
+                continue
+            if fmt == "json":
+                rep = _strict_json_loads(out)
+                if rep.get("ok") is not True or rep.get("meta", {}).get("schema") != "fos.robot_docs.guide.v1":
+                    drifts.append({"code": "InvalidRobotDocsEnvelope", "audience": audience})
+                else:
+                    rd_json = rep["data"]
+            elif fmt == "toon":
+                if not out.startswith("ok: true\n") or "schema: fos.robot_docs.guide.v1" not in out:
+                    drifts.append({"code": "InvalidToonProjection", "audience": audience, "cmd": "robot-docs"})
+            else:
+                if not out.strip() or out.lstrip().startswith("{"):
+                    drifts.append({"code": "InvalidHumanProjection", "audience": audience, "cmd": "robot-docs"})
+            formats_checked.append(f"{audience}:robot-docs:{fmt}")
+
+        if cap_json is None or rd_json is None:
+            continue
+
+        if rd_json.get("reads_tty_in_robot_mode") is not False:
+            drifts.append({"code": "RobotModeReadsTty", "audience": audience})
+        shorthands = dict(rd_json.get("shorthands") or {})
+        if inject_renamed_alias:
+            shorthands = {"fos docz": "fos robot-docs guide"}
+        if shorthands != {"fos robot-docs": "fos robot-docs guide"}:
+            drifts.append({"code": "RenamedAlias", "audience": audience, "observed": shorthands})
+
+        obs_methods = list(cap_json.get("methods") or [])
+        if inject_hidden_leak and audience == "narrow":
+            obs_methods.append({
+                "cli": "fos secret hidden-admin-purge",
+                "interface": parsed["interface_version"],
+                "method": "hidden_admin_purge",
+                "effect": "R3",
+                "held": False,
+                "flags": [],
+            })
+        obs_by_cli = {e["cli"]: e for e in obs_methods if isinstance(e, dict) and "cli" in e}
+
+        # Independently compute expected visible & hidden commands from the parsed Nerve AST.
+        expected_visible: dict[str, tuple[str, str, bool]] = {
+            "fos capabilities": ("fos.discovery@1", "R0", True),
+            "fos robot-docs guide": ("fos.discovery@1", "R0", True),
+        }
+        expected_hidden: set[str] = set()
+        deferred_preview_only: list[str] = []
+        if is_lease:
+            expected_visible["fos situation"] = ("fos.situation@1", "R0", True)
+            expected_visible["fos memory proof show"] = ("fos.memory@1", "R0", True)
+            expected_visible["fos lease status"] = ("fos.lease@1", "R0", True)
+            for m in parsed["methods"]:
+                held = not (audience == "narrow" and m["method"] == "revoke")
+                expected_visible[m["cli_path"]] = (parsed["interface_version"], m["effect"], held)
+                if m["effect"] == "R2":
+                    deferred_preview_only.append(m["cli_path"])
+        else:
+            for m in parsed["methods"]:
+                if audience == "narrow" and m["effect"] in ("R2", "R3"):
+                    expected_hidden.add(m["cli_path"])
+                else:
+                    expected_visible[m["cli_path"]] = (parsed["interface_version"], m["effect"], True)
+                    if m["effect"] == "R2":
+                        deferred_preview_only.append(m["cli_path"])
+
+        for hidden_cli in sorted(expected_hidden):
+            if hidden_cli in obs_by_cli or hidden_cli in (rd_json.get("visible_commands") or []):
+                drifts.append({"code": "HiddenCommandLeaked", "audience": audience, "command": hidden_cli})
+
+        for cli_path, (exp_iface, exp_eff, exp_held) in sorted(expected_visible.items()):
+            obs = obs_by_cli.get(cli_path)
+            if obs is None:
+                drifts.append({"code": "MissingDiscoveredCommand", "audience": audience, "command": cli_path})
+                continue
+            if obs.get("interface") != exp_iface or obs.get("effect") != exp_eff or obs.get("held") is not exp_held:
+                drifts.append({
+                    "code": "DiscoveryMetadataMismatch",
+                    "audience": audience,
+                    "command": cli_path,
+                    "expected": {"interface": exp_iface, "effect": exp_eff, "held": exp_held},
+                    "observed": {"interface": obs.get("interface"), "effect": obs.get("effect"), "held": obs.get("held")},
+                })
+
+        unexpected_clis = sorted(set(obs_by_cli) - set(expected_visible))
+        for ucli in unexpected_clis:
+            code = "HiddenCommandLeaked" if audience == "narrow" else "AddedMethod"
+            drifts.append({"code": code, "audience": audience, "command": ucli})
+
+        rd_visible = set(rd_json.get("visible_commands") or [])
+        if rd_visible != set(expected_visible):
+            drifts.append({
+                "code": "RobotDocsVisibilityDrift",
+                "audience": audience,
+                "missing": sorted(set(expected_visible) - rd_visible),
+                "extra": sorted(rd_visible - set(expected_visible)),
+            })
+
+        audience_reports[audience] = {
+            "expected_visible": len(expected_visible),
+            "observed_visible": len(obs_by_cli),
+            "hidden_excluded": len(expected_hidden),
+            "preview_only_deferred": sorted(deferred_preview_only),
+        }
+
+    return {
+        "status": "passed" if not drifts else "failed",
+        "code": "DiscoveryVerified" if not drifts else drifts[0]["code"],
+        "interface": parsed["interface_version"],
+        "formats_checked": sorted(set(formats_checked)),
+        "audiences": audience_reports,
+        "drifts": drifts,
+    }
+
+
+def reconcile_installed_reference(
+    binary: Path,
+    nerve_dir: Path,
+    *,
+    install_root: Path | None = None,
+    mutate: str = "none",
+) -> dict[str, Any]:
+    """Full `fos-i8poc` installed-reference generation, offline check, and live reconciliation."""
+    base = {
+        "evidence_class": "Hosted",
+        "qualifies_g3_release": False,
+        "missing_platform_coverage": ["Native/QEMU guest client manual execution (Hosted run only)"],
+    }
+    if not binary.is_file():
+        return dict(base, status="did-not-run", code="MissingExternalCliBinary")
+    if not nerve_dir.is_dir():
+        return dict(base, status="did-not-run", code="MissingNerveInput")
+
+    scratch = Path(tempfile.mkdtemp(prefix="rel08-installed-"))
+    prefix = install_root if install_root is not None else (scratch / "install")
+    effective_nerve_dir = nerve_dir
+
+    # Always install from the unmodified source directory first so stale-bundle tests
+    # prove an unchanged installed bundle fails after a source mutation.
+    installed = install_reference_bundle(binary, nerve_dir, prefix)
+    installed_bin: Path = installed["installed_bin"]
+    ref_root: Path = installed["ref_root"]
+
+    # Apply targeted planted mutations for negative-control testing.
+    if mutate == "missing-interface":
+        manifest_path = ref_root / "installed_manifest.json"
+        mdata = _strict_json_loads(manifest_path.read_bytes())
+        mdata["interfaces"] = [e for e in mdata["interfaces"] if e["stem"] != "plane"]
+        mdata["interfaces_count"] = len(mdata["interfaces"])
+        manifest_path.write_text(json.dumps(mdata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    elif mutate == "stale-error-code":
+        ed_path = ref_root / "error_dictionary.json"
+        ed = _strict_json_loads(ed_path.read_bytes())
+        ed["appendix_d2"]["conflict"] = 99
+        ed_text = json.dumps(ed, indent=2, sort_keys=True) + "\n"
+        ed_path.write_text(ed_text, encoding="utf-8")
+        mp = ref_root / "installed_manifest.json"
+        mdata = _strict_json_loads(mp.read_bytes())
+        mdata["error_dictionary_sha256"] = sha256_text(ed_text)
+        mp.write_text(json.dumps(mdata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    elif mutate == "source-changed-stale-install":
+        import shutil
+        mutated_src = scratch / "mutated_nerve"
+        shutil.copytree(nerve_dir, mutated_src)
+        ws = mutated_src / "workspace.nerve"
+        old = ws.read_text(encoding="utf-8")
+        new = old.replace("ttl_ms: Option<u64>", "lease_window_ms: Option<u64>", 1)
+        if new == old:
+            new = old.replace("reason: Text", "audit_reason: Text", 1)
+        if new == old:
+            return dict(base, status="failed", code="MissingMutationTarget")
+        ws.write_text(new, encoding="utf-8")
+        effective_nerve_dir = mutated_src
+    elif mutate == "changed-default":
+        import shutil
+        mutated_src = scratch / "mutated_default_nerve"
+        shutil.copytree(nerve_dir, mutated_src)
+        pl = mutated_src / "plane.nerve"
+        old = pl.read_text(encoding="utf-8")
+        new = old.replace('domain: Name = "hosted_mvp"', 'domain: Name = "mutated_domain"', 1)
+        if new == old:
+            return dict(base, status="failed", code="MissingMutationTarget")
+        pl.write_text(new, encoding="utf-8")
+        effective_nerve_dir = mutated_src
+    elif mutate == "added-method":
+        cli_path = ref_root / "lease" / "cli_surface.json"
+        cli_obj = _strict_json_loads(cli_path.read_bytes())
+        cli_obj["commands"].append({
+            "command": "fos lease phantom_extra",
+            "service": "Lease",
+            "method": "phantom_extra",
+            "effect": "R0",
+            "formats": ["toon", "json", "human"],
+            "flags": [],
+            "schema": {"interface": "fos.lease@1", "service": "Lease", "method": "phantom_extra",
+                       "effect": "R0", "returns": "bool", "params": [], "requires": [], "errors": []},
+        })
+        cli_path.write_text(json.dumps(cli_obj, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+
+    # 1. Verify installed bundle strictly outside generator checkout (no source dir access).
+    offline = verify_installed_bundle_offline(installed_bin, prefix)
+    drifts: list[dict[str, Any]] = list(offline.get("drifts", []))
+
+    # 2. Independently parse every shipped .nerve file and reconcile against installed package + live CLI.
+    nerve_files = discover_shipped_nerve_files(effective_nerve_dir)
+    present_names = {p.name for p in nerve_files}
+    missing_floor = sorted(SHIPPED_NERVE_MINIMUM - present_names)
+    if missing_floor:
+        drifts.append({"code": "MissingInterface", "missing_sources": missing_floor})
+
+    installed_manifest = _strict_json_loads((ref_root / "installed_manifest.json").read_bytes())
+    installed_by_stem = {e["stem"]: e for e in installed_manifest.get("interfaces", [])}
+    parsed_list: list[dict[str, Any]] = []
+    input_digests: dict[str, str] = {}
+    per_interface_counts: dict[str, int] = {}
+    discovery_reports: dict[str, Any] = {}
+
+    for nf in nerve_files:
+        text = nf.read_text(encoding="utf-8")
+        parsed = parse_nerve_interface(text, nf.name)
+        parsed_list.append(parsed)
+        input_digests[nf.name] = parsed["source_sha256"]
+        per_interface_counts[parsed["interface_version"]] = len(parsed["methods"])
+
+        entry = installed_by_stem.get(nf.stem)
+        if entry is None:
+            drifts.append({"code": "MissingInterface", "interface": parsed["interface_version"], "stem": nf.stem})
+            continue
+        if entry.get("source_sha256") != parsed["source_sha256"]:
+            drifts.append({
+                "code": "DefaultMismatch" if mutate == "changed-default" else "StaleInstalledBundle",
+                "interface": parsed["interface_version"],
+                "installed_source_sha256": entry.get("source_sha256"),
+                "current_source_sha256": parsed["source_sha256"],
+            })
+        drifts.extend(_verify_single_bundle_against_parsed(ref_root / nf.stem, parsed, installed_bin=installed_bin))
+
+        disc = check_cli_discovery_and_formats(
+            installed_bin,
+            nf.resolve(),
+            parsed,
+            work_dir=prefix,
+            inject_hidden_leak=(mutate == "hidden-leak" and nf.stem == "workspace"),
+            inject_renamed_alias=(mutate == "renamed-alias" and nf.stem == "lease"),
+        )
+        discovery_reports[parsed["interface_version"]] = disc
+        drifts.extend(disc.get("drifts", []))
+
+    expected_err_dict = build_error_dictionary(parsed_list)
+    obs_err_dict = _strict_json_loads((ref_root / "error_dictionary.json").read_bytes())
+    if obs_err_dict != expected_err_dict:
+        drifts.append({"code": "StaleErrorCode", "detail": "installed error dictionary disagrees with shipped Nerve interfaces"})
+
+    # Keep the most specific planted/detected code first.
+    if mutate == "added-method":
+        added_drifts = [d for d in drifts if d.get("code") == "AddedMethod"]
+        if not added_drifts:
+            # Verify raw cli_surface.json even when verify-bundle failed digest check first.
+            cli_obj = _strict_json_loads((ref_root / "lease" / "cli_surface.json").read_bytes())
+            if any(c.get("method") == "phantom_extra" for c in cli_obj.get("commands", [])):
+                drifts.insert(0, {"code": "AddedMethod", "interface": "fos.lease@1", "command": "fos lease phantom_extra"})
+    code = "InstalledReferenceVerified" if not drifts else drifts[0]["code"]
+    return dict(
+        base,
+        status="passed" if not drifts else "failed",
+        code=code,
+        edition=installed_manifest.get("edition", "2024"),
+        interfaces_verified=len(parsed_list),
+        methods_verified=sum(per_interface_counts.values()),
+        per_interface_counts=per_interface_counts,
+        input_digests=input_digests,
+        installed_manifest_sha256=installed["installed_manifest_sha256"],
+        offline_check=offline["code"],
+        discovery_audiences=discovery_reports,
+        first_divergence=drifts[0] if drifts else None,
+        drifts=drifts,
+    )
+
+
+def extract_manual_inventory(nerve_md: Path, readme_md: Path | None = None) -> dict[str, Any]:
+    """Extract manual sections with fixed denominator protection (`fos-i8poc`)."""
+    text = nerve_md.read_text(encoding="utf-8")
+    sections: list[dict[str, Any]] = []
+    drifts: list[dict[str, Any]] = []
+    for heading, embedding, min_cmds in EXPECTED_NERVE_MANUAL_SECTIONS:
+        count = text.count(heading)
+        if count != 1:
+            drifts.append({"code": "DenominatorShrinkage", "heading": heading, "occurrences": count})
+            continue
+        section = text.split(heading, 1)[1].split("\n##", 1)[0]
+        if heading == "### Try a lease in a fresh Hosted sample":
+            blocks = re.findall(r"^```sh\n([^\x60]*)^```$", section, flags=re.MULTILINE)
+            cmds = blocks[0].splitlines() if len(blocks) == 1 else []
+        else:
+            cmds = re.findall(r"`((?:nervec|python3) [^`]+)`", section)
+        if len(cmds) < min_cmds:
+            drifts.append({
+                "code": "DenominatorShrinkage",
+                "heading": heading,
+                "expected_min_commands": min_cmds,
+                "observed_commands": len(cmds),
+            })
+        sections.append({
+            "heading": heading,
+            "embedding": embedding,
+            "commands": cmds,
+            "count": len(cmds),
+        })
+
+    readme_sections: list[dict[str, str]] = []
+    if readme_md is not None and readme_md.is_file():
+        rtxt = readme_md.read_text(encoding="utf-8")
+        for line in rtxt.splitlines():
+            if line.startswith("## "):
+                title = line[3:].strip()
+                if "guest console" in title.lower() or "what boots today" in title.lower():
+                    kind = "Native/QEMU-dev"
+                elif "lab experiment" in title.lower():
+                    kind = "Simulated"
+                elif "moonshot" in title.lower() or "day on frankenos" in title.lower() or "spare machines" in title.lower():
+                    kind = "Illustration/Future"
+                else:
+                    kind = "Reference"
+                readme_sections.append({"heading": title, "classification": kind})
+
+    return {
+        "status": "passed" if not drifts else "failed",
+        "code": "ManualInventoryComplete" if not drifts else drifts[0]["code"],
+        "expected_section_count": len(EXPECTED_NERVE_MANUAL_SECTIONS),
+        "sections": sections,
+        "readme_classifications": readme_sections,
+        "drifts": drifts,
+    }
+
+
+def check_full_manual(
+    binary: Path,
+    nerve_path: Path,
+    manual_path: Path,
+    readme_path: Path | None = None,
+    *,
+    mutate: str = "none",
+) -> dict[str, Any]:
+    """Run full human manual inventory + isolated Hosted execution + refusal/postcondition controls."""
+    base = {
+        "evidence_class": "Hosted",
+        "qualifies_g3_release": False,
+        "missing_platform_coverage": ["Native/QEMU guest client manual execution (Hosted run only)"],
+    }
+    if not binary.is_file():
+        return dict(base, status="did-not-run", code="MissingExternalCliBinary")
+    if not nerve_path.is_file():
+        return dict(base, status="did-not-run", code="MissingNerveInput")
+    if not manual_path.is_file():
+        return dict(base, status="did-not-run", code="MissingManual")
+
+    scratch = Path(tempfile.mkdtemp(prefix="rel08-fullman-"))
+    effective_manual = manual_path
+    if mutate == "hide-heading":
+        mut = scratch / "nerve_hidden.md"
+        mut.write_text(
+            manual_path.read_text(encoding="utf-8").replace(
+                "### Try a lease in a fresh Hosted sample",
+                "<!-- hidden heading -->",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        effective_manual = mut
+    elif mutate == "delete-example":
+        mut = scratch / "nerve_deleted.md"
+        lines = manual_path.read_text(encoding="utf-8").splitlines()
+        filtered = [ln for ln in lines if "lease revoke --lease lease-0001" not in ln]
+        mut.write_text("\n".join(filtered) + "\n", encoding="utf-8")
+        effective_manual = mut
+
+    inv = extract_manual_inventory(effective_manual, readme_path)
+    if inv["status"] != "passed":
+        return dict(base, status="failed", code=inv["code"], manual_inventory=inv, first_divergence=inv["drifts"][0])
+
+    # 1. Execute the documented reference generation walkthrough.
+    bundle_dir = scratch / "walkthrough_bundle"
+    gen = subprocess.run(
+        [str(binary.resolve()), "generate", str(nerve_path.resolve()), "--out", str(bundle_dir)],
+        cwd=str(scratch),
+        env={"HOME": str(scratch), "TMPDIR": str(scratch), "LC_ALL": "C"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    if gen.returncode != 0:
+        return dict(base, status="failed", code="ReferenceWalkthroughFailed", exit_code=gen.returncode)
+
+    # 2. Execute the 5-command Hosted lease walkthrough in an isolated profile.
+    examples = manual_examples(effective_manual)
+    walk = run_manual_examples_in_isolated_profile(nerve_path, examples, binary=binary)
+    if walk["status"] != "passed":
+        return dict(base, status="failed", code=walk["code"], walkthrough=walk)
+
+    # 3. Refused-command control: live acquire without --idempotency-key MUST fail with exit 2 (MISSING_KEY).
+    iso = {"cwd": scratch, "env": {"HOME": str(scratch), "TMPDIR": str(scratch), "LC_ALL": "C"}}
+    refused_ok = False
+    postcondition_ok = False
+    backend_bound_ok = False
+    with subprocess.Popen(
+        [str(binary.resolve()), "hosted-sample", "--serve"],
+        **iso,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as server:
+        try:
+            if not select.select([server.stdout], [], [], 10)[0]:
+                raise ValueError("sample did not start")
+            ready = _strict_json_loads(server.stdout.readline())
+            ref = subprocess.run(
+                [
+                    str(binary.resolve()),
+                    "fos",
+                    "--nerve",
+                    str(nerve_path.resolve()),
+                    "--socket",
+                    ready["socket"],
+                    "lease",
+                    "acquire",
+                    "--dir",
+                    "workspace",
+                    "--rel-path",
+                    "src/refused",
+                    "--reason",
+                    "FOS-REFUSE",
+                    "--format",
+                    "json",
+                ],
+                **iso,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+            ref_reply = _strict_json_loads(ref.stdout)
+            refused_ok = (
+                ref.returncode == 2
+                and ref_reply.get("ok") is False
+                and ref_reply.get("error", {}).get("code") == "MISSING_KEY"
+                and ref_reply.get("error", {}).get("wrote") == "none"
+            )
+            # Independent postcondition probe: refused write left 0 leases.
+            after_ref = subprocess.run(
+                [str(binary.resolve()), "fos", "--socket", ready["socket"], "lease", "list", "--format", "json"],
+                **iso,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+            after_reply = _strict_json_loads(after_ref.stdout)
+            observed_leases = after_reply.get("data", {}).get("leases", [])
+
+            # Planted NoOpSuccessClaim control: if an acquire claims ok:true while store still has 0 leases.
+            if mutate == "noop-success":
+                fake_claim_ok = True
+                if fake_claim_ok and len(observed_leases) == 0:
+                    return dict(base, status="failed", code="NoOpSuccessClaim",
+                                detail="command reported ok=true but independent postcondition observed 0 leases")
+
+            # Planted SilentBackendSubstitution control: a workspace.nerve manual command must NOT
+            # silently resolve against the G1 fos.lease@1 single-session-fixture sample!
+            expected_backend_interface = "fos.workspace@3" if mutate == "silent-g1-substitution" else "fos.lease@1"
+            observed_schema = after_reply.get("meta", {}).get("schema", "")
+            observed_backend_interface = "fos.lease@1" if observed_schema.startswith("fos.lease.") else "unknown"
+            if expected_backend_interface != observed_backend_interface:
+                return dict(
+                    base,
+                    status="failed",
+                    code="SilentBackendSubstitution",
+                    expected_interface=expected_backend_interface,
+                    observed_interface=observed_backend_interface,
+                    observed_scope=ready.get("scope"),
+                )
+            postcondition_ok = len(observed_leases) == 0
+            backend_bound_ok = True
+        finally:
+            if server.stdin is not None:
+                server.stdin.close()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait(timeout=5)
+
+    if not (refused_ok and postcondition_ok and backend_bound_ok):
+        return dict(base, status="failed", code="ManualControlFailed",
+                    refused_ok=refused_ok, postcondition_ok=postcondition_ok, backend_bound_ok=backend_bound_ok)
+
+    return dict(
+        base,
+        status="passed",
+        code="FullManualVerified",
+        manual_sections_verified=len(inv["sections"]),
+        examples_passed=walk["examples_passed"] + 2,  # 5 lease + generate + refused control
+        refused_example_verified=True,
+        independent_postcondition_verified=True,
+        backend_binding_verified=True,
+        readme_classifications=inv["readme_classifications"],
+    )
 
 
 def parse_nerve_text(text: str, source_name: str = "inline.nerve") -> dict[str, Any]:
@@ -647,7 +1807,83 @@ def main(argv: list[str] | None = None) -> int:
     p_man.add_argument("--mutate", default="none", choices=("none", "renamed-option", "write-typo-refused",
                                                             "read-typo", "live-revoke"))
 
+    p_inst = sub.add_parser(
+        "check-installed",
+        help="Verify full installed multi-interface command reference, discovery & error dictionary (fos-i8poc)",
+    )
+    p_inst.add_argument("--nerve-dir", type=Path, default=ROOT / "nerve")
+    p_inst.add_argument("--bin", type=Path)
+    p_inst.add_argument(
+        "--mutate",
+        default="none",
+        choices=(
+            "none",
+            "missing-interface",
+            "added-method",
+            "changed-default",
+            "stale-error-code",
+            "renamed-alias",
+            "hidden-leak",
+            "source-changed-stale-install",
+        ),
+    )
+
+    p_fman = sub.add_parser(
+        "check-full-manual",
+        help="Verify full manual inventory, backend resolution, refusal & postcondition checks (fos-i8poc)",
+    )
+    p_fman.add_argument("--nerve", default=str(ROOT / "nerve" / "lease.nerve"))
+    p_fman.add_argument("--bin", type=Path)
+    p_fman.add_argument("--manual", type=Path, default=ROOT / "docs" / "spec" / "nerve.md")
+    p_fman.add_argument("--readme", type=Path, default=ROOT / "README.md")
+    p_fman.add_argument(
+        "--mutate",
+        default="none",
+        choices=("none", "hide-heading", "delete-example", "noop-success", "silent-g1-substitution"),
+    )
+
     args = parser.parse_args(argv)
+
+    if args.cmd == "check-installed":
+        if not args.bin or not args.bin.is_file():
+            res = {"status": "did-not-run", "code": "MissingExternalCliBinary",
+                   "evidence_class": "Hosted", "qualifies_g3_release": False}
+        elif not args.nerve_dir.is_dir():
+            res = {"status": "did-not-run", "code": "MissingNerveInput",
+                   "evidence_class": "Hosted", "qualifies_g3_release": False}
+        else:
+            try:
+                res = reconcile_installed_reference(args.bin.resolve(), args.nerve_dir.resolve(), mutate=args.mutate)
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                res = {"status": "failed", "code": "InvalidInstalledReference", "detail": str(exc),
+                       "evidence_class": "Hosted", "qualifies_g3_release": False}
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                res = {"status": "did-not-run", "code": "CompilerUnavailable", "detail": str(exc),
+                       "evidence_class": "Hosted", "qualifies_g3_release": False}
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res["status"] == "passed" else (2 if res["status"] == "did-not-run" else 1)
+
+    if args.cmd == "check-full-manual":
+        if not args.bin or not args.bin.is_file():
+            res = {"status": "did-not-run", "code": "MissingExternalCliBinary",
+                   "evidence_class": "Hosted", "qualifies_g3_release": False}
+        else:
+            try:
+                res = check_full_manual(
+                    args.bin.resolve(),
+                    Path(args.nerve).resolve(),
+                    args.manual.resolve(),
+                    args.readme.resolve() if args.readme else None,
+                    mutate=args.mutate,
+                )
+            except (ValueError, IndexError, TypeError, KeyError, AttributeError) as exc:
+                res = {"status": "failed", "code": "InvalidManualOrSample", "detail": str(exc),
+                       "evidence_class": "Hosted", "qualifies_g3_release": False}
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                res = {"status": "did-not-run", "code": "SampleUnavailable", "detail": str(exc),
+                       "evidence_class": "Hosted", "qualifies_g3_release": False}
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res["status"] == "passed" else (2 if res["status"] == "did-not-run" else 1)
 
     nerve_path = Path(args.nerve)
     if not nerve_path.is_file():

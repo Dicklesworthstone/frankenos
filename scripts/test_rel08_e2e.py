@@ -36,7 +36,29 @@ import check_rel08 as rel08  # noqa: E402
 
 CHECKER = ROOT / "scripts" / "check_rel08.py"
 MANUAL = ROOT / "docs" / "spec" / "nerve.md"
-SOURCE = ROOT / "nerve" / "lease.nerve"
+README = ROOT / "README.md"
+NERVE_DIR = ROOT / "nerve"
+SOURCE = NERVE_DIR / "lease.nerve"
+
+# Frozen fos-i8poc installed-reference & full-manual E2E matrix (separate from fos-rke9l 12-case matrix
+# so existing agt01.rs `cases_passed == 24` contract stays 100% intact while --suite installed|all runs all).
+INSTALLED_FROZEN_CASES: tuple[tuple[str, list[str], int, str], ...] = (
+    ("fos-i8poc-installed-all-shipped-interfaces-clean", ["check-installed", "--mutate", "none"], 0, "InstalledReferenceVerified"),
+    ("fos-i8poc-missing-whole-interface-rejected", ["check-installed", "--mutate", "missing-interface"], 1, "MissingInterface"),
+    ("fos-i8poc-added-method-rejected", ["check-installed", "--mutate", "added-method"], 1, "AddedMethod"),
+    ("fos-i8poc-changed-default-rejected", ["check-installed", "--mutate", "changed-default"], 1, "DefaultMismatch"),
+    ("fos-i8poc-stale-error-code-rejected", ["check-installed", "--mutate", "stale-error-code"], 1, "StaleErrorCode"),
+    ("fos-i8poc-renamed-alias-rejected", ["check-installed", "--mutate", "renamed-alias"], 1, "RenamedAlias"),
+    ("fos-i8poc-hidden-command-leak-rejected", ["check-installed", "--mutate", "hidden-leak"], 1, "HiddenCommandLeaked"),
+    ("fos-i8poc-stale-installed-bundle-after-source-change", ["check-installed", "--mutate", "source-changed-stale-install"], 1, "StaleInstalledBundle"),
+    ("fos-i8poc-full-manual-and-refusal-controls-pass", ["check-full-manual", "--mutate", "none"], 0, "FullManualVerified"),
+    ("fos-i8poc-hidden-manual-heading-denominator-protected", ["check-full-manual", "--mutate", "hide-heading"], 1, "DenominatorShrinkage"),
+    ("fos-i8poc-deleted-manual-example-denominator-protected", ["check-full-manual", "--mutate", "delete-example"], 1, "DenominatorShrinkage"),
+    ("fos-i8poc-noop-success-without-work-rejected", ["check-full-manual", "--mutate", "noop-success"], 1, "NoOpSuccessClaim"),
+    ("fos-i8poc-silent-g1-sample-substitution-rejected", ["check-full-manual", "--mutate", "silent-g1-substitution"], 1, "SilentBackendSubstitution"),
+    ("fos-i8poc-missing-nerve-dir-did-not-run", ["check-installed", "--nerve-dir", "/nonexistent/nerve"], 2, "MissingNerveInput"),
+    ("fos-i8poc-missing-binary-did-not-run", ["check-installed"], 2, "MissingExternalCliBinary"),
+)
 
 FROZEN_CASES: tuple[tuple[str, list[str], int, str], ...] = (
     ("fos-hv4-nerve-reference-in-sync", ["check-ref", "--mutate", "none"], 0, "ReferenceInSync"),
@@ -135,6 +157,60 @@ class Rel08UnitTests(unittest.TestCase):
         self.assertEqual(stale["code"], "StaleManualExample")
         self.assertEqual(stale["stale_failures"][0]["actual_exit_status"], 2)
         self.assertIn("--renamed-path", stale["stale_failures"][0]["stale_instruction"])
+
+    def test_fos_i8poc_full_shipped_inventory_and_negative_controls(self) -> None:
+        # Discover and independently parse ALL shipped Nerve definitions (lease + workspace + plane = 104 methods).
+        files = rel08.discover_shipped_nerve_files(NERVE_DIR)
+        names = {p.name for p in files}
+        self.assertTrue(rel08.SHIPPED_NERVE_MINIMUM.issubset(names))
+        parsed = [rel08.parse_nerve_interface(p.read_text(encoding="utf-8"), p.name) for p in files]
+        by_iface = {p["interface_version"]: p for p in parsed}
+        self.assertEqual(len(by_iface["fos.lease@1"]["methods"]), 4)
+        self.assertEqual(len(by_iface["fos.workspace@3"]["methods"]), 39)
+        self.assertEqual(len(by_iface["fos.plane@1"]["methods"]), 61)
+        self.assertGreaterEqual(sum(len(p["methods"]) for p in parsed), 104)
+
+        # Clean full installed reference outside source checkout + broad/narrow toon/json/human discovery.
+        clean = rel08.reconcile_installed_reference(self.binary, NERVE_DIR, mutate="none")
+        self.assertEqual(clean["status"], "passed", json.dumps(clean, indent=2))
+        self.assertEqual(clean["code"], "InstalledReferenceVerified")
+        self.assertEqual(clean["offline_check"], "InstalledBundleOfflineClean")
+        self.assertGreaterEqual(clean["interfaces_verified"], 3)
+        self.assertGreaterEqual(clean["methods_verified"], 104)
+        self.assertIs(clean["qualifies_g3_release"], False)
+
+        # Planted negative controls required by fos-i8poc acceptance criteria.
+        for mutation, expected_code in (
+            ("missing-interface", "MissingInterface"),
+            ("added-method", "AddedMethod"),
+            ("changed-default", "DefaultMismatch"),
+            ("stale-error-code", "StaleErrorCode"),
+            ("renamed-alias", "RenamedAlias"),
+            ("hidden-leak", "HiddenCommandLeaked"),
+            ("source-changed-stale-install", "StaleInstalledBundle"),
+        ):
+            bad = rel08.reconcile_installed_reference(self.binary, NERVE_DIR, mutate=mutation)
+            self.assertEqual(bad["status"], "failed", f"{mutation} unexpectedly passed: {bad}")
+            self.assertEqual(bad["code"], expected_code, f"{mutation} returned wrong code: {bad}")
+
+    def test_fos_i8poc_full_manual_and_denominator_protection(self) -> None:
+        clean = rel08.check_full_manual(self.binary, SOURCE, MANUAL, README, mutate="none")
+        self.assertEqual(clean["status"], "passed", json.dumps(clean, indent=2))
+        self.assertEqual(clean["code"], "FullManualVerified")
+        self.assertTrue(clean["refused_example_verified"])
+        self.assertTrue(clean["independent_postcondition_verified"])
+        self.assertTrue(clean["backend_binding_verified"])
+        self.assertIs(clean["qualifies_g3_release"], False)
+
+        for mutation, expected_code in (
+            ("hide-heading", "DenominatorShrinkage"),
+            ("delete-example", "DenominatorShrinkage"),
+            ("noop-success", "NoOpSuccessClaim"),
+            ("silent-g1-substitution", "SilentBackendSubstitution"),
+        ):
+            bad = rel08.check_full_manual(self.binary, SOURCE, MANUAL, README, mutate=mutation)
+            self.assertEqual(bad["status"], "failed", f"{mutation} unexpectedly passed: {bad}")
+            self.assertEqual(bad["code"], expected_code, f"{mutation} returned wrong code: {bad}")
 
 
 def run_e2e(binary: Path, tree: str | None) -> int:
@@ -248,10 +324,155 @@ def run_e2e(binary: Path, tree: str | None) -> int:
     return 0 if passed else 1
 
 
+def run_installed_e2e(binary: Path, tree: str | None) -> int:
+    """Run the frozen fos-i8poc installed-reference & full-manual E2E matrix (2 deterministic attempts)."""
+    run_id = f"rel08-i8poc-{uuid.uuid4().hex[:10]}"
+    canary = f"REL08_I8POC_CANARY_{uuid.uuid4().hex[:10]}"
+    events: list[dict[str, Any]] = []
+    attempt_digests: list[str] = []
+    binary_hash = hashlib.sha256(binary.read_bytes()).hexdigest()
+    h = hashlib.sha256()
+    for p in (*rel08.discover_shipped_nerve_files(NERVE_DIR), MANUAL, README):
+        if p.is_file():
+            h.update(p.name.encode("utf-8") + b"\0" + p.read_bytes() + b"\0")
+    fixture = h.hexdigest()
+
+    expected = Counter((f"attempt-{a}", name) for a in (1, 2) for name, *_ in INSTALLED_FROZEN_CASES)
+    expected_total = len(INSTALLED_FROZEN_CASES) * 2
+    if len(expected) != expected_total or any(n != 1 for n in expected.values()):
+        raise ValueError("incomplete or duplicated fos-i8poc case inventory")
+
+    for attempt in (1, 2):
+        step_digests: list[str] = []
+        for step, (case_id, cli_args, exp_rc, exp_code) in enumerate(INSTALLED_FROZEN_CASES, start=1):
+            env = os.environ.copy()
+            env["FOS_REL08_CANARY"] = canary
+            t0 = time.monotonic()
+            binary_args = [] if case_id == "fos-i8poc-missing-binary-did-not-run" else ["--bin", str(binary)]
+            proc = subprocess.run(
+                [sys.executable, "-IB", str(CHECKER), *cli_args, *binary_args],
+                cwd=str(ROOT),
+                capture_output=True,
+                env=env,
+                check=False,
+                timeout=60,
+            )
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
+            divergence: str | None = None
+            obs_code = None
+            try:
+                payload = json.loads(proc.stdout.decode("utf-8"))
+                obs_code = payload.get("code")
+            except (ValueError, UnicodeDecodeError):
+                payload = None
+            if leaked:
+                divergence = "canary leaked"
+            elif proc.returncode != exp_rc:
+                divergence = f"expected exit {exp_rc}, observed {proc.returncode}"
+            elif payload is None:
+                divergence = "invalid JSON payload"
+            elif obs_code != exp_code:
+                divergence = f"expected code {exp_code}, observed {obs_code}"
+            elif payload.get("qualifies_g3_release") is not False:
+                divergence = "qualifies_g3_release must remain false"
+            elif payload.get("status") != {0: "passed", 1: "failed", 2: "did-not-run"}[exp_rc]:
+                divergence = "verdict disagrees with process status"
+            elif exp_code == "InstalledReferenceVerified" and (
+                payload.get("interfaces_verified", 0) < 3 or payload.get("methods_verified", 0) < 104
+            ):
+                divergence = "incomplete installed interface or method coverage"
+            elif exp_code == "FullManualVerified" and payload.get("examples_passed", 0) < 7:
+                divergence = "incomplete full manual execution"
+
+            # Canonicalize deterministic fields (strip temp path variations in offline check if any).
+            det_basis = json.dumps(
+                {
+                    "rc": proc.returncode,
+                    "status": payload.get("status") if payload else None,
+                    "code": obs_code,
+                    "interfaces_verified": payload.get("interfaces_verified") if payload else None,
+                    "methods_verified": payload.get("methods_verified") if payload else None,
+                    "per_interface_counts": payload.get("per_interface_counts") if payload else None,
+                    "input_digests": payload.get("input_digests") if payload else None,
+                    "examples_passed": payload.get("examples_passed") if payload else None,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            step_digests.append(hashlib.sha256(det_basis.encode("utf-8")).hexdigest())
+            events.append({
+                "run": run_id,
+                "attempt": f"attempt-{attempt}",
+                "step": step,
+                "case": case_id,
+                "fixture_sha256": fixture,
+                "evidence_class": "Hosted",
+                "expected": {"exit": exp_rc, "code": exp_code},
+                "observed": {"exit": proc.returncode, "code": obs_code},
+                "details": {
+                    k: payload[k]
+                    for k in (
+                        "interfaces_verified",
+                        "methods_verified",
+                        "per_interface_counts",
+                        "input_digests",
+                        "installed_manifest_sha256",
+                        "offline_check",
+                        "examples_passed",
+                        "first_divergence",
+                    )
+                    if payload and k in payload
+                },
+                "first_divergence": divergence,
+                "leaked_canary": leaked,
+                "elapsed_ms": elapsed_ms,
+                "replay_cmd": "python3 -IB scripts/check_rel08.py " + " ".join(cli_args)
+                              + (" --bin PATH_TO_NERVEC" if binary_args else ""),
+            })
+        attempt_digests.append(hashlib.sha256(":".join(step_digests).encode()).hexdigest())
+
+    det_ok = len(attempt_digests) == 2 and attempt_digests[0] == attempt_digests[1]
+    failed = sum(1 for e in events if e["first_divergence"] is not None)
+    seen = Counter((e["attempt"], e["case"]) for e in events)
+    gaps = sorted((expected - seen).elements())
+    unexpected = sorted((seen - expected).elements())
+    passed = failed == 0 and det_ok and not gaps and not unexpected and len(events) == expected_total
+    summary = {
+        "run": run_id,
+        "suite": "fos-i8poc-installed",
+        "target": f"{platform.machine()}-{sys.platform}",
+        "tree": tree,
+        "binary_sha256": binary_hash,
+        "fixture_sha256": fixture,
+        "evidence_class": "Hosted",
+        "qualifies_g3_release": False,
+        "attempts": 2,
+        "cases_expected": len(expected),
+        "cases_unrun": len(gaps),
+        "missing": gaps,
+        "unexpected_or_duplicate": unexpected,
+        "cases_total": len(events),
+        "cases_passed": len(events) - failed,
+        "cases_failed": failed,
+        "deterministic_attempts_match": det_ok,
+        "status": "passed" if passed else "failed",
+        "events": events,
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0 if passed else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="REL.08 G3 unit and E2E harness")
     parser.add_argument("--unit", action="store_true")
     parser.add_argument("--e2e", action="store_true")
+    parser.add_argument(
+        "--suite",
+        choices=("rke9l", "installed", "all"),
+        default="rke9l",
+        help="E2E suite: rke9l (24-case agt01 contract), installed (30-case fos-i8poc matrix), or all",
+    )
     parser.add_argument("--bin", type=Path)
     parser.add_argument("--tree", default=os.environ.get("FOS_REL08_TREE"))
     args = parser.parse_args()
@@ -269,7 +490,13 @@ def main() -> int:
         if not res.wasSuccessful():
             return 1
     if args.e2e:
-        return run_e2e(args.bin.resolve(), args.tree)
+        if args.suite == "rke9l":
+            return run_e2e(args.bin.resolve(), args.tree)
+        if args.suite == "installed":
+            return run_installed_e2e(args.bin.resolve(), args.tree)
+        rc1 = run_e2e(args.bin.resolve(), args.tree)
+        rc2 = run_installed_e2e(args.bin.resolve(), args.tree)
+        return 0 if (rc1 == 0 and rc2 == 0) else 1
     return 0
 
 
