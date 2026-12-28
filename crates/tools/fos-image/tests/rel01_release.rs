@@ -1439,4 +1439,79 @@ fn release_mode_ties_build_log_source_dir_and_lock_to_source_tree() {
         "got: {stderr}"
     );
     assert!(!fx_difflock.out_path.exists());
+    assert_release_esp_loader_and_build_log_reject_hidden_fat_dir_and_conflicting_compiling_dirs();
+}
+
+fn assert_release_esp_loader_and_build_log_reject_hidden_fat_dir_and_conflicting_compiling_dirs() {
+    use fos_image::gpt::{QEMU_ESP_BYTES, SECTOR_SIZE, format_release_esp};
+
+    let efi = build_test_pe32_plus_efi(Arch::X86_64, b"ESP-STRICT-PARSE-TEST");
+    let name = Arch::X86_64.efi_boot_filename_83();
+    let first_lba = 34u32;
+    let mut esp = vec![0u8; QEMU_ESP_BYTES];
+    format_release_esp(&mut esp, first_lba, name, &efi).expect("format release esp");
+    assert_eq!(
+        read_release_esp_loader(&esp, first_lba, name),
+        Some(efi.as_slice())
+    );
+
+    // 1. Orphan allocated FAT cluster outside the walked EFI chain (even when both FAT copies match).
+    let mut orphan_fat = esp.clone();
+    let fat1_entry = SECTOR_SIZE + 200 * 2;
+    let fat2_entry = (1 + 64) * SECTOR_SIZE + 200 * 2;
+    orphan_fat[fat1_entry..fat1_entry + 2].copy_from_slice(&0xffffu16.to_le_bytes());
+    orphan_fat[fat2_entry..fat2_entry + 2].copy_from_slice(&0xffffu16.to_le_bytes());
+    assert_eq!(read_release_esp_loader(&orphan_fat, first_lba, name), None);
+
+    // 2. Non-zero smuggled byte inside bytes 1..32 of a 0x00-terminated root directory slot.
+    let mut dirty_tail = esp.clone();
+    let root_off = (1 + 2 * 64) * SECTOR_SIZE;
+    dirty_tail[root_off + 32 + 1] = 0x41;
+    assert_eq!(read_release_esp_loader(&dirty_tail, first_lba, name), None);
+
+    // 3. Corrupted `..` parent cluster pointer inside `\EFI\BOOT` (cluster 3).
+    let data_off = 161 * SECTOR_SIZE;
+    let boot_dir_off = data_off + SECTOR_SIZE;
+    let mut bad_dotdot = esp.clone();
+    bad_dotdot[boot_dir_off + 32 + 26..boot_dir_off + 32 + 28]
+        .copy_from_slice(&99u16.to_le_bytes());
+    assert_eq!(read_release_esp_loader(&bad_dotdot, first_lba, name), None);
+
+    // 4. Non-zero file size on `.` entry inside `\EFI` (cluster 2).
+    let mut bad_dot_size = esp.clone();
+    bad_dot_size[data_off + 28..data_off + 32].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        read_release_esp_loader(&bad_dot_size, first_lba, name),
+        None
+    );
+
+    // 5. Duplicate `.` entry inside `\EFI`.
+    let mut dup_dot = esp.clone();
+    let dot_entry = dup_dot[data_off..data_off + 32].to_vec();
+    dup_dot[data_off + 96..data_off + 128].copy_from_slice(&dot_entry);
+    assert_eq!(read_release_esp_loader(&dup_dot, first_lba, name), None);
+
+    // 6. Build log parser: repeated identical `Compiling fos-boot` lines pass, while conflicting
+    //    `Compiling fos-boot` directories in the same log must fail closed.
+    let target = Arch::X86_64.uefi_target();
+    let repeated_ok = format!(
+        "   Compiling fos-boot v0.1.0 (/work/crates/frame/fos-boot)\n\
+         Compiling fos-boot v0.1.0 (/work/crates/frame/./fos-boot/)\n\
+              Running `rustc --crate-name fos_boot --crate-type bin crates/frame/fos-boot/src/main.rs --target {target} -C opt-level=3`\n"
+    );
+    let parsed_ok =
+        parse_cargo_build_log(repeated_ok.as_bytes(), Arch::X86_64).expect("repeated same dir");
+    assert_eq!(parsed_ok.source_dir, "/work/crates/frame/fos-boot");
+
+    let conflicting = format!(
+        "   Compiling fos-boot v0.1.0 (/other/crates/frame/fos-boot)\n\
+         Compiling fos-boot v0.1.0 (/work/crates/frame/fos-boot)\n\
+              Running `rustc --crate-name fos_boot --crate-type bin crates/frame/fos-boot/src/main.rs --target {target} -C opt-level=3`\n"
+    );
+    let err = parse_cargo_build_log(conflicting.as_bytes(), Arch::X86_64)
+        .expect_err("conflicting Compiling fos-boot dirs must fail");
+    assert!(
+        matches!(err, ReleaseError::InvalidBuildLog(_)),
+        "expected InvalidBuildLog, got {err:?}"
+    );
 }

@@ -510,7 +510,19 @@ pub fn parse_cargo_build_log(
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if let Some(dir) = parse_compiling_fos_boot_dir(line) {
-            compiling_fos_boot_dir = Some(dir);
+            let norm = normalize_abs_posix(&dir).ok_or_else(|| {
+                ReleaseError::InvalidBuildLog(format!(
+                    "invalid `Compiling fos-boot` directory `{dir}` in --build-log"
+                ))
+            })?;
+            if let Some(prev) = compiling_fos_boot_dir.as_deref()
+                && prev != norm
+            {
+                return Err(ReleaseError::InvalidBuildLog(format!(
+                    "conflicting `Compiling fos-boot` directories in --build-log: {prev} vs {norm}"
+                )));
+            }
+            compiling_fos_boot_dir = Some(norm);
             continue;
         }
         let Some(rest) = line.strip_prefix("Running `") else {

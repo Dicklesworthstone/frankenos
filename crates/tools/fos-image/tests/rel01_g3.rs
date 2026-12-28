@@ -538,6 +538,100 @@ fn disposable_guardrails_atomic_writes_and_slot_b_protection() {
         committed_b_bytes
     );
 
+    // 7. AfterSlotBWrite MUST also refuse tearing SLOT-B when COLD-JOURNAL has an armed active
+    //    Trial on SLOT-B (committed_slot=SlotA, state=Trial, candidate_slot=SlotB) or structurally
+    //    corrupt COLD-JOURNAL segments (zero generation, wrong segment parity, non-zero reserved).
+    let trial_img = root.join("cli-trial.img");
+    let trial_build = Command::new(&bin)
+        .args([
+            "build",
+            "--arch",
+            "x86_64",
+            "--out",
+            &trial_img.display().to_string(),
+        ])
+        .output()
+        .expect("run build for trial check");
+    assert!(
+        trial_build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&trial_build.stderr)
+    );
+    let fresh_idle_bytes = fs::read(&trial_img).expect("read fresh idle image");
+    let stage_trial_out = Command::new(&bin)
+        .args([
+            "stage-trial",
+            "--image",
+            &trial_img.display().to_string(),
+            "--arch",
+            "x86_64",
+        ])
+        .output()
+        .expect("run stage-trial");
+    assert!(
+        stage_trial_out.status.success(),
+        "stage-trial failed: {}",
+        String::from_utf8_lossy(&stage_trial_out.stderr)
+    );
+    let armed_trial_bytes = fs::read(&trial_img).expect("read armed trial image");
+    let trial_cut = install_to_disposable_image(
+        &trial_img,
+        &target_prov,
+        &built,
+        &prov,
+        InstallCutStage::AfterSlotBWrite,
+    );
+    assert!(
+        matches!(trial_cut, Err(InstallerError::VerificationFailed(_))),
+        "AfterSlotBWrite must refuse tearing armed trial SLOT-B: {trial_cut:?}"
+    );
+    assert_eq!(
+        fs::read(&trial_img).expect("armed trial bytes preserved"),
+        armed_trial_bytes
+    );
+
+    let fresh_gpt = fos_image::gpt::validate_gpt_image(&fresh_idle_bytes).expect("fresh gpt");
+    let cold_off = fresh_gpt
+        .partition("COLD-JOURNAL")
+        .expect("COLD-JOURNAL")
+        .byte_offset();
+    type JournalMut = (&'static str, fn(&mut [u8], usize));
+    let mutations: [JournalMut; 3] = [
+        ("zero-gen", |img, off| {
+            img[off + JOURNAL_SEG1_OFFSET + 8..off + JOURNAL_SEG1_OFFSET + 16].fill(0);
+        }),
+        ("wrong-parity", |img, off| {
+            let seg1 = img
+                [off + JOURNAL_SEG1_OFFSET..off + JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES]
+                .to_vec();
+            img[off..off + JOURNAL_SEGMENT_BYTES].copy_from_slice(&seg1);
+        }),
+        ("nonzero-reserved", |img, off| {
+            img[off + JOURNAL_SEG1_OFFSET + 200] = 0x55;
+        }),
+    ];
+    for (label, mutate) in mutations {
+        let mut corrupt = fresh_idle_bytes.clone();
+        mutate(&mut corrupt, cold_off);
+        let corrupt_path = root.join(format!("corrupt-cold-{label}.img"));
+        fs::write(&corrupt_path, &corrupt).expect("write corrupt cold image");
+        let res = install_to_disposable_image(
+            &corrupt_path,
+            &target_prov,
+            &built,
+            &prov,
+            InstallCutStage::AfterSlotBWrite,
+        );
+        assert!(
+            matches!(res, Err(InstallerError::VerificationFailed(_))),
+            "AfterSlotBWrite accepted corrupt COLD-JOURNAL ({label}): {res:?}"
+        );
+        assert_eq!(
+            fs::read(&corrupt_path).expect("corrupt image preserved"),
+            corrupt
+        );
+    }
+
     // No leftover `.fos-staging.` files in root.
     let leftovers: Vec<_> = fs::read_dir(&root)
         .expect("read_dir root")

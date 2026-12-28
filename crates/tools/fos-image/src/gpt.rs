@@ -581,13 +581,21 @@ pub fn read_release_esp_loader<'a>(
     if fat[..4] != [0xf8, 0xff, 0xff, 0xff] || fat != &esp[FAT_END..ROOT] {
         return None;
     }
-    let check_dir = |directory: &[u8], allowed: &[&[u8; 11]]| -> Option<()> {
+    let check_dir = |directory: &[u8],
+                     allowed: &[&[u8; 11]],
+                     expected_dots: Option<(u16, u16)>|
+     -> Option<()> {
         let (records, []) = directory.as_chunks::<32>() else {
             return None;
         };
         let mut ended = false;
+        let mut saw_dot = false;
+        let mut saw_dotdot = false;
         for entry in records {
             if entry[0] == 0 {
+                if *entry != [0u8; 32] {
+                    return None;
+                }
                 ended = true;
                 continue;
             }
@@ -598,11 +606,37 @@ pub fn read_release_esp_loader<'a>(
             {
                 return None;
             }
+            if let Some((self_cluster, parent_cluster)) = expected_dots {
+                if &entry[..11] == b".          " {
+                    if saw_dot
+                        || entry[11] != 0x10
+                        || entry[20..22] != [0; 2]
+                        || u16::from_le_bytes(entry[26..28].try_into().ok()?) != self_cluster
+                        || entry[28..32] != [0; 4]
+                    {
+                        return None;
+                    }
+                    saw_dot = true;
+                } else if &entry[..11] == b"..         " {
+                    if saw_dotdot
+                        || entry[11] != 0x10
+                        || entry[20..22] != [0; 2]
+                        || u16::from_le_bytes(entry[26..28].try_into().ok()?) != parent_cluster
+                        || entry[28..32] != [0; 4]
+                    {
+                        return None;
+                    }
+                    saw_dotdot = true;
+                }
+            }
+        }
+        if expected_dots.is_some() && (!saw_dot || !saw_dotdot) {
+            return None;
         }
         Some(())
     };
     let mut used = [false; ESP_DATA_SECTORS];
-    let mut lookup = |directory: &[u8], path: &[u8; 11], is_dir: bool| {
+    let mut lookup = |directory: &[u8], path: &[u8; 11], is_dir: bool| -> Option<(&'a [u8], u16)> {
         let (records, []) = directory.as_chunks::<32>() else {
             return None;
         };
@@ -617,7 +651,8 @@ pub fn read_release_esp_loader<'a>(
         {
             return None;
         }
-        let first = u16::from_le_bytes(entry[26..28].try_into().ok()?) as usize;
+        let first_u16 = u16::from_le_bytes(entry[26..28].try_into().ok()?);
+        let first = first_u16 as usize;
         let size = u32::from_le_bytes(entry[28..32].try_into().ok()?) as usize;
         if is_dir != (size == 0) {
             return None;
@@ -645,13 +680,32 @@ pub fn read_release_esp_loader<'a>(
             return None;
         }
         esp.get(offset..offset + bytes)
+            .map(|slice| (slice, first_u16))
     };
-    check_dir(&esp[ROOT..DATA], &[b"EFI        "])?;
-    let efi = lookup(&esp[ROOT..DATA], b"EFI        ", true)?;
-    check_dir(efi, &[b".          ", b"..         ", b"BOOT       "])?;
-    let boot = lookup(efi, b"BOOT       ", true)?;
-    check_dir(boot, &[b".          ", b"..         ", name])?;
-    lookup(boot, name, false)
+    check_dir(&esp[ROOT..DATA], &[b"EFI        "], None)?;
+    let (efi, efi_cluster) = lookup(&esp[ROOT..DATA], b"EFI        ", true)?;
+    check_dir(
+        efi,
+        &[b".          ", b"..         ", b"BOOT       "],
+        Some((efi_cluster, 0)),
+    )?;
+    let (boot, boot_cluster) = lookup(efi, b"BOOT       ", true)?;
+    check_dir(
+        boot,
+        &[b".          ", b"..         ", name],
+        Some((boot_cluster, efi_cluster)),
+    )?;
+    let (loader, _) = lookup(boot, name, false)?;
+    let (fat_entries, []) = fat.as_chunks::<2>() else {
+        return None;
+    };
+    for (idx, entry) in fat_entries.iter().enumerate().skip(2) {
+        let is_used = used.get(idx - 2).copied().unwrap_or(false);
+        if !is_used && *entry != [0, 0] {
+            return None;
+        }
+    }
+    Some(loader)
 }
 
 /// Write a minimal deterministic FAT16/FAT32 boot sector (with `0x55AA` signature

@@ -23,7 +23,8 @@ use crate::candidate::{
 use crate::ed25519_sign::public_key_from_seed;
 use crate::gpt::validate_gpt_image;
 use crate::journal::{
-    JOURNAL_MAGIC, JOURNAL_SEG0_OFFSET, JOURNAL_SEG1_OFFSET, JOURNAL_SEGMENT_BYTES, SlotId,
+    JOURNAL_MAGIC, JOURNAL_SEG0_OFFSET, JOURNAL_SEG1_OFFSET, JOURNAL_SEGMENT_BYTES, JournalState,
+    SlotId,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -507,11 +508,11 @@ fn write_new_disposable_validated(target: &Path, bytes: &[u8]) -> Result<(), Ins
     sync_parent_dir(target)
 }
 
-fn committed_slot_from_cold_journal(
+fn cold_journal_slot_status(
     image: &[u8],
     cold_offset: usize,
     cold_len: usize,
-) -> Result<SlotId, InstallerError> {
+) -> Result<(SlotId, JournalState, SlotId), InstallerError> {
     let min_len = JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES;
     if cold_len < min_len || cold_offset.saturating_add(cold_len) > image.len() {
         return Err(InstallerError::VerificationFailed(
@@ -519,30 +520,60 @@ fn committed_slot_from_cold_journal(
         ));
     }
     let part = &image[cold_offset..cold_offset + cold_len];
-    let mut best: Option<(u64, SlotId)> = None;
-    for off in [JOURNAL_SEG0_OFFSET, JOURNAL_SEG1_OFFSET] {
+    let mut best: Option<(u64, SlotId, JournalState, SlotId)> = None;
+    for (seg_idx, off) in [(0usize, JOURNAL_SEG0_OFFSET), (1usize, JOURNAL_SEG1_OFFSET)] {
         let seg = &part[off..off + JOURNAL_SEGMENT_BYTES];
         if seg[0..8] != JOURNAL_MAGIC {
             continue;
         }
         let generation = u64::from_le_bytes(seg[8..16].try_into().unwrap_or([0; 8]));
-        let slot = SlotId::from_u8(seg[24])
+        if generation == 0 {
+            return Err(InstallerError::VerificationFailed(
+                "COLD-JOURNAL segment has zero generation".into(),
+            ));
+        }
+        if (generation % 2) as usize != seg_idx {
+            return Err(InstallerError::VerificationFailed(format!(
+                "COLD-JOURNAL segment {seg_idx} generation {generation} parity mismatch"
+            )));
+        }
+        let committed_slot = SlotId::from_u8(seg[24])
             .map_err(|e| InstallerError::VerificationFailed(e.to_string()))?;
-        match best {
-            Some((best_gen, best_slot)) if generation == best_gen && slot != best_slot => {
-                return Err(InstallerError::VerificationFailed(
-                    "conflicting COLD-JOURNAL segments at highest generation".into(),
-                ));
+        let state = match seg[25] {
+            0 => JournalState::Idle,
+            1 => JournalState::Staged,
+            2 => JournalState::Trial,
+            other => {
+                return Err(InstallerError::VerificationFailed(format!(
+                    "COLD-JOURNAL segment has invalid state {other}"
+                )));
             }
-            Some((best_gen, _)) if generation < best_gen => {}
-            _ => best = Some((generation, slot)),
+        };
+        let candidate_slot = SlotId::from_u8(seg[26])
+            .map_err(|e| InstallerError::VerificationFailed(e.to_string()))?;
+        let _previous_slot = SlotId::from_u8(seg[27])
+            .map_err(|e| InstallerError::VerificationFailed(e.to_string()))?;
+        if seg[31] > 1 {
+            return Err(InstallerError::VerificationFailed(format!(
+                "COLD-JOURNAL segment has invalid outstanding_boot flag {}",
+                seg[31]
+            )));
+        }
+        if seg[184..480].iter().any(|&b| b != 0) {
+            return Err(InstallerError::VerificationFailed(
+                "COLD-JOURNAL segment has non-zero reserved bytes".into(),
+            ));
+        }
+        if best.is_none_or(|(best_gen, _, _, _)| generation > best_gen) {
+            best = Some((generation, committed_slot, state, candidate_slot));
         }
     }
-    best.map(|(_, slot)| slot).ok_or_else(|| {
-        InstallerError::VerificationFailed(
-            "existing image has no readable COLD-JOURNAL segment".into(),
-        )
-    })
+    best.map(|(_, committed, state, candidate)| (committed, state, candidate))
+        .ok_or_else(|| {
+            InstallerError::VerificationFailed(
+                "existing image has no readable COLD-JOURNAL segment".into(),
+            )
+        })
 }
 
 /// Hard safety guardrail (`AGENTS.md`, `fos-dv1w`): strictly refuse ANY real
@@ -747,11 +778,14 @@ pub fn install_to_disposable_image(
                 let cold = dst_gpt.partition("COLD-JOURNAL").ok_or_else(|| {
                     InstallerError::VerificationFailed("existing image missing COLD-JOURNAL".into())
                 })?;
-                if committed_slot_from_cold_journal(&existing, cold.byte_offset(), cold.byte_len())?
-                    != SlotId::SlotA
+                let (committed_slot, state, candidate_slot) =
+                    cold_journal_slot_status(&existing, cold.byte_offset(), cold.byte_len())?;
+                if committed_slot != SlotId::SlotA
+                    || (state == JournalState::Trial && candidate_slot == SlotId::SlotB)
                 {
                     return Err(InstallerError::VerificationFailed(
-                        "refusing to tear SLOT-B while SLOT-B is the committed active slot".into(),
+                        "refusing to tear SLOT-B while SLOT-B is committed or an active trial slot"
+                            .into(),
                     ));
                 }
                 let src_gpt = validate_gpt_image(&built.image_bytes)

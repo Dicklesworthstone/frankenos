@@ -1184,4 +1184,79 @@ fn step_floor_pending_recovers_from_crash_after_cold_publish_and_refuses_prematu
             ..
         })
     ));
+    assert_authenticated_recover_dual_corrupt_journal_refuses_ambiguous_dual_committed_slots();
+}
+
+fn assert_authenticated_recover_dual_corrupt_journal_refuses_ambiguous_dual_committed_slots() {
+    let root_seed = [0x51u8; 32];
+    let admin_seed = [0x52u8; 32];
+    let pay_a = b"DUAL-COMMIT-A".to_vec();
+    let man_a = SignedSlotManifest::create_signed(
+        "1.0.0",
+        "dc-a",
+        &pay_a,
+        1,
+        false,
+        FormatTable::v1(),
+        &root_seed,
+    );
+    let mut eng = UpdateEngine::bootstrap(
+        "host-dual-commit",
+        public_key_from_seed(&root_seed),
+        public_key_from_seed(&admin_seed),
+        [0x53; 32],
+        [0x54; 32],
+        man_a,
+        pay_a,
+    )
+    .expect("bootstrap");
+
+    let pay_b = b"DUAL-COMMIT-B".to_vec();
+    let man_b = SignedSlotManifest::create_signed(
+        "2.0.0",
+        "dc-b",
+        &pay_b,
+        2,
+        false,
+        FormatTable::v1(),
+        &root_seed,
+    );
+    let idx_b = SignedChannelIndex::create_signed("stable", &man_b, 100, 2000, &root_seed);
+    eng.stage_inactive_slot(&idx_b, man_b.clone(), &pay_b, 200, 1, None)
+        .expect("stage B");
+    eng.arm_trial(3, 1, BTreeMap::new(), None, 200)
+        .expect("arm B");
+    let BootResult::LaunchedTrial { boot_id, .. } = eng.loader_select_and_boot(300, false).unwrap()
+    else {
+        panic!("expected trial boot");
+    };
+    let decl = WarmHealthDeclaration::create(
+        &eng.warm_key,
+        3,
+        boot_id,
+        SlotId::SlotB,
+        man_b.payload_digest,
+        250,
+    );
+    eng.submit_health_declaration(decl, None).expect("commit B");
+
+    // Positive control: sole committed SlotB with Fallback SlotA recovers cleanly.
+    let mut clean = eng.clone();
+    clean.cold_partition.fill(0xaa);
+    assert_eq!(
+        clean.authenticated_recover_dual_corrupt_journal(),
+        Ok(SlotId::SlotB)
+    );
+
+    // Planted negative: two valid slots both claiming SlotStatus::Committed MUST fail closed
+    // instead of arbitrarily picking one and leaving two committed slots in memory.
+    let mut ambiguous = eng;
+    ambiguous.slot_a.as_mut().expect("slot_a").status = SlotStatus::Committed;
+    let sel_before = ambiguous.cold_selector();
+    ambiguous.cold_partition.fill(0xbb);
+    assert_eq!(
+        ambiguous.authenticated_recover_dual_corrupt_journal(),
+        Err(UpdateError::SlotSelectionMismatch)
+    );
+    assert_eq!(ambiguous.cold_selector(), sel_before);
 }

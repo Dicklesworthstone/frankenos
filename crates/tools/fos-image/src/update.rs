@@ -1897,7 +1897,7 @@ impl UpdateEngine {
             .floor_pending
             .as_ref()
             .map_or(min_floor, |f| min_floor.max(f.authorization.target_floor));
-        let mut eligible: Vec<(SlotId, [u8; 32], u64)> = Vec::new();
+        let mut eligible: Vec<(SlotId, [u8; 32])> = Vec::new();
         for id in [SlotId::SlotA, SlotId::SlotB] {
             let Some(rec) = self.slot(id) else { continue };
             if rec.slot != id || rec.status != SlotStatus::Committed {
@@ -1924,16 +1924,15 @@ impl UpdateEngine {
             {
                 continue;
             }
-            eligible.push((
-                rec.slot,
-                rec.manifest.payload_digest,
-                rec.manifest.rollback_counter,
-            ));
+            eligible.push((rec.slot, rec.manifest.payload_digest));
         }
 
-        let (chosen_slot, chosen_digest, _) = eligible
+        if eligible.len() > 1 {
+            return Err(UpdateError::SlotSelectionMismatch);
+        }
+        let (chosen_slot, chosen_digest) = eligible
             .into_iter()
-            .max_by_key(|(_, _, rb)| *rb)
+            .next()
             .ok_or(UpdateError::NoRecoverableCommittedSlot)?;
 
         let rebuilt_floor = self
