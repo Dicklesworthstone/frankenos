@@ -254,12 +254,24 @@ LAYOUT_SPECS = {
 DIVERGENT_LAYOUTS = ("stat", "epoll_event")
 
 
+def _load_json(path):
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=gen.unique_object)
+
+
+def _exact_row_equal(row, expected):
+    return (
+        isinstance(row, dict)
+        and row.keys() == expected.keys()
+        and all(type(row[key]) is type(expected[key]) and row[key] == expected[key] for key in expected)
+    )
+
+
 def check_registry(rows):
     if (set(rows) != {"schema", "reference", "paths", "policy", "flags", "syscalls", "layouts"}
             or type(rows["schema"]) is not int or rows["schema"] != 1 or rows["reference"] != "graft-v1"):
         raise ValueError("unsupported ABI registry")
-    census = json.loads(CENSUS.read_text())
-    observed = json.loads(CONSTANTS.read_text())
+    census = _load_json(CENSUS)
+    observed = _load_json(CONSTANTS)
     census_union = set(census["x86_64"]["syscalls"]) | set(census["aarch64"]["syscalls"])
     if len(rows["syscalls"]) != len(census_union) or {r["name"] for r in rows["syscalls"]} != census_union:
         raise ValueError("wrong syscall inventory")
@@ -279,7 +291,8 @@ def check_registry(rows):
             raise ValueError(f"wrong syscall classification {name}")
         status = row.get("status")
         if status == "refused":
-            if (row.get("tier") != 4 or row.get("target_tier") != 4
+            if (type(row.get("tier")) is not int or row["tier"] != 4
+                    or type(row.get("target_tier")) is not int or row["target_tier"] != 4
                     or group != "refused_by_design"
                     or row.get("refusal_errno") not in gen.VALID_REFUSAL_ERRNOS):
                 raise ValueError(f"wrong refused syscall {name}")
@@ -295,7 +308,8 @@ def check_registry(rows):
         for isa in ARCHES:
             isa_calls = census[isa]["syscalls"]
             if name in isa_calls:
-                if row.get(f"{isa}_nr") != isa_calls[name]:
+                nr = row.get(f"{isa}_nr")
+                if type(nr) is not int or nr != isa_calls[name]:
                     raise ValueError(f"wrong census syscall {isa}.{name}")
             else:
                 if f"{isa}_nr" in row or row.get(f"{isa}_source") != ABSENT_SYSCALL_SOURCE:
@@ -318,14 +332,14 @@ def check_registry(rows):
         expected = {"group": "open", "name": name}
         for isa in ARCHES:
             expected.update({f"{isa}_value": value, f"{isa}_source": SOURCE})
-        if not any(row == expected and all(type(row[f"{isa}_value"]) is int for isa in ARCHES)
-                   for row in flags):
+        if not any(_exact_row_equal(row, expected) for row in flags):
             raise ValueError(f"wrong access mode {name}")
-    check_layout_rows(rows["layouts"], json.loads(LAYOUTS.read_text()))
+    check_layout_rows(rows["layouts"], _load_json(LAYOUTS))
     if set(rows["paths"]) != set(PATHS):
         raise ValueError("missing or unreviewed path")
-    if rows["policy"] != dict(unknown_after_filter="absent:ENOSYS", missing_path="absent:ENOENT",
-                              hidden_device="/dev/kvm", hidden_tier=4, hidden_result="refused:ENOENT"):
+    if not _exact_row_equal(rows["policy"], dict(unknown_after_filter="absent:ENOSYS", missing_path="absent:ENOENT",
+                                                 hidden_device="/dev/kvm", hidden_tier=4,
+                                                 hidden_result="refused:ENOENT")):
         raise ValueError("unknown or refused operation changed")
     required = set()
     for tier, name in enumerate(PATHS):
@@ -374,7 +388,9 @@ def check_constant_rows(rows, observed, section, groups):
         for isa in ARCHES:
             isa_group = observed[isa][group]
             if name in isa_group:
-                if group == "dirent" and (type(isa_group[name]) is not int or not 0 < isa_group[name] < 256):
+                if type(isa_group[name]) is not int:
+                    raise ValueError(f"wrong constant {group}.{name}")
+                if group == "dirent" and not 0 < isa_group[name] < 256:
                     raise ValueError(f"wrong constant {group}.{name}")
                 expected.update({f"{isa}_{key}": isa_group[name],
                                  f"{isa}_source": f"probe:constants-v1-{isa}"})
@@ -384,7 +400,7 @@ def check_constant_rows(rows, observed, section, groups):
                 expected[f"{isa}_source"] = ABSENT_FLAG_SOURCES[isa, group]
             else:
                 raise ValueError(f"wrong constant {group}.{name}")
-        if sum(row == expected for row in named.get(name, ())) != 1:
+        if sum(_exact_row_equal(row, expected) for row in named.get(name, ())) != 1:
             raise ValueError(f"wrong constant {group}.{name}")
 
 
@@ -413,7 +429,7 @@ def check_consumer(module, rows):
         raise ValueError("common flags differ from the registry")
     # Check the width and offset named by every shared field against the
     # observation itself, independently of the generator's offset differences.
-    observed = json.loads(LAYOUTS.read_text())
+    observed = _load_json(LAYOUTS)
     for name, fields in layout_probe.SHARED_FIELDS.items():
         measured = [observed[isa]["layouts"][name] for isa in ARCHES]
         sub = common.partition(f"        pub mod {name} {{\n")[2].partition("\n        }")[0]
@@ -604,13 +620,17 @@ def check_layout_rows(rows, observed):
             expected = {"name": lname, "field": name}
             for isa in ARCHES:
                 record = observed[isa]["layouts"][lname]
-                expected.update({f"{isa}_offset": record["fields"][name]["offset"], f"{isa}_stride": record["stride"],
-                                 f"{isa}_align": record["align"], f"{isa}_source": f"probe:sentinel-v1-{isa}"})
+                offset = record["fields"][name]["offset"]
+                stride = record["stride"]
+                align = record["align"]
+                if type(offset) is not int or type(stride) is not int or type(align) is not int:
+                    raise ValueError(f"wrong layout {lname}.{name}")
+                expected.update({f"{isa}_offset": offset, f"{isa}_stride": stride,
+                                 f"{isa}_align": align, f"{isa}_source": f"probe:sentinel-v1-{isa}"})
                 if lname == "kernel_termios":
-                    offset = record["fields"][name]["offset"]
                     end = offset + record["fields"][name]["span"]
                     expected[f"{isa}_console"] = bytes.fromhex(observed[isa]["console"])[offset:end].hex()
-            if sum(row == expected for row in rows) != 1:
+            if sum(_exact_row_equal(row, expected) for row in rows) != 1:
                 raise ValueError(f"wrong layout {lname}.{name}")
 
 
@@ -665,7 +685,7 @@ def check_dispatch(module, isa, reference):
         r'group: "(\w+)", target_tier: (?:Some\(\d+\)|None), '
         r'refusal_errno: (?:Some\("(?:EPERM|ENOSYS)"\)|None), args: &\[[^\]]*\] \},$', module, re.M)
     arms = re.findall(r"^        SYS_(\w+) => SYSCALLS.get\((\d+)\),$", module, re.M)
-    census = json.loads(CENSUS.read_text())
+    census = _load_json(CENSUS)
     expected_total = len(set(census["x86_64"]["syscalls"]) | set(census["aarch64"]["syscalls"]))
     if (not len(constants) == len(arms) == len(reference)
             or len(all_entries) != expected_total
@@ -697,8 +717,8 @@ def check_dispatch(module, isa, reference):
 
 def dispatch_reference(isa, numbers):
     """The 22 traced numbers, constants-probe numbers, and remaining census numbers for this ISA."""
-    extra = json.loads(CONSTANTS.read_text())[isa]["syscalls"]
-    census_calls = json.loads(CENSUS.read_text())[isa]["syscalls"]
+    extra = _load_json(CONSTANTS)[isa]["syscalls"]
+    census_calls = _load_json(CENSUS)[isa]["syscalls"]
     out = {n: (v, f"probe:census-v1-{isa}") for n, v in census_calls.items()}
     out.update({n: (v, f"probe:constants-v1-{isa}") for n, v in extra.items()})
     out.update({n: (v, f"probe:graft-v1-{isa}") for n, v in numbers.items()})
@@ -711,7 +731,7 @@ def probe_census():
     try:
         observation = census_probe.observe()
         isa = observation["isa"]
-        retained = json.loads(CENSUS.read_text())[isa]
+        retained = _load_json(CENSUS)[isa]
         expected_count = len(retained["syscalls"])
         rows, digest = gen.load_toml_strict(REGISTRY)
         check_registry(rows)
@@ -835,7 +855,7 @@ def probe_layouts():
         verified = generated_layouts(module, isa, observation["layouts"])
         check_console(module, isa, observation)
         check_console_faults(observation)
-        retained = json.loads(LAYOUTS.read_text())[isa]
+        retained = _load_json(LAYOUTS)[isa]
         first = None
         for key in ("source", "isa", "embedding", "observer_sha256", "probe_c_sha256",
                     "alignments", "sentinels", "variants", "layouts", "console"):
@@ -900,7 +920,7 @@ def probe_constants():
         extracted = {target: gen.validate_and_extract(rows, target) for target in ARCHES}
         module = gen.render_consumer_module(extracted, digest)
         check_consumer(module, rows)
-        retained = json.loads(CONSTANTS.read_text())[isa]
+        retained = _load_json(CONSTANTS)[isa]
         first = next((key for key in sorted(retained) if retained[key] != observation[key]), None)
         if module != CONSUMER.read_text():
             first = first or "consumer_module"
@@ -1193,7 +1213,7 @@ class GraftSpec(unittest.TestCase):
         cases += (json.dumps(changed),)
         cases += (corrupt(lambda d: d["aarch64"]["cross_checks"]["glibc"]["shared_calls"].pop("ppoll")),
                   corrupt(lambda d: d["aarch64"]["cross_checks"]["musl"]["shared_calls"].update(pselect6=0)),)
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as tmp:
             path = Path(tmp) / "layouts.json"
             saved = gen.LAYOUT_OBSERVATIONS
             gen.LAYOUT_OBSERVATIONS = path
@@ -1477,7 +1497,7 @@ class GraftSpec(unittest.TestCase):
             # Reverse direction: hold registry fixed, move observation's TRUNCATE to another valid single bit (1 << 20).
             rev_obs = copy.deepcopy(observed)
             rev_obs[isa]["landlock_access_fs"]["LANDLOCK_ACCESS_FS_TRUNCATE"] = 1 << 20
-            with tempfile.TemporaryDirectory() as tmp:
+            with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as tmp:
                 obs_path = Path(tmp) / "constants_rev.json"
                 obs_path.write_text(json.dumps(rev_obs))
                 saved_obs = gen.CONSTANT_OBSERVATIONS
@@ -1538,7 +1558,7 @@ class GraftSpec(unittest.TestCase):
             corrupt(lambda d: d.pop("x86_64")),
             json.dumps(original)[:-1] + ', "aarch64": {}}',
         )
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as tmp:
             path = Path(tmp) / "constants.json"
             saved = gen.CONSTANT_OBSERVATIONS
             gen.CONSTANT_OBSERVATIONS = path
@@ -1776,7 +1796,7 @@ class GraftSpec(unittest.TestCase):
             corrupt(lambda d: d["aarch64"].update(syscalls={"read": 63, "write": 64})),
             corrupt(lambda d: d.pop("x86_64")),
         )
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as tmp:
             path = Path(tmp) / "census.json"
             saved = gen.CENSUS_OBSERVATIONS
             gen.CENSUS_OBSERVATIONS = path
@@ -2007,6 +2027,52 @@ class GraftSpec(unittest.TestCase):
                 check_registry(rows)
             with self.assertRaisesRegex(gen.ValidationError, "InvalidPolicy"):
                 gen.validate_and_extract(rows, "aarch64")
+
+    def test_strict_int_types_and_unique_json_keys(self):
+        """Reject Python bool/float values masquerading as integer ABI numbers and duplicate JSON keys."""
+        # Syscall numbers 0 (x86_64 read) and 1 (x86_64 write) compare equal to False/True in Python.
+        for name, bad_nr in (("read", False), ("read", 0.0), ("write", True), ("write", 1.0)):
+            rows = copy.deepcopy(self.rows)
+            next(r for r in rows["syscalls"] if r["name"] == name)["x86_64_nr"] = bad_nr
+            with self.assertRaisesRegex(ValueError, f"wrong census syscall x86_64.{name}"):
+                check_registry(rows)
+        # Refused syscall tier/target_tier and policy hidden_tier must reject floats.
+        rows = copy.deepcopy(self.rows)
+        next(r for r in rows["syscalls"] if r["status"] == "refused")["tier"] = 4.0
+        with self.assertRaisesRegex(ValueError, "wrong refused syscall"):
+            check_registry(rows)
+        rows = copy.deepcopy(self.rows)
+        rows["policy"]["hidden_tier"] = 4.0
+        with self.assertRaisesRegex(ValueError, "unknown or refused operation changed"):
+            check_registry(rows)
+        # Constant values 0 and 1 must reject False/True and floats in check_constant_rows & check_registry.
+        for group, name, bad_val in (("af", "AF_UNSPEC", False), ("errno", "EPERM", True), ("poll", "POLLIN", 1.0)):
+            rows = copy.deepcopy(self.rows)
+            next(r for r in rows["flags"] if r["group"] == group and r["name"] == name)["x86_64_value"] = bad_val
+            with self.assertRaisesRegex(ValueError, f"wrong constant {group}.{name}"):
+                check_registry(rows)
+        # Layout offset 0 and stride/align must reject False and floats in check_layout_rows & check_registry.
+        zero_layout = next(
+            r for r in self.rows["layouts"] if r["name"] == "epoll_event" and r["field"] == "events"
+        )
+        self.assertEqual(zero_layout["x86_64_offset"], 0)
+        for field_key, bad_val in (("x86_64_offset", False), ("x86_64_stride", float(zero_layout["x86_64_stride"]))):
+            rows = copy.deepcopy(self.rows)
+            next(
+                r for r in rows["layouts"] if r["name"] == "epoll_event" and r["field"] == "events"
+            )[field_key] = bad_val
+            with self.assertRaisesRegex(ValueError, "wrong layout epoll_event.events"):
+                check_registry(rows)
+        # _load_json accepts valid JSON and rejects duplicate keys.
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as tmp:
+            good = Path(tmp) / "good.json"
+            good.write_text('{"a": 1, "b": 2}', encoding="utf-8")
+            self.assertEqual(_load_json(good), {"a": 1, "b": 2})
+            dup = Path(tmp) / "dup.json"
+            dup.write_text('{"a": 1, "a": 2}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                _load_json(dup)
 
 
 if __name__ == "__main__":

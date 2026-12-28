@@ -171,41 +171,56 @@ def sha_tree(directory: Path) -> str:
     return hasher.hexdigest()
 
 
+def _coerce_text(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
 def compile_generated(out_dir: Path, arch: str) -> tuple[bool, str]:
     src = out_dir / f"{arch}.rs"
     if not src.is_file():
         return False, f"missing generated {arch}.rs"
     triple = RUST_TARGETS[arch]
     # Keep compiler temporaries in a private build directory, separate from
-    # the generator outputs used to identify the fixture.
-    build = Path(tempfile.mkdtemp(prefix="fos-abi-", dir=os.getenv("RCH_TARGET_BASE")))
-    out_rlib = build / f"libfos_abi_{arch}.rlib"
-    proc = subprocess.run(
-        [
-            "rustc",
-            "--edition",
-            "2024",
-            "--target",
-            triple,
-            "--crate-type",
-            "lib",
-            "--crate-name",
-            f"fos_abi_{arch}",
-            "-D",
-            "warnings",
-            str(src),
-            "-o",
-            str(out_rlib),
-        ],
-        cwd=ROOT,
-        env={**os.environ, "TMPDIR": str(build)},
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    if proc.returncode != 0:
-        return False, f"rustc({triple}) failed with exit {proc.returncode}"
-    return True, f"compiled {arch}.rs for {triple}"
+    # the generator outputs used to identify the fixture, and always clean up.
+    scratch_base = os.getenv("RCH_TARGET_BASE") or os.getenv("BIG_SCRATCH") or None
+    with tempfile.TemporaryDirectory(prefix="fos-abi-", dir=scratch_base) as build_dir:
+        build = Path(build_dir)
+        out_rlib = build / f"libfos_abi_{arch}.rlib"
+        try:
+            proc = subprocess.run(
+                [
+                    "rustc",
+                    "--edition",
+                    "2024",
+                    "--target",
+                    triple,
+                    "--crate-type",
+                    "lib",
+                    "--crate-name",
+                    f"fos_abi_{arch}",
+                    "-D",
+                    "warnings",
+                    str(src),
+                    "-o",
+                    str(out_rlib),
+                ],
+                cwd=ROOT,
+                env={**os.environ, "TMPDIR": str(build)},
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"rustc({triple}) timed out"
+        except OSError as exc:
+            return False, f"rustc({triple}) unavailable: {exc}"
+        if proc.returncode != 0:
+            return False, f"rustc({triple}) failed with exit {proc.returncode}"
+        return True, f"compiled {arch}.rs for {triple}"
 
 
 class Gov07UnitControls(unittest.TestCase):
@@ -318,6 +333,52 @@ class Gov07UnitControls(unittest.TestCase):
             with self.assertRaisesRegex(gen.ValidationError, "DuplicateSyscallNumber"):
                 gen.validate_and_extract(data, isa)
 
+    def test_compile_generated_cleans_tempdir_and_handles_timeouts(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="fos-gov07-unit-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+            out_dir = Path(td) / "gen"
+            scratch = Path(td) / "scratch"
+            out_dir.mkdir()
+            scratch.mkdir()
+            (out_dir / "x86_64.rs").write_text("#![no_std]\n", encoding="utf-8")
+
+            env_patch = {"RCH_TARGET_BASE": "", "BIG_SCRATCH": str(scratch)}
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                # Positive control: success cleans tempdir placed in BIG_SCRATCH.
+                seen_tmpdirs = []
+
+                def fake_ok(cmd, **kwargs):
+                    seen_tmpdirs.append(Path(kwargs["env"]["TMPDIR"]))
+                    self.assertTrue(seen_tmpdirs[-1].is_relative_to(scratch))
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                with mock.patch.object(subprocess, "run", side_effect=fake_ok):
+                    ok, note = compile_generated(out_dir, "x86_64")
+                self.assertTrue(ok)
+                self.assertIn("compiled x86_64.rs", note)
+                self.assertFalse(seen_tmpdirs[-1].exists())
+
+                # Negative controls: timeout and OSError fail closed and clean tempdir.
+                with mock.patch.object(
+                    subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd=["rustc"], timeout=60)
+                ):
+                    ok, note = compile_generated(out_dir, "x86_64")
+                self.assertFalse(ok)
+                self.assertIn("timed out", note)
+                self.assertEqual(list(scratch.iterdir()), [])
+
+                with mock.patch.object(subprocess, "run", side_effect=OSError("missing rustc")):
+                    ok, note = compile_generated(out_dir, "x86_64")
+                self.assertFalse(ok)
+                self.assertIn("unavailable", note)
+                self.assertEqual(list(scratch.iterdir()), [])
+
+                # Missing source fails closed without spawning rustc.
+                ok, note = compile_generated(out_dir, "aarch64")
+                self.assertFalse(ok)
+                self.assertIn("missing generated aarch64.rs", note)
+
 
 def run_e2e() -> int:
     if not GENERATOR.is_file():
@@ -412,14 +473,22 @@ def run_e2e() -> int:
                 target_arg,
                 *agents_arg,
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-            combined = proc.stdout + proc.stderr
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                observed_rc = proc.returncode
+                combined = proc.stdout + proc.stderr
+            except subprocess.TimeoutExpired as exc:
+                observed_rc = -1
+                combined = _coerce_text(exc.stdout) + _coerce_text(exc.stderr) + "\ngenerator timed out\n"
+            except OSError as exc:
+                observed_rc = -1
+                combined = f"generator unavailable: {exc}\n"
             leaked_canary = canary in combined
             tokens_ok = all(tok in combined for tok in required_tokens)
             compile_ok = True
             compile_notes = []
             compiled = []
-            if proc.returncode == 0 and compile_targets:
+            if observed_rc == 0 and compile_targets:
                 for arch in compile_targets:
                     ok, note = compile_generated(out_dir, arch)
                     compile_notes.append(note)
@@ -427,17 +496,19 @@ def run_e2e() -> int:
                         compiled.append(arch)
                     else:
                         compile_ok = False
-            matched = (proc.returncode == expected_rc) and tokens_ok and compile_ok and not leaked_canary
+            if any(canary in note for note in compile_notes):
+                leaked_canary = True
+            matched = (observed_rc == expected_rc) and tokens_ok and compile_ok and not leaked_canary
             if not matched:
                 failed.append(case)
             if case in seen:
                 raise RuntimeError(f"duplicate case {case}")
             seen.add(case)
             safe_diag = combined.strip().splitlines()[0] if combined.strip() else ""
-            if canary in safe_diag:
-                safe_diag = "<redacted-canary-leak>"
             if compile_notes:
                 safe_diag = f"{safe_diag} [{', '.join(compile_notes)}]"
+            if leaked_canary or canary in safe_diag:
+                safe_diag = "<redacted-canary-leak>"
             event = {
                 "run": run_id,
                 "attempt": work_dir.name,
@@ -449,7 +520,7 @@ def run_e2e() -> int:
                 "compiled": compiled,
                 "fixture": fixture_digest,
                 "expected": expected_rc,
-                "observed": proc.returncode,
+                "observed": observed_rc,
                 "reason": ",".join(required_tokens),
                 "diagnostic": safe_diag,
                 "leaked_canary": leaked_canary,
@@ -460,7 +531,7 @@ def run_e2e() -> int:
             }
             print(json.dumps(event, sort_keys=True), file=events, flush=True)
             print(
-                f"step={step:02d} case={case} expected={expected_rc} observed={proc.returncode} "
+                f"step={step:02d} case={case} expected={expected_rc} observed={observed_rc} "
                 f"{'matched' if matched else 'DIVERGED'} | {safe_diag}",
                 flush=True,
             )

@@ -30,6 +30,7 @@ import platform
 import struct
 import sys
 import tomllib
+import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -172,19 +173,61 @@ def all_pairs(factors):
     return rows
 
 
+def apply_landlock_rules(call, open_at, rename, close, known, bits, handled, rules, ports_marker=PORTS):
+    """Bind this process to a policy that handles `handled` and has `rules`, closing all temporary FDs."""
+    def mask(rights):
+        return sum(known["landlock_access_fs"]["LANDLOCK_ACCESS_FS_" + right] for right in rights)
+
+    attr = (ctypes.c_uint64 * 2)(*(0, 1) if handled == (ports_marker,) else (mask(handled), 0))
+    policy = call("landlock_create_ruleset", ctypes.addressof(attr), 16, 0)
+    if isinstance(policy, str):
+        return False
+    try:
+        for rule in filter(None, rules.split(",")):
+            if ">" in rule:
+                rename(*rule.split(">"))
+                continue
+            name, _, rights = rule.partition(":")
+            parent_fd = open_at(name.encode(), bits["PATH"])
+            if isinstance(parent_fd, str):
+                return False
+            try:
+                beneath = ctypes.create_string_buffer(struct.pack("<Qi", mask(rights.split("|")), parent_fd))
+                kind = known["landlock_rule"]["LANDLOCK_RULE_PATH_BENEATH"]
+                if call("landlock_add_rule", policy, kind, ctypes.addressof(beneath), 0) != 0:
+                    return False
+            finally:
+                close(parent_fd)
+        return (call("prctl", known["prctl"]["PR_SET_NO_NEW_PRIVS"], 1, 0, 0, 0),
+                call("landlock_restrict_self", policy, 0)) == (0, 0)
+    finally:
+        close(policy)
+
+
 def main():
+    if sys.platform != "linux":
+        sys.exit("run on Linux")
     isa = platform.machine()
-    known = json.loads((ROOT / "registries/linux_abi_constants.json").read_bytes())[isa]
-    registry = tomllib.loads((ROOT / "registries/linux_abi.toml").read_text())
+    all_known = json.loads((ROOT / "registries/linux_abi_constants.json").read_bytes())
+    if isa not in all_known:
+        sys.exit(f"unsupported architecture: {isa}")
+    known = all_known[isa]
+    registry = tomllib.loads((ROOT / "registries/linux_abi.toml").read_text(encoding="utf-8"))
     numbers = {row["name"]: row.get(f"{isa}_nr") for row in registry["syscalls"]}
     bits = {name.removeprefix("O_"): value for group in ("open", "open_whole") for name, value in known[group].items()}
     libc = ctypes.CDLL(None, use_errno=True)
     libc.syscall.restype = ctypes.c_long
 
     def call(name, *args):
-        got = libc.syscall(ctypes.c_long(numbers[name]),
+        nr = numbers.get(name)
+        if nr is None:
+            raise RuntimeError(f"syscall {name!r} unavailable on {isa}")
+        got = libc.syscall(ctypes.c_long(nr),
                            *(arg if isinstance(arg, bytes) else ctypes.c_long(arg) for arg in args))
-        return got if got >= 0 else errno.errorcode[ctypes.get_errno()]
+        if got >= 0:
+            return got
+        err = ctypes.get_errno()
+        return errno.errorcode.get(err, f"ERRNO_{err}")
 
     def open_at(path, flags):
         return call("openat", known["dirfd"]["AT_FDCWD"], path, flags, 0o644)
@@ -205,10 +248,11 @@ def main():
     def use(fd):
         """What a descriptor reports and allows."""
         flags = call("fcntl", fd, known["fcntl"]["F_GETFL"], 0)
+        flags_text = flags if isinstance(flags, str) else names(flags)
         byte = ctypes.create_string_buffer(1)
         got = call("read", fd, ctypes.addressof(byte), 1)
         read = got if isinstance(got, str) else byte.raw[:got].decode() or "end"
-        return f"{names(flags)} read={read} write={call('write', fd, b'XY', 2)}"
+        return f"{flags_text} read={read} write={call('write', fd, b'XY', 2)}"
 
     os.umask(0o022)
     os.mkdir("dir")
@@ -230,24 +274,36 @@ def main():
         fd = open_at(target.encode(), flags)
         line = f"{'|'.join(words)} {target} = {text(fd)}"
         if not isinstance(fd, str):
-            line += " " + use(fd)
-            os.close(fd)
+            try:
+                line += " " + use(fd)
+            finally:
+                os.close(fd)
         if target != "dir":
-            line += " after=" + (Path(target).read_text() or "empty" if os.path.exists(target) else "none")
+            line += " after=" + (Path(target).read_text(encoding="utf-8") or "empty" if os.path.exists(target) else "none")
         print(line)
 
     # `F_SETFL` leaves the two that `fcntl(2)` says it cannot change.
     Path("file").write_bytes(BEFORE)
     for sync in ("DSYNC", "SYNC"):
         fd = open_at(b"file", 2 | bits[sync])
-        for change in (0, bits["APPEND"], bits["SYNC"]):
-            done = call("fcntl", fd, known["fcntl"]["F_SETFL"], change)
-            print(f"setfl {names(change)} on {sync} = {text(done)} {names(call('fcntl', fd, known['fcntl']['F_GETFL'], 0))}")
-        os.close(fd)
+        if isinstance(fd, str):
+            raise SystemExit(f"failed to open file with {sync}: {fd}")
+        try:
+            for change in (0, bits["APPEND"], bits["SYNC"]):
+                done = call("fcntl", fd, known["fcntl"]["F_SETFL"], change)
+                cur = call("fcntl", fd, known["fcntl"]["F_GETFL"], 0)
+                cur_text = cur if isinstance(cur, str) else names(cur)
+                print(f"setfl {names(change)} on {sync} = {text(done)} {cur_text}")
+        finally:
+            os.close(fd)
     # A path in `/proc/self/fd` is a symbolic link.
     fd = open_at(b"file", 0)
-    print("link NOFOLLOW =", text(open_at(b"/proc/self/fd/%d" % fd, bits["NOFOLLOW"])))
-    os.close(fd)
+    if isinstance(fd, str):
+        raise SystemExit(f"failed to open file for NOFOLLOW check: {fd}")
+    try:
+        print("link NOFOLLOW =", text(open_at(b"/proc/self/fd/%d" % fd, bits["NOFOLLOW"])))
+    finally:
+        os.close(fd)
 
     special = {known["file_type"]["S_IFIFO"]: "fifo", known["file_type"]["S_IFSOCK"]: "socket"}
 
@@ -266,29 +322,12 @@ def main():
                 mode = status & 0o7777
                 value = special.get(status & known["file_type_mask"]["S_IFMT"])
                 if value is None:
-                    value = Path(name).read_text() or "empty"
+                    value = Path(name).read_text(encoding="utf-8") or "empty"
                 found[name] = value + (f",{mode:o}" if mode != 0o644 else "")
         return found
 
-    def mask(rights):
-        return sum(known["landlock_access_fs"]["LANDLOCK_ACCESS_FS_" + right] for right in rights)
-
     def confine(handled, rules):
-        """Bind this process to a policy that handles the rights `handled` and has `rules`."""
-        attr = (ctypes.c_uint64 * 2)(*(0, 1) if handled == (PORTS,) else (mask(handled), 0))
-        policy = call("landlock_create_ruleset", ctypes.addressof(attr), 16, 0)
-        for rule in filter(None, rules.split(",")):
-            if ">" in rule:
-                os.rename(*rule.split(">"))
-                continue
-            name, _, rights = rule.partition(":")
-            beneath = ctypes.create_string_buffer(
-                struct.pack("<Qi", mask(rights.split("|")), open_at(name.encode(), bits["PATH"])))
-            kind = known["landlock_rule"]["LANDLOCK_RULE_PATH_BENEATH"]
-            if call("landlock_add_rule", policy, kind, ctypes.addressof(beneath), 0) != 0:
-                return False
-        return (call("prctl", known["prctl"]["PR_SET_NO_NEW_PRIVS"], 1, 0, 0, 0),
-                call("landlock_restrict_self", policy, 0)) == (0, 0)
+        return apply_landlock_rules(call, open_at, os.rename, os.close, known, bits, handled, rules)
 
     def confined(handled, rules, calls, targets):
         """What calls answer in a child with a policy, and what they changed."""
@@ -303,9 +342,22 @@ def main():
         os.symlink("file", "sym")
         before = left()
         out, into = os.pipe()
-        if os.fork() == 0:
+        try:
+            pid = os.fork()
+        except OSError:
+            os.close(out)
+            os.close(into)
+            raise
+        if pid == 0:
+            code = 1
             try:
-                links = {f"link-{name}": b"/proc/self/fd/%d" % open_at(name.encode(), 0) for name in ("file", "dir")}
+                os.close(out)
+                links = {}
+                for name in ("file", "dir"):
+                    link_fd = open_at(name.encode(), 0)
+                    if isinstance(link_fd, str):
+                        os._exit(1)
+                    links[f"link-{name}"] = b"/proc/self/fd/%d" % link_fd
                 if handled and not confine(handled, rules):
                     os._exit(1)
                 answers = []
@@ -331,13 +383,15 @@ def main():
                                                               for word in words.split("|")), 0o644)
                     answers.append(text(call(name, *args)))
                 os.write(into, ";".join(answers).encode())
+                code = 0
             finally:
-                os._exit(0)
+                os.close(into)
+                os._exit(code)
         os.close(into)
-        with open(out) as pipe:
+        with open(out, encoding="utf-8") as pipe:
             answer = pipe.read()
-        os.wait()
-        if not answer:
+        _, wait_status = os.waitpid(pid, 0)
+        if not os.WIFEXITED(wait_status) or os.WEXITSTATUS(wait_status) != 0 or not answer:
             raise SystemExit(f"no answer: {calls} {targets} under {handled} {rules}")
         after = left()
         return answer + "".join(f"+{name}={after.get(name, 'gone')}" for name in dict.fromkeys((*before, *after))
@@ -357,5 +411,84 @@ def main():
             print(f"landlock {rules} {words} {target} =", confined(RIGHTS, rules, words, target))
 
 
+class OpenFlagsProbeUnitTests(unittest.TestCase):
+    KNOWN = {
+        "landlock_access_fs": {
+            "LANDLOCK_ACCESS_FS_READ_FILE": 4,
+            "LANDLOCK_ACCESS_FS_WRITE_FILE": 2,
+        },
+        "landlock_rule": {"LANDLOCK_RULE_PATH_BENEATH": 1},
+        "prctl": {"PR_SET_NO_NEW_PRIVS": 38},
+    }
+    BITS = {"PATH": 0o10000000}
+
+    def test_apply_landlock_rules_closes_policy_and_rule_fds_on_success_and_failure(self):
+        # Positive control: policy fd and both O_PATH rule fds are closed after restricting self.
+        opened, closed, renamed = [], [], []
+        next_fd = itertools.count(100)
+
+        def fake_open_at(path, flags):
+            self.assertEqual(flags, self.BITS["PATH"])
+            fd = next(next_fd)
+            opened.append((fd, path))
+            return fd
+
+        def fake_call(name, *args):
+            if name == "landlock_create_ruleset":
+                return 50
+            return 0
+
+        ok = apply_landlock_rules(
+            fake_call, fake_open_at, lambda a, b: renamed.append((a, b)), closed.append,
+            self.KNOWN, self.BITS, ("READ_FILE", "WRITE_FILE"), "dir:READ_FILE,dir>box,box:WRITE_FILE",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(renamed, [("dir", "box")])
+        self.assertEqual(closed, [100, 101, 50])
+
+        # Negative control 1: landlock_create_ruleset returns errno string -> False, no close called.
+        closed.clear()
+        ok = apply_landlock_rules(
+            lambda name, *args: "ENOSYS", fake_open_at, lambda a, b: None, closed.append,
+            self.KNOWN, self.BITS, ("READ_FILE",), "dir:READ_FILE",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(closed, [])
+
+        # Negative control 2: open_at returns errno string -> False, policy fd still closed cleanly.
+        closed.clear()
+        ok = apply_landlock_rules(
+            lambda name, *args: 51 if name == "landlock_create_ruleset" else 0,
+            lambda path, flags: "ENOENT", lambda a, b: None, closed.append,
+            self.KNOWN, self.BITS, ("READ_FILE",), "missing:READ_FILE",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(closed, [51])
+
+        # Negative control 3: landlock_add_rule fails -> False, BOTH rule fd and policy fd closed.
+        closed.clear()
+        ok = apply_landlock_rules(
+            lambda name, *args: 52 if name == "landlock_create_ruleset" else "EINVAL",
+            lambda path, flags: 102, lambda a, b: None, closed.append,
+            self.KNOWN, self.BITS, ("READ_FILE",), "dir:READ_FILE",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(closed, [102, 52])
+
+    def test_all_pairs_covers_every_factor_pair(self):
+        factors = (("a", "b"), ("x", "y", "z"), (1, 2))
+        rows = all_pairs(factors)
+        covered = set().union(*(pairs(r) for r in rows))
+        expected = {
+            frozenset(((i, x), (j, y)))
+            for (i, xs), (j, ys) in itertools.combinations(enumerate(factors), 2)
+            for x in xs for y in ys
+        }
+        self.assertEqual(covered, expected)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--unit"]:
+        sys.argv.pop(1)
+        unittest.main()
     sys.exit(main())

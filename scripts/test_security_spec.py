@@ -40,8 +40,10 @@ def check_map(text):
     for number, line in enumerate(lines[start + 1:], start + 2):
         if not line.strip():
             break
-        fields = [cell.strip() for cell in line.strip("|").split("|")]
-        if not line.startswith("|") or not line.endswith("|") or len(fields) != 7 or not all(fields):
+        if not line.startswith("|") or not line.endswith("|"):
+            raise ValueError(f"line {number}: incomplete scenario")
+        fields = [cell.strip() for cell in line[1:-1].split("|")]
+        if len(fields) != 7 or not all(fields):
             raise ValueError(f"line {number}: incomplete scenario")
         key = tuple(fields[:3])
         if key not in REQUIRED:
@@ -102,6 +104,16 @@ class SecuritySpec(unittest.TestCase):
         lines[index] = lines[index].rsplit("|", 2)[0] + "| |"
         with self.assertRaisesRegex(ValueError, "incomplete scenario"):
             check_map("\n".join(lines))
+
+    def test_malformed_pipe_delimiters_are_rejected(self):
+        lines = self.text.splitlines()
+        index = next(i for i, line in enumerate(lines) if line.startswith("| A1 |"))
+        for bad_row in ("|" + lines[index], lines[index] + "|", "|" + lines[index] + "|"):
+            mutated = lines.copy()
+            mutated[index] = bad_row
+            with self.subTest(bad_row=bad_row[:16]):
+                with self.assertRaisesRegex(ValueError, "incomplete scenario"):
+                    check_map("\n".join(mutated))
 
 
 if __name__ == "__main__":

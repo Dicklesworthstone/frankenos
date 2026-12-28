@@ -158,11 +158,15 @@ def slug(heading, seen):
 
 
 def anchors(text):
-    seen, out, fenced = {}, set(), False
+    seen, out, fence = {}, set(), None
     for line in text.splitlines():
-        if line.startswith("```"):
-            fenced = not fenced
-        elif not fenced and re.match(r"#{1,6} ", line):
+        if fence:
+            if fence.fullmatch(line):
+                fence = None
+        elif marker := re.match(r"^ {0,3}(`{3,}|~{3,})", line):
+            run = marker[1]
+            fence = re.compile(rf" {{0,3}}{run[0]}{{{len(run)},}}[ \t]*")
+        elif re.match(r"#{1,6} ", line):
             out.add(slug(line.lstrip("#"), seen))
     return out
 
@@ -269,9 +273,9 @@ def strip_rust_comments_and_strings(src):
                     i += 1
             out.append(" ")
             continue
-        # Raw string literal r#"..."# or br#"..."#
-        if (ch == "r" or (ch == "b" and nxt == "r")):
-            j = i + (2 if ch == "b" else 1)
+        # Raw string literal r#"..."#, br#"..."#, or cr#"..."#
+        if ch == "r" or (ch in ("b", "c") and nxt == "r"):
+            j = i + (2 if ch in ("b", "c") else 1)
             hashes = 0
             while j < n and src[j] == "#":
                 hashes += 1
@@ -281,17 +285,19 @@ def strip_rust_comments_and_strings(src):
                 end_seq = '"' + ("#" * hashes)
                 end_pos = src.find(end_seq, j)
                 if end_pos == -1:
-                    out.append(" " * src[i:].count("\n"))
+                    out.append("\n" * src[i:].count("\n"))
                     break
                 out.append("\n" * src[i:end_pos + len(end_seq)].count("\n"))
                 out.append(" ")
                 i = end_pos + len(end_seq)
                 continue
-        # Normal or byte string literal.
-        if ch == '"' or (ch == "b" and nxt == '"'):
-            i += 2 if ch == "b" else 1
+        # Normal, byte, or C string literal.
+        if ch == '"' or (ch in ("b", "c") and nxt == '"'):
+            i += 2 if ch in ("b", "c") else 1
             while i < n:
                 if src[i] == "\\":
+                    if i + 1 < n and src[i + 1] == "\n":
+                        out.append("\n")
                     i += 2
                     continue
                 if src[i] == "\n":
@@ -350,8 +356,8 @@ def scan_crate_unsafe_sites(root, pkg_dir):
             symlink_defects.append(f"{path.relative_to(root).as_posix()}: symlink-escaped source file")
             continue
         text = path.read_text("utf-8")
-        # The slow part is for the few files that have the word. A string right behind it takes its `b` or `r` away.
-        if not re.search(r"\bunsafe(?:\b|[br])", text):
+        # The slow part is for the few files that have the word. A string right behind it takes its `b`, `c`, or `r` away.
+        if not re.search(r"\bunsafe(?:\b|[bcr])", text):
             continue
         cleaned = strip_rust_comments_and_strings(text)
         for lineno, line in enumerate(cleaned.splitlines(), 1):
@@ -367,9 +373,10 @@ def load_expected_standalone_roots(root):
         return None
     try:
         tree = ast.parse(gate_path.read_text("utf-8"), filename=str(gate_path))
-    except SyntaxError:
+    except (OSError, UnicodeDecodeError, SyntaxError):
         return None
     roots = {"crates/lab/fos-mir-gate"}
+    found_isolated = False
     for node in tree.body:
         if isinstance(node, ast.Assign):
             for target in node.targets:
@@ -379,7 +386,8 @@ def load_expected_standalone_roots(root):
                             for kw in val.keywords:
                                 if kw.arg == "root" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
                                     roots.add("crates/" + kw.value.value)
-    return roots
+                                    found_isolated = True
+    return roots if found_isolated else None
 
 
 def extract_dep_names(table):
@@ -484,7 +492,11 @@ def discover_packages(root):
         parsed_entries.append((rel, rel_dir, manifest, data, has_pkg, has_ws))
 
     expected_standalone = load_expected_standalone_roots(root)
-    expected_dirs = (root_members | expected_standalone) if expected_standalone is not None else None
+    if expected_standalone is None:
+        defects.append("scripts/landing_gate.py: missing or unreadable standalone root inventory")
+        expected_dirs = None
+    else:
+        expected_dirs = root_members | expected_standalone
 
     seen_names = {}
     for rel, rel_dir, manifest, data, has_pkg, has_ws in parsed_entries:
@@ -560,20 +572,33 @@ def discover_packages(root):
 
 def parse_contract_metadata(text):
     """Extract structured `- **Key:** value` metadata bullets and detect duplicates."""
-    parts = dict(sections(text))
-    scope_text = parts.get("Contract metadata", text)
+    sec_list = sections(text)
+    meta_bodies = [body for title, body in sec_list if title == "Contract metadata"]
     fields = {}
     duplicates = []
-    for line in scope_text.splitlines():
-        match = FIELD_BULLET.match(line.strip())
-        if not match:
-            continue
-        key = match.group(1).strip().lower()
-        val = match.group(2).strip()
-        if key in fields:
-            duplicates.append(key)
-        else:
-            fields[key] = val
+    if len(meta_bodies) > 1:
+        duplicates.append("<section:contract metadata>")
+    scopes = meta_bodies if meta_bodies else [text]
+    for scope_text in scopes:
+        fence = None
+        for line in scope_text.splitlines():
+            if fence:
+                if fence.fullmatch(line):
+                    fence = None
+                continue
+            if marker := re.match(r"^ {0,3}(`{3,}|~{3,})", line):
+                run = marker[1]
+                fence = re.compile(rf" {{0,3}}{run[0]}{{{len(run)},}}[ \t]*")
+                continue
+            match = FIELD_BULLET.match(line.strip())
+            if not match:
+                continue
+            key = match.group(1).strip().lower()
+            val = match.group(2).strip()
+            if key in fields:
+                duplicates.append(key)
+            else:
+                fields[key] = val
     return fields, sorted(set(duplicates))
 
 
@@ -705,24 +730,32 @@ def check_package_contracts(root, packages, inv_rows, allow_map, ledger_counts, 
                         grants_text = fields.get("grants", "")
                         grant_items = []
                         buf, depth = [], 0
+                        bad_depth = False
+                        empty_item = False
                         for ch in mg_raw:
                             if ch == "(":
                                 depth += 1
                                 buf.append(ch)
                             elif ch == ")":
                                 depth -= 1
+                                if depth < 0:
+                                    bad_depth = True
                                 buf.append(ch)
                             elif ch == "," and depth == 0:
                                 tok = "".join(buf).strip()
                                 if tok:
                                     grant_items.append(tok)
+                                else:
+                                    empty_item = True
                                 buf = []
                             else:
                                 buf.append(ch)
                         tail = "".join(buf).strip()
                         if tail:
                             grant_items.append(tail)
-                        if not grant_items or depth != 0:
+                        else:
+                            empty_item = True
+                        if not grant_items or depth != 0 or bad_depth or empty_item:
                             pkg_defects.append(f"{rel_dir}: service CONTRACT.md has malformed 'Manifest Grants'")
                         valid_mg = True
                         for item in grant_items:
@@ -890,19 +923,41 @@ def reconcile_compiled_packages(root, packages, *, workspace_only=False):
             "cargo", "metadata", "--locked", "--offline", "--no-deps",
             "--format-version", "1", "--manifest-path", str(manifest),
         ]
-        proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60)
+        try:
+            proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            defects.append(f"{manifest.relative_to(root).as_posix()}: cargo metadata timed out or unavailable")
+            continue
         if proc.returncode != 0:
             defects.append(f"{manifest.relative_to(root).as_posix()}: cargo metadata failed")
             continue
-        meta = json.loads(proc.stdout)
-        for pkg_meta in meta.get("packages", []):
+        try:
+            meta = json.loads(proc.stdout)
+            pkg_list = meta.get("packages", [])
+            if not isinstance(pkg_list, list):
+                raise ValueError("packages must be a list")
+        except (json.JSONDecodeError, ValueError, AttributeError):
+            defects.append(f"{manifest.relative_to(root).as_posix()}: cargo metadata produced invalid JSON")
+            continue
+        for pkg_meta in pkg_list:
+            if not isinstance(pkg_meta, dict) or not isinstance(pkg_meta.get("name"), str):
+                defects.append(f"{manifest.relative_to(root).as_posix()}: malformed package entry in cargo metadata")
+                continue
             pname = pkg_meta["name"]
+            mpath_raw = pkg_meta.get("manifest_path")
+            if not isinstance(mpath_raw, str):
+                defects.append(f"{manifest.relative_to(root).as_posix()}: missing manifest_path for {pname}")
+                continue
+            resolved_mpath = Path(mpath_raw).resolve()
+            if not resolved_mpath.is_relative_to(root):
+                defects.append(f"{manifest.relative_to(root).as_posix()}: cargo metadata manifest escapes checkout for {pname}")
+                continue
             deps = sorted({
                 d["name"] for d in pkg_meta.get("dependencies", [])
-                if d.get("kind") in (None, "build")
+                if isinstance(d, dict) and isinstance(d.get("name"), str) and d.get("kind") in (None, "build")
             })
             compiled[pname] = dict(
-                manifest_path=Path(pkg_meta["manifest_path"]).resolve().relative_to(root).as_posix(),
+                manifest_path=resolved_mpath.relative_to(root).as_posix(),
                 normal_deps=deps,
             )
 
@@ -1124,7 +1179,7 @@ def mutate(root, relative, old, new):
 
 class SpecTemplate(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="gov04-")
+        temporary = tempfile.TemporaryDirectory(prefix="gov04-", dir=os.getenv("BIG_SCRATCH") or None)
         self.addCleanup(temporary.cleanup)
         self.tmp = Path(temporary.name).resolve() / "tree"
         copy_tree(self.tmp)
@@ -1421,6 +1476,82 @@ class SpecTemplate(unittest.TestCase):
         copy_tree(incomplete)
         mutate(incomplete, f"{SPEC_DIR}/nerve.md", "## Failures\n", "## Notes on Failures\n")
         self.assertIn("nerve.md: section 'Failures' appears 0 times", self.cli(incomplete, 1))
+
+    def test_parser_and_denominator_fail_closed_hardening(self):
+        from unittest import mock
+
+        # 1. anchors() ignores headings inside tilde, indented, and 4-backtick fences.
+        doc = (
+            "# Real Top\n"
+            "~~~~md\n# Fake Tilde\n~~~~\n"
+            "````md\n```\n## Fake Nested\n````\n"
+            "   ```txt\n### Fake Indented\n   ```\n"
+            "## Real Bottom\n"
+        )
+        self.assertEqual(anchors(doc), {"real-top", "real-bottom"})
+
+        # 2. parse_contract_metadata ignores fenced examples and flags duplicate Contract metadata sections.
+        fenced_md = (
+            "## Contract metadata\n"
+            "- **Package:** real-pkg\n"
+            "```md\n- **Package:** fake-pkg\n```\n"
+        )
+        self.assertEqual(parse_contract_metadata(fenced_md), ({"package": "real-pkg"}, []))
+        dup_sec_md = (
+            "## Contract metadata\n- **Package:** first\n"
+            "## Contract metadata\n- **Layer:** lab\n"
+        )
+        _, dups = parse_contract_metadata(dup_sec_md)
+        self.assertIn("<section:contract metadata>", dups)
+
+        # 3. strip_rust_comments_and_strings preserves line numbers across escaped newlines and handles c"/cr#".
+        rs = (
+            'const S: &str = "line1 \\\nline2";\n'
+            'const C: &core::ffi::CStr = c"unsafe \\"";\n'
+            'const CR: &core::ffi::CStr = cr#"unsafe"#;\n'
+            'fn bad() { unsafe {} }\n'
+        )
+        cleaned = strip_rust_comments_and_strings(rs)
+        lines = cleaned.splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertIn("unsafe", lines[4])
+        self.assertNotIn("unsafe", "\n".join(lines[:4]))
+
+        # 4. Manifest Grants rejects reversed parens (`depth < 0`) and empty trailing/double commas.
+        for idx, bad_grants in enumerate((
+            "`storage_volume)(depot_root, rw)`",
+            "`storage_volume(depot_root, rw)`, , `pin_custodian(reopen_pins, fenced)`",
+            "`storage_volume(depot_root, rw)`,",
+        )):
+            with self.subTest(bad_grants=bad_grants):
+                fresh = self.tmp.parent / f"bad-mg-{idx}"
+                copy_tree(fresh)
+                mutate(
+                    fresh,
+                    "crates/services/depotd/CONTRACT.md",
+                    "- **Manifest Grants:** `storage_volume(depot_root, rw)`, `sharing_domain(caller_scope, ro_rw)`, `pin_custodian(reopen_pins, fenced)`",
+                    f"- **Manifest Grants:** {bad_grants}",
+                )
+                _, defects = check_tree(fresh)
+                self.assertIn("crates/services/depotd: service CONTRACT.md has malformed 'Manifest Grants'", defects)
+
+        # 5. Missing or unparseable scripts/landing_gate.py fails closed instead of shrinking expected_dirs.
+        no_gate = self.tmp.parent / "missing-landing-gate"
+        copy_tree(no_gate)
+        (no_gate / "scripts/landing_gate.py").unlink()
+        _, defects = check_tree(no_gate)
+        self.assertIn("scripts/landing_gate.py: missing or unreadable standalone root inventory", defects)
+
+        # 6. reconcile_compiled_packages fails closed on TimeoutExpired and invalid JSON.
+        pkgs, _, _, _, _ = discover_packages(self.tmp)
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd=["cargo"], timeout=60)):
+            _, comp_defects = reconcile_compiled_packages(self.tmp, pkgs, workspace_only=True)
+        self.assertIn("Cargo.toml: cargo metadata timed out or unavailable", comp_defects)
+
+        bad_json_proc = subprocess.CompletedProcess(["cargo"], 0, "{not-json", "")
+        with mock.patch.object(subprocess, "run", return_value=bad_json_proc):
+            _, comp_defects = reconcile_compiled_packages(self.tmp, pkgs, workspace_only=True)
+        self.assertIn("Cargo.toml: cargo metadata produced invalid JSON", comp_defects)
 
 
 if __name__ == "__main__":

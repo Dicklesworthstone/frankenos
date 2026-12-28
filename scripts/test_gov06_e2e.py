@@ -584,7 +584,7 @@ def tree_identity() -> str:
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip()
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         pass
     return "snapshot"
 
@@ -1037,6 +1037,37 @@ def prepare_case(
     return cmd
 
 
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key}")
+        out[key] = value
+    return out
+
+
+def _coerce_output_text(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+def _run_case_command(cmd: list[str], *, timeout: int = 60) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired as exc:
+        out = _coerce_output_text(exc.stdout)
+        err = _coerce_output_text(exc.stderr)
+        timeout_note = f"command timed out after {timeout}s"
+        err = f"{err}\n{timeout_note}".strip() if err else timeout_note
+        return -1, out, err
+    except OSError as exc:
+        return -1, "", f"failed to execute command: {exc}"
+
+
 def reconcile_events(
     events_path: Path,
     expected_cases: dict[str, tuple[int, tuple[str, ...], str]],
@@ -1046,8 +1077,8 @@ def reconcile_events(
 ) -> dict[str, object]:
     """Reconcile planned cases against terminal JSONL events, rejecting duplicates,
     foreign cases, mixed runs/attempts, malformed steps, or missing coverage."""
-    rows = [
-        json.loads(line)
+    raw_lines = [
+        line
         for line in events_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
@@ -1057,29 +1088,47 @@ def reconcile_events(
     failed: list[str] = []
     passed = 0
 
-    for idx, row in enumerate(rows, 1):
-        case = row.get("case", "")
-        if row.get("run") != run_id or row.get("attempt") != attempt_id or row.get("tree") != tree:
-            foreign.append(f"mixed-envelope:{case or idx}")
+    for idx, line in enumerate(raw_lines, 1):
+        try:
+            row = json.loads(line, object_pairs_hook=_unique_json_object)
+        except (json.JSONDecodeError, ValueError):
+            foreign.append(f"malformed-event:{idx}")
             continue
-        if case not in expected_cases:
+        if not isinstance(row, dict):
+            foreign.append(f"non-object-event:{idx}")
+            continue
+        case = row.get("case", "")
+        case_label = case if isinstance(case, str) and case else str(idx)
+        if row.get("run") != run_id or row.get("attempt") != attempt_id or row.get("tree") != tree:
+            foreign.append(f"mixed-envelope:{case_label}")
+            continue
+        if not isinstance(case, str) or case not in expected_cases:
             foreign.append(str(case))
             continue
         if case in seen:
             duplicates.append(case)
             continue
         seen.append(case)
-        exp_rc, _, exp_target = expected_cases[case]
+        exp_rc, exp_tokens, exp_target = expected_cases[case]
+        fixture = row.get("fixture")
+        step = row.get("step")
+        expected = row.get("expected")
+        observed = row.get("observed")
         if (
-            row.get("step") == idx
+            type(step) is int
+            and step == idx
             and row.get("target") == exp_target
             and row.get("embedding") == "Static"
             and row.get("matched") is True
             and row.get("leaked_canary") is False
-            and row.get("expected") == exp_rc
-            and row.get("observed") == exp_rc
-            and isinstance(row.get("fixture"), str)
-            and len(row["fixture"]) == 64
+            and type(expected) is int
+            and expected == exp_rc
+            and type(observed) is int
+            and observed == exp_rc
+            and row.get("reason") == ",".join(exp_tokens)
+            and isinstance(fixture, str)
+            and len(fixture) == 64
+            and all(ch in "0123456789abcdef" for ch in fixture)
         ):
             passed += 1
         else:
@@ -1101,43 +1150,49 @@ def reconcile_events(
 
 
 class Gov06ReconcileUnitTests(unittest.TestCase):
-    def test_reconcile_accepts_complete_run_and_rejects_duplicate_foreign_and_mixed_attempt(self) -> None:
+    def _sample_subset_and_rows(self) -> tuple[dict[str, tuple[int, tuple[str, ...], str]], list[dict[str, object]]]:
         subset = {
             "c1": (0, ("status=passed",), "registry-check"),
             "c2": (1, ("status=failed",), "fos-kernel-crypto"),
         }
-        with tempfile.TemporaryDirectory(prefix="fos-gov06-unit-") as td:
+        good_rows: list[dict[str, object]] = [
+            {
+                "run": "r1",
+                "attempt": "a1",
+                "tree": "t1",
+                "step": 1,
+                "case": "c1",
+                "target": "registry-check",
+                "embedding": "Static",
+                "fixture": "a" * 64,
+                "expected": 0,
+                "observed": 0,
+                "reason": "status=passed",
+                "matched": True,
+                "leaked_canary": False,
+            },
+            {
+                "run": "r1",
+                "attempt": "a1",
+                "tree": "t1",
+                "step": 2,
+                "case": "c2",
+                "target": "fos-kernel-crypto",
+                "embedding": "Static",
+                "fixture": "b" * 64,
+                "expected": 1,
+                "observed": 1,
+                "reason": "status=failed",
+                "matched": True,
+                "leaked_canary": False,
+            },
+        ]
+        return subset, good_rows
+
+    def test_reconcile_accepts_complete_run_and_rejects_duplicate_foreign_and_mixed_attempt(self) -> None:
+        subset, good_rows = self._sample_subset_and_rows()
+        with tempfile.TemporaryDirectory(prefix="fos-gov06-unit-", dir=os.getenv("BIG_SCRATCH") or None) as td:
             ev = Path(td) / "events.jsonl"
-            good_rows = [
-                {
-                    "run": "r1",
-                    "attempt": "a1",
-                    "tree": "t1",
-                    "step": 1,
-                    "case": "c1",
-                    "target": "registry-check",
-                    "embedding": "Static",
-                    "fixture": "a" * 64,
-                    "expected": 0,
-                    "observed": 0,
-                    "matched": True,
-                    "leaked_canary": False,
-                },
-                {
-                    "run": "r1",
-                    "attempt": "a1",
-                    "tree": "t1",
-                    "step": 2,
-                    "case": "c2",
-                    "target": "fos-kernel-crypto",
-                    "embedding": "Static",
-                    "fixture": "b" * 64,
-                    "expected": 1,
-                    "observed": 1,
-                    "matched": True,
-                    "leaked_canary": False,
-                },
-            ]
             ev.write_text("\n".join(json.dumps(r) for r in good_rows) + "\n", encoding="utf-8")
             rep = reconcile_events(ev, subset, "r1", "a1", "t1")
             self.assertEqual(rep["passed"], 2)
@@ -1165,6 +1220,69 @@ class Gov06ReconcileUnitTests(unittest.TestCase):
             ev.write_text("\n".join(json.dumps(r) for r in leak_rows) + "\n", encoding="utf-8")
             rep_leak = reconcile_events(ev, subset, "r1", "a1", "t1")
             self.assertEqual(rep_leak["failed"], ["c2"])
+
+    def test_reconcile_rejects_bool_float_nonhex_duplicate_key_and_malformed_rows(self) -> None:
+        subset, good_rows = self._sample_subset_and_rows()
+        with tempfile.TemporaryDirectory(prefix="fos-gov06-unit-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+            ev = Path(td) / "events.jsonl"
+            # Python bools and floats compare equal to 0/1; all must fail closed.
+            bad_mutations = [
+                ("bool-step", 0, {"step": True}),
+                ("bool-expected-0", 0, {"expected": False}),
+                ("bool-observed-0", 0, {"observed": False}),
+                ("bool-expected-1", 1, {"expected": True}),
+                ("bool-observed-1", 1, {"observed": True}),
+                ("float-observed", 0, {"observed": 0.0}),
+                ("non-hex-fixture", 0, {"fixture": "g" * 64}),
+                ("uppercase-fixture", 0, {"fixture": "A" * 64}),
+                ("wrong-reason", 0, {"reason": "status=wrong"}),
+                ("missing-reason", 1, {"reason": None}),
+            ]
+            for label, idx, patch in bad_mutations:
+                with self.subTest(mutation=label):
+                    rows = [dict(good_rows[0]), dict(good_rows[1])]
+                    rows[idx].update(patch)
+                    ev.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                    rep = reconcile_events(ev, subset, "r1", "a1", "t1")
+                    self.assertEqual(rep["passed"], 1)
+                    self.assertEqual(rep["failed"], [f"c{idx + 1}"])
+
+            # Duplicate JSON keys, non-dict rows, corrupt JSON, and unhashable case must fail closed.
+            dup_key_line = json.dumps(good_rows[0])[:-1] + ', "matched": true}'
+            ev.write_text(dup_key_line + "\n" + json.dumps(good_rows[1]) + "\n", encoding="utf-8")
+            rep_dup_key = reconcile_events(ev, subset, "r1", "a1", "t1")
+            self.assertEqual(rep_dup_key["foreign"], ["malformed-event:1"])
+            self.assertEqual(rep_dup_key["unrun"], ["c1"])
+
+            ev.write_text("[]\n{bad-json\n", encoding="utf-8")
+            rep_bad = reconcile_events(ev, subset, "r1", "a1", "t1")
+            self.assertEqual(rep_bad["foreign"], ["non-object-event:1", "malformed-event:2"])
+            self.assertEqual(rep_bad["unrun"], ["c1", "c2"])
+
+            unhashable = [{**good_rows[0], "case": ["c1"]}, good_rows[1]]
+            ev.write_text("\n".join(json.dumps(r) for r in unhashable) + "\n", encoding="utf-8")
+            rep_unhash = reconcile_events(ev, subset, "r1", "a1", "t1")
+            self.assertEqual(rep_unhash["foreign"], ["['c1']"])
+            self.assertEqual(rep_unhash["unrun"], ["c1"])
+
+    def test_run_case_command_handles_timeout_and_oserror_cleanly(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(
+            subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd=["fake"], timeout=60, output=b"out-canary", stderr=b"err"),
+        ):
+            rc, out, err = _run_case_command(["fake"], timeout=60)
+            self.assertEqual(rc, -1)
+            self.assertEqual(out, "out-canary")
+            self.assertIn("command timed out after 60s", err)
+
+        with mock.patch.object(subprocess, "run", side_effect=OSError("no such binary")):
+            rc, out, err = _run_case_command(["fake"], timeout=60)
+            self.assertEqual(rc, -1)
+            self.assertEqual(out, "")
+            self.assertIn("failed to execute command", err)
 
 
 def main() -> int:
@@ -1219,14 +1337,14 @@ def main() -> int:
                 case_dir.mkdir()
                 cmd = prepare_case(case, case_dir, canary, reg_bin, crypto_bin)
                 fixture_digest = sha_tree(case_dir)
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-                combined = (proc.stdout + "\n" + proc.stderr).strip()
+                returncode, stdout, stderr = _run_case_command(cmd, timeout=60)
+                combined = (stdout + "\n" + stderr).strip()
                 leaked_canary = (canary in combined) or (canary in replay_cmd)
                 joined = " ; ".join(ln.strip() for ln in combined.splitlines() if ln.strip())
                 tokens_ok = all(tok in joined for tok in required_tokens)
-                stream_ok = bool(proc.stdout.strip()) == (expected_rc == 0)
+                stream_ok = bool(stdout.strip()) == (expected_rc == 0)
                 matched = (
-                    (proc.returncode == expected_rc)
+                    (returncode == expected_rc)
                     and tokens_ok
                     and stream_ok
                     and not leaked_canary
@@ -1244,7 +1362,7 @@ def main() -> int:
                     "embedding": "Static",
                     "fixture": fixture_digest,
                     "expected": expected_rc,
-                    "observed": proc.returncode,
+                    "observed": returncode,
                     "matched": matched,
                     "leaked_canary": leaked_canary,
                     "elapsed_ms": int((time.monotonic() - started) * 1000),
