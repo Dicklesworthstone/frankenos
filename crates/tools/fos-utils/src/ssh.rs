@@ -125,6 +125,14 @@ impl SshClientSession {
                 if fingerprint.is_empty() {
                     return Err(SshError::InvalidRequest("empty key fingerprint"));
                 }
+                if fingerprint
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err(SshError::InvalidRequest(
+                        "invalid key fingerprint characters",
+                    ));
+                }
                 fingerprint.as_str()
             }
         };
@@ -161,7 +169,13 @@ impl SshClientSession {
                 target_host,
                 target_port,
             } => {
-                if *bind_port == 0 || *target_port == 0 || target_host.is_empty() {
+                if *bind_port == 0
+                    || *target_port == 0
+                    || target_host.is_empty()
+                    || target_host
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace())
+                {
                     return Err(SshError::InvalidRequest("invalid local forward endpoint"));
                 }
                 (SshCap::LocalPortForward, "local", *bind_port)
@@ -171,7 +185,13 @@ impl SshClientSession {
                 target_host,
                 target_port,
             } => {
-                if *bind_port == 0 || *target_port == 0 || target_host.is_empty() {
+                if *bind_port == 0
+                    || *target_port == 0
+                    || target_host.is_empty()
+                    || target_host
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace())
+                {
                     return Err(SshError::InvalidRequest("invalid remote forward endpoint"));
                 }
                 (SshCap::RemotePortForward, "remote", *bind_port)
