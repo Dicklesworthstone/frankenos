@@ -1,7 +1,9 @@
 """Read locked Cargo graphs for the G0 edge check and UCR-19 source audit."""
 import argparse
+from collections import deque
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -9,6 +11,19 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+C_BUILD_TOOLS = frozenset({
+    "autotools", "bindgen", "cc", "cmake", "cxx-build", "nasm-rs", "pkg-config", "vcpkg",
+})
+
+
+def _is_tokio_crate(name):
+    lower = name.lower()
+    return (
+        lower == "tokio"
+        or lower.startswith(("tokio-", "tokio_"))
+        or lower in ("axum", "hyper-util", "tower-http")
+    )
 
 
 def require(condition):
@@ -191,6 +206,11 @@ def conflicts(runtimes, codecs):
 
 
 def inventory(data, consumer, tree):
+    report, _ = _inventory_with_packages(data, consumer, tree)
+    return report
+
+
+def _inventory_with_packages(data, consumer, tree):
     packages, nodes, members = graph(data)
     roots = [key for key in members if packages[key]["name"] == consumer]
     require(len(roots) == 1)
@@ -241,12 +261,369 @@ def inventory(data, consumer, tree):
                     source_sha256=digest(source.encode()), features=features[key],
                     route=paths[key])
 
+    def describe_detailed(key):
+        base = describe(key)
+        p = packages[key]
+        raw_source = p["source"] or ""
+        git_rev = None
+        git_project = None
+        if raw_source.startswith("git+"):
+            url, _, rev = raw_source.partition("#")
+            git_rev = rev or None
+            git_project = url.partition("?")[0].rstrip("/").rpartition("/")[2].removesuffix(".git") or None
+        custom_build = any("custom-build" in t["kind"] for t in p.get("targets", []))
+        return dict(
+            **base,
+            manifest_path=p.get("manifest_path"),
+            links=p.get("links"),
+            custom_build=custom_build,
+            git_project=git_project,
+            git_rev=git_rev,
+        )
+
     runtimes = [describe(k) for k in paths if packages[k]["name"] == "asupersync"]
     codecs = [describe(k) for k in paths if packages[k]["name"] == "raptorq"]
     storage = [describe(k) for k in paths if packages[k]["name"] == "fsqlite"
                or packages[k]["name"].startswith("fsqlite-")]
-    return dict(consumer=describe(root), normal_packages=len(paths), runtimes=runtimes,
-                external_codecs=codecs, storage=storage, conflicts=conflicts(runtimes, codecs))
+    detailed_packages = sorted(
+        (describe_detailed(k) for k in paths),
+        key=lambda row: (row["package"], row["version"], row["source_sha256"], row["route"]),
+    )
+    report = dict(consumer=describe(root), normal_packages=len(paths), runtimes=runtimes,
+                  external_codecs=codecs, storage=storage, conflicts=conflicts(runtimes, codecs))
+    return report, (packages, nodes, root, detailed_packages)
+
+
+def _walk_normal_and_build_graph(packages, nodes, root):
+    """Walk normal and build edges (excluding dev) to find C tools, links, ring, Tokio, and build scripts."""
+    root_pkg = packages[root]
+    pure_blake3 = any(
+        dep["name"] == "blake3"
+        and dep["kind"] is None
+        and dep["target"] is None
+        and not dep["optional"]
+        and "pure" in dep.get("features", [])
+        for dep in root_pkg["dependencies"]
+    )
+    ways = {root: [root_pkg["name"]]}
+    queue = deque([root])
+    c_build_paths = []
+    native_links = []
+    custom_builds = []
+    ring_paths = []
+    tokio_paths = []
+    external_crates = []
+    git_revisions = {}
+
+    while queue:
+        pkg_id = queue.popleft()
+        pkg = packages[pkg_id]
+        node = nodes[pkg_id]
+        name = pkg["name"]
+        raw_source = pkg["source"]
+        feats = sorted(node["features"])
+        route = ways[pkg_id]
+        custom_build_targets = [t for t in pkg.get("targets", []) if "custom-build" in t["kind"]]
+        if raw_source is not None:
+            external_crates.append(dict(package=name, version=pkg["version"], route=route))
+            if raw_source.startswith("git+"):
+                url, _, rev = raw_source.partition("#")
+                proj = url.partition("?")[0].rstrip("/").rpartition("/")[2].removesuffix(".git")
+                if proj and rev:
+                    git_revisions.setdefault(proj, set()).add(rev)
+        if pkg.get("links"):
+            build_hashes = []
+            for target in custom_build_targets:
+                src_path = target.get("src_path")
+                if not isinstance(src_path, str) or not src_path:
+                    build_hashes.append("missing")
+                    continue
+                try:
+                    build_hashes.append(digest(Path(src_path).read_bytes()))
+                except OSError:
+                    build_hashes.append("unreadable")
+            native_links.append(
+                dict(
+                    package=name,
+                    version=pkg["version"],
+                    links=pkg["links"],
+                    source=raw_source or "path+local",
+                    build_script_sha256s=build_hashes,
+                    route=route,
+                )
+            )
+        if custom_build_targets:
+            src_kind = (raw_source or "path+local").partition("+")[0]
+            custom_builds.append(
+                dict(
+                    package=name,
+                    version=pkg["version"],
+                    source=src_kind,
+                    source_sha256=digest((raw_source or ("path+" + str(Path(pkg["manifest_path"]).resolve()))).encode()),
+                    route=route,
+                )
+            )
+        if name == "ring":
+            ring_paths.append(dict(package=name, version=pkg["version"], route=route))
+        if _is_tokio_crate(name):
+            tokio_paths.append(dict(package=name, version=pkg["version"], route=route))
+
+        for dep in node["deps"]:
+            if all(k["kind"] == "dev" for k in dep["dep_kinds"]):
+                continue
+            child_id = dep["pkg"]
+            child_name = packages[child_id]["name"]
+            child_route = [*route, child_name]
+            if child_name in C_BUILD_TOOLS and not (name == "blake3" and "pure" in feats and pure_blake3):
+                c_build_paths.append(dict(tool=child_name, via=name, route=child_route))
+            if child_id not in ways:
+                ways[child_id] = child_route
+                queue.append(child_id)
+
+    return dict(
+        resolved_packages=len(ways),
+        c_build_paths=sorted(c_build_paths, key=lambda r: (r["route"], r["tool"])),
+        native_links=sorted(native_links, key=lambda r: (r["route"], r["links"])),
+        custom_builds=sorted(custom_builds, key=lambda r: (r["package"], r["version"], r["route"])),
+        ring_paths=sorted(ring_paths, key=lambda r: r["route"]),
+        tokio_paths=sorted(tokio_paths, key=lambda r: r["route"]),
+        external_crates=sorted(external_crates, key=lambda r: (r["package"], r["version"], r["route"])),
+        git_revisions={k: sorted(v) for k, v in sorted(git_revisions.items())},
+    )
+
+
+def resolve_target_closure(manifest_path, package, target, features="", no_default_features=False):
+    """Resolve one locked target closure independently with canonical per-target digest and routes (`fos-2c5ed`)."""
+    import tomllib
+
+    require(target != "all" and re.fullmatch(r"[A-Za-z0-9_.-]+", target))
+    manifest_abs = Path(os.path.abspath(str(manifest_path)))
+    manifest = manifest_path.resolve() if isinstance(manifest_path, Path) else Path(manifest_path).resolve()
+    data = metadata(manifest, target, features, no_default_features)
+    lock = Path(data["workspace_root"]) / "Cargo.lock"
+    locked = lock.read_bytes()
+    pinned = locked_packages(data, tomllib.loads(locked.decode()))
+    ns = argparse.Namespace(
+        manifest_path=manifest,
+        package=package,
+        target=target,
+        features=features,
+        no_default_features=no_default_features,
+    )
+    base, (packages, nodes, root, detailed_packages) = _inventory_with_packages(
+        pinned, package, consumer_tree(manifest, ns)
+    )
+    build_audit = _walk_normal_and_build_graph(packages, nodes, root)
+    require(lock.read_bytes() == locked)
+
+    # Canonicalize local path crate identities relative to the consumer manifest directory
+    # so identical trees exported to different scratch directories share bit-for-bit closure digests.
+    # Never emit raw host filesystem paths in the returned report.
+    canonical_packages = []
+    for pkg in detailed_packages:
+        pkg_clean = dict(pkg)
+        mpath = pkg_clean.pop("manifest_path")
+        if pkg_clean["source"] == "path":
+            rel = os.path.relpath(os.path.abspath(mpath), os.path.abspath(str(manifest_abs.parent)))
+            # When sibling crates are symlinked to a read-only tree in a scratch copy, fall back to
+            # crate name + version when relpath climbs above the scratch tree.
+            rel_norm = rel.replace("\\", "/")
+            if rel_norm.count("../") > 4:
+                rel_norm = f"crate:{pkg_clean['package']}@{pkg_clean['version']}"
+            pkg_clean["canonical_source_sha256"] = digest(f"workspace+{rel_norm}".encode())
+        else:
+            pkg_clean["canonical_source_sha256"] = pkg_clean["source_sha256"]
+        canonical_packages.append(pkg_clean)
+
+    digest_payload = {
+        "target": target,
+        "consumer": package,
+        "normal_packages": [
+            [
+                p["package"],
+                p["version"],
+                p["source"],
+                p["canonical_source_sha256"],
+                p["checksum"],
+                p["features"],
+                p["route"],
+                p["links"],
+                p["custom_build"],
+            ]
+            for p in canonical_packages
+        ],
+        "c_build_paths": build_audit["c_build_paths"],
+        "native_links": build_audit["native_links"],
+    }
+    closure_sha256 = digest(json.dumps(digest_payload, sort_keys=True, separators=(",", ":")).encode())
+
+    return dict(
+        schema="cargo-target-closure-v1",
+        evidence="Static",
+        status="conflict" if base["conflicts"] else "observed",
+        target=target,
+        default_features_requested=not no_default_features,
+        requested_features=sorted(f for f in features.split(",") if f) if features else [],
+        lock_sha256=digest(locked),
+        closure_sha256=closure_sha256,
+        **base,
+        packages=canonical_packages,
+        build_audit=build_audit,
+    )
+
+
+def resolve_dual_arch_closures(
+    manifest_path,
+    package,
+    targets,
+    *,
+    target_features=None,
+    no_default_features=False,
+):
+    """Resolve closures independently for every requested architecture target (never merging targets)."""
+    require(len(targets) >= 2 and len(targets) == len(set(targets)))
+    feat_map = target_features or {}
+    results = {}
+    unavailable = []
+    for target in targets:
+        try:
+            results[target] = resolve_target_closure(
+                manifest_path,
+                package,
+                target,
+                features=feat_map.get(target, ""),
+                no_default_features=no_default_features,
+            )
+        except PROBE_ERRORS:
+            unavailable.append(target)
+            results[target] = dict(schema="cargo-target-closure-v1", status="unavailable", target=target)
+    any_conflict = any(r.get("status") == "conflict" for r in results.values())
+    status = "conflict" if any_conflict else "unavailable" if unavailable else "observed"
+    return dict(
+        schema="cargo-dual-arch-closure-v1",
+        evidence="Static",
+        status=status,
+        package=package,
+        targets=list(targets),
+        unavailable=unavailable,
+        closures=results,
+    )
+
+
+def diff_dual_arch_closures(expected, observed):
+    """Compare two dual-arch closure snapshots per target; attribute changed target, digest, and dependency path."""
+    exp_map = expected.get("closures", {})
+    obs_map = observed.get("closures", {})
+    all_targets = sorted(set(exp_map.keys()) | set(obs_map.keys()))
+    unchanged_targets = []
+    changed_targets = []
+    missing_targets = []
+    divergences = []
+
+    for target in all_targets:
+        exp = exp_map.get(target)
+        obs = obs_map.get(target)
+        if exp is None or obs is None or exp.get("status") == "unavailable" or obs.get("status") == "unavailable":
+            missing_targets.append(target)
+            divergences.append(
+                dict(
+                    code="UnavailableTargetClosure",
+                    target=target,
+                    expected_digest=exp.get("closure_sha256") if isinstance(exp, dict) else None,
+                    observed_digest=obs.get("closure_sha256") if isinstance(obs, dict) else None,
+                    changed_nodes=[],
+                )
+            )
+            continue
+        if exp["closure_sha256"] == obs["closure_sha256"]:
+            unchanged_targets.append(target)
+            continue
+
+        changed_targets.append(target)
+        exp_pkgs = {
+            (p["package"], p["version"], p.get("canonical_source_sha256", p["source_sha256"])): p
+            for p in exp.get("packages", [])
+        }
+        obs_pkgs = {
+            (p["package"], p["version"], p.get("canonical_source_sha256", p["source_sha256"])): p
+            for p in obs.get("packages", [])
+        }
+        changed_nodes = []
+        for key in sorted(set(exp_pkgs.keys()) | set(obs_pkgs.keys())):
+            ep = exp_pkgs.get(key)
+            op = obs_pkgs.get(key)
+            if ep is None and op is not None:
+                changed_nodes.append(
+                    dict(
+                        package=op["package"],
+                        version=op["version"],
+                        change_kind="package_added",
+                        dependency_path=op["route"],
+                        dependency_path_str=" -> ".join(op["route"]),
+                        expected_features=[],
+                        observed_features=op["features"],
+                        added_features=op["features"],
+                        removed_features=[],
+                    )
+                )
+            elif op is None and ep is not None:
+                changed_nodes.append(
+                    dict(
+                        package=ep["package"],
+                        version=ep["version"],
+                        change_kind="package_removed",
+                        dependency_path=ep["route"],
+                        dependency_path_str=" -> ".join(ep["route"]),
+                        expected_features=ep["features"],
+                        observed_features=[],
+                        added_features=[],
+                        removed_features=ep["features"],
+                    )
+                )
+            elif ep is not None and op is not None:
+                ef = ep["features"]
+                of = op["features"]
+                if ef != of or ep["route"] != op["route"] or ep["links"] != op["links"]:
+                    added = sorted(set(of) - set(ef))
+                    removed = sorted(set(ef) - set(of))
+                    changed_nodes.append(
+                        dict(
+                            package=op["package"],
+                            version=op["version"],
+                            change_kind="feature_set_changed" if ef != of else "route_or_metadata_changed",
+                            dependency_path=op["route"],
+                            dependency_path_str=" -> ".join(op["route"]),
+                            expected_features=ef,
+                            observed_features=of,
+                            added_features=added,
+                            removed_features=removed,
+                        )
+                    )
+        divergences.append(
+            dict(
+                code="ArchClosureDrift",
+                target=target,
+                expected_digest=exp["closure_sha256"],
+                observed_digest=obs["closure_sha256"],
+                changed_nodes=changed_nodes,
+            )
+        )
+
+    status = (
+        "unavailable"
+        if missing_targets
+        else "drift"
+        if changed_targets
+        else "matched"
+    )
+    return dict(
+        schema="cargo-dual-arch-diff-v1",
+        status=status,
+        unchanged_targets=unchanged_targets,
+        changed_targets=changed_targets,
+        missing_targets=missing_targets,
+        divergences=divergences,
+    )
 
 
 class Parser(argparse.ArgumentParser):
@@ -269,6 +646,10 @@ class Member(argparse.Action):
 def parse_args(argv):
     parser = Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--scaffold-edges", action="store_true")
+    parser.add_argument("--dual-arch", action="store_true",
+                        help="resolve per-target closures independently for two or more --target triples")
+    parser.add_argument("--target-features", action="append", default=[],
+                        help="TARGET=FEAT1,FEAT2 per-target feature override for --dual-arch")
     parser.add_argument("--manifest-path", type=Path, action="append", default=[])
     parser.add_argument("--package", action="append", default=[])
     parser.add_argument("--target", action="append", default=[])
@@ -282,6 +663,23 @@ def parse_args(argv):
     if args.scaffold_edges:
         require(len(argv) == 1)
         return args
+    if args.dual_arch:
+        require(len(args.manifest_path) == 1 and len(args.package) == 1 and not args.member)
+        require(len(args.target) >= 2 and len(args.target) == len(set(args.target)))
+        for t in args.target:
+            require(t != "all" and re.fullmatch(r"[A-Za-z0-9_.-]+", t))
+        args.manifest_path = args.manifest_path[0]
+        args.package = args.package[0]
+        require(bool(args.package) and all(value.strip() for value in args.features))
+        base_feats = ",".join(args.features)
+        per_target = {t: base_feats for t in args.target}
+        for spec in args.target_features:
+            tgt, sep, feats = spec.partition("=")
+            require(sep == "=" and tgt in per_target and feats.strip() != "")
+            per_target[tgt] = f"{per_target[tgt]},{feats}" if per_target[tgt] else feats
+        args.per_target_features = per_target
+        return args
+    require(not args.target_features)
     require(len(args.target) == 1)
     args.target = args.target[0]
     require(args.target != "all" and re.fullmatch(r"[A-Za-z0-9_.-]+", args.target))
@@ -379,6 +777,16 @@ def main():
         for row in scaffold_edges(metadata(ROOT / "Cargo.toml")):
             print(*row, sep="\t")
         return 0
+    if args.dual_arch:
+        result = resolve_dual_arch_closures(
+            args.manifest_path,
+            args.package,
+            args.target,
+            target_features=args.per_target_features,
+            no_default_features=args.no_default_features,
+        )
+        print(json.dumps(result, sort_keys=True))
+        return {"observed": 0, "conflict": 1, "unavailable": 2}[result["status"]]
     result = compare_consumers(args) if args.member else probe(args)[0]
     print(json.dumps(result, sort_keys=True))
     return {"observed": 0, "conflict": 1, "unavailable": 2}[result["status"]]
