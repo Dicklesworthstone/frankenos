@@ -426,7 +426,9 @@ pub fn execute_boot_plan(plan: &FaultPlan) -> Result<BootTraceReport, String> {
             }
         }
 
-        if !req1_dropped && let Ok(tick) = u64::try_from(8u128.saturating_add(req1_delay)) {
+        if !req1_dropped
+            && let Ok(tick) = u64::try_from(8u128.saturating_add(req1_delay))
+        {
             irqc.enqueue(tick, 0x31, 6, false);
         }
 
