@@ -5013,6 +5013,7 @@ impl HostedState {
     /// Read at most 4 KiB of diagnostic stderr within a short bound so an inherited
     /// pipe in a grandchild process cannot hang startup error handling.
     fn read_stderr_bounded(stderr: Option<std::process::ChildStderr>) -> String {
+        const MAX_STDERR_BYTES: u64 = 4096;
         let Some(stderr) = stderr else {
             return String::new();
         };
@@ -5023,7 +5024,7 @@ impl HostedState {
                 clippy::let_underscore_must_use,
                 reason = "keep whatever diagnostic bytes were read before EOF or error"
             )]
-            let _ = stderr.take(4096).read_to_end(&mut buf);
+            let _ = stderr.take(MAX_STDERR_BYTES).read_to_end(&mut buf);
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "after the diagnostic time limit nobody waits for stderr"
@@ -12840,12 +12841,15 @@ fn write_reply_bounded(
     Ok(())
 }
 
+/// What one read of a socket takes at most.
+const SOCKET_READ_CHUNK_BYTES: usize = 4096;
+
 /// Peek non-blocking for an already-buffered JSON request line on `stream`.
 pub(crate) fn peek_buffered_json(stream: &mut UnixStream) -> Option<JsonValue> {
     if stream.set_nonblocking(true).is_err() {
         return None;
     }
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; SOCKET_READ_CHUNK_BYTES];
     let n = match stream.read(&mut buf) {
         Ok(n) if n > 0 => n,
         _ => return None,
@@ -13045,7 +13049,6 @@ fn serve_nerve_connection(
     }
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut raw = Vec::new();
-    const SOCKET_READ_CHUNK_BYTES: usize = 4096;
     let mut chunk = [0u8; SOCKET_READ_CHUNK_BYTES];
     let mut complete = false;
     while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {

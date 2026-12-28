@@ -554,8 +554,8 @@ impl Inbox {
             let want = most
                 .saturating_add(1)
                 .saturating_sub(self.buf.len())
-                .clamp(1, 4096);
-            let mut chunk = [0_u8; 4096];
+                .clamp(1, super::SOCKET_READ_CHUNK_BYTES);
+            let mut chunk = [0_u8; super::SOCKET_READ_CHUNK_BYTES];
             match self.stream.read(&mut chunk[..want]) {
                 Ok(0) => self.eof = true,
                 Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
@@ -589,7 +589,7 @@ impl Inbox {
             return true;
         }
         if !self.eof && self.held_bytes() < most && self.stream.set_nonblocking(true).is_ok() {
-            let mut chunk = [0_u8; 4096];
+            let mut chunk = [0_u8; super::SOCKET_READ_CHUNK_BYTES];
             loop {
                 let room = most.saturating_sub(self.held_bytes());
                 if room == 0 {
@@ -2202,7 +2202,7 @@ fn reply_from_watching(
     )]
     let _ = peer.get_ref().set_read_timeout(Some(turn::LOOK_EVERY));
     let mut raw = Vec::new();
-    let mut chunk = [0_u8; 4096];
+    let mut chunk = [0_u8; super::SOCKET_READ_CHUNK_BYTES];
     loop {
         if let Some(pos) = raw.iter().position(|b| *b == b'\n') {
             let line =

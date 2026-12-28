@@ -1149,3 +1149,9 @@ path = "scripts/test_tier0_e2e.py"
 disposition = "gated"
 owner = "GFT.03"
 entry = "exec:scripts/frame_evidence.py"
+
+[[scripts]]
+path = "scripts/test_wf_e2e.py"
+disposition = "gated"
+owner = "RUN.01"
+entry = "rust:crates/tools/fos-sh/tests/run01.rs"
