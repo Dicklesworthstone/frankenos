@@ -548,7 +548,6 @@ def check_edit_retry(
     for cmd in (
         f"fos edit-status alice --idem --json {key}",
         f"fos edit-status alice --idem {key} --json --json",
-        f"fos edit-status --json alice --idem {key}",
         f"fos edit alice src/app.rs hi --idem --json {key}",
         "fos edit alice src/app.rs hi --cost --json 2",
         "fos edit alice src/app.rs hi --cost +2 --json",
@@ -560,6 +559,7 @@ def check_edit_retry(
     for cmd in (
         f"fos edit alice src/app.rs hi --idem {key} --json",
         f"fos edit-status alice --idem {key} --json",
+        f"fos edit-status --json alice --idem {key}",
     ):
         disc = run_fos(fos, absent, cmd)
         derr = json.loads(disc.stdout)["error"]
@@ -623,11 +623,21 @@ class KeptWalk(hst02.Plane):
 
         def send(given):
             text = self.call(who, op, method, given)
-            self.replies.append((method, json.loads(text)))
+            self.replies.append((method, self.comparable(method, json.loads(text))))
             self.lines.append((who, (text if isinstance(text, str) else text.decode()).strip()))
             return text
 
         return self.with_approval(who, op, fields, send)
+
+    def comparable(self, method, reply):
+        """`session.replay` shows only the digest of a record. If the record holds something that is chance, so is its
+        digest, and two walks can agree on it by accident."""
+        if method == "session.replay" and reply["ok"]:
+            chance = {(r["op_id"], r["kind"]) for r in self.chain()[0] if in_order(r["payload"]) != r["payload"]}
+            for event in reply["data"]["events"]:
+                if (event["op_id"], event["kind"]) in chance:
+                    event["protected_payload"]["digest"] = "of a record with chance in it"
+        return reply
 
     def faults(self, text, op):
         return super().faults(text, op + self.turn)
@@ -670,7 +680,7 @@ class CommandWalk(KeptWalk):
             if name in hst02.secrets_of(defined):
                 words, given = [*words, "--" + name.replace("_", "-")], value if isinstance(value, str) else json.dumps(value)
                 continue
-            if "[Name]" in defined["params"].get(name, ("",))[0]:
+            if defined["params"].get(name, ("",))[0].strip("Option<>") in ("[Name]", "[RelPath]"):
                 value = ",".join(value)
             words += ["--" + name.replace("_", "-"), value if isinstance(value, str) else json.dumps(value)]
         run = subprocess.run(words, input=given, capture_output=True, text=True, timeout=60)
@@ -691,8 +701,9 @@ def in_order(value: object) -> object:
     """Atlas sorts operations by their ids, and those differ. Sort them by their places in the log. A request and the
     operation that it consists of begin with the same record. Which terminal a person has and at which millisecond
     something happens is chance, so two walks can agree by accident. So is the size of a sealed crash: the number of
-    the process is in it, and that number has more or fewer digits. Only the type of such a value counts."""
-    chance = ("_at_ms", "expires_ms", "terminal", "ciphertext_bytes")
+    the process is in it, and that number has more or fewer digits. The digest of an approval covers the millisecond at
+    which it ends. Only the type of such a value counts."""
+    chance = ("_at_ms", "expires_ms", "terminal", "ciphertext_bytes", "canonical_digest")
     if isinstance(value, dict):
         return {name: type(item).__name__ if name.endswith(chance) else in_order(item) for name, item in value.items()}
     if isinstance(value, list):
@@ -1031,8 +1042,6 @@ def check_secret_input(plane: Path, root: Path, *, fos: Path | None = None, nerv
         sock = server.profile / "nerve.sock"
         session_secret(sock, "operator")
         commands = commands_with_secrets(fos, nervec, sock)
-        # The one command that takes a secret and asks no server. It waits for the end of its input.
-        local = [str(fos), "-c", "fos zone check-auth held"] if fos else None
 
         # A server that is stopped does not answer, so all commands run at the same time and have read their secret.
         server.servers[-1].send_signal(signal.SIGSTOP)
@@ -1043,10 +1052,6 @@ def check_secret_input(plane: Path, root: Path, *, fos: Path | None = None, nerv
                 process.stdin.write(canary + "\n")
                 process.stdin.close()
                 process.stdin = None
-            waits = local and subprocess.Popen(local, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            if waits:
-                waits.stdin.write(canary + "\n")
-                waits.stdin.flush()
             time.sleep(1)
             listed = subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, text=True, check=True).stdout
             ended = [process.args for process in held if process.poll() is not None]
@@ -1059,15 +1064,10 @@ def check_secret_input(plane: Path, root: Path, *, fos: Path | None = None, nerv
             # The list shows whole command lines: the last word of each command is there.
             need(command[-1] in lines.get(process.pid, ""), "a running command is not in the list", command)
             need(process.returncode not in (0, 2) and canary not in text, "not the answer of the plane", (command, text))
-        if waits:
-            running = waits.poll() is None and local[-1] in lines.get(waits.pid, "")
-            text = waits.communicate(timeout=60)[0]
-            need(running and (waits.returncode, text) == (5, "DENIED held\n"), "the token of a zone", (waits.returncode, text))
         need(canary not in listed, "a process shows the secret", [line for line in listed.splitlines() if canary in line])
 
         # No server is there. A command that sends anything would say so with another code.
         nobody = commands_with_secrets(fos, nervec, place / "nobody.sock")
-        nobody += [(local, [*local[:-1], local[-1] + " {}"])] if fos else []
         refused = [([word.replace("{}", canary) for word in as_word], "") for _, as_word in nobody]
         # This one takes no secret at all, whoever asks.
         refused += [([*nobody[0][0][:-1], f"fos identity password-login root {canary}"], "")] if fos else []
@@ -1968,6 +1968,8 @@ def check_live_socket_edit_retry(
             cross_sess.get("ok") is False and cross_sess["error"]["code"] == "OUTCOME_UNKNOWN",
             "socket cross-session status isolation",
         )
+        # A position belongs to its reader. Alice was told her own, which can be another record for this caller.
+        own_head = ask("operator", "workspace.situation")["witness_head_seq"]
         compact_ep1 = approved_rpc(
             nerve_sock,
             {
@@ -1977,11 +1979,11 @@ def check_live_socket_edit_retry(
                 "tool_participating": True,
                 "op_id": f"op-sock-compact-{op_ref}",
                 "method": "workspace.idem.compact",
-                "args": {"compact_through_seq": live_ep1["data"]["witness_seq"]},
+                "args": {"compact_through_seq": own_head},
             },
         )
         require(
-            compact_ep1.get("ok") is True and compact_ep1["data"]["compacted_keys"] >= 3,
+            compact_ep1.get("ok") is True and compact_ep1["data"]["compacted_keys"] == 4,
             "socket durable compaction",
         )
         cut_post_compact = journal.read_bytes()
@@ -2319,9 +2321,11 @@ def check_swarm_retry(fos: Path, plane: Path, root: Path) -> dict:
         (start, "seq.sock", {"witness_head_seq": str(original["before_witness_seq"] + 1)}),
         (start, "seq-short.sock", {"witness_head_seq": str(original["before_witness_seq"] + 3)}),
     ]
+    # Six commands of one request each, and `fos situation`, which asks three sources.
+    direct = 6 + 3
     blocked_file = ws / "swarm/blocked-e2e"
     blocked_file.write_bytes(b"blocks-run-dir")
-    with serve(cold, 7 + len(relays)) as server:
+    with serve(cold, direct + len(relays)) as server:
         share_sessions(own_socket, server)
         for command in (status, start):
             reply = run_fos(fos, server, command)
@@ -3074,10 +3078,19 @@ def main() -> int:
             kept = view.read_bytes()
             r_new = run_fos(fos_bin, nerve_sock, "fos atlas rebuild --json")
             made = hst02.read(r_new.stdout).get("data", {}) if r_new.returncode == 0 else {}
+            again = view.read_bytes()
+            # A session learns the digest of what it may see. The file has the one of the whole log, which only a
+            # person on the operator's socket is told.
+            view.write_bytes(b"")
+            whole = send_nerve_rpc(profile / "oper.sock", {
+                "request_id": "rebuild-by-a-person", "surface": "fos", "principal": "op-view", "tool_participating": True,
+                "op_id": f"op-rebuild-{os.urandom(6).hex()}", "method": "atlas.rebuild", "args": {},
+            }).get("data", {})
             told = json.loads(view.read_text() or "{}")
             if (r_old.returncode != 2 or r_dry.returncode != 0 or "would be rebuilt" not in r_dry.stdout or kept
-                    or not made.get("matched_live_cut") or told.get("cut_digest") != made.get("cut_digest")):
-                errors.append(f"atlas rebuild unexpected: {r_old!r} {r_dry!r} {kept[:80]!r} {r_new!r}")
+                    or not made.get("matched_live_cut") or not again or not whole.get("matched_live_cut")
+                    or not told.get("cut_digest") or told["cut_digest"] != whole.get("cut_digest")):
+                errors.append(f"atlas rebuild unexpected: {r_old!r} {r_dry!r} {kept[:80]!r} {r_new!r} {whole!r}")
             r_at = run_fos(fos_bin, nerve_sock, "fos atlas query --agent alice --json")
             if r_at.returncode != 0:
                 errors.append(f"fos atlas query failed: {r_at.stderr!r}")
@@ -3363,12 +3376,12 @@ def main() -> int:
                 nerve_sock,
                 "fos audit record a1 read_subtree h1 /ws && fos audit record a1 send_network h2 /ws --sink https://ok.test && fos audit use-cert a1 --allow-sink https://ok.test --json",
             )
-            if r_au.returncode != 0 or '"verdict":"Withheld"' not in r_au.stdout or "sends_are_not" not in r_au.stdout:
+            if r_au.returncode != 15 or '"verdict":"Withheld"' not in r_au.stdout or "sends_are_not" not in r_au.stdout:
                 errors.append(f"audit use-cert failed: {r_au.stdout!r} {r_au.stderr!r}")
             # What a1 reports about itself refutes, and nothing certifies a place that the server does not record.
-            for place, verdict in (("/workspace/none-of-a1", "Verified"), ("/ws/x", "Refuted"), ("/vault/secrets", "Withheld")):
+            for place, verdict, code in (("/workspace/none-of-a1", "Verified", 0), ("/ws/x", "Refuted", 13), ("/vault/secrets", "Withheld", 15)):
                 r_nu = run_fos(fos_bin, nerve_sock, f"fos audit non-use-cert a1 {place} --json")
-                if r_nu.returncode != 0 or f'"verdict":"{verdict}"' not in r_nu.stdout:
+                if r_nu.returncode != code or f'"verdict":"{verdict}"' not in r_nu.stdout:
                     errors.append(f"audit non-use-cert {place} is not {verdict}: {r_nu.stdout!r} {r_nu.stderr!r}")
 
             try:

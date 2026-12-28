@@ -543,29 +543,56 @@ impl FfsdClient {
                     let kind = item
                         .get("kind")
                         .and_then(JsonVal::as_str)
-                        .ok_or_else(|| "ffsd change event missing `kind`".to_string())?
+                        .ok_or_else(|| {
+                            "PROTOCOL_ERROR: ffsd change event missing `kind`".to_string()
+                        })?
                         .to_string();
+                    let req_ev_str = |field: &str| -> Result<String, String> {
+                        item.get(field)
+                            .and_then(JsonVal::as_str)
+                            .map(str::to_owned)
+                            .ok_or_else(|| {
+                                format!(
+                                    "PROTOCOL_ERROR: ffsd `{kind}` event missing string `{field}`"
+                                )
+                            })
+                    };
+                    let (path, old_path, new_path, content_digest) = match kind.as_str() {
+                        "created" | "removed" | "attr_changed" => {
+                            (Some(req_ev_str("path")?), None, None, None)
+                        }
+                        "modified" => (
+                            Some(req_ev_str("path")?),
+                            None,
+                            None,
+                            Some(req_ev_str("content_digest")?),
+                        ),
+                        "renamed" => (
+                            None,
+                            Some(req_ev_str("old_path")?),
+                            Some(req_ev_str("new_path")?),
+                            None,
+                        ),
+                        "server_changed" => {
+                            let p = req_ev_str("path")?;
+                            let _reason = req_ev_str("reason")?;
+                            (Some(p), None, None, None)
+                        }
+                        other => {
+                            return Err(format!(
+                                "PROTOCOL_ERROR: ffsd change event unknown kind `{other}`"
+                            ));
+                        }
+                    };
                     events.push(FfsdChangeEvent {
                         seq: json_u64(item, "seq")?,
                         mount_gen: ev_gen,
                         inode: json_u64(item, "inode")?,
                         kind,
-                        path: item
-                            .get("path")
-                            .and_then(JsonVal::as_str)
-                            .map(str::to_owned),
-                        old_path: item
-                            .get("old_path")
-                            .and_then(JsonVal::as_str)
-                            .map(str::to_owned),
-                        new_path: item
-                            .get("new_path")
-                            .and_then(JsonVal::as_str)
-                            .map(str::to_owned),
-                        content_digest: item
-                            .get("content_digest")
-                            .and_then(JsonVal::as_str)
-                            .map(str::to_owned),
+                        path,
+                        old_path,
+                        new_path,
+                        content_digest,
                     });
                 }
                 FfsdWatchDelivery::Events {
@@ -576,7 +603,7 @@ impl FfsdClient {
             }
             other => {
                 return Err(format!(
-                    "ffsd watch_poll returned unknown delivery `{other}`"
+                    "PROTOCOL_ERROR: ffsd watch_poll returned unknown delivery `{other}`"
                 ));
             }
         };
@@ -638,7 +665,7 @@ impl FfsdClient {
         let rsn = reply
             .get("reason")
             .and_then(JsonVal::as_str)
-            .unwrap_or("")
+            .ok_or_else(|| "PROTOCOL_ERROR: ffsd lease_acquire reply missing `reason`".to_string())?
             .to_string();
         Ok(FfsdLease {
             mount_gen: json_u64(&reply, "mount_gen")?,
@@ -702,7 +729,7 @@ impl FfsdClient {
             let reason = item
                 .get("reason")
                 .and_then(JsonVal::as_str)
-                .unwrap_or("")
+                .ok_or_else(|| "PROTOCOL_ERROR: ffsd lease entry missing `reason`".to_string())?
                 .to_string();
             out.push(FfsdLease {
                 mount_gen,
@@ -1054,6 +1081,9 @@ mod tests {
         }
         let (read, _) = against("read", &[LOST], |client| client.read_file("/log"));
         assert_eq!(ffsd_exit(&read.unwrap_err()), 7);
+        const ABSENT: &str = "{\"ok\":false,\"code\":\"NOT_FOUND\",\"message\":\"/log\"}\n";
+        let (read, _) = against("absent", &[ABSENT], |client| client.read_file("/log"));
+        assert_eq!(ffsd_exit(&read.unwrap_err()), 3);
     }
 
     #[test]

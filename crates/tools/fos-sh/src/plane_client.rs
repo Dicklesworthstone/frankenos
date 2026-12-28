@@ -445,6 +445,14 @@ pub struct PlaneReply {
     pub data: JsonVal,
 }
 
+impl PlaneReply {
+    /// Returns the mediation posture reported by the plane in `meta.posture`
+    /// (or `meta.mediation_posture`), or `None` when omitted by the reply.
+    pub fn observed_posture(&self) -> Option<&str> {
+        (!self.posture.is_empty()).then_some(self.posture.as_str())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlaneError {
     NotConnected,
@@ -1481,12 +1489,18 @@ impl PlaneClient {
             });
         }
 
-        let posture = parsed
+        let posture = match parsed
             .get("meta")
             .and_then(|m| m.get("posture").or_else(|| m.get("mediation_posture")))
-            .and_then(JsonVal::as_str)
-            .unwrap_or("UNKNOWN")
-            .to_string();
+        {
+            None | Some(JsonVal::Null) => String::new(),
+            Some(JsonVal::Str(s)) if !s.is_empty() => s.clone(),
+            Some(_) => {
+                return Err(PlaneError::MalformedReply(
+                    "reply `meta.posture` must be a non-empty string".into(),
+                ));
+            }
+        };
 
         let ok = parsed.get("ok").and_then(JsonVal::as_bool);
         let swarm = matches!(method, "workspace.swarm.run" | "workspace.swarm.status");

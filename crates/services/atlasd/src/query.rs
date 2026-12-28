@@ -4001,6 +4001,7 @@ mod tests {
             WitnessKind::OpCommit,
             JsonValue::obj(vec![
                 ("method", JsonValue::str_val("mail.mark_read")),
+                ("message_id", JsonValue::str_val("msg_1")),
                 ("receipt", mark_read_receipt(false)),
             ]),
         );
@@ -4128,6 +4129,7 @@ mod tests {
             WitnessKind::OpCommit,
             JsonValue::obj(vec![
                 ("method", JsonValue::str_val("mail.ack")),
+                ("message_id", JsonValue::str_val("msg_1")),
                 ("receipt", ack_receipt(false)),
             ]),
         );

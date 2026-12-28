@@ -608,6 +608,9 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
             FfsdError::Stopped(msg) => {
                 error_json("OUTCOME_UNKNOWN", msg, self.mount_gen, self.durable_seq)
             }
+            FfsdError::NotFound(msg) => {
+                error_json("NOT_FOUND", msg, self.mount_gen, self.durable_seq)
+            }
             other => error_json(
                 "FS_ERROR",
                 &other.to_string(),

@@ -16,11 +16,12 @@ use crate::plane_client::{
 use nervec::plane_session::Deadline;
 use nervec::secret_input;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const ZONES_STATE_PATH: &str = "/var/lib/fos/zones.state";
 const MAX_CALL_DEPTH: usize = 64;
@@ -224,19 +225,15 @@ fn why_not_started(file: &[u8], host: Option<u16>) -> (&'static str, String) {
     ("CONFINEMENT_UNAVAILABLE", what.into())
 }
 
+/// Whether a volume says that a path names nothing. `ffsd` has a code for it, so its texts are never
+/// read. The shell's own image volume has only the texts below.
 fn is_ext4_not_found(err: &str) -> bool {
-    let mut body = err.strip_prefix("FS_ERROR: ").unwrap_or(err);
-    if let Some(inner) = body
-        .strip_prefix("Io(\"")
-        .and_then(|s| s.strip_suffix("\")"))
-    {
-        body = inner;
-    }
-    body.starts_with("no such file:")
-        || body.starts_with("no such directory:")
-        || body.starts_with("path not found:")
-        || (body.starts_with("entry `") && body.ends_with("` not found"))
-        || err.starts_with("NOT_FOUND:")
+    err.starts_with("NOT_FOUND: ")
+        || err.starts_with("no such file: ")
+        || err.starts_with("no such directory: ")
+        || err.starts_with("path not found: ")
+        || err.starts_with("source not found: ")
+        || (err.starts_with("entry `") && err.ends_with("` not found"))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -681,7 +678,9 @@ impl ShellState {
                 self.zones = ZoneRegistryState::decode(text)
                     .map_err(|e| format!("corrupt {ZONES_STATE_PATH}: {e}"))?;
             }
-            Err(e) if is_ext4_not_found(&e) => {}
+            Err(e) if is_ext4_not_found(&e) => {
+                self.zones = ZoneRegistryState::empty();
+            }
             Err(e) => return Err(format!("read {ZONES_STATE_PATH}: {e}")),
         }
         self.ext4_root_path = Some(path);
@@ -717,7 +716,9 @@ impl ShellState {
                 self.zones = ZoneRegistryState::decode(text)
                     .map_err(|e| format!("corrupt {ZONES_STATE_PATH}: {e}"))?;
             }
-            Err(e) if is_ext4_not_found(&e) => {}
+            Err(e) if is_ext4_not_found(&e) => {
+                self.zones = ZoneRegistryState::empty();
+            }
             Err(e) => return Err(format!("read {ZONES_STATE_PATH}: {e}")),
         }
         self.ffsd_client = Some(client);
@@ -1125,7 +1126,9 @@ impl ShellState {
                     self.zones = ZoneRegistryState::decode(text)
                         .map_err(|e| format!("corrupt {ZONES_STATE_PATH}: {e}"))?;
                 }
-                Err(e) if is_ext4_not_found(&e) => {}
+                Err(e) if is_ext4_not_found(&e) => {
+                    self.zones = ZoneRegistryState::empty();
+                }
                 Err(e) => return Err(format!("read {ZONES_STATE_PATH}: {e}")),
             }
         }
@@ -1165,6 +1168,18 @@ impl ShellState {
         let ast = parse_script(script).map_err(|e| e.to_string())?;
         let mut stdout = String::new();
         let mut stderr = String::new();
+        if command_has_background(&ast) {
+            stderr.push_str("fos-sh: background execution ('&') is not supported\n");
+            self.return_requested = None;
+            self.last_status = 2;
+            return Ok(ExecResult {
+                exit_code: 2,
+                stdout,
+                stderr,
+                job_regions_closed: self.job_regions_closed,
+                last_region_quiescent: self.last_region_quiescent,
+            });
+        }
         let code = self.eval_command(&ast, "", &mut stdout, &mut stderr);
         self.return_requested = None;
         self.last_status = code;
@@ -1194,6 +1209,11 @@ impl ShellState {
             Command::List(items) => {
                 let mut status = 0;
                 for item in items {
+                    if item.background {
+                        stderr.push_str("fos-sh: background execution ('&') is not supported\n");
+                        self.last_status = 2;
+                        return 2;
+                    }
                     status = self.eval_command(&item.cmd, stdin, stdout, stderr);
                     self.last_status = status;
                     if self.exit_requested.is_some() || self.return_requested.is_some() {
@@ -2691,35 +2711,57 @@ impl ShellState {
                 stderr.push_str(&format!("touch: {f}: {e}\n"));
                 return 1;
             }
-            let res = if self.has_ext4_root() {
-                self.resolve_ext4_path_checked(f).and_then(|p| {
-                    let mut vol = self.open_ext4()?;
-                    match vol.stat(&p) {
-                        Ok(_) => Ok(()),
-                        Err(e) if e.contains("not found") || e.contains("NOT_FOUND") => {
-                            vol.write_file(&p, b"").map(|_| ())
+            if let Some(client) = &self.ffsd_client {
+                let p = match self.resolve_ext4_path_checked(f) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        stderr.push_str(&format!("touch: {f}: {e}\n"));
+                        return 1;
+                    }
+                };
+                match client.stat(&p) {
+                    Ok(_) => {
+                        stderr.push_str(&format!(
+                            "touch: {f}: UNSUPPORTED: ffsd does not support updating file timestamps\n"
+                        ));
+                        return UNSUPPORTED;
+                    }
+                    Err(e) if is_ext4_not_found(&e) => {
+                        // Another client can create the file after this question. A write would
+                        // empty it, and nothing appended leaves its bytes as they are.
+                        if let Err(w) = client.append_file(&p, b"") {
+                            stderr.push_str(&format!("touch: {f}: {w}\n"));
+                            return 1;
                         }
+                    }
+                    Err(e) => {
+                        stderr.push_str(&format!("touch: {f}: {e}\n"));
+                        return 1;
+                    }
+                }
+                continue;
+            }
+            let res = if let Some(img_path) = self.ext4_root_path.as_deref() {
+                self.resolve_ext4_path_checked(f).and_then(|p| {
+                    let mut vol = Ext4Volume::open_file(img_path)?;
+                    match vol.stat(&p) {
+                        Ok(_) => {
+                            let now = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map_err(|e| format!("system clock error: {e}"))?;
+                            let ts = u32::try_from(now.as_secs()).unwrap_or(u32::MAX);
+                            vol.set_mtime(&p, ts)
+                        }
+                        Err(e) if is_ext4_not_found(&e) => vol.write_file(&p, b"").map(|_| ()),
                         Err(e) => Err(e),
                     }
                 })
             } else if self.zone_host_root.is_some() {
                 self.resolve_host_zone_path(f)
-                    .and_then(|p| match fs::symlink_metadata(&p) {
-                        Ok(_) => Ok(()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            fs::write(&p, b"").map_err(|w| w.to_string())
-                        }
-                        Err(e) => Err(e.to_string()),
-                    })
+                    .and_then(|p| touch_host_path(&p))
             } else {
                 self.check_host_fs_allowed()
-                    .and_then(|()| match fs::metadata(f) {
-                        Ok(_) => Ok(()),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            fs::write(f, b"").map_err(|w| w.to_string())
-                        }
-                        Err(e) => Err(e.to_string()),
-                    })
+                    .and_then(|()| touch_host_path(Path::new(f)))
             };
             if let Err(e) = res {
                 stderr.push_str(&format!("touch: {f}: {e}\n"));
@@ -4240,7 +4282,13 @@ impl ShellState {
             .or(list_res.as_ref().ok());
         let has_answered = answered_rep.is_some();
         let base_env = answered_rep.and_then(|r| parse_json(&r.raw_envelope).ok());
-        let posture = answered_rep.map_or_else(|| "UNKNOWN".to_string(), |r| r.posture.clone());
+        let observed_posture: Option<String> = [
+            &ws_res, &svc_res, &crash_res, &doc_res, &conf_res, &exp_res, &cap_res, &list_res,
+        ]
+        .into_iter()
+        .filter_map(|r| r.as_ref().ok())
+        .find_map(PlaneReply::observed_posture)
+        .map(str::to_owned);
         let env_field = |key: &str, fallback: JsonVal| -> JsonVal {
             base_env
                 .as_ref()
@@ -4502,9 +4550,21 @@ impl ShellState {
             }
         };
 
+        // What `fos doctor` would say: the verdict that is not "passed", and its exit code.
+        let mut doctor_verdict: Option<(String, i32)> = None;
+        let mut doctor_any_passed = false;
+        let mut doctor_unknown_status: Option<String> = None;
         let (doctor_obj, doc_issues_res): (JsonVal, Result<i64, String>) = match &doc_res {
             Ok(doc) => {
                 let overall_r = req_str(&doc.data, "overall_status").map(str::to_string);
+                if let Ok(ref ov) = overall_r
+                    && !matches!(ov.as_str(), "passed" | "failed" | "did-not-run")
+                {
+                    doctor_unknown_status = Some(format!(
+                        "plane.doctor returned unknown overall_status `{}`",
+                        visible(ov)
+                    ));
+                }
                 let ready_r = req_i64(&doc.data, "services_ready");
                 let total_r = req_i64(&doc.data, "services_total");
                 let issues_r: Result<Vec<JsonVal>, String> = (|| {
@@ -4513,6 +4573,15 @@ impl ShellState {
                     for f in findings {
                         let _cid = req_str(f, "check_id")?;
                         let st = req_str(f, "status")?;
+                        if !matches!(st, "passed" | "failed" | "did-not-run") {
+                            if doctor_unknown_status.is_none() {
+                                doctor_unknown_status = Some(format!(
+                                    "plane.doctor returned unknown finding status `{}`",
+                                    visible(st)
+                                ));
+                            }
+                            return Err("status".to_string());
+                        }
                         let _inv = req_str(f, "invariant")?;
                         let _sev = req_str(f, "severity")?;
                         let _repair = opt_str(f, "repair_action")?;
@@ -4522,67 +4591,92 @@ impl ShellState {
                                 return Err("missing_prerequisites".to_string());
                             }
                         }
-                        if st != "passed" {
+                        if st == "passed" {
+                            doctor_any_passed = true;
+                        } else {
                             issues.push(f.clone());
                         }
                     }
                     Ok(issues)
                 })();
-                match (overall_r, ready_r, total_r, issues_r) {
-                    (Ok(overall), Ok(doc_ready), Ok(doc_total), Ok(issues)) => {
-                        let n_issues = issues.len() as i64;
-                        (
-                            JsonVal::obj(vec![
-                                ("state", JsonVal::s("known")),
-                                ("overall_status", JsonVal::s(&overall)),
-                                ("services_ready", JsonVal::Int(doc_ready)),
-                                ("services_total", JsonVal::Int(doc_total)),
-                                ("issues_count", JsonVal::Int(n_issues)),
-                                ("issues", JsonVal::Arr(issues)),
-                            ]),
-                            Ok(n_issues),
-                        )
-                    }
-                    (o_r, r_r, t_r, i_r) => {
-                        let mut missing = Vec::new();
-                        if let Err(ref f) = o_r {
-                            missing.push(f.as_str());
+                if let Some(ref why) = doctor_unknown_status {
+                    (
+                        JsonVal::obj(vec![
+                            ("state", JsonVal::s("unknown")),
+                            ("reason", JsonVal::s(why)),
+                            ("overall_status", JsonVal::Null),
+                            (
+                                "services_ready",
+                                ready_r.ok().map_or(JsonVal::Null, JsonVal::Int),
+                            ),
+                            (
+                                "services_total",
+                                total_r.ok().map_or(JsonVal::Null, JsonVal::Int),
+                            ),
+                            ("issues_count", JsonVal::Null),
+                            ("issues", JsonVal::Null),
+                        ]),
+                        Err(why.clone()),
+                    )
+                } else {
+                    match (overall_r, ready_r, total_r, issues_r) {
+                        (Ok(overall), Ok(doc_ready), Ok(doc_total), Ok(issues)) => {
+                            let exit = doctor_exit(&overall, doctor_any_passed);
+                            doctor_verdict = (exit != 0).then(|| (overall.clone(), exit));
+                            let n_issues = issues.len() as i64;
+                            (
+                                JsonVal::obj(vec![
+                                    ("state", JsonVal::s("known")),
+                                    ("overall_status", JsonVal::s(&overall)),
+                                    ("services_ready", JsonVal::Int(doc_ready)),
+                                    ("services_total", JsonVal::Int(doc_total)),
+                                    ("issues_count", JsonVal::Int(n_issues)),
+                                    ("issues", JsonVal::Arr(issues)),
+                                ]),
+                                Ok(n_issues),
+                            )
                         }
-                        if let Err(ref f) = r_r {
-                            missing.push(f.as_str());
+                        (o_r, r_r, t_r, i_r) => {
+                            let mut missing = Vec::new();
+                            if let Err(ref f) = o_r {
+                                missing.push(f.as_str());
+                            }
+                            if let Err(ref f) = r_r {
+                                missing.push(f.as_str());
+                            }
+                            if let Err(ref f) = t_r {
+                                missing.push(f.as_str());
+                            }
+                            if let Err(ref f) = i_r {
+                                missing.push(f.as_str());
+                            }
+                            let why = format!(
+                                "plane.doctor missing or invalid field `{}`",
+                                missing.join(", ")
+                            );
+                            partial_reasons.push(why.clone());
+                            (
+                                JsonVal::obj(vec![
+                                    ("state", JsonVal::s("unknown")),
+                                    ("reason", JsonVal::s(&why)),
+                                    (
+                                        "overall_status",
+                                        o_r.ok().map_or(JsonVal::Null, JsonVal::Str),
+                                    ),
+                                    (
+                                        "services_ready",
+                                        r_r.ok().map_or(JsonVal::Null, JsonVal::Int),
+                                    ),
+                                    (
+                                        "services_total",
+                                        t_r.ok().map_or(JsonVal::Null, JsonVal::Int),
+                                    ),
+                                    ("issues_count", JsonVal::Null),
+                                    ("issues", i_r.ok().map_or(JsonVal::Null, JsonVal::Arr)),
+                                ]),
+                                Err(why),
+                            )
                         }
-                        if let Err(ref f) = t_r {
-                            missing.push(f.as_str());
-                        }
-                        if let Err(ref f) = i_r {
-                            missing.push(f.as_str());
-                        }
-                        let why = format!(
-                            "plane.doctor missing or invalid field `{}`",
-                            missing.join(", ")
-                        );
-                        partial_reasons.push(why.clone());
-                        (
-                            JsonVal::obj(vec![
-                                ("state", JsonVal::s("unknown")),
-                                ("reason", JsonVal::s(&why)),
-                                (
-                                    "overall_status",
-                                    o_r.ok().map_or(JsonVal::Null, JsonVal::Str),
-                                ),
-                                (
-                                    "services_ready",
-                                    r_r.ok().map_or(JsonVal::Null, JsonVal::Int),
-                                ),
-                                (
-                                    "services_total",
-                                    t_r.ok().map_or(JsonVal::Null, JsonVal::Int),
-                                ),
-                                ("issues_count", JsonVal::Null),
-                                ("issues", i_r.ok().map_or(JsonVal::Null, JsonVal::Arr)),
-                            ]),
-                            Err(why),
-                        )
                     }
                 }
             }
@@ -5054,11 +5148,22 @@ impl ShellState {
             data_fields.extend(ws_entries);
         }
         let plane_obj = if has_answered {
-            JsonVal::obj(vec![
-                ("state", JsonVal::s("known")),
-                ("connected", JsonVal::Bool(true)),
-                ("posture", JsonVal::s(&posture)),
-            ])
+            if let Some(ref posture) = observed_posture {
+                JsonVal::obj(vec![
+                    ("state", JsonVal::s("known")),
+                    ("connected", JsonVal::Bool(true)),
+                    ("posture", JsonVal::s(posture)),
+                ])
+            } else {
+                let why = "plane reply missing meta.posture".to_string();
+                partial_reasons.push(why.clone());
+                JsonVal::obj(vec![
+                    ("state", JsonVal::s("unknown")),
+                    ("connected", JsonVal::Bool(true)),
+                    ("posture", JsonVal::Null),
+                    ("reason", JsonVal::s(&why)),
+                ])
+            }
         } else {
             let reason = svc_res
                 .as_ref()
@@ -5092,13 +5197,26 @@ impl ShellState {
         if !partial_reasons.is_empty() && capsule_receipt_failed {
             partial_reasons.push("capsule.assemble: receipt verification failed".to_string());
         }
+        if let Some((verdict, _)) = &doctor_verdict
+            && !partial_reasons.is_empty()
+        {
+            partial_reasons.push(format!("plane.doctor: overall_status={verdict}"));
+        }
         let partial_msg = (!partial_reasons.is_empty()).then(|| {
             format!(
                 "one or more situation sources were refused or incomplete: {}",
                 visible(&partial_reasons.join("; "))
             )
         });
-        let (err_code, err_class, err_msg, exit_code) = if let Some(ref msg) = partial_msg {
+        let (err_code, err_class, err_msg, exit_code) = if let Some(ref msg) = doctor_unknown_status
+        {
+            (
+                Some("MALFORMED_REPLY"),
+                Some("integrity"),
+                Some(msg.as_str()),
+                INTEGRITY,
+            )
+        } else if let Some(ref msg) = partial_msg {
             (
                 Some("PARTIAL_SITUATION"),
                 Some("partial"),
@@ -5113,7 +5231,10 @@ impl ShellState {
                 FINDINGS,
             )
         } else {
-            (None, None, None, 0)
+            // Every source answered, so the reply is whole. As with `fos doctor`, a verdict
+            // changes only the exit code.
+            let exit_code = doctor_verdict.as_ref().map_or(0, |(_, exit)| *exit);
+            (None, None, None, exit_code)
         };
         if want_json {
             let mut env_fields = vec![
@@ -5129,7 +5250,12 @@ impl ShellState {
                         "meta",
                         JsonVal::obj(vec![
                             ("embedding", JsonVal::s("Hosted")),
-                            ("posture", JsonVal::s(&posture)),
+                            (
+                                "posture",
+                                observed_posture
+                                    .as_deref()
+                                    .map_or(JsonVal::Null, JsonVal::s),
+                            ),
                         ]),
                     ),
                 ),
@@ -5154,6 +5280,10 @@ impl ShellState {
             Self::render_situation_text(&data, stdout);
             if let (Some(code), Some(msg)) = (err_code, err_msg) {
                 stderr.push_str(&format!("{code}: {msg}\n"));
+            } else if let Some((verdict, _)) = &doctor_verdict {
+                stderr.push_str(&format!(
+                    "plane.doctor: overall_status={verdict}. See `fos doctor`\n"
+                ));
             }
         }
         exit_code
@@ -5546,7 +5676,7 @@ impl ShellState {
                     stderr.push_str("usage: fos service start <name> [--json]\n");
                     return 2;
                 };
-                self.call_hosted_plane_checked(
+                self.call_hosted_plane_outcome(
                     "fos service start",
                     "operator",
                     "service.start",
@@ -5555,13 +5685,33 @@ impl ShellState {
                     stdout,
                     stderr,
                     |rep| {
-                        let pid = req_i64(&rep.data, "pid")?;
-                        let rid = req_i64(&rep.data, "region_id")?;
-                        let generation = req_i64(&rep.data, "generation")?;
-                        let tok = opt_str(&rep.data, "active_token")?.unwrap_or("-");
-                        Ok(format!(
-                            "started={name} pid={pid} region={rid} gen={generation} active_token={tok}\n"
-                        ))
+                        let parsed: Result<(bool, String), String> = (|| {
+                            let state = req_str(&rep.data, "state")?;
+                            let ping_ok = req_bool(&rep.data, "ping_ok")?;
+                            let pid = req_i64(&rep.data, "pid")?;
+                            let rid = req_i64(&rep.data, "region_id")?;
+                            let generation = req_i64(&rep.data, "generation")?;
+                            let tok = opt_str(&rep.data, "active_token")?.unwrap_or("-");
+                            let healthy = ping_ok && state == "ready";
+                            let text = if healthy {
+                                format!(
+                                    "started={name} pid={pid} region={rid} gen={generation} active_token={tok}\n"
+                                )
+                            } else {
+                                format!(
+                                    "started={name} state={state} ping_ok={ping_ok} pid={pid} region={rid} gen={generation} active_token={tok}\n"
+                                )
+                            };
+                            Ok((healthy, text))
+                        })();
+                        match parsed {
+                            Ok((true, text)) => CheckedOutcome::Ok(text),
+                            Ok((false, text)) => CheckedOutcome::WithExit {
+                                code: FINDINGS,
+                                text,
+                            },
+                            Err(field) => CheckedOutcome::Malformed(field),
+                        }
                     },
                 )
             }
@@ -5582,7 +5732,7 @@ impl ShellState {
                     "service.stop"
                 };
                 let cmd_label = format!("fos service {action}");
-                self.call_hosted_plane_checked(
+                self.call_hosted_plane_outcome(
                     &cmd_label,
                     "operator",
                     method,
@@ -5591,14 +5741,27 @@ impl ShellState {
                     stdout,
                     stderr,
                     |rep| {
-                        let reaped = req_bool(&rep.data, "reaped")?;
-                        let old_pid = opt_i64(&rep.data, "old_pid")?
-                            .map_or_else(|| "-".to_string(), |p| p.to_string());
-                        let rid = req_i64(&rep.data, "retired_region")?;
-                        let tok = opt_str(&rep.data, "retired_token")?.unwrap_or("-");
-                        Ok(format!(
-                            "{action}={name} old_pid={old_pid} reaped={reaped} retired_region={rid} retired_token={tok}\n"
-                        ))
+                        let parsed: Result<(bool, String), String> = (|| {
+                            let reaped = req_bool(&rep.data, "reaped")?;
+                            let old_pid = opt_i64(&rep.data, "old_pid")?
+                                .map_or_else(|| "-".to_string(), |p| p.to_string());
+                            let rid = req_i64(&rep.data, "retired_region")?;
+                            let tok = opt_str(&rep.data, "retired_token")?.unwrap_or("-");
+                            Ok((
+                                reaped,
+                                format!(
+                                    "{action}={name} old_pid={old_pid} reaped={reaped} retired_region={rid} retired_token={tok}\n"
+                                ),
+                            ))
+                        })();
+                        match parsed {
+                            Ok((true, text)) => CheckedOutcome::Ok(text),
+                            Ok((false, text)) => CheckedOutcome::WithExit {
+                                code: FINDINGS,
+                                text,
+                            },
+                            Err(field) => CheckedOutcome::Malformed(field),
+                        }
                     },
                 )
             }
@@ -5607,7 +5770,7 @@ impl ShellState {
                     stderr.push_str("usage: fos service restart <name> [--json]\n");
                     return 2;
                 };
-                self.call_hosted_plane_checked(
+                self.call_hosted_plane_outcome(
                     "fos service restart",
                     "operator",
                     "service.restart",
@@ -5616,17 +5779,43 @@ impl ShellState {
                     stdout,
                     stderr,
                     |rep| {
-                        let old_pid = opt_i64(&rep.data, "old_pid")?
-                            .map_or_else(|| "-".to_string(), |p| p.to_string());
-                        let new_pid = req_i64(&rep.data, "new_pid")?;
-                        let old_r = req_i64(&rep.data, "old_region")?;
-                        let new_r = req_i64(&rep.data, "new_region")?;
-                        let generation = req_i64(&rep.data, "generation")?;
-                        let ret_tok = opt_str(&rep.data, "retired_token")?.unwrap_or("-");
-                        let act_tok = opt_str(&rep.data, "active_token")?.unwrap_or("-");
-                        Ok(format!(
-                            "restarted={name} old_pid={old_pid} new_pid={new_pid} old_region={old_r} new_region={new_r} gen={generation} retired_token={ret_tok} active_token={act_tok}\n"
-                        ))
+                        let parsed: Result<(bool, String), String> = (|| {
+                            let reaped_old = req_bool(&rep.data, "reaped_old")?;
+                            let ping_ok = req_bool(&rep.data, "ping_ok")?;
+                            let old_pid = opt_i64(&rep.data, "old_pid")?
+                                .map_or_else(|| "-".to_string(), |p| p.to_string());
+                            let new_pid = req_i64(&rep.data, "new_pid")?;
+                            let old_r = req_i64(&rep.data, "old_region")?;
+                            let new_r = req_i64(&rep.data, "new_region")?;
+                            let generation = req_i64(&rep.data, "generation")?;
+                            let ret_tok = opt_str(&rep.data, "retired_token")?.unwrap_or("-");
+                            // The plane keeps it back if the caller's session ended meanwhile.
+                            let act_tok = match rep.data.get("active_token") {
+                                Some(token) if req_str(token, "state") == Ok("Withheld") => {
+                                    "withheld"
+                                }
+                                _ => opt_str(&rep.data, "active_token")?.unwrap_or("-"),
+                            };
+                            let healthy = reaped_old && ping_ok;
+                            let text = if healthy {
+                                format!(
+                                    "restarted={name} old_pid={old_pid} new_pid={new_pid} old_region={old_r} new_region={new_r} gen={generation} retired_token={ret_tok} active_token={act_tok}\n"
+                                )
+                            } else {
+                                format!(
+                                    "restarted={name} reaped_old={reaped_old} ping_ok={ping_ok} old_pid={old_pid} new_pid={new_pid} old_region={old_r} new_region={new_r} gen={generation} retired_token={ret_tok} active_token={act_tok}\n"
+                                )
+                            };
+                            Ok((healthy, text))
+                        })();
+                        match parsed {
+                            Ok((true, text)) => CheckedOutcome::Ok(text),
+                            Ok((false, text)) => CheckedOutcome::WithExit {
+                                code: FINDINGS,
+                                text,
+                            },
+                            Err(field) => CheckedOutcome::Malformed(field),
+                        }
                     },
                 )
             }
@@ -5635,7 +5824,7 @@ impl ShellState {
                     stderr.push_str("usage: fos service ping <name> [--json]\n");
                     return 2;
                 };
-                self.call_hosted_plane_checked(
+                self.call_hosted_plane_outcome(
                     "fos service ping",
                     "operator",
                     "service.ping",
@@ -5644,13 +5833,28 @@ impl ShellState {
                     stdout,
                     stderr,
                     |rep| {
-                        let pid = req_i64(&rep.data, "pid")?;
-                        let rid = req_i64(&rep.data, "region_id")?;
-                        let generation = req_i64(&rep.data, "generation")?;
-                        if !req_bool(&rep.data, "pong")? {
-                            return Err("pong".to_string());
+                        let parsed: Result<(bool, String), String> = (|| {
+                            let pid = req_i64(&rep.data, "pid")?;
+                            let rid = req_i64(&rep.data, "region_id")?;
+                            let generation = req_i64(&rep.data, "generation")?;
+                            let pong = req_bool(&rep.data, "pong")?;
+                            let text = if pong {
+                                format!("pong={name} pid={pid} region={rid} gen={generation}\n")
+                            } else {
+                                format!(
+                                    "pong={name} ok=false pid={pid} region={rid} gen={generation}\n"
+                                )
+                            };
+                            Ok((pong, text))
+                        })();
+                        match parsed {
+                            Ok((true, text)) => CheckedOutcome::Ok(text),
+                            Ok((false, text)) => CheckedOutcome::WithExit {
+                                code: FINDINGS,
+                                text,
+                            },
+                            Err(field) => CheckedOutcome::Malformed(field),
                         }
-                        Ok(format!("pong={name} pid={pid} region={rid} gen={generation}\n"))
                     },
                 )
             }
@@ -5847,22 +6051,18 @@ impl ShellState {
             }
             if mode == DryRunSupport::EffectPreview {
                 let preview_text: Result<String, String> = (|| {
-                    let needs = opt_bool(&rep.data, "needs_approval")?;
-                    let (eff_method, eff_target) = match rep.data.get("effect") {
-                        None | Some(JsonVal::Null) => (method, "-"),
-                        Some(eff @ JsonVal::Obj(_)) => (
-                            opt_str(eff, "method")
-                                .map_err(|_| "effect.method".to_string())?
-                                .unwrap_or(method),
-                            opt_str(eff, "target")
-                                .map_err(|_| "effect.target".to_string())?
-                                .unwrap_or("-"),
-                        ),
-                        Some(_) => return Err("effect".to_string()),
-                    };
-                    let needs_str = needs.map_or("unknown", |b| if b { "true" } else { "false" });
+                    let needs = req_bool(&rep.data, "needs_approval")?;
+                    let eff = rep
+                        .data
+                        .get("effect")
+                        .filter(|v| matches!(v, JsonVal::Obj(_)))
+                        .ok_or_else(|| "effect".to_string())?;
+                    let eff_method =
+                        req_str(eff, "method").map_err(|_| "effect.method".to_string())?;
+                    let eff_target =
+                        req_str(eff, "target").map_err(|_| "effect.target".to_string())?;
                     Ok(format!(
-                        "dry-run {cmd} method={eff_method} target={eff_target} needs_approval={needs_str}\n"
+                        "dry-run {cmd} method={eff_method} target={eff_target} needs_approval={needs}\n"
                     ))
                 })();
                 let text = match preview_text {
@@ -5889,32 +6089,34 @@ impl ShellState {
                 return 0;
             }
         }
-        match evaluate(&rep) {
-            CheckedOutcome::Ok(text) => {
-                if want_json {
-                    stdout.push_str(&rep.raw_envelope);
-                    stdout.push('\n');
-                } else {
-                    for warning in warnings_in(&rep.raw_envelope) {
-                        stderr.push_str(&format!("{}\n", visible(&warning)));
-                    }
-                    stdout.push_str(&text);
-                }
-                0
+        let (code, text) = match evaluate(&rep) {
+            CheckedOutcome::Ok(text) => (0, text),
+            CheckedOutcome::WithExit { code, text } => (code, text),
+            CheckedOutcome::Malformed(field) => {
+                return emit_malformed_reply(
+                    cmd,
+                    &format!("missing or invalid field `{field}`"),
+                    want_json,
+                    stdout,
+                    stderr,
+                );
             }
-            CheckedOutcome::Malformed(field) => emit_malformed_reply(
-                cmd,
-                &format!("missing or invalid field `{field}`"),
-                want_json,
-                stdout,
-                stderr,
-            ),
             CheckedOutcome::Refused {
                 code,
                 class,
                 message,
-            } => emit_shell_refusal(code, class, &message, want_json, stdout, stderr),
+            } => return emit_shell_refusal(code, class, &message, want_json, stdout, stderr),
+        };
+        if want_json {
+            stdout.push_str(&rep.raw_envelope);
+            stdout.push('\n');
+        } else {
+            for warning in warnings_in(&rep.raw_envelope) {
+                stderr.push_str(&format!("{}\n", visible(&warning)));
+            }
+            stdout.push_str(&text);
         }
+        code
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6316,7 +6518,7 @@ impl ShellState {
                     fields.push(field);
                 }
                 let is_dry_run = self.dry_run.is_some();
-                self.call_hosted_plane_checked(
+                self.call_hosted_plane_outcome(
                     "fos atlas rebuild",
                     "operator",
                     "atlas.rebuild",
@@ -6325,22 +6527,40 @@ impl ShellState {
                     stdout,
                     stderr,
                     |rep| {
-                        let applied = req_i64(&rep.data, "applied_seq")?;
-                        let replaced = opt_i64(&rep.data, "replaced_seq")?
-                            .map_or_else(|| "-".to_string(), |n| n.to_string());
-                        let matched = req_bool(&rep.data, "matched_live_cut")?;
-                        let dry_run = opt_bool(&rep.data, "dry_run")?.unwrap_or(false);
-                        if !is_dry_run && dry_run {
-                            return Err("dry_run".to_string());
-                        }
-                        Ok(format!(
-                            "atlas {} seq={applied} replaced={replaced} matched={matched}\n",
-                            if dry_run {
-                                "would be rebuilt"
-                            } else {
-                                "rebuilt"
+                        let parsed: Result<(bool, String), String> = (|| {
+                            let applied = req_i64(&rep.data, "applied_seq")?;
+                            let replaced = opt_i64(&rep.data, "replaced_seq")?
+                                .map_or_else(|| "-".to_string(), |n| n.to_string());
+                            let matched = req_bool(&rep.data, "matched_live_cut")?;
+                            let dry_run = opt_bool(&rep.data, "dry_run")?.unwrap_or(false);
+                            if !is_dry_run && dry_run {
+                                return Err("dry_run".to_string());
+                            }
+                            let mut text = format!(
+                                "atlas {} seq={applied} replaced={replaced} matched={matched}\n",
+                                if dry_run {
+                                    "would be rebuilt"
+                                } else {
+                                    "rebuilt"
+                                },
+                            );
+                            if !matched {
+                                text.push_str(if dry_run {
+                                    "the view in use differs from the log. Nothing was replaced: run it without --dry-run\n"
+                                } else {
+                                    "the view in use differed from the log and was replaced\n"
+                                });
+                            }
+                            Ok((matched, text))
+                        })();
+                        match parsed {
+                            Ok((true, text)) => CheckedOutcome::Ok(text),
+                            Ok((false, text)) => CheckedOutcome::WithExit {
+                                code: FINDINGS,
+                                text,
                             },
-                        ))
+                            Err(field) => CheckedOutcome::Malformed(field),
+                        }
                     },
                 )
             }
@@ -6402,10 +6622,12 @@ impl ShellState {
                             .ok_or_else(|| "atlas.cut_digest".to_string())?;
                         let cut = req_str(atlas, "cut_digest")
                             .map_err(|_| "atlas.cut_digest".to_string())?;
+                        let Some(posture) = rep.observed_posture() else {
+                            return Err("meta.posture".to_string());
+                        };
                         let cut_short = prefix_utf8(cut, 16);
                         Ok(format!(
-                            "atlas matches={count} cut={cut_short} posture={}\n",
-                            rep.posture
+                            "atlas matches={count} cut={cut_short} posture={posture}\n"
                         ))
                     },
                 )
@@ -6466,10 +6688,21 @@ impl ShellState {
                     stderr,
                     |rep| {
                         let confirmed_agent = req_str(&rep.data, "agent")?;
+                        let child_budget = rep
+                            .data
+                            .get("child_budget")
+                            .filter(|v| matches!(v, JsonVal::Obj(_)))
+                            .ok_or_else(|| "child_budget".to_string())?;
+                        let confirmed_amount = req_i64(child_budget, "total_grant")
+                            .map_err(|_| "child_budget.total_grant".to_string())?;
+                        let confirmed_cleanup = req_i64(child_budget, "cleanup_reserve")
+                            .map_err(|_| "child_budget.cleanup_reserve".to_string())?;
+                        let confirmed_final = req_i64(child_budget, "final_turn_reserve")
+                            .map_err(|_| "child_budget.final_turn_reserve".to_string())?;
                         let _avail = req_i64(&rep.data, "root_available_after")?;
                         let _seq = req_i64(&rep.data, "witness_seq")?;
                         Ok(format!(
-                            "budget carved agent={confirmed_agent} amount={amount} cleanup={cleanup} final={final_turn}\n"
+                            "budget carved agent={confirmed_agent} amount={confirmed_amount} cleanup={confirmed_cleanup} final={confirmed_final}\n"
                         ))
                     },
                 )
@@ -6918,7 +7151,7 @@ impl ShellState {
                     stderr.push_str("usage: fos doctor [--json]\n");
                     return 2;
                 }
-                self.call_hosted_plane_checked(
+                self.call_hosted_plane_outcome(
                     "fos doctor",
                     "operator",
                     "plane.doctor",
@@ -6927,53 +7160,76 @@ impl ShellState {
                     stdout,
                     stderr,
                     |rep| {
-                        let status = req_str(&rep.data, "overall_status")?;
-                        let services_ready = req_i64(&rep.data, "services_ready")?;
-                        let services_total = req_i64(&rep.data, "services_total")?;
-                        let reads = req_i64(&rep.data, "observed_reads")?;
-                        let writes = req_i64(&rep.data, "observed_writes")?;
-                        let unchanged = req_bool(&rep.data, "tree_unchanged")?;
-                        let findings = req_arr(&rep.data, "findings")?;
-                        type Issue<'a> =
-                            (&'a str, &'a str, &'a str, &'a str, &'a str, &'a str, Vec<&'a str>);
-                        let mut issues: Vec<Issue<'_>> = Vec::new();
-                        for f in findings {
-                            let cid = req_str(f, "check_id")?;
-                            let fst = req_str(f, "status")?;
-                            let inv = req_str(f, "invariant")?;
-                            let sev = req_str(f, "severity")?;
-                            let repair = opt_str(f, "repair_action")?.unwrap_or("-");
-                            let detail = req_str(f, "detail")?;
-                            let raw_missing = req_arr(f, "missing_prerequisites")?;
-                            let mut missing = Vec::with_capacity(raw_missing.len());
-                            for item in raw_missing {
-                                let s = item
-                                    .as_str()
-                                    .ok_or_else(|| "missing_prerequisites".to_string())?;
-                                missing.push(s);
+                        let parsed: Result<(i32, String), String> = (|| {
+                            let status = req_str(&rep.data, "overall_status")?;
+                            if !matches!(status, "passed" | "failed" | "did-not-run") {
+                                return Err("overall_status".to_string());
                             }
-                            if fst != "passed" {
-                                issues.push((cid, fst, inv, sev, repair, detail, missing));
+                            let services_ready = req_i64(&rep.data, "services_ready")?;
+                            let services_total = req_i64(&rep.data, "services_total")?;
+                            let reads = req_i64(&rep.data, "observed_reads")?;
+                            let writes = req_i64(&rep.data, "observed_writes")?;
+                            let unchanged = req_bool(&rep.data, "tree_unchanged")?;
+                            let findings = req_arr(&rep.data, "findings")?;
+                            type Issue<'a> = (
+                                &'a str,
+                                &'a str,
+                                &'a str,
+                                &'a str,
+                                &'a str,
+                                &'a str,
+                                Vec<&'a str>,
+                            );
+                            let mut issues: Vec<Issue<'_>> = Vec::new();
+                            let mut any_passed = false;
+                            for f in findings {
+                                let cid = req_str(f, "check_id")?;
+                                let fst = req_str(f, "status")?;
+                                if !matches!(fst, "passed" | "failed" | "did-not-run") {
+                                    return Err("status".to_string());
+                                }
+                                let inv = req_str(f, "invariant")?;
+                                let sev = req_str(f, "severity")?;
+                                let repair = opt_str(f, "repair_action")?.unwrap_or("-");
+                                let detail = req_str(f, "detail")?;
+                                let raw_missing = req_arr(f, "missing_prerequisites")?;
+                                let mut missing = Vec::with_capacity(raw_missing.len());
+                                for item in raw_missing {
+                                    let s = item
+                                        .as_str()
+                                        .ok_or_else(|| "missing_prerequisites".to_string())?;
+                                    missing.push(s);
+                                }
+                                if fst == "passed" {
+                                    any_passed = true;
+                                } else {
+                                    issues.push((cid, fst, inv, sev, repair, detail, missing));
+                                }
                             }
+                            let mut out = format!(
+                                "doctor status={status} services_ready={services_ready}/{services_total} reads={reads} writes={writes} tree_unchanged={unchanged} checks={} issues={}\n",
+                                findings.len(),
+                                issues.len()
+                            );
+                            for (cid, fst, inv, sev, repair, detail, missing) in issues {
+                                if missing.is_empty() {
+                                    out.push_str(&format!(
+                                        "finding check={cid} status={fst} invariant={inv} severity={sev} repair={repair} detail={detail}\n"
+                                    ));
+                                } else {
+                                    out.push_str(&format!(
+                                        "finding check={cid} status={fst} invariant={inv} severity={sev} repair={repair} missing=[{}] detail={detail}\n",
+                                        missing.join(",")
+                                    ));
+                                }
+                            }
+                            Ok((doctor_exit(status, any_passed), out))
+                        })();
+                        match parsed {
+                            Ok((0, text)) => CheckedOutcome::Ok(text),
+                            Ok((code, text)) => CheckedOutcome::WithExit { code, text },
+                            Err(field) => CheckedOutcome::Malformed(field),
                         }
-                        let mut out = format!(
-                            "doctor status={status} services_ready={services_ready}/{services_total} reads={reads} writes={writes} tree_unchanged={unchanged} checks={} issues={}\n",
-                            findings.len(),
-                            issues.len()
-                        );
-                        for (cid, fst, inv, sev, repair, detail, missing) in issues {
-                            if missing.is_empty() {
-                                out.push_str(&format!(
-                                    "finding check={cid} status={fst} invariant={inv} severity={sev} repair={repair} detail={detail}\n"
-                                ));
-                            } else {
-                                out.push_str(&format!(
-                                    "finding check={cid} status={fst} invariant={inv} severity={sev} repair={repair} missing=[{}] detail={detail}\n",
-                                    missing.join(",")
-                                ));
-                            }
-                        }
-                        Ok(out)
                     },
                 )
             }
@@ -7869,9 +8125,10 @@ impl ShellState {
                             stderr,
                             |rep| {
                                 let rev = req_i64(&rep.data, "revision")?;
+                                let restored_from = req_i64(&rep.data, "restored_from")?;
                                 let head = req_str(&rep.data, "new_head")?;
                                 Ok(format!(
-                                    "config rolled-back revision={rev} restored_from={target_rev} head={head}\n"
+                                    "config rolled-back revision={rev} restored_from={restored_from} head={head}\n"
                                 ))
                             },
                         )
@@ -8010,6 +8267,9 @@ impl ShellState {
                             stderr,
                             |rep| {
                                 let outc = req_str(&rep.data, "outcome")?;
+                                if !matches!(outc, "pending" | "confirmed" | "reverted") {
+                                    return Err("outcome".to_string());
+                                }
                                 let rev = req_i64(&rep.data, "revision")?;
                                 Ok(format!("config trial outcome={outc} revision={rev}\n"))
                             },
@@ -8221,7 +8481,7 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        self.call_hosted_plane_checked(
+                        self.call_hosted_plane_outcome(
                             "fos audit use-cert",
                             "operator",
                             "audit.cert.use",
@@ -8233,16 +8493,33 @@ impl ShellState {
                             stdout,
                             stderr,
                             |rep| {
-                                let v = req_str(&rep.data, "verdict")?;
-                                let cnt = req_i64(&rep.data, "receipt_count")?;
-                                let reason = match rep.data.get("reason") {
-                                    Some(JsonVal::Str(s)) => s.as_str(),
-                                    Some(JsonVal::Null) if v == "Verified" => "-",
-                                    _ => return Err("reason".to_string()),
-                                };
-                                Ok(format!(
-                                    "audit use-cert principal={root_p} verdict={v} receipts={cnt} reason={reason} covers=reported-sends\n"
-                                ))
+                                let parsed: Result<(i32, String), String> = (|| {
+                                    let v = req_str(&rep.data, "verdict")?;
+                                    let exit_code = match v {
+                                        "Verified" => 0,
+                                        "Refuted" => FINDINGS,
+                                        "Withheld" => UNSUPPORTED,
+                                        _ => return Err("verdict".to_string()),
+                                    };
+                                    let cnt = req_i64(&rep.data, "receipt_count")?;
+                                    let reason = match rep.data.get("reason") {
+                                        Some(JsonVal::Str(s)) => s.as_str(),
+                                        Some(JsonVal::Null) if v == "Verified" => "-",
+                                        _ => return Err("reason".to_string()),
+                                    };
+                                    let covers = format_audit_covers(&rep.data)?;
+                                    Ok((
+                                        exit_code,
+                                        format!(
+                                            "audit use-cert principal={root_p} verdict={v} receipts={cnt} reason={reason} covers={covers}\n"
+                                        ),
+                                    ))
+                                })();
+                                match parsed {
+                                    Ok((0, text)) => CheckedOutcome::Ok(text),
+                                    Ok((code, text)) => CheckedOutcome::WithExit { code, text },
+                                    Err(field) => CheckedOutcome::Malformed(field),
+                                }
                             },
                         )
                     }
@@ -8265,7 +8542,7 @@ impl ShellState {
                             ("root_principal", JsonVal::s(root_p)),
                             ("protected_subtree", JsonVal::s(subtree)),
                         ];
-                        self.call_hosted_plane_checked(
+                        self.call_hosted_plane_outcome(
                             "fos audit non-use-cert",
                             "operator",
                             "audit.cert.non-use",
@@ -8274,16 +8551,33 @@ impl ShellState {
                             stdout,
                             stderr,
                             |rep| {
-                                let v = req_str(&rep.data, "verdict")?;
-                                let cnt = req_i64(&rep.data, "receipt_count")?;
-                                let reason = match rep.data.get("reason") {
-                                    Some(JsonVal::Str(s)) => s.as_str(),
-                                    Some(JsonVal::Null) if v == "Verified" => "-",
-                                    _ => return Err("reason".to_string()),
-                                };
-                                Ok(format!(
-                                    "audit non-use-cert principal={root_p} subtree={subtree} verdict={v} receipts={cnt} reason={reason} covers=changes-through-this-server\n"
-                                ))
+                                let parsed: Result<(i32, String), String> = (|| {
+                                    let v = req_str(&rep.data, "verdict")?;
+                                    let exit_code = match v {
+                                        "Verified" => 0,
+                                        "Refuted" => FINDINGS,
+                                        "Withheld" => UNSUPPORTED,
+                                        _ => return Err("verdict".to_string()),
+                                    };
+                                    let cnt = req_i64(&rep.data, "receipt_count")?;
+                                    let reason = match rep.data.get("reason") {
+                                        Some(JsonVal::Str(s)) => s.as_str(),
+                                        Some(JsonVal::Null) if v == "Verified" => "-",
+                                        _ => return Err("reason".to_string()),
+                                    };
+                                    let covers = format_audit_covers(&rep.data)?;
+                                    Ok((
+                                        exit_code,
+                                        format!(
+                                            "audit non-use-cert principal={root_p} subtree={subtree} verdict={v} receipts={cnt} reason={reason} covers={covers}\n"
+                                        ),
+                                    ))
+                                })();
+                                match parsed {
+                                    Ok((0, text)) => CheckedOutcome::Ok(text),
+                                    Ok((code, text)) => CheckedOutcome::WithExit { code, text },
+                                    Err(field) => CheckedOutcome::Malformed(field),
+                                }
                             },
                         )
                     }
@@ -8415,7 +8709,7 @@ impl ShellState {
                                 Ok(secret) => secret,
                                 Err(code) => return code,
                             };
-                        self.call_hosted_plane_checked(
+                        self.call_hosted_plane_outcome(
                             "fos crash seal-core",
                             "operator",
                             "crash.seal-core",
@@ -8427,12 +8721,25 @@ impl ShellState {
                             stdout,
                             stderr,
                             |rep| {
-                                let bytes = req_i64(&rep.data, "ciphertext_bytes")?;
-                                let absent = req_bool(&rep.data, "plaintext_absent_in_blob")?;
-                                let egress = req_i64(&rep.data, "external_egress_bytes")?;
-                                Ok(format!(
-                                    "crash sealed id={crash_id} bytes={bytes} plaintext_absent={absent} egress={egress}\n"
-                                ))
+                                let parsed: Result<(bool, String), String> = (|| {
+                                    let bytes = req_i64(&rep.data, "ciphertext_bytes")?;
+                                    let absent = req_bool(&rep.data, "plaintext_absent_in_blob")?;
+                                    let egress = req_i64(&rep.data, "external_egress_bytes")?;
+                                    Ok((
+                                        absent,
+                                        format!(
+                                            "crash sealed id={crash_id} bytes={bytes} plaintext_absent={absent} egress={egress}\n"
+                                        ),
+                                    ))
+                                })();
+                                match parsed {
+                                    Ok((true, text)) => CheckedOutcome::Ok(text),
+                                    Ok((false, text)) => CheckedOutcome::WithExit {
+                                        code: INTEGRITY,
+                                        text,
+                                    },
+                                    Err(field) => CheckedOutcome::Malformed(field),
+                                }
                             },
                         )
                     }
@@ -8474,10 +8781,11 @@ impl ShellState {
                             stderr,
                             |rep| {
                                 let id = req_str(&rep.data, "crash_id")?;
+                                let active_slot = req_str(&rep.data, "active_slot")?;
                                 let total = req_i64(&rep.data, "harvested_count")?;
                                 let egress = req_i64(&rep.data, "external_egress_bytes")?;
                                 Ok(format!(
-                                    "crash harvested id={id} slot={slot} total={total} egress={egress}\n"
+                                    "crash harvested id={id} slot={active_slot} total={total} egress={egress}\n"
                                 ))
                             },
                         )
@@ -8712,7 +9020,7 @@ impl ShellState {
                             );
                             return 2;
                         }
-                        self.call_hosted_plane_checked(
+                        self.call_hosted_plane_outcome(
                             "fos graph query",
                             "operator",
                             "graph.query",
@@ -8724,15 +9032,28 @@ impl ShellState {
                             stdout,
                             stderr,
                             |rep| {
-                                let ncnt = req_arr(&rep.data, "reachable_nodes")?.len();
-                                let ecnt = req_arr(&rep.data, "reachable_edges")?.len();
-                                let fuel = req_i64(&rep.data, "fuel_units")?;
-                                let req = req_bool(&rep.data, "reference_equivalent")?;
-                                let dig = req_str(&rep.data, "digest")?;
-                                let short = prefix_utf8(dig, 16);
-                                Ok(format!(
-                                    "graph query root={root} nodes={ncnt} edges={ecnt} fuel={fuel} ref_eq={req} digest={short}\n"
-                                ))
+                                let parsed: Result<(bool, String), String> = (|| {
+                                    let ncnt = req_arr(&rep.data, "reachable_nodes")?.len();
+                                    let ecnt = req_arr(&rep.data, "reachable_edges")?.len();
+                                    let fuel = req_i64(&rep.data, "fuel_units")?;
+                                    let req = req_bool(&rep.data, "reference_equivalent")?;
+                                    let dig = req_str(&rep.data, "digest")?;
+                                    let short = prefix_utf8(dig, 16);
+                                    Ok((
+                                        req,
+                                        format!(
+                                            "graph query root={root} nodes={ncnt} edges={ecnt} fuel={fuel} ref_eq={req} digest={short}\n"
+                                        ),
+                                    ))
+                                })();
+                                match parsed {
+                                    Ok((true, text)) => CheckedOutcome::Ok(text),
+                                    Ok((false, text)) => CheckedOutcome::WithExit {
+                                        code: INTEGRITY,
+                                        text,
+                                    },
+                                    Err(field) => CheckedOutcome::Malformed(field),
+                                }
                             },
                         )
                     }
@@ -9131,7 +9452,7 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        self.call_hosted_plane_checked(
+                        self.call_hosted_plane_outcome(
                             "fos anchor as-of",
                             "operator",
                             "anchor.as-of",
@@ -9143,11 +9464,61 @@ impl ShellState {
                             stdout,
                             stderr,
                             |rep| {
-                                let outc = req_str(&rep.data, "outcome")?;
-                                let rkind = opt_str(&rep.data, "reason_kind")?.unwrap_or("-");
-                                Ok(format!(
-                                    "anchor as-of cut={cut_seq} table={table} outcome={outc} reason={rkind}\n"
-                                ))
+                                let outc = match req_str(&rep.data, "outcome") {
+                                    Ok(v) => v,
+                                    Err(f) => return CheckedOutcome::Malformed(f),
+                                };
+                                match outc {
+                                    "Verified" => {
+                                        let parsed: Result<String, String> = (|| {
+                                            let rep_cut = req_i64(&rep.data, "cut_seq")?;
+                                            let rep_table = req_str(&rep.data, "table")?;
+                                            let cut_hash = req_str(&rep.data, "cut_hash")?;
+                                            let result_hash = req_str(&rep.data, "result_hash")?;
+                                            Ok(format!(
+                                                "anchor as-of cut={rep_cut} table={rep_table} outcome=Verified cut_hash={} result_hash={}\n",
+                                                prefix_utf8(cut_hash, 16),
+                                                prefix_utf8(result_hash, 16),
+                                            ))
+                                        })();
+                                        match parsed {
+                                            Ok(text) => CheckedOutcome::Ok(text),
+                                            Err(field) => CheckedOutcome::Malformed(field),
+                                        }
+                                    }
+                                    "Unknown" => {
+                                        let rkind = match req_str(&rep.data, "reason_kind") {
+                                            Ok(v) => v,
+                                            Err(f) => return CheckedOutcome::Malformed(f),
+                                        };
+                                        let exit_code = match rkind {
+                                            "UncapturedLiveTable" => UNSUPPORTED,
+                                            "HistoryTruncated" | "FutureCut" => NOT_FOUND,
+                                            _ => {
+                                                return CheckedOutcome::Malformed(
+                                                    "reason_kind".to_string(),
+                                                );
+                                            }
+                                        };
+                                        let detail = match opt_str(&rep.data, "detail") {
+                                            Ok(d) => d,
+                                            Err(f) => return CheckedOutcome::Malformed(f),
+                                        };
+                                        let text = match detail {
+                                            Some(d) => format!(
+                                                "anchor as-of cut={cut_seq} table={table} outcome=Unknown reason_kind={rkind} detail={d}\n"
+                                            ),
+                                            None => format!(
+                                                "anchor as-of cut={cut_seq} table={table} outcome=Unknown reason_kind={rkind}\n"
+                                            ),
+                                        };
+                                        CheckedOutcome::WithExit {
+                                            code: exit_code,
+                                            text,
+                                        }
+                                    }
+                                    _ => CheckedOutcome::Malformed("outcome".to_string()),
+                                }
                             },
                         )
                     }
@@ -9355,7 +9726,7 @@ impl ShellState {
                     return 2;
                 };
                 match action.as_str() {
-                    "status" => self.call_hosted_plane_checked(
+                    "status" => self.call_hosted_plane_outcome(
                         "fos exposure status",
                         "operator",
                         "exposure.status",
@@ -9364,14 +9735,27 @@ impl ShellState {
                         stdout,
                         stderr,
                         |rep| {
-                            let avail = req_i64(&rep.data, "available")?;
-                            let spent = req_i64(&rep.data, "spent")?;
-                            let uns = req_i64(&rep.data, "unsettled_exposure_total")?;
-                            let cons = req_bool(&rep.data, "conserved")?;
-                            let seq = req_i64(&rep.data, "live_capture_seq")?;
-                            Ok(format!(
-                                "exposure available={avail} spent={spent} unsettled={uns} conserved={cons} capture_seq={seq}\n"
-                            ))
+                            let parsed: Result<(bool, String), String> = (|| {
+                                let avail = req_i64(&rep.data, "available")?;
+                                let spent = req_i64(&rep.data, "spent")?;
+                                let uns = req_i64(&rep.data, "unsettled_exposure_total")?;
+                                let cons = req_bool(&rep.data, "conserved")?;
+                                let seq = req_i64(&rep.data, "live_capture_seq")?;
+                                Ok((
+                                    cons,
+                                    format!(
+                                        "exposure available={avail} spent={spent} unsettled={uns} conserved={cons} capture_seq={seq}\n"
+                                    ),
+                                ))
+                            })();
+                            match parsed {
+                                Ok((true, text)) => CheckedOutcome::Ok(text),
+                                Ok((false, text)) => CheckedOutcome::WithExit {
+                                    code: INTEGRITY,
+                                    text,
+                                },
+                                Err(field) => CheckedOutcome::Malformed(field),
+                            }
                         },
                     ),
                     "grant" => {
@@ -9409,7 +9793,7 @@ impl ShellState {
                             i += 1;
                         }
                         let fields = vec![("amount", JsonVal::wide(amount))];
-                        self.call_hosted_plane_checked(
+                        self.call_hosted_plane_outcome(
                             "fos exposure grant",
                             &actor,
                             "exposure.grant",
@@ -9418,14 +9802,27 @@ impl ShellState {
                             stdout,
                             stderr,
                             |rep| {
-                                let granted = req_i64(&rep.data, "amount")?;
-                                let total = req_i64(&rep.data, "total_grant")?;
-                                let avail = req_i64(&rep.data, "available")?;
-                                let cons = req_bool(&rep.data, "conserved")?;
-                                let seq = req_i64(&rep.data, "live_capture_seq")?;
-                                Ok(format!(
-                                    "exposure granted amount={granted} total_grant={total} available={avail} conserved={cons} capture_seq={seq}\n"
-                                ))
+                                let parsed: Result<(bool, String), String> = (|| {
+                                    let granted = req_i64(&rep.data, "amount")?;
+                                    let total = req_i64(&rep.data, "total_grant")?;
+                                    let avail = req_i64(&rep.data, "available")?;
+                                    let cons = req_bool(&rep.data, "conserved")?;
+                                    let seq = req_i64(&rep.data, "live_capture_seq")?;
+                                    Ok((
+                                        cons,
+                                        format!(
+                                            "exposure granted amount={granted} total_grant={total} available={avail} conserved={cons} capture_seq={seq}\n"
+                                        ),
+                                    ))
+                                })();
+                                match parsed {
+                                    Ok((true, text)) => CheckedOutcome::Ok(text),
+                                    Ok((false, text)) => CheckedOutcome::WithExit {
+                                        code: INTEGRITY,
+                                        text,
+                                    },
+                                    Err(field) => CheckedOutcome::Malformed(field),
+                                }
                             },
                         )
                     }
@@ -11324,10 +11721,9 @@ impl ShellState {
         remove_ext4_tree(&mut vol, &stage, 0)?;
         remove_ext4_tree(&mut vol, &old, 0)?;
         vol.mkdir_p(&stage)?;
-        let absent = |e: &str| is_ext4_not_found(e) || e.contains("not found");
         let placed = fill(&mut vol, &stage).and_then(|()| {
             match vol.rename(root, &old) {
-                Err(e) if !absent(&e) => return Err(e),
+                Err(e) if !is_ext4_not_found(&e) => return Err(e),
                 _ => {}
             }
             vol.rename(&stage, root)
@@ -11337,7 +11733,7 @@ impl ShellState {
         };
         // The next zone of that name would remove what was here before.
         if let Err(e) = vol.rename(&old, root)
-            && !absent(&e)
+            && !is_ext4_not_found(&e)
         {
             why.push_str(&format!("; the files from before are in {old}: {e}"));
         }
@@ -11395,8 +11791,23 @@ const INTEGRITY: i32 = 14;
 const UNSUPPORTED: i32 = 15;
 const INTERNAL: i32 = 16;
 
+/// The exit code of a verdict of `plane.doctor`. Checks that did not run are a partial answer only if another one
+/// passed. With none, there is no answer.
+fn doctor_exit(overall: &str, any_passed: bool) -> i32 {
+    match overall {
+        "passed" => 0,
+        "failed" => FINDINGS,
+        _ if any_passed => PARTIAL,
+        _ => UNAVAILABLE,
+    }
+}
+
 enum CheckedOutcome {
     Ok(String),
+    WithExit {
+        code: i32,
+        text: String,
+    },
     Malformed(String),
     Refused {
         code: &'static str,
@@ -11429,14 +11840,125 @@ pub(crate) fn ffsd_exit(refusal: &str) -> i32 {
     match refusal.split(':').next().unwrap_or_default() {
         "OUTCOME_UNKNOWN" => 11,
         "BAD_REQUEST" | "FRAME_TOO_LARGE" | "SOCKET_PATH_TOO_LONG" => 2,
-        "LEASE_NOT_FOUND" | "WATCH_NOT_FOUND" => NOT_FOUND,
+        "NOT_FOUND" | "LEASE_NOT_FOUND" | "WATCH_NOT_FOUND" => NOT_FOUND,
         "IDEMPOTENCY_CONFLICT" | "LEASE_CONFLICT" | "STALE_MOUNT_GEN" => CONFLICT,
         "EACCES" | "PERMISSION_DENIED" => DENIED,
         "LEASE_LIMIT_EXCEEDED" | "WATCH_LIMIT_EXCEEDED" => 6,
         "FS_ERROR" | "IO_ERROR" => 9,
+        "PROTOCOL_ERROR" | "PROTOCOL_MISMATCH" => INTEGRITY,
         "TRACE_UNAVAILABLE" | "UNKNOWN_OP" => 15,
         _ => UNAVAILABLE,
     }
+}
+
+fn word_parts_have_background(parts: &[WordPart]) -> bool {
+    parts.iter().any(|part| match part {
+        WordPart::DoubleQuoted(inner) => word_parts_have_background(inner),
+        WordPart::ParamDefault { default, .. } => word_parts_have_background(default),
+        WordPart::CmdSubst(script) => {
+            parse_script(script).is_ok_and(|ast| command_has_background(&ast))
+        }
+        WordPart::Literal(_)
+        | WordPart::SingleQuoted(_)
+        | WordPart::Var(_)
+        | WordPart::SpecialVar(_) => false,
+    })
+}
+
+fn word_has_background(word: &Word) -> bool {
+    word_parts_have_background(&word.parts)
+}
+
+fn cond_expr_has_background(expr: &CondExpr) -> bool {
+    match expr {
+        CondExpr::Or(lhs, rhs) | CondExpr::And(lhs, rhs) => {
+            cond_expr_has_background(lhs) || cond_expr_has_background(rhs)
+        }
+        CondExpr::Not(inner) => cond_expr_has_background(inner),
+        CondExpr::Unary { arg, .. } | CondExpr::NonEmpty(arg) => word_has_background(arg),
+        CondExpr::Binary { lhs, rhs, .. } => word_has_background(lhs) || word_has_background(rhs),
+    }
+}
+
+fn command_has_background(cmd: &Command) -> bool {
+    match cmd {
+        Command::List(items) => items
+            .iter()
+            .any(|item| item.background || command_has_background(&item.cmd)),
+        Command::Pipeline { stages, .. } => stages.iter().any(command_has_background),
+        Command::AndOr { first, rest } => {
+            command_has_background(first) || rest.iter().any(|(_, rhs)| command_has_background(rhs))
+        }
+        Command::If {
+            branches,
+            else_branch,
+        } => {
+            branches
+                .iter()
+                .any(|(cond, body)| command_has_background(cond) || command_has_background(body))
+                || else_branch.as_deref().is_some_and(command_has_background)
+        }
+        Command::For { items, body, .. } => {
+            items.iter().any(word_has_background) || command_has_background(body)
+        }
+        Command::While { cond, body } => {
+            command_has_background(cond) || command_has_background(body)
+        }
+        Command::FuncDef { body, .. } => command_has_background(body),
+        Command::DoubleBracket(expr) => cond_expr_has_background(expr),
+        Command::Simple {
+            assignments,
+            argv,
+            redirects,
+        } => {
+            assignments.iter().any(|a| word_has_background(&a.value))
+                || argv.iter().any(word_has_background)
+                || redirects.iter().any(|r| word_has_background(&r.target))
+        }
+    }
+}
+
+fn touch_host_path(path: &Path) -> Result<(), String> {
+    let now = SystemTime::now();
+    let times = FileTimes::new().set_accessed(now).set_modified(now);
+    match fs::set_times(path, times) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match OpenOptions::new().create_new(true).write(true).open(path) {
+                Ok(_) => Ok(()),
+                Err(w) if w.kind() == io::ErrorKind::AlreadyExists => {
+                    fs::set_times(path, times).map_err(|s| s.to_string())
+                }
+                Err(w) => Err(w.to_string()),
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn format_audit_covers(data: &JsonVal) -> Result<String, String> {
+    let covers = data
+        .get("covers")
+        .filter(|v| matches!(v, JsonVal::Obj(_)))
+        .ok_or_else(|| "covers".to_string())?;
+    let reads = req_bool(covers, "reads").map_err(|_| "covers.reads".to_string())?;
+    let sends =
+        req_bool(covers, "network_sends").map_err(|_| "covers.network_sends".to_string())?;
+    let past = req_bool(covers, "changes_past_this_server")
+        .map_err(|_| "covers.changes_past_this_server".to_string())?;
+    let raw_under = req_arr(covers, "changes_through_this_server_under")
+        .map_err(|_| "covers.changes_through_this_server_under".to_string())?;
+    let mut under = Vec::with_capacity(raw_under.len());
+    for item in raw_under {
+        let s = item
+            .as_str()
+            .ok_or_else(|| "covers.changes_through_this_server_under".to_string())?;
+        under.push(s);
+    }
+    Ok(format!(
+        "reads={reads},network_sends={sends},changes_past_this_server={past},under=[{}]",
+        under.join(",")
+    ))
 }
 
 struct ValidatedFos {
@@ -11476,6 +11998,18 @@ fn emit_fos_usage_error(
 
 fn looks_like_negative_number(tok: &str) -> bool {
     tok.len() >= 2 && tok.starts_with('-') && tok.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+}
+
+/// `--json`, but neither `---` nor `-- a note`. After an option that takes a value, such a word is
+/// a forgotten value and not the value: `--idem --dry-run` must not make a real change under the
+/// key `--dry-run`. The form `--idem=--dry-run` takes any text.
+fn looks_like_an_option(tok: &str) -> bool {
+    tok.strip_prefix("--").is_some_and(|name| {
+        name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
 }
 
 /// Central option and argument validator driven directly by `completion::FOS_COMMANDS`.
@@ -11553,16 +12087,14 @@ fn validate_fos_command(
                 found = true;
                 break;
             }
-            if matches!(t, "--require-approval" | "--deadline") {
-                j += 2;
-                continue;
-            }
-            if let Some(opt) = spec.options.iter().find(|o| o.name == t) {
-                j += if matches!(opt.kind, FosOptKind::Value) {
-                    2
-                } else {
-                    1
-                };
+            let takes_value = matches!(t, "--require-approval" | "--deadline")
+                || spec
+                    .options
+                    .iter()
+                    .any(|o| o.name == t && matches!(o.kind, FosOptKind::Value));
+            if takes_value {
+                let has_one = tail.get(j + 1).is_some_and(|v| !looks_like_an_option(v));
+                j += if has_one { 2 } else { 1 };
                 continue;
             }
             if !t.starts_with('-') {
@@ -11941,6 +12473,17 @@ fn validate_fos_command(
                             stderr,
                         ));
                     };
+                    if looks_like_an_option(val) {
+                        return Err(emit_fos_usage_error(
+                            &format!(
+                                "{cmd_name}: option `{tok}` requires a value, and `{val}` looks like an option. If it is the value, write `{tok}={val}`"
+                            ),
+                            Some(spec.usage),
+                            want_json_for_err,
+                            stdout,
+                            stderr,
+                        ));
+                    }
                     opt_tokens.push(val.clone());
                     i += 2;
                 }
@@ -12560,10 +13103,16 @@ fn builtin_printf(args: &[String], stdout: &mut String, stderr: &mut String) -> 
                         arg_idx += 1;
                     }
                     'd' => {
-                        let n = rest
-                            .get(arg_idx)
-                            .and_then(|s| s.parse::<i64>().ok())
-                            .unwrap_or(0);
+                        let n = match rest.get(arg_idx) {
+                            None => 0,
+                            Some(raw) => match raw.trim().parse::<i64>() {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    stderr.push_str(&format!("printf: {raw}: invalid number\n"));
+                                    return 1;
+                                }
+                            },
+                        };
                         stdout.push_str(&n.to_string());
                         arg_idx += 1;
                     }
@@ -13696,9 +14245,20 @@ mod zone_confinement_tests {
         assert_eq!(sh.zones.zones["dev"].exec_count, 2);
 
         // The table of zones cannot be saved in a volume without a free block. That is no
-        // success, and what the command itself says about its failure stays.
+        // success, and what the command itself says about its failure stays. The table fills its
+        // block to the last byte, so the first run in the zone makes it too long for it.
         let full = dir.join("full.img");
         let mut vol = Ext4Volume::create_file(&full, 32, "full").unwrap();
+        let mut zone = record("debian:stable", Some(&digest), &dir);
+        let mut table = ZoneRegistryState::empty();
+        table.zones.insert("dev".into(), zone.clone());
+        let room = 4096 - table.encode().unwrap().len();
+        zone.image.push_str(&"x".repeat(room));
+        table.zones.insert("dev".into(), zone);
+        let table = table.encode().unwrap();
+        assert_eq!(table.len(), 4096);
+        vol.mkdir_p("/var/lib/fos").unwrap();
+        vol.write_file(ZONES_STATE_PATH, table.as_bytes()).unwrap();
         let mut filled = 0;
         while vol.write_file(&format!("/{filled}"), b"x").is_ok() {
             filled += 1;
@@ -13710,6 +14270,8 @@ mod zone_confinement_tests {
             assert_eq!(status, code, "{cmd}: {err}");
             assert!(err.contains("fos zone exec: persist failed: "), "{err}");
         }
+        let kept = Ext4Volume::open_file(sh.ext4_root_path.as_ref().unwrap()).unwrap();
+        assert_eq!(kept.read_file(ZONES_STATE_PATH).unwrap(), table.as_bytes());
         sh.ext4_root_path = None;
 
         #[cfg(unix)]
@@ -14326,6 +14888,119 @@ mod zone_confinement_tests {
         assert_eq!(rc_mm, UNAVAILABLE);
         assert!(err_mm.contains("MISMATCHED_REQUEST_ID"));
         assert!(!err_mm.contains("PEER") && !err_mm.contains('\x1b'));
+
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_zone_touch_refuses_escaping_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+        use std::time::Duration;
+
+        let base = std::env::temp_dir().join(format!(
+            "fos-sh-zone-touch-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let zone_dir = base.join("zone");
+        let outside_dir = base.join("outside");
+        let sub_dir = zone_dir.join("sub");
+        fs::create_dir_all(&sub_dir).expect("create zone sub");
+        fs::create_dir_all(&outside_dir).expect("create outside");
+
+        let old_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let old_times = FileTimes::new()
+            .set_accessed(old_time)
+            .set_modified(old_time);
+
+        let outside_secret = outside_dir.join("secret.txt");
+        fs::write(&outside_secret, b"outside-secret").expect("write outside secret");
+        fs::set_times(&outside_secret, old_times).expect("set old outside times");
+
+        let inside_file = sub_dir.join("inside.txt");
+        fs::write(&inside_file, b"inside-keep").expect("write inside file");
+        fs::set_times(&inside_file, old_times).expect("set old inside times");
+
+        symlink(&outside_dir, zone_dir.join("dir_link")).expect("symlink outside dir");
+        symlink(&outside_secret, zone_dir.join("file_link")).expect("symlink outside file");
+        symlink(
+            outside_dir.join("never_created.txt"),
+            zone_dir.join("dangling"),
+        )
+        .expect("symlink dangling outside");
+        symlink(&sub_dir, zone_dir.join("good_link")).expect("symlink inside sub");
+
+        let mut sh = ShellState::new();
+        sh.zone_jail_root = Some("/zones/touch-test".to_string());
+        sh.zone_host_root = Some(zone_dir.clone());
+
+        for cmd in [
+            "touch /dir_link/secret.txt",
+            "touch /dir_link/new_escape.txt",
+            "touch /file_link",
+            "touch /dangling",
+        ] {
+            let res = sh.eval_script(cmd).expect("eval refused touch");
+            assert_eq!(res.exit_code, 1, "`{cmd}` must fail: err={:?}", res.stderr);
+            assert!(
+                res.stderr.contains("PERMISSION_DENIED"),
+                "`{cmd}` must report PERMISSION_DENIED, got: {:?}",
+                res.stderr
+            );
+        }
+
+        // Outside files must neither be created nor have their timestamps touched.
+        assert!(!outside_dir.join("new_escape.txt").exists());
+        assert!(!outside_dir.join("never_created.txt").exists());
+        let secret_meta = fs::metadata(&outside_secret).expect("outside secret meta");
+        assert_eq!(
+            secret_meta
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            1_700_000_000
+        );
+        assert_eq!(
+            secret_meta
+                .accessed()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            1_700_000_000
+        );
+
+        // In-zone symlink continues to work and advances both atime and mtime without truncating.
+        let ok = sh
+            .eval_script("touch /good_link/inside.txt")
+            .expect("eval in-zone touch");
+        assert_eq!(ok.exit_code, 0, "stderr={:?}", ok.stderr);
+        let in_meta = fs::metadata(&inside_file).expect("inside meta");
+        assert!(
+            in_meta
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                > 1_750_000_000
+        );
+        assert!(
+            in_meta
+                .accessed()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                > 1_750_000_000
+        );
+        assert_eq!(fs::read(&inside_file).unwrap(), b"inside-keep");
 
         fs::remove_dir_all(&base).unwrap();
     }

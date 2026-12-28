@@ -1575,7 +1575,7 @@ impl Ext4Volume {
                 off += rec_len;
             }
         }
-        Err(FfsdError::Io(format!("entry `{name}` not found")))
+        Err(FfsdError::NotFound(format!("entry `{name}` not found")))
     }
 
     fn resolve_path(&self, path: &str) -> Result<u32, FfsdError> {
@@ -1584,7 +1584,7 @@ impl Ext4Volume {
         for c in comps {
             let entry = self
                 .lookup_in_dir(cur, c)?
-                .ok_or_else(|| FfsdError::Io(format!("path not found: {path}")))?;
+                .ok_or_else(|| FfsdError::NotFound(format!("path not found: {path}")))?;
             cur = entry.ino;
         }
         Ok(cur)
@@ -1597,9 +1597,9 @@ impl Ext4Volume {
         };
         let mut cur = EXT4_ROOT_INO;
         for c in parents {
-            let entry = self
-                .lookup_in_dir(cur, c)?
-                .ok_or_else(|| FfsdError::Io(format!("parent directory missing for {path}")))?;
+            let entry = self.lookup_in_dir(cur, c)?.ok_or_else(|| {
+                FfsdError::NotFound(format!("parent directory missing for {path}"))
+            })?;
             if entry.kind != EntryKind::Directory {
                 return Err(FfsdError::Io(format!("`{c}` is not a directory")));
             }
@@ -1914,7 +1914,7 @@ impl Ext4Volume {
         self.ensure_validated_for_write()?;
         let (parent_ino, name) = self.resolve_parent(path)?;
         let Some(entry) = self.lookup_in_dir(parent_ino, name)? else {
-            return Err(FfsdError::Io(format!("no such file: {path}")));
+            return Err(FfsdError::NotFound(format!("no such file: {path}")));
         };
         if entry.kind == EntryKind::Directory {
             return Err(FfsdError::Io(format!("`{path}` is a directory; use rmdir")));
@@ -1949,7 +1949,7 @@ impl Ext4Volume {
         self.ensure_validated_for_write()?;
         let (parent_ino, name) = self.resolve_parent(path)?;
         let Some(entry) = self.lookup_in_dir(parent_ino, name)? else {
-            return Err(FfsdError::Io(format!("no such directory: {path}")));
+            return Err(FfsdError::NotFound(format!("no such directory: {path}")));
         };
         if entry.kind != EntryKind::Directory {
             return Err(FfsdError::Io(format!("`{path}` is not a directory")));
@@ -1995,7 +1995,7 @@ impl Ext4Volume {
         let (dst_parent, dst_name) = self.resolve_parent(dst)?;
         validate_name(dst_name)?;
         let Some(src_entry) = self.lookup_in_dir(src_parent, src_name)? else {
-            return Err(FfsdError::Io(format!("source not found: {src}")));
+            return Err(FfsdError::NotFound(format!("source not found: {src}")));
         };
         if src_entry.ino < EXT4_GOOD_OLD_FIRST_INO {
             return Err(FfsdError::CorruptSuperblock(format!(

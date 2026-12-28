@@ -424,7 +424,8 @@ def run_wf4(runner: StepRunner, fos_bin: Path, plane_bin: Path) -> None:
         div: str | None = None
         sit_data: dict[str, Any] = {}
         waiting_state: str | None = None
-        if rc_txt != 0 or rc_js != 0:
+        # Every source answers, so the code is the one of `fos doctor`: 13, because `beta` is dead.
+        if rc_txt != 13 or rc_js != 13:
             div = f"situation exit mismatch: text={rc_txt} json={rc_js} err_txt={err_txt!r} err_js={err_js!r}"
         else:
             env = json.loads(sit_js)
@@ -587,8 +588,8 @@ def run_wf4(runner: StepRunner, fos_bin: Path, plane_bin: Path) -> None:
         div = None
         withheld_keys: list[str] = []
         reachable_count = -1
-        if any(r[0] != 0 for r in (r1, r2, r3)) or rc_gq != 0 or rc_st != 0 or rc_sj != 0:
-            div = f"hidden-object setup/query failed: gq={rc_gq} err={err_gq!r}"
+        if any(r[0] != 0 for r in (r1, r2, r3)) or rc_gq != 0 or rc_st != 13 or rc_sj != 13:
+            div = f"hidden-object setup/query failed: gq={rc_gq} st={rc_st} sj={rc_sj} err={err_gq!r}"
         else:
             gq = json.loads(out_gq)["data"]
             nodes = gq.get("reachable_nodes", [])
@@ -830,8 +831,8 @@ def run_wf6(runner: StepRunner, fos_bin: Path, plane_bin: Path) -> None:
         div = None
         repair_offered: str | None = None
         invariant_named: str | None = None
-        if rc_dt != 0 or rc_dj != 0:
-            div = f"fos doctor failed: text_rc={rc_dt} json_rc={rc_dj} err={err_dt!r} {err_dj!r}"
+        if rc_dt != 13 or rc_dj != 13:
+            div = f"fos doctor expected exit 13 (findings): text_rc={rc_dt} json_rc={rc_dj} err={err_dt!r} {err_dj!r}"
         else:
             ddata = json.loads(doc_js)["data"]
             findings = ddata.get("findings", [])

@@ -679,7 +679,8 @@ impl AuditWitness {
                         .insert(name.to_owned(), token.to_owned());
                 }
             }
-            (REPORT, _) => {
+            // The end of the request holds the same receipt, and is no second report.
+            (REPORT, WitnessKind::OpCommit) => {
                 let kind = text(rec, "kind").and_then(AuditEffectKind::parse);
                 let (Some(handle), Some(place), Some(kind)) =
                     (text(rec, "handle_id"), text(rec, "subtree"), kind)

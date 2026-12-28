@@ -2097,6 +2097,8 @@ fn view_after_change<'a>(
 struct WorkspaceWriter<'r, 'a> {
     profile: WorkspaceProfile<'a>,
     workspace_root: &'r Path,
+    /// Who gets the reply, if a server knows it.
+    caller: Option<&'r Caller>,
     stores: Option<ProfileStores<'a>>,
 }
 
@@ -2105,6 +2107,7 @@ impl<'r, 'a> WorkspaceWriter<'r, 'a> {
         Self {
             profile,
             workspace_root,
+            caller: None,
             stores: None,
         }
     }
@@ -2950,11 +2953,21 @@ fn workspace_lease_list_inner(
     ))
 }
 
-fn edit_receipt(edit: &CommittedEdit, atlas: &HostedAtlas) -> JsonValue {
-    edit_receipt_with_digest(edit, atlas.cut_digest())
-}
-
-fn edit_receipt_with_digest(edit: &CommittedEdit, atlas_cut_digest: String) -> JsonValue {
+/// The receipt of an earlier edit, for a request that changes nothing. Its digest is of
+/// now, so a caller who is no operator gets the one of what they may see. The digest of
+/// the whole log would tell them whenever a hidden record came to it.
+fn edit_receipt(edit: &CommittedEdit, atlas: &HostedAtlas, caller: Option<&Caller>) -> JsonValue {
+    let atlas_cut_digest = match caller {
+        Some(caller) if !caller.operator => {
+            let (scoped_view, _) = atlas.scoped_query_for(caller);
+            scoped_view
+                .get("cut_digest")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned()
+        }
+        _ => atlas.cut_digest(),
+    };
     ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
@@ -3100,18 +3113,7 @@ fn workspace_edit_status_inner(
         .lookup_edit(agent, &commitment, None, profile.now())?
         .ok_or_else(|| edit_unknown(None))?;
     let atlas = view_of(profile, &records).map_err(WorkflowError::from_plane)?;
-    let digest = match caller {
-        Some(caller) if !caller.operator => {
-            let (scoped_view, _) = atlas.scoped_query_for(caller);
-            scoped_view
-                .get("cut_digest")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_owned()
-        }
-        _ => atlas.cut_digest(),
-    };
-    Ok(edit_receipt_with_digest(edit, digest))
+    Ok(edit_receipt(edit, &atlas, caller))
 }
 
 /// Monotonically advance the profile's authenticated idempotency epoch (`fos-zckc7.1`).
@@ -3345,6 +3347,29 @@ pub fn workspace_edit_scoped(
     )
 }
 
+/// The same for a caller at a server's socket, who edits under their own name.
+pub(crate) fn workspace_edit_for(
+    profile: WorkspaceProfile<'_>,
+    workspace_root: &Path,
+    caller: &Caller,
+    (rel_path, new_bytes): (&str, &[u8]),
+    cost: u64,
+    idempotency_key: Option<&str>,
+    scope: EditKeyScope<'_>,
+) -> Result<JsonValue, WorkflowError> {
+    let mut writer = WorkspaceWriter::new(profile, workspace_root);
+    writer.caller = Some(caller);
+    edit_in_scoped(
+        &mut writer,
+        &caller.principal,
+        rel_path,
+        new_bytes,
+        cost,
+        idempotency_key,
+        scope,
+    )
+}
+
 fn edit_in_scoped(
     writer: &mut WorkspaceWriter<'_, '_>,
     agent: &str,
@@ -3373,7 +3398,7 @@ fn edit_in_scoped(
             JsonValue::Null,
         ));
     }
-    let profile = writer.profile;
+    let (profile, caller) = (writer.profile, writer.caller);
     let ws = WorkspaceJail::open(writer.workspace_root)?;
     let (norm_path, phys_path) = ws.resolve_rel(rel_path)?;
     let (jail, witness, depot, _) = writer.stores()?;
@@ -3425,7 +3450,7 @@ fn edit_in_scoped(
         )?
     {
         let atlas = view_of(profile, witness.records()).map_err(WorkflowError::from_plane)?;
-        return Ok(edit_receipt(edit, &atlas));
+        return Ok(edit_receipt(edit, &atlas, caller));
     }
 
     // 2. Lease check: caller MUST hold an active advisory lease on the target path.

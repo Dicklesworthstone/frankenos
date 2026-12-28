@@ -2722,8 +2722,8 @@ fn fos_7gco_integrated_two_clean_attempts_and_negative_controls() {
     }
 }
 
-#[test]
-fn fos_7gco_python_e2e_harness_passes() {
+/// The program under test, and the root of the repository.
+fn bin_and_repo() -> (String, PathBuf) {
     let bin = std::env::var("FOS_TEST_BIN")
         .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hosted-plane").to_string());
     let repo_root = std::env::var("FOS_REPO_ROOT")
@@ -2735,6 +2735,12 @@ fn fos_7gco_python_e2e_harness_passes() {
                 .expect("repo root 3 levels up from crates/services/hosted-plane")
                 .to_path_buf()
         });
+    (bin, repo_root)
+}
+
+#[test]
+fn fos_7gco_python_e2e_harness_passes() {
+    let (bin, repo_root) = bin_and_repo();
     let script = repo_root.join("scripts/test_hst02_e2e.py");
     let output = Command::new("python3")
         .arg("-B")
@@ -2749,41 +2755,16 @@ fn fos_7gco_python_e2e_harness_passes() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    verify_operational_workspace_workflow();
-    verify_workspace_fork_compare_promote();
-    verify_service_worker_keeps_a_file();
-    verify_live_unix_socket_workspace_mcp_and_fos();
-    verify_fos_plane_e2e_harness(&bin, &repo_root);
 }
 
 /// Cross-surface live E2E verification for `fos-zckc7.2`: drives `scripts/test_fos_plane_e2e.py`
 /// in unit (seeded mutant), without-shell, missing-shell (exit 2 three-state), and full multi-binary
-/// (`hosted-plane` + `fos-sh` + `nervec`) modes against the exact compiled binaries.
-fn verify_fos_plane_e2e_harness(plane_bin: &str, repo_root: &std::path::Path) {
-    let script = repo_root.join("scripts/test_fos_plane_e2e.py");
-
-    // 1. Standalone seeded-mutant & missing-shell exit-code unit controls.
-    let unit_out = Command::new("python3")
-        .arg("-IB")
-        .arg(&script)
-        .arg("--unit")
-        .output()
-        .expect("run test_fos_plane_e2e.py --unit");
-    let unit_stdout = String::from_utf8_lossy(&unit_out.stdout);
-    let unit_stderr = String::from_utf8_lossy(&unit_out.stderr);
-    assert!(
-        unit_out.status.success(),
-        "test_fos_plane_e2e.py --unit failed ({:?}):\nstdout:\n{unit_stdout}\nstderr:\n{unit_stderr}",
-        unit_out.status.code()
-    );
-    let unit_doc = parse_json(unit_stdout.trim()).expect("parse --unit JSON");
-    assert_eq!(
-        unit_doc.get("status").and_then(JsonValue::as_str),
-        Some("passed")
-    );
-    assert_eq!(unit_doc.get("passed").and_then(JsonValue::as_i64), Some(7));
-    assert_eq!(unit_doc.get("failed").and_then(JsonValue::as_i64), Some(0));
-
+/// (`hosted-plane` + `fos-sh` + `nervec`) modes against the exact compiled binaries, and beside it
+/// the self-test of `fos-sh`. Both run to their end, so that neither hides what the other finds.
+#[test]
+fn fos_zckc7_2_plane_script_and_shell_self_test_pass() {
+    let (bin, repo_root) = bin_and_repo();
+    let (plane_bin, repo_root) = (bin.as_str(), repo_root.as_path());
     // Build sibling std-only tools (`fos-sh` and `nervec`) into a temp target dir unless
     // prebuilt host binaries are supplied via `FOS_SH_BIN` / `FOS_NERVEC_BIN`, so the full
     // cross-surface and missing-shell runs exercise real external OS binaries.
@@ -2819,13 +2800,64 @@ fn verify_fos_plane_e2e_harness(plane_bin: &str, repo_root: &std::path::Path) {
     };
     let fos_sh_bin = resolve_sibling("FOS_SH_BIN", "crates/tools/fos-sh/Cargo.toml", "fos-sh");
     let nervec_bin = resolve_sibling("FOS_NERVEC_BIN", "crates/tools/nervec/Cargo.toml", "nervec");
+    let (by_script, by_shell) = std::thread::scope(|both| {
+        let by_script = both.spawn(|| {
+            check_plane_script(
+                plane_bin,
+                &fos_sh_bin,
+                &nervec_bin,
+                repo_root,
+                &build_root.0,
+            );
+        });
+        let by_shell = both.spawn(|| check_shell_self_test(plane_bin, &fos_sh_bin, repo_root));
+        (by_script.join(), by_shell.join())
+    });
+    assert!(
+        by_script.is_ok() && by_shell.is_ok(),
+        "the plane script passed: {}, the self-test of the shell passed: {}",
+        by_script.is_ok(),
+        by_shell.is_ok()
+    );
+}
+
+fn check_plane_script(
+    plane_bin: &str,
+    fos_sh_bin: &std::path::Path,
+    nervec_bin: &std::path::Path,
+    repo_root: &std::path::Path,
+    place: &std::path::Path,
+) {
+    let script = repo_root.join("scripts/test_fos_plane_e2e.py");
+
+    // 1. Standalone seeded-mutant & missing-shell exit-code unit controls.
+    let unit_out = Command::new("python3")
+        .arg("-IB")
+        .arg(&script)
+        .arg("--unit")
+        .output()
+        .expect("run test_fos_plane_e2e.py --unit");
+    let unit_stdout = String::from_utf8_lossy(&unit_out.stdout);
+    let unit_stderr = String::from_utf8_lossy(&unit_out.stderr);
+    assert!(
+        unit_out.status.success(),
+        "test_fos_plane_e2e.py --unit failed ({:?}):\nstdout:\n{unit_stdout}\nstderr:\n{unit_stderr}",
+        unit_out.status.code()
+    );
+    let unit_doc = parse_json(unit_stdout.trim()).expect("parse --unit JSON");
+    assert_eq!(
+        unit_doc.get("status").and_then(JsonValue::as_str),
+        Some("passed")
+    );
+    assert_eq!(unit_doc.get("passed").and_then(JsonValue::as_i64), Some(7));
+    assert_eq!(unit_doc.get("failed").and_then(JsonValue::as_i64), Some(0));
 
     // 2. Without the shell: live_socket + nervec_fos + mcp pass, cli did-not-run.
     let bare_out = Command::new("python3")
         .arg("-IB")
         .arg(&script)
         .args(["--hosted-plane", plane_bin, "--nervec"])
-        .arg(&nervec_bin)
+        .arg(nervec_bin)
         .arg("--without-shell")
         .output()
         .expect("run test_fos_plane_e2e.py --without-shell");
@@ -2861,12 +2893,12 @@ fn verify_fos_plane_e2e_harness(plane_bin: &str, repo_root: &std::path::Path) {
     );
 
     // 3. Missing-shell three-state control: runs live_socket + nervec_fos + mcp, exits 2!
-    let missing_sh = build_root.0.join("nonexistent-fos-sh");
+    let missing_sh = place.join("nonexistent-fos-sh");
     let miss_out = Command::new("python3")
         .arg("-IB")
         .arg(&script)
         .args(["--hosted-plane", plane_bin, "--nervec"])
-        .arg(&nervec_bin)
+        .arg(nervec_bin)
         .arg("--fos-sh")
         .arg(&missing_sh)
         .output()
@@ -2915,9 +2947,9 @@ fn verify_fos_plane_e2e_harness(plane_bin: &str, repo_root: &std::path::Path) {
         .arg("-IB")
         .arg(&script)
         .args(["--hosted-plane", plane_bin, "--fos-sh"])
-        .arg(&fos_sh_bin)
+        .arg(fos_sh_bin)
         .arg("--nervec")
-        .arg(&nervec_bin)
+        .arg(nervec_bin)
         .output()
         .expect("run test_fos_plane_e2e.py full");
     let full_stdout = String::from_utf8_lossy(&full_out.stdout);
@@ -3002,8 +3034,15 @@ fn verify_fos_plane_e2e_harness(plane_bin: &str, repo_root: &std::path::Path) {
         Some(5),
         "full E2E did not verify MCP stdio malformed-frame recovery: {full_stdout}"
     );
-    // 5. Run live `fos-sh --plane-self-test --hosted-plane <plane>` exercising T1..T53 including `fos mcp serve`.
-    let pst = Command::new(&fos_sh_bin)
+}
+
+/// Run live `fos-sh --plane-self-test --hosted-plane <plane>` exercising T1..T53 including `fos mcp serve`.
+fn check_shell_self_test(
+    plane_bin: &str,
+    fos_sh_bin: &std::path::Path,
+    repo_root: &std::path::Path,
+) {
+    let pst = Command::new(fos_sh_bin)
         .args(["--plane-self-test", "--hosted-plane", plane_bin, "--person"])
         .arg(format!(
             "python3 '{}' --approve",
@@ -3116,7 +3155,8 @@ fn no_args() -> JsonValue {
 
 /// A session of work in one workspace: budgets, leases, edits, an undo of all, and
 /// what a damaged log or Depot does to them.
-fn verify_operational_workspace_workflow() {
+#[test]
+fn fos_7gco_operational_workspace_workflow() {
     let root = CleanupDir(temp_profile_dir("ops-ws"));
     let (profile, ws) = (root.0.join("profile"), root.0.join("workspace"));
     let (app, note) = ("src/app.rs", "docs/agent-note.md");
@@ -3371,7 +3411,8 @@ fn verify_operational_workspace_workflow() {
 
 /// Two branches of a workspace: edits in them, a comparison, the promotion of one,
 /// the end of the other, and an undo of the promotion.
-fn verify_workspace_fork_compare_promote() {
+#[test]
+fn fos_7gco_workspace_fork_compare_promote() {
     let root = CleanupDir(temp_profile_dir("ops-fork"));
     let (profile, ws) = (root.0.join("profile"), root.0.join("workspace"));
     let (alpha, beta) = ("agent-alpha", "agent-beta");
@@ -3544,7 +3585,8 @@ fn fos_zckc7_4_a_promotion_keeps_what_others_changed() {
 /// A worker of a service never removes a file that is not its socket. Its input has
 /// ended, so it has no server either. When it noticed that first, it removed the
 /// file: in 24 of 40 runs (`fos-zckc7.14`).
-fn verify_service_worker_keeps_a_file() {
+#[test]
+fn fos_zckc7_14_service_worker_keeps_a_file() {
     let root = CleanupDir(temp_profile_dir("not-a-socket"));
     fs::create_dir_all(&root.0).unwrap();
     let file = root.0.join("not-a-socket.txt");
@@ -4036,7 +4078,8 @@ fn verify_scoped_mcp(server: &HostedServer) {
 
 /// Verify real workspace operations (lease, edit, fork, compare, promote, undo, Atlas sync)
 /// over live `nerve.sock` (`FosUnixClient`) and `mcp.sock` (`McpUnixClient` JSON-RPC 2.0).
-fn verify_live_unix_socket_workspace_mcp_and_fos() {
+#[test]
+fn fos_7gco_live_unix_socket_workspace_mcp_and_fos() {
     let root = CleanupDir(temp_profile_dir("ops-sock"));
     let profile = root.0.join("prof");
     let workspace = root.0.join("ws");

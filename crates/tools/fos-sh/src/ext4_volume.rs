@@ -345,6 +345,9 @@ impl Ext4Volume {
         let inode_size = usize::from(get_u16(sb, 0x58));
         let feature_incompat = get_u32(sb, 0x60);
         let supported_incompat = EXT4_FEATURE_INCOMPAT_FILETYPE | EXT4_FEATURE_INCOMPAT_EXTENTS;
+        // This writer keeps no journal, checksum or index in step with its changes, so it takes only
+        // the features that its own formatter sets.
+        let (feature_compat, feature_ro_compat) = (get_u32(sb, 0x5C), get_u32(sb, 0x64));
         if log_block_size != 2
             || first_data_block != 0
             || sb_blocks != block_count
@@ -353,9 +356,11 @@ impl Ext4Volume {
             || inodes_per_group != EXT4_INODES_PER_GROUP
             || inode_size != EXT4_INODE_SIZE
             || feature_incompat != supported_incompat
+            || feature_compat != 0
+            || feature_ro_compat & !EXT4_FEATURE_RO_COMPAT_LARGE_FILE != 0
         {
             return Err(format!(
-                "unsupported ext4 geometry blocks={sb_blocks}/{block_count} inodes={sb_inodes} log_bs={log_block_size} isize={inode_size} incompat={feature_incompat:#x}"
+                "unsupported ext4 geometry blocks={sb_blocks}/{block_count} inodes={sb_inodes} log_bs={log_block_size} isize={inode_size} incompat={feature_incompat:#x} compat={feature_compat:#x} ro_compat={feature_ro_compat:#x}"
             ));
         }
         let bg = &blocks[BGDT_BLOCK as usize];
@@ -1312,6 +1317,41 @@ impl Ext4Volume {
             blocks_512: inode.blocks_512,
             extent_count: inode.extents.len() as u16,
         })
+    }
+
+    pub fn inode_mtime(&self, path: &str) -> Result<u32, String> {
+        let ino = self.resolve_path(path)?;
+        Ok(self.read_inode(ino)?.mtime)
+    }
+
+    /// Set the access, change and modification time of an inode. Only their bytes change, so
+    /// what this shell does not know of an inode stays.
+    pub fn set_mtime(&mut self, path: &str, timestamp: u32) -> Result<(), String> {
+        let ino = self.resolve_path(path)?;
+        self.read_inode(ino)?;
+        let (blk, off) = self.inode_location(ino)?;
+        let inode = &mut self.blocks[blk as usize][off..off + EXT4_INODE_SIZE];
+        for at in [0x08, 0x0C, 0x10] {
+            put_u32(inode, at, timestamp);
+        }
+        // `i_extra_isize` says how much of the second half is in use. The nanoseconds and high
+        // bits of the three times are there.
+        let used = 0x80 + usize::from(get_u16(inode, 0x80));
+        for at in [0x84, 0x88, 0x8C] {
+            if at + 4 <= used.min(EXT4_INODE_SIZE) {
+                put_u32(inode, at, 0);
+            }
+        }
+        self.dirty_blocks.insert(blk);
+        self.clock = self.clock.max(timestamp);
+        put_u32(
+            &mut self.blocks[0][EXT4_SB_OFFSET..EXT4_SB_OFFSET + 1024],
+            0x30,
+            self.clock,
+        );
+        self.dirty_blocks.insert(0);
+        self.sync()?;
+        Ok(())
     }
 
     pub fn unlink(&mut self, path: &str) -> Result<(), String> {

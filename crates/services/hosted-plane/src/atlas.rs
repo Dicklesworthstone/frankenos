@@ -856,6 +856,13 @@ pub fn is_admitted_mail_method(method: &str) -> bool {
     )
 }
 
+/// True for the methods by which a recipient settles a letter in its own mailbox. Their
+/// `OpCommit` names the letter, and only the principal who received it can write one.
+/// Shared by `HostedAtlas` and `atlasd::hosted`.
+pub fn is_mailbox_method(method: &str) -> bool {
+    matches!(method, "mail.ack" | "mail.mark_read")
+}
+
 /// Shared method visibility table for `OpIntent`, `OpCommit`,
 /// `SessionEvent("request.done")`, and `HostedAtlas::can_read_operation`.
 /// Every unlisted method fails closed to `OperatorOnly`.
@@ -1529,6 +1536,20 @@ impl HostedAtlas {
         Ok(())
     }
 
+    /// A letter that was imported from an archive is in no mailbox, so nobody can settle it.
+    fn check_mailbox_commit(&self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        let id = req_str(&rec.payload, "message_id")?;
+        let received = self
+            .mail
+            .get(&id)
+            .is_some_and(|mail| mail.event_seq.is_some() && mail.recipient == rec.principal);
+        if received {
+            Ok(())
+        } else {
+            Err(mail_fault(rec, "settled by someone who did not receive it"))
+        }
+    }
+
     fn check_mail_receipt(
         &self,
         rec: &WitnessRecord,
@@ -1914,6 +1935,9 @@ impl HostedAtlas {
                 let method = req_str(&rec.payload, "method")?;
                 if is_admitted_mail_method(&method) {
                     self.check_mail_receipt(rec, &method, false)?;
+                }
+                if is_mailbox_method(&method) {
+                    self.check_mailbox_commit(rec)?;
                 }
                 self.begin_request(rec)?;
                 let receipt = rec.payload.get("receipt").cloned();

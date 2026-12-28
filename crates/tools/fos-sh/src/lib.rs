@@ -14,8 +14,7 @@ pub mod parser;
 pub mod plane_client;
 
 use crate::completion::{
-    LineEditor, complete_line, load_nerve_dir, parse_nerve_schema,
-    verify_completion_no_substitution,
+    LineEditor, complete_line, load_nerve_dir, verify_completion_no_substitution,
 };
 use crate::exec::ShellState;
 use crate::job_region::{
@@ -92,12 +91,7 @@ pub fn run_run01_self_test(nerve_dir: Option<&Path>, canary: &str) -> String {
             Ok(specs) => (!specs.is_empty(), specs),
             Err(_) => (false, Vec::new()),
         },
-        None => (
-            true,
-            parse_nerve_schema(
-                "interface fos.lease@1;\nservice Lease {\n  /// Acquire lease\n  method acquire(dir: DirHandle, rel_path: RelPath) -> Lease {\n    effect R1;\n    dry_run;\n  }\n}\n",
-            ),
-        ),
+        None => (false, Vec::new()),
     };
     let nerve_cands = complete_line("fos lease acq", &nerve_specs, &[]);
     let nerve_ok = nerve_load_ok && nerve_cands.iter().any(|c| c.display == "acquire");

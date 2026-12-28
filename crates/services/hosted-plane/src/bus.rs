@@ -57,7 +57,7 @@ use crate::workflow::{
     live_swarm, lock_server, lock_stores, open_depot, open_depot_with_timeout,
     prepare_lease_release, prepare_lease_renew, promotion_effect, query_workspace_records,
     record_cut, swarm_receipt, try_lock_dir, undo_effect, wait_for_stores, workspace_budget_carve,
-    workspace_compare, workspace_discard, workspace_edit_scoped, workspace_edit_status_for,
+    workspace_compare, workspace_discard, workspace_edit_for, workspace_edit_status_for,
     workspace_epoch_advance, workspace_fork_edit, workspace_fork_from, workspace_idem_compact_for,
     workspace_lease_acquire, workspace_lease_list_for, workspace_lease_release,
     workspace_lease_renew, workspace_promote, workspace_situation, workspace_situation_for,
@@ -3551,12 +3551,13 @@ impl HostedState {
                                 epoch,
                                 dry_run: args.get("dry_run") == Some(&JsonValue::Bool(true)),
                             };
-                            workspace_edit_scoped(
+                            let path = text("path").unwrap_or_default();
+                            let content = text("content").unwrap_or_default();
+                            workspace_edit_for(
                                 profile,
                                 &ws_root,
-                                principal,
-                                text("path").unwrap_or_default(),
-                                text("content").unwrap_or_default().as_bytes(),
+                                caller,
+                                (path, content.as_bytes()),
                                 number("cost").unwrap_or_default(),
                                 key,
                                 scope,
@@ -20197,6 +20198,37 @@ mod recorded_tests {
         empty_ctrl.remove();
     }
 
+    /// The log has two records of a report: the change, and the end of its request with
+    /// the receipt in it. A certificate counts the report once.
+    #[test]
+    fn fos_hvqp0_1_a_report_is_one_receipt() {
+        let mut plane = Plane::new("audit-one");
+        let ann = introduce(&mut plane, "ann", "d1");
+        for nth in 1..=2 {
+            let handle = format!("h{nth}");
+            let report = JsonValue::obj(words(&[
+                ("handle_id", &handle),
+                ("subtree", "/workspace/a"),
+                ("kind", "read_subtree"),
+            ]));
+            let seen = data(&plane.call_as(&ann, "audit.record", &report));
+            assert_eq!(int(&seen, "seq"), nth);
+        }
+        let ends = plane.state.witness.records().iter();
+        let ends = ends.filter(|rec| rec.payload.get("event") == Some(&text("request.done")));
+        assert_eq!(ends.count(), 2, "without them this test shows nothing");
+        let whose = JsonValue::obj(words(&[("root_principal", "ann")]));
+        for _ in 0..2 {
+            for who in [&ann, &Caller::local("ann")] {
+                let cert = data(&plane.call_as(who, "audit.cert.use", &whose));
+                assert_eq!(int(&cert, "receipt_count"), 2, "{cert:?}");
+                assert_eq!(int(&cert, "end_seq"), 2, "{cert:?}");
+            }
+            plane.restart();
+        }
+        plane.remove();
+    }
+
     /// The disk fails at each record of a request in turn. Once the log has anything
     /// of the request, the same one never does it a second time (`fos-3uuir`).
     #[test]
@@ -21199,6 +21231,41 @@ mod recorded_tests {
             data(&sit_a).get("atlas_cut_digest")
         );
         assert!(leaks.is_empty(), "{}", leaks.join("; "));
+    }
+
+    /// A repeated edit writes nothing and costs nothing. With the digest of the whole log
+    /// in its reply, an agent could ask again and again whether a hidden record had come.
+    #[test]
+    fn fos_zckc7_2_a_repeated_edit_tells_no_more_than_its_status() {
+        let (mut plane, alice, bob, [_, _, third]) = setup_three_edits("again", false);
+        let ask = |plane: &mut Plane, who: &Caller, op_id: &str| {
+            let args = JsonValue::obj(words(&[
+                ("path", "doc.txt"),
+                ("content", "v3\n"),
+                ("idempotency_key", "k-e3"),
+            ]));
+            let known = plane.state.witness.head_seq();
+            let reply = data(&dispatch_exact(plane, who, op_id, "workspace.edit", args));
+            assert_eq!(plane.state.witness.head_seq(), known, "{reply:?}");
+            assert_eq!(reply.get("replayed"), Some(&JsonValue::Bool(true)));
+            assert_eq!(reply.get("op_id"), data(&third).get("op_id"));
+            reply
+        };
+        let operator = Caller::local("bob");
+        let before = ask(&mut plane, &bob, "bob-1");
+        let whole = ask(&mut plane, &operator, "operator-1");
+        send_hidden_mail(&mut plane, &alice, 1);
+        assert_eq!(ask(&mut plane, &bob, "bob-2"), before);
+        let key = JsonValue::obj(words(&[("idempotency_key", "k-e3")]));
+        let status = dispatch_exact(&mut plane, &bob, "bob-3", "workspace.edit.status", key);
+        assert_eq!(data(&status), before);
+        // A person with the whole log is told that it has changed.
+        let digest = |reply: &JsonValue| reply.get("atlas_cut_digest").cloned();
+        let now = ask(&mut plane, &operator, "operator-2");
+        assert_ne!(digest(&now), digest(&whole));
+        let live = text(&plane.state.atlas.cut_digest());
+        assert_eq!(digest(&now), Some(live));
+        plane.remove();
     }
 
     /// Requirement 3 (#59337): `workspace.idem.compact` range refusal reports the caller's

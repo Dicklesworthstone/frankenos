@@ -722,6 +722,9 @@ fn refusal(what: &str, error: impl Into<PublicationError>) -> FfsdError {
         PublicationError::Filesystem(e @ FfsError::MvccConflict { .. }) => {
             FfsdError::Conflict(format!("{what}: {e}"))
         }
+        PublicationError::Filesystem(e @ FfsError::NotFound(_)) => {
+            FfsdError::NotFound(format!("{what}: {e}"))
+        }
         PublicationError::Filesystem(FfsError::Cancelled) => {
             FfsdError::ActivationCancelled(what.to_owned())
         }

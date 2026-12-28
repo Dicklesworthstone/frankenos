@@ -10,7 +10,7 @@ use fsqlite::SqliteValue;
 use hosted_plane::approvals::{receipt_of_request, receipt_of_vote};
 use hosted_plane::atlas::{
     HOSTED_SCHEMA_VER, OpLifecycle, VisibilityPolicy, event_visibility_policy,
-    is_admitted_mail_method, is_authority_kind, is_import_delivery_shape,
+    is_admitted_mail_method, is_authority_kind, is_import_delivery_shape, is_mailbox_method,
     mail_delivery_content_digest, method_visibility_policy, validate_imported_mail_delivery,
     workspace_path,
 };
@@ -209,6 +209,9 @@ const CHECK_MAIL_ACK: &str = "UPDATE mail_admissions \
        AND (mail_admissions.op_id = ?3 \
             OR NOT EXISTS (SELECT 1 FROM operations WHERE op_id = ?3)) \
        AND EXISTS (SELECT 1 FROM mail WHERE message_id = ?1 AND valid_to_seq IS NULL)";
+/// Only the recipient settles a letter, and an imported one is in no mailbox.
+const CHECK_MAILBOX_COMMIT: &str = "UPDATE mail SET message_id = message_id \
+     WHERE message_id = ?1 AND recipient = ?2 AND event_seq IS NOT NULL AND valid_to_seq IS NULL";
 const END_UNREAD_MAIL: &str = "UPDATE mail SET valid_to_seq = ?1 \
      WHERE message_id = ?2 AND acked = 0 AND valid_to_seq IS NULL";
 const READ_MAIL: &str = "INSERT INTO mail \
@@ -725,6 +728,10 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
         && is_admitted_mail_method(method)
     {
         changes.push(check_mail_receipt_change(seq, record, method, false)?);
+    }
+    if record.kind == WitnessKind::OpCommit && optional("method").is_some_and(is_mailbox_method) {
+        let this = vec![fields.text("message_id")?, principal.clone()];
+        changes.push(require_one(CHECK_MAILBOX_COMMIT, this));
     }
     if matches!(record.kind, WitnessKind::OpIntent | WitnessKind::OpCommit)
         && let Some([op_id, principal, method]) = request_of(record)
@@ -1511,6 +1518,15 @@ pub(crate) mod tests {
     /// `./src//a.rs` is `src/a.rs`, and `../x` stays as its caller wrote it.
     const PATHS: [&str; 5] = ["src/a.rs", "./src//a.rs", "docs", "src/ü'b.rs", "../x"];
 
+    /// What the plane records when a recipient acknowledges a letter or marks it as read.
+    fn settled(method: &str, message_id: &str) -> JsonValue {
+        with(
+            object(&[("method", method), ("message_id", message_id)]),
+            "receipt",
+            object(&[("message_id", message_id)]),
+        )
+    }
+
     /// `count` records of every kind, in an order that the plane accepts.
     pub(crate) fn generated(seed: u64, count: usize) -> Log {
         let mut dice = Dice(seed);
@@ -1521,7 +1537,7 @@ pub(crate) mod tests {
             let who = dice.pick(&AGENTS);
             let path = dice.pick(&PATHS);
             let own = format!("op-{n}");
-            match dice.roll(18) {
+            match dice.roll(19) {
                 0 => {
                     let id = format!("s-{}", dice.roll(4));
                     let payload = object(&[
@@ -1761,6 +1777,17 @@ pub(crate) mod tests {
                             object(&[("event", "crash.vault_opened")]),
                         );
                     }
+                }
+                17 => {
+                    // A recipient settles a letter of its mailbox, also a second time.
+                    let mail: Vec<_> = log.atlas.mail.values().cloned().collect();
+                    if mail.is_empty() {
+                        continue;
+                    }
+                    let letter = &mail[dice.roll(mail.len() as u64) as usize];
+                    let method = dice.pick(&["mail.ack", "mail.mark_read"]);
+                    let commit = settled(method, &letter.message_id);
+                    log.add(&letter.recipient, &own, WitnessKind::OpCommit, commit);
                 }
                 _ => {
                     // Unlisted method fails closed to OperatorOnly for every principal.
@@ -2644,6 +2671,97 @@ pub(crate) mod tests {
                 ),
             ],
         );
+    }
+
+    /// `mail.ack` and `mail.mark_read` belong to the mailbox of the recipient. A log in which
+    /// somebody else settles a letter was changed, and both readers stop there.
+    #[test]
+    fn fos_c0vum_1_only_the_recipient_settles_a_letter() {
+        let mut log = Log::new();
+        register_session(&mut log, "agent:ada", "s-1");
+        add_committed_mail(
+            &mut log,
+            "agent:ada",
+            Some("s-1"),
+            "send-1",
+            "msg_1",
+            "k-1",
+            ("agent:bob", "hi", "blake3:aa"),
+        );
+        let old = "imp_mail_0123456789abcdef";
+        log.add(
+            "agent:ada",
+            &format!("op-{old}"),
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", old),
+                ("idempotency_key", old),
+                ("recipient", "agent:bob"),
+                ("subject", "imported"),
+                ("body_digest", "blake3:bb"),
+            ]),
+        );
+        let mut store = copy(&log.records, 4);
+        let commit = WitnessKind::OpCommit;
+        for method in ["mail.ack", "mail.mark_read"] {
+            assert_all_refused_without_change(
+                &log,
+                &mut store,
+                &[
+                    (
+                        "the sender",
+                        "agent:ada",
+                        "x-1",
+                        commit,
+                        settled(method, "msg_1"),
+                    ),
+                    (
+                        "a stranger",
+                        "agent:cy",
+                        "x-2",
+                        commit,
+                        settled(method, "msg_1"),
+                    ),
+                    (
+                        "no such letter",
+                        "agent:bob",
+                        "x-3",
+                        commit,
+                        settled(method, "msg_9"),
+                    ),
+                    (
+                        "an imported letter",
+                        "agent:bob",
+                        "x-4",
+                        commit,
+                        settled(method, old),
+                    ),
+                    (
+                        "no letter named",
+                        "agent:bob",
+                        "x-5",
+                        commit,
+                        object(&[("method", method)]),
+                    ),
+                ],
+            );
+        }
+
+        for (op, method) in [
+            ("read-1", "mail.mark_read"),
+            ("ack-1", "mail.ack"),
+            ("ack-2", "mail.ack"),
+        ] {
+            log.add("agent:bob", op, commit, settled(method, "msg_1"));
+        }
+        let store = copy(&log.records, 4);
+        for n in 0..=log.records.len() {
+            assert_eq!(
+                state(&store, n as u64),
+                oracle(&log.records[..n]),
+                "prefix {n}"
+            );
+        }
     }
 
     #[test]

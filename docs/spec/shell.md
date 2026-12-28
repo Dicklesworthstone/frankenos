@@ -110,21 +110,65 @@ guest cleanup.
   or local state change, exiting `2`, naming the offending token, and printing the command usage
   line. `--` terminates options on all commands; negative integers in numeric positional slots are
   parsed as values without requiring `--`; options may appear before, between, or after positionals.
+  A word that looks like an option (`--` and a name) is never the value of the option before it:
+  `fos edit … --idem --dry-run` is refused with exit `2`, because taking `--dry-run` as the key would
+  turn a preview into a change. `--idem=--dry-run` gives exactly this text as the value.
   `--require-approval <op_id>` is the single approval flag across all approval-gated commands
   (legacy `--approval-op-id` is rejected with exit `2`; `fos situation` forwards it only to
   `capsule.assemble`). `--dry-run` is accepted only on commands whose plane method implements
   preview (`SelfPreview` or `EffectPreview`), sends `dry_run: true`, and refuses with
-  `MALFORMED_REPLY` (exit `14`) if the reply omits `dry_run: true`.
-- Negative or contradictory plane/local results never exit `0`: `fos anchor verify` exits `3` on
-  `outcome: "Unknown"` (printing `detail`) and `14` on `verified: false`; `fos anchor export-verify`
-  exits `14` if any verification boolean is `false`; `fos crash unlock-vault`/`lock-vault` exit `14`
-  (`MALFORMED_REPLY`) if `vault_unlocked` contradicts the requested state; `fos fsck`/`sync` exit
-  `13` on `valid: false` without printing `valid`; `fos capsule` and `fos situation` exit `13`
-  (`CAPSULE_RECEIPT_FAILED`, showing `receipt_verified=false` in text) on `receipt_verified: false`.
+  `MALFORMED_REPLY` (exit `14`) if the reply omits `dry_run: true` or (for `EffectPreview`) omits
+  `needs_approval` or `effect.{method,target}`.
+- Negative or contradictory plane/local results never exit `0`: `fos anchor verify` exits `3`
+  (`ANCHOR_UNKNOWN`) on `outcome: "Unknown"` (printing `detail`) and `14` on `verified: false`;
+  `fos anchor as-of` on `outcome: "Unknown"` preserves the full text or `--json` reply on `stdout`
+  and follows `reason_kind`: `UncapturedLiveTable` exits `15` (`unsupported`), `HistoryTruncated`
+  and `FutureCut` exit `3` (`not_found`), and any other or missing `reason_kind` fails closed with
+  `MALFORMED_REPLY` (exit `14`); `fos anchor export-verify` exits `14` if any verification boolean
+  is `false`; `fos audit use-cert` and `fos audit non-use-cert` exit `0` on `Verified`, `13`
+  (`findings`) on `Refuted`, and `15` (`unsupported`) on `Withheld` (keeping full stdout and rendering
+  the plane's `covers` object rather than hardcoded labels), failing closed with `14` on any
+  unknown verdict or malformed `covers`; `fos atlas rebuild` exits `13` (`findings`) on
+  `matched_live_cut: false`, with and without `--through` and `--dry-run`, and says whether the view
+  was replaced; `fos service restart` prints `active_token=withheld` and exits `0` when the plane
+  keeps the new token back; `fos service start`/
+  `stop`/`fault`/`restart`/`ping` (`ping_ok: false`, `state != "ready"`, `reaped: false`,
+  `reaped_old: false`, `pong: false`) exit `13`
+  (`findings`) while preserving the full text (including `pid`/`region`) or `--json` reply on
+  `stdout`; `fos exposure status`/`grant` (`conserved: false`), `fos graph query`
+  (`reference_equivalent: false`), and `fos crash seal-core` (`plaintext_absent_in_blob: false`)
+  exit `14` (`integrity`) while preserving the full text or `--json` reply on `stdout`; `fos crash
+  unlock-vault`/`lock-vault` exit `14` (`MALFORMED_REPLY`) if `vault_unlocked` contradicts the
+  requested state; `fos fsck`/`sync` exit `13` on `valid: false` without printing `valid`;
+  `fos capsule` and `fos situation` exit `13` (`CAPSULE_RECEIPT_FAILED`, showing
+  `receipt_verified=false` in text) on `receipt_verified: false`.
+  `fos doctor` exits `0` on `overall_status: "passed"`, `13` (`findings`) on `"failed"`, and on
+  `"did-not-run"` `10` (`partial`) if at least one check passed and `7` (`unavailable`) if none did,
+  while keeping the complete text or `--json` report on `stdout`,
+  and fails closed with `MALFORMED_REPLY` (exit `14`) on any unknown `overall_status` or finding
+  `status`. If every source answered, `fos situation` exits with the code of `fos doctor` and its
+  `--json` reply is `ok: true` with all sections. An
+  unknown doctor status exits `14` while preserving exit `10` (`PARTIAL_SITUATION`) when any source
+  failed or `meta.posture` was omitted (never fabricating `"UNKNOWN"`).
   Missing or wrong-typed required reply fields (including malformed `oci.materialize` replies in
-  `fos zone create --image`, malformed `secret.list` rows before `secret.rotate`, and non-string
-  `missing_prerequisites` or malformed `passed` findings in `fos doctor`) fail closed with
-  `MALFORMED_REPLY` (exit `14`).
+  `fos zone create --image`, malformed `secret.list` rows before `secret.rotate`, missing
+  `meta.posture` on `fos atlas`, CLI-echoed fields on `budget carve`/`config rollback`/`crash harvest`,
+  unrecognized `config trial-eval` outcomes, malformed `ffsd` watch/lease replies which exit `14`,
+  and non-string `missing_prerequisites` or malformed `passed` findings in `fos doctor`) fail
+  closed with `MALFORMED_REPLY` / `PROTOCOL_ERROR` (exit `14`).
+- Local shell honesty: `zones.state` absence resets in-memory zones; `printf '%d'` fails closed
+  with exit `1` on invalid numeric operands; background execution (`&`) anywhere in a script
+  (including nested lists, function bodies, untaken branches, and command substitutions) is refused
+  with exit `2` before any command executes (open gap, not implemented); `touch` updates both
+  access and modification times on host paths via `std::fs::set_times` without opening the path
+  (working on files including mode `0444`, directories, and FIFOs without hanging while host-zone
+  symlink escapes and dangling symlinks stay refused), updates real modification time on direct
+  ext4 volumes without changing any other byte of the inode, and refuses updating existing files on
+  `ffsd` with exit `15` (`UNSUPPORTED`). An answer of `ffsd` says that a path names nothing only by its
+  code `NOT_FOUND`. An image whose superblock names a feature that the shell's formatter does not set,
+  such as a journal or metadata checksums, is refused;
+  `fos-sh --run01-self-test` requires `--nerve-dir <dir>` (exit `2` if omitted) with no inline
+  mock `.nerve` schema.
 - `fos situation` without a connected plane stays exit `0` with `unknown` sections and a next
   command. When a connected plane refuses or fails any query, `fos situation` names the plane error
   code (never `"unreachable"`), still queries the remaining methods, never invents `0`/`false` or

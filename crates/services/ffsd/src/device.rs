@@ -47,6 +47,8 @@ pub enum FfsdError {
         len: usize,
         limit: usize,
     },
+    /// A requested path, parent directory, or directory entry does not exist.
+    NotFound(String),
     Io(String),
 }
 

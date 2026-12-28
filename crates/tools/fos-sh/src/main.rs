@@ -1,7 +1,7 @@
 //! `fos-sh` binary entrypoint (`RUN.01 G3`, `plan §26.4`):
 //! supports `-c <script>`, interactive REPL (`fos-sh [--root-image <path> | --ffsd-sock <path>] [--init-root] [--prompt]`),
 //! `fos-sh mcp serve --profile <dir> [--actor <name>] [--hosted-plane <path>]` (`AGT.04`, `plan §23.5`),
-//! `--run01-self-test [--nerve-dir <dir>]`, `--plane-self-test --person <command> [--hosted-plane <path>]`,
+//! `--run01-self-test --nerve-dir <dir>`, `--plane-self-test --person <command> [--hosted-plane <path>]`,
 //! and `--ffsd-self-test [--ffsd <path>]`.
 #![forbid(unsafe_code)]
 #![deny(clippy::let_underscore_must_use)]
@@ -200,7 +200,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: fos-sh [--root-image <path> [--init-root] | --ffsd-sock <path> [--ffsd-client-id <id>] [--ffsd-mount-gen <gen>]] [--nerve-sock <path>] [--prompt] [-c <script>] | fos-sh mcp serve [--profile <dir>] [--hosted-plane <path>] | fos-sh --run01-self-test [--nerve-dir <dir>] | fos-sh --plane-self-test --person <command> [--hosted-plane <path>] | fos-sh --ffsd-self-test [--ffsd <path>]"
+                    "usage: fos-sh [--root-image <path> [--init-root] | --ffsd-sock <path> [--ffsd-client-id <id>] [--ffsd-mount-gen <gen>]] [--nerve-sock <path>] [--prompt] [-c <script>] | fos-sh mcp serve [--profile <dir>] [--hosted-plane <path>] | fos-sh --run01-self-test --nerve-dir <dir> | fos-sh --plane-self-test --person <command> [--hosted-plane <path>] | fos-sh --ffsd-self-test [--ffsd <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -234,9 +234,13 @@ fn main() -> ExitCode {
     }
 
     if self_test {
+        let Some(dir) = nerve_dir.as_deref() else {
+            eprintln!("fos-sh: --run01-self-test requires --nerve-dir <dir>");
+            return ExitCode::from(2);
+        };
         let canary = env::var("FOS_RUN01_CANARY")
             .unwrap_or_else(|_| "RUN01_DEFAULT_CANARY_DO_NOT_LEAK".to_string());
-        let report = run_run01_self_test(nerve_dir.as_deref(), &canary);
+        let report = run_run01_self_test(Some(dir), &canary);
         let code = if report.contains("\"all_passed\":true") {
             0
         } else {
@@ -1965,25 +1969,25 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
             .and_then(JsonVal::as_i64)
             .unwrap_or(0);
         // All reported sends are allowed, but the server does not see each send.
-        if code != 0
+        if code != 15
             || uc_verdict != "Withheld"
             || !uc_ok_raw.contains("network_sends_are_not_recorded")
             || uc_count != 5
         {
             return Err(format!(
-                "T36 use-cert must be Withheld(5): code={code} out={uc_ok_raw} err={err}"
+                "T36 use-cert must be Withheld(5) exit 15: code={code} out={uc_ok_raw} err={err}"
             ));
         }
         let (code, uc_bad_sink, err) = eval_cmd(
             &mut sh,
             "fos audit use-cert agent-audit --allow-sink https://api.allowed.example --json",
         )?;
-        if code != 0
+        if code != 13
             || !uc_bad_sink.contains("\"verdict\":\"Refuted\"")
             || !uc_bad_sink.contains("unauthorized_sink:https://cdn.allowed.example")
         {
             return Err(format!(
-                "T36 unauthorized sink must refute: code={code} out={uc_bad_sink} err={err}"
+                "T36 unauthorized sink must refute exit 13: code={code} out={uc_bad_sink} err={err}"
             ));
         }
         // T37: Live Non-Use Certificate (`SEC.11`) + delegated subtree-touch refutation. Its
@@ -2004,12 +2008,12 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
             &mut sh,
             "fos audit non-use-cert agent-audit /vault/secrets --json",
         )?;
-        if code != 0
+        if code != 15
             || !nu_place.contains("\"verdict\":\"Withheld\"")
             || !nu_place.contains("place_not_recorded")
         {
             return Err(format!(
-                "T37 a place that no record covers must withhold: code={code} out={nu_place} err={err}"
+                "T37 a place that no record covers must withhold exit 15: code={code} out={nu_place} err={err}"
             ));
         }
         let (code, _, err) = eval_cmd(
@@ -2023,12 +2027,12 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
             &mut sh,
             "fos audit non-use-cert agent-audit /vault/secrets --json",
         )?;
-        if code != 0
+        if code != 13
             || !nu_refute.contains("\"verdict\":\"Refuted\"")
             || !nu_refute.contains("subtree_touched")
         {
             return Err(format!(
-                "T37 delegated touch of /vault/secrets must refute non-use: code={code} out={nu_refute} err={err}"
+                "T37 delegated touch of /vault/secrets must refute non-use exit 13: code={code} out={nu_refute} err={err}"
             ));
         }
 
@@ -2580,30 +2584,30 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
         }
         let (code, asof_live, err) =
             eval_cmd(&mut sh, "fos anchor as-of 1 --table live_sockets --json")?;
-        if code != 0
+        if code != 15
             || !asof_live.contains("\"outcome\":\"Unknown\"")
             || !asof_live.contains("\"reason_kind\":\"UncapturedLiveTable\"")
         {
             return Err(format!(
-                "T47 uncaptured live_* table must yield Unknown: code={code} out={asof_live} err={err}"
+                "T47 uncaptured live_* table must yield UncapturedLiveTable exit 15: code={code} out={asof_live} err={err}"
             ));
         }
         let (code, asof_trunc, err) = eval_cmd(&mut sh, "fos anchor as-of 0 --json")?;
-        if code != 0
+        if code != 3
             || !asof_trunc.contains("\"outcome\":\"Unknown\"")
             || !asof_trunc.contains("\"reason_kind\":\"HistoryTruncated\"")
         {
             return Err(format!(
-                "T47 truncated cut 0 must yield HistoryTruncated: code={code} out={asof_trunc} err={err}"
+                "T47 truncated cut 0 must yield HistoryTruncated exit 3: code={code} out={asof_trunc} err={err}"
             ));
         }
         let (code, asof_fut, err) = eval_cmd(&mut sh, "fos anchor as-of 999999 --json")?;
-        if code != 0
+        if code != 3
             || !asof_fut.contains("\"outcome\":\"Unknown\"")
             || !asof_fut.contains("\"reason_kind\":\"FutureCut\"")
         {
             return Err(format!(
-                "T47 future cut must yield FutureCut: code={code} out={asof_fut} err={err}"
+                "T47 future cut must yield FutureCut exit 3: code={code} out={asof_fut} err={err}"
             ));
         }
         let (code, cap_raw, err) = eval_cmd(&mut sh, "fos anchor capture anc-1 1 --json")?;

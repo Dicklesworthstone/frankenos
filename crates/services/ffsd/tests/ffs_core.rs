@@ -436,10 +436,14 @@ fn the_socket_serves_an_image_with_a_journal_and_a_restart_keeps_it() {
             assert!(reply.contains("\"ok\":true"), "{request:?}: {reply}");
             reply
         };
-        let refused = |request: SocketRequest| {
+        let refused_as = |code: &str, request: SocketRequest| {
             let reply = ask(request.clone());
-            assert!(reply.contains("FS_ERROR"), "{request:?}: {reply}");
+            let code = format!("\"code\":\"{code}\"");
+            assert!(reply.contains(&code), "{request:?}: {reply}");
         };
+        let refused = |request| refused_as("FS_ERROR", request);
+        // A path that names nothing.
+        let absent = |request| refused_as("NOT_FOUND", request);
         ok(SocketRequest {
             parents: true,
             ..request("mkdir", "/etc/fos")
@@ -461,10 +465,12 @@ fn the_socket_serves_an_image_with_a_journal_and_a_restart_keeps_it() {
 
         refused(request("mkdir", "/etc"));
         refused(request("rmdir", "/etc"));
-        refused(request("rm", "/none"));
+        for op in ["rm", "rmdir", "cat", "stat", "ls"] {
+            absent(request(op, "/none"));
+        }
         refused(request("cat", "/etc"));
         refused(with("write", "/etc", b"a directory"));
-        refused(with("write", "/none/x", b"no parent"));
+        absent(with("write", "/none/x", b"no parent"));
         refused(request("cat", "/.ffs-publication"));
         refused(request("rm", "/.ffs-publication"));
         // Nobody else opens the image meanwhile.

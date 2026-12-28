@@ -861,7 +861,7 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
         srv.handle_line(
             "{\"op\":\"rm\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"/home/agent/does-not-exist\"}"
         )
-        .contains("FS_ERROR")
+        .contains("\"code\":\"NOT_FOUND\"")
     );
     assert!(
         srv.handle_line(
@@ -954,11 +954,35 @@ fn fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal() {
         "path-aliased write evaded watch: {p_alias}"
     );
 
-    // Self-rename of a missing path MUST fail closed (`FS_ERROR`, zero watch event).
+    // Self-rename of a missing path MUST fail closed (`NOT_FOUND`, zero watch event).
     let mv_missing = srv.handle_line(
         "{\"op\":\"mv\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"/home/agent/missing.txt\",\"dst\":\"/home/agent/missing.txt\"}",
     );
-    assert!(mv_missing.contains("FS_ERROR"), "{mv_missing}");
+    assert!(
+        mv_missing.contains("\"code\":\"NOT_FOUND\""),
+        "{mv_missing}"
+    );
+    // A path that names nothing has a code of its own in every operation. One that names something
+    // else does not.
+    for (op, path, code) in [
+        ("cat", "/home/agent/missing.txt", "NOT_FOUND"),
+        ("stat", "/home/agent/missing.txt", "NOT_FOUND"),
+        ("ls", "/home/missing", "NOT_FOUND"),
+        ("rmdir", "/home/missing", "NOT_FOUND"),
+        ("mkdir", "/missing/sub", "NOT_FOUND"),
+        ("cat", "/home/agent", "FS_ERROR"),
+        ("rm", "/home/agent", "FS_ERROR"),
+        ("rmdir", "/home", "FS_ERROR"),
+        ("mkdir", "/home/agent", "FS_ERROR"),
+    ] {
+        let reply = srv.handle_line(&format!(
+            "{{\"op\":\"{op}\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"{path}\"}}"
+        ));
+        assert!(
+            reply.contains(&format!("\"code\":\"{code}\"")),
+            "{op} {path}: {reply}"
+        );
+    }
     // Self-rename of an existing file succeeds as a no-op with zero spurious Renamed event.
     let mv_self = srv.handle_line(
         "{\"op\":\"mv\",\"client_id\":\"c2\",\"mount_gen\":3,\"path\":\"/home/agent/alias.txt\",\"dst\":\"/home/agent/./alias.txt\"}",
