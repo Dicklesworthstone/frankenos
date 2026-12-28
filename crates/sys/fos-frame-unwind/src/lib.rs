@@ -104,7 +104,8 @@ impl UserUnwindTable {
         if magic != UNWIND_TABLE_MAGIC {
             return Err(UnwindError::CorruptTableMagic);
         }
-        let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let raw_count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let count = usize::try_from(raw_count).map_err(|_| UnwindError::CorruptTableLength)?;
         if count == 0 || count > MAX_UNWIND_ENTRIES {
             return Err(UnwindError::CorruptTableLength);
         }
@@ -213,7 +214,7 @@ impl UserUnwinder {
         let mut depth = 0;
         let mut boundary = None;
         for (i, frame) in frames.iter().enumerate() {
-            if !frame.sp.is_multiple_of(8) {
+            if frame.sp == 0 || !frame.sp.is_multiple_of(8) {
                 return Err(UnwindError::CorruptCfaOffset);
             }
             let entry = table

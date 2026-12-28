@@ -233,12 +233,41 @@ fn fos_c288_invalid_late_frame_never_runs_an_earlier_destructor() {
             Err(error)
         );
     }
-    for sp in [7, u64::MAX - 15, u64::MAX - 7] {
+    for sp in [0, 7, u64::MAX - 15, u64::MAX - 7] {
         assert_eq!(
             UserUnwinder::unwind(&table, &[frame(16, sp)], false, |_| panic!("invalid CFA")),
             Err(UnwindError::CorruptCfaOffset)
         );
     }
+    // Null stack pointer on a multi-frame capture must also fail closed before running destructors.
+    assert_eq!(
+        UserUnwinder::unwind(&table, &[frame(16, 0), frame(16, 16)], false, |_| panic!(
+            "null sp must never run destructors"
+        )),
+        Err(UnwindError::CorruptCfaOffset)
+    );
+    // Max-aligned cfa_offset (0xFFFF_FFF8) overflowing sp + cfa_offset and high u64::MAX PC edge.
+    let high_entries = [UnwindEntry {
+        pc_start: u64::MAX - 16,
+        pc_end: u64::MAX,
+        cfa_offset: 0xFFFF_FFF8,
+        destructor_id: 77,
+        kind: UnwindFrameKind::User,
+    }];
+    let mut high_buf = [0u8; UNWIND_HEADER_BYTES + UNWIND_ENTRY_BYTES];
+    UserUnwindTable::encode(&high_entries, &mut high_buf).unwrap();
+    let high_table = UserUnwindTable::parse(&high_buf).unwrap();
+    assert_eq!(high_table.lookup(u64::MAX - 1), Some(high_entries[0]));
+    assert_eq!(high_table.lookup(u64::MAX), None);
+    assert_eq!(
+        UserUnwinder::unwind(
+            &high_table,
+            &[frame(u64::MAX - 1, u64::MAX - 0xFFFF_FFF0)],
+            false,
+            |_| panic!("cfa overflow"),
+        ),
+        Err(UnwindError::CorruptCfaOffset)
+    );
 }
 
 #[test]
@@ -328,6 +357,52 @@ fn fos_c288_recursion_is_bounded_and_double_panic_stops_at_the_failing_frame() {
         Ok(UnwindOutcome::StoppedAtRoot {
             unwound_frames: 2,
             destructors_run: 0,
+        })
+    );
+    // Mixed zero-destructor frame followed by a panicking destructor reports exact frame vs callback counts.
+    let mixed_entries = [
+        UnwindEntry {
+            pc_start: 0x1000,
+            pc_end: 0x1100,
+            cfa_offset: 16,
+            destructor_id: 0,
+            kind: UnwindFrameKind::User,
+        },
+        UnwindEntry {
+            pc_start: 0x1100,
+            pc_end: 0x1200,
+            cfa_offset: 16,
+            destructor_id: 303,
+            kind: UnwindFrameKind::User,
+        },
+        UnwindEntry {
+            pc_start: 0x1200,
+            pc_end: 0x1300,
+            cfa_offset: 16,
+            destructor_id: 404,
+            kind: UnwindFrameKind::User,
+        },
+    ];
+    let mut mixed_buf = [0u8; UNWIND_HEADER_BYTES + 3 * UNWIND_ENTRY_BYTES];
+    UserUnwindTable::encode(&mixed_entries, &mut mixed_buf).unwrap();
+    let mixed_table = UserUnwindTable::parse(&mixed_buf).unwrap();
+    let mut seen = Vec::new();
+    let mixed_res = UserUnwinder::unwind(
+        &mixed_table,
+        &[frame(0x1010, 64), frame(0x1110, 80), frame(0x1210, 96)],
+        false,
+        |id| {
+            seen.push(id);
+            DestructorResult::Panicked
+        },
+    );
+    assert_eq!(seen, [303]);
+    assert_eq!(
+        mixed_res,
+        Ok(UnwindOutcome::AbortedDoublePanic {
+            unwound_frames: 2,
+            destructors_run: 1,
+            panicking_destructor_id: 303,
         })
     );
 }
