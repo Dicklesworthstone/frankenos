@@ -1021,3 +1021,139 @@ fn crash_seal_plan_31_5_prearmed_single_use_and_rel06_controls() {
     );
     assert!(low_order_buf.iter().all(|&b| b == 0));
 }
+
+/// What the crate makes of the inputs of one case of `reference.py`, `size` bytes of it.
+fn answer(name: &str, given: &[&[u8]], size: usize) -> Vec<u8> {
+    fn fixed<const N: usize>(bytes: &[u8]) -> [u8; N] {
+        bytes.try_into().expect("as long as the primitive wants it")
+    }
+    let mut out = vec![0; size];
+    match (name, given) {
+        ("sha256", [message]) => out = sha256::sha256(message).to_vec(),
+        ("sha512", [message]) => out = sha512(message).to_vec(),
+        ("hmac", [key, message]) => out = sha256::hmac_sha256(key, message).to_vec(),
+        ("hkdf", [salt, ikm, info]) => {
+            let prk = sha256::hkdf_extract(salt, ikm);
+            sha256::hkdf_expand(&prk, info, &mut out).expect("at most 255 blocks");
+        }
+        ("blake3", [key, context, message]) => {
+            let mut hasher = if !key.is_empty() {
+                Hasher::new_keyed(&fixed(key))
+            } else if !context.is_empty() {
+                Hasher::new_derive_key(std::str::from_utf8(context).expect("text"))
+            } else {
+                Hasher::new()
+            };
+            let (first, rest) = message.split_at(message.len() / 3);
+            hasher.update(first);
+            hasher.update(rest);
+            hasher.finalize_xof(&mut out);
+        }
+        ("chacha20", [key, counter, nonce, message]) => {
+            out = message.to_vec();
+            let counter = u32::from_le_bytes(fixed(counter));
+            chacha20poly1305::chacha20_xor(&fixed(key), counter, &fixed(nonce), &mut out)
+                .expect("the counter does not wrap");
+        }
+        ("poly1305", [key, message]) => {
+            let mut mac = chacha20poly1305::Poly1305::new(&fixed(key));
+            let (first, rest) = message.split_at(message.len() / 3);
+            mac.update(first);
+            mac.update(rest);
+            out = mac.finalize().to_vec();
+        }
+        ("aead", [key, nonce, aad, message]) => {
+            let (key, nonce) = (fixed(key), fixed(nonce));
+            let (first, rest) = aad.split_at(aad.len() / 3);
+            let mut text = message.to_vec();
+            let tag = chacha20poly1305::seal_in_place(&key, &nonce, &[first, rest], &mut text)
+                .expect("short enough");
+            out = [&text[..], &tag].concat();
+            let opened = chacha20poly1305::open_in_place(&key, &nonce, &[aad], &mut text, &tag);
+            assert_eq!((opened, &text[..]), (Ok(()), *message));
+        }
+        ("x25519", [scalar, u]) => {
+            let (scalar, u) = (fixed(scalar), fixed(u));
+            let shared = x25519::x25519_raw(&scalar, &u);
+            let zero = shared == [0; 32];
+            let wanted = if zero {
+                Err(X25519Error::LowOrderPoint)
+            } else {
+                Ok(shared)
+            };
+            assert_eq!(x25519::diffie_hellman(&scalar, &u), wanted);
+            out = shared.to_vec();
+        }
+        ("ed25519", [key, message, signature]) => {
+            out = vec![
+                match ed25519::verify(&fixed(key), message, &fixed(signature)) {
+                    Ok(()) => 0,
+                    Err(VerifyError::InvalidPublicKey) => 1,
+                    Err(VerifyError::NonCanonicalScalar) => 2,
+                    Err(VerifyError::InvalidSignaturePoint) => 3,
+                    Err(VerifyError::SignatureMismatch) => 4,
+                },
+            ];
+        }
+        ("hpke", [receiver, secret, info, ikm, aad, first, second]) => {
+            let (enc, mut sender) =
+                hpke::setup_base_sender_deterministic(&fixed(receiver), info, ikm)
+                    .expect("a receiver's key");
+            let mut opener =
+                hpke::setup_base_receiver(&enc, &fixed(secret), info).expect("the sender's key");
+            out = enc.to_vec();
+            for message in [first, second] {
+                let mut text = message.to_vec();
+                let tag = sender
+                    .seal_in_place(&[aad], &mut text)
+                    .expect("short enough");
+                out.extend_from_slice(&text);
+                out.extend_from_slice(&tag);
+                let opened = opener.open_in_place(&[aad], &mut text, &tag);
+                assert_eq!((opened, &text[..]), (Ok(()), *message));
+            }
+            let mut exported = [0; 48];
+            opener
+                .export_into(aad, &mut exported)
+                .expect("short enough");
+            out.extend_from_slice(&exported);
+        }
+        _ => panic!("no such case: {name} with {} inputs", given.len()),
+    }
+    out
+}
+
+/// `reference.py` has the primitives a second time, from their specifications and with big
+/// integers in place of limbs. Many of its inputs are at edges, where a lost carry shows.
+#[test]
+fn every_primitive_agrees_with_a_second_implementation() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/reference.py");
+    let run = std::process::Command::new("python3")
+        .args(["-IB", script])
+        .output()
+        .expect("python3 runs");
+    let errors = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{script}: {errors}");
+
+    let mut seen = std::collections::BTreeMap::new();
+    let text = String::from_utf8(run.stdout).expect("the cases are text");
+    for (at, line) in text.lines().enumerate() {
+        let mut parts = line.split(' ');
+        let name = parts.next().expect("a name");
+        let fields: Vec<_> = parts
+            .map(|field| decode_hex(field.trim_start_matches('-')))
+            .collect();
+        let fields: Vec<_> = fields.iter().map(Vec::as_slice).collect();
+        let (wanted, given) = fields.split_last().expect("an answer");
+        let (cases, differ) = seen.entry(name).or_insert((0, Vec::new()));
+        *cases += 1;
+        if answer(name, given, wanted.len()) != *wanted {
+            differ.push(at + 1);
+        }
+    }
+    println!("{seen:?}");
+    let names = "aead blake3 chacha20 ed25519 hkdf hmac hpke poly1305 sha256 sha512 x25519";
+    assert!(names.split(' ').eq(seen.keys().copied()));
+    seen.retain(|_, (_, differ)| !differ.is_empty());
+    assert!(seen.is_empty(), "name: (cases, lines that differ) {seen:?}");
+}

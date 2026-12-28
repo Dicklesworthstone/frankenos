@@ -539,3 +539,25 @@ pub fn verify(
         Err(VerifyError::SignatureMismatch)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Here a borrow runs on through whole words. No digest that anybody can find does that, so
+    /// signatures cannot test it.
+    #[test]
+    fn reducing_borrows_through_whole_words() {
+        const ONES: u64 = u64::MAX;
+        for rest in [[0; 4], [ONES, ONES, 0, 0], [ONES, ONES, ONES, 0]] {
+            let (mut sum, mut wanted, mut carry) = ([0; 64], [0; 32], 0);
+            for i in 0..4 {
+                let word = u128::from(L_U64[i]) + u128::from(rest[i]) + carry;
+                carry = word >> 64;
+                sum[i * 8..][..8].copy_from_slice(&(word as u64).to_le_bytes());
+                wanted[i * 8..][..8].copy_from_slice(&rest[i].to_le_bytes());
+            }
+            assert_eq!(reduce_mod_l(&sum), wanted);
+        }
+    }
+}

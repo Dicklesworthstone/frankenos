@@ -210,7 +210,10 @@ ISOLATED = {
             "tests/gov06_e2e.rs": ("test", "gov06_e2e", "gov06_e2e"),
         },
         cases={
-            "fos-kernel-crypto": ["hpke::tests::rfc9180_appendix_a21_internal_key_schedule_matches"],
+            "fos-kernel-crypto": [
+                "ed25519::tests::reducing_borrows_through_whole_words",
+                "hpke::tests::rfc9180_appendix_a21_internal_key_schedule_matches",
+            ],
             "vectors": [
                 "blake3_official_published_vectors_and_streaming_equivalence",
                 "sha512_fips_180_4_published_vectors",
@@ -221,6 +224,7 @@ ISOLATED = {
                 "hpke_rfc9180_appendix_a21_base_mode_vectors_and_controls",
                 "swap_aead_plan_19_6_roundtrip_and_hostile_block_service_controls",
                 "crash_seal_plan_31_5_prearmed_single_use_and_rel06_controls",
+                "every_primitive_agrees_with_a_second_implementation",
             ],
             "gov06_e2e": ["gov06_e2e_harness_passes_all_cases"],
         },

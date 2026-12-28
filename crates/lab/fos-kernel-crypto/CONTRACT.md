@@ -35,13 +35,19 @@ vector verification and GOV.06 E2E regression scripts (`scripts/test_gov06_e2e.p
   - Byte-exact agreement with official BLAKE3 and RFC 8032 §7.1 published test
     vectors and deterministic rejection of mutated digests, signatures, keys,
     and messages.
+  - Agreement of every primitive with `tests/reference.py`, a second
+    implementation from the specifications with big integers in place of limbs,
+    on about two thousand random and edge inputs (plan §32.5). Swap AEAD,
+    crash seal and random-number generator are built from these primitives and
+    have no second implementation.
 
 ## Evidence, unsafe boundary, and exclusions
 
-- **Evidence class:** `Static` / `Unit` known-answer vector verification.
+- **Evidence class:** `Static` / `Unit` known-answer vectors and comparison
+  with a second implementation.
 - **Unsafe boundary:** `#![forbid(unsafe_code)]`; zero `unsafe` sites.
-- **Exclusions:** This scalar verification library establishes known-answer
-  correctness only. It does not claim hardware constant-time side-channel
+- **Exclusions:** The tests establish right answers only, and nobody has audited
+  the code independently. It does not claim hardware constant-time side-channel
   resistance (signing keys remain out of kernel scope in `secretd`) or SIMD
   route acceleration (`FRM.11` / `fos-frame-simd`).
 
