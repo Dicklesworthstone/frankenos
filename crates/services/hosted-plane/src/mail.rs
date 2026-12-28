@@ -1608,18 +1608,7 @@ impl HostedState {
                 JsonValue::Null,
             ));
         }
-        let Some(next_mail) = self.atlas.next_mail_number() else {
-            return Some(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "INVALID_INPUT",
-                "no message number is left above those in the log",
-                JsonValue::Null,
-            ));
-        };
-        let next_mail = self.next_mail_seq.max(next_mail);
-        let message_id = format!("msg_{next_mail}");
+        let message_id = crate::atlas::live_mail_message_id(principal, op_id);
         // Stage and sync the private body file before `OpIntent` so a full disk or
         // write failure leaves nothing unresolved in Witness and can be retried once
         // space returns.
@@ -1648,7 +1637,6 @@ impl HostedState {
             self.faults.interrupt_after_intent_op = None;
             return None;
         }
-        self.next_mail_seq = next_mail.saturating_add(1);
         if let Err(e) = self.record_and_apply(
             op_id,
             principal,
@@ -1816,11 +1804,18 @@ impl HostedState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atlas::live_mail_message_id;
     use crate::bus::{FosUnixClient, HostedServer, HostedState, McpUnixClient};
     use crate::session::Caller;
     use crate::witness::settle_tests::{all_failed, fail, fail_after};
     use crate::witness::{DiskStep, PlaneError};
     use std::os::unix::fs::symlink;
+
+    /// Where the body of the letter lies that `principal` sends with this operation.
+    fn body_file(root: &Path, principal: &str, op_id: &str) -> PathBuf {
+        let letter = live_mail_message_id(principal, op_id);
+        root.join(format!("mail/{letter}.body"))
+    }
 
     struct TestProfile {
         root: PathBuf,
@@ -2947,8 +2942,10 @@ mod tests {
         let log_path = profile.root.join("witness.log");
         let raw = fs::read(&log_path).unwrap();
         fs::write(&log_path, &raw[..raw.len().saturating_sub(24)]).unwrap();
+        let body = body_file(&profile.root, "alice", "op-half-1");
+        assert!(body.exists(), "the torn record leaves the body behind");
         let server = profile.serve();
-        assert!(!profile.root.join("mail/msg_1.body").exists());
+        assert!(!body.exists());
         let inbox = server.state().lock().unwrap().dispatch_method_for_test(
             &Caller::local("bob"),
             "op-half-in",
@@ -2959,7 +2956,7 @@ mod tests {
         assert!(server.shutdown().unwrap());
 
         // Direct startup settling check: orphan `.fos-tmp-*` and unreferenced `msg_99.body`
-        // are removed under lock at server start while a committed `msg_1.body` stays intact.
+        // are removed under lock at server start while the body of a committed letter stays intact.
         let profile = TestProfile::new("cut-orph");
         let mut state = HostedState::open(profile.jail.clone()).unwrap();
         let ok = state.dispatch_method_for_test(
@@ -2979,11 +2976,14 @@ mod tests {
         let mail_dir = profile.root.join("mail");
         fs::write(mail_dir.join(".fos-tmp-999-0-deadbeef"), b"half").unwrap();
         fs::write(mail_dir.join("msg_99.body"), b"orphan").unwrap();
+        let stray = body_file(&profile.root, "alice", "op-never-sent");
+        fs::write(&stray, b"orphan").unwrap();
 
         let server = profile.serve();
         assert!(!mail_dir.join(".fos-tmp-999-0-deadbeef").exists());
         assert!(!mail_dir.join("msg_99.body").exists());
-        assert!(mail_dir.join("msg_1.body").exists());
+        assert!(!stray.exists(), "a body that no record names is removed");
+        assert!(body_file(&profile.root, "alice", "op-keep-1").exists());
         let inbox = server.state().lock().unwrap().dispatch_method_for_test(
             &Caller::local("bob"),
             "op-check-keep",
@@ -3662,7 +3662,7 @@ mod tests {
     }
 
     /// `#59373` Defect 4 / `#59573` Point 4 (`5.1`): a body write failure while the
-    /// Witness log stays writable (directory at `mail/msg_1.body` / `mail/msg_2.body`)
+    /// Witness log stays writable (directories where the two body files belong)
     /// leaves zero Witness records (no unresolved `OpIntent`), and retrying the exact
     /// same request (same `op_id` and `idempotency_key`) succeeds once cleared.
     /// On the old `OpIntent`-first order, Witness remained writable so `OpIntent` landed
@@ -3675,8 +3675,8 @@ mod tests {
 
         let mut state = HostedState::open(profile.jail.clone()).unwrap();
 
-        // 1. Block ONLY `mail/msg_1.body` with a directory while Witness stays writable.
-        let send_blocker = profile.root.join("mail/msg_1.body");
+        // 1. Block ONLY the body file of the letter with a directory while Witness stays writable.
+        let send_blocker = body_file(&profile.root, "alice", "op-full-send");
         fs::create_dir(&send_blocker).unwrap();
         let send_args = JsonValue::obj(vec![
             ("recipient", text("bob")),
@@ -3729,9 +3729,9 @@ mod tests {
         assert_eq!(bob_msgs.len(), 1);
         assert_known_untrusted(bob_msgs[0].get("body").unwrap(), "payload-send", "alice");
 
-        // 2. Block ONLY `mail/msg_2.body` with a directory while Witness stays writable.
+        // 2. Block ONLY the body file of the reply with a directory while Witness stays writable.
         let before_reply = state.witness_len_for_test();
-        let reply_blocker = profile.root.join("mail/msg_2.body");
+        let reply_blocker = body_file(&profile.root, "bob", "op-full-reply");
         fs::create_dir(&reply_blocker).unwrap();
         let reply_args = JsonValue::obj(vec![
             ("message_id", text(&msg_id)),
@@ -4031,7 +4031,7 @@ mod tests {
             "{r:?}"
         );
         assert!(
-            !p.root.join("mail/msg_1.body").exists(),
+            !body_file(&p.root, "alice", "op-13-sd").exists(),
             "body SyncDir must discard body file"
         );
         assert_eq!(st.witness_len_for_test(), 0);
@@ -4056,7 +4056,7 @@ mod tests {
             fail(&[]);
             assert_ne!(err_code(&r), "ok", "{tag}: {r:?}");
             assert!(
-                !p.root.join("mail/msg_1.body").exists(),
+                !body_file(&p.root, "alice", "op-13-unch").exists(),
                 "{tag}: definite refusal must discard pre-staged body immediately"
             );
         }
@@ -4076,7 +4076,7 @@ mod tests {
             fail(&[]);
             assert_eq!(err_code(&r), "OUTCOME_UNKNOWN", "{tag}: {r:?}");
             assert!(
-                p.root.join("mail/msg_1.body").exists(),
+                body_file(&p.root, "alice", "op-13-unk").exists(),
                 "{tag}: unsettled outcome must keep body file in place"
             );
         }
@@ -4095,12 +4095,15 @@ mod tests {
             (p, st)
         };
         let reply_args = JsonValue::obj(vec![
-            ("message_id", text("msg_1")),
+            (
+                "message_id",
+                text(&live_mail_message_id("alice", "op-seed")),
+            ),
             ("idempotency_key", text("k-13-reply")),
             ("body", text("reply-body-13")),
         ]);
 
-        // (a) Reply body SyncDir failure -> IO_ERROR, wrote=none, msg_2.body discarded.
+        // (a) Reply body SyncDir failure -> IO_ERROR, wrote=none, body of the reply discarded.
         let (p, mut st) = seed_for_reply("13-r-sd");
         fail_after(0, &[DiskStep::SyncDir]);
         let r = st.dispatch_method_for_test(
@@ -4118,11 +4121,11 @@ mod tests {
             "{r:?}"
         );
         assert!(
-            !p.root.join("mail/msg_2.body").exists(),
-            "reply body SyncDir must discard msg_2.body"
+            !body_file(&p.root, "bob", "op-r-sd").exists(),
+            "reply body SyncDir must discard the body file"
         );
 
-        // (b) Reply definite refusal on OpIntent / MailIntent / MailDeliver -> msg_2.body discarded.
+        // (b) Reply definite refusal on OpIntent / MailIntent / MailDeliver -> body discarded.
         for (tag, passes, plan) in [
             ("13-r-oi", 1usize, &[DiskStep::Write][..]),
             ("13-r-mi", 2, &[DiskStep::Write][..]),
@@ -4141,12 +4144,12 @@ mod tests {
             fail(&[]);
             assert_ne!(err_code(&r), "ok", "{tag}: {r:?}");
             assert!(
-                !p.root.join("mail/msg_2.body").exists(),
-                "{tag}: definite reply refusal must discard msg_2.body immediately"
+                !body_file(&p.root, "bob", "op-r-unch").exists(),
+                "{tag}: definite reply refusal must discard the body file immediately"
             );
         }
 
-        // (c) Reply unknown outcome on OpIntent and MailDeliver -> msg_2.body KEPT.
+        // (c) Reply unknown outcome on OpIntent and MailDeliver -> body KEPT.
         for (tag, passes) in [("13-r-uoi", 1usize), ("13-r-umd", 3)] {
             let (p, mut st) = seed_for_reply(tag);
             fail_after(passes, &[DiskStep::Sync, DiskStep::Cut]);
@@ -4160,8 +4163,8 @@ mod tests {
             fail(&[]);
             assert_eq!(err_code(&r), "OUTCOME_UNKNOWN", "{tag}: {r:?}");
             assert!(
-                p.root.join("mail/msg_2.body").exists(),
-                "{tag}: unsettled reply outcome must keep msg_2.body in place"
+                body_file(&p.root, "bob", "op-r-unk").exists(),
+                "{tag}: unsettled reply outcome must keep the body file in place"
             );
         }
     }
@@ -4422,7 +4425,7 @@ mod tests {
         let profile = TestProfile::new("59622-1");
         let server = profile.serve();
 
-        // Seed 3 messages for `bob` in-process so `msg_2` has an 80 KiB `\x01` body
+        // Seed 3 messages for `bob` in-process so the second has an 80 KiB `\x01` body
         // (<= MAX_BODY_BYTES on disk, ~492 KiB encoded > MAX_PAGE_BYTES alone), plus
         // 20 messages for `carol` with 5 KiB `\x01` subjects for `mail.events`.
         let giant_ctrl_body = "\x01".repeat(80 * 1024);
@@ -4469,8 +4472,9 @@ mod tests {
         let mut mcp_carol = McpUnixClient::new(&server);
 
         // 1. Bob reads all 3 messages over BOTH nerve.sock and mcp.sock without looping:
-        //    msg_1 and msg_3 arrive with Known bodies; msg_2 reports Unknown naming `msg_2`
-        //    and advances `next_cursor`.
+        //    the first and the third arrive with Known bodies; the second reports Unknown,
+        //    names itself and advances `next_cursor`.
+        let letters = ["op-b-1", "op-b-2", "op-b-3"].map(|op| live_mail_message_id("alice", op));
         for via_mcp in [false, true] {
             let mut cursor = 0_u64;
             let mut seen_ids = Vec::new();
@@ -4506,24 +4510,24 @@ mod tests {
                 assert!(!msgs.is_empty());
                 for m in msgs {
                     let id = str_field(m, "message_id").to_owned();
-                    match id.as_str() {
-                        "msg_1" => {
+                    match letters.iter().position(|letter| *letter == id) {
+                        Some(0) => {
                             assert_known_untrusted(m.get("body").unwrap(), "before-giant", "alice");
                         }
-                        "msg_2" => {
+                        Some(1) => {
                             let body = m.get("body").unwrap();
                             assert_eq!(body.get("state"), Some(&text("Unknown")), "{body:?}");
                             let reason = str_field(body, "reason").to_owned();
                             assert!(
-                                reason.contains("msg_2") && reason.contains("budget"),
-                                "oversized Unknown must name msg_2 and budget: {reason}"
+                                reason.contains(&id) && reason.contains("budget"),
+                                "oversized Unknown must name {id} and budget: {reason}"
                             );
                             msg2_reason = Some(reason);
                         }
-                        "msg_3" => {
+                        Some(2) => {
                             assert_known_untrusted(m.get("body").unwrap(), "after-giant", "alice");
                         }
-                        other => panic!("unexpected message_id `{other}`"),
+                        _ => panic!("unexpected message_id `{id}`"),
                     }
                     seen_ids.push(id);
                 }
@@ -4534,7 +4538,7 @@ mod tests {
                     break;
                 }
             }
-            assert_eq!(seen_ids, vec!["msg_1", "msg_2", "msg_3"]);
+            assert_eq!(seen_ids, letters);
             assert!(msg2_reason.is_some());
         }
 

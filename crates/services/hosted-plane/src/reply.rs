@@ -721,6 +721,54 @@ pub fn unrecorded(reply: &mut JsonValue, doubt: bool) {
     warn(reply, code, why);
 }
 
+/// What a reply says instead of the place where a log is damaged.
+const DAMAGED: &str =
+    "a log of this profile is damaged. `fos doctor --full` says where, to a person at a terminal";
+
+/// Take the place of damage out of a refusal and its warnings. It counts the records of
+/// everybody and gives hashes of them, so only an operator is told.
+pub fn hide_damage(reply: &mut JsonValue) {
+    let JsonValue::Object(reply) = reply else {
+        return;
+    };
+    if let Some(JsonValue::Object(error)) = reply.get_mut("error") {
+        let code = error.get("code").and_then(JsonValue::as_str);
+        let tampered = matches!(code, Some("CHAIN_TAMPERED" | "WITNESS_CHAIN_TAMPERED"));
+        if let Some(JsonValue::Str(message)) = error.get_mut("message") {
+            if tampered {
+                *message = DAMAGED.into();
+            } else {
+                hide_place(message);
+            }
+        }
+    }
+    if let Some(JsonValue::Array(warnings)) = reply.get_mut("warnings") {
+        for warning in warnings {
+            if let JsonValue::Object(warning) = warning
+                && let Some(JsonValue::Str(message)) = warning.get_mut("message")
+            {
+                hide_place(message);
+            }
+        }
+    }
+}
+
+/// A `PlaneError` writes its name and its text in quotes. What follows them stays. Inside the
+/// text of another error, each of these quotes has a backslash before it.
+fn hide_place(message: &mut String) {
+    const NAME: &str = "ChainTampered(";
+    let Some(start) = message.find(NAME) else {
+        return;
+    };
+    let said = &message[start + NAME.len()..];
+    let end = said.find('"').and_then(|at| {
+        let close = format!("{})", &said[..=at]);
+        said.rfind(&close).map(|at| at + close.len())
+    });
+    let end = end.map_or(message.len(), |end| start + NAME.len() + end);
+    message.replace_range(start..end, DAMAGED);
+}
+
 /// Say what went wrong beside an answer that stands (Appendix D.1).
 pub fn warn(reply: &mut JsonValue, code: &str, message: &str) {
     if let JsonValue::Object(fields) = reply
@@ -931,6 +979,7 @@ mod tests {
         "REFUSAL_NOT_RECORDED",
         "REFUSAL_RECORD_UNKNOWN",
         "REQUEST_NOT_COMPARED",
+        "REQUEST_OF_ANOTHER",
         "VAULT_CLOSED_NOT_RECORDED",
         // What the shadow run says about a reply of the old service.
         "REPLY_NOT_UNDERSTOOD",
@@ -1213,6 +1262,69 @@ mod tests {
                 vec!["fos approval list"],
                 "{code} should suggest `fos approval list`"
             );
+        }
+    }
+
+    /// Where a log is damaged counts the records of everybody, so no caller gets it who is not
+    /// an operator, whichever error brings it and however deep. The rest of a text stays.
+    #[test]
+    fn fos_60361_no_refusal_and_no_warning_says_where_a_log_is_damaged() {
+        let place = "seq 4711 of blake3:00ff";
+        let plain = format!("ChainTampered({place:?})");
+        let inside = format!("Witness({plain:?})");
+        assert!(inside.contains("\\\""), "{inside}");
+        for (code, message, left) in [
+            ("CHAIN_TAMPERED", place, DAMAGED.to_owned()),
+            ("WITNESS_CHAIN_TAMPERED", place, DAMAGED.to_owned()),
+            (
+                "WITNESS_ERROR",
+                &*format!("not read: {plain}. Nothing changed"),
+                format!("not read: {DAMAGED}. Nothing changed"),
+            ),
+            (
+                "IDENTITY_ERROR",
+                &*format!("not read: {inside}, so ask again"),
+                format!("not read: Witness(\"{DAMAGED}\"), so ask again"),
+            ),
+            // Cut short, or not in quotes: nothing of it stays.
+            (
+                "WITNESS_ERROR",
+                &*format!("not read: ChainTampered(\"{place}"),
+                format!("not read: {DAMAGED}"),
+            ),
+            (
+                "WITNESS_ERROR",
+                &*format!("not read: ChainTampered({place})"),
+                format!("not read: {DAMAGED}"),
+            ),
+            (
+                "LEASE_CONFLICT",
+                "bob holds a.txt",
+                "bob holds a.txt".into(),
+            ),
+        ] {
+            let text = |text: &str| JsonValue::str_val(text);
+            let said =
+                |code: &str| JsonValue::obj(vec![("code", text(code)), ("message", text(message))]);
+            let mut reply = JsonValue::obj(vec![
+                ("error", said(code)),
+                (
+                    "warnings",
+                    JsonValue::Array(vec![said("RECEIPT_NOT_RECORDED")]),
+                ),
+            ]);
+            hide_damage(&mut reply);
+            let error = reply.get("error").unwrap();
+            assert_eq!(error.get("message"), Some(&text(&left)), "{code}");
+            assert_eq!(error.get("code"), Some(&text(code)));
+            // A warning has a code of its own, so only the name of the error tells what it is.
+            if message.contains("ChainTampered") {
+                let shown = reply.to_canonical_string();
+                assert!(
+                    !shown.contains("4711") && !shown.contains("00ff"),
+                    "{shown}"
+                );
+            }
         }
     }
 

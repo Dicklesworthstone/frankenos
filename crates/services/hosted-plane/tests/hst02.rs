@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 
 mod person;
+#[path = "person/terminal.rs"]
+mod terminal;
 
 use hosted_plane::atlas::HostedAtlas;
 use hosted_plane::bus::{FosUnixClient, HostedServer, McpUnixClient};
@@ -149,7 +151,8 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
         .expect("depot publish");
     assert_eq!(dep.get("ok").and_then(JsonValue::as_bool), Some(true));
 
-    let mut oper = FosUnixClient::new(server.operator_socket().to_path_buf());
+    let person = terminal::Terminal::beside(server.operator_socket());
+    let mut oper = FosUnixClient::new(person.door().to_path_buf());
     oper.introduce("op-b327").expect("introduce operator");
 
     let scoped_q = fos
@@ -3314,7 +3317,8 @@ fn fos_7gco_operational_workspace_workflow() {
     assert_eq!(at(&anew, "cut_digest"), at(&now, "atlas_cut_digest"));
     assert_eq!(at(&anew, "matched_live_cut"), &JsonValue::Bool(true));
     // Whole view against rebuilt whole view over oper.sock (`FOS-INV-15`, #59159).
-    let mut oper = FosUnixClient::new(plane.server.operator_socket().to_path_buf());
+    let person = terminal::Terminal::beside(plane.server.operator_socket());
+    let mut oper = FosUnixClient::new(person.door().to_path_buf());
     let op_q = oper
         .call("op-wf", true, "op-wf-q", "atlas.query", no_args())
         .unwrap();
@@ -5023,9 +5027,10 @@ mod fos_zckc7_27_tests {
             .iter()
             .find(|r| r.op_id == op_id && r.kind == WitnessKind::MailIntent)
             .expect("MailIntent record in witness.log");
+        let expected_first = hosted_plane::atlas::live_mail_message_id("alice", op_id);
         assert_eq!(
             intent.payload.get("message_id").and_then(JsonValue::as_str),
-            Some("msg_1")
+            Some(expected_first.as_str())
         );
         let wpath = jail.resolve_rel("witness.log").unwrap();
         let raw = fs::read(&wpath).unwrap();
@@ -5078,7 +5083,10 @@ mod fos_zckc7_27_tests {
             .call("alice", true, "op-second", "mail.send", second.clone())
             .unwrap();
         assert_eq!(verdict(&reply), "ok");
-        assert_eq!(at(&reply, "data.message_id").as_str(), Some("msg_2"));
+        let msg1 = hosted_plane::atlas::live_mail_message_id("alice", "op-first");
+        let msg2 = hosted_plane::atlas::live_mail_message_id("alice", "op-second");
+        assert_ne!(msg1, msg2);
+        assert_eq!(at(&reply, "data.message_id").as_str(), Some(msg2.as_str()));
         assert_eq!(at(&reply, "data.delivered_count").as_u64(), Some(1));
         assert_eq!(at(&reply, "data.replayed").as_bool(), Some(false));
         assert!(server.shutdown().unwrap());
@@ -5090,7 +5098,7 @@ mod fos_zckc7_27_tests {
             .call("alice", true, "op-second-retry", "mail.send", second)
             .unwrap();
         assert_eq!(verdict(&replay), "ok");
-        assert_eq!(at(&replay, "data.message_id").as_str(), Some("msg_2"));
+        assert_eq!(at(&replay, "data.message_id").as_str(), Some(msg2.as_str()));
         assert_eq!(at(&replay, "data.delivered_count").as_u64(), Some(1));
         assert_eq!(at(&replay, "data.replayed").as_bool(), Some(true));
         assert!(server.shutdown().unwrap());
@@ -5098,8 +5106,8 @@ mod fos_zckc7_27_tests {
         let records = HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap();
         let atlas = HostedAtlas::rebuild_from_records(&records).unwrap();
         assert_eq!(atlas.mail.len(), 1);
-        assert!(atlas.mail.contains_key("msg_2"));
-        assert!(!atlas.mail.contains_key("msg_1"));
+        assert!(atlas.mail.contains_key(&msg2));
+        assert!(!atlas.mail.contains_key(&msg1));
     }
 
     /// Catches `Method::MailSend` checking only `mail_by_idem` (delivered mail): after a
@@ -5151,8 +5159,15 @@ mod fos_zckc7_27_tests {
         assert_eq!(verdict(&conflict), "IDEMPOTENCY_CONFLICT");
         assert_eq!(hosted_plane::reply::exit_code(&conflict), 4);
         assert_eq!(at(&conflict, "error.wrote").as_str(), Some("none"));
+        let msg1 = hosted_plane::atlas::live_mail_message_id("alice", "op-first");
         let wire = conflict.to_canonical_string();
-        for hidden in ["msg_1", "idem-cut-k1", "bob", "subj-cut-s1", "first-body"] {
+        for hidden in [
+            msg1.as_str(),
+            "idem-cut-k1",
+            "bob",
+            "subj-cut-s1",
+            "first-body",
+        ] {
             assert!(!wire.contains(hidden), "conflict disclosed {hidden}");
         }
 
@@ -5184,14 +5199,19 @@ mod fos_zckc7_27_tests {
             .call("alice", true, "op-fresh", "mail.send", fresh)
             .unwrap();
         assert_eq!(verdict(&ok), "ok");
-        assert_eq!(at(&ok, "data.message_id").as_str(), Some("msg_2"));
+        let msg_fresh = hosted_plane::atlas::live_mail_message_id("alice", "op-fresh");
+        assert_ne!(msg1, msg_fresh);
+        assert_eq!(
+            at(&ok, "data.message_id").as_str(),
+            Some(msg_fresh.as_str())
+        );
         assert!(server.shutdown().unwrap());
 
         let records = HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap();
         let atlas = HostedAtlas::rebuild_from_records(&records).unwrap();
         assert_eq!(atlas.mail.len(), 1);
-        assert!(atlas.mail.contains_key("msg_2"));
-        assert!(!atlas.mail.contains_key("msg_1"));
+        assert!(atlas.mail.contains_key(&msg_fresh));
+        assert!(!atlas.mail.contains_key(&msg1));
     }
 
     /// Catches `migration::import_mail_archive` appending a `MailDeliver` whose
@@ -6395,7 +6415,8 @@ mod fos_644h7_tests {
 
         let assert_views = |server: &HostedServer, tag: &str| {
             let mut agent = FosUnixClient::new(server.nerve_socket().to_path_buf());
-            let mut oper = FosUnixClient::new(server.operator_socket().to_path_buf());
+            let person = terminal::Terminal::beside(server.operator_socket());
+            let mut oper = FosUnixClient::new(person.door().to_path_buf());
 
             let ann_list = agent
                 .call(

@@ -1377,7 +1377,9 @@ fn settle_end(log_path: &Path, end: u64, last_line: &[u8]) -> io::Result<()> {
         .open(log_path)?;
     let len = file.metadata()?.len();
     if len < end {
-        return Err(io::Error::other(format!("only {len} of {end} bytes left")));
+        return Err(io::Error::other(
+            "the file is shorter than its last whole line",
+        ));
     }
     if len > end {
         cut_back(&file, end)?;
@@ -1584,6 +1586,36 @@ impl HostedRecoveryEvent {
             ("detail", JsonValue::str_val(&self.detail)),
         ])
     }
+}
+
+/// Whether `suffix` is a server-generated hex tag (`h<32 lowercase hex>`, `#59907`).
+pub(crate) fn is_server_hex_suffix(suffix: &str) -> bool {
+    suffix.strip_prefix('h').is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Random server-made operation name (`#59907`, `FOS-INV-32`) carrying 16 OS
+/// random bytes (`h<32 lowercase hex>`) with no counter or log scan.
+/// Refuses before any write if the OS random source fails.
+pub(crate) fn next_server_op_id(prefix: &str) -> Result<String, PlaneError> {
+    #[cfg(test)]
+    if let Some(bytes) = settle_tests::planned_op_id() {
+        return next_server_op_id_with(prefix, || Ok(bytes));
+    }
+    next_server_op_id_with(prefix, crate::secrets::os_random::<16>)
+}
+
+pub(crate) fn next_server_op_id_with<F>(prefix: &str, rand_bytes: F) -> Result<String, PlaneError>
+where
+    F: FnOnce() -> Result<[u8; 16], &'static str>,
+{
+    let bytes = rand_bytes().map_err(|e| {
+        PlaneError::ChangesRefused(format!(
+            "cannot allocate server operation id `{prefix}`: {e}"
+        ))
+    })?;
+    Ok(format!("{prefix}h{}", crate::secrets::hex_bytes(&bytes)))
 }
 
 /// Append-only, hash-chained on-disk Witness log strictly confined to `ProfileJail`,
@@ -2146,6 +2178,12 @@ impl HostedWitness {
         if self.lost.is_empty() {
             return Ok(());
         }
+        let op_id = next_server_op_id("op-log-gap-").map_err(|e| {
+            PlaneError::ChangesRefused(format!(
+                "refusals are missing from {}, and it cannot say so yet: {e}",
+                self.log_path.display()
+            ))
+        })?;
         let lost = std::mem::take(&mut self.lost);
         let counts = lost.iter().map(|(method, count)| {
             let count = i64::try_from(*count).unwrap_or(i64::MAX);
@@ -2155,7 +2193,6 @@ impl HostedWitness {
             ("method", JsonValue::str_val("log.gap")),
             ("lost_refusals", JsonValue::Object(counts.collect())),
         ]);
-        let op_id = format!("op-log-gap-{}", self.head_seq.saturating_add(1));
         // This belongs to the server, and not to the request that comes next.
         let serving = self.serving.take();
         let admitted = self.append(&op_id, "hosted-plane", WitnessKind::OpCommit, payload);
@@ -2789,6 +2826,15 @@ impl HostedWitness {
         &self.records
     }
 
+    #[cfg(test)]
+    pub(crate) fn tamper_record_prev_hash_for_test(&mut self, seq: u64) {
+        if let Some(rec) = self.records.iter_mut().find(|r| r.seq == seq) {
+            rec.prev_hash =
+                "blake3:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                    .to_string();
+        }
+    }
+
     pub fn log_path(&self) -> &Path {
         &self.log_path
     }
@@ -2979,6 +3025,8 @@ pub(crate) mod settle_tests {
         pub(crate) static WHOLE_READS: Cell<u64> = const { Cell::new(0) };
         /// What `now_ms` answers in this thread, in place of the real time.
         pub(crate) static CLOCK: Cell<Option<u64>> = const { Cell::new(None) };
+        /// The number in the next server-made operation name, in place of random bytes.
+        static OP_IDS: Cell<Option<u128>> = const { Cell::new(None) };
         /// Work counters for `fos-zckc7.13` (exact encoded, hashed, written bytes
         /// and replayed workspace records on this thread).
         static ENCODED_BYTES: Cell<u64> = const { Cell::new(0) };
@@ -3010,6 +3058,23 @@ pub(crate) mod settle_tests {
             written_bytes: WRITTEN_BYTES.get(),
             workspace_replays: WORKSPACE_REPLAYS.get(),
         }
+    }
+
+    /// From here on this thread's server-made operation names count up from one. Two
+    /// worlds that a test compares get the same names that way.
+    pub(crate) fn plan_op_ids() {
+        OP_IDS.set(Some(1));
+    }
+
+    /// From here on they are random again.
+    pub(crate) fn random_op_ids() {
+        OP_IDS.set(None);
+    }
+
+    pub(super) fn planned_op_id() -> Option<[u8; 16]> {
+        let next = OP_IDS.get()?;
+        OP_IDS.set(Some(next + 1));
+        Some(next.to_be_bytes())
     }
 
     /// Each planned step fails once, in this order.
@@ -3707,5 +3772,68 @@ pub(crate) mod settle_tests {
                 if len == UNIX_SOCKET_PATH_MAX_BYTES + 1 && limit == UNIX_SOCKET_PATH_MAX_BYTES
         ));
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Mail #59907: server-made operation names carry 16 OS random bytes (`h<32 lowercase hex>`),
+    /// never scan the log or hash an ordinal, reject 16-hex suffixes, and refuse cleanly when
+    /// the OS random source fails.
+    #[test]
+    fn fos_59907_server_op_ids_are_random_32hex_unique_and_not_ordinal_hashes() {
+        let prefix = "op-edit-";
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            let name = next_server_op_id(prefix).expect("os_random server op_id");
+            let suffix = name
+                .strip_prefix(prefix)
+                .expect("server op_id keeps its prefix");
+            assert!(
+                is_server_hex_suffix(suffix),
+                "expected h<32 lowercase hex>, got `{name}`"
+            );
+            assert!(
+                seen.insert(name.clone()),
+                "duplicate random server op_id `{name}` in 200 draws"
+            );
+        }
+        assert_eq!(seen.len(), 200);
+
+        for n in 0u64..=1000 {
+            for input in [
+                format!("FOS-SERVER-OP-V1\0{prefix}\0{n}"),
+                format!("{prefix}\0{n}"),
+                format!("{prefix}{n}"),
+            ] {
+                let digest = blake3_hex(input.as_bytes());
+                let hex = digest.strip_prefix("blake3:").unwrap_or(&digest);
+                for len in [16usize, 32] {
+                    let guessed = format!("{prefix}h{}", &hex[..len]);
+                    assert!(
+                        !seen.contains(&guessed),
+                        "random op_id matched ordinal hash `{guessed}` for n={n}"
+                    );
+                }
+            }
+        }
+
+        assert!(is_server_hex_suffix("h0123456789abcdef0123456789abcdef"));
+        for bad in [
+            "h0123456789abcdef",
+            "h0123456789abcdef0123456789abcde",
+            "h0123456789abcdef0123456789abcdef0",
+            "h0123456789ABCDEF0123456789abcdef",
+            "h0123456789abcdef0123456789abcdeg",
+            "0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(
+                !is_server_hex_suffix(bad),
+                "`{bad}` must not pass is_server_hex_suffix"
+            );
+        }
+
+        let err = next_server_op_id_with(prefix, || Err("no_randomness")).unwrap_err();
+        assert!(
+            matches!(&err, PlaneError::ChangesRefused(msg) if msg.contains("no_randomness")),
+            "expected ChangesRefused on RNG failure, got {err:?}"
+        );
     }
 }

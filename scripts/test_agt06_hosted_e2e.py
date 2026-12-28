@@ -59,16 +59,26 @@ EXPECTED = {
     # The sender is the principal of the session, and each letter comes once.
     "fos-s37n": {
         "ann names another sender on the socket": ["INVALID_ARGUMENT"] * len(FORGED),
+        "the same call on the socket without the forged field": "ok",
         "ann names another sender in a tool": ["INVALID_ARGUMENT"] * len(FORGED),
+        "the same call in a tool without the forged field": "ok",
         "ann gives another sender to the old tool send_message": "INVALID_ARGUMENT",
         "ann gives her own name to it": "ok",
         "somebody uses the session of ann as bob": "SESSION_MISMATCH",
-        "the letters of carol": [[1, "ann", "old tool"]],
+        "the letters of carol": [[1, "ann", "socket"], [2, "ann", "tool"], [3, "ann", "old tool"]],
         "ann sends a letter": ["ok", False],
         "the same call again": ["ok", True],
         "the reply to the next letter is lost": 11,
         "that call again": ["ok", True],
         "the letters of bob": [[1, "ann", "one"], [2, "ann", "two"]],
+        "ann and carol write to erin at the same time": [["ok", False]] * 8,
+        "erin gets every letter once in one order, keeping each sender's order": {
+            "seqs": list(range(1, 9)),
+            "ann": ["a1", "a2", "a3", "a4"],
+            "carol": ["c1", "c2", "c3", "c4"],
+            "others": [],
+            "same_as_inbox": True,
+        },
     },
     # Whoever comes back goes on at the cursor, also when the server was killed.
     "fos-iucp": {
@@ -99,8 +109,8 @@ EXPECTED = {
         "the level of one who only watches": ["OBSERVE_ONLY", "OBSERVE_ONLY", False, "Hosted"],
         "somebody claims KERNEL_ENFORCED": "UNSUPPORTED_POSTURE_CLAIM",
         "breaks in the chain of the log": [],
-        "letters in the log": [["ann", "carol"], ["ann", "bob"], ["ann", "bob"]],
-        "bob and carol see just their own": [True, True],
+        "letters in the log": [["ann", "bob"]] * 2 + [["ann", "carol"]] * 3 + [["ann", "erin"]] * 4 + [["carol", "erin"]] * 4,
+        "bob, carol and erin see just their own in log order": [True, True, True],
         "dave, who got none, sees": 0,
         "leases that bob was refused, in the log": ["alt/link", "alt/link", "src/why", "src"],
     },
@@ -182,6 +192,7 @@ class Scene(hst02.Plane):
     def __init__(self, shell, binary, root):
         super().__init__(binary, root / "p", root / "w")
         self.shell, self.sock, self.told, self.asked, self.letters = shell, root / "s", {}, 0, {}
+        self.lock = threading.Lock()
         for place, content in {"src/file": "first", "src/why": "first", "alt/free": "first"}.items():
             (self.workspace / place).parent.mkdir(parents=True, exist_ok=True)
             (self.workspace / place).write_text(content)
@@ -198,25 +209,30 @@ class Scene(hst02.Plane):
 
     def secret(self, who, channel="agent"):
         """The shell and the requests of this script are one session, by the file in which the shell keeps its secret."""
-        file = clients.session_file(self.sock, who)
-        if not file.is_file():
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_text(super().secret(who, channel) + "\n")
-        return file.read_text().strip()
+        with self.lock:
+            file = clients.session_file(self.sock, who)
+            if not file.is_file():
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(super().secret(who, channel) + "\n")
+            return file.read_text().strip()
 
     def send(self, frame, sock="nerve.sock", timeout=60):
         reply = super().send(frame, self.sock if sock == "nerve.sock" else sock, timeout)
-        self.told.setdefault(frame["principal"], []).append(reply.decode())
+        with self.lock:
+            self.told.setdefault(frame["principal"], []).append(reply.decode())
         return reply
 
     def ask(self, who, method, **fields):
-        self.asked += 1
-        return self.request(who, f"asked-{self.asked}", method, **fields)
+        with self.lock:
+            self.asked += 1
+            op = f"asked-{self.asked}"
+        return self.request(who, op, method, **fields)
 
     def fos(self, who, command):
         """A command of the shell. Its exit code has to be that of its reply (plan D.2)."""
         run = clients.run_fos(self.shell, self.sock, f"fos {command} --json")
-        self.told.setdefault(who, []).append(run.stdout + run.stderr)
+        with self.lock:
+            self.told.setdefault(who, []).append(run.stdout + run.stderr)
         reply = hst02.read(run.stdout)
         if run.returncode != (0 if reply["ok"] else hst02.EXIT_CODES[reply["error"]["class"]]):
             raise ValueError(f"`fos {command}` ends with {run.returncode}: {run.stdout}")
@@ -279,23 +295,34 @@ def one_sender(at, saw):
     def known(events):
         return [[event["event_seq"], event["sender"], name] for event, name in zip(events, at.names(events))]
 
+    def named_ok(reply, name):
+        if reply.get("ok"):
+            with at.lock:
+                at.letters[reply["data"]["message_id"]] = name
+        return code(reply)
+
     def sent(reply, name):
-        at.letters[reply["data"]["message_id"]] = name
-        return [code(reply), reply["data"]["replayed"]]
+        if reply.get("ok"):
+            with at.lock:
+                at.letters[reply["data"]["message_id"]] = name
+            return [code(reply), reply["data"]["replayed"]]
+        return [code(reply), None]
 
     letter = {"recipient": "carol", "subject": "s", "body": "b"}
     saw("ann names another sender on the socket", [
         code(at.ask("ann", "mail.send", **letter, idempotency_key=f"forged-{name}", **{name: value})) for name, value in FORGED.items()])
+    saw("the same call on the socket without the forged field",
+        named_ok(at.ask("ann", "mail.send", **letter, idempotency_key="clean-socket"), "socket"))
     tools = clients.Gateway(at.binary, at.profile, "ann", at.secret("ann"))
     try:
         saw("ann names another sender in a tool", [
             code(tools.tool(f"tool-{name}", "fos_mail_send", {**letter, "idempotency_key": f"tool-{name}", name: value}))
             for name, value in FORGED.items()])
+        saw("the same call in a tool without the forged field",
+            named_ok(tools.tool("tool-clean", "fos_mail_send", {**letter, "idempotency_key": "tool-clean"}), "tool"))
         old = {"to": ["carol"], "subject": "s", "body_md": "b"}
         saw("ann gives another sender to the old tool send_message", code(tools.tool("old-1", "send_message", {**old, "sender_name": "bob"})))
-        reply = tools.tool("old-2", "send_message", {**old, "sender_name": "ann"})
-        at.letters[reply["data"]["message_id"]] = "old tool"
-        saw("ann gives her own name to it", code(reply))
+        saw("ann gives her own name to it", named_ok(tools.tool("old-2", "send_message", {**old, "sender_name": "ann"}), "old tool"))
     finally:
         tools.close()
     at.introduce("bob")
@@ -312,6 +339,40 @@ def one_sender(at, saw):
     saw("the reply to the next letter is lost", clients.run_fos(at.shell, at.sock, f"fos {send('two')} --json").returncode)
     saw("that call again", sent(at.fos("ann", send("two")), "two"))
     saw("the letters of bob", known(at.came("bob")))
+
+    # Two senders (`ann` and `carol`, both already registered) write to `erin` concurrently.
+    barrier = threading.Barrier(2)
+
+    def burst(sender, prefix):
+        barrier.wait(timeout=10)
+        out = []
+        for n in range(1, 5):
+            tag = f"{prefix}{n}"
+            reply = at.request(
+                sender, f"concurrent-{tag}", "mail.send",
+                recipient="erin", idempotency_key=f"concurrent-{tag}", subject=tag, body=f"from {sender} {n}",
+            )
+            out.append(sent(reply, tag))
+        return out
+
+    with ThreadPoolExecutor(2) as senders:
+        ann_sent = senders.submit(burst, "ann", "a")
+        carol_sent = senders.submit(burst, "carol", "c")
+        both_ok = ann_sent.result() + carol_sent.result()
+    saw("ann and carol write to erin at the same time", both_ok)
+    erin_events = at.came("erin")
+    erin_inbox = at.fos("erin", "mail inbox --actor erin")["data"]["messages"]
+    saw("erin gets every letter once in one order, keeping each sender's order", {
+        "seqs": [event["event_seq"] for event in erin_events],
+        "ann": [at.letters.get(event["message_id"], event["message_id"]) for event in erin_events if event["sender"] == "ann"],
+        "carol": [at.letters.get(event["message_id"], event["message_id"]) for event in erin_events if event["sender"] == "carol"],
+        "others": [event["sender"] for event in erin_events if event["sender"] not in ("ann", "carol")],
+        "same_as_inbox": [
+            [event["event_seq"], event["sender"], event["message_id"]] for event in erin_events
+        ] == [
+            [msg["event_seq"], msg["sender"], msg["message_id"]] for msg in erin_inbox
+        ],
+    })
 
 
 def the_cursor(at, saw):
@@ -367,10 +428,10 @@ def the_plane(at, saw):
     records, breaks = at.chain()
     saw("breaks in the chain of the log", breaks)
     letters = [(r["principal"], r["payload"]["recipient"], r["payload"]["message_id"]) for r in records if r["kind"] == "MailDeliver"]
-    saw("letters in the log", [list(letter[:2]) for letter in letters])
-    saw("bob and carol see just their own", [
+    saw("letters in the log", sorted(list(letter[:2]) for letter in letters))
+    saw("bob, carol and erin see just their own in log order", [
         [(event["sender"], who, event["message_id"]) for event in at.came(who)] == [letter for letter in letters if letter[1] == who]
-        for who in ("bob", "carol")])
+        for who in ("bob", "carol", "erin")])
     saw("dave, who got none, sees", len(at.came("dave")))
     refused = [r["payload"]["path"] for r in records if r["kind"] == "LeaseConflict" and r["principal"] == "bob"]
     saw("leases that bob was refused, in the log", [path for path in refused if path != "SRC/FILE"])

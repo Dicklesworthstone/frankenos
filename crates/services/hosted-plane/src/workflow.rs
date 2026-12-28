@@ -17,8 +17,8 @@
 
 use crate::agent_plane::{BudgetError, BudgetLedger, EpistemicValue};
 use crate::approvals::Effect;
-use crate::atlas::{HostedAtlas, Lease, LeaseTable, lease_end, workspace_path};
-use crate::bus::host_os_name;
+use crate::atlas::{HostedAtlas, Lease, LeaseTable, VisibleSeqMap, lease_end, workspace_path};
+use crate::bus::{HostedState, host_os_name};
 use crate::config::trial_op_id;
 use crate::confinement::{ConfinementReport, WorkerTargets, probe_live_host_confinement};
 use crate::durable::{self, Failure, GoOn};
@@ -27,8 +27,8 @@ use crate::reply;
 use crate::secrets::SecretsVault;
 use crate::session::Caller;
 use crate::witness::{
-    CutLine, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord, now_ms,
-    settle_journal,
+    CutLine, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord,
+    is_server_hex_suffix, next_server_op_id, now_ms, settle_journal,
 };
 use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
 use std::cell::{Ref, RefCell, RefMut};
@@ -64,6 +64,8 @@ const FORBIDDEN_WORKSPACE_PREFIXES: &[&str] = &[
 const FORBIDDEN_SECRET_MARKERS: &[&str] = &[
     "-----BEGIN PRIVATE KEY-----",
     "-----BEGIN RSA PRIVATE KEY-----",
+    "-----BEGIN EC PRIVATE KEY-----",
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----",
     "-----BEGIN OPENSSH PRIVATE KEY-----",
     "AWS_SECRET_ACCESS_KEY=",
 ];
@@ -874,6 +876,7 @@ pub struct ForkBranchRecord {
     pub branch: String,
     pub agent: String,
     pub base_tree_digest: String,
+    pub fork_op_id: String,
     pub fork_seq: u64,
     pub status: BranchStatus,
     pub budget_spent: u64,
@@ -1073,16 +1076,9 @@ impl WorkspaceProjection {
                         // Evict only committed replay keys at or below `through_seq` that have
                         // no colliding pending intent; unresolved and ambiguous histories stay
                         // pinned forever across compaction.
-                        let mut to_evict = Vec::new();
-                        for (k, decision) in &self.edit_decisions {
-                            if let EditDecision::Committed(idx) = decision
-                                && self.edits[*idx].commit_seq <= through_seq
-                                && !self.pending_by_key.contains_key(k)
-                            {
-                                to_evict.push(k.clone());
-                            }
-                        }
-                        for k in to_evict {
+                        let evicted = self.compactable(through_seq).into_iter();
+                        let evicted: Vec<_> = evicted.map(|(k, _)| k.to_owned()).collect();
+                        for k in evicted {
                             self.edit_decisions.remove(&k);
                             self.compacted_edit_keys.insert(k);
                         }
@@ -1286,6 +1282,7 @@ impl WorkspaceProjection {
                                     branch,
                                     agent: rec.principal.clone(),
                                     base_tree_digest,
+                                    fork_op_id: rec.op_id.clone(),
                                     fork_seq: rec.seq,
                                     status: BranchStatus::Active,
                                     budget_spent: 0,
@@ -1364,22 +1361,24 @@ impl WorkspaceProjection {
         }
     }
 
+    /// The keys that a compaction through `through_seq` forgets, each with its edit.
+    fn compactable(&self, through_seq: u64) -> Vec<(&str, &CommittedEdit)> {
+        let keys = self.edit_decisions.iter();
+        let keys = keys.filter(|(key, _)| !self.pending_by_key.contains_key(*key));
+        keys.filter_map(|(key, decision)| match decision {
+            EditDecision::Committed(idx) => Some((key.as_str(), &self.edits[*idx])),
+            EditDecision::Ambiguous => None,
+        })
+        .filter(|(_, edit)| edit.commit_seq <= through_seq)
+        .collect()
+    }
+
     fn count_compactable(&self, through_seq: u64) -> (u64, u64) {
-        let mut newly_compacted = 0u64;
+        let newly_compacted = self.compactable(through_seq).len() as u64;
         let mut retained_unresolved = 0u64;
         for (k, decision) in &self.edit_decisions {
-            if self.pending_by_key.contains_key(k) {
+            if self.pending_by_key.contains_key(k) || matches!(decision, EditDecision::Ambiguous) {
                 retained_unresolved = retained_unresolved.saturating_add(1);
-                continue;
-            }
-            match decision {
-                EditDecision::Committed(idx) if self.edits[*idx].commit_seq <= through_seq => {
-                    newly_compacted = newly_compacted.saturating_add(1);
-                }
-                EditDecision::Ambiguous => {
-                    retained_unresolved = retained_unresolved.saturating_add(1);
-                }
-                EditDecision::Committed(_) => {}
             }
         }
         for k in self.pending_by_key.keys() {
@@ -1388,6 +1387,25 @@ impl WorkspaceProjection {
             }
         }
         (newly_compacted, retained_unresolved)
+    }
+
+    /// The refusal of a compaction through a position outside the range that is left, in
+    /// the numbers of whoever asks. A profile without a workspace is refused elsewhere.
+    pub(crate) fn compaction_refusal(
+        &self,
+        through: u64,
+        seq_map: &VisibleSeqMap,
+    ) -> Option<WorkflowError> {
+        let min = seq_map.visible_at_or_before(self.compacted_through_seq);
+        let max = seq_map.visible_count;
+        if !self.initialized || (min..=max).contains(&through) {
+            return None;
+        }
+        Some(WorkflowError::new(
+            "INVALID_INPUT",
+            format!("compact_through_seq {through} outside valid range {min}..={max}"),
+            JsonValue::Null,
+        ))
     }
 
     fn edit_budget(&mut self, principal: &str) -> Result<&mut BudgetLedger, WorkflowError> {
@@ -1727,21 +1745,27 @@ impl<'a> WorkspaceProfile<'a> {
     }
 
     fn require_custody(self, jail: &ProfileJail) -> Result<(), WorkflowError> {
-        if !SecretsVault::covers_workspace_history(self.vault, jail)
-            .map_err(WorkflowError::from_plane)?
-        {
-            return Err(WorkflowError::new(
-                "CUSTODY_UNAVAILABLE",
-                "credential history unavailable for this write. Use the profile's live broker",
-                JsonValue::Null,
-            ));
-        }
-        Ok(())
+        require_custody(self.vault, jail)
     }
 
     fn protected(self, bytes: &[u8]) -> bool {
         is_protected(self.vault, bytes)
     }
+}
+
+/// Only a vault that is open and knows its whole history can say which bytes are a secret.
+pub(crate) fn require_custody(
+    vault: Option<&SecretsVault>,
+    jail: &ProfileJail,
+) -> Result<(), WorkflowError> {
+    if !SecretsVault::covers_workspace_history(vault, jail).map_err(WorkflowError::from_plane)? {
+        return Err(WorkflowError::new(
+            "CUSTODY_UNAVAILABLE",
+            "credential history unavailable for this write. Use the profile's live broker",
+            JsonValue::Null,
+        ));
+    }
+    Ok(())
 }
 
 /// Bytes that must not get into a log or a store.
@@ -1779,10 +1803,12 @@ const SERVER_OPERATIONS: [&str; 19] = [
 ];
 
 /// No client may use such a name. The next one can be guessed, and whoever takes
-/// it stops an edit of somebody else (`fos-zckc7.16`).
+/// it stops an edit of somebody else (`fos-zckc7.16`). Reserves both legacy decimal
+/// `<prefix>-<seq>` names and random hex-tagged `<prefix>-h<32hex>` names (`#59697`/`#59907`).
 pub(crate) fn is_server_operation(op_id: &str) -> bool {
-    let numbered = op_id.rsplit_once('-').filter(|(_, number)| {
-        !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit())
+    let generated = op_id.rsplit_once('-').filter(|(_, suffix)| {
+        (!suffix.is_empty() && suffix.bytes().all(|digit| digit.is_ascii_digit()))
+            || is_server_hex_suffix(suffix)
     });
     let own = |name: &str| {
         let mut rests = SERVER_OPERATIONS
@@ -1792,7 +1818,11 @@ pub(crate) fn is_server_operation(op_id: &str) -> bool {
     };
     op_id.starts_with(&trial_op_id(""))
         || op_id.starts_with(&crate::config::trial_revert_op_id(""))
-        || numbered.is_some_and(|(name, _)| own(name))
+        || generated.is_some_and(|(name, _)| own(name))
+}
+
+fn server_op_tag(op_id: &str) -> &str {
+    op_id.rsplit_once('-').map_or(op_id, |(_, tag)| tag)
 }
 
 fn ensure_disjoint_roots(jail: &ProfileJail, ws: &WorkspaceJail) -> Result<(), WorkflowError> {
@@ -2147,8 +2177,6 @@ fn view_after_change<'a>(
 struct WorkspaceWriter<'r, 'a> {
     profile: WorkspaceProfile<'a>,
     workspace_root: &'r Path,
-    /// Who gets the reply, if a server knows it.
-    caller: Option<&'r Caller>,
     stores: Option<ProfileStores<'a>>,
 }
 
@@ -2157,7 +2185,6 @@ impl<'r, 'a> WorkspaceWriter<'r, 'a> {
         Self {
             profile,
             workspace_root,
-            caller: None,
             stores: None,
         }
     }
@@ -2308,7 +2335,7 @@ pub fn workspace_init(
     }
     let (tree_digest, file_count) = ws.tree_digest()?;
     let ws_str = ws.root().to_string_lossy().to_string();
-    let op_id = format!("op-ws-init-{}", witness.head_seq() + 1);
+    let op_id = next_server_op_id("op-ws-init-").map_err(WorkflowError::from_plane)?;
     witness
         .append(
             &op_id,
@@ -2413,8 +2440,15 @@ fn carve_in(
     let registered = proj.registered_agents.contains(agent);
     drop(proj);
 
-    if !registered {
-        let reg_op = format!("op-reg-{agent}-{}", witness.head_seq() + 1);
+    let reg_op = if !registered {
+        Some(next_server_op_id(&format!("op-reg-{agent}-")).map_err(WorkflowError::from_plane)?)
+    } else {
+        None
+    };
+    let op_id =
+        next_server_op_id(&format!("op-carve-{agent}-")).map_err(WorkflowError::from_plane)?;
+
+    if let Some(reg_op) = reg_op {
         witness
             .append(
                 &reg_op,
@@ -2430,7 +2464,6 @@ fn carve_in(
             .map_err(WorkflowError::from_plane)?;
     }
 
-    let op_id = format!("op-carve-{agent}-{}", witness.head_seq() + 1);
     witness
         .append(
             &op_id,
@@ -2869,8 +2902,28 @@ fn acquire_in(
     let next_numbers = proj.active_leases.next_numbers();
     drop(proj);
 
-    if !registered {
-        let reg_op = format!("op-reg-{agent}-{}", witness.head_seq() + 1);
+    let reg_op = if !registered {
+        Some(next_server_op_id(&format!("op-reg-{agent}-")).map_err(WorkflowError::from_plane)?)
+    } else {
+        None
+    };
+    let conflict_op = if conflict_existing.is_some() {
+        Some(next_server_op_id("op-lease-conflict-").map_err(WorkflowError::from_plane)?)
+    } else {
+        None
+    };
+    let (expire_ops, acq_op) = if own_existing.is_none() && conflict_existing.is_none() {
+        let mut exps = Vec::with_capacity(expirations.len());
+        for _ in 0..expirations.len() {
+            exps.push(next_server_op_id("op-lease-end-").map_err(WorkflowError::from_plane)?);
+        }
+        let acq = next_server_op_id("op-lease-acq-").map_err(WorkflowError::from_plane)?;
+        (exps, Some(acq))
+    } else {
+        (Vec::new(), None)
+    };
+
+    if let Some(reg_op) = reg_op {
         witness
             .append(
                 &reg_op,
@@ -2903,7 +2956,7 @@ fn acquire_in(
         ));
     }
     if let Some(existing) = conflict_existing {
-        let conflict_op = format!("op-lease-conflict-{}", witness.head_seq() + 1);
+        let conflict_op = conflict_op.expect("conflict op id");
         witness
             .append(
                 &conflict_op,
@@ -2922,14 +2975,13 @@ fn acquire_in(
         return Err(lease_conflict(&norm_path, agent, &existing));
     }
 
-    for ended in expirations {
-        let op_id = format!("op-lease-end-{}", witness.head_seq() + 1);
+    for (ended, op_id) in expirations.into_iter().zip(expire_ops) {
         witness
             .append(&op_id, "hosted-plane", WitnessKind::SessionEvent, ended)
             .map_err(WorkflowError::from_plane)?;
     }
     let (lease_id, fence_token) = next_numbers.map_err(WorkflowError::from_plane)?;
-    let op_id = format!("op-lease-acq-{}", witness.head_seq() + 1);
+    let op_id = acq_op.expect("acquire op id");
     witness
         .append(
             &op_id,
@@ -3025,7 +3077,7 @@ fn release_in(
     let prepared = prepare_lease_release(&proj.active_leases, agent, &norm_path, now)?;
     drop(proj);
 
-    let op_id = format!("op-lease-rel-{}", witness.head_seq() + 1);
+    let op_id = next_server_op_id("op-lease-rel-").map_err(WorkflowError::from_plane)?;
     let rec = witness
         .append(&op_id, agent, WitnessKind::SessionEvent, prepared.event)
         .map_err(WorkflowError::from_plane)?;
@@ -3062,7 +3114,7 @@ pub fn workspace_lease_renew<'a>(
     proj.require_initialized(&ws)?;
     let prepared = prepare_lease_renew(&proj.active_leases, agent, &norm_path, now, ttl_ms)?;
     drop(proj);
-    let op_id = format!("op-lease-renew-{}", witness.head_seq() + 1);
+    let op_id = next_server_op_id("op-lease-renew-").map_err(WorkflowError::from_plane)?;
     let rec = witness
         .append(&op_id, agent, WitnessKind::SessionEvent, prepared.event)
         .map_err(WorkflowError::from_plane)?;
@@ -3144,8 +3196,8 @@ fn workspace_lease_list_inner(
 }
 
 /// The receipt of an earlier edit, for a request that changes nothing. Its digest is of
-/// now, so a caller who is no operator gets the one of what they may see. The digest of
-/// the whole log would tell them whenever a hidden record came to it.
+/// now, and for a `caller` who is no operator it is the one of what they may see. The digest
+/// of the whole log would tell them whenever a hidden record came to it.
 fn edit_receipt(edit: &CommittedEdit, atlas: &HostedAtlas, caller: Option<&Caller>) -> JsonValue {
     let atlas_cut_digest = match caller {
         Some(caller) if !caller.operator => {
@@ -3327,7 +3379,7 @@ pub fn workspace_epoch_advance<'a>(
     if new_epoch <= previous_epoch {
         return Err(stale_epoch_err(new_epoch, previous_epoch));
     }
-    let op_id = format!("op-epoch-{}", witness.head_seq() + 1);
+    let op_id = next_server_op_id("op-epoch-").map_err(WorkflowError::from_plane)?;
     let rec = witness
         .append(
             &op_id,
@@ -3360,66 +3412,30 @@ pub fn workspace_idem_compact<'a>(
     actor: &str,
     through_seq: u64,
 ) -> Result<JsonValue, WorkflowError> {
-    workspace_idem_compact_inner(profile.into(), workspace_root, actor, through_seq, None)
-}
-
-/// Caller-scoped idempotency compaction (`FOS-INV-32`): executes at the translated raw
-/// `through_seq` while formatting range refusals in `caller`'s scoped range.
-pub(crate) fn workspace_idem_compact_for<'a>(
-    profile: impl Into<WorkspaceProfile<'a>>,
-    workspace_root: &Path,
-    caller: &Caller,
-    raw_through_seq: u64,
-    shown_through_seq: u64,
-) -> Result<JsonValue, WorkflowError> {
-    let scoped = (!caller.operator).then_some((caller, shown_through_seq));
-    workspace_idem_compact_inner(
-        profile.into(),
-        workspace_root,
-        &caller.principal,
-        raw_through_seq,
-        scoped,
-    )
-}
-
-fn workspace_idem_compact_inner(
-    profile: WorkspaceProfile<'_>,
-    workspace_root: &Path,
-    actor: &str,
-    through_seq: u64,
-    scoped: Option<(&Caller, u64)>,
-) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(actor)?;
     check_witness_u64(through_seq, "compact_through_seq")?;
     let ws = WorkspaceJail::open(workspace_root)?;
-    let mut writer = WorkspaceWriter::new(profile, workspace_root);
+    let mut writer = WorkspaceWriter::new(profile.into(), workspace_root);
     let profile = writer.profile;
     let (_, witness, _, _) = writer.stores()?;
     let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
     if through_seq < proj.compacted_through_seq || through_seq > witness.head_seq() {
-        let message = if let Some((caller, shown)) = scoped {
-            let atlas = view_of(profile, witness.records()).map_err(WorkflowError::from_plane)?;
-            let seq_map = atlas.visible_seq_map(caller);
-            let min = seq_map.visible_at_or_before(proj.compacted_through_seq);
-            let max = seq_map.visible_count;
-            format!("compact_through_seq {shown} outside valid range {min}..={max}")
-        } else {
+        // The server has compared the caller's own numbers with their own range before
+        // (`compaction_refusal`), so nobody gets these raw ones from it.
+        return Err(WorkflowError::new(
+            "INVALID_INPUT",
             format!(
                 "compact_through_seq {through_seq} outside valid range {}..={}",
                 proj.compacted_through_seq,
                 witness.head_seq()
-            )
-        };
-        return Err(WorkflowError::new(
-            "INVALID_INPUT",
-            message,
+            ),
             JsonValue::Null,
         ));
     }
     let (newly_compacted, retained_unresolved) = proj.count_compactable(through_seq);
     drop(proj);
-    let op_id = format!("op-idem-compact-{}", witness.head_seq() + 1);
+    let op_id = next_server_op_id("op-idem-compact-").map_err(WorkflowError::from_plane)?;
     let rec = witness
         .append(
             &op_id,
@@ -3537,29 +3553,6 @@ pub fn workspace_edit_scoped(
     )
 }
 
-/// The same for a caller at a server's socket, who edits under their own name.
-pub(crate) fn workspace_edit_for(
-    profile: WorkspaceProfile<'_>,
-    workspace_root: &Path,
-    caller: &Caller,
-    (rel_path, new_bytes): (&str, &[u8]),
-    cost: u64,
-    idempotency_key: Option<&str>,
-    scope: EditKeyScope<'_>,
-) -> Result<JsonValue, WorkflowError> {
-    let mut writer = WorkspaceWriter::new(profile, workspace_root);
-    writer.caller = Some(caller);
-    edit_in_scoped(
-        &mut writer,
-        &caller.principal,
-        rel_path,
-        new_bytes,
-        cost,
-        idempotency_key,
-        scope,
-    )
-}
-
 fn edit_in_scoped(
     writer: &mut WorkspaceWriter<'_, '_>,
     agent: &str,
@@ -3588,7 +3581,7 @@ fn edit_in_scoped(
             JsonValue::Null,
         ));
     }
-    let (profile, caller) = (writer.profile, writer.caller);
+    let profile = writer.profile;
     let ws = WorkspaceJail::open(writer.workspace_root)?;
     let (norm_path, phys_path) = ws.resolve_rel(rel_path)?;
     let (jail, witness, depot, _) = writer.stores()?;
@@ -3640,7 +3633,7 @@ fn edit_in_scoped(
         )?
     {
         let atlas = view_of(profile, witness.records()).map_err(WorkflowError::from_plane)?;
-        return Ok(edit_receipt(edit, &atlas, caller));
+        return Ok(edit_receipt(edit, &atlas, None));
     }
 
     // 2. Lease check: caller MUST hold an active advisory lease on the target path. Whatever would
@@ -3678,7 +3671,8 @@ fn edit_in_scoped(
     profile.require_custody(jail)?;
     if profile.protected(new_bytes) {
         if !scope.dry_run {
-            let ref_op = format!("op-edit-refused-{}", witness.head_seq() + 1);
+            let ref_op =
+                next_server_op_id("op-edit-refused-").map_err(WorkflowError::from_plane)?;
             witness
                 .append(
                     &ref_op,
@@ -3750,8 +3744,8 @@ fn edit_in_scoped(
     }
 
     // 5. Capture real pre-edit content into BLAKE3-verified `depotd` BEFORE touching workspace.
-    let op_seq = witness.head_seq() + 1;
-    let op_id = format!("op-edit-{op_seq}");
+    let op_id = next_server_op_id("op-edit-").map_err(WorkflowError::from_plane)?;
+    let op_tag = server_op_tag(&op_id).to_owned();
     let (pre_existed, pre_digest) = if target_existed {
         let pre_bytes = match read_regular_file(&phys_path) {
             Ok(bytes) => bytes,
@@ -3770,7 +3764,7 @@ fn edit_in_scoped(
                 ));
             }
         };
-        let pre_root = format!("snap-s{op_seq}-pre");
+        let pre_root = format!("snap-{op_tag}-pre");
         let (digest, _gen) = seal_snapshot_in_depot(
             depot,
             witness,
@@ -3784,7 +3778,7 @@ fn edit_in_scoped(
         (false, None)
     };
 
-    let post_root = format!("snap-s{op_seq}-post");
+    let post_root = format!("snap-{op_tag}-post");
     let (sealed_post_digest, _post_gen) = seal_snapshot_in_depot(
         depot,
         witness,
@@ -4079,10 +4073,13 @@ fn undo_in(
     let against = paths().map(|path| overridden_leases(&leases, actor, actor, [path], true));
     let against = against.collect::<Result<Vec<JsonValue>, WorkflowError>>()?;
 
+    let mut undo_op_ids = Vec::with_capacity(plan.len());
+    for _ in 0..plan.len() {
+        undo_op_ids.push(next_server_op_id("op-undo-").map_err(WorkflowError::from_plane)?);
+    }
+
     let mut restored_records: Vec<JsonValue> = Vec::with_capacity(plan.len());
-    for (step, against) in plan.into_iter().zip(against) {
-        let undo_seq = witness.head_seq() + 1;
-        let undo_op_id = format!("op-undo-{undo_seq}");
+    for ((step, against), undo_op_id) in plan.into_iter().zip(against).zip(undo_op_ids) {
         witness
             .append(
                 &undo_op_id,
@@ -4196,11 +4193,12 @@ fn swarm_decision(intent: &WitnessRecord, steps: &[WitnessRecord]) -> Option<Jso
     let agents = request.get("agents")?.as_i64()?;
     let budget = request.get("per_agent_budget")?.as_i64()?;
     let undo = request.get("undo")?.as_bool()?;
-    if !(2..=12).contains(&agents)
-        || budget < 4
-        || intent.seq <= 2
-        || intent.op_id != format!("op-swarm-{id}-{}", intent.seq)
-    {
+    let swarm_prefix = format!("op-swarm-{id}-");
+    let valid_swarm_op = intent
+        .op_id
+        .strip_prefix(&swarm_prefix)
+        .is_some_and(|suffix| suffix == intent.seq.to_string() || is_server_hex_suffix(suffix));
+    if !(2..=12).contains(&agents) || budget < 4 || intent.seq <= 2 || !valid_swarm_op {
         return None;
     }
     let files = swarm_files(id, agents);
@@ -4536,7 +4534,8 @@ pub(crate) fn live_swarm(
     let mut writer = WorkspaceWriter::new(profile, workspace_root);
     let (_, witness, ..) = writer.stores()?;
     let before = witness.head_seq();
-    let op_id = format!("op-swarm-{run_id}-{}", before + 1);
+    let op_id =
+        next_server_op_id(&format!("op-swarm-{run_id}-")).map_err(WorkflowError::from_plane)?;
     let intent = witness
         .append(
             &op_id,
@@ -4851,12 +4850,13 @@ pub(crate) fn query_workspace_records<'a>(
         .filter_map(|rec| {
             let row = if scoped {
                 let dense_seq = seq_map.position(rec.seq)?;
+                let (op_id, payload) = HostedState::scoped_record(rec, dense_seq, &seq_map);
                 JsonValue::obj(vec![
                     ("seq", JsonValue::Int(dense_seq as i64)),
-                    ("op_id", JsonValue::str_val(&rec.op_id)),
+                    ("op_id", JsonValue::str_val(op_id)),
                     ("principal", JsonValue::str_val(&rec.principal)),
                     ("kind", JsonValue::str_val(rec.kind.as_str())),
-                    ("payload", rec.payload.clone()),
+                    ("payload", payload),
                 ])
             } else {
                 rec.to_json()
@@ -5097,8 +5097,8 @@ pub(crate) fn workspace_fork_from(
     copy.follow(&ws, &now)?;
     let (base_tree_digest, file_count) = (digest_of_tree(&copy.files), copy.files.len());
 
-    let op_seq = witness.head_seq() + 1;
-    let op_id = format!("op-fork-{branch}-{op_seq}");
+    let op_id =
+        next_server_op_id(&format!("op-fork-{branch}-")).map_err(WorkflowError::from_plane)?;
     witness
         .append(
             &op_id,
@@ -5220,7 +5220,7 @@ pub fn workspace_fork_edit(
 
     profile.require_custody(&jail)?;
     if profile.protected(new_bytes) {
-        let ref_op = format!("op-fork-refused-{}", witness.head_seq() + 1);
+        let ref_op = next_server_op_id("op-fork-refused-").map_err(WorkflowError::from_plane)?;
         witness
             .append(
                 &ref_op,
@@ -5258,14 +5258,15 @@ pub fn workspace_fork_edit(
         ));
     };
 
-    let op_seq = witness.head_seq() + 1;
-    let op_id = format!("op-fork-edit-{branch}-{op_seq}");
+    let op_id =
+        next_server_op_id(&format!("op-fork-edit-{branch}-")).map_err(WorkflowError::from_plane)?;
+    let op_tag = server_op_tag(&op_id).to_owned();
     let (sealed_post_digest, _) = seal_snapshot_in_depot(
         &mut depot,
         &mut witness,
         agent,
         &format!("{op_id}-post"),
-        &format!("fork-{branch}-s{op_seq}"),
+        &format!("fork-{branch}-{op_tag}"),
         new_bytes,
     )?;
 
@@ -5656,6 +5657,36 @@ pub(crate) fn undo_effect(
     }
 }
 
+/// What a compaction makes the workspace forget now: the keys, whose edits nobody can then
+/// repeat without a second change. The request names a position, and what lies before that
+/// changes with every hidden record, so no position is in the effect.
+pub(crate) fn compaction_effect(
+    workspace: &WorkspaceProjection,
+    by: &str,
+    through_seq: u64,
+) -> Effect {
+    let forgotten = workspace.compactable(through_seq);
+    let last = forgotten.iter().max_by_key(|(_, edit)| edit.commit_seq);
+    let last = last.map_or(JsonValue::Null, |(_, edit)| JsonValue::str_val(&edit.op_id));
+    let keys = forgotten.iter().map(|(key, _)| JsonValue::str_val(*key));
+    let keys = JsonValue::Array(keys.collect()).to_canonical_string();
+    let (count, unresolved) = workspace.count_compactable(through_seq);
+    Effect {
+        method: "workspace.idem.compact".into(),
+        target: "idempotency keys".into(),
+        details: JsonValue::obj(vec![
+            ("by", JsonValue::str_val(by)),
+            ("keys_forgotten", JsonValue::from(count)),
+            (
+                "keys_digest",
+                JsonValue::str_val(blake3_hex(keys.as_bytes())),
+            ),
+            ("last_edit", last),
+            ("retained_unresolved", JsonValue::from(unresolved)),
+        ]),
+    }
+}
+
 /// Everything that `workspace_promote` checks and reads before it changes a file.
 fn plan_promotion(
     profile: WorkspaceProfile<'_>,
@@ -5963,8 +5994,15 @@ pub fn workspace_promote(
         overridden,
     } = plan;
 
-    let promo_seq = witness.head_seq() + 1;
-    let promo_op = format!("op-promote-{branch}-{promo_seq}");
+    let promo_op =
+        next_server_op_id(&format!("op-promote-{branch}-")).map_err(WorkflowError::from_plane)?;
+    let mut step_op_ids = Vec::with_capacity(changes.len());
+    for _ in 0..changes.len() {
+        step_op_ids.push(
+            next_server_op_id(&format!("op-promote-edit-{branch}-"))
+                .map_err(WorkflowError::from_plane)?,
+        );
+    }
     witness
         .append(
             &promo_op,
@@ -5980,9 +6018,8 @@ pub fn workspace_promote(
         .map_err(WorkflowError::from_plane)?;
 
     let mut applied_paths: Vec<JsonValue> = Vec::with_capacity(changes.len());
-    for change in changes {
-        let step_seq = witness.head_seq() + 1;
-        let edit_op_id = format!("op-promote-edit-{branch}-{step_seq}");
+    for (change, edit_op_id) in changes.into_iter().zip(step_op_ids) {
+        let step_tag = server_op_tag(&edit_op_id).to_owned();
         match change {
             PromoteChange::Write {
                 rel,
@@ -5997,7 +6034,7 @@ pub fn workspace_promote(
                         &mut witness,
                         actor,
                         &format!("{edit_op_id}-pre"),
-                        &format!("promo-{branch}-s{step_seq}-pre"),
+                        &format!("promo-{branch}-{step_tag}-pre"),
                         pre,
                     )?;
                     Some(d)
@@ -6009,7 +6046,7 @@ pub fn workspace_promote(
                     &mut witness,
                     actor,
                     &format!("{edit_op_id}-post"),
-                    &format!("promo-{branch}-s{step_seq}-post"),
+                    &format!("promo-{branch}-{step_tag}-post"),
                     &new_bytes,
                 )?;
                 witness
@@ -6069,7 +6106,7 @@ pub fn workspace_promote(
                     &mut witness,
                     actor,
                     &format!("{edit_op_id}-pre"),
-                    &format!("promo-{branch}-s{step_seq}-pre"),
+                    &format!("promo-{branch}-{step_tag}-pre"),
                     &pre_bytes,
                 )?;
                 witness
@@ -6196,8 +6233,8 @@ pub fn workspace_discard<'a>(
     }
     drop(proj);
 
-    let op_seq = witness.head_seq() + 1;
-    let op_id = format!("op-discard-{branch}-{op_seq}");
+    let op_id =
+        next_server_op_id(&format!("op-discard-{branch}-")).map_err(WorkflowError::from_plane)?;
     witness
         .append(
             &op_id,

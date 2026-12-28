@@ -1873,7 +1873,7 @@ fn decode_custody(plain: &[u8]) -> Option<(BTreeMap<String, SecretEntry>, BTreeS
     Some((out, zones))
 }
 
-fn os_random<const N: usize>() -> Result<[u8; N], &'static str> {
+pub(crate) fn os_random<const N: usize>() -> Result<[u8; N], &'static str> {
     let mut out = [0u8; N];
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut out))
@@ -1901,7 +1901,7 @@ fn ct_eq_str(a: &str, b: &str) -> bool {
     ct_eq(a.as_bytes(), b.as_bytes())
 }
 
-fn hex_bytes(bytes: &[u8]) -> String {
+pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {

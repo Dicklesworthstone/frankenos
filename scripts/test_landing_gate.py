@@ -172,17 +172,21 @@ def rust_code(text):
 
 
 RUST_MOD = re.compile(r"\bmod\s+(\w+)\s*([;{])")
+RUST_PATH = re.compile(r"#\s*\[\s*path\s*=([^\]]*)\]\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?$")
+RUST_PATH_IF = re.compile(r"#\s*\[\s*cfg_attr\b[^\]]*\bpath\s*=[^\]]*\]\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?$")
 RUST_FN = re.compile(r"((?:#\s*\[[^\]]*\]\s*)+)(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)")
 
 
 def rust_harness_tests(root):
     """Name each #[test] reachable from one Cargo target root as its harness prints it.
 
-    Returns {name: ignored}. Follows `mod x;` to x.rs or x/mod.rs and inline `mod x { }` blocks."""
+    Returns {name: ignored}. Follows `mod x;` to x.rs, x/mod.rs or the file that its `#[path]` names,
+    and inline `mod x { }` blocks."""
     found = {}
 
     def walk(path, prefix, owns_dir):
-        code = rust_code(path.read_text())
+        text = path.read_text()
+        code = rust_code(text)
         blocks = []
         for match in RUST_MOD.finditer(code):
             if match[2] == "{":
@@ -206,10 +210,20 @@ def rust_harness_tests(root):
             if match[2] == ";":
                 inline = scope(match.start())
                 where = base.joinpath(*inline)
-                child = next((p for p in (where / f"{match[1]}.rs", where / match[1] / "mod.rs")
-                              if p.is_file()), None)
+                before = code[:match.start()]
+                assert not RUST_PATH_IF.search(before), f"conditional path of mod {match[1]} in {path}"
+                named = RUST_PATH.search(before)
+                if named:
+                    # The literal is blank in `code`, which keeps every offset. Outside an inline block
+                    # the name counts from the folder of this file, whatever the file is called.
+                    literal = text[named.start(1):named.end(1)].strip()
+                    assert re.fullmatch(r'"[^"\\]+"', literal), f"unread path {literal} in {path}"
+                    places = [(where if inline else path.parent) / literal[1:-1]]
+                else:
+                    places = [where / f"{match[1]}.rs", where / match[1] / "mod.rs"]
+                child = next((p for p in places if p.is_file()), None)
                 assert child is not None, f"unresolved mod {match[1]} in {path}"
-                walk(child, [*prefix, *inline, match[1]], child.name == "mod.rs")
+                walk(child, [*prefix, *inline, match[1]], bool(named) or child.name == "mod.rs")
 
     walk(root, [], True)
     return found
@@ -2299,6 +2313,26 @@ class Landing(unittest.TestCase):
             self.assertEqual(rust_harness_tests(root), {
                 "tests::panics": False, "tests::inner::waits": True, "top": False,
                 "outer::shallow": False, "outer::deep::deeper": False})
+            # `#[path]` names a file from the folder of the file it stands in, and the named file has
+            # its own modules beside itself.
+            root.write_text('#[cfg(test)]\n#[path = "shared/kit.rs"]\npub(crate) mod tools;\nmod outer;\n')
+            (Path(tmp) / "outer.rs").write_text('#[path = "shared/kit.rs"]\n#[cfg(test)]\nmod again;\n')
+            (Path(tmp) / "shared").mkdir()
+            (Path(tmp) / "shared" / "kit.rs").write_text("mod part;\n#[test]\nfn helps() {}\n")
+            (Path(tmp) / "shared" / "part.rs").write_text("#[test]\nfn assists() {}\n")
+            self.assertEqual(rust_harness_tests(root), {
+                "tools::helps": False, "tools::part::assists": False,
+                "outer::again::helps": False, "outer::again::part::assists": False})
+            # A module without its file stops the reader, also when another file has the module's name.
+            (Path(tmp) / "tools.rs").write_text("#[test]\nfn decoy() {}\n")
+            for lost in ('#[path = "shared/gone.rs"]\nmod tools;\n', "mod gone;\n"):
+                root.write_text(lost)
+                with self.assertRaisesRegex(AssertionError, "unresolved mod"):
+                    rust_harness_tests(root)
+            # Which file a conditional path means depends on the build, so the reader does not guess.
+            root.write_text('#[cfg_attr(unix, path = "shared/kit.rs")]\n#[cfg(test)]\nmod tools;\n')
+            with self.assertRaisesRegex(AssertionError, "conditional path of mod tools"):
+                rust_harness_tests(root)
 
     def test_frozen_rust_inventories_match_their_sources(self):
         # fos-alo4y: tests() passes a fixture only when Cargo reports exactly its frozen cases, so

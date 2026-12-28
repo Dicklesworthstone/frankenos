@@ -52,7 +52,9 @@ own `_meta`, and leaves nothing on the connection.** Clients carry
 `_meta["io.modelcontextprotocol/clientCapabilities"]` (with optional
 `_meta["io.modelcontextprotocol/clientInfo"]` and optional
 `_meta["fos/session"]`) on every request (`-32602` if `protocolVersion` is
-malformed or `clientCapabilities` is missing or not an object). Optional
+malformed or `clientCapabilities` is missing or not an object; missing or
+non-object `clientCapabilities` is rejected before allocating an `op_id` or
+queueing on the turn lock, so it never turns into `DEADLINE_EXCEEDED`). Optional
 `clientInfo` is unused by the gateway, so a missing or malformed value is
 ignored rather than rejected. Without `_meta["fos/session"]` in its own
 `_meta`, a `2026-07-28` request always runs as an observer regardless of
@@ -122,12 +124,15 @@ Protocol differences across `2024-11-05`, `2025-06-18`, `2025-11-25`, and `2026-
   `fos_catalogue_search` and the observer `fos_workspace_situation` path stay
   `-32602`.
 * **Stdio bridge:** `serve_stdio` stores the `protocolVersion` returned by the
-  server in legacy `initialize` and replays `[initialize,
+  server in legacy `initialize` (stripping `fos/deadline_ms` so an opening
+  deadline is never replayed on reconnect) and keeps at most one valid
+  `notifications/initialized`, replaying `[initialize,
   notifications/initialized]` on each new per-request channel. It does **not**
   save or replay `server/discover` on reconnect: every `2026-07-28` request
   opens a fresh channel without remembered discovery, and the bridge attaches
-  `fos/session` (when `--actor` is set) and `fos/op_id` directly to each
-  `2026-07-28` request's `_meta`. When forwarding `notifications/cancelled` for
+  `fos/session` (when `--actor` is set) and `fos/op_id` directly to a stateless
+  request's `_meta` only when `_meta["io.modelcontextprotocol/protocolVersion"]`
+  names a served stateless version (`2026-07-28`). When forwarding `notifications/cancelled` for
   an in-flight `2026-07-28` request, the bridge sends an internal versioned
   barrier `ping` on the private server Unix socket so `fast_ping` answers
   `-32601` (`Method not found`) immediately to confirm cancellation drained;

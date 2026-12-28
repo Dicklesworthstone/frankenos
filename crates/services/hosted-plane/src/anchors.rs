@@ -68,7 +68,10 @@ pub struct EvidenceAnchor {
     pub anchor_digest: String,
 }
 
-fn verify_prefix_chain(records: &[WitnessRecord], cut_seq: u64) -> Result<String, PlaneError> {
+pub(crate) fn verify_prefix_chain(
+    records: &[WitnessRecord],
+    cut_seq: u64,
+) -> Result<String, PlaneError> {
     if cut_seq == 0 {
         return Ok(GENESIS_HASH.to_string());
     }
@@ -726,8 +729,17 @@ pub fn export_checkpoint_closure(
     prefix_seq: u64,
     granted_units: u64,
 ) -> Result<VerifiedExportClosure, PlaneError> {
-    let head_hash = verify_prefix_chain(witness.records(), prefix_seq)?;
-    let prefix = &witness.records()[..(prefix_seq as usize)];
+    export_checkpoint_closure_records(witness.records(), prefix_seq, granted_units)
+}
+
+/// Same as [`export_checkpoint_closure`] over an in-memory verified record slice (`#59912`).
+pub fn export_checkpoint_closure_records(
+    records: &[WitnessRecord],
+    prefix_seq: u64,
+    granted_units: u64,
+) -> Result<VerifiedExportClosure, PlaneError> {
+    let head_hash = verify_prefix_chain(records, prefix_seq)?;
+    let prefix = &records[..(prefix_seq as usize)];
     let atlas = HostedAtlas::rebuild_from_records(prefix)?;
     let allowance = AllowanceLedger::replay_from_records(prefix, granted_units);
 

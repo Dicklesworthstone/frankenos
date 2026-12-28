@@ -869,6 +869,8 @@ mod tests {
             ("reply", include_str!("reply.rs"), 0),
             ("secrets", include_str!("secrets.rs"), 0),
             ("session", include_str!("session.rs"), 0),
+            // Only for tests: a person at another terminal.
+            ("terminal", include_str!("../tests/person/terminal.rs"), 0),
             // The working directory of one comparison, which must not exist before, and a lock.
             ("shadow", include_str!("shadow.rs"), 2),
             // The logs and their slots. Each place that can make one syncs its name.

@@ -9,10 +9,10 @@ use std::collections::{BTreeSet, HashMap};
 use fsqlite::SqliteValue;
 use hosted_plane::approvals::{receipt_of_request, receipt_of_vote};
 use hosted_plane::atlas::{
-    HOSTED_SCHEMA_VER, OpLifecycle, VisibilityPolicy, event_visibility_policy,
+    HOSTED_SCHEMA_VER, OpLifecycle, VisibilityPolicy, event_visibility_policy_with_operator,
     is_admitted_mail_method, is_authority_kind, is_import_delivery_shape, is_mailbox_method,
-    mail_delivery_content_digest, method_visibility_policy, validate_imported_mail_delivery,
-    workspace_path,
+    is_valid_live_mail_id, mail_delivery_content_digest, method_visibility_policy,
+    request_done_visibility_policy, validate_imported_mail_delivery, workspace_path,
 };
 use hosted_plane::json::{JsonValue, parse_json};
 pub use hosted_plane::migration::ARCHIVE_IMPORTER_PRINCIPAL;
@@ -790,6 +790,11 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
             }
             Some("request.done") => {
                 let method = fields.text_str("method")?;
+                if let Some(op_flag) = payload.get("operator")
+                    && op_flag.as_bool().is_none()
+                {
+                    return Err(fields.lacks("operator"));
+                }
                 if is_admitted_mail_method(method) {
                     changes.push(check_mail_receipt_change(seq, record, method, true)?);
                 }
@@ -827,11 +832,7 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
         },
         WitnessKind::MailIntent => {
             let message_id = fields.text_str("message_id")?;
-            let valid_id = message_id
-                .strip_prefix("msg_")
-                .and_then(|s| s.parse::<u64>().ok())
-                .is_some_and(|n| n > 0 && message_id == format!("msg_{n}"));
-            if !valid_id {
+            if !is_valid_live_mail_id(message_id, &record.principal, &record.op_id) {
                 return Err(fields.lacks("message_id"));
             }
             let recipient = fields.text("recipient")?;
@@ -997,6 +998,10 @@ fn json_receipt_message_id(raw: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn json_bool_field(raw: &str, field: &str) -> Option<bool> {
+    parse_json(raw).ok()?.get(field)?.as_bool()
+}
+
 fn remap_seq(
     seq_to_pos: &HashMap<i64, i64>,
     val: &SqliteValue,
@@ -1099,9 +1104,39 @@ pub fn assemble_scoped_with_cut(
         }
     }
 
-    // 2. Stream `operations` once; consult the plane's single `method_visibility_policy` table
-    //    (excluding operator-only `system/archive-importer`, `OperatorOnly`, foreign
-    //    `PrincipalOnly`, and foreign `MailSession` rows) without buffering hidden rows.
+    // 2. Collect per-operation operator flags from `request.done` and `anchor.capture`
+    //    events so operator receipts (and legacy `atlas.rebuild` records without `"operator"`)
+    //    stay hidden even when an agent shares the operator's principal name (`#59697` point 6).
+    let mut op_operator: HashMap<String, Option<bool>> = HashMap::new();
+    full.stream(
+        "SELECT op_id, kind, payload FROM events \
+         WHERE (kind = 'SessionEvent' AND event = 'request.done') OR kind = 'OpCommit' \
+         ORDER BY seq",
+        &[],
+        |row| {
+            let op_id = col_str(&row[0], "events.op_id")?;
+            let kind = col_str(&row[1], "events.kind")?;
+            let payload = col_str(&row[2], "events.payload")?;
+            if kind == "SessionEvent" {
+                if let Some(flag) = json_bool_field(payload, "operator") {
+                    op_operator.insert(op_id.to_owned(), Some(flag));
+                } else {
+                    op_operator.entry(op_id.to_owned()).or_insert(None);
+                }
+            } else if kind == "OpCommit"
+                && json_str_field(payload, "method").as_deref() == Some("anchor.capture")
+            {
+                let is_op = json_str_field(payload, "scoped_principal").is_none();
+                op_operator.insert(op_id.to_owned(), Some(is_op));
+            }
+            Ok(())
+        },
+    )?;
+
+    // 3. Stream `operations` once; consult the plane's shared `request_done_visibility_policy`
+    //    table (excluding operator-only `system/archive-importer`, `OperatorOnly`, foreign
+    //    `PrincipalOnly`, operator-owned `PrincipalOnly` receipts, and foreign `MailSession`
+    //    rows) without buffering hidden rows.
     let mut visible_ops: Vec<Row> = Vec::new();
     full.stream(
         "SELECT op_id, principal, method, state, intent_seq, commit_seq, executions, receipt, \
@@ -1113,8 +1148,10 @@ pub fn assemble_scoped_with_cut(
             if principal == ARCHIVE_IMPORTER_PRINCIPAL {
                 return Ok(());
             }
+            let op_id = col_str(&row[0], "operations.op_id")?;
             let method = col_str(&row[2], "operations.method")?;
-            match method_visibility_policy(method) {
+            let operator = op_operator.get(op_id).copied().flatten();
+            match request_done_visibility_policy(method, operator) {
                 VisibilityPolicy::Public => {}
                 VisibilityPolicy::OperatorOnly => return Ok(()),
                 VisibilityPolicy::PrincipalOnly => {
@@ -1126,7 +1163,6 @@ pub fn assemble_scoped_with_cut(
                     if visible_mail_ops.is_empty() && visible_mail_ids.is_empty() {
                         return Ok(());
                     }
-                    let op_id = col_str(&row[0], "operations.op_id")?;
                     let owns = match &row[7] {
                         SqliteValue::Text(receipt) => json_str_field(receipt, "message_id")
                             .is_some_and(|mid| visible_mail_ids.contains(&mid)),
@@ -1143,9 +1179,10 @@ pub fn assemble_scoped_with_cut(
         },
     )?;
 
-    // 3. Stream `events` once in `seq` order; consult the plane's shared
-    //    `method_visibility_policy` and `event_visibility_policy` tables, keep only visible
-    //    records, and assign dense visible positions `1, 2, 3, ...` without buffering hidden rows.
+    // 4. Stream `events` once in `seq` order; consult the plane's shared
+    //    `method_visibility_policy` and `event_visibility_policy_with_operator` tables, keep
+    //    only visible records, and assign dense visible positions `1, 2, 3, ...` without
+    //    buffering hidden rows.
     let mut visible_raw_seqs: Vec<i64> = Vec::new();
     let mut seq_to_pos: HashMap<i64, i64> = HashMap::new();
     let mut visible_events: Vec<Row> = Vec::new();
@@ -1174,9 +1211,18 @@ pub fn assemble_scoped_with_cut(
                 WitnessKind::MailIntent | WitnessKind::MailDeliver | WitnessKind::MailAck => {
                     VisibilityPolicy::MailSession
                 }
-                WitnessKind::OpIntent | WitnessKind::OpCommit => json_str_field(payload, "method")
-                    .as_deref()
-                    .map_or(VisibilityPolicy::OperatorOnly, method_visibility_policy),
+                WitnessKind::OpIntent | WitnessKind::OpCommit => {
+                    match json_str_field(payload, "method").as_deref() {
+                        None => VisibilityPolicy::OperatorOnly,
+                        Some("anchor.capture")
+                            if wkind == WitnessKind::OpCommit
+                                && json_str_field(payload, "scoped_principal").is_none() =>
+                        {
+                            VisibilityPolicy::OperatorOnly
+                        }
+                        Some(m) => method_visibility_policy(m),
+                    }
+                }
                 WitnessKind::SessionEvent => {
                     let ev_name: Option<&str> = match &row[4] {
                         SqliteValue::Text(ev) => Some(ev),
@@ -1187,8 +1233,16 @@ pub fn assemble_scoped_with_cut(
                     } else {
                         None
                     };
+                    let operator = if payload.contains("\"operator\"") {
+                        json_bool_field(payload, "operator")
+                    } else {
+                        None
+                    };
+                    // As in `record_policy`: without a word of its own, a finished request is
+                    // what the earlier records of its operation say.
+                    let operator = operator.or(op_operator.get(op_id).copied().flatten());
                     ev_name.map_or(VisibilityPolicy::OperatorOnly, |ev| {
-                        event_visibility_policy(ev, method.as_deref())
+                        event_visibility_policy_with_operator(ev, method.as_deref(), operator)
                     })
                 }
             };
@@ -5193,6 +5247,326 @@ pub(crate) mod tests {
             store.digest().unwrap(),
             before,
             "Store::digest() must change when a row in imported_transcripts changes"
+        );
+    }
+
+    #[test]
+    fn fos_59697_p1_p6_atlasd_live_mail_id_and_operator_atlas_rebuild_hiding() {
+        use hosted_plane::atlas::live_mail_message_id;
+        use hosted_plane::session::Caller;
+
+        // Point 1: SQL projector accepts both legacy `msg_1` and new `msg_<32hex>` derived
+        // from `(principal, op_id)`, and refuses a mismatched `msg_<32hex>`.
+        let mut log = Log::new();
+        register_session(&mut log, "agent:ada", "s-ada");
+        let d1 = mail_content_digest("legacy", "blake3:11");
+        log.add(
+            "agent:ada",
+            "op-leg",
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", "mail.send"),
+                ("idempotency_key", "k-leg"),
+                ("recipient", "agent:bob"),
+                ("sender_session", "s-ada"),
+                ("mail_content_digest", &d1),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-leg",
+            WitnessKind::MailIntent,
+            object(&[
+                ("message_id", "msg_1"),
+                ("idempotency_key", "k-leg"),
+                ("recipient", "agent:bob"),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-leg",
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", "msg_1"),
+                ("idempotency_key", "k-leg"),
+                ("recipient", "agent:bob"),
+                ("subject", "legacy"),
+                ("body_digest", "blake3:11"),
+            ]),
+        );
+        let derived_id = live_mail_message_id("agent:ada", "op-new-hex");
+        let d2 = mail_content_digest("derived", "blake3:22");
+        log.add(
+            "agent:ada",
+            "op-new-hex",
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", "mail.send"),
+                ("idempotency_key", "k-new"),
+                ("recipient", "agent:bob"),
+                ("sender_session", "s-ada"),
+                ("mail_content_digest", &d2),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-new-hex",
+            WitnessKind::MailIntent,
+            object(&[
+                ("message_id", &derived_id),
+                ("idempotency_key", "k-new"),
+                ("recipient", "agent:bob"),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-new-hex",
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", &derived_id),
+                ("idempotency_key", "k-new"),
+                ("recipient", "agent:bob"),
+                ("subject", "derived"),
+                ("body_digest", "blake3:22"),
+            ]),
+        );
+
+        let store = copy(&log.records, 4);
+        assert_eq!(
+            state(&store, log.records.len() as u64),
+            oracle(&log.records)
+        );
+
+        // Mismatched `msg_<32hex>` on MailIntent must fail projection.
+        let wrong_hex = live_mail_message_id("agent:ada", "op-other");
+        let bad_rec = log.next(
+            "agent:ada",
+            "op-bad-hex",
+            WitnessKind::MailIntent,
+            object(&[
+                ("message_id", &wrong_hex),
+                ("idempotency_key", "k-bad"),
+                ("recipient", "agent:bob"),
+            ]),
+        );
+        assert_eq!(
+            project(&store.cut().unwrap(), &[bad_rec]).unwrap_err(),
+            ProjectError::Field {
+                seq: log.records.len() as i64 + 1,
+                name: "message_id",
+            }
+        );
+
+        // Point 6: operator `"shared"` (`"operator": true`), legacy `"shared"` (no `"operator"`),
+        // and operator `anchor.capture` (no `scoped_principal`, even followed by a legacy
+        // `request.done` lacking `"operator"`) stay hidden from non-operator `"shared"`, while
+        // agent `"shared"` (`"operator": false` / `scoped_principal`) stays visible to `"shared"`
+        // and hidden from `"bob"`.
+        let mut p6 = Log::new();
+        register_session(&mut p6, "shared", "s-shared");
+        let rb_receipt = JsonValue::obj(vec![
+            ("applied_seq", JsonValue::Int(1)),
+            ("cut_digest", JsonValue::str_val("blake3:0")),
+            ("matched", JsonValue::Bool(true)),
+        ]);
+        p6.add(
+            "shared",
+            "op-rb-op",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("request.done")),
+                ("method", JsonValue::str_val("atlas.rebuild")),
+                ("operator", JsonValue::Bool(true)),
+                ("receipt", rb_receipt.clone()),
+            ]),
+        );
+        p6.add(
+            "shared",
+            "op-rb-legacy",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("request.done")),
+                ("method", JsonValue::str_val("atlas.rebuild")),
+                ("receipt", rb_receipt.clone()),
+            ]),
+        );
+        p6.add(
+            "shared",
+            "op-rb-agent",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("request.done")),
+                ("method", JsonValue::str_val("atlas.rebuild")),
+                ("operator", JsonValue::Bool(false)),
+                ("receipt", rb_receipt),
+            ]),
+        );
+        let anchor_fields = |scoped: bool| {
+            let mut f = vec![
+                ("method", JsonValue::str_val("anchor.capture")),
+                (
+                    "anchor_id",
+                    JsonValue::str_val(if scoped { "a-ag" } else { "a-op" }),
+                ),
+                ("cut_seq", JsonValue::Int(1)),
+                ("table", JsonValue::str_val("atlas")),
+                ("cut_hash", JsonValue::str_val("blake3:aa")),
+                ("result_hash", JsonValue::str_val("blake3:bb")),
+                ("anchor_digest", JsonValue::str_val("blake3:cc")),
+            ];
+            if scoped {
+                f.push(("scoped_principal", JsonValue::str_val("shared")));
+            }
+            JsonValue::obj(f)
+        };
+        p6.add(
+            "shared",
+            "op-anc-op",
+            WitnessKind::OpCommit,
+            anchor_fields(false),
+        );
+        p6.add(
+            "shared",
+            "op-anc-op",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("request.done")),
+                ("method", JsonValue::str_val("anchor.capture")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![("anchor_id", JsonValue::str_val("a-op"))]),
+                ),
+            ]),
+        );
+        p6.add(
+            "shared",
+            "op-anc-agent",
+            WitnessKind::OpCommit,
+            anchor_fields(true),
+        );
+        p6.add(
+            "shared",
+            "op-anc-agent",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("request.done")),
+                ("method", JsonValue::str_val("anchor.capture")),
+                ("operator", JsonValue::Bool(false)),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![("anchor_id", JsonValue::str_val("a-ag"))]),
+                ),
+            ]),
+        );
+
+        // A `scoped_principal` that names nobody leaves the anchor with the operator.
+        let JsonValue::Object(mut nobody) = anchor_fields(false) else {
+            unreachable!()
+        };
+        nobody.insert("scoped_principal".into(), JsonValue::Null);
+        p6.add(
+            "shared",
+            "op-anc-null",
+            WitnessKind::OpCommit,
+            JsonValue::Object(nobody),
+        );
+        // A `request.done` without `operator` takes what its operation said before.
+        p6.add(
+            "shared",
+            "op-anc-agent",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("request.done")),
+                ("method", JsonValue::str_val("anchor.capture")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![("anchor_id", JsonValue::str_val("a-ag"))]),
+                ),
+            ]),
+        );
+
+        let full = copy(&p6.records, 4);
+        let shared_scoped = assemble_scoped(
+            &full,
+            &Scope {
+                principal: "shared".into(),
+                session: None,
+            },
+            None,
+        )
+        .unwrap();
+        let ops_shared: Vec<String> = shared_scoped
+            .query("SELECT DISTINCT op_id FROM operations ORDER BY op_id")
+            .unwrap()
+            .into_iter()
+            .map(|r| match &r[0] {
+                SqliteValue::Text(s) => s.to_string(),
+                other => panic!("unexpected op_id {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            ops_shared,
+            vec!["op-anc-agent".to_owned(), "op-rb-agent".to_owned()],
+            "non-operator shared must hide operator/legacy atlas.rebuild and operator anchor.capture"
+        );
+        let ev_ops_shared: Vec<String> = shared_scoped
+            .query(
+                "SELECT DISTINCT op_id FROM events WHERE kind != 'SessionRegister' ORDER BY op_id",
+            )
+            .unwrap()
+            .into_iter()
+            .map(|r| match &r[0] {
+                SqliteValue::Text(s) => s.to_string(),
+                other => panic!("unexpected event op_id {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            ev_ops_shared,
+            vec!["op-anc-agent".to_owned(), "op-rb-agent".to_owned()],
+            "non-operator shared events must match visible operations"
+        );
+        assert_eq!(
+            shared_scoped
+                .query("SELECT count(*) FROM events WHERE op_id = 'op-anc-agent'")
+                .unwrap(),
+            vec![vec![SqliteValue::Integer(3)]],
+            "the last request.done says nothing of who asked, and its operation does"
+        );
+
+        // Agreement with `HostedAtlas::query_for` oracle.
+        let atlas = HostedAtlas::rebuild_from_records(&p6.records).unwrap();
+        let mut caller = Caller::local("shared");
+        caller.operator = false;
+        let oracle_ops: Vec<String> = atlas
+            .query_for(&caller)
+            .get("operations")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|o| {
+                o.get("op_id")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(ops_shared, oracle_ops);
+
+        // Bob sees none of shared's PrincipalOnly / OperatorOnly operations.
+        let bob_scoped = assemble_scoped(
+            &full,
+            &Scope {
+                principal: "bob".into(),
+                session: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(
+            bob_scoped
+                .query("SELECT op_id FROM operations")
+                .unwrap()
+                .is_empty(),
+            "bob must see no shared atlas.rebuild or anchor.capture operations"
         );
     }
 }

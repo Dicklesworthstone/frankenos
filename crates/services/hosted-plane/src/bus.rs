@@ -5,18 +5,20 @@
 
 use crate::agent_plane::{
     BudgetError, BudgetLedger, CapsuleFieldSpec, Clearance, EpistemicValue, LiveBudgetCapture,
-    SituationCapsuleReceipt, assemble_situation_capsule_at_cut, verify_capsule_receipt,
+    SituationCapsuleReceipt, assemble_situation_capsule_at_cut, assemble_situation_capsule_fields,
+    verify_capsule_receipt,
 };
 use crate::anchors::{
-    AsOfOutcome, EvidenceAnchor, UnknownReason, capture_anchor, export_checkpoint_closure,
+    AsOfOutcome, EvidenceAnchor, UnknownReason, capture_anchor, export_checkpoint_closure_records,
     query_as_of, restore_into_fresh_profile, verify_anchor, verify_export_closure,
+    verify_prefix_chain,
 };
 use crate::approvals::{
     ApprovalBroker, ApprovalChallenge, ApprovalError, ApprovalVote, Effect, ReviewerIdentity, Spend,
 };
 use crate::atlas::{
     HostedAtlas, KeyedCheck, OpLifecycle, OpProjection, SessionProjection, VisibleSeqMap,
-    lease_end, workspace_path,
+    lease_end, live_mail_message_id, workspace_path,
 };
 use crate::audit::{
     AuditCheckpoint, AuditEffectKind, AuditGap, AuditVerifier, AuditWitness, CertificateVerdict,
@@ -38,7 +40,7 @@ use crate::identity::{
     StaleAtlasIdentityCache, assert_no_untagged_declared_model,
 };
 use crate::json::{JsonValue, parse_json};
-use crate::methods::{Authority, CONTRACTS, Contract, Method, Way, schema_name};
+use crate::methods::{Authority, CONTRACTS, Contract, Method, Param, Way, schema_name};
 use crate::reply;
 use crate::secrets::{
     BrokerSignRequest, CUSTODY_FILE, CredentialRef, CustodyOp, ObservedBootProfile, SecretError,
@@ -46,22 +48,22 @@ use crate::secrets::{
 };
 use crate::session::{self, Caller, Introduced, MAX_APPROVAL_TTL_MS, Peer, Sessions};
 use crate::witness::{
-    CutLine, HostedWitness, PlaneError, ProfileJail, REQUEST_DONE, Request, WitnessKind,
-    WitnessRecord, check_profile_socket_paths, check_unix_socket_path, keep_cut, now_ms,
-    request_in,
+    CutLine, GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, REQUEST_DONE, Request,
+    WitnessKind, WitnessRecord, check_profile_socket_paths, check_unix_socket_path,
+    is_server_hex_suffix, keep_cut, next_server_op_id, now_ms, request_in,
 };
 use crate::workflow::{
     EditKeyScope, ForkBranchRecord, LeaseView, LiveStores, Touched, WorkflowError, WorkspaceJail,
-    WorkspaceLock, WorkspaceProfile, WorkspaceProjection, check_leases_in_table, depot_error,
-    depot_not_writable, discard_copies, is_protected, is_server_operation, lease_conflict,
-    live_swarm, lock_server, lock_stores, open_depot, open_depot_with_timeout,
+    WorkspaceLock, WorkspaceProfile, WorkspaceProjection, check_leases_in_table, compaction_effect,
+    depot_error, depot_not_writable, discard_copies, is_protected, is_server_operation,
+    lease_conflict, live_swarm, lock_server, lock_stores, open_depot, open_depot_with_timeout,
     prepare_lease_release, prepare_lease_renew, promotion_effect, query_workspace_records,
-    record_cut, swarm_receipt, try_lock_dir, undo_effect, wait_for_stores, workspace_budget_carve,
-    workspace_compare, workspace_discard, workspace_edit_for, workspace_edit_status_for,
-    workspace_epoch_advance, workspace_fork_edit, workspace_fork_from, workspace_idem_compact_for,
-    workspace_lease_acquire, workspace_lease_list_for, workspace_lease_release,
-    workspace_lease_renew, workspace_promote, workspace_situation, workspace_situation_for,
-    workspace_undo,
+    record_cut, require_custody, swarm_receipt, try_lock_dir, undo_effect, wait_for_stores,
+    workspace_budget_carve, workspace_compare, workspace_discard, workspace_edit_scoped,
+    workspace_edit_status_for, workspace_epoch_advance, workspace_fork_edit, workspace_fork_from,
+    workspace_idem_compact, workspace_lease_acquire, workspace_lease_list_for,
+    workspace_lease_release, workspace_lease_renew, workspace_promote, workspace_situation,
+    workspace_situation_for, workspace_undo,
 };
 use depotd::oci::{Content as OciContent, Layer as OciLayer, MAX_ARCHIVE_BYTES};
 use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
@@ -105,18 +107,51 @@ const MCP_SOCK: &str = "mcp.sock";
 /// For people who approve what others ask for (`fos-9is0m.1`).
 const OPERATOR_SOCK: &str = "oper.sock";
 /// All that the operator's socket serves.
-const FOR_OPERATORS: [Method; 7] = [
+const FOR_OPERATORS: [Method; 8] = [
     Method::ApprovalList,
     Method::ApprovalStatus,
     Method::ApprovalVote,
     Method::AtlasQuery,
     Method::AtlasRebuild,
+    Method::PlaneDoctor,
     Method::SessionEnd,
     Method::SessionRegister,
 ];
+/// What every process may ask for on the socket for people: a session there, its end, and a
+/// vote, which looks for a person itself, because more can speak against it.
+fn for_every_process(method: Method) -> bool {
+    matches!(
+        method,
+        Method::ApprovalVote | Method::SessionEnd | Method::SessionRegister
+    )
+}
+/// Whether a person has to ask for this on their socket. Whoever names a session ends that of
+/// somebody else, and its name is free afterwards.
+fn needs_a_person(method: Method, args: &JsonValue) -> bool {
+    let named = args.get("name").is_some_and(|n| *n != JsonValue::Null);
+    !for_every_process(method) || (method == Method::SessionEnd && named)
+}
+/// Whether the answer tells no more than an agent may know: nothing of the end of the log,
+/// and not where it is damaged.
+fn tells_little(caller: &Caller, method: Method) -> bool {
+    !caller.operator || for_every_process(method)
+}
+/// What everybody may know of a line that was cut from a log. Where it began and what
+/// it held tells of the requests of others.
+const CUT_FOR_ALL: [&str; 3] = ["event", "log", "copied"];
+
+/// A position in the log that a request names (`HostedState::named_position`).
+struct NamedPosition {
+    of: Method,
+    key: &'static str,
+    at: u64,
+    effect_args: Option<JsonValue>,
+}
 
 /// Maximum entries returned by `approval.list` before setting `truncated`.
 const MAX_APPROVAL_LIST_ENTRIES: usize = 50;
+/// The plane looks for each secret in every request, so none may be a part of ordinary names.
+const LEAST_SECRET_BYTES: usize = 8;
 
 /// Shared summary fields computed once for both `approval.status` and `approval.list`.
 struct ApprovalSummary<'a> {
@@ -249,6 +284,12 @@ struct RetiredService {
     token: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedAnchor {
+    scoped_session: Option<String>,
+    anchor: EvidenceAnchor,
+}
+
 /// The budget for calls to providers and the named anchors, as the log gives
 /// them. Only its records change them (`fos-zckc7.15`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -257,6 +298,7 @@ struct Recorded {
     // One more for each change of the budget.
     capture_seq: u64,
     anchors: BTreeMap<String, EvidenceAnchor>,
+    scoped_anchors: BTreeMap<(String, String), RecordedAnchor>,
     applied_seq: u64,
 }
 
@@ -267,6 +309,7 @@ impl Recorded {
             budget: budget.map_err(|e| PlaneError::InvalidInput(e.to_string()))?,
             capture_seq: 1,
             anchors: BTreeMap::new(),
+            scoped_anchors: BTreeMap::new(),
             applied_seq: 0,
         };
         for rec in records {
@@ -311,6 +354,7 @@ impl Recorded {
                 self.budget.reconcile_exposure(&id, used).map(|_| true)
             }
             Some("anchor.capture") => {
+                let anchor_id = text("anchor_id")?;
                 let anchor = EvidenceAnchor {
                     cut_seq: number("cut_seq")?,
                     cut_hash: text("cut_hash")?,
@@ -318,7 +362,20 @@ impl Recorded {
                     result_hash: text("result_hash")?,
                     anchor_digest: text("anchor_digest")?,
                 };
-                self.anchors.insert(text("anchor_id")?, anchor);
+                if let Some(scoped_owner) = field("scoped_principal").and_then(JsonValue::as_str) {
+                    let scoped_session = field("scoped_session")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned);
+                    self.scoped_anchors.insert(
+                        (scoped_owner.to_owned(), anchor_id),
+                        RecordedAnchor {
+                            scoped_session,
+                            anchor,
+                        },
+                    );
+                } else {
+                    self.anchors.insert(anchor_id, anchor);
+                }
                 Ok(false)
             }
             _ => Ok(false),
@@ -339,7 +396,6 @@ pub struct HostedState {
     pub(crate) atlas: HostedAtlas,
     workspace: Option<WorkspaceProjection>,
     next_session_seq: u64,
-    pub(crate) next_mail_seq: u64,
     /// Recipient-scoped mailbox projection and durable body-file store (`fos-lvb12.1`).
     pub(crate) mail: crate::mail::MailStore,
     pub(crate) faults: FaultHooks,
@@ -495,7 +551,6 @@ impl HostedState {
             atlas,
             workspace,
             next_session_seq: 1,
-            next_mail_seq: 1,
             mail,
             faults: FaultHooks::default(),
             services: BTreeMap::new(),
@@ -660,9 +715,6 @@ impl HostedState {
             .next_session_seq
             .max(after(atlas.sessions.len()))
             .max(max_sess_num.saturating_add(1));
-        if let Some(next_mail) = atlas.next_mail_number() {
-            self.next_mail_seq = self.next_mail_seq.max(next_mail);
-        }
         if !self.crashes.is_attached() {
             self.crashes.attach_jail(&self.jail);
             self.last_sealed_blob = self.crashes.last_sealed_blob().cloned();
@@ -828,14 +880,40 @@ impl HostedState {
                 ("by_method", JsonValue::Object(counts.collect())),
             ])
         });
+        let cut_lines: Vec<JsonValue> = self.cuts.iter().map(CutLine::to_json).collect();
         JsonValue::obj(vec![
             ("lost_refusals", JsonValue::Array(lost.collect())),
             ("not_writable", JsonValue::Array(refusals.collect())),
-            (
-                "cut_lines",
-                JsonValue::Array(self.cuts.iter().map(CutLine::to_json).collect()),
-            ),
+            ("cut_lines", JsonValue::Array(cut_lines)),
         ])
+    }
+
+    /// The same for this caller. An agent gets only which log it is. How much was
+    /// refused or cut, and why, tells of the requests of others.
+    fn logs_for(&self, caller: &Caller) -> JsonValue {
+        let mut logs = self.logs_json();
+        if caller.operator {
+            return logs;
+        }
+        let JsonValue::Object(kinds) = &mut logs else {
+            return logs;
+        };
+        for (kind, rows) in kinds {
+            let JsonValue::Array(rows) = rows else {
+                continue;
+            };
+            for row in rows {
+                let JsonValue::Object(row) = row else {
+                    continue;
+                };
+                row.retain(|key, _| key == "store" || CUT_FOR_ALL.contains(&key.as_str()));
+                if kind == "not_writable" {
+                    let reason = "it takes no change now";
+                    row.insert("reason".into(), JsonValue::str_val(reason));
+                }
+            }
+        }
+        logs
     }
 
     pub fn jail(&self) -> &ProfileJail {
@@ -1023,8 +1101,6 @@ impl HostedState {
         // `CrashRecord.witness_seq` (`crash.list`, `crash.view`, `crash.open-harvest`)
         // and `workspace.edit` with `dry_run: true` capture `witness.head_seq()`
         // ("the log up to here"), not the sequence number of a single Witness record.
-        // Note (`#59599`): `effect.details.fork_seq` in `approval.challenge` and
-        // `approval.status` is intentionally left raw here and tracked on its own bead.
         let witness_seq_is_head = matches!(
             target_method,
             Some(Method::CrashList | Method::CrashView | Method::CrashOpenHarvest)
@@ -1076,14 +1152,67 @@ impl HostedState {
             }
         }
         if let Some(JsonValue::Object(receipt)) = map.get_mut("receipt") {
-            Self::scope_reply_fields(receipt, target_method, true, seq_map);
+            Self::scope_receipt(receipt, target_method, seq_map);
         }
+    }
+
+    /// The receipt of an earlier change. The digest in it is of the whole view of then, and
+    /// nobody can say what this caller saw of it then, so it goes out.
+    fn scope_receipt(
+        receipt: &mut BTreeMap<String, JsonValue>,
+        method: Option<Method>,
+        seq_map: &VisibleSeqMap,
+    ) {
+        if method.is_none_or(Self::should_scope_reply_data) {
+            Self::scope_reply_fields(receipt, method, true, seq_map);
+        }
+        receipt.remove("atlas_cut_digest");
+    }
+
+    /// The name and the payload of a record as this caller may have them, where `seq` is
+    /// its place among the records that they see. No place and no length of the whole log
+    /// is in them, and no digest of the whole view.
+    pub(crate) fn scoped_record(
+        rec: &WitnessRecord,
+        seq: u64,
+        seq_map: &VisibleSeqMap,
+    ) -> (String, JsonValue) {
+        let mut op_id = rec.op_id.clone();
+        let mut payload = rec.payload.clone();
+        let JsonValue::Object(fields) = &mut payload else {
+            return (op_id, payload);
+        };
+        let event = match rec.kind {
+            WitnessKind::SessionEvent => rec.payload.get("event").and_then(JsonValue::as_str),
+            _ => None,
+        };
+        if rec.kind == WitnessKind::OpCommit || event == Some(REQUEST_DONE) {
+            let method = rec.payload.get("method").and_then(JsonValue::as_str);
+            let method = method.and_then(Method::named);
+            if let Some(JsonValue::Object(receipt)) = fields.get_mut("receipt") {
+                Self::scope_receipt(receipt, method, seq_map);
+            }
+        }
+        if event == Some("workspace.idem.compact")
+            && let Some(through) = fields.get_mut("compact_through_seq")
+            && let Some(raw) = through.as_u64()
+        {
+            *through = JsonValue::from(seq_map.visible_at_or_before(raw));
+        }
+        if event == Some("log.cut") {
+            // The name has the offset too.
+            let log = rec.payload.get("log").and_then(JsonValue::as_str);
+            op_id = format!("log.cut:{}:{seq}", log.unwrap_or_default());
+            fields.retain(|key, _| CUT_FOR_ALL.contains(&key.as_str()));
+        }
+        (op_id, payload)
     }
 
     /// Translate raw `witness.log` sequence numbers in `reply.data` into `caller`'s
     /// dense visible positions (`FOS-INV-32`), removing single-record positions hidden
     /// from `caller` (`#59599`, `#59648`) and skipping non-`witness.log` operations
-    /// (vault/identity) and already-scoped views.
+    /// (vault/identity) and already-scoped views. The receipt of a change loses the digest of
+    /// the whole view, as it does in each later answer about it (`scope_receipt`).
     fn scope_reply_data(&self, reply: &mut JsonValue, method: Method, seq_map: &VisibleSeqMap) {
         let JsonValue::Object(top) = reply else {
             return;
@@ -1106,15 +1235,17 @@ impl HostedState {
                 for key in ["intent_seq", "commit_seq"] {
                     Self::remap_or_remove_seq(data, key, seq_map);
                 }
-                if inner_method.is_some_and(Self::should_scope_reply_data)
-                    && let Some(JsonValue::Object(receipt)) = data.get_mut("receipt")
-                {
-                    Self::scope_reply_fields(receipt, inner_method, true, seq_map);
+                if let Some(JsonValue::Object(receipt)) = data.get_mut("receipt") {
+                    Self::scope_receipt(receipt, inner_method, seq_map);
                 }
             }
             return;
         }
         Self::scope_reply_fields(data, Some(method), true, seq_map);
+        // This one asks for the state of now, and has the digest of what the caller sees.
+        if method != Method::WorkspaceEditStatus {
+            data.remove("atlas_cut_digest");
+        }
     }
 
     /// Translate raw `witness.log` sequence numbers in `reply.error.evidence` into
@@ -1145,37 +1276,67 @@ impl HostedState {
         if recorded_only {
             Self::remap_or_remove_seq(evidence, "witness_seq", seq_map);
         }
+        if let Some(head) = evidence.get_mut("witness_head_seq")
+            && let Some(raw) = head.as_u64()
+        {
+            *head = JsonValue::from(seq_map.visible_at_or_before(raw));
+        }
         if let Some(JsonValue::Object(spent)) = evidence.get_mut("spent") {
             Self::remap_or_remove_seq(spent, "witness_seq", seq_map);
         }
     }
 
-    /// The refusal of a compaction through a position that the caller cannot see yet
-    /// (`FOS-INV-32`). It comes before the approval is looked at, so the approval stays
-    /// unused, and it has the words of `workspace_idem_compact_for`.
-    fn compaction_past_head(
+    /// The position in the log that a request names: which effect it is for, in which
+    /// argument it stands, and, for an `approval.challenge`, the arguments of that effect.
+    fn named_position(method: Method, args: &JsonValue) -> Option<NamedPosition> {
+        let asked = method == Method::ApprovalChallenge;
+        let of = if asked {
+            Method::named(args.get("effect_method")?.as_str()?)?
+        } else {
+            method
+        };
+        let key = match of {
+            Method::WorkspaceUndo => "to_seq",
+            Method::WorkspaceIdemCompact => "compact_through_seq",
+            _ => return None,
+        };
+        let effect_args = if asked {
+            Some(parse_json(args.get("effect_args")?.as_str()?).ok()?)
+        } else {
+            None
+        };
+        let value = effect_args.as_ref().unwrap_or(args).get(key)?;
+        let at = value.as_u64().or_else(|| {
+            let digits = value.as_str().filter(|_| asked)?;
+            let canonical = digits == "0"
+                || (digits.bytes().all(|b| b.is_ascii_digit()) && !digits.starts_with('0'));
+            canonical.then(|| digits.parse().ok()).flatten()
+        })?;
+        Some(NamedPosition {
+            of,
+            key,
+            at,
+            effect_args,
+        })
+    }
+
+    /// The refusal of a compaction through a position that the caller does not see yet, or
+    /// that an earlier one has passed (`FOS-INV-32`). It comes before the approval is looked
+    /// at, so the approval stays unused, and before anybody is asked for one.
+    fn compaction_out_of_range(
         &self,
         caller: &Caller,
         method: Method,
         args: &JsonValue,
     ) -> Option<WorkflowError> {
-        if caller.operator || method != Method::WorkspaceIdemCompact {
+        let named = Self::named_position(method, args)?;
+        if named.of != Method::WorkspaceIdemCompact {
             return None;
         }
-        let shown = args.get("compact_through_seq")?.as_u64()?;
         let seq_map = self.atlas.visible_seq_map(caller);
-        let max = seq_map.visible_count;
-        if !seq_map.has_hidden() || shown <= max {
-            return None;
-        }
         // Without a workspace the call itself says what is missing.
-        let compacted = self.workspace_now().ok()?.compacted_through_seq;
-        let min = seq_map.visible_at_or_before(compacted);
-        Some(WorkflowError::new(
-            "INVALID_INPUT",
-            format!("compact_through_seq {shown} outside valid range {min}..={max}"),
-            JsonValue::Null,
-        ))
+        let workspace = self.workspace_now().ok()?;
+        workspace.compaction_refusal(named.at, &seq_map)
     }
 
     /// Translate scoped sequence inputs (`to_seq`, `compact_through_seq`, including inside
@@ -1187,121 +1348,58 @@ impl HostedState {
         method: Method,
         args: &'a JsonValue,
     ) -> Cow<'a, JsonValue> {
-        if caller.operator
-            || !matches!(
-                method,
-                Method::WorkspaceUndo | Method::WorkspaceIdemCompact | Method::ApprovalChallenge
-            )
-        {
+        if caller.operator {
             return Cow::Borrowed(args);
         }
+        let Some(named) = Self::named_position(method, args) else {
+            return Cow::Borrowed(args);
+        };
         let seq_map = self.atlas.visible_seq_map(caller);
         if !seq_map.has_hidden() {
             return Cow::Borrowed(args);
         }
-        let scoped_to_raw = |scoped_pos: u64, is_compact: bool| -> u64 {
-            match seq_map.raw_seq_for_position(scoped_pos) {
-                Some(raw) => {
-                    if is_compact
-                        && let Ok(ws) = self.workspace_now()
-                        && raw < ws.compacted_through_seq
-                        && seq_map.visible_at_or_before(ws.compacted_through_seq) == scoped_pos
-                    {
-                        ws.compacted_through_seq
-                    } else {
-                        raw
-                    }
-                }
-                // `dispatch_locked` refuses it. An approval keeps the number as it was typed:
-                // the count of hidden records grows, so a sum with it would name another
-                // effect by the time the approval is used.
-                None if is_compact => scoped_pos,
-                None => {
-                    let hidden = self
-                        .witness
-                        .head_seq()
-                        .saturating_sub(seq_map.visible_count);
-                    scoped_pos.saturating_add(hidden)
-                }
+        let raw = match seq_map.raw_seq_for_position(named.at) {
+            Some(raw) if named.of == Method::WorkspaceIdemCompact => {
+                // What an earlier compaction passed can have hidden records at its end.
+                let compacted = self
+                    .workspace_now()
+                    .map_or(0, |ws| ws.compacted_through_seq);
+                let same = seq_map.visible_at_or_before(compacted) == named.at;
+                if same { raw.max(compacted) } else { raw }
+            }
+            Some(raw) => raw,
+            // `compaction_out_of_range` refuses it, or the call says that there is no workspace.
+            None if named.of == Method::WorkspaceIdemCompact => named.at,
+            None => {
+                let head = self.witness.head_seq();
+                let hidden = head.saturating_sub(seq_map.visible_count);
+                named.at.saturating_add(hidden)
             }
         };
-        match method {
-            Method::WorkspaceUndo | Method::WorkspaceIdemCompact => {
-                let is_compact = method == Method::WorkspaceIdemCompact;
-                let key = if is_compact {
-                    "compact_through_seq"
-                } else {
-                    "to_seq"
-                };
-                let Some(pos) = args.get(key).and_then(JsonValue::as_u64) else {
-                    return Cow::Borrowed(args);
-                };
-                let raw = scoped_to_raw(pos, is_compact);
-                if raw == pos {
-                    return Cow::Borrowed(args);
-                }
-                let mut owned = args.clone();
-                if let JsonValue::Object(fields) = &mut owned {
-                    fields.insert(key.to_string(), JsonValue::from(raw));
-                }
-                Cow::Owned(owned)
+        if raw == named.at {
+            return Cow::Borrowed(args);
+        }
+        let set = |of: &mut JsonValue, key: &str, value: JsonValue| {
+            if let JsonValue::Object(fields) = of {
+                fields.insert(key.into(), value);
             }
-            Method::ApprovalChallenge => {
-                let target_method = args
-                    .get("effect_method")
-                    .and_then(JsonValue::as_str)
-                    .and_then(Method::named);
-                let Some(target_method) = target_method
-                    .filter(|m| matches!(m, Method::WorkspaceUndo | Method::WorkspaceIdemCompact))
-                else {
-                    return Cow::Borrowed(args);
-                };
-                let is_compact = target_method == Method::WorkspaceIdemCompact;
-                let key = if is_compact {
-                    "compact_through_seq"
-                } else {
-                    "to_seq"
-                };
-                let Some(raw_text) = args.get("effect_args").and_then(JsonValue::as_str) else {
-                    return Cow::Borrowed(args);
-                };
-                let Ok(JsonValue::Object(mut inner)) = parse_json(raw_text) else {
-                    return Cow::Borrowed(args);
-                };
-                let Some(val) = inner.get_mut(key) else {
-                    return Cow::Borrowed(args);
-                };
-                let parsed = val.as_u64().or_else(|| {
-                    let s = val.as_str()?;
-                    let canon = s == "0"
-                        || (!s.is_empty()
-                            && !s.starts_with('0')
-                            && s.bytes().all(|b| b.is_ascii_digit()));
-                    canon.then(|| s.parse::<u64>().ok()).flatten()
-                });
-                let Some(pos) = parsed else {
-                    return Cow::Borrowed(args);
-                };
-                let raw = scoped_to_raw(pos, is_compact);
-                if raw == pos {
-                    return Cow::Borrowed(args);
-                }
-                *val = if matches!(val, JsonValue::Str(_)) {
+        };
+        let mut owned = args.clone();
+        match named.effect_args {
+            Some(mut inner) => {
+                let as_text = matches!(inner.get(named.key), Some(JsonValue::Str(_)));
+                let number = if as_text {
                     JsonValue::str_val(raw.to_string())
                 } else {
                     JsonValue::from(raw)
                 };
-                let mut owned = args.clone();
-                if let JsonValue::Object(fields) = &mut owned {
-                    fields.insert(
-                        "effect_args".to_string(),
-                        JsonValue::str_val(JsonValue::Object(inner).to_canonical_string()),
-                    );
-                }
-                Cow::Owned(owned)
+                set(&mut inner, named.key, number);
+                let text = JsonValue::str_val(inner.to_canonical_string());
+                set(&mut owned, "effect_args", text);
             }
-            _ => Cow::Borrowed(args),
+            None => set(&mut owned, named.key, JsonValue::from(raw)),
         }
+        Cow::Owned(owned)
     }
 
     /// What only the end of a request can say: which method answered, from which
@@ -1324,7 +1422,8 @@ impl HostedState {
                 | Method::MailAck
                 | Method::MailMarkRead
         );
-        if !caller.operator {
+        if tells_little(caller, method) {
+            reply::hide_damage(reply);
             let anchor = if mail_anchor {
                 JsonValue::str_val(self.mail.mailbox_anchor(principal))
             } else {
@@ -1466,6 +1565,7 @@ impl HostedState {
         &mut self,
         op_id: &str,
         principal: &str,
+        operator: bool,
         method: &str,
         reply: &JsonValue,
     ) -> Result<(), PlaneError> {
@@ -1476,10 +1576,19 @@ impl HostedState {
         if self.operation(op_id).is_some_and(|op| op.receipt.is_some()) {
             return Ok(());
         }
+        let mut receipt = receipt.clone();
+        // Other sessions read this record, and the digest of the whole view changes with work
+        // that they may not see.
+        if let JsonValue::Object(fields) = &mut receipt
+            && !operator
+        {
+            fields.remove("atlas_cut_digest");
+        }
         let done = JsonValue::obj(vec![
             ("event", JsonValue::str_val(REQUEST_DONE)),
             ("method", JsonValue::str_val(method)),
-            ("receipt", receipt.clone()),
+            ("operator", JsonValue::Bool(operator)),
+            ("receipt", receipt),
         ]);
         let kind = WitnessKind::SessionEvent;
         self.record_and_apply(op_id, principal, kind, done)?;
@@ -1573,6 +1682,79 @@ impl HostedState {
         done.map_err(|e| {
             let (code, message, details) = Self::map_record_err(&e);
             WorkflowError::new(code, message, details)
+        })
+    }
+
+    /// The names and texts of a request go into the log as they are, and nobody can take them out
+    /// again. So no request brings a credential there, whatever its method does with it. One that
+    /// only reads can leave a record too, such as a refusal. An empty key would name nothing, and a
+    /// repetition would then happen twice.
+    fn unfit_for_the_log(
+        &self,
+        caller: &Caller,
+        op_id: &str,
+        method: Method,
+        args: &JsonValue,
+    ) -> Option<WorkflowError> {
+        let refused = |code, message: &str, name: &str| {
+            let evidence = vec![
+                ("argument", JsonValue::str_val(name)),
+                ("recorded", JsonValue::Bool(false)),
+            ];
+            Some(WorkflowError::new(code, message, JsonValue::obj(evidence)))
+        };
+        if args.get("idempotency_key").and_then(JsonValue::as_str) == Some("") {
+            let why = "an empty `idempotency_key` names no request. Choose one, or leave it out";
+            return refused("INVALID_ARGUMENT", why, "idempotency_key");
+        }
+        let shows = |text: &str| is_protected(Some(&self.vault), text.as_bytes());
+        let name = if shows(op_id) {
+            "op_id".to_owned()
+        } else if shows(&caller.principal) {
+            "principal".to_owned()
+        } else {
+            self.argument_with_a_credential(method, args)?
+        };
+        let why = "this holds a credential, and the log keeps what it gets. Nothing was recorded";
+        refused("EXFIL_REFUSED", why, &name)
+    }
+
+    /// The first argument with a credential that would get into the log. File contents and letters
+    /// do not get there, nor does what somebody searches for or a secret that a method takes as one.
+    fn argument_with_a_credential(&self, method: Method, args: &JsonValue) -> Option<String> {
+        let holds_one = |value: &JsonValue| {
+            let mut texts = value.texts().into_iter();
+            texts.any(|text| is_protected(Some(&self.vault), text.as_bytes()))
+        };
+        let contract = method.contract();
+        let JsonValue::Object(given) = args else {
+            return None;
+        };
+        // What waits for an approval is a request with arguments of its own.
+        let text = |key| args.get(key).and_then(JsonValue::as_str);
+        let asked = text("effect_method").and_then(Method::named).zip(
+            text("effect_args")
+                .filter(|_| method == Method::ApprovalChallenge)
+                .and_then(|text| parse_json(text).ok()),
+        );
+        given.iter().find_map(|(name, value)| {
+            let secret = |of: &Param| of.name == name && of.is_secret();
+            let kept_out = match name.as_str() {
+                "content" | "body" => true,
+                "query" => method == Method::MailSearch,
+                _ => contract.params.iter().any(secret),
+            };
+            if kept_out {
+                return None;
+            }
+            if let ("effect_args", Some((effect, args))) = (name.as_str(), &asked) {
+                if !matches!(args, JsonValue::Object(_)) {
+                    return holds_one(args).then(|| name.clone());
+                }
+                let inside = self.argument_with_a_credential(*effect, args)?;
+                return Some(format!("effect_args.{inside}"));
+            }
+            holds_one(value).then(|| name.clone())
         })
     }
 
@@ -1934,14 +2116,18 @@ impl HostedState {
             }
             Err(e) => {
                 let refusal = WorkflowError::from_plane(e);
-                DispatchOutcome::Reply(Self::err_envelope(
+                let mut reply = Self::err_envelope(
                     request_id,
                     posture,
                     surface,
                     refusal.code,
                     &refusal.message,
                     refusal.details,
-                ))
+                );
+                if tells_little(caller, method) {
+                    reply::hide_damage(&mut reply);
+                }
+                DispatchOutcome::Reply(reply)
             }
         }
     }
@@ -1971,7 +2157,10 @@ impl HostedState {
             ));
         }
 
-        if let Some(why) = self.compaction_past_head(caller, method, args) {
+        if let Some(why) = self.unfit_for_the_log(caller, op_id, method, args) {
+            return Self::refusal(request_id, posture, surface, &why);
+        }
+        if let Some(why) = self.compaction_out_of_range(caller, method, args) {
             return Self::refusal(request_id, posture, surface, &why);
         }
         let orig_args = args;
@@ -2006,7 +2195,9 @@ impl HostedState {
             op_id: op_id.to_owned(),
             principal: principal.to_owned(),
             method: name.to_owned(),
-            digest: request_digest(method.contract(), args),
+            // The log keeps it, and whoever sees the record knows every argument except the
+            // raw position. A digest with that would be a way to find it by trying.
+            digest: request_digest(method.contract(), orig_args),
         });
         if let Some(request) = &request
             && let Some(existing) = self.operation(op_id)
@@ -2139,7 +2330,6 @@ impl HostedState {
             op_id,
             method,
             args,
-            orig_args,
             approved.as_ref(),
         );
         // A request that changed nothing has no record, and can be made again. No
@@ -2147,7 +2337,7 @@ impl HostedState {
         if request.is_some()
             && (self.log_ends() != ends || method == Method::AtlasRebuild)
             && let DispatchOutcome::Reply(reply) = &mut outcome
-            && let Err(e) = self.keep_receipt(op_id, principal, name, reply)
+            && let Err(e) = self.keep_receipt(op_id, principal, caller.operator, name, reply)
         {
             let again = match self.operation(op_id) {
                 Some(_) => "refused as unresolved",
@@ -2187,7 +2377,6 @@ impl HostedState {
         op_id: &str,
         method: Method,
         args: &JsonValue,
-        orig_args: &JsonValue,
         approved: Option<&Effect>,
     ) -> DispatchOutcome {
         if self.faults.panic_next_op.as_deref() == Some(op_id) {
@@ -2225,6 +2414,12 @@ impl HostedState {
                         why,
                         JsonValue::Null,
                     ));
+                }
+                // The depot is for everybody, and a locked vault does not know its secrets.
+                let clean = self.refuse_protected([content]);
+                if let Err(e) = clean.and_then(|()| require_custody(Some(&self.vault), &self.jail))
+                {
+                    return Self::refusal(request_id, posture, surface, &e);
                 }
                 if let Err(e) = self.prepare_depot_change() {
                     return DispatchOutcome::Reply(Self::record_error(
@@ -2398,8 +2593,19 @@ impl HostedState {
                         refusal.details,
                     ));
                 }
-                for ended in self.atlas.leases.expirations(&path, now) {
-                    let end_op = format!("op-lease-end-{}", self.witness.head_seq() + 1);
+                let expirations = self.atlas.leases.expirations(&path, now);
+                let mut end_ops = Vec::with_capacity(expirations.len());
+                for _ in &expirations {
+                    match next_server_op_id("op-lease-end-") {
+                        Ok(op) => end_ops.push(op),
+                        Err(e) => {
+                            return DispatchOutcome::Reply(Self::record_error(
+                                request_id, posture, surface, &e,
+                            ));
+                        }
+                    }
+                }
+                for (ended, end_op) in expirations.into_iter().zip(end_ops) {
                     let kind = WitnessKind::SessionEvent;
                     if let Err(e) = self.record_and_apply(&end_op, "hosted-plane", kind, ended) {
                         return DispatchOutcome::Reply(Self::record_error(
@@ -2903,18 +3109,7 @@ impl HostedState {
                         JsonValue::Null,
                     ));
                 }
-                let Some(next_mail) = self.atlas.next_mail_number() else {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "INVALID_INPUT",
-                        "no message number is left above those in the log",
-                        JsonValue::Null,
-                    ));
-                };
-                let next_mail = self.next_mail_seq.max(next_mail);
-                let message_id = format!("msg_{next_mail}");
+                let message_id = live_mail_message_id(principal, op_id);
                 // Stage and sync the private body file before `OpIntent` so a full disk
                 // or body write failure leaves nothing unresolved in Witness and can be
                 // retried cleanly once space returns.
@@ -2955,7 +3150,6 @@ impl HostedState {
                     return DispatchOutcome::DropConnection;
                 }
 
-                self.next_mail_seq = next_mail.saturating_add(1);
                 if let Err(e) = self.record_and_apply(
                     op_id,
                     principal,
@@ -3103,10 +3297,11 @@ impl HostedState {
                             return None;
                         }
                         let seq = seq_map.position(r.seq)?;
-                        let digest = if scoped {
-                            blake3_hex(r.payload.to_canonical_string().as_bytes())
+                        let (op_id, digest) = if scoped {
+                            let (op_id, payload) = Self::scoped_record(r, seq, &seq_map);
+                            (op_id, blake3_hex(payload.to_canonical_string().as_bytes()))
                         } else {
-                            r.record_hash.clone()
+                            (r.op_id.clone(), r.record_hash.clone())
                         };
                         let protected_payload = JsonValue::obj(vec![
                             ("state", JsonValue::str_val("Withheld")),
@@ -3114,7 +3309,7 @@ impl HostedState {
                         ]);
                         let mut fields = vec![
                             ("seq", JsonValue::from(seq)),
-                            ("op_id", JsonValue::str_val(&r.op_id)),
+                            ("op_id", JsonValue::str_val(op_id)),
                             ("kind", JsonValue::str_val(r.kind.as_str())),
                             ("protected_payload", protected_payload),
                         ];
@@ -3307,7 +3502,7 @@ impl HostedState {
                 self.handle_service_check_auth(request_id, posture, surface, args)
             }
             Method::ApprovalChallenge => {
-                self.handle_approval_challenge(request_id, posture, surface, op_id, principal, args)
+                self.handle_approval_challenge(request_id, posture, surface, op_id, caller, args)
             }
             Method::ApprovalVote => {
                 self.handle_approval_vote(request_id, posture, surface, op_id, caller, args)
@@ -3338,7 +3533,7 @@ impl HostedState {
             Method::SecretExportRaw => {
                 self.handle_secret_export_raw(request_id, posture, surface, principal, args)
             }
-            Method::PlaneDoctor => self.handle_plane_doctor(request_id, posture, surface),
+            Method::PlaneDoctor => self.handle_plane_doctor(request_id, posture, surface, caller),
             Method::PlaneConfinement => self.handle_plane_confinement(request_id, posture, surface),
             Method::ConfigGet => self.handle_config_get(request_id, posture, surface, args),
             Method::ConfigCommit => {
@@ -3407,13 +3602,17 @@ impl HostedState {
             Method::IdentityBindAgent => {
                 self.handle_identity_bind_agent(request_id, posture, surface, args)
             }
-            Method::AnchorAsOf => self.handle_anchor_as_of(request_id, posture, surface, args),
-            Method::AnchorCapture => {
-                self.handle_anchor_capture(request_id, posture, surface, op_id, principal, args)
+            Method::AnchorAsOf => {
+                self.handle_anchor_as_of(request_id, posture, surface, caller, args)
             }
-            Method::AnchorVerify => self.handle_anchor_verify(request_id, posture, surface, args),
+            Method::AnchorCapture => {
+                self.handle_anchor_capture(request_id, posture, surface, op_id, caller, args)
+            }
+            Method::AnchorVerify => {
+                self.handle_anchor_verify(request_id, posture, surface, caller, args)
+            }
             Method::AnchorExportVerify => {
-                self.handle_anchor_export_verify(request_id, posture, surface, args)
+                self.handle_anchor_export_verify(request_id, posture, surface, caller, args)
             }
             Method::ExposureStatus => self.handle_exposure_status(request_id, posture, surface),
             Method::ExposureGrant => {
@@ -3429,7 +3628,7 @@ impl HostedState {
                 self.handle_exposure_reconcile(request_id, posture, surface, op_id, principal, args)
             }
             Method::CapsuleAssemble => {
-                self.handle_capsule_assemble(request_id, posture, surface, principal, args)
+                self.handle_capsule_assemble(request_id, posture, surface, caller, args)
             }
             Method::WorkspaceSituation
             | Method::WorkspaceAtlas
@@ -3552,16 +3751,6 @@ impl HostedState {
                         let text = |key| args.get(key).and_then(JsonValue::as_str);
                         let number = |key| args.get(key).and_then(JsonValue::as_u64);
                         let key = text("idempotency_key");
-                        if key == Some("") {
-                            return DispatchOutcome::Reply(Self::err_envelope(
-                                request_id,
-                                posture,
-                                surface,
-                                "INVALID_ARGUMENT",
-                                "an empty `idempotency_key` names no edit",
-                                JsonValue::Null,
-                            ));
-                        }
                         let session = text("key_session");
                         let epoch = number("key_epoch").unwrap_or(0);
                         if method == Method::WorkspaceEditStatus {
@@ -3577,11 +3766,12 @@ impl HostedState {
                             };
                             let path = text("path").unwrap_or_default();
                             let content = text("content").unwrap_or_default();
-                            workspace_edit_for(
+                            workspace_edit_scoped(
                                 profile,
                                 &ws_root,
-                                caller,
-                                (path, content.as_bytes()),
+                                principal,
+                                path,
+                                content.as_bytes(),
                                 number("cost").unwrap_or_default(),
                                 key,
                                 scope,
@@ -3614,17 +3804,7 @@ impl HostedState {
                                 JsonValue::Null,
                             ));
                         };
-                        let shown_through_seq = orig_args
-                            .get("compact_through_seq")
-                            .and_then(JsonValue::as_u64)
-                            .unwrap_or(through_seq);
-                        workspace_idem_compact_for(
-                            profile,
-                            &ws_root,
-                            caller,
-                            through_seq,
-                            shown_through_seq,
-                        )
+                        workspace_idem_compact(profile, &ws_root, principal, through_seq)
                     }
                     Method::WorkspaceUndo => {
                         let filter_agent = args.get("agent").and_then(JsonValue::as_str);
@@ -5586,10 +5766,7 @@ impl HostedState {
                 let region_id = self.next_service_region_id;
                 self.next_service_region_id = self.next_service_region_id.saturating_add(1);
                 let generation = expected_gen;
-                let token = format!(
-                    "svc:{name}:r{region_id}:g{generation}:{}",
-                    Self::random_service_token_hex(name, region_id, generation)
-                );
+                let token = Self::new_service_token(name, region_id, generation);
                 let (child, pid, svc_sock, token_digest) =
                     match self.spawn_service_worker(name, region_id, generation, &token) {
                         Ok(v) => v,
@@ -5964,10 +6141,7 @@ impl HostedState {
             });
         let generation = prev_gen.saturating_add(1);
         let restarts = prev_restarts.saturating_add(1);
-        let new_token = format!(
-            "svc:{name}:r{new_region}:g{generation}:{}",
-            Self::random_service_token_hex(name, new_region, generation)
-        );
+        let new_token = Self::new_service_token(name, new_region, generation);
 
         // When served via `turn::attend`, release the state and profile locks while
         // spawning and pinging the replacement worker so other clients are not blocked.
@@ -6244,8 +6418,13 @@ impl HostedState {
                 if request.is_some()
                     && self.log_ends() != ends
                     && let DispatchOutcome::Reply(reply) = &mut outcome
-                    && let Err(e) =
-                        self.keep_receipt(&op_id, &caller.principal, "service.restart", reply)
+                    && let Err(e) = self.keep_receipt(
+                        &op_id,
+                        &caller.principal,
+                        caller.operator,
+                        "service.restart",
+                        reply,
+                    )
                 {
                     let again = match self.operation(&op_id) {
                         Some(_) => "refused as unresolved",
@@ -6568,11 +6747,20 @@ impl HostedState {
                     let why = format!("fork branch `{name}` does not exist");
                     return Err(refused("BRANCH_NOT_FOUND", why));
                 };
-                // Intentionally left raw here (`#59599`): `effect.details.fork_seq` in
-                // `approval.challenge` and `approval.status` is tracked on its own bead.
+                let fork_id = blake3_hex(
+                    format!(
+                        "FOS-FORK-INSTANCE-V1\0{}\0{}\0{}\0{}",
+                        branch.branch, branch.agent, branch.base_tree_digest, branch.fork_op_id
+                    )
+                    .as_bytes(),
+                );
                 let details = vec![
                     ("agent", JsonValue::str_val(&branch.agent)),
-                    ("fork_seq", JsonValue::from(branch.fork_seq)),
+                    (
+                        "base_tree_digest",
+                        JsonValue::str_val(&branch.base_tree_digest),
+                    ),
+                    ("fork_id", JsonValue::str_val(fork_id)),
                     ("edits", JsonValue::from(branch.edit_count)),
                     ("state", JsonValue::str_val(branch.status.as_str())),
                 ];
@@ -6680,6 +6868,13 @@ impl HostedState {
                 }
                 (contract.subject(args), details)
             }
+            Method::WorkspaceIdemCompact => {
+                let through = Self::parse_opt_u64(args, "compact_through_seq");
+                let through = through.map_err(|why| invalid(&why))?;
+                let through = through.ok_or_else(|| invalid("missing `compact_through_seq`"))?;
+                let workspace = self.workspace_now()?;
+                return Ok(compaction_effect(&workspace, principal, through));
+            }
             // The arguments decide the outcome, together with who sends them.
             _ => (
                 contract.subject(args),
@@ -6773,7 +6968,7 @@ impl HostedState {
         let named = args.get("approval_op_id").and_then(JsonValue::as_str);
         if let Some(id) = named {
             return self
-                .spend_approval(op_id, principal, args, method, id)
+                .spend_approval(op_id, caller, args, method, id)
                 .map(Some);
         }
         if caller.is_local() || !self.needs_approval(method, principal, args) {
@@ -6815,15 +7010,33 @@ impl HostedState {
     fn spend_approval(
         &mut self,
         op_id: &str,
-        principal: &str,
+        caller: &Caller,
         args: &JsonValue,
         method: Method,
         aid: &str,
     ) -> Result<SpentApproval, WorkflowError> {
-        let approved = self.check_approval_ready(aid).map_err(|(code, why)| {
+        let principal = caller.principal.as_str();
+        // Of a request of somebody else an agent learns nothing, not even that there is one.
+        let told = caller.operator || self.asked_for(principal, aid);
+        let approved = match self.check_approval_ready(aid) {
+            Err(("CHANGES_REFUSED", why)) => Err(("CHANGES_REFUSED", why)),
+            _ if !told => Err((
+                "APPROVAL_REQUIRED",
+                format!(
+                    "`{principal}` asked for no approval `{aid}`. Ask for one with approval.challenge"
+                ),
+            )),
+            ready => ready,
+        };
+        let approved = approved.map_err(|(code, why)| {
+            let spent = if told {
+                self.spend_json(aid)
+            } else {
+                JsonValue::Null
+            };
             let details = JsonValue::obj(vec![
                 ("approval_op_id", JsonValue::str_val(aid)),
-                ("spent", self.spend_json(aid)),
+                ("spent", spent),
             ]);
             WorkflowError::new(code, why, details)
         })?;
@@ -6913,6 +7126,12 @@ impl HostedState {
         reply::add_to_message(reply, &more);
     }
 
+    /// Whether this principal is the one who asked for the approval.
+    fn asked_for(&self, principal: &str, approval_op_id: &str) -> bool {
+        let challenge = self.approvals.challenge(approval_op_id);
+        challenge.is_some_and(|ch| ch.proposer_id == principal)
+    }
+
     /// Who used an approval up, and what the log says about the effect.
     fn spend_json(&self, approval_op_id: &str) -> JsonValue {
         let Some(spend) = self.approvals.spend(approval_op_id) else {
@@ -6922,9 +7141,13 @@ impl HostedState {
         // cut something else does, or nothing.
         let mut later = self.witness.records().iter();
         let next = later.find(|r| r.seq > spend.seq).filter(|r| {
-            // A promotion records its effect under a name of its own.
-            let promotion = format!("op-promote-{}-{}", spend.target, r.seq);
-            let promotion = spend.method == "workspace.promote" && r.op_id == promotion;
+            // A promotion records its effect under a name of its own (legacy decimal seq or
+            // hex-tagged `#59697`).
+            let promo_prefix = format!("op-promote-{}-", spend.target);
+            let promotion = spend.method == "workspace.promote"
+                && r.op_id.strip_prefix(&promo_prefix).is_some_and(|suffix| {
+                    suffix == r.seq.to_string() || is_server_hex_suffix(suffix)
+                });
             r.principal == spend.principal && (r.op_id == spend.op_id || promotion)
         });
         let effect = next.and_then(|r| self.atlas.operations.get(&r.op_id));
@@ -7091,7 +7314,7 @@ impl HostedState {
         }
     }
 
-    fn random_service_token_hex(name: &str, region_id: u64, generation: u32) -> String {
+    fn new_service_token(name: &str, region_id: u64, generation: u32) -> String {
         let mut entropy = [0u8; 32];
         let mut got_urandom = false;
         if let Ok(mut f) = fs::File::open("/dev/urandom")
@@ -7113,7 +7336,8 @@ impl HostedState {
         seed.extend_from_slice(&region_id.to_le_bytes());
         seed.extend_from_slice(&generation.to_le_bytes());
         seed.extend_from_slice(name.as_bytes());
-        blake3_hex(&seed)[..32].to_string()
+        let digest = blake3_hex(&seed);
+        session::service_token(digest.trim_start_matches("blake3:"))
     }
 
     fn vault_role(principal: &str, operator: bool) -> VaultRole {
@@ -7133,7 +7357,7 @@ impl HostedState {
         posture: MediationPosture,
         surface: &str,
         op_id: &str,
-        principal: &str,
+        caller: &Caller,
         args: &JsonValue,
     ) -> DispatchOutcome {
         let Some(operation_id) = args
@@ -7203,6 +7427,20 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
+        let proposer_id = caller.principal.as_str();
+        // A new request under the same name takes the place of the old one, with its votes. So
+        // only who asked can do that. An agent is not told what became of the other request.
+        let asked_before = self.approvals.challenge(operation_id);
+        if !caller.operator && asked_before.is_some_and(|ch| ch.proposer_id != proposer_id) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "OP_ID_CONFLICT",
+                "somebody else asked for an approval of this name. Choose another `operation_id`",
+                JsonValue::obj(vec![("operation_id", JsonValue::str_val(operation_id))]),
+            ));
+        }
         if self.approvals.spend(operation_id).is_some() {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
@@ -7216,7 +7454,6 @@ impl HostedState {
                 ]),
             ));
         }
-        let proposer_id = principal;
         let ttl_ms = match Self::parse_opt_u64(args, "ttl_ms") {
             Ok(Some(v)) if (1..=MAX_APPROVAL_TTL_MS).contains(&v) => v,
             Ok(Some(_)) => {
@@ -7259,8 +7496,9 @@ impl HostedState {
             Err(e) => return Self::refusal(request_id, posture, surface, &e),
         };
         let effect_json = effect.to_json();
+        let inside = effect_json.texts();
         let mut texts = vec![operation_id, compensation_summary, presence_nonce];
-        texts.extend(effect_json.texts());
+        texts.extend(inside.iter().map(|text| &**text));
         if let Err(e) = self.refuse_protected(texts) {
             return Self::refusal(request_id, posture, surface, &e);
         }
@@ -7371,8 +7609,7 @@ impl HostedState {
             let refusal = WorkflowError::new(code, why, JsonValue::Null);
             Self::refusal(request_id, posture, surface, &refusal)
         };
-        let named = args.get("name").and_then(JsonValue::as_str);
-        let ended = match named {
+        let ended = match args.get("name").and_then(JsonValue::as_str) {
             None => caller.session.clone(),
             Some(name) => {
                 let now = now_ms();
@@ -7385,14 +7622,8 @@ impl HostedState {
             return refusal("SESSION_NOT_FOUND", "nobody of this name has a session");
         };
         let own = caller.session.as_deref();
-        if !own.is_some_and(|own| self.sessions.started(own, &ended)) {
-            if !caller.operator {
-                return refusal("PERMISSION_DENIED", "this session did not start that one");
-            }
-            // The name is free afterwards, so one agent could take the place of another.
-            if let Some(why) = self.sessions.nobody_asked(caller, now_ms(), &self.look()) {
-                return refusal("PERMISSION_DENIED", &why);
-            }
+        if !caller.operator && !own.is_some_and(|own| self.sessions.started(own, &ended)) {
+            return refusal("PERMISSION_DENIED", "this session did not start that one");
         }
         let payload = JsonValue::obj(vec![
             ("event", JsonValue::str_val("session.end")),
@@ -7711,36 +7942,47 @@ impl HostedState {
                 JsonValue::from(summary.as_ref().map_or(0, |s| s.admitted_count) as u64),
             ),
             ("consumed", JsonValue::Bool(consumed)),
-            ("spent", self.spend_json(operation_id)),
             (
                 "ready_for_execution",
                 JsonValue::Bool(summary.as_ref().is_some_and(|s| s.ready_for_execution)),
             ),
-            (
-                "proposer_id",
-                summary
-                    .as_ref()
-                    .map_or(JsonValue::Null, |s| JsonValue::str_val(s.proposer_id)),
-            ),
-            ("effect", effect.map_or(JsonValue::Null, Effect::to_json)),
-            (
-                "effect_identity",
-                summary
-                    .as_ref()
-                    .map_or(JsonValue::Null, |s| JsonValue::str_val(s.effect_identity)),
-            ),
-            ("compensation_summary", term(|ch| &ch.compensation_summary)),
-            ("canonical_digest", term(|ch| &ch.canonical_digest)),
         ];
+        // Whoever lost the reply to a vote can still ask how far a request of somebody else
+        // is. What it would do is not for every agent.
+        let told = caller.operator
+            || challenge.is_none()
+            || self.asked_for(&caller.principal, operation_id);
+        if told {
+            status.extend([
+                ("spent", self.spend_json(operation_id)),
+                (
+                    "proposer_id",
+                    summary
+                        .as_ref()
+                        .map_or(JsonValue::Null, |s| JsonValue::str_val(s.proposer_id)),
+                ),
+                ("effect", effect.map_or(JsonValue::Null, Effect::to_json)),
+                (
+                    "effect_identity",
+                    summary
+                        .as_ref()
+                        .map_or(JsonValue::Null, |s| JsonValue::str_val(s.effect_identity)),
+                ),
+                ("compensation_summary", term(|ch| &ch.compensation_summary)),
+                ("canonical_digest", term(|ch| &ch.canonical_digest)),
+            ]);
+        }
         if caller.operator {
             status.push(("presence_nonce", term(|ch| &ch.presence_nonce)));
         }
-        DispatchOutcome::Reply(Self::ok_envelope(
-            request_id,
-            posture,
-            surface,
-            reply::mark_texts(JsonValue::obj(status), proposer),
-        ))
+        let status = reply::mark_texts(JsonValue::obj(status), proposer);
+        let mut reply = Self::ok_envelope(request_id, posture, surface, status);
+        if !told {
+            let what = "somebody else asked for this approval, so only how far it is is shown. \
+                        `fos approval status ID --full` shows the request to a person at a terminal";
+            reply::warn(&mut reply, "REQUEST_OF_ANOTHER", what);
+        }
+        DispatchOutcome::Reply(reply)
     }
 
     fn handle_secret_unlock(
@@ -7827,6 +8069,18 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
+        if value.len() < LEAST_SECRET_BYTES {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                &format!(
+                    "a secret needs at least {LEAST_SECRET_BYTES} bytes. The plane looks for it in every request, and a shorter one would be found in ordinary names"
+                ),
+                JsonValue::Null,
+            ));
+        }
         let role = Self::vault_role(principal, true);
         match self
             .vault
@@ -8230,6 +8484,18 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
+        if value.len() < LEAST_SECRET_BYTES {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                &format!(
+                    "a secret needs at least {LEAST_SECRET_BYTES} bytes. The plane looks for it in every request, and a shorter one would be found in ordinary names"
+                ),
+                JsonValue::Null,
+            ));
+        }
         let role = Self::vault_role(principal, true);
         match self
             .vault
@@ -8343,6 +8609,7 @@ impl HostedState {
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        caller: &Caller,
     ) -> DispatchOutcome {
         let mut report = match diagnose_profile_readonly(self.jail.root(), false) {
             Ok(r) => r,
@@ -8465,11 +8732,27 @@ impl HostedState {
         };
         report.findings.push(liveness_finding);
         report.overall_status = compute_overall_status(&report.findings);
+        // The names and numbers in these texts count the work of everybody, so an agent gets
+        // what came of each check. The services it can list itself.
+        let told = |finding: &CheckFinding| {
+            caller.operator || finding.check_id == "service_process_liveness"
+        };
+        for finding in &mut report.findings {
+            if !told(finding) {
+                let more = "`fos doctor --full` says more, to a person at a terminal";
+                finding.detail = match finding.status {
+                    CheckStatus::Passed => "in order".into(),
+                    CheckStatus::Failed => format!("not in order. {more}"),
+                    CheckStatus::DidNotRun => format!("could not be checked. {more}"),
+                };
+            }
+        }
         let findings: Vec<JsonValue> = report
             .findings
             .into_iter()
             .map(|f| {
-                JsonValue::obj(vec![
+                let told = told(&f);
+                let mut fields = vec![
                     ("check_id", JsonValue::str_val(&f.check_id)),
                     ("invariant", JsonValue::str_val(&f.invariant)),
                     ("status", JsonValue::str_val(f.status.as_str())),
@@ -8481,47 +8764,49 @@ impl HostedState {
                             .as_deref()
                             .map_or(JsonValue::Null, JsonValue::str_val),
                     ),
-                    (
-                        "missing_prerequisites",
-                        JsonValue::Array(
-                            f.missing_prerequisites
-                                .into_iter()
-                                .map(|s| JsonValue::str_val(&s))
-                                .collect(),
-                        ),
-                    ),
-                ])
+                ];
+                if told {
+                    let missing = f.missing_prerequisites.iter();
+                    let missing = missing.map(JsonValue::str_val).collect();
+                    fields.push(("missing_prerequisites", JsonValue::Array(missing)));
+                }
+                JsonValue::obj(fields)
             })
             .collect();
+        let mut data_fields = vec![
+            (
+                "overall_status",
+                JsonValue::str_val(report.overall_status.as_str()),
+            ),
+            ("observed_writes", JsonValue::from(report.observed_writes)),
+        ];
+        if caller.operator {
+            data_fields.push(("observed_reads", JsonValue::from(report.observed_reads)));
+            data_fields.push((
+                "pre_tree_digest",
+                JsonValue::str_val(&report.pre_tree_digest),
+            ));
+            data_fields.push((
+                "post_tree_digest",
+                JsonValue::str_val(&report.post_tree_digest),
+            ));
+        }
+        data_fields.extend([
+            ("tree_unchanged", JsonValue::Bool(report.tree_unchanged)),
+            ("services_total", JsonValue::from(services_total as u64)),
+            ("services_ready", JsonValue::from(services_ready as u64)),
+            (
+                "revoked_service_tokens",
+                JsonValue::from(self.revoked_service_tokens.len() as u64),
+            ),
+            ("logs", self.logs_for(caller)),
+            ("findings", JsonValue::Array(findings)),
+        ]);
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,
             posture,
             surface,
-            JsonValue::obj(vec![
-                (
-                    "overall_status",
-                    JsonValue::str_val(report.overall_status.as_str()),
-                ),
-                ("observed_reads", JsonValue::from(report.observed_reads)),
-                ("observed_writes", JsonValue::from(report.observed_writes)),
-                (
-                    "pre_tree_digest",
-                    JsonValue::str_val(&report.pre_tree_digest),
-                ),
-                (
-                    "post_tree_digest",
-                    JsonValue::str_val(&report.post_tree_digest),
-                ),
-                ("tree_unchanged", JsonValue::Bool(report.tree_unchanged)),
-                ("services_total", JsonValue::from(services_total as u64)),
-                ("services_ready", JsonValue::from(services_ready as u64)),
-                (
-                    "revoked_service_tokens",
-                    JsonValue::from(self.revoked_service_tokens.len() as u64),
-                ),
-                ("logs", self.logs_json()),
-                ("findings", JsonValue::Array(findings)),
-            ]),
+            JsonValue::obj(data_fields),
         ))
     }
 
@@ -11103,11 +11388,113 @@ impl HostedState {
         }
     }
 
+    /// Scoped `as-of` evaluation for non-operator callers (`#59697`, `FOS-INV-32`):
+    /// verifies the real Witness prefix chain up to the caller's visible cut while
+    /// reporting only the caller's dense visible position, visible head count, and
+    /// digests over visible state alone.
+    fn scoped_query_as_of(
+        &self,
+        caller: &Caller,
+        scoped_cut: u64,
+        table: &str,
+    ) -> Result<(AsOfOutcome, u64), PlaneError> {
+        if table.is_empty() || table.contains('\0') {
+            return Err(PlaneError::InvalidInput(
+                "table name must be non-empty and NUL-free".into(),
+            ));
+        }
+        let seq_map = self.atlas.visible_seq_map(caller);
+        let scoped_head = seq_map.visible_count;
+        if table.starts_with("live_") {
+            return Ok((
+                AsOfOutcome::Unknown {
+                    reason: UnknownReason::UncapturedLiveTable {
+                        table: table.to_string(),
+                    },
+                },
+                scoped_head,
+            ));
+        }
+        if scoped_cut > scoped_head {
+            return Ok((
+                AsOfOutcome::Unknown {
+                    reason: UnknownReason::FutureCut {
+                        requested_seq: scoped_cut,
+                        head_seq: scoped_head,
+                    },
+                },
+                scoped_head,
+            ));
+        }
+        let raw_cut = seq_map.raw_seq_for_position(scoped_cut).ok_or_else(|| {
+            PlaneError::InvalidInput(format!("cut_seq {scoped_cut} outside visible range"))
+        })?;
+        if raw_cut < self.retention_floor_seq {
+            let scoped_floor = if self.retention_floor_seq == 0 {
+                0
+            } else {
+                seq_map
+                    .visible_at_or_before(self.retention_floor_seq.saturating_sub(1))
+                    .saturating_add(1)
+            };
+            return Ok((
+                AsOfOutcome::Unknown {
+                    reason: UnknownReason::HistoryTruncated {
+                        requested_seq: scoped_cut,
+                        retention_floor_seq: scoped_floor,
+                    },
+                },
+                scoped_head,
+            ));
+        }
+        drop(
+            verify_prefix_chain(self.witness.records(), raw_cut).map_err(|e| match e {
+                PlaneError::ChainTampered(_) => {
+                    PlaneError::ChainTampered("witness chain verification failed".into())
+                }
+                _ => PlaneError::InvalidInput("as-of prefix verification failed".into()),
+            })?,
+        );
+        let prefix_len = usize::try_from(raw_cut)
+            .map_err(|_| PlaneError::InvalidInput("cut_seq overflow".into()))?;
+        let prefix_atlas = HostedAtlas::rebuild_from_records(&self.witness.records()[..prefix_len])
+            .map_err(|e| match e {
+                PlaneError::ChainTampered(_) => {
+                    PlaneError::ChainTampered("witness chain verification failed".into())
+                }
+                _ => PlaneError::InvalidInput("as-of atlas rebuild failed".into()),
+            })?;
+        let view_json = prefix_atlas.query_for(caller);
+        let cut_digest = view_json
+            .get("cut_digest")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let cut_hash =
+            blake3_hex(format!("FOS-CUT-SCOPED-V1\0{scoped_cut}\0{cut_digest}").as_bytes());
+        let result_hash = blake3_hex(
+            format!(
+                "FOS-ASOF-SCOPED-V1\0{table}\0{}",
+                view_json.to_canonical_string()
+            )
+            .as_bytes(),
+        );
+        Ok((
+            AsOfOutcome::Verified {
+                cut_seq: scoped_cut,
+                cut_hash,
+                result_hash,
+                view_json,
+            },
+            scoped_head,
+        ))
+    }
+
     fn handle_anchor_as_of(
         &self,
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        caller: &Caller,
         args: &JsonValue,
     ) -> DispatchOutcome {
         let Some(cut_seq) = args.get("cut_seq").and_then(JsonValue::as_u64) else {
@@ -11125,26 +11512,35 @@ impl HostedState {
             .and_then(JsonValue::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("atlas");
-        match query_as_of(&self.witness, self.retention_floor_seq, cut_seq, table) {
-            Ok(AsOfOutcome::Verified {
-                cut_seq,
-                cut_hash,
-                result_hash,
-                ..
-            }) => DispatchOutcome::Reply(Self::ok_envelope(
+        let outcome = if caller.operator {
+            query_as_of(&self.witness, self.retention_floor_seq, cut_seq, table)
+                .map(|res| (res, self.witness.head_seq()))
+        } else {
+            self.scoped_query_as_of(caller, cut_seq, table)
+        };
+        match outcome {
+            Ok((
+                AsOfOutcome::Verified {
+                    cut_seq,
+                    cut_hash,
+                    result_hash,
+                    ..
+                },
+                reported_head,
+            )) => DispatchOutcome::Reply(Self::ok_envelope(
                 request_id,
                 posture,
                 surface,
                 JsonValue::obj(vec![
                     ("outcome", JsonValue::str_val("Verified")),
                     ("cut_seq", JsonValue::from(cut_seq)),
-                    ("head_seq", JsonValue::from(self.witness.head_seq())),
+                    ("head_seq", JsonValue::from(reported_head)),
                     ("table", JsonValue::str_val(table)),
                     ("cut_hash", JsonValue::str_val(&cut_hash)),
                     ("result_hash", JsonValue::str_val(&result_hash)),
                 ]),
             )),
-            Ok(AsOfOutcome::Unknown { reason }) => {
+            Ok((AsOfOutcome::Unknown { reason }, reported_head)) => {
                 let (rkind, detail) = match reason {
                     UnknownReason::HistoryTruncated {
                         requested_seq,
@@ -11173,9 +11569,10 @@ impl HostedState {
                     surface,
                     JsonValue::obj(vec![
                         ("outcome", JsonValue::str_val("Unknown")),
+                        ("table", JsonValue::str_val(table)),
                         ("reason_kind", JsonValue::str_val(rkind)),
                         ("detail", JsonValue::str_val(&detail)),
-                        ("head_seq", JsonValue::from(self.witness.head_seq())),
+                        ("head_seq", JsonValue::from(reported_head)),
                     ]),
                 ))
             }
@@ -11197,9 +11594,10 @@ impl HostedState {
         posture: MediationPosture,
         surface: &str,
         op_id: &str,
-        principal: &str,
+        caller: &Caller,
         args: &JsonValue,
     ) -> DispatchOutcome {
+        let principal = caller.principal.as_str();
         let Some(anchor_id) = args
             .get("anchor_id")
             .and_then(JsonValue::as_str)
@@ -11214,8 +11612,13 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let cut_seq = match Self::parse_opt_u64(args, "cut_seq") {
-            Ok(opt) => opt.unwrap_or_else(|| self.witness.head_seq()),
+        let table = args
+            .get("table")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("atlas");
+        let parsed_cut = match Self::parse_opt_u64(args, "cut_seq") {
+            Ok(opt) => opt,
             Err(msg) => {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
@@ -11227,12 +11630,38 @@ impl HostedState {
                 ));
             }
         };
-        let table = args
-            .get("table")
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("atlas");
-        match capture_anchor(&self.witness, self.retention_floor_seq, cut_seq, table) {
+        let anchor_res = if caller.operator {
+            let cut_seq = parsed_cut.unwrap_or_else(|| self.witness.head_seq());
+            capture_anchor(&self.witness, self.retention_floor_seq, cut_seq, table)
+        } else {
+            let seq_map = self.atlas.visible_seq_map(caller);
+            let cut_seq = parsed_cut.unwrap_or(seq_map.visible_count);
+            self.scoped_query_as_of(caller, cut_seq, table)
+                .and_then(|(outcome, _)| match outcome {
+                    AsOfOutcome::Verified {
+                        cut_seq,
+                        cut_hash,
+                        result_hash,
+                        ..
+                    } => {
+                        let anchor_digest = blake3_hex(
+                            format!("FOS-ANCHOR-V1\0{cut_seq}\0{cut_hash}\0{table}\0{result_hash}")
+                                .as_bytes(),
+                        );
+                        Ok(EvidenceAnchor {
+                            cut_seq,
+                            cut_hash,
+                            table: table.to_string(),
+                            result_hash,
+                            anchor_digest,
+                        })
+                    }
+                    AsOfOutcome::Unknown { reason } => Err(PlaneError::InvalidInput(format!(
+                        "cannot anchor Unknown cut: {reason:?}"
+                    ))),
+                })
+        };
+        match anchor_res {
             Ok(anchor) => {
                 let fields = vec![
                     ("anchor_id", JsonValue::str_val(anchor_id)),
@@ -11243,7 +11672,14 @@ impl HostedState {
                     ("anchor_digest", JsonValue::str_val(&anchor.anchor_digest)),
                 ];
                 let reply = JsonValue::obj(fields.clone());
-                match self.record_change(op_id, principal, "anchor.capture", fields) {
+                let mut record_fields = fields;
+                if !caller.operator {
+                    record_fields.push(("scoped_principal", JsonValue::str_val(principal)));
+                    if let Some(session) = &caller.session {
+                        record_fields.push(("scoped_session", JsonValue::str_val(session)));
+                    }
+                }
+                match self.record_change(op_id, principal, "anchor.capture", record_fields) {
                     Ok(_) => DispatchOutcome::Reply(Self::ok_envelope(
                         request_id, posture, surface, reply,
                     )),
@@ -11266,6 +11702,7 @@ impl HostedState {
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        caller: &Caller,
         args: &JsonValue,
     ) -> DispatchOutcome {
         let Some(anchor_id) = args
@@ -11282,17 +11719,91 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let Some(anchor) = self.recorded.anchors.get(anchor_id).cloned() else {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "ANCHOR_NOT_FOUND",
-                &format!("unknown anchor `{anchor_id}`"),
-                JsonValue::Null,
-            ));
+        let verify_res = if caller.operator {
+            let Some(anchor) = self.recorded.anchors.get(anchor_id).cloned() else {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "ANCHOR_NOT_FOUND",
+                    &format!("unknown anchor `{anchor_id}`"),
+                    JsonValue::Null,
+                ));
+            };
+            verify_anchor(&self.witness, self.retention_floor_seq, &anchor)
+        } else {
+            let key = (caller.principal.clone(), anchor_id.to_owned());
+            let Some(rec) = self.recorded.scoped_anchors.get(&key).cloned() else {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "ANCHOR_NOT_FOUND",
+                    &format!("unknown anchor `{anchor_id}`"),
+                    JsonValue::Null,
+                ));
+            };
+            if rec.scoped_session != caller.session {
+                // Each session sees other records, so nothing here can be compared.
+                let detail = "an earlier session captured this anchor, and this one sees other records. Capture a new one with anchor.capture";
+                return DispatchOutcome::Reply(Self::ok_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    JsonValue::obj(vec![
+                        ("anchor_id", JsonValue::str_val(anchor_id)),
+                        ("verified", JsonValue::Bool(false)),
+                        ("outcome", JsonValue::str_val("Unknown")),
+                        ("detail", JsonValue::str_val(detail)),
+                    ]),
+                ));
+            }
+            let anchor = rec.anchor;
+            let expected_digest = blake3_hex(
+                format!(
+                    "FOS-ANCHOR-V1\0{}\0{}\0{}\0{}",
+                    anchor.cut_seq, anchor.cut_hash, anchor.table, anchor.result_hash
+                )
+                .as_bytes(),
+            );
+            if anchor.table.is_empty()
+                || anchor.cut_hash.is_empty()
+                || anchor.result_hash.is_empty()
+                || anchor.table.starts_with("live_")
+                || anchor.table.contains('\0')
+                || anchor.cut_hash.contains('\0')
+                || anchor.result_hash.contains('\0')
+                || expected_digest != anchor.anchor_digest
+            {
+                Err(PlaneError::ChainTampered("anchor_digest corrupted".into()))
+            } else {
+                self.scoped_query_as_of(caller, anchor.cut_seq, &anchor.table)
+                    .and_then(|(outcome, _)| match &outcome {
+                        AsOfOutcome::Verified {
+                            cut_seq,
+                            cut_hash,
+                            result_hash,
+                            ..
+                        } => {
+                            if *cut_hash != anchor.cut_hash {
+                                return Err(PlaneError::ChainTampered(format!(
+                                    "DivergentChainAtSequence: seq {cut_seq} expected {} observed {cut_hash}",
+                                    anchor.cut_hash
+                                )));
+                            }
+                            if *result_hash != anchor.result_hash {
+                                return Err(PlaneError::ChainTampered(format!(
+                                    "AnchorResultHashMismatch: seq {cut_seq} expected {} observed {result_hash}",
+                                    anchor.result_hash
+                                )));
+                            }
+                            Ok(outcome)
+                        }
+                        AsOfOutcome::Unknown { .. } => Ok(outcome),
+                    })
+            }
         };
-        match verify_anchor(&self.witness, self.retention_floor_seq, &anchor) {
+        match verify_res {
             Ok(AsOfOutcome::Verified {
                 cut_seq,
                 cut_hash,
@@ -11345,10 +11856,11 @@ impl HostedState {
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        caller: &Caller,
         args: &JsonValue,
     ) -> DispatchOutcome {
-        let prefix_seq = match Self::parse_opt_u64(args, "prefix_seq") {
-            Ok(opt) => opt.unwrap_or_else(|| self.witness.head_seq()),
+        let parsed_prefix = match Self::parse_opt_u64(args, "prefix_seq") {
+            Ok(opt) => opt,
             Err(msg) => {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
@@ -11373,32 +11885,126 @@ impl HostedState {
                 ));
             }
         };
-        let exp1 = match export_checkpoint_closure(&self.witness, prefix_seq, granted_units) {
-            Ok(e) => e,
-            Err(e) => {
+        let (prefix_seq, scoped_records_opt) = if caller.operator {
+            (
+                parsed_prefix.unwrap_or_else(|| self.witness.head_seq()),
+                None,
+            )
+        } else {
+            let seq_map = self.atlas.visible_seq_map(caller);
+            let scoped_prefix = parsed_prefix.unwrap_or(seq_map.visible_count);
+            let Some(raw_prefix) = seq_map.raw_seq_for_position(scoped_prefix) else {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
                     posture,
                     surface,
                     "EXPORT_ERROR",
-                    &e.to_string(),
+                    &format!(
+                        "prefix_seq {scoped_prefix} exceeds visible witness head {}",
+                        seq_map.visible_count
+                    ),
                     JsonValue::Null,
                 ));
+            };
+            match verify_prefix_chain(self.witness.records(), raw_prefix) {
+                Ok(_) => {}
+                Err(PlaneError::ChainTampered(_)) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "CHAIN_TAMPERED",
+                        "witness chain verification failed",
+                        JsonValue::Null,
+                    ));
+                }
+                Err(_) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "EXPORT_ERROR",
+                        "export prefix verification failed",
+                        JsonValue::Null,
+                    ));
+                }
             }
-        };
-        let exp2 = match export_checkpoint_closure(&self.witness, prefix_seq, granted_units) {
-            Ok(e) => e,
-            Err(e) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "EXPORT_ERROR",
-                    &e.to_string(),
-                    JsonValue::Null,
-                ));
+            let raw_len = match usize::try_from(raw_prefix) {
+                Ok(n) => n,
+                Err(_) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "EXPORT_ERROR",
+                        "prefix_seq overflow",
+                        JsonValue::Null,
+                    ));
+                }
+            };
+            // Build the caller's scoped chain strictly in memory (`#59912`): zero disk
+            // writes or per-record syncs during this `R0` read.
+            let mut scoped_records =
+                Vec::with_capacity(usize::try_from(scoped_prefix).unwrap_or(0));
+            let mut prev_hash = GENESIS_HASH.to_string();
+            for rec in &self.witness.records()[..raw_len] {
+                if !self.atlas.can_read_record(caller, rec) {
+                    continue;
+                }
+                let seq = (scoped_records.len() as u64) + 1;
+                let (op_id, payload) = Self::scoped_record(rec, seq, &seq_map);
+                let record_hash = WitnessRecord::compute_hash(
+                    seq,
+                    &prev_hash,
+                    &op_id,
+                    &rec.principal,
+                    rec.kind,
+                    &payload,
+                );
+                scoped_records.push(WitnessRecord {
+                    seq,
+                    prev_hash: std::mem::replace(&mut prev_hash, record_hash.clone()),
+                    op_id,
+                    principal: rec.principal.clone(),
+                    kind: rec.kind,
+                    payload,
+                    record_hash,
+                });
             }
+            (scoped_prefix, Some(scoped_records))
         };
+        let export_records = scoped_records_opt
+            .as_deref()
+            .unwrap_or_else(|| self.witness.records());
+        let exp1 =
+            match export_checkpoint_closure_records(export_records, prefix_seq, granted_units) {
+                Ok(e) => e,
+                Err(e) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "EXPORT_ERROR",
+                        &e.to_string(),
+                        JsonValue::Null,
+                    ));
+                }
+            };
+        let exp2 =
+            match export_checkpoint_closure_records(export_records, prefix_seq, granted_units) {
+                Ok(e) => e,
+                Err(e) => {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "EXPORT_ERROR",
+                        &e.to_string(),
+                        JsonValue::Null,
+                    ));
+                }
+            };
+        drop(scoped_records_opt);
         let deterministic_bytes = exp1.canonical_bytes == exp2.canonical_bytes;
         let verified = match verify_export_closure(&exp1.canonical_bytes) {
             Ok(v) => v,
@@ -11545,6 +12151,22 @@ impl HostedState {
     #[cfg(test)]
     pub(crate) fn witness_len_for_test(&self) -> usize {
         self.witness.records().len()
+    }
+
+    /// The owner of this process asks. Nobody at a socket is that.
+    pub(crate) fn ask_as_owner(
+        &mut self,
+        name: &str,
+        op_id: &str,
+        method: &str,
+        args: JsonValue,
+    ) -> Option<JsonValue> {
+        let owner = Caller::local(name);
+        let args = as_sent(method, args);
+        match self.dispatch_method("fos", op_id, &owner, true, op_id, method, &args) {
+            DispatchOutcome::Reply(reply) => Some(Way::Back.reply(reply, Method::named(method))),
+            _ => None,
+        }
     }
 
     #[cfg(test)]
@@ -12049,12 +12671,166 @@ impl HostedState {
         )
     }
 
+    /// Caller-scoped situation capsule for non-operator channels (`#59697`, `FOS-INV-32`):
+    /// every cut number (`witness_seq`, field `observed_cut`) and digest (`witness_hash`,
+    /// `fields["witness_head"]`, `fields["atlas_cut_digest"]`) is derived solely from
+    /// `caller`'s visible view so hidden records never change the receipt.
+    fn assemble_scoped_capsule(
+        &self,
+        caller: &Caller,
+        clearance: Clearance,
+        expected_capture_seq: Option<u64>,
+    ) -> Result<SituationCapsuleReceipt, PlaneError> {
+        let (scoped_atlas_json, seq_map) = self.atlas.scoped_query_for(caller);
+        let scoped_cut = seq_map.visible_count;
+        let scoped_atlas_digest = scoped_atlas_json
+            .get("cut_digest")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        let scoped_witness_hash = blake3_hex(
+            format!("FOS-CUT-SCOPED-V1\0{scoped_cut}\0{scoped_atlas_digest}").as_bytes(),
+        );
+        let expected_seq = expected_capture_seq.unwrap_or(self.recorded.capture_seq);
+        let live = LiveBudgetCapture {
+            capture_seq: self.recorded.capture_seq,
+            budget_spent: self.recorded.budget.spent(),
+            budget_available: self.recorded.budget.available(),
+        };
+
+        let principal = caller.principal.as_str();
+        let caller_sessions: Vec<&SessionProjection> = self
+            .atlas
+            .sessions
+            .values()
+            .filter(|s| {
+                s.principal == principal
+                    && !self
+                        .sessions
+                        .get(&s.session_id)
+                        .is_some_and(|live| live.ended)
+            })
+            .collect();
+        let caller_sessions_json = JsonValue::Array(
+            caller_sessions
+                .iter()
+                .map(|s| JsonValue::str_val(&s.session_id))
+                .collect(),
+        )
+        .to_canonical_string();
+        let caller_zone = caller_sessions.last().map(|s| s.zone_id.clone());
+        let sessions_cut =
+            seq_map.visible_at_or_before(self.atlas.applied_seq.min(self.sessions.applied_seq()));
+        let config_cut = seq_map.visible_at_or_before(self.config.applied_seq());
+        let recorded_cut = seq_map.visible_at_or_before(self.recorded.applied_seq);
+
+        let (workspace_present, workspace_value, workspace_lost) = if self.workspace_root.is_none()
+        {
+            (false, String::new(), false)
+        } else {
+            match &self.workspace {
+                Some(ws) if ws.initialized => (true, "bound".to_string(), false),
+                Some(_) => (false, String::new(), false),
+                None => (false, String::new(), true),
+            }
+        };
+
+        let (vault_present, vault_value, vault_lost) = if clearance >= Clearance::Secret {
+            match self.vault.custody_summary() {
+                VaultCustodySummary::Unlocked { total, active } => (
+                    true,
+                    format!("unlocked:total={total}:active={active}"),
+                    false,
+                ),
+                VaultCustodySummary::Locked => (true, "locked".into(), false),
+                VaultCustodySummary::SealDenied => (false, String::new(), true),
+            }
+        } else {
+            (false, String::new(), false)
+        };
+
+        let specs = vec![
+            CapsuleFieldSpec {
+                key: "witness_head".into(),
+                required_clearance: Clearance::Public,
+                present: true,
+                value: scoped_witness_hash.clone(),
+                observed_cut: scoped_cut,
+                capture_lost: false,
+            },
+            CapsuleFieldSpec {
+                key: "atlas_cut_digest".into(),
+                required_clearance: Clearance::Public,
+                present: true,
+                value: scoped_atlas_digest,
+                observed_cut: scoped_cut,
+                capture_lost: false,
+            },
+            CapsuleFieldSpec {
+                key: "config_authority_head".into(),
+                required_clearance: Clearance::Public,
+                present: true,
+                value: self.config.authority_head().to_string(),
+                observed_cut: config_cut,
+                capture_lost: false,
+            },
+            CapsuleFieldSpec {
+                key: "budget_available".into(),
+                required_clearance: Clearance::Public,
+                present: true,
+                value: self.recorded.budget.available().to_string(),
+                observed_cut: recorded_cut,
+                capture_lost: false,
+            },
+            CapsuleFieldSpec {
+                key: "caller_sessions".into(),
+                required_clearance: Clearance::Public,
+                present: true,
+                value: caller_sessions_json,
+                observed_cut: sessions_cut,
+                capture_lost: false,
+            },
+            CapsuleFieldSpec {
+                key: "caller_zone".into(),
+                required_clearance: Clearance::Public,
+                present: caller_zone.is_some(),
+                value: caller_zone.unwrap_or_default(),
+                observed_cut: sessions_cut,
+                capture_lost: false,
+            },
+            CapsuleFieldSpec {
+                key: "workspace_status".into(),
+                required_clearance: Clearance::Public,
+                present: workspace_present,
+                value: workspace_value,
+                observed_cut: scoped_cut,
+                capture_lost: workspace_lost,
+            },
+            CapsuleFieldSpec {
+                key: "vault_custody".into(),
+                required_clearance: Clearance::Secret,
+                present: vault_present,
+                value: vault_value,
+                observed_cut: scoped_cut,
+                capture_lost: vault_lost,
+            },
+        ];
+        assemble_situation_capsule_fields(
+            scoped_cut,
+            scoped_witness_hash,
+            clearance,
+            &live,
+            expected_seq,
+            &specs,
+        )
+    }
+
     fn handle_capsule_assemble(
         &self,
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
-        principal: &str,
+        caller: &Caller,
         args: &JsonValue,
     ) -> DispatchOutcome {
         let clearance = match args.get("clearance") {
@@ -12101,12 +12877,17 @@ impl HostedState {
                 ));
             }
         };
-        match self.assemble_capsule_at_cut(
-            self.witness.head_seq(),
-            principal,
-            clearance,
-            expected_seq,
-        ) {
+        let assembled = if caller.operator {
+            self.assemble_capsule_at_cut(
+                self.witness.head_seq(),
+                &caller.principal,
+                clearance,
+                expected_seq,
+            )
+        } else {
+            self.assemble_scoped_capsule(caller, clearance, expected_seq)
+        };
+        match assembled {
             Ok(receipt) => {
                 let verified = verify_capsule_receipt(&receipt);
                 let fields_map: BTreeMap<String, JsonValue> = receipt
@@ -12302,11 +13083,12 @@ impl HostedState {
             asked != Some(Method::ApprovalVote)
         };
         let caller = if !served {
-            Err(WorkflowError::new(
-                "WRONG_CHANNEL",
-                "approvals are given on the operator's socket, and nothing else is done there",
-                JsonValue::Null,
-            ))
+            let why = if operator {
+                "the operator's socket serves only `approval.list`, `approval.status`, `approval.vote`, `atlas.query`, `atlas.rebuild`, `plane.doctor`, `session.end`, and `session.register`"
+            } else {
+                "`approval.vote` is accepted only on the operator's socket"
+            };
+            Err(WorkflowError::new("WRONG_CHANNEL", why, JsonValue::Null))
         } else if asked == Some(Method::SessionRegister) {
             session::newcomer(req, &principal, operator, peer)
         } else {
@@ -12335,6 +13117,14 @@ impl HostedState {
             && let Some(work) = self.needs(&caller, asked, &op_id, &args)
         {
             return DispatchOutcome::Later(work);
+        }
+        // Their socket shows the work of everybody, and any process can open it.
+        if operator
+            && asked.is_some_and(|method| needs_a_person(method, &args))
+            && let Some(why) = self.sessions.nobody_asked(&caller, now_ms(), &self.look())
+        {
+            let refusal = WorkflowError::new("PERMISSION_DENIED", why, JsonValue::Null);
+            return Self::refusal(&req_id, posture, surface, &refusal);
         }
         let planted = (surface == "fos").then(|| self.faults.mismatch_next_fos_req_id.take());
         let reply_id = planted.flatten().unwrap_or(req_id);
@@ -14200,7 +14990,7 @@ mod settle_tests {
 mod lease_tests {
     use super::*;
     use crate::witness::DiskStep::{Rename, Sync, SyncDir, View, Write};
-    use crate::witness::settle_tests::{CLOCK, WHOLE_READS, profile, work_counts};
+    use crate::witness::settle_tests::{CLOCK, WHOLE_READS, work_counts};
     use crate::witness::settle_tests::{add, all_failed, fail, fail_after};
     use crate::workflow::workspace_init;
     use std::os::unix::fs::MetadataExt;
@@ -14226,7 +15016,15 @@ mod lease_tests {
 
     impl Plane {
         pub(super) fn new(name: &str) -> Self {
-            let (root, jail) = profile(name);
+            Self::at(&crate::witness::short_test_dir(name))
+        }
+
+        /// The name of the folder stands in records and replies. So planes that a test
+        /// compares have one folder, one after the other.
+        pub(super) fn at(root: &Path) -> Self {
+            fs::create_dir(root).unwrap();
+            let jail = ProfileJail::open(root).unwrap();
+            let root = root.to_path_buf();
             let ws = root.with_extension("ws");
             fs::create_dir(&ws).unwrap();
             let ws = fs::canonicalize(ws).unwrap();
@@ -15752,20 +16550,15 @@ mod approval_tests {
             }
             // What a vote needs is only for people (`fos-9is0m.1`).
             assert_eq!(told.get("presence_nonce"), asked.get("presence_nonce"));
-            let agent = Caller {
-                operator: false,
-                ..Caller::local("bob")
-            };
-            let (op_id, args) = (format!("agent-{n}"), JsonValue::obj(args));
-            let state = &mut plane.state;
-            let DispatchOutcome::Reply(told) =
-                state.dispatch_method("fos", "r", &agent, true, &op_id, "approval.status", &args)
-            else {
-                panic!("no reply");
-            };
-            let told = data(&told);
+            let args = JsonValue::obj(args);
+            let told = data(&plane.agent(asker(method), "approval.status", &args));
             assert_eq!(told.get("effect"), asked.get("effect"), "{id}");
             assert!(told.get("presence_nonce").is_none(), "{told:?}");
+            let told = data(&plane.agent("bob", "approval.status", &args));
+            assert!(told.get("ready_for_execution").is_some(), "{told:?}");
+            for key in ["effect", "proposer_id", "presence_nonce"] {
+                assert!(told.get(key).is_none(), "{key}: {told:?}");
+            }
             identities.push(text(&asked, "effect_identity"));
         }
         plane.restart();
@@ -16017,6 +16810,34 @@ mod approval_tests {
         let key = words(&[("secret_id", "key"), ("value", "a-value-that-is-long")]);
         data(&plane.call(OWNER, "secret.add", key));
         plane
+    }
+
+    /// Mail #60584 (F3): after a restart nobody knows the secrets of the vault until somebody
+    /// opens it. Until then the depot, which is for everybody, takes nothing.
+    #[test]
+    fn fos_60584_a_locked_vault_lets_nothing_into_the_depot() {
+        let mut plane = with_key("vault-depot");
+        let publish = |plane: &mut Plane, root: &str, content: &str| {
+            let args = words(&[("root_name", root), ("content", content)]);
+            let reply = plane.call("ann", "depot.publish", args);
+            code(&reply).to_owned()
+        };
+        const SECRET: &str = "it is a-value-that-is-long";
+        assert_eq!(publish(&mut plane, "r1", "clean"), "ok");
+        assert_eq!(publish(&mut plane, "r2", SECRET), "EXFIL_REFUSED");
+        plane.restart();
+        let before = plane.state.witness.records().len();
+        for content in [SECRET, "clean"] {
+            assert_eq!(publish(&mut plane, "r3", content), "CUSTODY_UNAVAILABLE");
+        }
+        // What it recognises without the vault, it calls by its name.
+        let key = "-----BEGIN PRIVATE KEY-----\n";
+        assert_eq!(publish(&mut plane, "r3", key), "EXFIL_REFUSED");
+        assert_eq!(plane.state.witness.records().len(), before);
+        open_vault(&mut plane);
+        assert_eq!(publish(&mut plane, "r3", SECRET), "EXFIL_REFUSED");
+        assert_eq!(publish(&mut plane, "r3", "clean"), "ok");
+        plane.remove();
     }
 
     /// The log takes the record of a change of the vault, and the disk does not let
@@ -16711,7 +17532,8 @@ mod recorded_tests {
     use super::lease_tests::{Plane, code, dice};
     use super::*;
     use crate::witness::DiskStep::{Cut, Sync, SyncDir, Write};
-    use crate::witness::settle_tests::{all_failed, fail, fail_after};
+    use crate::witness::settle_tests::{CLOCK, plan_op_ids, random_op_ids};
+    use crate::witness::settle_tests::{all_failed, fail, fail_after, profile};
 
     const NET: &str = "admin:net";
     const SYS: &str = "admin:sys";
@@ -17220,7 +18042,7 @@ mod recorded_tests {
                 ("approval_op_id", text("grant-200")),
             ]),
         );
-        assert_eq!(code(&stolen), "APPROVAL_EFFECT_MISMATCH", "{stolen:?}");
+        assert_eq!(code(&stolen), "APPROVAL_REQUIRED", "{stolen:?}");
 
         // Proposer uses the owner's approval and the grant is recorded.
         let done = plane.agent(
@@ -18795,6 +19617,229 @@ mod recorded_tests {
         plane.remove();
     }
 
+    /// Gives the plane a small worker, so that every `service.*` method takes its real path.
+    /// Whoever asks removes the folder at the end.
+    fn give_worker(plane: &mut Plane) -> PathBuf {
+        let mock_dir = plane.root.with_extension("mockw");
+        fs::create_dir(&mock_dir).unwrap();
+        let mock_worker = mock_dir.join("worker.py");
+        turn::tests::write_program(
+            &mock_worker,
+            r#"#!/usr/bin/env python3
+import json, os, socket, sys
+args = sys.argv[1:]
+name = args[args.index("--name") + 1]
+sock_path = args[args.index("--sock") + 1]
+region = int(args[args.index("--region") + 1])
+gen = int(args[args.index("--gen") + 1])
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(4)
+print(json.dumps({"ready": True, "service": name, "pid": os.getpid(), "region": region, "gen": gen, "sock": sock_path}), flush=True)
+while True:
+    conn, _ = srv.accept()
+    raw = conn.recv(4096).decode()
+    op = json.loads(raw).get("op") if raw.strip() else ""
+    if op == "shutdown":
+        conn.sendall((json.dumps({"ok": True, "stopping": True, "pid": os.getpid()}) + "\n").encode())
+        conn.close()
+        break
+    conn.sendall((json.dumps({"ok": True, "service": name, "pid": os.getpid(), "region": region, "gen": gen, "token_digest": "ok"}) + "\n").encode())
+    conn.close()
+"#,
+        );
+        plane.state.faults.service_worker_bin = Some(mock_worker);
+        plane.state.faults.service_worker_limit = Some(Duration::from_secs(10));
+        mock_dir
+    }
+
+    /// Every other name and text of a request gets there as well: its operation id, its key, a
+    /// path, a subject, and what waits for an approval.
+    #[test]
+    fn fos_60300_no_request_brings_a_credential_into_the_log() {
+        let mut plane = super::approval_tests::with_key("credential");
+        // The value of the secret `key` in the open vault. It would do as a name everywhere.
+        let secret = "a-value-that-is-long";
+        let letter = |key: &str, subject: &str, body: &str| -> Args {
+            vec![
+                ("recipient", text("bob")),
+                ("subject", text(subject)),
+                ("body", text(body)),
+                ("idempotency_key", text(key)),
+            ]
+        };
+        let lease = |path: &str, key: &str| -> Args {
+            vec![("path", text(path)), ("idempotency_key", text(key))]
+        };
+        let ask = |method: &str, args: &str, undo: &str| -> Args {
+            vec![
+                ("operation_id", text("ask-1")),
+                ("effect_method", text(method)),
+                ("effect_args", text(args)),
+                ("compensation_summary", text(undo)),
+                ("presence_nonce", text("n-1")),
+            ]
+        };
+        let crash = format!(r#"{{"name":"{secret}"}}"#);
+        let view = format!(r#"{{"crash_id":"{secret}","clearance":"operator"}}"#);
+        let calls: [(&str, Args, &str); 14] = [
+            (
+                "workspace.lease.acquire",
+                vec![("path", text("a.txt")), ("reason", text(secret))],
+                "reason",
+            ),
+            (
+                "graph.add-node",
+                words(&[("id", "n"), ("scope", "public"), ("label", secret)]),
+                "label",
+            ),
+            (
+                "audit.record",
+                words(&[("handle_id", "h"), ("subtree", secret), ("kind", "read")]),
+                "subtree",
+            ),
+            (
+                "config.commit",
+                vec![head(&plane), change(HOST, text(secret))],
+                "changes",
+            ),
+            ("session.register", words(&[("alias", secret)]), "alias"),
+            // It only reads, and its refusal is in the log of identities.
+            (
+                "identity.may-approve",
+                vec![("key_id", text(secret))],
+                "key_id",
+            ),
+            ("lease.acquire", lease("a", secret), "idempotency_key"),
+            ("lease.acquire", lease(secret, "k1"), "path"),
+            ("mail.send", letter(secret, "s", "b"), "idempotency_key"),
+            ("mail.send", letter("k2", secret, "b"), "subject"),
+            (
+                "approval.challenge",
+                ask("service.fault", &crash, "restart it"),
+                "effect_args.name",
+            ),
+            (
+                "approval.challenge",
+                ask("crash.view", &view, "nothing to undo"),
+                "effect_args.crash_id",
+            ),
+            (
+                "approval.challenge",
+                ask("service.fault", r#"{"name":"a"}"#, secret),
+                "compensation_summary",
+            ),
+            // Not a wrong argument of a method, but still a text for the log.
+            (
+                "approval.challenge",
+                ask(secret, "{}", "x"),
+                "effect_method",
+            ),
+        ];
+        let before = plane.state.witness.records().len();
+        for (method, args, argument) in calls {
+            let reply = plane.call("ann", method, args);
+            assert_eq!(code(&reply), "EXFIL_REFUSED", "{method}: {reply:?}");
+            let evidence = reply.get("error").and_then(|e| e.get("evidence")).unwrap();
+            assert_eq!(evidence.get("argument"), Some(&text(argument)), "{method}");
+            assert!(!reply.to_canonical_string().contains(secret), "{method}");
+        }
+        for (who, op_id, argument) in [("ann", secret, "op_id"), (secret, "o1", "principal")] {
+            let args = JsonValue::obj(lease("a", "k3"));
+            let caller = Caller::local(who);
+            let reply = dispatch_exact(&mut plane, &caller, op_id, "lease.acquire", args);
+            assert_eq!(code(&reply), "EXFIL_REFUSED", "{reply:?}");
+            let evidence = reply.get("error").and_then(|e| e.get("evidence")).unwrap();
+            assert_eq!(evidence.get("argument"), Some(&text(argument)));
+        }
+        for (method, args) in [
+            ("lease.acquire", lease("a", "")),
+            ("mail.send", letter("", "s", "b")),
+        ] {
+            let reply = plane.call("ann", method, args);
+            assert_eq!(code(&reply), "INVALID_ARGUMENT", "{method}: {reply:?}");
+        }
+        // Everybody can read the depot, so it takes none either.
+        for content in [
+            secret,
+            "-----BEGIN PRIVATE KEY-----\n",
+            "-----BEGIN EC PRIVATE KEY-----\n",
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\n",
+        ] {
+            let args = words(&[("root_name", "r"), ("content", content)]);
+            let reply = plane.call("ann", "depot.publish", args);
+            assert_eq!(code(&reply), "EXFIL_REFUSED", "{reply:?}");
+        }
+        assert_eq!(plane.state.witness.records().len(), before);
+        // A letter is no part of the log, and neither is a search for one.
+        data(&plane.call("ann", "mail.send", letter("k4", "s", secret)));
+        data(&plane.call("ann", "mail.search", vec![("query", text(secret))]));
+        data(&plane.call("ann", "lease.acquire", lease("a", "k5")));
+        let log = fs::read(plane.root.join("witness.log")).unwrap();
+        let shown = |what: &str| log.windows(what.len()).any(|part| part == what.as_bytes());
+        assert!(shown("k4") && shown("k5") && !shown(secret));
+        // A secret of one letter would be found in every request, also in the one that replaces it.
+        for value in ["a", "1234567"] {
+            let args = vec![("secret_id", text("s")), ("value", text(value))];
+            let reply = plane.call(NET, "secret.add", args);
+            assert_eq!(code(&reply), "INVALID_ARGUMENT", "{reply:?}");
+        }
+        for (id, value) in [("s", "12345678"), ("n", &*u64::MAX.to_string())] {
+            let args = words(&[("secret_id", id), ("value", value)]);
+            data(&plane.call(NET, "secret.add", args));
+        }
+        let mut args = words(&[("secret_id", "s"), ("value", "1234567")]);
+        args.push(("expected_version", JsonValue::Int(1)));
+        let reply = plane.call(NET, "secret.rotate", args);
+        assert_eq!(code(&reply), "INVALID_ARGUMENT", "{reply:?}");
+        // A number is found as well, and so is the token of a service, which no vault holds.
+        let mock_dir = give_worker(&mut plane);
+        data(&plane.call("op", "service.start", words(&[("name", "example")])));
+        let token = plane.call("op", "service.token", words(&[("name", "example")]));
+        let token = data(&token)
+            .get("token")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+        let before = plane.state.witness.records().len();
+        // Everybody can read the depot, so it takes none of these either.
+        let session = crate::session::new_secret().unwrap();
+        for content in [&*token, &*session, "AWS_SECRET_ACCESS_KEY=x"] {
+            let args = words(&[("root_name", "r"), ("content", content)]);
+            let reply = plane.call("ann", "depot.publish", args);
+            assert_eq!(code(&reply), "EXFIL_REFUSED", "{content}: {reply:?}");
+        }
+        let epoch = |n: u64| vec![("epoch", JsonValue::from(n))];
+        let grant = |args: &str| ask("exposure.grant", args, "nothing to undo");
+        for (method, args, argument) in [
+            ("lease.acquire", lease("b/12345678", "k6"), "path"),
+            ("lease.acquire", lease(&token, "k6"), "path"),
+            ("workspace.epoch.advance", epoch(12_345_678), "epoch"),
+            ("workspace.epoch.advance", epoch(u64::MAX), "epoch"),
+            (
+                "approval.challenge",
+                grant(r#"{"amount":12345678}"#),
+                "effect_args.amount",
+            ),
+            // No arguments at all, and only the text that it stands for shows the secret.
+            (
+                "approval.challenge",
+                grant(r#"["1234567\u0038"]"#),
+                "effect_args",
+            ),
+        ] {
+            let reply = plane.call("ann", method, args);
+            assert_eq!(code(&reply), "EXFIL_REFUSED", "{method}: {reply:?}");
+            let evidence = reply.get("error").and_then(|e| e.get("evidence")).unwrap();
+            assert_eq!(evidence.get("argument"), Some(&text(argument)), "{method}");
+        }
+        assert_eq!(plane.state.witness.records().len(), before);
+        plane.remove();
+        fs::remove_dir_all(&mock_dir).unwrap();
+    }
+
     /// Both ways that were found to make a profile unusable for good.
     #[test]
     fn fos_zckc7_16_a_taken_name_stops_one_request() {
@@ -18812,35 +19857,58 @@ mod recorded_tests {
         assert_eq!(plane.state.witness.records().len(), before);
         plane.restart();
 
-        // Somebody has the name of the next edit, in a log from before.
+        // Somebody has a server-shaped edit name in a log from before (both legacy
+        // decimal `op-edit-<seq>` and hex-tagged `op-edit-h<32hex>`). Server-made edit
+        // names draw 16 OS random bytes and never collide, while Witness still rejects
+        // direct cross-principal reuse of the same op_id (`OP_ID_CONFLICT`).
         data(&plane.call("ann", "workspace.lease.acquire", vec![("path", text("a"))]));
-        let next = format!("op-edit-{}", plane.state.witness.head_seq() + 2);
-        let theirs = JsonValue::obj(vec![
-            ("method", text("exposure.reserve")),
-            ("res_id", text("theirs")),
-            ("max_exposure", JsonValue::Int(1)),
-        ]);
-        let state = &mut plane.state;
-        let taken = state
-            .witness
-            .append(&next, "eve", WitnessKind::OpCommit, theirs);
-        assert_eq!(taken.unwrap().op_id, next);
+        let legacy_next = format!("op-edit-{}", plane.state.witness.head_seq() + 2);
+        let hex_next = next_server_op_id("op-edit-").unwrap();
+        let reserve = |res_id: &str| {
+            JsonValue::obj(vec![
+                ("method", text("exposure.reserve")),
+                ("res_id", text(res_id)),
+                ("max_exposure", JsonValue::Int(1)),
+            ])
+        };
+        for (idx, planted) in [&legacy_next, &hex_next].into_iter().enumerate() {
+            let taken = plane.state.witness.append(
+                planted,
+                "eve",
+                WitnessKind::OpCommit,
+                reserve(&format!("theirs-{idx}")),
+            );
+            assert_eq!(taken.unwrap().op_id, *planted);
+        }
+        assert!(matches!(
+            plane.state.witness.append(
+                &hex_next,
+                "ann",
+                WitnessKind::OpIntent,
+                reserve("theirs-collision")
+            ),
+            Err(PlaneError::OperationTaken(_))
+        ));
+        plane.restart();
         let edit = vec![
             ("path", text("a")),
             ("content", text("mine")),
             ("idempotency_key", text("k")),
         ];
-        let refused = plane.call("ann", "workspace.edit", edit.clone());
-        assert_eq!(code(&refused), "OP_ID_CONFLICT", "{refused:?}");
-        assert!(!plane.ws.join("a").exists());
-        plane.restart();
         data(&plane.call("ann", "workspace.edit", edit));
         assert_eq!(fs::read(plane.ws.join("a")).unwrap(), b"mine");
 
-        // Nobody gets such a name by a request any more.
+        // Nobody gets such a name by a request any more (neither legacy decimal nor hex).
         let before = plane.state.witness.records().len();
-        let next = format!("op-edit-{}", plane.state.witness.head_seq() + 2);
-        for name in [&next, "op-reg-ann-9", "op-lease-acq-9", "trial-start:u"] {
+        let next_legacy = format!("op-edit-{}", plane.state.witness.head_seq() + 2);
+        let next_hex = next_server_op_id("op-edit-").unwrap();
+        for name in [
+            next_legacy.as_str(),
+            next_hex.as_str(),
+            "op-reg-ann-9",
+            "op-lease-acq-9",
+            "trial-start:u",
+        ] {
             let args = vec![("res_id", text("r")), ("max_exposure", JsonValue::Int(1))];
             let reply = send(&mut plane, "eve", name, "exposure.reserve", args);
             assert_eq!(code(&reply), "INVALID_ARGUMENT", "{name}: {reply:?}");
@@ -19996,6 +21064,7 @@ mod recorded_tests {
             value
         };
         let setup_shared = |plane: &mut Plane| -> Caller {
+            crate::witness::settle_tests::plan_op_ids();
             let s1 = introduce(plane, "ann", "d1");
             data(&plane.call_as(
                 &s1,
@@ -21155,6 +22224,7 @@ mod recorded_tests {
     #[test]
     fn stranger_p1_op_reconcile_and_edit_status_leak_raw_seq_and_cut_digest() {
         let run = |with_hidden: bool| -> (JsonValue, JsonValue, JsonValue) {
+            crate::witness::settle_tests::plan_op_ids();
             let mut plane = Plane::new("p1-rec-edit");
             plane.state.faults_mut().lease_clock_ms = Some(1_700_000_000_000);
             let s1 = introduce(&mut plane, "alice", "d-s1");
@@ -21261,7 +22331,8 @@ mod recorded_tests {
     }
 
     /// A repeated edit writes nothing and costs nothing. With the digest of the whole log
-    /// in its reply, an agent could ask again and again whether a hidden record had come.
+    /// in its reply, an agent could ask again and again whether a hidden record had come. So
+    /// it has none, and the status has the one of what the agent sees.
     #[test]
     fn fos_zckc7_2_a_repeated_edit_tells_no_more_than_its_status() {
         let (mut plane, alice, bob, [_, _, third]) = setup_three_edits("again", false);
@@ -21283,9 +22354,18 @@ mod recorded_tests {
         let whole = ask(&mut plane, &operator, "operator-1");
         send_hidden_mail(&mut plane, &alice, 1);
         assert_eq!(ask(&mut plane, &bob, "bob-2"), before);
+        assert_eq!(before.get("atlas_cut_digest"), None);
         let key = JsonValue::obj(words(&[("idempotency_key", "k-e3")]));
         let status = dispatch_exact(&mut plane, &bob, "bob-3", "workspace.edit.status", key);
-        assert_eq!(data(&status), before);
+        let JsonValue::Object(mut status) = data(&status) else {
+            panic!("{status:?}");
+        };
+        let none = JsonValue::obj(vec![]);
+        let seen = dispatch_exact(&mut plane, &bob, "bob-4", "workspace.situation", none);
+        let seen = data(&seen).get("atlas_cut_digest").cloned();
+        assert!(seen.is_some());
+        assert_eq!(status.remove("atlas_cut_digest"), seen);
+        assert_eq!(JsonValue::Object(status), before);
         // A person with the whole log is told that it has changed.
         let digest = |reply: &JsonValue| reply.get("atlas_cut_digest").cloned();
         let now = ask(&mut plane, &operator, "operator-2");
@@ -21295,119 +22375,82 @@ mod recorded_tests {
         plane.remove();
     }
 
-    /// Requirement 3 (#59337): `workspace.idem.compact` range refusal reports the caller's
-    /// scoped range (not raw `witness.head_seq()`), and refuses `scoped_head + 1` even
-    /// when `scoped_head + 1 <= raw_head`.
+    /// Requirement 3 (#59337): the refusal of a position outside the range has the numbers
+    /// of whoever asks. A position that they do not see yet is refused although the log has
+    /// it, and nobody is asked for an approval of what cannot work (#60212).
     #[test]
     fn stranger_scoped_idem_compact_range_refusal_reports_scoped_range() {
-        let probe_range = |tag: &str, with_hidden: bool, wanted_offset: u64| -> (u64, JsonValue) {
+        let refusals = |tag: &str, letters: usize| {
             let mut plane = Plane::new(tag);
-            let s1 = introduce(&mut plane, "alice", "d-s1");
+            let ann = introduce(&mut plane, "ann", "d-ann");
             let bob = introduce(&mut plane, "bob", "d-bob");
-            if with_hidden {
-                send_hidden_mail(&mut plane, &s1, 1);
+            for i in 0..letters {
+                send_hidden_mail(&mut plane, &ann, i);
             }
-            let q = dispatch_exact(
-                &mut plane,
-                &bob,
-                "bob-q-range",
-                "atlas.query",
-                JsonValue::obj(vec![]),
-            );
-            let scoped_head = data(&q)
-                .get("applied_seq")
-                .and_then(JsonValue::as_u64)
-                .unwrap();
-            let wanted = if wanted_offset == 0 {
-                999_999
-            } else {
-                // The approval adds at most 3 records to bob's view (challenge, vote, spend).
-                // This is past his head in any case, and the hidden letter keeps it below the raw head.
-                scoped_head + 3 + wanted_offset
-            };
-            let ch = dispatch_exact(
-                &mut plane,
-                &bob,
-                "bob-ch-range",
-                "approval.challenge",
-                JsonValue::obj(vec![
-                    ("operation_id", JsonValue::str_val("appr-compact-range")),
-                    (
-                        "effect_method",
-                        JsonValue::str_val("workspace.idem.compact"),
-                    ),
-                    (
-                        "effect_args",
-                        JsonValue::str_val(format!("{{\"compact_through_seq\":\"{wanted}\"}}")),
-                    ),
-                    ("compensation_summary", JsonValue::str_val("compact")),
-                    ("presence_nonce", JsonValue::str_val("nonce-rng")),
-                ]),
-            );
-            assert_eq!(code(&ch), "ok", "{ch:?}");
-            let ch_digest = data(&ch)
-                .get("canonical_digest")
-                .and_then(JsonValue::as_str)
-                .unwrap()
-                .to_owned();
-            let reviewer = Caller::local("op-reviewer");
-            let vote = dispatch_exact(
-                &mut plane,
-                &reviewer,
-                "op-vote-range",
-                "approval.vote",
-                JsonValue::obj(vec![
-                    ("operation_id", JsonValue::str_val("appr-compact-range")),
-                    ("signed_challenge_digest", JsonValue::str_val(ch_digest)),
-                    (
-                        "presented_compensation_summary",
-                        JsonValue::str_val("compact"),
-                    ),
-                    ("presence_nonce", JsonValue::str_val("nonce-rng")),
-                    ("approved", JsonValue::Bool(true)),
-                ]),
-            );
-            assert_eq!(code(&vote), "ok", "{vote:?}");
-            let rep = dispatch_exact(
-                &mut plane,
-                &bob,
-                "bob-compact-range",
-                "workspace.idem.compact",
-                JsonValue::obj(vec![
-                    ("compact_through_seq", JsonValue::Int(wanted as i64)),
-                    ("approval_op_id", JsonValue::str_val("appr-compact-range")),
-                ]),
-            );
+            let none = JsonValue::obj(vec![]);
+            let seen = dispatch_exact(&mut plane, &bob, "bob-seen", "atlas.query", none);
+            let seen = data(&seen).get("applied_seq").and_then(JsonValue::as_u64);
+            let seen = seen.unwrap();
+            let raw = plane.state.witness.head_seq();
+            let mut messages = Vec::new();
+            for (at, through) in [seen + 1, seen + 5, 999_999].into_iter().enumerate() {
+                let position = || JsonValue::from(through);
+                let args = JsonValue::obj(vec![("compact_through_seq", position())]);
+                let mut asked = words(&[
+                    ("operation_id", "appr-range"),
+                    ("effect_method", "workspace.idem.compact"),
+                    ("compensation_summary", "none"),
+                    ("presence_nonce", "nonce-range"),
+                ]);
+                let effect_args = format!("{{\"compact_through_seq\":\"{through}\"}}");
+                asked.push(("effect_args", JsonValue::str_val(effect_args)));
+                let calls = [
+                    ("workspace.idem.compact", args),
+                    ("approval.challenge", JsonValue::obj(asked)),
+                ];
+                for (method, args) in calls {
+                    let op_id = format!("bob-{method}-{at}");
+                    let reply = dispatch_exact(&mut plane, &bob, &op_id, method, args);
+                    assert_eq!(
+                        code(&reply),
+                        "INVALID_INPUT",
+                        "{method} {through}: {reply:?}"
+                    );
+                    let message = reply.get("error").and_then(|e| e.get("message"));
+                    let message = message.and_then(JsonValue::as_str).unwrap();
+                    assert!(message.ends_with(&format!("range 0..={seen}")), "{message}");
+                    messages.push(message.to_owned());
+                }
+                // Of an operator, who sees the whole log, it is the range of the log.
+                let op = Caller::local("op");
+                let args = JsonValue::obj(vec![("compact_through_seq", JsonValue::from(raw + 1))]);
+                let op_id = format!("op-range-{at}");
+                let method = "workspace.idem.compact";
+                let reply = dispatch_exact(&mut plane, &op, &op_id, method, args);
+                assert_eq!(code(&reply), "INVALID_INPUT", "{reply:?}");
+                let whole = reply.to_canonical_string();
+                assert!(whole.contains(&format!("range 0..={raw}")), "{whole}");
+            }
+            assert!(plane.state.approvals.challenge("appr-range").is_none());
             plane.remove();
-            (scoped_head, rep)
+            (seen, raw, messages)
         };
-        let (head_a, rep_a) = probe_range("rng-a", false, 0);
-        let (head_b, rep_b) = probe_range("rng-b", true, 0);
-        assert_eq!(head_a, head_b);
-        assert_eq!(code(&rep_a), "INVALID_INPUT", "{rep_a:?}");
-        assert_eq!(code(&rep_b), "INVALID_INPUT", "{rep_b:?}");
-        assert_eq!(
-            rep_a.get("error").and_then(|e| e.get("message")),
-            rep_b.get("error").and_then(|e| e.get("message")),
-            "workspace.idem.compact range refusal leaked raw witness.head_seq(): A={rep_a:?} B={rep_b:?}"
-        );
-
-        // Passing `scoped_head_now + 1` (which is <= raw_head because of hidden mail) must fail too.
-        let (_, between_b) = probe_range("rng-between", true, 1);
-        assert_eq!(
-            code(&between_b),
-            "INVALID_INPUT",
-            "compact_through_seq between scoped head and raw head must be refused: {between_b:?}"
+        let (seen, raw, alone) = refusals("rng-a", 0);
+        let (seen_beside, raw_beside, beside) = refusals("rng-b", 9);
+        assert_eq!((seen, &alone), (seen_beside, &beside));
+        assert!(
+            raw_beside >= raw + 9,
+            "no hidden record: {raw} {raw_beside}"
         );
     }
 
     /// Finding 7 (#59337): after a restart and deleted `atlas.view`, Bob's stored scoped
     /// position from `atlas.query` stays stable AND passing it to `workspace.idem.compact`
-    /// compacts the exact same keys as in a plane with no hidden mail, while the operator's
-    /// approval sees the raw seq and Bob's reply sees the scoped `compacted_through_seq`.
+    /// compacts the exact same keys as in a plane with no hidden mail. The approval names the
+    /// keys that go and no position, and Bob's reply has the scoped `compacted_through_seq`.
     #[test]
     fn stranger_p4_stored_scoped_position_breaks_on_workspace_idem_compact_after_restart() {
-        let run = |tag: &str, with_hidden: bool| -> (u64, u64, u64, u64, u64) {
+        let run = |tag: &str, with_hidden: bool| -> (u64, u64, u64, u64, u64, String) {
             let mut plane = Plane::new(tag);
             plane.state.faults_mut().lease_clock_ms = Some(1_700_000_000_000);
             let s1 = introduce(&mut plane, "alice", "d-s1");
@@ -21519,18 +22562,22 @@ mod recorded_tests {
                 .and_then(JsonValue::as_str)
                 .unwrap()
                 .to_owned();
-            if with_hidden {
-                let stored = restarted
-                    .approvals
-                    .challenge("appr-compact-p4")
-                    .and_then(|c| c.effect.as_ref())
-                    .unwrap();
-                let raw_target: u64 = stored.target.parse().unwrap();
-                assert!(
-                    raw_target > pos_before,
-                    "operator approval target ({raw_target}) must be raw seq > scoped ({pos_before})"
-                );
-            }
+            let asked = restarted.approvals.challenge("appr-compact-p4").unwrap();
+            let asked = asked.effect.as_ref().unwrap().clone();
+            assert_eq!(asked.target, "idempotency keys");
+            let forgotten = asked.details.get("keys_forgotten");
+            assert_eq!(forgotten, Some(&JsonValue::from(1u64)), "{asked:?}");
+            let JsonValue::Object(mut shown) = asked.to_json() else {
+                panic!("{asked:?}");
+            };
+            // The one edit has a random name. It is the last one that goes.
+            let edit_op = data(&edit).get("op_id").cloned();
+            let Some(JsonValue::Object(details)) = shown.get_mut("details") else {
+                panic!("{shown:?}");
+            };
+            assert_eq!(details.remove("last_edit"), edit_op);
+            shown.remove("effect_identity");
+            let effect = JsonValue::Object(shown).to_canonical_string();
             let reviewer = Caller::local("op-reviewer");
             let vote = match restarted.dispatch_method(
                 "fos",
@@ -21599,10 +22646,12 @@ mod recorded_tests {
                 compacted,
                 compacted_through,
                 compact_wseq,
+                effect,
             )
         };
-        let (pos_a1, pos_a2, comp_a, through_a, wseq_a) = run("p4-pos-a", false);
-        let (pos_b1, pos_b2, comp_b, through_b, wseq_b) = run("p4-pos-b", true);
+        let (pos_a1, pos_a2, comp_a, through_a, wseq_a, effect_a) = run("p4-pos-a", false);
+        let (pos_b1, pos_b2, comp_b, through_b, wseq_b, effect_b) = run("p4-pos-b", true);
+        assert_eq!(effect_a, effect_b, "an approval tells of hidden records");
         assert_eq!(pos_a1, pos_a2);
         assert_eq!(pos_b1, pos_b2);
         assert_eq!(pos_a1, pos_b1);
@@ -22538,39 +23587,7 @@ mod recorded_tests {
         const LAYER_SHA: &str = "1e600f3d3e3db420446e699611bc8d8f09e33ea96c34468aa675e7b66a37b4f8";
         let dummy_hash = format!("blake3:{}", "a".repeat(64));
 
-        // Minimal mock worker so every `service.*` method executes its real path.
-        let mock_dir = plane.root.with_extension("mockw");
-        fs::create_dir(&mock_dir).unwrap();
-        let mock_worker = mock_dir.join("worker.py");
-        turn::tests::write_program(
-            &mock_worker,
-            r#"#!/usr/bin/env python3
-import json, os, socket, sys
-args = sys.argv[1:]
-name = args[args.index("--name") + 1]
-sock_path = args[args.index("--sock") + 1]
-region = int(args[args.index("--region") + 1])
-gen = int(args[args.index("--gen") + 1])
-if os.path.exists(sock_path):
-    os.unlink(sock_path)
-srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-srv.bind(sock_path)
-srv.listen(4)
-print(json.dumps({"ready": True, "service": name, "pid": os.getpid(), "region": region, "gen": gen, "sock": sock_path}), flush=True)
-while True:
-    conn, _ = srv.accept()
-    raw = conn.recv(4096).decode()
-    op = json.loads(raw).get("op") if raw.strip() else ""
-    if op == "shutdown":
-        conn.sendall((json.dumps({"ok": True, "stopping": True, "pid": os.getpid()}) + "\n").encode())
-        conn.close()
-        break
-    conn.sendall((json.dumps({"ok": True, "service": name, "pid": os.getpid(), "region": region, "gen": gen, "token_digest": "ok"}) + "\n").encode())
-    conn.close()
-"#,
-        );
-        plane.state.faults.service_worker_bin = Some(mock_worker);
-        plane.state.faults.service_worker_limit = Some(Duration::from_secs(10));
+        let mock_dir = give_worker(&mut plane);
 
         let seen = RefCell::new(BTreeSet::<&'static str>::new());
         let writers = RefCell::new(BTreeSet::<&'static str>::new());
@@ -23589,6 +24606,2530 @@ while True:
         assert_eq!(code(&refused), "REMOTE_PASSWORD_AUTH_FORBIDDEN");
         plane.remove();
     }
+
+    /// Mail #59697 points 1, 2, 3, and 5:
+    /// - On the same profile, Bob's `anchor.as-of` (Verified + FutureCut), `anchor.verify`,
+    ///   `anchor.export-verify`, `plane.doctor`, and `capsule.assemble` answers must stay
+    ///   identical before and after Ann sends 100 hidden letters (and Ann + operator capture
+    ///   anchors), while `anchor.verify` gives the same `ANCHOR_NOT_FOUND` for Ann's anchor,
+    ///   the operator's anchor, and a nonexistent anchor.
+    /// - Across two worlds (0 vs 100 hidden letters from Ann), Bob's `mail.send` message ID,
+    ///   `anchor.capture` receipt, server-made `op-*` operation IDs, and depot snapshot root
+    ///   names must stay identical and carry zero raw sequence numbers, while operators keep
+    ///   raw numbers.
+    #[test]
+    fn fos_59697_p1_p2_p3_p5_bob_invariant_after_ann_gets_100_letters() {
+        // Part A: same plane, before vs after Ann sends 100 hidden letters.
+        {
+            let mut plane = Plane::new("p59697-same");
+            plane.state.faults_mut().lease_clock_ms = Some(1_700_000_000_000);
+            let ann = introduce(&mut plane, "ann", "d-ann-same");
+            let bob = introduce(&mut plane, "bob", "d-bob-same");
+            let op_local = Caller::local("op");
+
+            let cap0 = dispatch_exact(
+                &mut plane,
+                &bob,
+                "bob-cap-0",
+                "anchor.capture",
+                JsonValue::obj(vec![
+                    ("anchor_id", JsonValue::str_val("bob-a0")),
+                    ("table", JsonValue::str_val("atlas")),
+                ]),
+            );
+            assert_eq!(code(&cap0), "ok", "{cap0:?}");
+
+            let snapshot_reads = |plane: &mut Plane, tag: &str| {
+                let asof_ok = dispatch_exact(
+                    plane,
+                    &bob,
+                    &format!("bob-asof-ok-{tag}"),
+                    "anchor.as-of",
+                    JsonValue::obj(vec![
+                        ("cut_seq", JsonValue::Int(1)),
+                        ("table", JsonValue::str_val("atlas")),
+                    ]),
+                );
+                assert_eq!(code(&asof_ok), "ok", "{asof_ok:?}");
+                let asof_fut = dispatch_exact(
+                    plane,
+                    &bob,
+                    &format!("bob-asof-fut-{tag}"),
+                    "anchor.as-of",
+                    JsonValue::obj(vec![
+                        ("cut_seq", JsonValue::Int(9999)),
+                        ("table", JsonValue::str_val("atlas")),
+                    ]),
+                );
+                assert_eq!(code(&asof_fut), "ok", "{asof_fut:?}");
+                let ver = dispatch_exact(
+                    plane,
+                    &bob,
+                    &format!("bob-ver-{tag}"),
+                    "anchor.verify",
+                    JsonValue::obj(vec![("anchor_id", JsonValue::str_val("bob-a0"))]),
+                );
+                assert_eq!(code(&ver), "ok", "{ver:?}");
+                let exp = dispatch_exact(
+                    plane,
+                    &bob,
+                    &format!("bob-exp-{tag}"),
+                    "anchor.export-verify",
+                    JsonValue::obj(vec![]),
+                );
+                assert_eq!(code(&exp), "ok", "{exp:?}");
+                let doc = dispatch_exact(
+                    plane,
+                    &bob,
+                    &format!("bob-doc-{tag}"),
+                    "plane.doctor",
+                    JsonValue::obj(vec![]),
+                );
+                assert_eq!(code(&doc), "ok", "{doc:?}");
+                let cap = dispatch_exact(
+                    plane,
+                    &bob,
+                    &format!("bob-cap-{tag}"),
+                    "capsule.assemble",
+                    JsonValue::obj(vec![("clearance", JsonValue::str_val("public"))]),
+                );
+                assert_eq!(code(&cap), "ok", "{cap:?}");
+                assert_eq!(
+                    data(&cap).get("receipt_verified"),
+                    Some(&JsonValue::Bool(true)),
+                    "{cap:?}"
+                );
+                (
+                    data(&asof_ok),
+                    data(&asof_fut),
+                    data(&ver),
+                    data(&exp),
+                    data(&doc),
+                    data(&cap),
+                )
+            };
+
+            let before = snapshot_reads(&mut plane, "before");
+
+            for i in 0..100 {
+                send_hidden_mail(&mut plane, &ann, i);
+            }
+            let ann_anc = dispatch_exact(
+                &mut plane,
+                &ann,
+                "ann-cap-secret",
+                "anchor.capture",
+                JsonValue::obj(vec![("anchor_id", JsonValue::str_val("ann-secret-a"))]),
+            );
+            assert_eq!(code(&ann_anc), "ok", "{ann_anc:?}");
+            let op_anc = dispatch_exact(
+                &mut plane,
+                &op_local,
+                "op-cap-secret",
+                "anchor.capture",
+                JsonValue::obj(vec![("anchor_id", JsonValue::str_val("op-secret-a"))]),
+            );
+            assert_eq!(code(&op_anc), "ok", "{op_anc:?}");
+
+            let after = snapshot_reads(&mut plane, "after");
+            assert_eq!(
+                before.0, after.0,
+                "Point 2: bob anchor.as-of (Verified) changed after Ann's 100 hidden letters"
+            );
+            assert_eq!(
+                before.1, after.1,
+                "Point 2: bob anchor.as-of (FutureCut) changed after Ann's 100 hidden letters"
+            );
+            assert_eq!(
+                before.2, after.2,
+                "Point 2: bob anchor.verify changed after Ann's 100 hidden letters"
+            );
+            assert_eq!(
+                before.3, after.3,
+                "Point 2: bob anchor.export-verify changed after Ann's 100 hidden letters"
+            );
+            assert_eq!(
+                before.4, after.4,
+                "Point 3: bob plane.doctor changed after Ann's 100 hidden letters"
+            );
+            assert!(
+                before.4.get("pre_tree_digest").is_none()
+                    && before.4.get("post_tree_digest").is_none(),
+                "Mail #59907: non-operator plane.doctor must omit pre_tree_digest and post_tree_digest: {:?}",
+                before.4
+            );
+            assert_eq!(
+                before.4.get("tree_unchanged"),
+                Some(&JsonValue::Bool(true)),
+                "Mail #59907: non-operator plane.doctor must keep tree_unchanged: {:?}",
+                before.4
+            );
+            assert_eq!(
+                before.5, after.5,
+                "Point 3: bob capsule.assemble changed after Ann's 100 hidden letters"
+            );
+
+            // Point 2 existence oracle: probing Ann's anchor, operator's anchor, or a
+            // nonexistent anchor gives the exact same ANCHOR_NOT_FOUND refusal.
+            for probe in ["ann-secret-a", "op-secret-a", "no-such-anchor"] {
+                let res = dispatch_exact(
+                    &mut plane,
+                    &bob,
+                    &format!("bob-probe-{probe}"),
+                    "anchor.verify",
+                    JsonValue::obj(vec![("anchor_id", JsonValue::str_val(probe))]),
+                );
+                assert_eq!(
+                    code(&res),
+                    "ANCHOR_NOT_FOUND",
+                    "Point 2 oracle: bob probing `{probe}` must return ANCHOR_NOT_FOUND: {res:?}"
+                );
+            }
+
+            // Operator contrast: operators keep raw head_seq, witness_seq, and doctor tree digests.
+            let op_doc = dispatch_exact(
+                &mut plane,
+                &op_local,
+                "op-doc-raw",
+                "plane.doctor",
+                JsonValue::obj(vec![]),
+            );
+            assert_eq!(code(&op_doc), "ok", "{op_doc:?}");
+            assert!(
+                data(&op_doc)
+                    .get("pre_tree_digest")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|d| d.starts_with("blake3:"))
+                    && data(&op_doc)
+                        .get("post_tree_digest")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|d| d.starts_with("blake3:")),
+                "operator plane.doctor must keep pre_tree_digest and post_tree_digest: {op_doc:?}"
+            );
+            let op_asof = dispatch_exact(
+                &mut plane,
+                &op_local,
+                "op-asof-raw",
+                "anchor.as-of",
+                JsonValue::obj(vec![
+                    ("cut_seq", JsonValue::Int(1)),
+                    ("table", JsonValue::str_val("atlas")),
+                ]),
+            );
+            assert!(
+                data(&op_asof)
+                    .get("head_seq")
+                    .and_then(JsonValue::as_u64)
+                    .is_some_and(|n| n >= 500),
+                "operator anchor.as-of must keep raw head_seq: {op_asof:?}"
+            );
+            let op_cap = dispatch_exact(
+                &mut plane,
+                &op_local,
+                "op-cap-raw",
+                "capsule.assemble",
+                JsonValue::obj(vec![("clearance", JsonValue::str_val("public"))]),
+            );
+            assert!(
+                data(&op_cap)
+                    .get("witness_seq")
+                    .and_then(JsonValue::as_u64)
+                    .is_some_and(|n| n >= 500),
+                "operator capsule.assemble must keep raw witness_seq: {op_cap:?}"
+            );
+            plane.remove();
+        }
+
+        // Part B: two worlds (0 vs 100 hidden letters from Ann) for mutating calls
+        // (Points 1, 2 capture, and 5 server-made op names + depot snapshot root names).
+        let run_world = |tag: &str, hidden_letters: usize| {
+            crate::witness::settle_tests::plan_op_ids();
+            let mut plane = Plane::new(tag);
+            plane.state.faults_mut().lease_clock_ms = Some(1_700_000_000_000);
+            let ann = introduce(&mut plane, "ann", "d-ann-w");
+            let bob = introduce(&mut plane, "bob", "d-bob-w");
+            for i in 0..hidden_letters {
+                send_hidden_mail(&mut plane, &ann, i);
+            }
+
+            // Point 1: Bob sends a letter and replays it by op_id and by idempotency_key.
+            let mail_args = JsonValue::obj(vec![
+                ("recipient", JsonValue::str_val("dave")),
+                ("idempotency_key", JsonValue::str_val("k-bob-p1")),
+                ("subject", JsonValue::str_val("bob-subj")),
+                ("body", JsonValue::str_val("bob-body")),
+            ]);
+            let sent = dispatch_exact(
+                &mut plane,
+                &bob,
+                "op-bob-mail-1",
+                "mail.send",
+                mail_args.clone(),
+            );
+            assert_eq!(code(&sent), "ok", "{sent:?}");
+            let msg_id = data(&sent)
+                .get("message_id")
+                .and_then(JsonValue::as_str)
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                msg_id,
+                crate::atlas::live_mail_message_id("bob", "op-bob-mail-1")
+            );
+            let replay_same_op = dispatch_exact(
+                &mut plane,
+                &bob,
+                "op-bob-mail-1",
+                "mail.send",
+                mail_args.clone(),
+            );
+            assert_eq!(code(&replay_same_op), "ok", "{replay_same_op:?}");
+            assert_eq!(
+                data(&replay_same_op)
+                    .get("receipt")
+                    .and_then(|r| r.get("message_id"))
+                    .and_then(JsonValue::as_str),
+                Some(msg_id.as_str())
+            );
+            let replay_same_key = dispatch_exact(
+                &mut plane,
+                &bob,
+                "op-bob-mail-retry",
+                "mail.send",
+                mail_args,
+            );
+            assert_eq!(code(&replay_same_key), "ok", "{replay_same_key:?}");
+            assert_eq!(
+                data(&replay_same_key)
+                    .get("message_id")
+                    .and_then(JsonValue::as_str),
+                Some(msg_id.as_str())
+            );
+
+            // Point 2: Bob's anchor.capture receipt is identical across worlds.
+            let anc_cap = dispatch_exact(
+                &mut plane,
+                &bob,
+                "bob-anc-cap",
+                "anchor.capture",
+                JsonValue::obj(vec![
+                    ("anchor_id", JsonValue::str_val("bob-a1")),
+                    ("table", JsonValue::str_val("atlas")),
+                ]),
+            );
+            assert_eq!(code(&anc_cap), "ok", "{anc_cap:?}");
+            let anc_data = data(&anc_cap);
+
+            // Point 5: server-made op names and depot snapshot root names. From here on they
+            // are random, as in the product.
+            crate::witness::settle_tests::random_op_ids();
+            assert_eq!(
+                code(&dispatch_exact(
+                    &mut plane,
+                    &bob,
+                    "bob-carve-p5",
+                    "workspace.budget.carve",
+                    JsonValue::obj(vec![
+                        ("agent", JsonValue::str_val("bob")),
+                        ("amount", JsonValue::Int(80)),
+                    ]),
+                )),
+                "ok"
+            );
+            assert_eq!(
+                code(&dispatch_exact(
+                    &mut plane,
+                    &bob,
+                    "bob-lease-p5",
+                    "workspace.lease.acquire",
+                    JsonValue::obj(vec![("path", JsonValue::str_val("doc.txt"))]),
+                )),
+                "ok"
+            );
+            let edit = dispatch_exact(
+                &mut plane,
+                &bob,
+                "bob-edit-p5",
+                "workspace.edit",
+                JsonValue::obj(vec![
+                    ("path", JsonValue::str_val("doc.txt")),
+                    ("content", JsonValue::str_val("hello\n")),
+                    ("idempotency_key", JsonValue::str_val("k-p5-1")),
+                ]),
+            );
+            assert_eq!(code(&edit), "ok", "{edit:?}");
+            let edit_op = data(&edit)
+                .get("op_id")
+                .and_then(JsonValue::as_str)
+                .unwrap()
+                .to_owned();
+            assert!(
+                edit_op
+                    .strip_prefix("op-edit-")
+                    .is_some_and(is_server_hex_suffix),
+                "expected h<32hex> edit op_id, got `{edit_op}`"
+            );
+            let undo = dispatch_exact(
+                &mut plane,
+                &bob,
+                "bob-undo-p5",
+                "workspace.undo",
+                JsonValue::obj(vec![("agent", JsonValue::str_val("bob"))]),
+            );
+            assert_eq!(code(&undo), "ok", "{undo:?}");
+            let undo_op = data(&undo)
+                .get("restored")
+                .and_then(JsonValue::as_array)
+                .and_then(|steps| steps[0].get("undo_op_id"))
+                .and_then(JsonValue::as_str)
+                .unwrap()
+                .to_owned();
+            assert!(
+                undo_op
+                    .strip_prefix("op-undo-")
+                    .is_some_and(is_server_hex_suffix),
+                "expected h<32hex> undo op_id, got `{undo_op}`"
+            );
+            let again = dispatch_exact(
+                &mut plane,
+                &bob,
+                "bob-edit-p5-again",
+                "workspace.edit",
+                JsonValue::obj(vec![
+                    ("path", JsonValue::str_val("doc.txt")),
+                    ("content", JsonValue::str_val("hello again\n")),
+                    ("idempotency_key", JsonValue::str_val("k-p5-2")),
+                ]),
+            );
+            assert_eq!(code(&again), "ok", "{again:?}");
+            assert_eq!(
+                code(&dispatch_exact(
+                    &mut plane,
+                    &bob,
+                    "bob-fork-p5",
+                    "workspace.fork",
+                    JsonValue::obj(vec![("branch", JsonValue::str_val("b5"))]),
+                )),
+                "ok"
+            );
+            assert_eq!(
+                code(&dispatch_exact(
+                    &mut plane,
+                    &bob,
+                    "bob-fedit-p5",
+                    "workspace.fork.edit",
+                    JsonValue::obj(vec![
+                        ("branch", JsonValue::str_val("b5")),
+                        ("path", JsonValue::str_val("doc.txt")),
+                        ("content", JsonValue::str_val("from-fork\n")),
+                    ]),
+                )),
+                "ok"
+            );
+            assert_eq!(
+                code(&dispatch_exact(
+                    &mut plane,
+                    &bob,
+                    "bob-promo-p5",
+                    "workspace.promote",
+                    JsonValue::obj(vec![("branch", JsonValue::str_val("b5"))]),
+                )),
+                "ok"
+            );
+            let swarm = dispatch_exact(
+                &mut plane,
+                &bob,
+                "bob-swarm-p5",
+                "workspace.swarm.run",
+                JsonValue::obj(vec![
+                    ("run_id", JsonValue::str_val("sw5")),
+                    ("agents", JsonValue::Int(2)),
+                    ("per_agent_budget", JsonValue::Int(5)),
+                ]),
+            );
+            assert_eq!(code(&swarm), "ok", "{swarm:?}");
+            let swarm_op = data(&swarm)
+                .get("op_id")
+                .and_then(JsonValue::as_str)
+                .unwrap()
+                .to_owned();
+            assert!(
+                swarm_op
+                    .strip_prefix("op-swarm-sw5-")
+                    .is_some_and(is_server_hex_suffix),
+                "expected h<32hex> swarm op_id, got `{swarm_op}`"
+            );
+
+            let aq = dispatch_exact(
+                &mut plane,
+                &bob,
+                "bob-aq-p5",
+                "atlas.query",
+                JsonValue::obj(vec![]),
+            );
+            assert_eq!(code(&aq), "ok", "{aq:?}");
+            let aq_data = data(&aq);
+            let normalize_random_tag = |s: &str| {
+                s.split('-')
+                    .map(|part| {
+                        if is_server_hex_suffix(part) {
+                            "h<32hex>"
+                        } else {
+                            part
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("-")
+            };
+            let mut op_ids: Vec<String> = aq_data
+                .get("operations")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .iter()
+                .filter_map(|o| o.get("op_id").and_then(JsonValue::as_str))
+                .map(normalize_random_tag)
+                .collect();
+            op_ids.sort();
+            let mut roots: Vec<(String, String)> = aq_data
+                .get("depot_roots")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .iter()
+                .filter_map(|r| {
+                    let dom = r.get("domain").and_then(JsonValue::as_str)?;
+                    let name = r.get("root_name").and_then(JsonValue::as_str)?;
+                    Some((dom.to_owned(), normalize_random_tag(name)))
+                })
+                .collect();
+            roots.sort();
+            assert!(
+                roots.iter().any(|(_, n)| n == "snap-h<32hex>-pre")
+                    && roots.iter().any(|(_, n)| n == "snap-h<32hex>-post")
+                    && roots.iter().any(|(_, n)| n == "fork-b5-h<32hex>")
+                    && roots.iter().any(|(_, n)| n == "promo-b5-h<32hex>-pre")
+                    && roots.iter().any(|(_, n)| n == "promo-b5-h<32hex>-post"),
+                "expected h<32hex>-tagged depot snapshot roots, got: {roots:?}"
+            );
+            assert!(
+                !roots.iter().any(|(_, n)| n.starts_with("snap-s")),
+                "depot snapshot roots must not contain raw sequence numbers: {roots:?}"
+            );
+
+            plane.remove();
+            (msg_id, anc_data, edit_op, undo_op, swarm_op, op_ids, roots)
+        };
+
+        let world_a = run_world("p59697-wa", 0);
+        let world_b = run_world("p59697-wb", 100);
+        assert_eq!(
+            world_a.0, world_b.0,
+            "Point 1: bob mail message_id changed after Ann's 100 letters"
+        );
+        assert_eq!(
+            world_a.1, world_b.1,
+            "Point 2: bob anchor.capture changed after Ann's 100 letters"
+        );
+        assert_ne!(
+            world_a.2, world_b.2,
+            "Mail #59907: random edit op_id must not be deterministic across independent runs"
+        );
+        assert_ne!(
+            world_a.3, world_b.3,
+            "Mail #59907: random undo op_id must not be deterministic across independent runs"
+        );
+        assert_ne!(
+            world_a.4, world_b.4,
+            "Mail #59907: random swarm op_id must not be deterministic across independent runs"
+        );
+        assert_eq!(
+            world_a.5, world_b.5,
+            "Point 5: bob visible operation shape changed after Ann's 100 letters"
+        );
+        assert_eq!(
+            world_a.6, world_b.6,
+            "Point 5: bob visible depot snapshot root shape changed after Ann's 100 letters"
+        );
+    }
+
+    /// Mail #59697 points 1 and 5 compatibility:
+    /// legacy `msg_<u64>` mail IDs in older logs remain valid across reopen and replay the
+    /// same `"msg_1"`, new live sends allocate `msg_<32hex>`, and both legacy decimal and
+    /// new hex server operation names remain reserved by `is_server_operation`.
+    #[test]
+    fn fos_59697_p1_p5_legacy_mail_ids_and_server_op_names_stay_valid() {
+        let mut plane = Plane::new("p59697-legacy");
+        let alice = introduce(&mut plane, "alice", "d-alice-leg");
+        let sid = alice.session.clone().unwrap();
+        let body_digest = blake3_hex(b"legacy-body");
+        let content_digest = blake3_hex(
+            JsonValue::Array(vec![
+                JsonValue::str_val("legacy-subj"),
+                JsonValue::str_val(&body_digest),
+            ])
+            .to_canonical_string()
+            .as_bytes(),
+        );
+        let receipt = JsonValue::obj(vec![
+            ("message_id", JsonValue::str_val("msg_1")),
+            ("sender", JsonValue::str_val("alice")),
+            ("recipient", JsonValue::str_val("bob")),
+            ("idempotency_key", JsonValue::str_val("k-leg-1")),
+            ("body_digest", JsonValue::str_val(&body_digest)),
+            ("delivered_count", JsonValue::Int(1)),
+            ("replayed", JsonValue::Bool(false)),
+        ]);
+        plane
+            .state
+            .record_and_apply(
+                "op-leg-mail-1",
+                "alice",
+                WitnessKind::OpIntent,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.send")),
+                    ("recipient", JsonValue::str_val("bob")),
+                    ("idempotency_key", JsonValue::str_val("k-leg-1")),
+                    ("sender_session", JsonValue::str_val(&sid)),
+                    ("mail_content_digest", JsonValue::str_val(&content_digest)),
+                ]),
+            )
+            .unwrap();
+        plane
+            .state
+            .record_and_apply(
+                "op-leg-mail-1",
+                "alice",
+                WitnessKind::MailIntent,
+                JsonValue::obj(vec![
+                    ("message_id", JsonValue::str_val("msg_1")),
+                    ("recipient", JsonValue::str_val("bob")),
+                    ("idempotency_key", JsonValue::str_val("k-leg-1")),
+                ]),
+            )
+            .unwrap();
+        plane
+            .state
+            .record_and_apply(
+                "op-leg-mail-1",
+                "alice",
+                WitnessKind::MailDeliver,
+                JsonValue::obj(vec![
+                    ("message_id", JsonValue::str_val("msg_1")),
+                    ("recipient", JsonValue::str_val("bob")),
+                    ("idempotency_key", JsonValue::str_val("k-leg-1")),
+                    ("subject", JsonValue::str_val("legacy-subj")),
+                    ("body_digest", JsonValue::str_val(&body_digest)),
+                ]),
+            )
+            .unwrap();
+        plane
+            .state
+            .record_and_apply(
+                "op-leg-mail-1",
+                "alice",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.send")),
+                    ("receipt", receipt),
+                ]),
+            )
+            .unwrap();
+        plane
+            .state
+            .record_and_apply(
+                "op-leg-mail-1",
+                "alice",
+                WitnessKind::MailAck,
+                JsonValue::obj(vec![("message_id", JsonValue::str_val("msg_1"))]),
+            )
+            .unwrap();
+        plane.restart();
+
+        // Replay of the legacy letter returns `"msg_1"`.
+        let replayed = dispatch_exact(
+            &mut plane,
+            &alice,
+            "op-leg-mail-retry",
+            "mail.send",
+            JsonValue::obj(vec![
+                ("recipient", JsonValue::str_val("bob")),
+                ("idempotency_key", JsonValue::str_val("k-leg-1")),
+                ("subject", JsonValue::str_val("legacy-subj")),
+                ("body", JsonValue::str_val("legacy-body")),
+            ]),
+        );
+        assert_eq!(code(&replayed), "ok", "{replayed:?}");
+        assert_eq!(
+            data(&replayed)
+                .get("message_id")
+                .and_then(JsonValue::as_str),
+            Some("msg_1")
+        );
+        assert_eq!(
+            data(&replayed).get("replayed"),
+            Some(&JsonValue::Bool(true))
+        );
+
+        // New live send derives `msg_<32hex>` from `(principal, op_id)`.
+        let fresh = dispatch_exact(
+            &mut plane,
+            &alice,
+            "op-new-mail-2",
+            "mail.send",
+            JsonValue::obj(vec![
+                ("recipient", JsonValue::str_val("bob")),
+                ("idempotency_key", JsonValue::str_val("k-new-2")),
+                ("subject", JsonValue::str_val("new-subj")),
+                ("body", JsonValue::str_val("new-body")),
+            ]),
+        );
+        assert_eq!(code(&fresh), "ok", "{fresh:?}");
+        assert_eq!(
+            data(&fresh).get("message_id").and_then(JsonValue::as_str),
+            Some(crate::atlas::live_mail_message_id("alice", "op-new-mail-2").as_str())
+        );
+
+        // Point 5 / #59907 reservation covers legacy decimal and 32-hex server op names,
+        // NOT the 16-hex format that never landed.
+        for reserved in [
+            "op-edit-9",
+            "op-edit-h0123456789abcdef0123456789abcdef",
+            "op-lease-acq-4",
+            "op-lease-acq-h0123456789abcdef0123456789abcdef",
+            "op-swarm-run1-12",
+            "op-swarm-run1-h0123456789abcdef0123456789abcdef",
+            "op-promote-b1-7",
+            "op-promote-b1-h0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(
+                crate::workflow::is_server_operation(reserved),
+                "`{reserved}` must be reserved by is_server_operation"
+            );
+        }
+        for allowed in [
+            "op-edit-mine",
+            "op-edit-h0123456789abcdef",
+            "op-swarm-run1-h0123456789abcdef",
+            "op-edit-h0123456789abcdef0123456789abcdeg",
+            "op-edit-h0123456789ABCDEF0123456789abcdef",
+            "op-edit-h1234",
+            "op-swarm-run1-mine",
+        ] {
+            assert!(
+                !crate::workflow::is_server_operation(allowed),
+                "`{allowed}` must not be reserved by is_server_operation"
+            );
+        }
+        plane.remove();
+    }
+
+    /// Mail #59697 point 4 & #59907: `WorkspaceDiscard` effect details replace `fork_seq`
+    /// with `base_tree_digest` + `fork_id` (derived from the random 32-hex `fork_op_id`),
+    /// stay identical before and after Ann's 100 hidden letters on the same plane, carry
+    /// no raw sequence across independent worlds and bind caller/operator/execution to ONE
+    /// text end-to-end. The branch name stays taken after the discard.
+    #[test]
+    fn fos_59697_p4_workspace_discard_effect_hides_fork_seq_and_approves_one_text() {
+        let run = |tag: &str, hidden_letters: usize, execute: bool| {
+            let mut plane = Plane::new(tag);
+            plane.state.faults_mut().lease_clock_ms = Some(1_700_000_000_000);
+            let ann = introduce(&mut plane, "ann", "d-ann-p4");
+            let bob = introduce(&mut plane, "bob", "d-bob-p4");
+            let carol = introduce(&mut plane, "carol", "d-carol-p4");
+            for i in 0..hidden_letters {
+                send_hidden_mail(&mut plane, &ann, i);
+            }
+            assert_eq!(
+                code(&dispatch_exact(
+                    &mut plane,
+                    &bob,
+                    "bob-fork-d",
+                    "workspace.fork",
+                    JsonValue::obj(vec![("branch", JsonValue::str_val("b-disc"))]),
+                )),
+                "ok"
+            );
+
+            // Carol (non-owner) previews and challenges discarding Bob's branch.
+            let dry = dispatch_exact(
+                &mut plane,
+                &carol,
+                "carol-disc-dry",
+                "workspace.discard",
+                JsonValue::obj(vec![
+                    ("branch", JsonValue::str_val("b-disc")),
+                    ("dry_run", JsonValue::Bool(true)),
+                ]),
+            );
+            assert_eq!(code(&dry), "ok", "{dry:?}");
+            assert_eq!(
+                data(&dry).get("needs_approval"),
+                Some(&JsonValue::Bool(true))
+            );
+
+            let ch = dispatch_exact(
+                &mut plane,
+                &carol,
+                "carol-ch-disc",
+                "approval.challenge",
+                JsonValue::obj(vec![
+                    ("operation_id", JsonValue::str_val("appr-disc-1")),
+                    ("effect_method", JsonValue::str_val("workspace.discard")),
+                    ("effect_args", JsonValue::str_val("{\"branch\":\"b-disc\"}")),
+                    (
+                        "compensation_summary",
+                        JsonValue::str_val("discard bob branch"),
+                    ),
+                    ("presence_nonce", JsonValue::str_val("nonce-disc-1")),
+                    ("ttl_ms", JsonValue::Int(600_000)),
+                ]),
+            );
+            assert_eq!(code(&ch), "ok", "{ch:?}");
+            let ch_digest = data(&ch)
+                .get("canonical_digest")
+                .and_then(JsonValue::as_str)
+                .unwrap()
+                .to_owned();
+            let effect_identity = data(&ch)
+                .get("effect_identity")
+                .and_then(JsonValue::as_str)
+                .unwrap()
+                .to_owned();
+
+            let reviewer = Caller::local("op-reviewer");
+            let st_op = dispatch_exact(
+                &mut plane,
+                &reviewer,
+                "op-st-disc",
+                "approval.status",
+                JsonValue::obj(vec![("operation_id", JsonValue::str_val("appr-disc-1"))]),
+            );
+            assert_eq!(code(&st_op), "ok", "{st_op:?}");
+            let st_carol = dispatch_exact(
+                &mut plane,
+                &carol,
+                "carol-st-disc",
+                "approval.status",
+                JsonValue::obj(vec![("operation_id", JsonValue::str_val("appr-disc-1"))]),
+            );
+            assert_eq!(code(&st_carol), "ok", "{st_carol:?}");
+
+            let details_op = data(&st_op)
+                .get("effect")
+                .and_then(|e| e.get("details"))
+                .cloned()
+                .expect("operator effect details");
+            let details_carol = data(&st_carol)
+                .get("effect")
+                .and_then(|e| e.get("details"))
+                .cloned()
+                .expect("caller effect details");
+            assert_eq!(
+                details_op, details_carol,
+                "caller and operator must see ONE identical WorkspaceDiscard effect text"
+            );
+            assert!(
+                details_op.get("fork_seq").is_none(),
+                "WorkspaceDiscard effect details must not contain fork_seq: {details_op:?}"
+            );
+            assert!(details_op.get("base_tree_digest").is_some());
+            let first_fork_id = details_op
+                .get("fork_id")
+                .and_then(JsonValue::as_str)
+                .expect("fork_id")
+                .to_owned();
+            assert!(
+                first_fork_id.starts_with("blake3:") && first_fork_id.len() == 7 + 64,
+                "expected blake3 fork_id, got `{first_fork_id}`"
+            );
+
+            // Ann sends 100 hidden letters on the same plane: a fresh challenge on the
+            // same fork must still yield the exact same effect_identity and details.
+            for i in 0..100 {
+                send_hidden_mail(&mut plane, &ann, 10_000 + i);
+            }
+            let ch_after = dispatch_exact(
+                &mut plane,
+                &carol,
+                "carol-ch-disc-after",
+                "approval.challenge",
+                JsonValue::obj(vec![
+                    ("operation_id", JsonValue::str_val("appr-disc-after")),
+                    ("effect_method", JsonValue::str_val("workspace.discard")),
+                    ("effect_args", JsonValue::str_val("{\"branch\":\"b-disc\"}")),
+                    (
+                        "compensation_summary",
+                        JsonValue::str_val("discard bob branch"),
+                    ),
+                    ("presence_nonce", JsonValue::str_val("nonce-disc-after")),
+                    ("ttl_ms", JsonValue::Int(600_000)),
+                ]),
+            );
+            assert_eq!(code(&ch_after), "ok", "{ch_after:?}");
+            assert_eq!(
+                data(&ch_after)
+                    .get("effect_identity")
+                    .and_then(JsonValue::as_str),
+                Some(effect_identity.as_str()),
+                "WorkspaceDiscard effect_identity changed after Ann's 100 hidden letters"
+            );
+            let st_after = dispatch_exact(
+                &mut plane,
+                &carol,
+                "carol-st-disc-after",
+                "approval.status",
+                JsonValue::obj(vec![(
+                    "operation_id",
+                    JsonValue::str_val("appr-disc-after"),
+                )]),
+            );
+            assert_eq!(
+                data(&st_after).get("effect").and_then(|e| e.get("details")),
+                Some(&details_op),
+                "WorkspaceDiscard effect details changed after Ann's 100 hidden letters"
+            );
+
+            if execute {
+                let vote = dispatch_exact(
+                    &mut plane,
+                    &reviewer,
+                    "op-vote-disc",
+                    "approval.vote",
+                    JsonValue::obj(vec![
+                        ("operation_id", JsonValue::str_val("appr-disc-1")),
+                        ("signed_challenge_digest", JsonValue::str_val(&ch_digest)),
+                        (
+                            "presented_compensation_summary",
+                            JsonValue::str_val("discard bob branch"),
+                        ),
+                        ("presence_nonce", JsonValue::str_val("nonce-disc-1")),
+                        ("approved", JsonValue::Bool(true)),
+                    ]),
+                );
+                assert_eq!(code(&vote), "ok", "{vote:?}");
+
+                let exec = dispatch_exact(
+                    &mut plane,
+                    &carol,
+                    "carol-exec-disc",
+                    "workspace.discard",
+                    JsonValue::obj(vec![
+                        ("branch", JsonValue::str_val("b-disc")),
+                        ("approval_op_id", JsonValue::str_val("appr-disc-1")),
+                    ]),
+                );
+                assert_eq!(
+                    code(&exec),
+                    "ok",
+                    "approved workspace.discard must succeed with ONE bound text: {exec:?}"
+                );
+
+                // The name of a discarded fork stays taken, so one branch name never
+                // stands for two forks.
+                assert_eq!(
+                    code(&dispatch_exact(
+                        &mut plane,
+                        &bob,
+                        "bob-fork-d2",
+                        "workspace.fork",
+                        JsonValue::obj(vec![("branch", JsonValue::str_val("b-disc"))]),
+                    )),
+                    "BRANCH_ALREADY_EXISTS"
+                );
+            }
+
+            plane.remove();
+            (first_fork_id, details_op)
+        };
+
+        let (fork_a, mut details_a) = run("p59697-p4-a", 0, false);
+        let (fork_b, mut details_b) = run("p59697-p4-b", 100, true);
+        assert_ne!(
+            fork_a, fork_b,
+            "Mail #59907: independent forks derive fork_id from random 32-hex fork_op_id"
+        );
+        if let JsonValue::Object(map) = &mut details_a {
+            map.remove("fork_id");
+        }
+        if let JsonValue::Object(map) = &mut details_b {
+            map.remove("fork_id");
+        }
+        assert_eq!(
+            details_a, details_b,
+            "Point 4: non-random WorkspaceDiscard effect details changed across worlds"
+        );
+    }
+
+    /// Mail #59697 points 6 and 7:
+    /// - Point 6: operator `"shared"` runs `atlas.rebuild` (`"operator": true`) and a legacy
+    ///   `atlas.rebuild` `request.done` for `"shared"` lacks `"operator"`; agent `"shared"`
+    ///   (non-operator) cannot see either one, while agent `"shared"`'s own `atlas.rebuild`
+    ///   (`"operator": false`) IS visible to agent `"shared"` and hidden from `"bob"`.
+    /// - Point 7: `WRONG_CHANNEL` on `oper.sock` names all 8 `FOR_OPERATORS` methods (not
+    ///   "nothing else is done there"), and on `nerve.sock` explains `approval.vote` is
+    ///   accepted only on the operator's socket.
+    #[test]
+    fn fos_59697_p6_p7_atlas_rebuild_same_principal_operator_and_wrong_channel_text() {
+        // Point 6: same principal name `"shared"` for operator vs agent.
+        {
+            let mut plane = Plane::new("p59697-p6");
+            let shared_agent = introduce(&mut plane, "shared", "d-shared-p6");
+            let bob = introduce(&mut plane, "bob", "d-bob-p6");
+            let shared_op = Caller::local("shared");
+
+            let op_rb = dispatch_exact(
+                &mut plane,
+                &shared_op,
+                "op-rb-op",
+                "atlas.rebuild",
+                JsonValue::obj(vec![]),
+            );
+            assert_eq!(code(&op_rb), "ok", "{op_rb:?}");
+            let op_rec = plane.state.witness.records().last().unwrap();
+            assert_eq!(
+                op_rec.payload.get("operator"),
+                Some(&JsonValue::Bool(true)),
+                "operator request.done must record operator: true"
+            );
+
+            // Append a legacy `atlas.rebuild` `request.done` without `"operator"`.
+            plane
+                .state
+                .record_and_apply(
+                    "op-rb-legacy",
+                    "shared",
+                    WitnessKind::SessionEvent,
+                    JsonValue::obj(vec![
+                        ("event", JsonValue::str_val(REQUEST_DONE)),
+                        ("method", JsonValue::str_val("atlas.rebuild")),
+                        (
+                            "receipt",
+                            JsonValue::obj(vec![
+                                ("applied_seq", JsonValue::Int(1)),
+                                ("cut_digest", JsonValue::str_val("blake3:0")),
+                                ("matched", JsonValue::Bool(true)),
+                            ]),
+                        ),
+                    ]),
+                )
+                .unwrap();
+            plane.restart();
+
+            let ag_rb = dispatch_exact(
+                &mut plane,
+                &shared_agent,
+                "op-rb-agent",
+                "atlas.rebuild",
+                JsonValue::obj(vec![]),
+            );
+            assert_eq!(code(&ag_rb), "ok", "{ag_rb:?}");
+            let ag_rec = plane.state.witness.records().last().unwrap();
+            assert_eq!(
+                ag_rec.payload.get("operator"),
+                Some(&JsonValue::Bool(false)),
+                "agent request.done must record operator: false"
+            );
+
+            // Agent `"shared"` sees ONLY `op-rb-agent`, NEVER `op-rb-op` or `op-rb-legacy`.
+            for (label, resp) in [
+                (
+                    "atlas.query",
+                    dispatch_exact(
+                        &mut plane,
+                        &shared_agent,
+                        "q-sh-aq",
+                        "atlas.query",
+                        JsonValue::obj(vec![]),
+                    ),
+                ),
+                (
+                    "workspace.atlas",
+                    dispatch_exact(
+                        &mut plane,
+                        &shared_agent,
+                        "q-sh-wa",
+                        "workspace.atlas",
+                        JsonValue::obj(vec![]),
+                    ),
+                ),
+                (
+                    "session.replay",
+                    dispatch_exact(
+                        &mut plane,
+                        &shared_agent,
+                        "q-sh-rep",
+                        "session.replay",
+                        JsonValue::obj(vec![("name", JsonValue::str_val("shared"))]),
+                    ),
+                ),
+            ] {
+                assert_eq!(code(&resp), "ok", "{label}: {resp:?}");
+                let wire = resp.to_canonical_string();
+                assert!(
+                    wire.contains("op-rb-agent"),
+                    "{label}: agent shared must see its own rebuild: {wire}"
+                );
+                assert!(
+                    !wire.contains("op-rb-op"),
+                    "{label}: agent shared must NOT see operator shared's rebuild: {wire}"
+                );
+                assert!(
+                    !wire.contains("op-rb-legacy"),
+                    "{label}: agent shared must NOT see legacy atlas.rebuild lacking operator: {wire}"
+                );
+            }
+            for (op_id, want_status) in [
+                ("op-rb-op", "NotFound"),
+                ("op-rb-legacy", "NotFound"),
+                ("op-rb-agent", "Committed"),
+            ] {
+                let rec = dispatch_exact(
+                    &mut plane,
+                    &shared_agent,
+                    &format!("rec-sh-{op_id}"),
+                    "op.reconcile",
+                    JsonValue::obj(vec![("op_id", JsonValue::str_val(op_id))]),
+                );
+                assert_eq!(code(&rec), "ok", "{rec:?}");
+                assert_eq!(
+                    data(&rec).get("status").and_then(JsonValue::as_str),
+                    Some(want_status),
+                    "agent shared op.reconcile({op_id}): {rec:?}"
+                );
+            }
+            // Bob sees none of the three.
+            for op_id in ["op-rb-op", "op-rb-legacy", "op-rb-agent"] {
+                let rec = dispatch_exact(
+                    &mut plane,
+                    &bob,
+                    &format!("rec-bob-{op_id}"),
+                    "op.reconcile",
+                    JsonValue::obj(vec![("op_id", JsonValue::str_val(op_id))]),
+                );
+                assert_eq!(
+                    data(&rec).get("status").and_then(JsonValue::as_str),
+                    Some("NotFound"),
+                    "bob must not see {op_id}: {rec:?}"
+                );
+            }
+            // Operator `"shared"` still sees all three.
+            let op_aq = dispatch_exact(
+                &mut plane,
+                &shared_op,
+                "q-op-aq",
+                "atlas.query",
+                JsonValue::obj(vec![]),
+            )
+            .to_canonical_string();
+            for op_id in ["op-rb-op", "op-rb-legacy", "op-rb-agent"] {
+                assert!(
+                    op_aq.contains(op_id),
+                    "operator must see `{op_id}` in atlas.query"
+                );
+            }
+            plane.remove();
+        }
+
+        // Point 7: WRONG_CHANNEL text on oper.sock and nerve.sock.
+        {
+            let (root, jail) = profile("p59697-p7");
+            let server = HostedServer::start(jail).unwrap();
+            let mut oper = FosUnixClient::new(server.operator_socket().to_owned());
+            let bad_oper = oper
+                .call(
+                    "op",
+                    true,
+                    "op-wrong-oper",
+                    "mail.send",
+                    JsonValue::obj(vec![]),
+                )
+                .unwrap();
+            assert_eq!(code(&bad_oper), "WRONG_CHANNEL", "{bad_oper:?}");
+            let oper_msg = bad_oper
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            assert!(
+                !oper_msg.contains("nothing else is done there"),
+                "stale WRONG_CHANNEL text still present: {oper_msg}"
+            );
+            for method in [
+                "approval.list",
+                "approval.status",
+                "approval.vote",
+                "atlas.query",
+                "atlas.rebuild",
+                "plane.doctor",
+                "session.end",
+                "session.register",
+            ] {
+                assert!(
+                    oper_msg.contains(method),
+                    "oper.sock WRONG_CHANNEL message must name `{method}`: {oper_msg}"
+                );
+            }
+
+            let mut nerve = FosUnixClient::new(server.nerve_socket().to_owned());
+            let bad_nerve = nerve
+                .call(
+                    "ann",
+                    true,
+                    "op-wrong-nerve",
+                    "approval.vote",
+                    JsonValue::obj(vec![]),
+                )
+                .unwrap();
+            assert_eq!(code(&bad_nerve), "WRONG_CHANNEL", "{bad_nerve:?}");
+            let nerve_msg = bad_nerve
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            assert!(
+                nerve_msg.contains("approval.vote") && nerve_msg.contains("operator's socket"),
+                "nerve.sock WRONG_CHANNEL message unexpected: {nerve_msg}"
+            );
+
+            assert!(server.shutdown().unwrap());
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// Mail #59912:
+    /// - A non-operator `anchor.export-verify` over 2,500 visible records builds the scoped
+    ///   chain strictly in memory (never creating `scoped-export-src-tmp` and doing O(1) disk
+    ///   syncs for the restore drill rather than O(N) per-record syncs), leaving the profile
+    ///   folder listing unchanged.
+    /// - When `verify_prefix_chain` fails on a tampered record at a high raw sequence number,
+    ///   `anchor.export-verify`, `anchor.as-of`, and `anchor.verify` keep their error codes
+    ///   without disclosing the raw sequence number in the message.
+    #[test]
+    fn fos_59912_scoped_export_verify_builds_in_memory_and_hides_raw_tamper_seq() {
+        use crate::witness::{DiskStep, settle_tests};
+        use std::sync::{Arc, Mutex};
+
+        let mut plane = Plane::new("p59912-inmem");
+        plane.state.faults_mut().lease_clock_ms = Some(1_700_000_000_000);
+        let ann = introduce(&mut plane, "ann", "d-ann-59912");
+        let bob = introduce(&mut plane, "bob", "d-bob-59912");
+
+        // Add hidden letters for Ann so Bob's raw positions diverge from his visible count.
+        for i in 0..100 {
+            send_hidden_mail(&mut plane, &ann, i);
+        }
+
+        // Batch-append 2,500 records that everybody may see (1 sync total).
+        let mut batch = Vec::with_capacity(2_500);
+        for i in 0..2_500usize {
+            batch.push((
+                format!("op-bob-bulk-{i}"),
+                "bob".to_string(),
+                WitnessKind::SessionEvent,
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val("edit.refused")),
+                    ("reason", JsonValue::str_val("EXFIL_REFUSED")),
+                    ("path", JsonValue::str_val(format!("bulk/{i}"))),
+                ]),
+            ));
+        }
+        plane.state.witness.append_batch(&batch).unwrap();
+        plane.state.catch_up().unwrap();
+
+        let cap = dispatch_exact(
+            &mut plane,
+            &bob,
+            "bob-cap-59912",
+            "anchor.capture",
+            JsonValue::obj(vec![
+                ("anchor_id", JsonValue::str_val("bob-a-59912")),
+                ("table", JsonValue::str_val("atlas")),
+            ]),
+        );
+        assert_eq!(code(&cap), "ok", "{cap:?}");
+        let scoped_head = data(&cap)
+            .get("cut_seq")
+            .and_then(JsonValue::as_u64)
+            .unwrap();
+        assert!(
+            scoped_head >= 2_500,
+            "expected >= 2500 visible records, got {scoped_head}"
+        );
+
+        let list_dir = |dir: &std::path::Path| -> Vec<String> {
+            let mut entries: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            entries.sort();
+            entries
+        };
+        let before_entries = list_dir(&plane.root);
+
+        let steps = Arc::new(Mutex::new(Vec::<DiskStep>::new()));
+        let saw_scoped_tmp = Arc::new(Mutex::new(false));
+        let steps_c = Arc::clone(&steps);
+        let saw_tmp_c = Arc::clone(&saw_scoped_tmp);
+        let scoped_tmp_path = plane.root.join("scoped-export-src-tmp");
+        let mut export_reply = None;
+        settle_tests::watch(
+            move |step| {
+                steps_c.lock().unwrap().push(step);
+                if scoped_tmp_path.exists() {
+                    *saw_tmp_c.lock().unwrap() = true;
+                }
+            },
+            || {
+                export_reply = Some(dispatch_exact(
+                    &mut plane,
+                    &bob,
+                    "bob-exp-59912",
+                    "anchor.export-verify",
+                    JsonValue::obj(vec![]),
+                ));
+            },
+        );
+        let export_reply = export_reply.unwrap();
+        assert_eq!(code(&export_reply), "ok", "{export_reply:?}");
+        let exp_data = data(&export_reply);
+        assert!(
+            exp_data
+                .get("prefix_seq")
+                .and_then(JsonValue::as_u64)
+                .is_some_and(|n| n >= 2_500),
+            "{exp_data:?}"
+        );
+        assert_eq!(
+            exp_data.get("deterministic_bytes"),
+            Some(&JsonValue::Bool(true))
+        );
+        assert_eq!(
+            exp_data.get("offline_verified"),
+            Some(&JsonValue::Bool(true))
+        );
+        assert_eq!(
+            exp_data.get("fresh_restore_matches"),
+            Some(&JsonValue::Bool(true))
+        );
+
+        let observed_steps = steps.lock().unwrap().clone();
+        let syncs = observed_steps
+            .iter()
+            .filter(|s| **s == DiskStep::Sync)
+            .count();
+        let writes = observed_steps
+            .iter()
+            .filter(|s| **s == DiskStep::Write)
+            .count();
+        assert!(
+            !*saw_scoped_tmp.lock().unwrap(),
+            "scoped-export-src-tmp must never be created during anchor.export-verify"
+        );
+        assert!(
+            syncs <= 8 && writes <= 8,
+            "anchor.export-verify must not write/sync per record (got syncs={syncs}, writes={writes})"
+        );
+        assert_eq!(
+            list_dir(&plane.root),
+            before_entries,
+            "profile directory listing changed after anchor.export-verify"
+        );
+
+        // Tamper the record at Bob's anchored raw sequence number (> scoped_head + 300 after
+        // Ann's 100 hidden letters) and confirm CHAIN_TAMPERED / ANCHOR_ERROR never disclose
+        // that raw sequence number.
+        let raw_cut = plane
+            .state
+            .atlas
+            .visible_seq_map(&bob)
+            .raw_seq_for_position(scoped_head)
+            .expect("raw seq for Bob's anchored scoped_head");
+        assert!(
+            raw_cut > scoped_head + 300,
+            "raw={raw_cut} scoped={scoped_head}"
+        );
+        let raw_cut_text = raw_cut.to_string();
+        plane
+            .state
+            .witness
+            .tamper_record_prev_hash_for_test(raw_cut);
+
+        let exp_tampered = dispatch_exact(
+            &mut plane,
+            &bob,
+            "bob-exp-tampered-59912",
+            "anchor.export-verify",
+            JsonValue::obj(vec![]),
+        );
+        assert_eq!(code(&exp_tampered), "CHAIN_TAMPERED", "{exp_tampered:?}");
+        let exp_msg = exp_tampered
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        assert!(
+            !exp_msg.contains(&raw_cut_text),
+            "anchor.export-verify CHAIN_TAMPERED leaked raw seq {raw_cut_text}: {exp_msg}"
+        );
+
+        let asof_tampered = dispatch_exact(
+            &mut plane,
+            &bob,
+            "bob-asof-tampered-59912",
+            "anchor.as-of",
+            JsonValue::obj(vec![
+                ("cut_seq", JsonValue::from(scoped_head)),
+                ("table", JsonValue::str_val("atlas")),
+            ]),
+        );
+        assert_eq!(code(&asof_tampered), "ANCHOR_ERROR", "{asof_tampered:?}");
+        let asof_msg = asof_tampered
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        assert!(
+            !asof_msg.contains(&raw_cut_text),
+            "anchor.as-of error leaked raw seq {raw_cut_text}: {asof_msg}"
+        );
+
+        let ver_tampered = dispatch_exact(
+            &mut plane,
+            &bob,
+            "bob-ver-tampered-59912",
+            "anchor.verify",
+            JsonValue::obj(vec![("anchor_id", JsonValue::str_val("bob-a-59912"))]),
+        );
+        assert_eq!(code(&ver_tampered), "CHAIN_TAMPERED", "{ver_tampered:?}");
+        let ver_msg = ver_tampered
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        assert!(
+            !ver_msg.contains(&raw_cut_text),
+            "anchor.verify CHAIN_TAMPERED leaked raw seq {raw_cut_text}: {ver_msg}"
+        );
+        for told in [exp_msg, asof_msg, ver_msg] {
+            assert!(
+                told.contains("a log of this profile is damaged") && !told.contains("blake3:"),
+                "an agent is told more than that the log is damaged: {told}"
+            );
+            assert!(
+                !told.contains(|c: char| c.is_ascii_digit()),
+                "a number in what an agent is told of the damage: {told}"
+            );
+        }
+        let whole = plane.call("op", "anchor.export-verify", vec![]);
+        assert!(
+            whole.to_canonical_string().contains(&raw_cut_text),
+            "an operator is not told where the damage is: {whole:?}"
+        );
+
+        plane.remove();
+    }
+
+    /// What two planes give, which differ in the letters that Ann sent and Bob may not see.
+    /// They have one clock, one folder and one plan for the names of operations, one after
+    /// the other, so whatever differs comes from the letters.
+    fn beside_hidden_letters<T>(tag: &str, world: impl Fn(&mut Plane, usize) -> T) -> [T; 2] {
+        let root = crate::witness::short_test_dir(tag);
+        let both = [0, 100].map(|letters| {
+            plan_op_ids();
+            CLOCK.set(Some(1_790_000_000_000));
+            let mut plane = Plane::at(&root);
+            let before = plane.state.witness.head_seq();
+            let given = world(&mut plane, letters);
+            let raw = plane.state.witness.head_seq();
+            plane.remove();
+            CLOCK.set(None);
+            random_op_ids();
+            (given, raw - before)
+        });
+        let [(alone, few), (beside, many)] = both;
+        assert!(many >= few + 100, "no hidden record: {few} {many}");
+        [alone, beside]
+    }
+
+    /// Mail #60212: each whole reply that Bob gets, and each refusal, is the same whether or
+    /// not Ann sends letters that he may not see, before his calls and between them. An
+    /// operator's replies differ, so the comparison can tell.
+    #[test]
+    fn fos_60212_each_reply_is_the_same_beside_hidden_letters() {
+        let [alone, beside] = beside_hidden_letters("p60212", |plane, letters| {
+            let ann = introduce(plane, "ann", "d-ann-60212");
+            let bob = introduce(plane, "bob", "d-bob-60212");
+            let op = Caller::local("op");
+            for i in 0..letters {
+                send_hidden_mail(plane, &ann, i);
+            }
+            let mut replies = Vec::new();
+            let mut hidden = letters;
+            let mut ask =
+                |plane: &mut Plane, who: &Caller, want: &str, method: &str, args: Args| {
+                    let op_id = format!("{}-{}", who.principal, replies.len());
+                    let reply = dispatch_exact(plane, who, &op_id, method, JsonValue::obj(args));
+                    assert_eq!(code(&reply), want, "{method}: {reply:?}");
+                    replies.push((
+                        who.operator,
+                        format!("{method} {}", reply.to_canonical_string()),
+                    ));
+                    if letters > 0 {
+                        send_hidden_mail(plane, &ann, hidden);
+                        hidden += 1;
+                    }
+                    reply
+                };
+            let number = |n: u64| JsonValue::from(n);
+            let edit = |path: &str, content: &str, key: &str| {
+                words(&[
+                    ("path", path),
+                    ("content", content),
+                    ("idempotency_key", key),
+                ])
+            };
+            let carve = vec![("agent", JsonValue::str_val("bob")), ("amount", number(80))];
+            ask(plane, &bob, "ok", "workspace.budget.carve", carve);
+            let path = words(&[("path", "a.txt")]);
+            ask(plane, &bob, "ok", "workspace.lease.acquire", path);
+            ask(
+                plane,
+                &bob,
+                "ok",
+                "workspace.edit",
+                edit("a.txt", "1", "k-1"),
+            );
+            // The same key again, and what became of it.
+            ask(
+                plane,
+                &bob,
+                "ok",
+                "workspace.edit",
+                edit("a.txt", "1", "k-1"),
+            );
+            let key = words(&[("idempotency_key", "k-1")]);
+            ask(plane, &bob, "ok", "workspace.edit.status", key);
+            let mut dry = edit("a.txt", "2", "k-dry");
+            dry.push(("dry_run", JsonValue::Bool(true)));
+            ask(plane, &bob, "ok", "workspace.edit", dry);
+            ask(
+                plane,
+                &bob,
+                "ok",
+                "workspace.edit",
+                edit("a.txt", "2", "k-2"),
+            );
+            let reconcile = words(&[("op_id", "bob-2")]);
+            ask(plane, &bob, "ok", "op.reconcile", reconcile);
+            ask(
+                plane,
+                &bob,
+                "ok",
+                "workspace.undo",
+                words(&[("agent", "bob")]),
+            );
+            ask(plane, &bob, "ok", "workspace.lease.list", vec![]);
+            ask(
+                plane,
+                &bob,
+                "ok",
+                "workspace.fork",
+                words(&[("branch", "b")]),
+            );
+            let forked = words(&[("branch", "b"), ("path", "a.txt"), ("content", "3")]);
+            ask(plane, &bob, "ok", "workspace.fork.edit", forked);
+            ask(
+                plane,
+                &bob,
+                "ok",
+                "workspace.promote",
+                words(&[("branch", "b")]),
+            );
+            let run = |id: &str| {
+                vec![
+                    ("run_id", JsonValue::str_val(id)),
+                    ("agents", number(2)),
+                    ("per_agent_budget", number(5)),
+                ]
+            };
+            ask(plane, &bob, "ok", "workspace.swarm.run", run("sw"));
+            let status = || words(&[("run_id", "sw")]);
+            ask(plane, &bob, "ok", "workspace.swarm.status", status());
+            let object = words(&[("root_name", "r"), ("content", "c")]);
+            ask(plane, &bob, "ok", "depot.publish", object);
+            let letter = [("recipient", "dave"), ("subject", "s"), ("body", "b")];
+            let mut letter = words(&letter);
+            letter.push(("idempotency_key", JsonValue::str_val("k-mail")));
+            ask(plane, &bob, "ok", "mail.send", letter);
+            ask(plane, &bob, "ok", "mail.inbox", vec![]);
+            ask(
+                plane,
+                &bob,
+                "ok",
+                "anchor.capture",
+                words(&[("anchor_id", "a")]),
+            );
+            ask(
+                plane,
+                &bob,
+                "ok",
+                "anchor.verify",
+                words(&[("anchor_id", "a")]),
+            );
+
+            // What nobody asked for, and a position that he does not see yet.
+            let mut unknown = vec![("amount", number(5))];
+            unknown.push(("approval_op_id", JsonValue::str_val("nobody")));
+            ask(plane, &bob, "APPROVAL_REQUIRED", "exposure.grant", unknown);
+            let seen = ask(plane, &bob, "ok", "atlas.query", vec![]);
+            let seen = data(&seen).get("applied_seq").and_then(JsonValue::as_u64);
+            let seen = seen.unwrap();
+            let compact = |through: u64| vec![("compact_through_seq", number(through))];
+            let method = "workspace.idem.compact";
+            ask(plane, &bob, "INVALID_INPUT", method, compact(seen + 1));
+            ask(plane, &bob, "APPROVAL_REQUIRED", method, compact(seen));
+            let asked = |id: &str, through: u64| {
+                let mut args = words(&[
+                    ("operation_id", id),
+                    ("effect_method", method),
+                    ("compensation_summary", "none"),
+                    ("presence_nonce", "nonce"),
+                ]);
+                let effect_args = format!("{{\"compact_through_seq\":\"{through}\"}}");
+                args.push(("effect_args", JsonValue::str_val(effect_args)));
+                args
+            };
+            let past = asked("late", seen + 1);
+            ask(plane, &bob, "INVALID_INPUT", "approval.challenge", past);
+            let challenge = ask(plane, &bob, "ok", "approval.challenge", asked("mine", seen));
+            let digest = data(&challenge).get("canonical_digest").cloned();
+            let digest = digest.unwrap();
+            let mut vote = words(&[
+                ("operation_id", "mine"),
+                ("signed_challenge_digest", digest.as_str().unwrap()),
+                ("presented_compensation_summary", "none"),
+                ("presence_nonce", "nonce"),
+            ]);
+            vote.push(("approved", JsonValue::Bool(true)));
+            ask(plane, &op, "ok", "approval.vote", vote);
+            let mine = || words(&[("operation_id", "mine")]);
+            ask(plane, &bob, "ok", "approval.status", mine());
+            ask(plane, &bob, "ok", "approval.list", vec![]);
+            let mut approved = compact(seen);
+            approved.push(("approval_op_id", JsonValue::str_val("mine")));
+            ask(plane, &bob, "ok", method, approved);
+            ask(plane, &bob, "ok", "approval.status", mine());
+
+            // A run whose end is not in the log. The refusal tells where it began.
+            let mut records = plane.state.witness.records().iter();
+            let began = records.find(|rec| {
+                let run = rec.payload.get("run_id").and_then(JsonValue::as_str);
+                rec.kind == WitnessKind::OpIntent && run == Some("sw")
+            });
+            let JsonValue::Object(mut began) = began.unwrap().payload.clone() else {
+                panic!("no intent of the run");
+            };
+            began.insert("run_id".into(), JsonValue::str_val("stuck"));
+            let (kind, began) = (WitnessKind::OpIntent, JsonValue::Object(began));
+            let state = &mut plane.state;
+            state
+                .record_and_apply("op-swarm-stuck-1", "bob", kind, began)
+                .unwrap();
+            let stuck = words(&[("run_id", "stuck")]);
+            let method = "workspace.swarm.status";
+            let open = ask(plane, &bob, "OUTCOME_UNKNOWN", method, stuck);
+            let open = open.to_canonical_string();
+            assert!(open.contains("witness_head_seq"), "{open}");
+            for method in [
+                "session.replay",
+                "workspace.atlas",
+                "workspace.situation",
+                "atlas.query",
+                "anchor.export-verify",
+                "capsule.assemble",
+                "plane.doctor",
+            ] {
+                ask(plane, &bob, "ok", method, vec![]);
+            }
+            ask(plane, &op, "ok", "atlas.query", vec![]);
+            ask(plane, &op, "ok", "workspace.situation", vec![]);
+            replies
+        });
+        assert_eq!(alone.len(), beside.len());
+        let mut told = 0;
+        for ((operator, one), (_, other)) in alone.iter().zip(&beside) {
+            if *operator {
+                told += usize::from(one != other);
+            } else {
+                assert_eq!(one, other);
+            }
+        }
+        assert!(told >= 2, "an operator sees no hidden record either");
+    }
+
+    /// Mail #60361: the digest of the whole view changes with letters that an agent may not see.
+    /// So no answer to Bob has it, nor the answer to a repetition, nor what became of a request,
+    /// nor the record of his change, which other sessions read. An operator gets it.
+    #[test]
+    fn fos_60361_no_agent_gets_the_digest_of_the_whole_view() {
+        let mut plane = Plane::new("p60361");
+        let bob = introduce(&mut plane, "bob", "d-bob-60361");
+        let op = Caller::local("op");
+        let shows = |value: &JsonValue| value.to_canonical_string().contains("atlas_cut_digest");
+        let told = |plane: &mut Plane, who: &Caller, op_id: &str, method: &str, args: &Args| {
+            let args = JsonValue::obj(args.clone());
+            let reply = dispatch_exact(plane, who, op_id, method, args);
+            assert_eq!(code(&reply), "ok", "{method} {op_id}: {reply:?}");
+            shows(&reply)
+        };
+        let asked = words(&[
+            ("operation_id", "epoch"),
+            ("effect_method", "workspace.epoch.advance"),
+            ("effect_args", r#"{"epoch":"2"}"#),
+            ("compensation_summary", "none"),
+            ("presence_nonce", "nonce"),
+        ]);
+        let method = "approval.challenge";
+        let asked = dispatch_exact(&mut plane, &bob, "bob-ask", method, JsonValue::obj(asked));
+        let asked = data(&asked);
+        let digest = asked.get("canonical_digest").and_then(JsonValue::as_str);
+        let mut vote = words(&[
+            ("operation_id", "epoch"),
+            ("signed_challenge_digest", digest.unwrap()),
+            ("presented_compensation_summary", "none"),
+            ("presence_nonce", "nonce"),
+        ]);
+        vote.push(("approved", JsonValue::Bool(true)));
+        assert!(!told(&mut plane, &op, "op-vote", "approval.vote", &vote));
+
+        let number = |n: u64| JsonValue::from(n);
+        let on = || words(&[("path", "a.txt")]);
+        let branch = |name: &str| words(&[("branch", name)]);
+        let edit = [
+            ("path", "a.txt"),
+            ("content", "1"),
+            ("idempotency_key", "k"),
+        ];
+        let forked = [("branch", "b"), ("path", "a.txt"), ("content", "3")];
+        let changes = [
+            (
+                "workspace.budget.carve",
+                vec![("agent", text("bob")), ("amount", number(80))],
+            ),
+            ("workspace.lease.acquire", on()),
+            ("workspace.edit", words(&edit)),
+            ("workspace.lease.renew", on()),
+            ("workspace.undo", words(&[("agent", "bob")])),
+            ("workspace.fork", branch("b")),
+            ("workspace.fork.edit", words(&forked)),
+            ("workspace.promote", branch("b")),
+            ("workspace.fork", branch("c")),
+            ("workspace.discard", branch("c")),
+            ("workspace.lease.release", on()),
+            (
+                "workspace.epoch.advance",
+                vec![("epoch", number(2)), ("approval_op_id", text("epoch"))],
+            ),
+        ];
+        for (at, (method, args)) in changes.iter().enumerate() {
+            let op_id = format!("bob-{at}");
+            // Without a key, the same call again is a new request.
+            let keyed = Method::named(method).unwrap().contract().keyed;
+            for time in ["first", "again"].into_iter().take(1 + usize::from(keyed)) {
+                let shown = told(&mut plane, &bob, &op_id, method, args);
+                assert!(!shown, "{method} {time}");
+            }
+            let of = words(&[("op_id", &op_id)]);
+            let settled = format!("bob-{at}-settled");
+            let shown = told(&mut plane, &bob, &settled, "op.reconcile", &of);
+            assert!(!shown, "{method} settled");
+        }
+        let kept = |plane: &Plane| {
+            let records = plane.state.witness.records().iter();
+            let shown = records.filter(|rec| shows(&rec.payload));
+            shown.map(|rec| rec.op_id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(kept(&plane), Vec::<String>::new());
+
+        for time in ["first", "again"] {
+            let shown = told(&mut plane, &op, "op-fork", "workspace.fork", &branch("d"));
+            assert!(shown, "an operator does not get it {time}");
+        }
+        assert_eq!(kept(&plane), ["op-fork"]);
+        // That record stays, and Bob sees it: when he asks what became of it, and in his export.
+        let of = words(&[("op_id", "op-fork")]);
+        assert!(!told(&mut plane, &bob, "bob-asks", "op.reconcile", &of));
+        let atlas = &plane.state.atlas;
+        let seq_map = atlas.visible_seq_map(&bob);
+        let records = plane.state.witness.records().iter();
+        let seen = records.filter(|rec| rec.op_id == "op-fork" && atlas.can_read_record(&bob, rec));
+        let seen: Vec<_> = seen
+            .map(|rec| HostedState::scoped_record(rec, 1, &seq_map).1)
+            .collect();
+        assert!(!seen.is_empty() && !seen.iter().any(shows), "{seen:?}");
+        plane.remove();
+    }
+
+    /// Mail #60474: where the log is damaged counts the records of everybody.
+    #[test]
+    fn fos_60474_an_agent_does_not_learn_where_the_log_is_damaged() {
+        let mut plane = Plane::new("p60474");
+        let bob = introduce(&mut plane, "bob", "d-bob-60474");
+        let log = plane.root.join("witness.log");
+        let mut damaged = fs::read(&log).unwrap();
+        let last = damaged.len() - 2;
+        damaged[last] = b'!';
+        fs::write(&log, damaged).unwrap();
+        for (who, told) in [(&bob, false), (&Caller::local("op"), true)] {
+            let nothing = JsonValue::obj(vec![]);
+            let reply = dispatch_exact(&mut plane, who, "asks", "service.list", nothing);
+            assert_eq!(code(&reply), "WITNESS_CHAIN_TAMPERED", "{reply:?}");
+            let place = reply.to_canonical_string().contains("witness record ");
+            assert_eq!(place, told, "{reply:?}");
+        }
+        plane.remove();
+    }
+
+    /// Mail #59941 (2): what Bob exports has the same records and the same size whether or
+    /// not Ann sent 100 letters that he may not see. His own publication and compaction and
+    /// a cut are in it, whose records have raw places, and the cut has a raw offset.
+    #[test]
+    fn fos_59941_an_export_tells_nothing_of_hidden_work() {
+        let [alone, beside] = beside_hidden_letters("p59941-exp", |plane, letters| {
+            let ann = introduce(plane, "ann", "d-ann-41");
+            let bob = introduce(plane, "bob", "d-bob-41");
+            for i in 0..letters {
+                send_hidden_mail(plane, &ann, i);
+            }
+            let ask = |plane: &mut Plane, op_id: &str, method: &str, args: Args| {
+                let reply = dispatch_exact(plane, &bob, op_id, method, JsonValue::obj(args));
+                assert_eq!(code(&reply), "ok", "{method}: {reply:?}");
+                data(&reply)
+            };
+            let carve = vec![
+                ("agent", JsonValue::str_val("bob")),
+                ("amount", JsonValue::Int(40)),
+            ];
+            ask(plane, "bob-carve-41", "workspace.budget.carve", carve);
+            let path = words(&[("path", "f.txt")]);
+            ask(plane, "bob-lease-41", "workspace.lease.acquire", path);
+            let edit = [
+                ("path", "f.txt"),
+                ("content", "one"),
+                ("idempotency_key", "k"),
+            ];
+            ask(plane, "bob-edit-41", "workspace.edit", words(&edit));
+            let object = words(&[("root_name", "r-41"), ("content", "c-41")]);
+            ask(plane, "bob-publish-41", "depot.publish", object);
+            let anchor = words(&[("anchor_id", "a-41")]);
+            ask(plane, "bob-anchor-41", "anchor.capture", anchor);
+            // As `workspace.idem.compact` writes it, whose way needs an approval.
+            let compacted = JsonValue::obj(vec![
+                ("event", JsonValue::str_val("workspace.idem.compact")),
+                (
+                    "compact_through_seq",
+                    JsonValue::from(plane.state.witness.head_seq()),
+                ),
+                ("compacted_keys", JsonValue::Int(1)),
+                ("retained_unresolved", JsonValue::Int(0)),
+            ]);
+            let written = WitnessKind::SessionEvent;
+            let state = &mut plane.state;
+            state
+                .record_and_apply("bob-compact-41", "bob", written, compacted)
+                .unwrap();
+            let count = letters as u64;
+            let cut = JsonValue::obj(vec![
+                ("event", JsonValue::str_val("log.cut")),
+                ("log", JsonValue::str_val(WITNESS_FILE)),
+                ("offset", JsonValue::from(4096 + count)),
+                ("bytes", JsonValue::from(7 + count)),
+                (
+                    "blake3",
+                    JsonValue::str_val(blake3_hex(count.to_string().as_bytes())),
+                ),
+                ("copied", JsonValue::Bool(true)),
+            ]);
+            let name = format!("log.cut:{WITNESS_FILE}:{count}");
+            state
+                .record_and_apply(&name, "hosted-plane", WitnessKind::SessionEvent, cut)
+                .unwrap();
+            let exported = ask(plane, "bob-export-41", "anchor.export-verify", vec![]);
+            assert_eq!(
+                exported.get("fresh_restore_matches"),
+                Some(&JsonValue::Bool(true)),
+                "{exported:?}"
+            );
+            let seq_map = plane.state.atlas.visible_seq_map(&bob);
+            let mut seen = Vec::new();
+            for rec in plane.state.witness.records() {
+                if plane.state.atlas.can_read_record(&bob, rec) {
+                    let seq = seen.len() as u64 + 1;
+                    let (name, payload) = HostedState::scoped_record(rec, seq, &seq_map);
+                    let payload = payload.to_canonical_string();
+                    seen.push(format!("{name} {} {:?} {payload}", rec.principal, rec.kind));
+                }
+            }
+            (seen, exported)
+        });
+        for (a, b) in alone.0.iter().zip(&beside.0) {
+            assert_eq!(a, b);
+        }
+        assert_eq!(alone.0.len(), beside.0.len());
+        assert_eq!(alone.1, beside.1);
+        let prefix = alone.1.get("prefix_seq").and_then(JsonValue::as_u64);
+        assert_eq!(prefix, Some(alone.0.len() as u64));
+    }
+
+    /// Mail #60212: a request for an approval belongs to who asked. Another agent neither
+    /// takes its place, which would throw the votes away, nor learns what became of it.
+    #[test]
+    fn fos_60212_nobody_takes_the_place_of_a_request_of_another() {
+        let mut plane = Plane::new("p60212-own");
+        let ann = introduce(&mut plane, "ann", "d-ann-own");
+        let bob = introduce(&mut plane, "bob", "d-bob-own");
+        let op = Caller::local("op");
+        let grant = || {
+            vec![
+                ("amount", JsonValue::Int(125)),
+                ("approval_op_id", JsonValue::str_val("appr")),
+            ]
+        };
+        let asks = |plane: &mut Plane, who: &Caller, at: u32, nonce: &str| {
+            let args = words(&[
+                ("operation_id", "appr"),
+                ("effect_method", "exposure.grant"),
+                ("effect_args", r#"{"amount":"125"}"#),
+                ("compensation_summary", "give it back"),
+                ("presence_nonce", nonce),
+            ]);
+            let op_id = format!("{}-ask-{at}", who.principal);
+            dispatch_exact(
+                plane,
+                who,
+                &op_id,
+                "approval.challenge",
+                JsonValue::obj(args),
+            )
+        };
+        let asked = asks(&mut plane, &ann, 1, "nonce-1");
+        assert_eq!(code(&asked), "ok", "{asked:?}");
+        // Ann can ask again, and the later request counts.
+        let asked = asks(&mut plane, &ann, 2, "nonce-2");
+        let digest = data(&asked).get("canonical_digest").cloned().unwrap();
+        let mut vote = words(&[
+            ("operation_id", "appr"),
+            ("signed_challenge_digest", digest.as_str().unwrap()),
+            ("presented_compensation_summary", "give it back"),
+            ("presence_nonce", "nonce-2"),
+        ]);
+        vote.push(("approved", JsonValue::Bool(true)));
+        let args = JsonValue::obj(vote);
+        let voted = dispatch_exact(&mut plane, &op, "op-vote", "approval.vote", args);
+        assert_eq!(code(&voted), "ok", "{voted:?}");
+
+        let records = plane.state.witness.head_seq();
+        let refused = asks(&mut plane, &bob, 1, "nonce-3");
+        assert_eq!(code(&refused), "OP_ID_CONFLICT", "{refused:?}");
+        assert_eq!(plane.state.witness.head_seq(), records, "{refused:?}");
+        let args = JsonValue::obj(grant());
+        let used = dispatch_exact(&mut plane, &ann, "ann-use", "exposure.grant", args);
+        assert_eq!(code(&used), "ok", "Bob's request took Ann's vote: {used:?}");
+        // Used up, it looks the same to Bob, and Ann is told by what.
+        assert_eq!(asks(&mut plane, &bob, 2, "nonce-3"), refused);
+        let spent = asks(&mut plane, &ann, 3, "nonce-4");
+        assert_eq!(code(&spent), "APPROVAL_ALREADY_CONSUMED", "{spent:?}");
+        assert!(spent.to_canonical_string().contains("ann-use"), "{spent:?}");
+        plane.remove();
+    }
+
+    /// Mail #59941 (3): of an approval that somebody else asked for, an agent learns no
+    /// more than of one that nobody asked for, and it stays unused.
+    #[test]
+    fn fos_59941_a_foreign_and_an_unknown_approval_get_one_refusal() {
+        let mut plane = Plane::new("p59941-appr");
+        let ann = introduce(&mut plane, "ann", "d-ann-41b");
+        let bob = introduce(&mut plane, "bob", "d-bob-41b");
+        let asked = dispatch_exact(
+            &mut plane,
+            &ann,
+            "ann-ask-41",
+            "approval.challenge",
+            JsonValue::obj(words(&[
+                ("operation_id", "appr-41"),
+                ("effect_method", "exposure.grant"),
+                ("effect_args", r#"{"amount":"125"}"#),
+                ("compensation_summary", "give it back"),
+                ("presence_nonce", "nonce-41"),
+            ])),
+        );
+        let digest = data(&asked);
+        let digest = digest.get("canonical_digest").and_then(JsonValue::as_str);
+        let vote = JsonValue::obj(vec![
+            ("operation_id", JsonValue::str_val("appr-41")),
+            (
+                "signed_challenge_digest",
+                JsonValue::str_val(digest.unwrap()),
+            ),
+            (
+                "presented_compensation_summary",
+                JsonValue::str_val("give it back"),
+            ),
+            ("presence_nonce", JsonValue::str_val("nonce-41")),
+            ("approved", JsonValue::Bool(true)),
+        ]);
+        let voted = dispatch_exact(
+            &mut plane,
+            &Caller::local("op"),
+            "op-vote-41",
+            "approval.vote",
+            vote,
+        );
+        assert_eq!(code(&voted), "ok", "{voted:?}");
+
+        let grant = |amount: i64, approval: &str| {
+            JsonValue::obj(vec![
+                ("amount", JsonValue::Int(amount)),
+                ("approval_op_id", JsonValue::str_val(approval)),
+            ])
+        };
+        let refusal = |plane: &mut Plane, amount: i64, approval: &str| {
+            let op_id = format!("bob-try-{amount}-{approval}");
+            let args = grant(amount, approval);
+            let reply = dispatch_exact(plane, &bob, &op_id, "exposure.grant", args);
+            assert_eq!(code(&reply), "APPROVAL_REQUIRED", "{reply:?}");
+            let error = reply.get("error").unwrap().to_canonical_string();
+            error.replace(approval, "<approval>")
+        };
+        let unknown = refusal(&mut plane, 125, "nobody-41");
+        assert!(unknown.contains("<approval>"), "{unknown}");
+        assert_eq!(refusal(&mut plane, 125, "appr-41"), unknown);
+        assert_eq!(refusal(&mut plane, 7, "appr-41"), unknown);
+
+        // How far it is, and nothing of what it would do or who asked.
+        let name = || JsonValue::obj(words(&[("operation_id", "appr-41")]));
+        let shown = dispatch_exact(&mut plane, &bob, "bob-look-41", "approval.status", name());
+        assert!(
+            shown.to_canonical_string().contains("REQUEST_OF_ANOTHER"),
+            "{shown:?}"
+        );
+        let JsonValue::Object(fields) = data(&shown) else {
+            panic!("{shown:?}");
+        };
+        let fields: Vec<&str> = fields.keys().map(String::as_str).collect();
+        assert_eq!(
+            fields,
+            [
+                "admitted_count",
+                "consumed",
+                "expires_at_ms",
+                "operation_id",
+                "ready_for_execution"
+            ]
+        );
+
+        // Ann still has it, and an operator is told what is wrong.
+        let op = Caller::local("op");
+        let foreign = dispatch_exact(
+            &mut plane,
+            &op,
+            "op-try-41",
+            "exposure.grant",
+            grant(125, "appr-41"),
+        );
+        assert_eq!(code(&foreign), "APPROVAL_EFFECT_MISMATCH", "{foreign:?}");
+        let evidence = foreign.get("error").and_then(|e| e.get("evidence"));
+        let approved = evidence.and_then(|e| e.get("approved")).unwrap();
+        assert_eq!(
+            approved.get("method").and_then(JsonValue::as_str),
+            Some("exposure.grant"),
+            "{foreign:?}"
+        );
+        let used = dispatch_exact(
+            &mut plane,
+            &ann,
+            "ann-use-41",
+            "exposure.grant",
+            grant(125, "appr-41"),
+        );
+        assert_eq!(code(&used), "ok", "{used:?}");
+        // Used up, it is still no more than an unknown one to Bob, and Ann is told of it.
+        assert_eq!(refusal(&mut plane, 8, "appr-41"), unknown);
+        let again = dispatch_exact(
+            &mut plane,
+            &ann,
+            "ann-again-41",
+            "exposure.grant",
+            grant(125, "appr-41"),
+        );
+        assert_ne!(code(&again), "ok", "{again:?}");
+        assert!(
+            again.to_canonical_string().contains("ann-use-41"),
+            "{again:?}"
+        );
+        plane.remove();
+    }
+
+    /// Mail #59941 (6): the doctor tells an agent what is in order, and an operator how much
+    /// there is. What Ann publishes changes nothing in what Bob is told.
+    #[test]
+    fn fos_59941_a_doctor_counts_the_work_of_others_only_for_an_operator() {
+        let mut plane = Plane::new("p59941-doc");
+        let ann = introduce(&mut plane, "ann", "d-ann-41c");
+        let bob = introduce(&mut plane, "bob", "d-bob-41c");
+        let nothing = || JsonValue::obj(vec![]);
+        let ask = |plane: &mut Plane, who: &Caller, op_id: &str| {
+            let reply = dispatch_exact(plane, who, op_id, "plane.doctor", nothing());
+            assert_eq!(code(&reply), "ok", "{reply:?}");
+            data(&reply)
+        };
+        let publish = |name: &str| JsonValue::obj(words(&[("root_name", name), ("content", name)]));
+        for (at, content) in ["one", "two"].into_iter().enumerate() {
+            let op_id = format!("ann-publish-41-{at}");
+            let done = dispatch_exact(&mut plane, &ann, &op_id, "depot.publish", publish(content));
+            assert_eq!(code(&done), "ok", "{done:?}");
+        }
+        let op = Caller::local("op");
+        let (bob_before, op_before) = (
+            ask(&mut plane, &bob, "bob-doc-1"),
+            ask(&mut plane, &op, "op-doc-1"),
+        );
+        let done = dispatch_exact(
+            &mut plane,
+            &ann,
+            "ann-publish-41-x",
+            "depot.publish",
+            publish("three"),
+        );
+        assert_eq!(code(&done), "ok", "{done:?}");
+        let (bob_after, op_after) = (
+            ask(&mut plane, &bob, "bob-doc-2"),
+            ask(&mut plane, &op, "op-doc-2"),
+        );
+        assert_eq!(bob_before, bob_after);
+        assert_ne!(
+            op_before.get("findings"),
+            op_after.get("findings"),
+            "the findings count nothing, so this test shows nothing"
+        );
+        assert!(bob_after.get("observed_reads").is_none(), "{bob_after:?}");
+        assert!(op_after.get("observed_reads").is_some(), "{op_after:?}");
+        let findings = bob_after.get("findings").and_then(JsonValue::as_array);
+        for finding in findings.unwrap() {
+            if finding.get("check_id") == Some(&JsonValue::str_val("service_process_liveness")) {
+                assert!(finding.get("missing_prerequisites").is_some());
+                continue;
+            }
+            assert!(
+                finding.get("missing_prerequisites").is_none(),
+                "{finding:?}"
+            );
+            let detail = finding.get("detail").and_then(JsonValue::as_str).unwrap();
+            assert!(
+                !detail.contains(|c: char| c.is_ascii_digit()),
+                "a number in what an agent is told: {detail}"
+            );
+        }
+        plane.remove();
+    }
+
+    /// The same over the sockets: the name `op` alone makes nobody an operator.
+    #[test]
+    fn fos_59941_the_whole_report_of_the_doctor_comes_over_the_operators_socket() {
+        let (root, jail) = profile("p59941-sock");
+        let server = HostedServer::start(jail).unwrap();
+        let person = crate::terminal::Terminal::beside(server.operator_socket());
+        let reads = |socket: &Path| {
+            let mut client = FosUnixClient::new(socket.to_owned());
+            let nothing = JsonValue::obj(vec![]);
+            let reply = client.call("op", true, "op-doc-41", "plane.doctor", nothing);
+            let reply = reply.unwrap();
+            assert_eq!(code(&reply), "ok", "{reply:?}");
+            data(&reply).get("observed_reads").is_some()
+        };
+        assert!(reads(person.door()));
+        assert!(!reads(server.nerve_socket()));
+        assert!(server.shutdown().unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Mail #60361 (3.1): what shows the work of everybody needs a person on their socket.
+    /// To introduce a session and to end it does not.
+    #[test]
+    fn fos_60361_only_a_person_asks_on_the_socket_for_people() {
+        let mut plane = Plane::new("p60361-person");
+        let secret = crate::session::new_secret().unwrap();
+        let ask = |plane: &mut Plane, op_id: &str, method: Method, args: Args| {
+            let name = method.contract().name;
+            let request = JsonValue::obj(vec![
+                ("request_id", text(name)),
+                ("op_id", text(op_id)),
+                ("principal", text("op")),
+                ("session", text(&secret)),
+                ("tool_participating", JsonValue::Bool(true)),
+                ("method", text(name)),
+                ("args", JsonValue::obj(args)),
+            ]);
+            // Nobody can say which process this is.
+            let nobody = crate::session::Peer::default();
+            match plane.state.answer("fos", &request, true, nobody) {
+                DispatchOutcome::Reply(reply) => reply,
+                _ => panic!("no reply to {name}"),
+            }
+        };
+        // What every process may ask for tells it nothing of the end of the log (mail #60584).
+        let little = |reply: &JsonValue| {
+            let anchor = reply.get("meta").and_then(|meta| meta.get("anchor"));
+            let state = anchor.and_then(|anchor| anchor.get("state"));
+            assert_eq!(state, Some(&text("Unknown")), "{reply:?}");
+        };
+        let own = ask(&mut plane, "own", Method::SessionRegister, vec![]);
+        assert_eq!(code(&own), "ok");
+        little(&own);
+        let vote = words(&[
+            ("operation_id", "nothing"),
+            ("signed_challenge_digest", "blake3:1"),
+            ("presented_compensation_summary", "undo"),
+            ("presence_nonce", "n"),
+        ]);
+        let vote = ask(&mut plane, "vote", Method::ApprovalVote, vote);
+        assert_eq!(code(&vote), "UNKNOWN_CHALLENGE", "{vote:?}");
+        little(&vote);
+        let rebuild = Method::AtlasRebuild.contract().name;
+        let nothing = JsonValue::obj(vec![]);
+        let before = dispatch_exact(&mut plane, &Caller::local("op"), rebuild, rebuild, nothing);
+        assert_eq!(code(&before), "ok", "{before:?}");
+        let head = plane.state.witness.head_seq();
+        let mut asked = 0;
+        let nothing = JsonValue::obj(vec![]);
+        let shown = FOR_OPERATORS
+            .into_iter()
+            .filter(|m| needs_a_person(*m, &nothing));
+        let mut calls: Vec<(&str, Method, Args)> = shown.map(|m| ("new", m, vec![])).collect();
+        // Whoever names a session does not learn either whether there is one, and nothing of
+        // an operation of somebody else with this id.
+        for (op_id, name) in [("new", "op"), ("new", "nobody"), (rebuild, "op")] {
+            calls.push((op_id, Method::SessionEnd, vec![("name", text(name))]));
+        }
+        let preview = vec![("dry_run", JsonValue::Bool(true))];
+        calls.push(("new", Method::AtlasRebuild, preview));
+        for (op_id, method, args) in calls {
+            let reply = ask(&mut plane, op_id, method, args);
+            assert_eq!(code(&reply), "PERMISSION_DENIED", "{reply:?}");
+            assert!(!reply.to_canonical_string().contains("w1_"), "{reply:?}");
+            let why = reply.get("error").and_then(|e| e.get("message"));
+            let why = why.and_then(JsonValue::as_str).unwrap();
+            assert!(why.contains("nobody can say"), "{why}");
+            asked += 1;
+        }
+        assert!(asked >= 9, "{asked}");
+        assert_eq!(plane.state.witness.head_seq(), head);
+        let over = ask(&mut plane, "over", Method::SessionEnd, vec![]);
+        assert_eq!(code(&over), "ok");
+        little(&over);
+        // Where the log is damaged counts the records of everybody.
+        let log = plane.root.join("witness.log");
+        let mut damaged = fs::read(&log).unwrap();
+        let last = damaged.len() - 2;
+        damaged[last] = b'!';
+        fs::write(&log, damaged).unwrap();
+        let late = ask(&mut plane, "late", Method::SessionRegister, vec![]);
+        assert_eq!(code(&late), "WITNESS_CHAIN_TAMPERED", "{late:?}");
+        let place = late.to_canonical_string().contains("witness record ");
+        assert!(!place, "{late:?}");
+        plane.remove();
+    }
+
+    /// `plane.doctor` with non-empty `logs` (`not_writable`, `lost_refusals`, `cut_lines`):
+    /// an agent gets only which log and whether a cut line's bytes were copied, never
+    /// `by_method`, `offset`, `bytes`, `blake3`, filesystem paths, or OS error text. An
+    /// operator gets all of it.
+    ///
+    /// Catches `HostedState::logs_for` returning `logs_json()` unfiltered, leaking raw
+    /// refusal counts/paths/OS text in `not_writable`/`lost_refusals`/`cut_lines`, or
+    /// dropping `store`/`log`/`copied` that agents still need.
+    #[test]
+    fn fos_59941_doctor_logs_hide_counts_and_paths_from_agents() {
+        let mut plane = Plane::new("doc-logs");
+        let ann = introduce(&mut plane, "ann", "d-ann-doc-logs");
+        let bob = introduce(&mut plane, "bob", "d-bob-doc-logs");
+        let op = Caller::local("op");
+
+        for (op_id, name) in [("ann-pub-1", "seed-ok"), ("ann-pub-2", "cut-victim")] {
+            let reply = dispatch_exact(
+                &mut plane,
+                &ann,
+                op_id,
+                "depot.publish",
+                JsonValue::obj(words(&[("root_name", name), ("content", name)])),
+            );
+            assert_eq!(code(&reply), "ok", "{op_id}: {reply:?}");
+        }
+        // Two raw-export refusals so truncating the second line of `secrets-witness.log`
+        // leaves a non-zero offset and a valid first record.
+        for op_id in ["ann-raw-1", "ann-raw-2"] {
+            let reply = dispatch_exact(
+                &mut plane,
+                &ann,
+                op_id,
+                "secret.export-raw",
+                JsonValue::obj(words(&[("secret_id", "k")])),
+            );
+            assert_eq!(
+                code(&reply),
+                "RAW_BYTES_FORBIDDEN_OUTSIDE_CUSTODY",
+                "{op_id}: {reply:?}"
+            );
+        }
+
+        // Truncate both logs mid-line: `witness.log` copies its cut bytes (`copied=true`);
+        // `secrets-witness.log.cut` is a directory so copying fails (`copied=false`).
+        for log in [WITNESS_FILE, "secrets-witness.log"] {
+            let path = plane.root.join(log);
+            let mut raw = fs::read(&path).unwrap();
+            assert!(raw.len() > 20, "{log} too short: {}", raw.len());
+            raw.truncate(raw.len() - 5);
+            fs::write(&path, &raw).unwrap();
+        }
+        fs::create_dir(plane.root.join("secrets-witness.log.cut")).unwrap();
+
+        // Ambiguous zone leftovers put `"zones"` in `not_writable` with real paths/names.
+        let zones = plane.ws.join("zones");
+        fs::create_dir_all(zones.join(".old-z1-100-1")).unwrap();
+        fs::write(zones.join(".old-z1-100-1/v"), "a").unwrap();
+        fs::create_dir_all(zones.join(".old-z1-200-2")).unwrap();
+        fs::write(zones.join(".old-z1-200-2/v"), "b").unwrap();
+
+        plane.restart();
+
+        // Fail Sync then Cut on `secrets-witness.log` so it is both `not_writable` (with
+        // OS/disk error text) and has a pending entry in `lost_refusals`.
+        fail(&[Sync, Cut]);
+        let refused = dispatch_exact(
+            &mut plane,
+            &ann,
+            "ann-raw-3",
+            "secret.export-raw",
+            JsonValue::obj(words(&[("secret_id", "k")])),
+        );
+        assert_eq!(
+            code(&refused),
+            "RAW_BYTES_FORBIDDEN_OUTSIDE_CUSTODY",
+            "{refused:?}"
+        );
+        assert!(
+            all_failed(),
+            "Sync and Cut must fire on secrets-witness.log"
+        );
+
+        // Keep `secrets-witness.log` unsettled across both `plane.doctor` refreshes.
+        fail(&[Cut]);
+        let bob_doc = data(&dispatch_exact(
+            &mut plane,
+            &bob,
+            "bob-doc-logs",
+            "plane.doctor",
+            JsonValue::obj(vec![]),
+        ));
+        assert!(all_failed(), "Cut must fire during bob plane.doctor");
+
+        fail(&[Cut]);
+        let op_doc = data(&dispatch_exact(
+            &mut plane,
+            &op,
+            "op-doc-logs",
+            "plane.doctor",
+            JsonValue::obj(vec![]),
+        ));
+        assert!(all_failed(), "Cut must fire during op plane.doctor");
+        fail(&[]);
+
+        let root_str = plane.root.to_string_lossy().into_owned();
+        let ws_str = plane.ws.to_string_lossy().into_owned();
+        plane.remove();
+
+        fn keys_of(row: &JsonValue) -> Vec<&str> {
+            row.as_object()
+                .unwrap_or_else(|| panic!("expected object: {row:?}"))
+                .keys()
+                .map(String::as_str)
+                .collect()
+        }
+        fn rows_of<'a>(doc: &'a JsonValue, kind: &str) -> &'a [JsonValue] {
+            doc.get("logs")
+                .and_then(|l| l.get(kind))
+                .and_then(JsonValue::as_array)
+                .unwrap_or_else(|| panic!("missing logs.{kind}: {doc:?}"))
+        }
+        fn stores(rows: &[JsonValue]) -> Vec<&str> {
+            rows.iter()
+                .map(|r| r.get("store").and_then(JsonValue::as_str).unwrap())
+                .collect()
+        }
+
+        // 1. `not_writable`: agent sees store + generic reason only; operator sees OS/path text.
+        let bob_nw = rows_of(&bob_doc, "not_writable");
+        let op_nw = rows_of(&op_doc, "not_writable");
+        assert_eq!(stores(bob_nw), ["secrets-witness.log", "zones"]);
+        assert_eq!(stores(op_nw), ["secrets-witness.log", "zones"]);
+        for row in bob_nw {
+            assert_eq!(keys_of(row), ["reason", "store"], "{row:?}");
+            assert_eq!(
+                row.get("reason").and_then(JsonValue::as_str),
+                Some("it takes no change now"),
+                "{row:?}"
+            );
+        }
+        let op_sec_reason = op_nw[0].get("reason").and_then(JsonValue::as_str).unwrap();
+        assert!(
+            op_sec_reason.contains("injected: Cut"),
+            "operator must see OS/disk error on secrets-witness.log: {op_sec_reason}"
+        );
+        let op_zones_reason = op_nw[1].get("reason").and_then(JsonValue::as_str).unwrap();
+        assert!(
+            op_zones_reason.contains(".old-z1-100-1") && op_zones_reason.contains(".old-z1-200-2"),
+            "operator must see zone leftover paths/names: {op_zones_reason}"
+        );
+
+        // 2. `lost_refusals`: agent sees store only; operator sees `by_method` counts.
+        let bob_lost = rows_of(&bob_doc, "lost_refusals");
+        let op_lost = rows_of(&op_doc, "lost_refusals");
+        assert_eq!(bob_lost.len(), 1, "{bob_lost:?}");
+        assert_eq!(op_lost.len(), 1, "{op_lost:?}");
+        assert_eq!(keys_of(&bob_lost[0]), ["store"], "{bob_lost:?}");
+        assert_eq!(
+            bob_lost[0].get("store").and_then(JsonValue::as_str),
+            Some("secrets-witness.log")
+        );
+        assert_eq!(keys_of(&op_lost[0]), ["by_method", "store"], "{op_lost:?}");
+        assert_eq!(
+            op_lost[0]
+                .get("by_method")
+                .and_then(|m| m.get("secret.raw_bytes_denied"))
+                .and_then(JsonValue::as_u64),
+            Some(1),
+            "{op_lost:?}"
+        );
+
+        // 3. `cut_lines`: agent sees event/log/copied only (both true and false); operator
+        //    also sees offset, bytes, and blake3.
+        let bob_cuts = rows_of(&bob_doc, "cut_lines");
+        let op_cuts = rows_of(&op_doc, "cut_lines");
+        assert_eq!(bob_cuts.len(), 2, "{bob_cuts:?}");
+        assert_eq!(op_cuts.len(), 2, "{op_cuts:?}");
+        let expected_cuts = [(WITNESS_FILE, true), ("secrets-witness.log", false)];
+        for ((bob_row, op_row), (want_log, want_copied)) in
+            bob_cuts.iter().zip(op_cuts).zip(expected_cuts)
+        {
+            assert_eq!(keys_of(bob_row), ["copied", "event", "log"], "{bob_row:?}");
+            assert_eq!(
+                bob_row.get("event").and_then(JsonValue::as_str),
+                Some("log.cut")
+            );
+            assert_eq!(
+                bob_row.get("log").and_then(JsonValue::as_str),
+                Some(want_log)
+            );
+            assert_eq!(
+                bob_row.get("copied").and_then(JsonValue::as_bool),
+                Some(want_copied)
+            );
+            assert_eq!(
+                keys_of(op_row),
+                ["blake3", "bytes", "copied", "event", "log", "offset"],
+                "{op_row:?}"
+            );
+            assert_eq!(
+                op_row.get("log").and_then(JsonValue::as_str),
+                Some(want_log)
+            );
+            assert_eq!(
+                op_row.get("copied").and_then(JsonValue::as_bool),
+                Some(want_copied)
+            );
+            assert!(
+                op_row
+                    .get("offset")
+                    .and_then(JsonValue::as_u64)
+                    .is_some_and(|n| n > 0),
+                "{op_row:?}"
+            );
+            assert!(
+                op_row
+                    .get("bytes")
+                    .and_then(JsonValue::as_u64)
+                    .is_some_and(|n| n > 0),
+                "{op_row:?}"
+            );
+            assert!(
+                op_row
+                    .get("blake3")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|h| h.starts_with("blake3:")),
+                "{op_row:?}"
+            );
+        }
+
+        // Sweep the agent's serialized `logs` object for any leaked field or text.
+        let bob_logs_wire = bob_doc.get("logs").unwrap().to_canonical_string();
+        for forbidden in [
+            "by_method",
+            "offset",
+            "bytes",
+            "blake3",
+            "secret.raw_bytes_denied",
+            "injected",
+            ".old-z1",
+            root_str.as_str(),
+            ws_str.as_str(),
+        ] {
+            assert!(
+                !bob_logs_wire.contains(forbidden),
+                "agent plane.doctor logs leaked `{forbidden}`: {bob_logs_wire}"
+            );
+        }
+    }
+
+    /// Mail #59941 (5): an anchor of an earlier session of the same agent is known, and
+    /// nothing can be said about it now. Somebody else's is not known.
+    #[test]
+    fn fos_59941_an_anchor_of_an_earlier_session_is_unknown_and_not_tampered() {
+        let mut plane = Plane::new("p59941-anchor");
+        let first = introduce(&mut plane, "bob", "d-bob-41d");
+        let anchor = || JsonValue::obj(words(&[("anchor_id", "a-41d")]));
+        let captured = dispatch_exact(
+            &mut plane,
+            &first,
+            "bob-cap-41d",
+            "anchor.capture",
+            anchor(),
+        );
+        assert_eq!(code(&captured), "ok", "{captured:?}");
+        let ended = dispatch_exact(
+            &mut plane,
+            &first,
+            "bob-end-41d",
+            "session.end",
+            JsonValue::obj(vec![]),
+        );
+        assert_eq!(code(&ended), "ok", "{ended:?}");
+        let second = introduce(&mut plane, "bob", "d-bob-41e");
+        let eve = introduce(&mut plane, "eve", "d-eve-41d");
+        let looked = dispatch_exact(
+            &mut plane,
+            &second,
+            "bob-ver-41d",
+            "anchor.verify",
+            anchor(),
+        );
+        assert_eq!(code(&looked), "ok", "{looked:?}");
+        let looked = data(&looked);
+        assert_eq!(looked.get("verified"), Some(&JsonValue::Bool(false)));
+        assert_eq!(looked.get("outcome"), Some(&JsonValue::str_val("Unknown")));
+        assert!(looked.get("detail").is_some(), "{looked:?}");
+        let foreign = dispatch_exact(&mut plane, &eve, "eve-ver-41d", "anchor.verify", anchor());
+        assert_eq!(code(&foreign), "ANCHOR_NOT_FOUND", "{foreign:?}");
+        plane.remove();
+    }
 }
 
 #[cfg(test)]
@@ -24177,7 +27718,8 @@ mod supervised_exit_tests {
                 .expect("serve_workspace");
             server.state().lock().unwrap().faults_mut().lease_clock_ms = Some(1_700_000_000_000);
             let sock = server.nerve_socket().to_path_buf();
-            let op_sock = server.operator_socket().to_path_buf();
+            let person = crate::terminal::Terminal::beside(server.operator_socket());
+            let op_sock = person.door().to_path_buf();
             let empty = || JsonValue::obj(vec![]);
 
             let mut s1_msg_id = None;
@@ -25520,7 +29062,8 @@ mod supervised_exit_tests {
             let ch1_seq = u64_at(&ch1, &["data", "witness_seq"]);
             let ch1_digest = str_at(&ch1, &["data", "canonical_digest"]);
 
-            // Operator votes on appr-step9-op -> operator gets raw seq + w1_ anchor.
+            // The vote of a person has its raw position, but no anchor of the log: every process
+            // may ask for a vote there, so no reply to one tells where the log ends.
             let op_vote = plane.call_as_op(
                 &oper,
                 "op-vote-oper",
@@ -25537,7 +29080,10 @@ mod supervised_exit_tests {
                 ]),
             );
             assert_eq!(super::lease_tests::code(&op_vote), "ok", "{op_vote:?}");
-            assert!(str_at(&op_vote, &["meta", "anchor"]).starts_with("w1_"));
+            assert_eq!(
+                op_vote.get("meta").and_then(|m| m.get("anchor")),
+                Some(&unknown_anchor)
+            );
             let raw_op_vote_seq = u64_at(&op_vote, &["data", "witness_seq"]);
 
             // A vote is an operator's record: a scoped caller gets the same answer for it as for
@@ -25553,6 +29099,7 @@ mod supervised_exit_tests {
             let rec_vote = reconcile(&bob, "op-bob-rec-vote", "op-vote-oper");
             let rec_none = reconcile(&bob, "op-bob-rec-none", "op-vote-none");
             let by_oper = reconcile(&oper, "op-oper-rec-vote", "op-vote-oper");
+            assert!(str_at(&by_oper, &["meta", "anchor"]).starts_with("w1_"));
             assert_eq!(super::lease_tests::code(&rec_vote), "ok", "{rec_vote:?}");
             assert_eq!(
                 str_at(&rec_vote, &["data", "status"]),
@@ -25899,7 +29446,8 @@ mod supervised_exit_tests {
                 server.state().lock().unwrap().faults_mut().lease_clock_ms =
                     Some(1_700_000_000_000);
                 let sock = server.nerve_socket().to_path_buf();
-                let op_sock = server.operator_socket().to_path_buf();
+                let person = crate::terminal::Terminal::beside(server.operator_socket());
+                let op_sock = person.door().to_path_buf();
                 let empty = || JsonValue::obj(vec![]);
 
                 // Own record AFTER the transcript imports.
@@ -26923,13 +30471,11 @@ mod supervised_exit_tests {
             "approval.status",
             JsonValue::obj(vec![("operation_id", JsonValue::str_val("appr-59648"))]),
         );
-        let spent = super::approval_tests::data(&bob_appr_st)
-            .get("spent")
-            .cloned()
-            .expect("spent object");
+        let told = super::approval_tests::data(&bob_appr_st);
+        assert_eq!(told.get("consumed"), Some(&JsonValue::Bool(true)));
         assert!(
-            spent.get("witness_seq").is_none(),
-            "foreign spent.witness_seq must be omitted when the spending record is hidden from bob: {bob_appr_st:?}"
+            told.get("spent").is_none(),
+            "bob is told who used ann's approval, and where: {bob_appr_st:?}"
         );
         plane.remove();
     }
@@ -28921,7 +32467,8 @@ while True:
         );
 
         // Meanwhile, an operator on `oper.sock` must STILL get in immediately using reserved slots.
-        let mut oper = FosUnixClient::new(server.operator_socket().to_owned());
+        let person = crate::terminal::Terminal::beside(server.operator_socket());
+        let mut oper = FosUnixClient::new(person.door().to_owned());
         let op_rep = oper
             .call(
                 "operator",

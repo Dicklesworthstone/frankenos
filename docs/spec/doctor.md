@@ -9,7 +9,7 @@
 * **Principal:** `hosted-plane` diagnostic engine (`crates/services/hosted-plane/src/doctor.rs`).
 * **Supported increment:**
   1. Demonstrably read-only execution (`fos-3yqs`): wraps every filesystem inspection behind an instrumented `ReadOnlyObserver` counting attempted writes (`observed_writes == 0`, failing immediately on any write attempt even if final file digests would match) and independently verifies pre- and post-diagnosis directory trees (every path, byte length, and BLAKE3 digest) remain bit-identical across both healthy and damaged fixtures.
-  2. Registered three-state checks and repair-prerequisite diagnosis (`fos-bmkt`): evaluates `witness_chain_integrity` (`FOS-INV-14`), `atlas_witness_agreement` (`FOS-INV-15`), `depot_object_integrity` (`FOS-INV-22`), `config_head_consistency` (`FOS-INV-14`), and `repair_prerequisite_availability` (`REL.05`). On a damaged fixture missing one repair prerequisite (e.g., corrupted Depot object or Witness tail paired with absent verified replica/anchor), diagnoses both the primary fault and the missing repair prerequisite explicitly, emits a typed non-destructive `RepairPlan` marked blocked, and leaves the image completely unchanged.
+  2. Registered three-state checks and repair-prerequisite diagnosis (`fos-bmkt`): evaluates `profile_root_present`, `witness_chain_integrity` (`FOS-INV-14`), `atlas_witness_agreement` (`FOS-INV-15`), `depot_object_integrity` (`FOS-INV-22`) and `readonly_zero_writes`. A running server adds `service_process_liveness`. On a damaged fixture missing one repair prerequisite (e.g., corrupted Depot object or Witness tail paired with absent verified replica/anchor), the finding names the fault, the repair (`repair_action`) and what it still needs (`missing_prerequisites`), and the image stays completely unchanged.
   3. Integrated two-attempt verification (`fos-znsu`): exercises healthy, damaged-with-prerequisites, damaged-missing-prerequisite, and seeded-write-trap negative control (proving the write observer catches any unauthorized write!).
 * **Exclusions:** Automated reversible/irreversible `--fix` execution (`G3`) and offline local-console control-plane outage recovery (`G3`).
 
@@ -35,7 +35,7 @@
 ## Nerve interface
 
 * **Callers:** `hosted-plane rel05`, `fos doctor`, and `scripts/test_rel05_e2e.py`.
-* **Operations:** `doctor.diagnose`, `doctor.plan_repair`.
+* **Operation:** `plane.doctor` (R0), whose record is `DoctorReport` in `nerve/workspace.nerve`. On `oper.sock` a person gets all of it (`fos doctor --full`). An agent gets a shortened report without the counts, digests and texts that tell of the work of others ([hosted-plane.md](hosted-plane.md)); each finding says whether its check is in order, and `logs` which log was cut, lost a refusal or takes no change now.
 
 ## Lab scenarios
 

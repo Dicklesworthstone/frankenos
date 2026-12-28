@@ -156,7 +156,7 @@ record BudgetCarveReceipt {
   agent: PrincipalRef,
   child_budget: Budget,
   root_available_after: u64,
-  atlas_cut_digest: Hash,
+  atlas_cut_digest: Option<Hash>,
   witness_seq: u64,
 }
 
@@ -175,7 +175,9 @@ record EditReceipt {
   pre_digest: Option<Hash>,
   post_digest: Hash,
   idempotency_epoch: u64,
-  atlas_cut_digest: Hash,
+  /// Of the whole view, for an operator only, as in each receipt of a change. `edit_status`
+  /// gives everybody the one of what they see.
+  atlas_cut_digest: Option<Hash>,
   witness_seq: u64,
 }
 
@@ -187,7 +189,7 @@ record ForkEditReceipt {
   budget_available_after: u64,
   post_digest: Hash,
   branch_tree_digest: Hash,
-  atlas_cut_digest: Hash,
+  atlas_cut_digest: Option<Hash>,
   witness_seq: u64,
 }
 
@@ -214,7 +216,7 @@ record UndoReceipt {
   workspace_tree_digest: Hash,
   workspace_file_count: u64,
   matches_initial_tree: bool,
-  atlas_cut_digest: Hash,
+  atlas_cut_digest: Option<Hash>,
   witness_head_seq: u64,
 }
 
@@ -241,7 +243,7 @@ record ForkReceipt {
   fork_root: Text,
   file_count: u64,
   base_tree_digest: Hash,
-  atlas_cut_digest: Hash,
+  atlas_cut_digest: Option<Hash>,
   witness_seq: u64,
 }
 
@@ -252,14 +254,14 @@ record PromoteReceipt {
   applied_paths: [Epistemic<Untrusted<Text>>],
   overridden_leases: [OverriddenLease],
   promoted_tree_digest: Hash,
-  atlas_cut_digest: Hash,
+  atlas_cut_digest: Option<Hash>,
   witness_seq: u64,
 }
 
 record DiscardReceipt {
   branch: Name,
   status: Name,
-  atlas_cut_digest: Hash,
+  atlas_cut_digest: Option<Hash>,
   witness_seq: u64,
 }
 
@@ -484,7 +486,7 @@ record Finding {
   status: Name,
   detail: Text,
   repair_action: Option<Name>,
-  missing_prerequisites: [Text],
+  missing_prerequisites: Option<[Text]>,
 }
 
 record LogRefusal {
@@ -494,15 +496,15 @@ record LogRefusal {
 
 record LostRefusals {
   store: Name,
-  by_method: Map<u64>,
+  by_method: Option<Map<u64>>,
 }
 
 record CutLine {
   event: Name,
   log: Name,
-  offset: u64,
-  bytes: u64,
-  blake3: Hash,
+  offset: Option<u64>,
+  bytes: Option<u64>,
+  blake3: Option<Hash>,
   copied: bool,
 }
 
@@ -512,14 +514,15 @@ record LogHealth {
   cut_lines: [CutLine],
 }
 
+/// The optional numbers, texts and digests count the work of everybody. They come only on the operator's socket.
 record DoctorReport {
   overall_status: Name,
   findings: [Finding],
   logs: LogHealth,
-  observed_reads: u64,
+  observed_reads: Option<u64>,
   observed_writes: u64,
-  pre_tree_digest: Hash,
-  post_tree_digest: Hash,
+  pre_tree_digest: Option<Hash>,
+  post_tree_digest: Option<Hash>,
   tree_unchanged: bool,
   services_total: u64,
   services_ready: u64,
@@ -664,13 +667,16 @@ record IdentitySessionReport {
   witness_anchor: Hash,
 }
 
+/// With `outcome` Unknown there is no such view, and `reason_kind` and `detail` say why.
 record AnchorAsOfReport {
   outcome: Name,
   table: Name,
-  cut_seq: u64,
   head_seq: u64,
-  cut_hash: Hash,
-  result_hash: Hash,
+  reason_kind: Option<Name>,
+  detail: Option<Text>,
+  cut_seq: Option<u64>,
+  cut_hash: Option<Hash>,
+  result_hash: Option<Hash>,
 }
 
 record ExportClosureReport {

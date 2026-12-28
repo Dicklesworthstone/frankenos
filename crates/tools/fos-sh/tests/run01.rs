@@ -3323,12 +3323,8 @@ impl MockPlaneServer {
     where
         F: Fn(&str, &str, &fos_sh::plane_client::JsonVal) -> String + Send + 'static,
     {
-        use fos_sh::plane_client::{JsonVal, parse_json};
-        use std::io::{BufRead as _, BufReader, Write as _};
         use std::os::unix::fs::DirBuilderExt as _;
-        use std::os::unix::net::UnixListener;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicU64, Ordering};
 
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -3339,7 +3335,29 @@ impl MockPlaneServer {
             .create(&dir)
             .expect("create mock plane dir");
         let sock = dir.join("nerve.sock");
-        let listener = UnixListener::bind(&sock).expect("bind mock nerve.sock");
+        Self::listen(sock, dir, responder)
+    }
+
+    /// Another socket in the folder of this server, which removes the folder at its end.
+    fn beside<F>(&self, name: &str, responder: F) -> Self
+    where
+        F: Fn(&str, &str, &fos_sh::plane_client::JsonVal) -> String + Send + 'static,
+    {
+        let nothing = self.dir.join(format!("no-{name}"));
+        Self::listen(self.dir.join(name), nothing, responder)
+    }
+
+    fn listen<F>(sock: PathBuf, dir: PathBuf, responder: F) -> Self
+    where
+        F: Fn(&str, &str, &fos_sh::plane_client::JsonVal) -> String + Send + 'static,
+    {
+        use fos_sh::plane_client::{JsonVal, parse_json};
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = UnixListener::bind(&sock).expect("bind the socket of a mock plane");
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
@@ -3571,6 +3589,7 @@ fn fos_situation_missing_field_never_invents_zero_or_false_table() {
             ("observed_reads", JsonVal::Int(3)),
             ("observed_writes", JsonVal::Int(0)),
             ("tree_unchanged", JsonVal::Bool(true)),
+            ("logs", logs_in_order()),
             (
                 "findings",
                 JsonVal::Arr(vec![JsonVal::obj(vec![
@@ -3628,14 +3647,14 @@ fn fos_situation_missing_field_never_invents_zero_or_false_table() {
             ("ready_to_use", JsonVal::Int(2)),
             ("total", JsonVal::Int(9)),
             ("truncated", JsonVal::Bool(true)),
-            ("others_count", JsonVal::Int(0)),
+            ("others_count", JsonVal::Int(3)),
             (
                 "entries",
                 JsonVal::Arr(vec![JsonVal::obj(vec![
                     ("operation_id", JsonVal::s("op-1")),
                     ("proposer_id", JsonVal::s("alice")),
                     ("effect_method", JsonVal::s("service.stop")),
-                    ("effect_identity", JsonVal::s("alpha")),
+                    ("effect_identity", JsonVal::s("al\u{202e}pha\u{1b}[2K\nx")),
                     ("expires_at_ms", JsonVal::Int(99_999)),
                     ("admitted_count", JsonVal::Int(1)),
                     ("ready_for_execution", JsonVal::Bool(false)),
@@ -3707,10 +3726,14 @@ fn fos_situation_missing_field_never_invents_zero_or_false_table() {
         "baseline must use plane count (7), not entries.len() (1)"
     );
     assert!(
-        base_txt.contains("waiting_approvals state=known count=7")
-            && base_txt.contains("degraded state=known count=2"),
+        base_txt.contains(
+            "waiting_approvals state=known count=7 ready_to_use=2 others=3 truncated=true "
+        ) && base_txt.contains("degraded state=known count=2"),
         "baseline text mismatch:\n{base_txt}"
     );
+    // Somebody else chose the name, and it does not steer this terminal.
+    let named = "op-1(service.stop:al\\u{202e}pha\\u{1b}[2K\\u{a}x proposer=alice";
+    assert!(base_txt.contains(named), "{base_txt:?}");
 
     struct SitDropCase<'a> {
         method: &'a str,
@@ -4004,6 +4027,15 @@ fn fos_situation_missing_field_never_invents_zero_or_false_table() {
             "ready_to_use",
             "waiting_approvals state=unknown",
             "ready_to_use=0"
+        ),
+        sit_case!(
+            "approval.list",
+            "others_count",
+            &["waiting_approvals"],
+            "others_count",
+            "others_count",
+            "waiting_approvals state=unknown",
+            "others="
         ),
         sit_case!(
             "approval.list",
@@ -4433,15 +4465,19 @@ fn fos_all_leaves_three_case_contract_table() {
                 ("observed_writes", JsonVal::Int(0)),
                 ("tree_unchanged", JsonVal::Bool(true)),
                 ("findings", JsonVal::Arr(vec![])),
+                ("logs", logs_in_order()),
             ]),
             required: &[
                 "overall_status",
                 "services_ready",
                 "services_total",
-                "observed_reads",
                 "observed_writes",
                 "tree_unchanged",
                 "findings",
+                "logs",
+                "logs.not_writable",
+                "logs.lost_refusals",
+                "logs.cut_lines",
             ],
             always_refuse: false,
         },
@@ -8674,6 +8710,7 @@ fn fos_ykkdu_point3_situation_refusal_partial_and_budget_honesty() {
             ("services_ready", JsonVal::Int(1)),
             ("services_total", JsonVal::Int(1)),
             ("findings", JsonVal::Arr(vec![])),
+            ("logs", logs_in_order()),
         ]),
     );
     base.insert(
@@ -9117,6 +9154,7 @@ fn fos_ykkdu_point4_strict_field_validation_and_secret_rotate_guard() {
                     ("observed_writes", JsonVal::Int(0)),
                     ("tree_unchanged", JsonVal::Bool(true)),
                     ("findings", JsonVal::Arr(findings)),
+                    ("logs", logs_in_order()),
                 ])
             }
             "config.views" => {
@@ -9169,6 +9207,13 @@ fn fos_ykkdu_point4_strict_field_validation_and_secret_rotate_guard() {
         .eval_script("fos approval list")
         .expect("approval list null");
     assert_eq!(al_null.exit_code, 0, "err={:?}", al_null.stderr);
+    assert!(
+        al_null.stdout.ends_with(
+            "request op_id=op-1 asked_by=alice admitted=0 ready=false method=none effect=svc-alpha\n"
+        ),
+        "out={:?}",
+        al_null.stdout
+    );
 
     for bad_mode in [Mode::ApprovalMethodMissing, Mode::ApprovalMethodWrongType] {
         *mode.lock().unwrap() = bad_mode;
@@ -9343,6 +9388,18 @@ fn fos_ykkdu_point5_json_refusals_and_zone_create_malformed_exit_14() {
             .eval_script("fos session end alice --json")
             .expect("session end no-tty json");
         assert_single_json_refusal(&sess_notty, 5, "TERMINAL_REQUIRED");
+
+        let doctor_notty = sh
+            .eval_script("fos doctor --full --json")
+            .expect("whole doctor no-tty json");
+        assert_single_json_refusal(&doctor_notty, 5, "TERMINAL_REQUIRED");
+
+        for whole in ["fos approval list --full", "fos approval status op1 --full"] {
+            let whole_notty = sh
+                .eval_script(&format!("{whole} --json"))
+                .expect("whole approval no-tty json");
+            assert_single_json_refusal(&whole_notty, 5, "TERMINAL_REQUIRED");
+        }
     }
 
     // 3. `fos zone create --image` with malformed `oci.materialize` replies MUST exit 14
@@ -9396,6 +9453,184 @@ fn fos_ykkdu_point5_json_refusals_and_zone_create_malformed_exit_14() {
             "malformed create must leave no zone `{zname}`"
         );
     }
+}
+
+/// With `--full` a command asks only on the socket for people, and only for somebody at a
+/// terminal. An answer from the socket for agents would leave things out.
+#[test]
+fn fos_60361_a_full_report_comes_from_the_socket_for_people() {
+    use fos_sh::plane_client::JsonVal;
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
+
+    type Asked = Vec<(&'static str, String, Option<i64>)>;
+    let data = |method: &str| {
+        let (no, none) = (JsonVal::Bool(false), JsonVal::Null);
+        match method {
+            "plane.doctor" => JsonVal::obj(vec![
+                ("overall_status", JsonVal::s("passed")),
+                ("services_ready", JsonVal::Int(0)),
+                ("services_total", JsonVal::Int(0)),
+                ("observed_reads", JsonVal::Int(3)),
+                ("observed_writes", JsonVal::Int(0)),
+                ("tree_unchanged", JsonVal::Bool(true)),
+                ("pre_tree_digest", JsonVal::s("blake3:aa")),
+                ("post_tree_digest", JsonVal::s("blake3:aa")),
+                ("findings", JsonVal::Arr(vec![])),
+                ("logs", logs_in_order()),
+            ]),
+            "approval.list" => JsonVal::obj(vec![
+                ("waiting_for_decision", JsonVal::Int(0)),
+                ("ready_to_use", JsonVal::Int(0)),
+                ("total", JsonVal::Int(0)),
+                ("truncated", no),
+                ("others_count", JsonVal::Int(0)),
+                ("entries", JsonVal::Arr(vec![])),
+            ]),
+            "approval.status" => JsonVal::obj(vec![
+                ("admitted_count", JsonVal::Int(0)),
+                ("consumed", no.clone()),
+                ("ready_for_execution", no),
+                ("proposer_id", none.clone()),
+                ("effect", none.clone()),
+                ("compensation_summary", none.clone()),
+                ("effect_identity", none.clone()),
+                ("canonical_digest", none.clone()),
+                ("presence_nonce", none.clone()),
+                ("expires_at_ms", none.clone()),
+                ("spent", none),
+            ]),
+            _ => JsonVal::obj(vec![]),
+        }
+    };
+    let asked: Arc<Mutex<Asked>> = Arc::default();
+    let on = |socket: &'static str| {
+        let asked = Arc::clone(&asked);
+        move |id: &str, method: &str, request: &JsonVal| {
+            let deadline = request.get("deadline_ms").and_then(JsonVal::as_i64);
+            let call = (socket, method.to_owned(), deadline);
+            asked.lock().unwrap().push(call);
+            let mut reply = data(method);
+            let named = request
+                .get("args")
+                .and_then(|args| args.get("operation_id"));
+            let named = named.and_then(JsonVal::as_str);
+            if named == Some("torn")
+                && let JsonVal::Obj(fields) = &mut reply
+            {
+                fields.retain(|(key, _)| key != "presence_nonce");
+            }
+            // The vote has to repeat what would undo it, and is too long then.
+            if named == Some("big") {
+                reply = JsonVal::obj(vec![
+                    ("admitted_count", JsonVal::Int(0)),
+                    ("consumed", JsonVal::Bool(false)),
+                    ("ready_for_execution", JsonVal::Bool(false)),
+                    ("proposer_id", JsonVal::s("ann")),
+                    ("effect", JsonVal::Null),
+                    ("compensation_summary", JsonVal::s(&"u".repeat(66_000))),
+                    ("effect_identity", JsonVal::s("blake3:1")),
+                    ("canonical_digest", JsonVal::s("blake3:2")),
+                    ("presence_nonce", JsonVal::s("n")),
+                    ("expires_at_ms", JsonVal::s("1790000000000")),
+                    ("spent", JsonVal::Null),
+                ]);
+            }
+            mock_ok_envelope(id, reply)
+        }
+    };
+    // Both give the same answers, so only this list tells who was asked.
+    let agents = MockPlaneServer::start("full", on("nerve.sock"));
+    let people = agents.beside("oper.sock", on("oper.sock"));
+
+    // A process of its own, whose terminal nobody else has, or which has none.
+    const PLACE: &str = r#"
+import os, pty, sys
+kind, said, program = sys.argv[1], sys.argv[2], sys.argv[3:]
+def become_it():
+    file = os.open(said, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.dup2(file, 1)
+    os.dup2(file, 2)
+    os.execv(program[0], program)
+if kind == "none":
+    os.setsid()
+    become_it()
+child, terminal = pty.fork()
+if child == 0:
+    become_it()
+asked = b""
+try:
+    while more := os.read(terminal, 4096):
+        asked = (asked + more)[-200:]
+        if b"leaves it open: " in asked:
+            asked = b""
+            os.write(terminal, b"approve\n")
+except OSError:
+    pass
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+"#;
+    let said = agents.dir.join("said");
+    let bin =
+        std::env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_fos-sh").to_string());
+    let run = |terminal: &str, command: &str| {
+        asked.lock().unwrap().clear();
+        let mut child = Command::new("python3");
+        child.args(["-IB", "-c", PLACE, terminal]).arg(&said);
+        child.arg(&bin).arg("--nerve-sock").arg(&agents.sock);
+        child.args(["-c", command]).env_remove("FOS_NERVE_SOCK");
+        let status = child.stdin(std::process::Stdio::null()).status().unwrap();
+        let said = std::fs::read_to_string(&said).unwrap();
+        (status.code(), said, asked.lock().unwrap().clone())
+    };
+    let of = |method: &str, deadline| ("oper.sock", method.to_owned(), Some(deadline));
+    for (command, method) in [
+        ("fos doctor", "plane.doctor"),
+        ("fos approval list", "approval.list"),
+        ("fos approval status op1", "approval.status"),
+    ] {
+        let whole = format!("{command} --full --deadline 7s");
+        let (code, said, calls) = run("terminal", &whole);
+        assert_eq!(code, Some(0), "{whole}: {said}");
+        // The person leaves, and has the usual time for it.
+        let expected = [of(method, 7000), of("session.end", 25_000)];
+        assert_eq!(calls, expected, "{whole}: {said}");
+
+        let (code, said, calls) = run("none", &whole);
+        assert_eq!(code, Some(5), "{whole}: {said}");
+        assert!(said.contains("TERMINAL_REQUIRED"), "{whole}: {said}");
+        assert!(calls.is_empty(), "{whole}: {calls:?}");
+
+        // Without the option nobody needs a terminal, and one changes nothing.
+        for terminal in ["terminal", "none"] {
+            let (code, said, calls) = run(terminal, command);
+            assert_eq!(code, Some(0), "{command}: {said}");
+            let expected = [("nerve.sock", method.to_owned(), Some(25_000))];
+            assert_eq!(calls, expected, "{command}: {said}");
+        }
+    }
+    // Nobody asked for the one. The answer about the other has a hole, so nobody gets asked.
+    for (op, exit, word) in [("op1", 3, "NOT_FOUND"), ("torn", 14, "`presence_nonce`")] {
+        let vote = format!("fos approval vote {op} --reviewer bob");
+        let (code, said, calls) = run("terminal", &vote);
+        assert_eq!(code, Some(exit), "{vote}: {said}");
+        assert!(said.contains(word), "{vote}: {said}");
+        let expected = [of("approval.status", 25_000), of("session.end", 25_000)];
+        assert_eq!(calls, expected, "{vote}: {said}");
+    }
+    // The question was sent and the vote was not. The plane has the session all the same, and
+    // it ends (mail #60584, F2).
+    let (code, said, calls) = run("terminal", "fos approval vote big --reviewer bob");
+    assert_eq!(code, Some(2), "{said:.300}");
+    assert!(said.contains("REQUEST_TOO_LARGE"), "{said:.300}");
+    let expected = [of("approval.status", 25_000), of("session.end", 25_000)];
+    assert_eq!(calls, expected, "{said:.300}");
+    // Nothing was sent, so there is no session that has to end.
+    let long = format!("fos approval status {} --full", "a".repeat(66_000));
+    let (code, said, calls) = run("terminal", &long);
+    assert_eq!(code, Some(2), "{said:.300}");
+    assert!(said.contains("REQUEST_TOO_LARGE"), "{said:.300}");
+    assert!(calls.is_empty(), "{calls:?}");
+    drop(people);
 }
 
 #[test]
@@ -10316,7 +10551,8 @@ fn fos_ykkdu_review_option_positions_and_situation_edge_cases() {
     };
 
     // Exhaustively check that every plane-backed command in `FOS_COMMANDS` with options & positionals
-    // (except `approval vote`, `zone create`, which are checked directly below) is in `plane_cases`.
+    // (except `approval vote`, `approval status`, `zone create`, which are checked directly below)
+    // is in `plane_cases`.
     let covered: BTreeSet<(&str, Option<&str>)> =
         plane_cases.iter().map(|c| (c.sub, c.action)).collect();
     for spec in FOS_COMMANDS {
@@ -10325,7 +10561,7 @@ fn fos_ykkdu_review_option_positions_and_situation_edge_cases() {
             && spec.pos.min >= 1
             && !matches!(
                 (spec.sub, spec.action),
-                ("approval", Some("vote")) | ("zone", Some("create"))
+                ("approval", Some("vote" | "status")) | ("zone", Some("create"))
             )
         {
             assert!(
@@ -10445,6 +10681,15 @@ fn fos_ykkdu_review_option_positions_and_situation_edge_cases() {
     assert_eq!(av_before.exit_code, 7);
     assert_eq!(av_before.exit_code, av_after.exit_code);
     assert_eq!(av_before.stdout, av_after.stdout);
+    let as_before = off
+        .eval_script("fos approval status --full op1 --json")
+        .expect("approval status --full before");
+    let as_after = off
+        .eval_script("fos approval status op1 --full --json")
+        .expect("approval status --full after");
+    assert_eq!(as_before.exit_code, 7);
+    assert_eq!(as_before.exit_code, as_after.exit_code);
+    assert_eq!(as_before.stdout, as_after.stdout);
 
     // Part B: Direct regressions for Findings 1.1, 1.3, 2.2, 2.3, 3.1, 3.2, 3.3, 3.4, 3.5.
     // 1.1 & 1.3:
@@ -10687,6 +10932,7 @@ fn fos_ykkdu_review_option_positions_and_situation_edge_cases() {
                         ("observed_reads", JsonVal::Int(1)),
                         ("observed_writes", JsonVal::Int(0)),
                         ("tree_unchanged", JsonVal::Bool(true)),
+                        ("logs", logs_in_order()),
                         (
                             "findings",
                             JsonVal::Arr(vec![JsonVal::obj(vec![
@@ -10707,6 +10953,7 @@ fn fos_ykkdu_review_option_positions_and_situation_edge_cases() {
                         ("observed_reads", JsonVal::Int(1)),
                         ("observed_writes", JsonVal::Int(0)),
                         ("tree_unchanged", JsonVal::Bool(true)),
+                        ("logs", logs_in_order()),
                         ("findings", JsonVal::Arr(vec![])),
                     ])
                 }
@@ -13158,6 +13405,16 @@ fn fos_59528_fos_sh_socket_path_limit_exact_and_one_over() {
     drop(std::fs::remove_dir_all(&base));
 }
 
+/// No log of the plane needs anybody.
+fn logs_in_order() -> fos_sh::plane_client::JsonVal {
+    use fos_sh::plane_client::JsonVal;
+    JsonVal::obj(vec![
+        ("not_writable", JsonVal::Arr(vec![])),
+        ("lost_refusals", JsonVal::Arr(vec![])),
+        ("cut_lines", JsonVal::Arr(vec![])),
+    ])
+}
+
 fn mock_doctor_reply(
     overall_status: &str,
     findings: Vec<fos_sh::plane_client::JsonVal>,
@@ -13171,6 +13428,7 @@ fn mock_doctor_reply(
         ("observed_writes", JsonVal::Int(0)),
         ("tree_unchanged", JsonVal::Bool(true)),
         ("findings", JsonVal::Arr(findings)),
+        ("logs", logs_in_order()),
     ])
 }
 
@@ -13230,6 +13488,135 @@ fn fos_3a9uy_doctor_passed_exits_0() {
             .and_then(JsonVal::as_str),
         Some("passed")
     );
+}
+
+/// What a doctor and an approval tell an agent is less than what they tell a person
+/// (mail #59941). The shell shows it, and invents nothing for what is not there.
+#[test]
+fn fos_59941_a_shortened_answer_is_an_answer() {
+    use fos_sh::plane_client::JsonVal;
+
+    let server = MockPlaneServer::start("short", |req_id, method, req| {
+        let asked = req.get("args").and_then(|args| args.get("operation_id"));
+        let data = match (method, asked.and_then(JsonVal::as_str)) {
+            ("plane.doctor", _) => {
+                let findings = vec![
+                    JsonVal::obj(vec![
+                        ("check_id", JsonVal::s("depot_object_integrity")),
+                        ("invariant", JsonVal::s("FOS-INV-17")),
+                        ("severity", JsonVal::s("info")),
+                        ("status", JsonVal::s("passed")),
+                        ("detail", JsonVal::s("in order")),
+                        ("repair_action", JsonVal::Null),
+                    ]),
+                    JsonVal::obj(vec![
+                        ("check_id", JsonVal::s("atlas_witness_agreement")),
+                        ("invariant", JsonVal::s("FOS-INV-14")),
+                        ("severity", JsonVal::s("critical")),
+                        ("status", JsonVal::s("failed")),
+                        ("detail", JsonVal::s("not in order")),
+                        ("repair_action", JsonVal::s("rebuild_atlas")),
+                    ]),
+                ];
+                JsonVal::obj(vec![
+                    ("overall_status", JsonVal::s("failed")),
+                    ("services_ready", JsonVal::Int(1)),
+                    ("services_total", JsonVal::Int(1)),
+                    ("observed_writes", JsonVal::Int(0)),
+                    ("tree_unchanged", JsonVal::Bool(true)),
+                    ("findings", JsonVal::Arr(findings)),
+                    (
+                        "logs",
+                        JsonVal::obj(vec![
+                            (
+                                "not_writable",
+                                JsonVal::Arr(vec![JsonVal::obj(vec![
+                                    ("store", JsonVal::s("witness.log")),
+                                    ("reason", JsonVal::s("it takes no change now")),
+                                ])]),
+                            ),
+                            (
+                                "lost_refusals",
+                                JsonVal::Arr(vec![JsonVal::obj(vec![(
+                                    "store",
+                                    JsonVal::s("identity-witness.log"),
+                                )])]),
+                            ),
+                            ("cut_lines", JsonVal::Arr(vec![])),
+                        ]),
+                    ),
+                ])
+            }
+            ("approval.status", Some(name)) => {
+                let status = JsonVal::obj(vec![
+                    ("operation_id", JsonVal::s(name)),
+                    ("admitted_count", JsonVal::Int(1)),
+                    ("consumed", JsonVal::Bool(false)),
+                    ("ready_for_execution", JsonVal::Bool(true)),
+                    ("expires_at_ms", JsonVal::Int(1)),
+                ]);
+                let reply = mock_ok_envelope(req_id, status);
+                let warned = r#""warnings":[{"code":"REQUEST_OF_ANOTHER","message":"not yours"}]"#;
+                return match name {
+                    "theirs" => reply.replacen(r#""warnings":[]"#, warned, 1),
+                    _ => reply,
+                };
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        mock_ok_envelope(req_id, data)
+    });
+    let mut sh = ShellState::new();
+    sh.set_nerve_socket(server.sock.clone());
+
+    let doctor = sh.eval_script("fos doctor").expect("doctor");
+    assert_eq!(doctor.exit_code, 13, "err={:?}", doctor.stderr);
+    assert!(
+        doctor
+            .stdout
+            .contains("services_ready=1/1 reads=withheld writes=0")
+            && doctor
+                .stdout
+                .contains("repair=rebuild_atlas detail=not in order")
+            && doctor.stdout.ends_with(
+                "log=witness.log writable=false reason=it takes no change now\n\
+                 log=identity-witness.log lost_refusals=true\n"
+            ),
+        "out={:?}",
+        doctor.stdout
+    );
+    for wrong in ["fos doctor --full --full", "fos doctor now"] {
+        let refused = sh.eval_script(wrong).expect("usage");
+        assert_eq!(refused.exit_code, 2, "{wrong}: out={:?}", refused.stdout);
+        assert!(refused.stdout.is_empty() && refused.stderr.contains("usage: fos doctor"));
+    }
+    for wrong in [
+        "fos approval list --full --full",
+        "fos approval list op1",
+        "fos approval status --full",
+        "fos approval status op1 op2",
+    ] {
+        let refused = sh.eval_script(wrong).expect("usage");
+        assert_eq!(refused.exit_code, 2, "{wrong}: out={:?}", refused.stdout);
+        assert!(refused.stdout.is_empty() && refused.stderr.contains("usage: fos approval"));
+    }
+
+    let foreign = sh
+        .eval_script("fos approval status theirs")
+        .expect("status");
+    assert_eq!(foreign.exit_code, 0, "err={:?}", foreign.stderr);
+    assert!(
+        foreign
+            .stdout
+            .contains("consumed=false ready=true method=- target=-"),
+        "out={:?}",
+        foreign.stdout
+    );
+    assert!(foreign.stderr.contains("REQUEST_OF_ANOTHER"));
+    // The same without the warning is a reply with a hole.
+    let torn = sh.eval_script("fos approval status torn").expect("status");
+    assert_eq!(torn.exit_code, 14, "out={:?}", torn.stdout);
+    assert!(torn.stderr.contains("MALFORMED_REPLY") && torn.stderr.contains("effect"));
 }
 
 #[test]

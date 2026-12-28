@@ -175,6 +175,19 @@ fn visible(json: &str) -> String {
     shown.collect()
 }
 
+/// The same data with each text and each name fit for a terminal.
+fn all_visible(data: &JsonVal) -> JsonVal {
+    match data {
+        JsonVal::Str(text) => JsonVal::s(&visible(text)),
+        JsonVal::Arr(items) => JsonVal::Arr(items.iter().map(all_visible).collect()),
+        JsonVal::Obj(fields) => {
+            let fields = fields.iter();
+            JsonVal::Obj(fields.map(|(k, v)| (visible(k), all_visible(v))).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 fn append_fixes(line: &mut String, fixes: &[(String, String)]) {
     for (command, rationale) in fixes {
         let command = visible(command);
@@ -4568,6 +4581,7 @@ impl ShellState {
                 let ready_r = req_i64(&doc.data, "services_ready");
                 let total_r = req_i64(&doc.data, "services_total");
                 let issues_r: Result<Vec<JsonVal>, String> = (|| {
+                    doctor_logs(&doc.data, false)?;
                     let findings = req_arr(&doc.data, "findings")?;
                     let mut issues = Vec::new();
                     for f in findings {
@@ -4586,9 +4600,11 @@ impl ShellState {
                         let _sev = req_str(f, "severity")?;
                         let _repair = opt_str(f, "repair_action")?;
                         let _detail = req_str(f, "detail")?;
-                        for item in req_arr(f, "missing_prerequisites")? {
-                            if item.as_str().is_none() {
-                                return Err("missing_prerequisites".to_string());
+                        if f.get("missing_prerequisites").is_some() {
+                            for item in req_arr(f, "missing_prerequisites")? {
+                                if item.as_str().is_none() {
+                                    return Err("missing_prerequisites".to_string());
+                                }
                             }
                         }
                         if st == "passed" {
@@ -5040,6 +5056,7 @@ impl ShellState {
             Ok(list_rep) => {
                 let waiting_r = req_i64(&list_rep.data, "waiting_for_decision");
                 let ready_r = req_i64(&list_rep.data, "ready_to_use");
+                let others_r = req_i64(&list_rep.data, "others_count");
                 let trunc_r = req_bool(&list_rep.data, "truncated");
                 let raw_arr = list_rep
                     .data
@@ -5058,24 +5075,28 @@ impl ShellState {
                     }
                     Ok(out)
                 });
-                match (waiting_r, ready_r, trunc_r, items_r) {
-                    (Ok(count), Ok(ready_count), Ok(truncated), Ok(waiting_items)) => {
+                match (waiting_r, ready_r, others_r, trunc_r, items_r) {
+                    (Ok(count), Ok(ready_count), Ok(others), Ok(truncated), Ok(waiting_items)) => {
                         JsonVal::obj(vec![
                             ("state", JsonVal::s("known")),
                             ("source", JsonVal::s("approval.list")),
                             ("count", JsonVal::Int(count)),
                             ("waiting_for_decision", JsonVal::Int(count)),
                             ("ready_to_use", JsonVal::Int(ready_count)),
+                            ("others_count", JsonVal::Int(others)),
                             ("truncated", JsonVal::Bool(truncated)),
                             ("items", JsonVal::Arr(waiting_items)),
                         ])
                     }
-                    (w_r, r_r, t_r, i_r) => {
+                    (w_r, r_r, n_r, t_r, i_r) => {
                         let mut missing = Vec::new();
                         if let Err(ref f) = w_r {
                             missing.push(f.as_str());
                         }
                         if let Err(ref f) = r_r {
+                            missing.push(f.as_str());
+                        }
+                        if let Err(ref f) = n_r {
                             missing.push(f.as_str());
                         }
                         if let Err(ref f) = t_r {
@@ -5105,6 +5126,7 @@ impl ShellState {
                                 w_r.ok().map_or(JsonVal::Null, JsonVal::Int),
                             ),
                             ("ready_to_use", r_r.ok().map_or(JsonVal::Null, JsonVal::Int)),
+                            ("others_count", n_r.ok().map_or(JsonVal::Null, JsonVal::Int)),
                             ("truncated", t_r.ok().map_or(JsonVal::Null, JsonVal::Bool)),
                             ("items", i_r.ok().map_or(JsonVal::Null, JsonVal::Arr)),
                         ])
@@ -5120,6 +5142,7 @@ impl ShellState {
                     ("count", JsonVal::Null),
                     ("waiting_for_decision", JsonVal::Null),
                     ("ready_to_use", JsonVal::Null),
+                    ("others_count", JsonVal::Null),
                     ("truncated", JsonVal::Null),
                     ("items", JsonVal::Null),
                 ])
@@ -5133,6 +5156,7 @@ impl ShellState {
                     ("count", JsonVal::Null),
                     ("waiting_for_decision", JsonVal::Null),
                     ("ready_to_use", JsonVal::Null),
+                    ("others_count", JsonVal::Null),
                     ("truncated", JsonVal::Null),
                     ("items", JsonVal::Null),
                 ])
@@ -5290,6 +5314,7 @@ impl ShellState {
     }
 
     fn render_situation_text(data: &JsonVal, stdout: &mut String) {
+        let data = &all_visible(data);
         fn fmt_i64(v: Option<&JsonVal>) -> String {
             v.and_then(JsonVal::as_i64)
                 .map_or_else(|| "unknown".to_string(), |n| n.to_string())
@@ -5555,8 +5580,10 @@ impl ShellState {
                 })
                 .collect();
             let ready_to_use = fmt_i64(waiting.get("ready_to_use"));
+            let others = fmt_i64(waiting.get("others_count"));
+            let truncated = fmt_bool(waiting.get("truncated"));
             stdout.push_str(&format!(
-                "waiting_approvals state=known count={count} ready_to_use={ready_to_use} items=[{}]\n",
+                "waiting_approvals state=known count={count} ready_to_use={ready_to_use} others={others} truncated={truncated} items=[{}]\n",
                 items.join(",")
             ));
         } else {
@@ -6007,7 +6034,8 @@ impl ShellState {
                 };
                 let message = other.to_string();
                 let envelope = refusal(code, class, &message, "none", again, None);
-                (class.into(), format!("{code}: {message}"), envelope)
+                let line = format!("{code}: {}", visible(&message));
+                (class.into(), line, envelope)
             }
         };
         if emit_err_json {
@@ -6061,6 +6089,7 @@ impl ShellState {
                         req_str(eff, "method").map_err(|_| "effect.method".to_string())?;
                     let eff_target =
                         req_str(eff, "target").map_err(|_| "effect.target".to_string())?;
+                    let (eff_method, eff_target) = (visible(eff_method), visible(eff_target));
                     Ok(format!(
                         "dry-run {cmd} method={eff_method} target={eff_target} needs_approval={needs}\n"
                     ))
@@ -6207,8 +6236,10 @@ impl ShellState {
         let agent = self.plane_client.replace(person);
         let code = work(self, &mut terminal, stdout, stderr);
         let person = std::mem::replace(&mut self.plane_client, agent);
-        if let Some(mut person) = person.filter(|person| !person.last_op_id().is_empty()) {
-            // If this gets lost, the session ends by itself.
+        if let Some(mut person) = person.filter(PlaneClient::was_heard) {
+            // The short patience of the question is none for this. If it gets lost, the
+            // session ends by itself.
+            person.deadline = Deadline::default();
             drop(person.call(name, "session.end", JsonVal::obj(vec![])));
         }
         code
@@ -6237,16 +6268,20 @@ impl ShellState {
             Ok(reply) => reply.data,
             Err(code) => return code,
         };
+        if let Err(field) = whole_request(&request, false) {
+            return emit_malformed_reply(
+                "fos approval vote",
+                &format!("missing or invalid field `{field}`"),
+                want_json,
+                stdout,
+                stderr,
+            );
+        }
         // Others wrote some of the texts, and the vote has to repeat them.
-        let text = |key| {
-            let field = request.get(key)?;
-            let own = field.get("value").and_then(|v| v.get("untrusted"));
-            own.unwrap_or(field).as_str().map(String::from)
-        };
         let (Some(digest), Some(undo), Some(nonce)) = (
-            text("canonical_digest"),
-            text("compensation_summary"),
-            text("presence_nonce"),
+            text_of(&request, "canonical_digest"),
+            text_of(&request, "compensation_summary"),
+            text_of(&request, "presence_nonce"),
         ) else {
             return emit_shell_refusal(
                 "NOT_FOUND",
@@ -7147,91 +7182,37 @@ impl ShellState {
                 )
             }
             "doctor" => {
-                if !filtered.is_empty() {
-                    stderr.push_str("usage: fos doctor [--json]\n");
-                    return 2;
-                }
-                self.call_hosted_plane_outcome(
-                    "fos doctor",
-                    "operator",
-                    "plane.doctor",
-                    JsonVal::obj(vec![]),
-                    want_json,
-                    stdout,
-                    stderr,
-                    |rep| {
-                        let parsed: Result<(i32, String), String> = (|| {
-                            let status = req_str(&rep.data, "overall_status")?;
-                            if !matches!(status, "passed" | "failed" | "did-not-run") {
-                                return Err("overall_status".to_string());
-                            }
-                            let services_ready = req_i64(&rep.data, "services_ready")?;
-                            let services_total = req_i64(&rep.data, "services_total")?;
-                            let reads = req_i64(&rep.data, "observed_reads")?;
-                            let writes = req_i64(&rep.data, "observed_writes")?;
-                            let unchanged = req_bool(&rep.data, "tree_unchanged")?;
-                            let findings = req_arr(&rep.data, "findings")?;
-                            type Issue<'a> = (
-                                &'a str,
-                                &'a str,
-                                &'a str,
-                                &'a str,
-                                &'a str,
-                                &'a str,
-                                Vec<&'a str>,
-                            );
-                            let mut issues: Vec<Issue<'_>> = Vec::new();
-                            let mut any_passed = false;
-                            for f in findings {
-                                let cid = req_str(f, "check_id")?;
-                                let fst = req_str(f, "status")?;
-                                if !matches!(fst, "passed" | "failed" | "did-not-run") {
-                                    return Err("status".to_string());
-                                }
-                                let inv = req_str(f, "invariant")?;
-                                let sev = req_str(f, "severity")?;
-                                let repair = opt_str(f, "repair_action")?.unwrap_or("-");
-                                let detail = req_str(f, "detail")?;
-                                let raw_missing = req_arr(f, "missing_prerequisites")?;
-                                let mut missing = Vec::with_capacity(raw_missing.len());
-                                for item in raw_missing {
-                                    let s = item
-                                        .as_str()
-                                        .ok_or_else(|| "missing_prerequisites".to_string())?;
-                                    missing.push(s);
-                                }
-                                if fst == "passed" {
-                                    any_passed = true;
-                                } else {
-                                    issues.push((cid, fst, inv, sev, repair, detail, missing));
-                                }
-                            }
-                            let mut out = format!(
-                                "doctor status={status} services_ready={services_ready}/{services_total} reads={reads} writes={writes} tree_unchanged={unchanged} checks={} issues={}\n",
-                                findings.len(),
-                                issues.len()
-                            );
-                            for (cid, fst, inv, sev, repair, detail, missing) in issues {
-                                if missing.is_empty() {
-                                    out.push_str(&format!(
-                                        "finding check={cid} status={fst} invariant={inv} severity={sev} repair={repair} detail={detail}\n"
-                                    ));
-                                } else {
-                                    out.push_str(&format!(
-                                        "finding check={cid} status={fst} invariant={inv} severity={sev} repair={repair} missing=[{}] detail={detail}\n",
-                                        missing.join(",")
-                                    ));
-                                }
-                            }
-                            Ok((doctor_exit(status, any_passed), out))
-                        })();
-                        match parsed {
+                let full = match filtered {
+                    [] => false,
+                    [only] if only == "--full" => true,
+                    _ => {
+                        stderr.push_str("usage: fos doctor [--full] [--json]\n");
+                        return 2;
+                    }
+                };
+                let ask = |sh: &mut Self, out: &mut String, err: &mut String| {
+                    sh.call_hosted_plane_outcome(
+                        "fos doctor",
+                        "operator",
+                        "plane.doctor",
+                        JsonVal::obj(vec![]),
+                        want_json,
+                        out,
+                        err,
+                        |rep| match doctor_text(rep, full) {
                             Ok((0, text)) => CheckedOutcome::Ok(text),
                             Ok((code, text)) => CheckedOutcome::WithExit { code, text },
                             Err(field) => CheckedOutcome::Malformed(field),
-                        }
-                    },
-                )
+                        },
+                    )
+                };
+                if !full {
+                    return ask(self, stdout, stderr);
+                }
+                // Its numbers and names count the work of everybody, so only a person gets them.
+                self.at_a_terminal("operator", want_json, stdout, stderr, |sh, _, out, err| {
+                    ask(sh, out, err)
+                })
             }
             "approval" => {
                 let Some((action, aargs)) = filtered.split_first() else {
@@ -7304,7 +7285,7 @@ impl ShellState {
                             stdout,
                             stderr,
                             |rep| {
-                                let dig = req_str(&rep.data, "canonical_digest")?;
+                                let dig = visible(req_str(&rep.data, "canonical_digest")?);
                                 Ok(format!(
                                     "challenge op_id={op_id} proposer={actor} digest={dig}\n"
                                 ))
@@ -7341,65 +7322,70 @@ impl ShellState {
                         )
                     }
                     "list" => {
-                        if !aargs.is_empty() {
-                            stderr.push_str("usage: fos approval list [--json]\n");
-                            return 2;
+                        let full = match aargs {
+                            [] => false,
+                            [only] if only == "--full" => true,
+                            _ => {
+                                stderr.push_str("usage: fos approval list [--full] [--json]\n");
+                                return 2;
+                            }
+                        };
+                        let ask = |sh: &mut Self, out: &mut String, err: &mut String| {
+                            sh.call_hosted_plane_checked(
+                                "fos approval list",
+                                "operator",
+                                "approval.list",
+                                JsonVal::obj(vec![]),
+                                want_json,
+                                out,
+                                err,
+                                |rep| approvals_text(&rep.data, full),
+                            )
+                        };
+                        if !full {
+                            return ask(self, stdout, stderr);
                         }
-                        self.call_hosted_plane_checked(
-                            "fos approval list",
+                        // The requests of everybody are for a person, who can vote on them.
+                        self.at_a_terminal(
                             "operator",
-                            "approval.list",
-                            JsonVal::obj(vec![]),
                             want_json,
                             stdout,
                             stderr,
-                            |rep| {
-                                let waiting = req_i64(&rep.data, "waiting_for_decision")?;
-                                let ready = req_i64(&rep.data, "ready_to_use")?;
-                                let total = req_i64(&rep.data, "total")?;
-                                let others = req_i64(&rep.data, "others_count")?;
-                                let truncated = req_bool(&rep.data, "truncated")?;
-                                let entries = req_arr(&rep.data, "entries")?;
-                                for entry in entries {
-                                    let _ready_exec = validate_approval_list_entry(entry)?;
-                                }
-                                Ok(format!(
-                                    "approvals waiting={waiting} ready={ready} total={total} others={others} truncated={truncated}\n"
-                                ))
-                            },
+                            |sh, _, out, err| ask(sh, out, err),
                         )
                     }
                     "status" => {
-                        let Some(op_id) = aargs.first() else {
-                            stderr.push_str("usage: fos approval status <op_id> [--json]\n");
-                            return 2;
+                        let (op_id, full) = match aargs {
+                            [op_id] if op_id != "--full" => (op_id, false),
+                            [op_id, only] if only == "--full" => (op_id, true),
+                            _ => {
+                                stderr.push_str(
+                                    "usage: fos approval status <op_id> [--full] [--json]\n",
+                                );
+                                return 2;
+                            }
                         };
-                        self.call_hosted_plane_checked(
-                            "fos approval status",
+                        let ask = |sh: &mut Self, out: &mut String, err: &mut String| {
+                            sh.call_hosted_plane_checked(
+                                "fos approval status",
+                                "operator",
+                                "approval.status",
+                                JsonVal::obj(vec![("operation_id", JsonVal::s(op_id))]),
+                                want_json,
+                                out,
+                                err,
+                                |rep| approval_text(rep, op_id, full),
+                            )
+                        };
+                        if !full {
+                            return ask(self, stdout, stderr);
+                        }
+                        self.at_a_terminal(
                             "operator",
-                            "approval.status",
-                            JsonVal::obj(vec![("operation_id", JsonVal::s(op_id))]),
                             want_json,
                             stdout,
                             stderr,
-                            |rep| {
-                                let count = req_i64(&rep.data, "admitted_count")?;
-                                let consumed = req_bool(&rep.data, "consumed")?;
-                                let ready = req_bool(&rep.data, "ready_for_execution")?;
-                                let (method, target) = match rep.data.get("effect") {
-                                    Some(JsonVal::Null) => ("-", "-"),
-                                    Some(effect @ JsonVal::Obj(_)) => (
-                                        req_str(effect, "method")
-                                            .map_err(|_| "effect.method".to_string())?,
-                                        req_str(effect, "target")
-                                            .map_err(|_| "effect.target".to_string())?,
-                                    ),
-                                    _ => return Err("effect".to_string()),
-                                };
-                                Ok(format!(
-                                    "approval op_id={op_id} admitted={count} consumed={consumed} ready={ready} method={method} target={target}\n"
-                                ))
-                            },
+                            |sh, _, out, err| ask(sh, out, err),
                         )
                     }
                     other => {
@@ -11791,8 +11777,132 @@ const INTEGRITY: i32 = 14;
 const UNSUPPORTED: i32 = 15;
 const INTERNAL: i32 = 16;
 
-/// The exit code of a verdict of `plane.doctor`. Checks that did not run are a partial answer only if another one
-/// passed. With none, there is no answer.
+/// The exit code and the text for a report of `plane.doctor`. A `full` one, for a person
+/// at a terminal, also has what counts the work of everybody.
+fn doctor_text(rep: &PlaneReply, full: bool) -> Result<(i32, String), String> {
+    let data = &all_visible(&rep.data);
+    let status = req_str(data, "overall_status")?;
+    if !matches!(status, "passed" | "failed" | "did-not-run") {
+        return Err("overall_status".to_string());
+    }
+    let services_ready = req_i64(data, "services_ready")?;
+    let services_total = req_i64(data, "services_total")?;
+    let reads = match opt_i64(data, "observed_reads")? {
+        Some(reads) => reads.to_string(),
+        None if full => return Err("observed_reads".to_string()),
+        None => "withheld".to_string(),
+    };
+    if full {
+        req_str(data, "pre_tree_digest")?;
+        req_str(data, "post_tree_digest")?;
+    }
+    let writes = req_i64(data, "observed_writes")?;
+    let unchanged = req_bool(data, "tree_unchanged")?;
+    let findings = req_arr(data, "findings")?;
+    type Issue<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        Vec<&'a str>,
+    );
+    let mut issues: Vec<Issue<'_>> = Vec::new();
+    let mut any_passed = false;
+    for f in findings {
+        let cid = req_str(f, "check_id")?;
+        let fst = req_str(f, "status")?;
+        if !matches!(fst, "passed" | "failed" | "did-not-run") {
+            return Err("status".to_string());
+        }
+        let inv = req_str(f, "invariant")?;
+        let sev = req_str(f, "severity")?;
+        let repair = opt_str(f, "repair_action")?.unwrap_or("-");
+        let detail = req_str(f, "detail")?;
+        let raw_missing = match f.get("missing_prerequisites") {
+            None if !full => &[],
+            _ => req_arr(f, "missing_prerequisites")?,
+        };
+        let mut missing = Vec::with_capacity(raw_missing.len());
+        for item in raw_missing {
+            let s = item
+                .as_str()
+                .ok_or_else(|| "missing_prerequisites".to_string())?;
+            missing.push(s);
+        }
+        if fst == "passed" {
+            any_passed = true;
+        } else {
+            issues.push((cid, fst, inv, sev, repair, detail, missing));
+        }
+    }
+    let mut out = format!(
+        "doctor status={status} services_ready={services_ready}/{services_total} reads={reads} writes={writes} tree_unchanged={unchanged} checks={} issues={}\n",
+        findings.len(),
+        issues.len()
+    );
+    for (cid, fst, inv, sev, repair, detail, missing) in issues {
+        if missing.is_empty() {
+            out.push_str(&format!(
+                "finding check={cid} status={fst} invariant={inv} severity={sev} repair={repair} detail={detail}\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "finding check={cid} status={fst} invariant={inv} severity={sev} repair={repair} missing=[{}] detail={detail}\n",
+                missing.join(",")
+            ));
+        }
+    }
+    out.push_str(&doctor_logs(data, full)?);
+    Ok((doctor_exit(status, any_passed), out))
+}
+
+/// The logs of the plane that need somebody: which takes no change now, which could not keep
+/// a refusal, and from which a torn last line was cut. An agent gets no numbers.
+fn doctor_logs(report: &JsonVal, full: bool) -> Result<String, String> {
+    let logs = report
+        .get("logs")
+        .filter(|logs| matches!(logs, JsonVal::Obj(_)))
+        .ok_or_else(|| "logs".to_string())?;
+    let mut out = String::new();
+    for row in req_arr(logs, "not_writable")? {
+        let store = visible(req_str(row, "store")?);
+        let reason = visible(req_str(row, "reason")?);
+        out.push_str(&format!("log={store} writable=false reason={reason}\n"));
+    }
+    for row in req_arr(logs, "lost_refusals")? {
+        let store = visible(req_str(row, "store")?);
+        let lost = match row.get("by_method") {
+            Some(JsonVal::Obj(by_method)) if !by_method.is_empty() => {
+                let mut counts = Vec::with_capacity(by_method.len());
+                for (method, n) in by_method {
+                    let n = n.as_u64().ok_or_else(|| "by_method".to_string())?;
+                    counts.push(format!("{}:{n}", visible(method)));
+                }
+                format!("[{}]", counts.join(","))
+            }
+            None | Some(JsonVal::Null) if !full => "true".to_string(),
+            _ => return Err("by_method".to_string()),
+        };
+        out.push_str(&format!("log={store} lost_refusals={lost}\n"));
+    }
+    for row in req_arr(logs, "cut_lines")? {
+        let log = visible(req_str(row, "log")?);
+        let copied = req_bool(row, "copied")?;
+        out.push_str(&format!("log={log} cut_line=true copied={copied}"));
+        if full {
+            let (offset, bytes) = (req_u64(row, "offset")?, req_u64(row, "bytes")?);
+            let digest = visible(req_str(row, "blake3")?);
+            out.push_str(&format!(" offset={offset} bytes={bytes} blake3={digest}"));
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// The exit code of a verdict of `plane.doctor`. Checks that did not run are a partial answer
+/// only if another one passed. With none, there is no answer.
 fn doctor_exit(overall: &str, any_passed: bool) -> i32 {
     match overall {
         "passed" => 0,
@@ -12833,6 +12943,12 @@ fn opt_str<'a>(obj: &'a JsonVal, key: &str) -> Result<Option<&'a str>, String> {
     }
 }
 
+/// A number that can need all 64 bits. The plane writes such a one as a text.
+fn req_u64(obj: &JsonVal, key: &str) -> Result<u64, String> {
+    let number = obj.get(key).and_then(JsonVal::as_u64);
+    number.ok_or_else(|| key.to_string())
+}
+
 fn opt_bool(obj: &JsonVal, key: &str) -> Result<Option<bool>, String> {
     match obj.get(key) {
         None | Some(JsonVal::Null) => Ok(None),
@@ -12845,16 +12961,169 @@ fn validate_approval_list_entry(e: &JsonVal) -> Result<bool, String> {
     let _prop = req_str(e, "proposer_id")?;
     let _adm = req_i64(e, "admitted_count")?;
     let ready_exec = req_bool(e, "ready_for_execution")?;
-    let _target = e
-        .get("target")
-        .or_else(|| e.get("effect_identity"))
-        .and_then(JsonVal::as_str)
-        .ok_or_else(|| "effect_identity".to_string())?;
-    match e.get("method").or_else(|| e.get("effect_method")) {
+    let _identity = req_str(e, "effect_identity")?;
+    let _ends = req_u64(e, "expires_at_ms")?;
+    match e.get("effect_method") {
         Some(JsonVal::Str(_) | JsonVal::Null) => {}
         _ => return Err("effect_method".to_string()),
     }
     Ok(ready_exec)
+}
+
+/// The requests that wait for an approval or have one. A `full` list, for a person at a
+/// terminal, has those of everybody, so none of them is only counted.
+fn approvals_text(list: &JsonVal, full: bool) -> Result<String, String> {
+    let waiting = req_i64(list, "waiting_for_decision")?;
+    let ready = req_i64(list, "ready_to_use")?;
+    let total = req_i64(list, "total")?;
+    let others = req_i64(list, "others_count")?;
+    if full && others != 0 {
+        return Err("others_count".to_string());
+    }
+    let truncated = req_bool(list, "truncated")?;
+    let mut text = format!(
+        "approvals waiting={waiting} ready={ready} total={total} others={others} truncated={truncated}\n"
+    );
+    for entry in req_arr(list, "entries")? {
+        text.push_str(&approval_line(entry)?);
+    }
+    Ok(text)
+}
+
+/// One request of `approval.list`. Others chose the names in it.
+fn approval_line(e: &JsonVal) -> Result<String, String> {
+    let ready = validate_approval_list_entry(e)?;
+    let op_id = visible(req_str(e, "operation_id")?);
+    let asker = visible(req_str(e, "proposer_id")?);
+    let count = req_i64(e, "admitted_count")?;
+    let method = visible(opt_str(e, "effect_method")?.unwrap_or("none"));
+    let identity = visible(req_str(e, "effect_identity")?);
+    Ok(format!(
+        "request op_id={op_id} asked_by={asker} admitted={count} ready={ready} method={method} effect={identity}\n"
+    ))
+}
+
+/// How far a request is, and what it would do if the plane says so. A `full` one, for a person
+/// at a terminal, also has what a vote shows: who asked, the whole effect and how to undo it.
+fn approval_text(rep: &PlaneReply, op_id: &str, full: bool) -> Result<String, String> {
+    let count = req_i64(&rep.data, "admitted_count")?;
+    let consumed = req_bool(&rep.data, "consumed")?;
+    let ready = req_bool(&rep.data, "ready_for_execution")?;
+    // Somebody else asked for it. The plane says so in a warning, and names neither them nor
+    // the effect.
+    let shortened = warnings_in(&rep.raw_envelope)
+        .iter()
+        .any(|w| w.starts_with("warning: REQUEST_OF_ANOTHER: "));
+    if full {
+        whole_request(&rep.data, shortened)?;
+    }
+    let spent = rep.data.get("spent");
+    let used = spent.is_some_and(|spent| *spent != JsonVal::Null);
+    if used != consumed && !shortened {
+        return Err("spent".to_string());
+    }
+    let effect = match rep.data.get("effect") {
+        Some(JsonVal::Null) => None,
+        None if shortened && !full => None,
+        Some(effect @ JsonVal::Obj(_)) => Some(effect),
+        _ => return Err("effect".to_string()),
+    };
+    let (method, target) = match effect {
+        None => ("-", "-"),
+        Some(effect) => (
+            req_str(effect, "method").map_err(|_| "effect.method".to_string())?,
+            req_str(effect, "target").map_err(|_| "effect.target".to_string())?,
+        ),
+    };
+    let (method, target) = (visible(method), visible(target));
+    let mut text = format!(
+        "approval op_id={op_id} admitted={count} consumed={consumed} ready={ready} method={method} target={target}\n"
+    );
+    if let Some(asker) = opt_str(&rep.data, "proposer_id")?.filter(|_| full) {
+        let undo = text_of(&rep.data, "compensation_summary")
+            .ok_or_else(|| "compensation_summary".to_string())?;
+        // A request in an old log can be without its effect.
+        let effect = effect.map_or_else(|| "-".to_string(), JsonVal::to_json_string);
+        text.push_str(&format!(
+            "asked_by={}\neffect={}\nto_undo_it={}\n",
+            visible(asker),
+            visible(&effect),
+            visible(&undo)
+        ));
+    }
+    match spent {
+        None | Some(JsonVal::Null) => {}
+        Some(spent) => {
+            let field = |key: &str| {
+                let value = req_str(spent, key).map(visible);
+                value.map_err(|_| format!("spent.{key}"))
+            };
+            text.push_str(&format!(
+                "used_by op_id={} principal={} method={} target={} outcome={}\n",
+                field("op_id")?,
+                field("principal")?,
+                field("method")?,
+                field("target")?,
+                field("outcome")?
+            ));
+        }
+    }
+    Ok(text)
+}
+
+/// Whether a person got the whole request, or the plain answer that nobody asked under this
+/// name. Otherwise the field that is missing or does not fit.
+fn whole_request(data: &JsonVal, shortened: bool) -> Result<(), String> {
+    // The plane keeps the rest from whoever gets this warning.
+    if shortened {
+        return Err("effect".to_string());
+    }
+    let asked = match data.get("proposer_id") {
+        Some(JsonVal::Null) => false,
+        _ => !req_str(data, "proposer_id")?.is_empty(),
+    };
+    let there = |key: &str, fits: bool| {
+        let null = matches!(data.get(key), Some(JsonVal::Null));
+        let ok = if asked { fits } else { null };
+        ok.then_some(()).ok_or_else(|| key.to_string())
+    };
+    there("effect_identity", req_str(data, "effect_identity").is_ok())?;
+    there(
+        "canonical_digest",
+        req_str(data, "canonical_digest").is_ok(),
+    )?;
+    there("presence_nonce", req_str(data, "presence_nonce").is_ok())?;
+    there("expires_at_ms", req_u64(data, "expires_at_ms").is_ok())?;
+    let undo = text_of(data, "compensation_summary");
+    there("compensation_summary", undo.is_some())?;
+    let effect = data.get("effect");
+    there(
+        "effect",
+        matches!(effect, Some(JsonVal::Null | JsonVal::Obj(_))),
+    )?;
+    if !asked {
+        for key in ["consumed", "ready_for_execution"] {
+            if req_bool(data, key)? {
+                return Err(key.to_string());
+            }
+        }
+        if req_i64(data, "admitted_count")? != 0 {
+            return Err("admitted_count".to_string());
+        }
+    }
+    let used = req_bool(data, "consumed")?;
+    match data.get("spent") {
+        Some(JsonVal::Obj(_)) if used => Ok(()),
+        Some(JsonVal::Null) if !used => Ok(()),
+        _ => Err("spent".to_string()),
+    }
+}
+
+/// A text of a reply. The plane marks those that somebody else wrote.
+fn text_of(data: &JsonVal, key: &str) -> Option<String> {
+    let field = data.get(key)?;
+    let own = field.get("value").and_then(|v| v.get("untrusted"));
+    own.unwrap_or(field).as_str().map(String::from)
 }
 
 fn situation_err_reason(err: &PlaneError) -> String {
@@ -14103,6 +14372,294 @@ pub fn sha256_hex(data: &[u8]) -> String {
         }
     }
     h.map(|word| format!("{word:08x}")).concat()
+}
+
+#[cfg(test)]
+mod whole_report_tests {
+    use super::*;
+
+    /// Without a terminal nobody gets these answers from a plane, so the texts are read here.
+    fn reply(data: &str) -> PlaneReply {
+        PlaneReply {
+            raw_envelope: r#"{"ok":true,"warnings":[]}"#.to_string(),
+            request_id: "r".to_string(),
+            posture: "COOPERATIVE_GATE".to_string(),
+            data: parse_json(data).expect("json"),
+        }
+    }
+
+    /// The same reply with another value for this field, or without the field.
+    fn but(of: &str, key: &str, value: Option<&str>) -> PlaneReply {
+        let mut torn = reply(of);
+        let JsonVal::Obj(fields) = &mut torn.data else {
+            panic!("not an object");
+        };
+        let at = fields.iter().position(|(name, _)| name == key);
+        let at = at.unwrap_or_else(|| panic!("no {key}"));
+        match value {
+            Some(value) => fields[at].1 = parse_json(value).expect("json"),
+            None => drop(fields.remove(at)),
+        }
+        torn
+    }
+
+    #[test]
+    fn fos_59941_a_person_reads_each_finding_in_the_logs() {
+        let whole = r#"{"logs":{
+            "not_writable":[{"store":"witness.log","reason":"disk\nfull"}],
+            "lost_refusals":[{"store":"secrets-witness.log","by_method":{"secret.add":"2","secret.sign":1}}],
+            "cut_lines":[{"event":"log.cut","log":"witness.log","offset":"18446744073709551615","bytes":7,
+                "blake3":"blake3:ab","copied":true}]}}"#;
+        let whole = parse_json(whole).expect("json");
+        assert_eq!(
+            doctor_logs(&whole, true).as_deref(),
+            Ok("log=witness.log writable=false reason=disk\\u{a}full\n\
+                log=secrets-witness.log lost_refusals=[secret.add:2,secret.sign:1]\n\
+                log=witness.log cut_line=true copied=true offset=18446744073709551615 bytes=7 blake3=blake3:ab\n")
+        );
+        // An agent gets which log it is. A person gets a refusal for a report with holes.
+        let short = r#"{"logs":{"not_writable":[],"lost_refusals":[{"store":"a.log"}],
+            "cut_lines":[{"event":"log.cut","log":"b.log","copied":false}]}}"#;
+        let short = parse_json(short).expect("json");
+        assert_eq!(
+            doctor_logs(&short, false).as_deref(),
+            Ok("log=a.log lost_refusals=true\nlog=b.log cut_line=true copied=false\n")
+        );
+        assert_eq!(doctor_logs(&short, true), Err("by_method".to_string()));
+        // Refusals of no method are a hole for both.
+        let none = r#"{"logs":{"not_writable":[],"lost_refusals":[{"store":"a.log","by_method":{}}],
+            "cut_lines":[]}}"#;
+        for full in [false, true] {
+            let none = parse_json(none).expect("json");
+            assert_eq!(doctor_logs(&none, full), Err("by_method".to_string()));
+        }
+        // Each number of a cut line by itself.
+        for (key, rest) in [
+            ("offset", r#""bytes":7,"blake3":"blake3:ab""#),
+            ("bytes", r#""offset":"9","blake3":"blake3:ab""#),
+            ("blake3", r#""offset":"9","bytes":7"#),
+        ] {
+            let torn = format!(
+                r#"{{"logs":{{"not_writable":[],"lost_refusals":[],
+                    "cut_lines":[{{"event":"log.cut","log":"b.log","copied":true,{rest}}}]}}}}"#
+            );
+            let torn = parse_json(&torn).expect("json");
+            assert_eq!(doctor_logs(&torn, true), Err(key.to_string()));
+            assert_eq!(
+                doctor_logs(&torn, false).as_deref(),
+                Ok("log=b.log cut_line=true copied=true\n")
+            );
+        }
+        for (torn, field) in [
+            (r#"{}"#, "logs"),
+            (r#"{"logs":null}"#, "logs"),
+            (
+                r#"{"logs":{"lost_refusals":[],"cut_lines":[]}}"#,
+                "not_writable",
+            ),
+            (
+                r#"{"logs":{"not_writable":[],"cut_lines":[]}}"#,
+                "lost_refusals",
+            ),
+            (
+                r#"{"logs":{"not_writable":[],"lost_refusals":[]}}"#,
+                "cut_lines",
+            ),
+        ] {
+            let torn = parse_json(torn).expect("json");
+            assert_eq!(doctor_logs(&torn, false), Err(field.to_string()));
+        }
+    }
+
+    #[test]
+    fn fos_60361_a_person_reads_the_whole_report_of_the_doctor() {
+        let whole = r#"{"overall_status":"did-not-run","services_ready":1,"services_total":2,
+            "observed_reads":3,"observed_writes":0,"tree_unchanged":true,
+            "pre_tree_digest":"blake3:aa","post_tree_digest":"blake3:aa",
+            "findings":[{"check_id":"c1","status":"did-not-run","invariant":"i1","severity":"info",
+                "repair_action":null,"detail":"no\u001b[2K\nroot","missing_prerequisites":["ro\u202eot"]}],
+            "logs":{"not_writable":[],"lost_refusals":[],"cut_lines":[]}}"#;
+        let said = "doctor status=did-not-run services_ready=1/2 reads=3 writes=0 tree_unchanged=true \
+                    checks=1 issues=1\n\
+                    finding check=c1 status=did-not-run invariant=i1 severity=info repair=- \
+                    missing=[ro\\u{202e}ot] detail=no\\u{1b}[2K\\u{a}root\n";
+        assert_eq!(
+            doctor_text(&reply(whole), true),
+            Ok((UNAVAILABLE, said.to_string()))
+        );
+        // An agent gets a report without these. In that of a person each of them is a hole.
+        let bare = r#"[{"check_id":"c1","status":"passed","invariant":"i1","severity":"info",
+            "repair_action":null,"detail":"in order"}]"#;
+        for (key, value, field) in [
+            ("observed_reads", None, "observed_reads"),
+            ("pre_tree_digest", None, "pre_tree_digest"),
+            ("post_tree_digest", None, "post_tree_digest"),
+            ("findings", Some(bare), "missing_prerequisites"),
+        ] {
+            let torn = but(whole, key, value);
+            assert_eq!(doctor_text(&torn, true), Err(field.to_string()));
+            let (_, short) = doctor_text(&torn, false).expect("the report of an agent");
+            // It says so itself if the plane kept the number.
+            let kept = short.contains(" reads=withheld writes=0 ");
+            assert_eq!(kept, key == "observed_reads", "{short}");
+        }
+        for full in [false, true] {
+            let torn = but(whole, "logs", None);
+            assert_eq!(doctor_text(&torn, full), Err("logs".to_string()));
+        }
+    }
+
+    #[test]
+    fn fos_60361_a_person_reads_the_requests_of_everybody() {
+        let list = r#"{"waiting_for_decision":1,"ready_to_use":0,"total":1,"others_count":0,"truncated":false,
+            "entries":[{"operation_id":"op\u001b[2K","proposer_id":"an\u202en","admitted_count":0,
+                "ready_for_execution":false,"effect_method":"service.fault","effect_identity":"blake3:\n1",
+                "expires_at_ms":"1790000000000"}]}"#;
+        let said = "approvals waiting=1 ready=0 total=1 others=0 truncated=false\n\
+                    request op_id=op\\u{1b}[2K asked_by=an\\u{202e}n admitted=0 ready=false \
+                    method=service.fault effect=blake3:\\u{a}1\n";
+        for full in [false, true] {
+            let read = approvals_text(&reply(list).data, full);
+            assert_eq!(read.as_deref(), Ok(said));
+        }
+        // A list that only counts some requests is not the one of a person.
+        let short = but(list, "others_count", Some("2")).data;
+        assert_eq!(
+            approvals_text(&short, true),
+            Err("others_count".to_string())
+        );
+        let counted = approvals_text(&short, false).expect("the list of an agent");
+        assert!(counted.contains(" others=2 "), "{counted:?}");
+        let entry = r#"{"operation_id":"o","proposer_id":"ann","admitted_count":0,"ready_for_execution":true,
+            "effect_method":null,"effect_identity":"blake3:1","expires_at_ms":1}"#;
+        assert!(approval_line(&reply(entry).data).is_ok());
+        for key in [
+            "operation_id",
+            "proposer_id",
+            "admitted_count",
+            "ready_for_execution",
+            "effect_method",
+            "effect_identity",
+            "expires_at_ms",
+        ] {
+            let torn = but(entry, key, None).data;
+            assert_eq!(approval_line(&torn), Err(key.to_string()));
+        }
+    }
+
+    #[test]
+    fn fos_59941_a_person_reads_the_whole_request() {
+        let asked = r#"{"admitted_count":0,"consumed":false,"ready_for_execution":false,"proposer_id":"ann",
+            "effect":{"method":"service.fault","target":"exa\u001b[2Kmple","details":{"name":"example"}},
+            "compensation_summary":{"state":"Known","value":{"untrusted":"start\u202e it","origin":"ann"}},
+            "effect_identity":"blake3:1","canonical_digest":"blake3:2","presence_nonce":"n",
+            "expires_at_ms":"1790000000000","spent":null}"#;
+        let line = "approval op_id=op-1 admitted=0 consumed=false ready=false \
+                    method=service.fault target=exa\\u{1b}[2Kmple\n";
+        assert_eq!(
+            approval_text(&reply(asked), "op-1", false).as_deref(),
+            Ok(line)
+        );
+        let whole = approval_text(&reply(asked), "op-1", true).expect("the whole request");
+        assert!(
+            whole.starts_with(&format!("{line}asked_by=ann\neffect={{")),
+            "{whole:?}"
+        );
+        assert!(
+            whole.contains(r#""details":{"name":"example"}"#),
+            "{whole:?}"
+        );
+        assert!(
+            whole.ends_with("\nto_undo_it=start\\u{202e} it\n"),
+            "{whole:?}"
+        );
+        // What the plane keeps from an agent is a hole in the answer to a person, and so is a
+        // field that says nothing although somebody asked.
+        for key in [
+            "proposer_id",
+            "effect",
+            "compensation_summary",
+            "effect_identity",
+            "canonical_digest",
+            "presence_nonce",
+            "expires_at_ms",
+            "spent",
+        ] {
+            let torn = approval_text(&but(asked, key, None), "op-1", true);
+            assert_eq!(torn, Err(key.to_string()));
+            let torn = approval_text(&but(asked, key, Some("null")), "op-1", true);
+            match key {
+                // Then nobody asked, and the rest has to say so too.
+                "proposer_id" => assert_eq!(torn, Err("effect_identity".to_string())),
+                // A request in an old log, or one that nobody used.
+                "effect" | "spent" => assert!(torn.is_ok(), "{key}: {torn:?}"),
+                _ => assert_eq!(torn, Err(key.to_string())),
+            }
+        }
+        // The plane says that it left something out.
+        let mut short = reply(asked);
+        short.raw_envelope =
+            r#"{"ok":true,"warnings":[{"code":"REQUEST_OF_ANOTHER","message":"m"}]}"#.to_string();
+        assert_eq!(
+            approval_text(&short, "op-1", true),
+            Err("effect".to_string())
+        );
+
+        // What used it. Nothing used it, or it says what.
+        let spent = r#"{"op_id":"op\n2","principal":"ann","method":"service.fault","target":"t","outcome":"COMMITTED"}"#;
+        let used = asked
+            .replace(r#""consumed":false"#, r#""consumed":true"#)
+            .replace(r#""spent":null"#, &format!(r#""spent":{spent}"#));
+        for full in [false, true] {
+            let read = approval_text(&reply(&used), "op-1", full).expect("a used request");
+            let by = "used_by op_id=op\\u{a}2 principal=ann method=service.fault target=t outcome=COMMITTED\n";
+            assert!(read.ends_with(by), "{read:?}");
+        }
+        for (key, value) in [("spent", "null"), ("consumed", "false")] {
+            let torn = but(&used, key, Some(value));
+            for full in [false, true] {
+                assert_eq!(approval_text(&torn, "op-1", full), Err("spent".to_string()));
+            }
+        }
+        // Of the request of somebody else an agent learns that it was used, and not by whom or
+        // for what.
+        let theirs = but(&used, "spent", None).data.to_json_string();
+        let mut theirs = but(&theirs, "effect", None);
+        theirs.raw_envelope.clone_from(&short.raw_envelope);
+        assert!(approval_text(&theirs, "op-1", false).is_ok());
+        for key in ["op_id", "principal", "method", "target", "outcome"] {
+            let torn = but(spent, key, None).data.to_json_string();
+            let torn = but(&used, "spent", Some(&torn));
+            assert_eq!(
+                approval_text(&torn, "op-1", false),
+                Err(format!("spent.{key}"))
+            );
+        }
+
+        // Nobody asked for it, and then nothing can say more.
+        let none = r#"{"admitted_count":0,"consumed":false,"ready_for_execution":false,"proposer_id":null,"effect":null,
+            "compensation_summary":null,"effect_identity":null,"canonical_digest":null,"presence_nonce":null,
+            "expires_at_ms":null,"spent":null}"#;
+        assert_eq!(
+            approval_text(&reply(none), "op-2", true).as_deref(),
+            Ok("approval op_id=op-2 admitted=0 consumed=false ready=false method=- target=-\n")
+        );
+        for (key, value) in [
+            ("admitted_count", "1"),
+            ("consumed", "true"),
+            ("ready_for_execution", "true"),
+            ("effect", r#"{"method":"m","target":"t"}"#),
+            ("compensation_summary", r#""undo""#),
+            ("effect_identity", r#""blake3:1""#),
+            ("canonical_digest", r#""blake3:2""#),
+            ("presence_nonce", r#""n""#),
+            ("expires_at_ms", "1"),
+            ("spent", spent),
+        ] {
+            let torn = approval_text(&but(none, key, Some(value)), "op-2", true);
+            assert_eq!(torn, Err(key.to_string()));
+        }
+    }
 }
 
 #[cfg(test)]

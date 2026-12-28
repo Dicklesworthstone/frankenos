@@ -5,6 +5,9 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::let_underscore_must_use)]
 
+#[path = "person/terminal.rs"]
+mod terminal;
+
 use hosted_plane::bus::HostedServer;
 use hosted_plane::confinement::{
     AdmittedBroker, BrokerObservation, EgressBroker, ObservingPeer, WorkerTargets,
@@ -327,7 +330,8 @@ fn operator_read_is_answered_while_another_process_holds_the_depot() {
     let alice_secret = session::new_secret().expect("alice secret");
     let op_secret = session::new_secret().expect("op secret");
     register_session(server.nerve_socket(), "alice", &alice_secret);
-    register_session(server.operator_socket(), "op", &op_secret);
+    let person = terminal::Terminal::beside(server.operator_socket());
+    register_session(person.door(), "op", &op_secret);
 
     // Hold the exact OS flock (`<profile>/depot`) that `depotd::StoreLock` acquires.
     let depot_dir = dir.0.join("depot");
@@ -379,7 +383,7 @@ fn operator_read_is_answered_while_another_process_holds_the_depot() {
         ("deadline_ms", JsonValue::Int(1000)),
     ]);
     let started = Instant::now();
-    let query_reply = send_raw_nerve(server.operator_socket(), &query_req, Duration::from_secs(3));
+    let query_reply = send_raw_nerve(person.door(), &query_req, Duration::from_secs(3));
     let elapsed = started.elapsed();
 
     let pub_outcome = pub_rx.recv_timeout(Duration::from_secs(2));

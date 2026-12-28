@@ -17,7 +17,7 @@ use super::{
     Arc, AtomicBool, BTreeSet, Caller, Child, DispatchOutcome, Duration, GoOn, HostedServer,
     HostedState, Instant, Introduced, JsonValue, MediationPosture, Method, Mutex, Ordering,
     PathBuf, PoisonError, ProfileJail, RefCell, Request, SpentApproval, Touched, UnixStream, Way,
-    WorkflowError, Write, durable, end_child, fs, now_ms, parse_json, session,
+    WorkflowError, Write, durable, end_child, fs, needs_a_person, now_ms, parse_json, session,
 };
 use crate::reply;
 use crate::workflow::{KnownFiles, Reading, WorkspaceCopy, branch_dirs, is_free_branch};
@@ -672,10 +672,7 @@ impl Work {
                 if let Some(gate) = lines.take_spawn_gate() {
                     gate.pause();
                 }
-                let token = format!(
-                    "svc:{name}:r{region_id}:g{generation}:{}",
-                    HostedState::random_service_token_hex(&name, region_id, generation)
-                );
+                let token = HostedState::new_service_token(&name, region_id, generation);
                 let outcome = HostedState::spawn_service_worker_at(
                     &jail,
                     worker_bin.as_deref(),
@@ -931,6 +928,18 @@ impl HostedState {
         {
             return Some(Work::Panic);
         }
+        if caller.operator && needs_a_person(method, args) {
+            let nobody = self.sessions.nobody_asked(caller, now_ms(), &self.look());
+            let wanted = ready.processes.missing();
+            if !wanted.is_empty() {
+                let caller = caller.peer.pid;
+                return Some(Work::Processes { wanted, caller });
+            }
+            // The turn refuses it, so there is nothing to read for it.
+            if nobody.is_some() {
+                return None;
+            }
+        }
         // Of the previews, only this one reads files.
         let preview = args.get("dry_run") == Some(&JsonValue::Bool(true));
         if preview && method != Method::WorkspacePromote {
@@ -939,7 +948,7 @@ impl HostedState {
         Self::validate_posture_claim(args).ok()?;
         let args = self.arguments(method, args).ok()?;
         let text = |key| args.get(key).and_then(JsonValue::as_str);
-        // For the first three, decide as the turn will, and see which processes that
+        // For the first two, decide as the turn will, and see which processes that
         // looks for. What it decides without them does not count.
         match method {
             Method::SessionRegister => {
@@ -947,9 +956,6 @@ impl HostedState {
                 if matches!(new, Introduced::New { .. }) {
                     drop(session::record_of(&new, caller, &self.look()));
                 }
-            }
-            Method::SessionEnd if caller.operator && text("name").is_some() => {
-                drop(self.sessions.nobody_asked(caller, now_ms(), &self.look()));
             }
             Method::ApprovalVote => {
                 let challenge = self.approvals.challenge(text("operation_id")?)?;
@@ -2867,7 +2873,7 @@ while True:
             .get("web")
             .and_then(|s| s.active_token.clone())
             .expect("live service must keep newly minted token");
-        assert!(live_token.starts_with("svc:web:"));
+        assert!(session::shows_secret(live_token.as_bytes()));
         assert!(
             !reply.to_canonical_string().contains(&live_token),
             "reply must not disclose newly minted token to ended session: {reply:?}"

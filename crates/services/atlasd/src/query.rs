@@ -1181,6 +1181,10 @@ fn cell(value: &SqliteValue) -> JsonValue {
 }
 
 #[cfg(test)]
+#[path = "../../hosted-plane/tests/person/terminal.rs"]
+mod terminal;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::hosted::tests::{copy, generated, oracle, state};
@@ -1438,8 +1442,8 @@ mod tests {
 
     impl Profile {
         fn new(name: &str) -> Self {
-            let name = format!("atlasd-{name}-{}", std::process::id());
-            let profile = Self(std::env::temp_dir().join(name));
+            let name = format!("fos-atlasd-{name}-{}", std::process::id());
+            let profile = Self(Path::new("/tmp").join(name));
             run_hst02_integrated(&profile.0, "atlasd", 1).expect("the plane's own workflow");
             profile
         }
@@ -2998,12 +3002,15 @@ mod tests {
             anchor.and_then(JsonValue::as_str).map(str::to_owned)
         };
         assert_eq!(anchor_in(&first), None, "{first:?}");
-        let mut operator = FosUnixClient::new(server.operator_socket().to_path_buf());
-        let nothing = || JsonValue::obj(vec![]);
-        let status = operator
-            .call("operator", true, "op-ma-0", "atlas.query", nothing())
-            .unwrap();
-        let real_anchor = anchor_in(&status).expect("an operator's reply carries meta.anchor");
+        let real_anchor = {
+            let person = super::terminal::Terminal::beside(server.operator_socket());
+            let mut operator = FosUnixClient::new(person.door().to_path_buf());
+            let nothing = JsonValue::obj(vec![]);
+            let status = operator
+                .call("operator", true, "op-ma-0", "atlas.query", nothing)
+                .unwrap();
+            anchor_in(&status).expect("an operator's reply carries meta.anchor")
+        };
         assert!(real_anchor.starts_with("w1_"), "{real_anchor}");
 
         let run = |extra: &[&str], sql: &str| {

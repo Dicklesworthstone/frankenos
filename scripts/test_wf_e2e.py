@@ -35,7 +35,7 @@ from typing import Any
 
 
 BEAD_RE = re.compile(r"^fos-[a-z0-9]+(?:\.[0-9]+)?$")
-TOKEN_RE = re.compile(r"svc:[A-Za-z0-9_.:-]+")
+TOKEN_RE = re.compile(r"svc:[A-Za-z0-9_.:-]+|fos-service-[0-9a-f]{64}")
 
 
 def as_nonneg_int(val: Any) -> int | None:
@@ -989,6 +989,7 @@ def run_self_test() -> int:
     # 6. Secret token redaction.
     assert "<redacted-service-token>" in redact_cmd("echo svc:worker:r1:g1:deadbeef | fos service check-auth worker")
     assert "deadbeef" not in redact_cmd("echo svc:worker:r1:g1:deadbeef | fos service check-auth worker")
+    assert redact_cmd(f"echo fos-service-{'0f' * 32} | cat") == "echo <redacted-service-token> | cat"
 
     print(json.dumps({"self_test": "passed", "cases": 6}))
     return 0

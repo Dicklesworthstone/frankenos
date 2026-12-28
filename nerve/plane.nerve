@@ -91,7 +91,7 @@ record WorkspaceLeaseReceipt {
   fence_token: u64,
   expires_at_ms: u64,
   advisory_only: bool,
-  atlas_cut_digest: Hash,
+  atlas_cut_digest: Option<Hash>,
   /// The caller had this lease already. Only `acquire` says so.
   reentrant: Option<bool>,
   /// Absent when nothing was written, because the lease was still good for long enough.
@@ -102,7 +102,7 @@ record LeaseReleaseReceipt {
   lease_id: LeaseId,
   path: RelPath,
   released: bool,
-  atlas_cut_digest: Hash,
+  atlas_cut_digest: Option<Hash>,
   witness_seq: u64,
 }
 
@@ -124,7 +124,7 @@ record LeaseListReport {
 record EpochReceipt {
   previous_epoch: u64,
   idempotency_epoch: u64,
-  atlas_cut_digest: Hash,
+  atlas_cut_digest: Option<Hash>,
   witness_seq: u64,
 }
 
@@ -132,7 +132,7 @@ record CompactionReceipt {
   compacted_keys: u64,
   compacted_through_seq: u64,
   retained_unresolved: u64,
-  atlas_cut_digest: Hash,
+  atlas_cut_digest: Option<Hash>,
   witness_seq: u64,
 }
 
@@ -425,18 +425,22 @@ record ApprovalUse {
   outcome: Name,
 }
 
+/// How far a request is. What it would do is told to whoever asked for it and on the operator's socket.
 record ApprovalReport {
   operation_id: Name,
-  proposer_id: PrincipalRef,
-  canonical_digest: Hash,
-  effect: RequestedEffect,
-  effect_identity: Name,
-  compensation_summary: Epistemic<Untrusted<Text>>,
+  proposer_id: Option<PrincipalRef>,
+  canonical_digest: Option<Hash>,
+  effect: Option<RequestedEffect>,
+  effect_identity: Option<Name>,
+  compensation_summary: Option<Epistemic<Untrusted<Text>>>,
   admitted_count: u64,
   ready_for_execution: bool,
   consumed: bool,
   spent: Option<ApprovalUse>,
-  expires_at_ms: u64,
+  /// Absent if nobody asked under this name.
+  expires_at_ms: Option<u64>,
+  /// Only for a person on their socket, whose vote has to repeat it.
+  presence_nonce: Option<Text>,
 }
 
 record ApprovalListEntry {
@@ -672,12 +676,15 @@ record AnchorReceipt {
   anchor_digest: Hash,
 }
 
+/// With `outcome` Unknown nothing was compared, and `detail` says why.
 record AnchorVerifyReport {
   anchor_id: Name,
   verified: bool,
-  cut_seq: u64,
-  cut_hash: Hash,
-  result_hash: Hash,
+  outcome: Option<Name>,
+  detail: Option<Text>,
+  cut_seq: Option<u64>,
+  cut_hash: Option<Hash>,
+  result_hash: Option<Hash>,
 }
 
 record ExposureReport {

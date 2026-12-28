@@ -707,11 +707,17 @@ def in_order(value: object) -> object:
     operation that it consists of begin with the same record. Which terminal a person has and at which millisecond
     something happens is chance, so two walks can agree by accident. So is the size of a sealed crash: the number of
     the process is in it, and that number has more or fewer digits. The digest of an approval covers the millisecond at
-    which it ends. Only the type of such a value counts."""
+    which it ends. Only the type of such a value counts. Atlas sorts letters and published roots by their names, and
+    the plane puts a random part into those that it makes. So they are sorted by all that is not random."""
     chance = ("_at_ms", "expires_ms", "terminal", "ciphertext_bytes", "canonical_digest")
     if isinstance(value, dict):
-        return {name: type(item).__name__ if name.endswith(chance) or a_moment(name, item) else in_order(item)
+        kept = {name: type(item).__name__ if name.endswith(chance) or a_moment(name, item) else in_order(item)
                 for name, item in value.items()}
+        for name in {"mail", "depot_roots"} & kept.keys():
+            if isinstance(kept[name], list):
+                kept[name].sort(key=lambda of: re.sub("(h|msg_)[0-9a-f]{32}", "", json.dumps(
+                    [{**of, "digest": ""}, of.get("digest")], sort_keys=True)))
+        return kept
     if isinstance(value, list):
         kept = [in_order(item) for item in value]
         of_log = all(isinstance(item, dict) and "intent_seq" in item for item in kept)
@@ -1799,7 +1805,10 @@ def check_live_socket_edit_retry(
                 "args": {"path": "src/app.rs", "content": private_b, "cost": 2, "idempotency_key": key},
             },
         )
-        require(exact.get("ok") is True and exact["data"] == saved and journal.read_bytes() == cut, "exact socket replay")
+        # Only the answer to a question has the digest of the view. A receipt for an agent has none, first or repeated.
+        receipt = {name: value for name, value in saved.items() if name != "atlas_cut_digest"}
+        require("atlas_cut_digest" in saved and "atlas_cut_digest" not in orig, "digest of the view")
+        require(exact.get("ok") is True and exact["data"] == receipt and journal.read_bytes() == cut, "exact socket replay")
 
         for label, rel, body, cost in (
             ("target", "src/peer.rs", private_b, 2),
@@ -3088,10 +3097,8 @@ def main() -> int:
             # A session learns the digest of what it may see. The file has the one of the whole log, which only a
             # person on the operator's socket is told.
             view.write_bytes(b"")
-            whole = send_nerve_rpc(profile / "oper.sock", {
-                "request_id": "rebuild-by-a-person", "surface": "fos", "principal": "op-view", "tool_participating": True,
-                "op_id": f"op-rebuild-{os.urandom(6).hex()}", "method": "atlas.rebuild", "args": {},
-            }).get("data", {})
+            person = hst02.Plane(plane_bin, profile, workspace).person
+            whole = hst02.read(person("op-view", f"op-rebuild-{os.urandom(6).hex()}", "atlas.rebuild")).get("data") or {}
             told = json.loads(view.read_text() or "{}")
             if (r_old.returncode != 2 or r_dry.returncode != 0 or "would be rebuilt" not in r_dry.stdout or kept
                     or not made.get("matched_live_cut") or not again or not whole.get("matched_live_cut")
@@ -3231,6 +3238,12 @@ def main() -> int:
                 unsure = fos_at("maybe", vote)
                 early = run_fos(fos_bin, nerve_sock, "fos approval status op-e2e-1")
                 listed = run_fos(fos_bin, nerve_sock, "fos approval list --json")
+                # A person sees what an agent does not: the request of carol, and all of it. Both only at a terminal.
+                views = "fos approval list --full", "fos approval status op-e2e-2 --full"
+                alone = [subprocess.run([str(fos_bin), "--nerve-sock", str(nerve_sock), "-c", view], capture_output=True, text=True,
+                                        timeout=20, stdin=subprocess.DEVNULL, start_new_session=True) for view in views]
+                whole = [fos_at("", view) for view in views]
+                short = [run_fos(fos_bin, nerve_sock, view.removesuffix(" --full")) for view in views]
                 # What others wrote cannot move the cursor of the person or reorder the line.
                 hostile = send_nerve_rpc(nerve_sock, {
                     "request_id": "hostile", "surface": "fos", "principal": "alice", "tool_participating": True,
@@ -3249,6 +3262,16 @@ def main() -> int:
                     errors.append(f"approval of a fault stopped the service: {r_other.stdout!r} {r_other.stderr!r}")
                 if r_self.returncode != 5 or "TERMINAL_REQUIRED" not in r_self.stderr:
                     errors.append(f"a vote without a terminal: {r_self.stdout!r} {r_self.stderr!r}")
+                if any(run.returncode != 5 or "TERMINAL_REQUIRED" not in run.stderr or run.stdout for run in alone):
+                    errors.append(f"the whole of an approval without a terminal: {[(r.stdout, r.stderr) for r in alone]!r}")
+                for view, run, less, told in zip(views, whole, short, (
+                    ("request op_id=op-e2e-1 asked_by=operator ", "request op_id=op-e2e-2 asked_by=carol "),
+                    ("method=service.fault target=example", "asked_by=carol", "effect={", "to_undo_it=undo"),
+                ), strict=True):
+                    if run["code"] != 0 or any(text not in str(run["seen"]) for text in told):
+                        errors.append(f"{view} at a terminal: {run!r}")
+                    if less.returncode != 0 or "carol" in less.stdout + less.stderr:
+                        errors.append(f"an agent got the request of another: {less.stdout!r} {less.stderr!r}")
                 if own["code"] != 5 or not own["answered"] or "DEPENDENT_REVIEWER_REFUSED" not in own["seen"]:
                     errors.append(f"an agent approved its own request: {own!r}")
                 if unsure["code"] != 5 or "NOT_DECIDED" not in unsure["seen"] or "consumed=false ready=false" not in early.stdout:
@@ -3328,12 +3351,24 @@ def main() -> int:
                 errors.append(f"fos doctor failed: {r_doc.stderr!r}")
             else:
                 doc_d = hst02.read(r_doc.stdout).get("data", {})
+                # The whole report is for a person, so it takes a terminal.
+                whole = [str(fos_bin.resolve()), "--nerve-sock", str(nerve_sock), "-c", "fos doctor --full"]
+                alone = subprocess.run(whole, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL,
+                                       start_new_session=True)
+                shown = at_another_terminal("", *whole)
                 results["doctor"] = {
                     "overall_status": doc_d.get("overall_status"),
-                    "observed_reads": doc_d.get("observed_reads"),
                     "observed_writes": doc_d.get("observed_writes"),
                     "tree_unchanged": doc_d.get("tree_unchanged"),
+                    "whole_report": shown["seen"],
                 }
+                if "observed_reads" in doc_d or any("missing_prerequisites" in f for f in doc_d.get("findings", [])
+                                                    if f.get("check_id") != "service_process_liveness"):
+                    errors.append(f"an agent got the numbers of everybody: {doc_d!r}")
+                if alone.returncode != 5 or "TERMINAL_REQUIRED" not in alone.stderr or alone.stdout:
+                    errors.append(f"fos doctor --full without a terminal: {alone.stdout!r} {alone.stderr!r}")
+                if shown["code"] != 0 or not re.search(r"doctor status=passed .* reads=[1-9]", str(shown["seen"])):
+                    errors.append(f"fos doctor --full at a terminal: {shown!r}")
                 if doc_d.get("overall_status") != "passed" or doc_d.get("observed_writes") != 0 or not doc_d.get("tree_unchanged"):
                     errors.append(f"fos doctor invariants failed: {doc_d!r}")
 

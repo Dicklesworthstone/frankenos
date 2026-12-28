@@ -1,6 +1,7 @@
 //! Minimal, deterministic, zero-dependency canonical JSON parser and serializer
 //! for `hosted-plane` (`HST.02` G1). `#![forbid(unsafe_code)]`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -88,20 +89,22 @@ impl JsonValue {
         }
     }
 
-    /// Every text in this value, the names of its fields too.
-    pub fn texts(&self) -> Vec<&str> {
+    /// Every text in this value, also the names of its fields and its numbers.
+    pub fn texts(&self) -> Vec<Cow<'_, str>> {
         match self {
-            Self::Str(s) => vec![s],
+            Self::Str(s) => vec![s.into()],
+            Self::Int(n) => vec![n.to_string().into()],
+            Self::Wide(n) => vec![n.to_string().into()],
             Self::Array(items) => items.iter().flat_map(Self::texts).collect(),
             Self::Object(map) => {
                 let mut out = Vec::new();
                 for (key, value) in map {
-                    out.push(key.as_str());
+                    out.push(key.into());
                     out.extend(value.texts());
                 }
                 out
             }
-            _ => Vec::new(),
+            Self::Null | Self::Bool(_) => Vec::new(),
         }
     }
 

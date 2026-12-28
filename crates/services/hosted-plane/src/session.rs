@@ -34,6 +34,8 @@ const SYSTEM_LIMIT: Duration = Duration::from_secs(10);
 const END: &str = "session.end";
 
 const SECRET: &str = "fos-session-";
+/// How the token of a service begins, which the plane gives to its worker.
+const SERVICE: &str = "fos-service-";
 const SECRET_DIGITS: usize = 64;
 
 /// A secret for a new session.
@@ -44,18 +46,29 @@ pub fn new_secret() -> io::Result<String> {
     Ok(format!("{SECRET}{}", digits.concat()))
 }
 
-/// A secret in this form, or none.
+/// A new token of a service, from 64 random digits.
+pub(crate) fn service_token(digits: &str) -> String {
+    format!("{SERVICE}{digits}")
+}
+
+/// A secret of a session in this form, or none.
 fn well_formed(secret: &str) -> bool {
-    let digits = secret.strip_prefix(SECRET).unwrap_or("");
+    begins_with(SECRET, secret)
+}
+
+fn begins_with(kind: &str, secret: &str) -> bool {
+    let digits = secret.strip_prefix(kind).unwrap_or("");
     let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
     digits.len() == SECRET_DIGITS && digits.bytes().all(hex)
 }
 
-/// Whether a secret of a session is somewhere in these bytes.
+/// Whether a secret of a session or the token of a service is somewhere in these bytes. Their
+/// form is enough, so an earlier one is found too, and one of another profile.
 pub(crate) fn shows_secret(bytes: &[u8]) -> bool {
-    let whole = SECRET.len() + SECRET_DIGITS;
-    let mut parts = bytes.windows(whole);
-    parts.any(|part| std::str::from_utf8(part).is_ok_and(well_formed))
+    [SECRET, SERVICE].iter().any(|kind| {
+        let mut parts = bytes.windows(kind.len() + SECRET_DIGITS);
+        parts.any(|part| std::str::from_utf8(part).is_ok_and(|text| begins_with(kind, text)))
+    })
 }
 
 fn digest_of(secret: &str) -> String {
@@ -1525,6 +1538,17 @@ mod tests {
         let around = format!("x = \"{secret}\";");
         assert!(shows_secret(around.as_bytes()));
         for text in ["", SECRET, &around[..60], &around.replace('a', "A")] {
+            assert!(!shows_secret(text.as_bytes()), "{text}");
+        }
+        // The token of a service is one as well, and no secret of a session.
+        let token = service_token(&"0f".repeat(SECRET_DIGITS / 2));
+        assert!(!well_formed(&token));
+        assert!(shows_secret(format!("t={token}.").as_bytes()));
+        for text in [
+            &token[..70],
+            &token.replace('f', "g"),
+            &token.replace("service", "servant"),
+        ] {
             assert!(!shows_secret(text.as_bytes()), "{text}");
         }
     }

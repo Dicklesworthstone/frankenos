@@ -500,7 +500,6 @@ struct MailIndex {
     by_operation: BTreeMap<String, MailAdmission>,
     allocated: BTreeMap<String, String>,
     delivered_to: BTreeMap<String, u64>,
-    last_number: u64,
 }
 
 /// A read by key and a retransmission consult the same recorded state.
@@ -512,6 +511,33 @@ pub(crate) enum MailLookup<'a> {
     Withheld,
     Unresolved(&'a OpProjection),
     Committed(&'a MailProjection),
+}
+
+/// Deterministic live mail message ID derived from `(principal, op_id)` rather than
+/// a cross-caller global counter (`#59697`, `FOS-INV-32`). Legacy `msg_<u64>` IDs
+/// already recorded in older Witness logs remain valid and replay unchanged.
+pub fn live_mail_message_id(principal: &str, op_id: &str) -> String {
+    let preimage = format!(
+        "FOS-MAIL-ID-V1\0{}\0{principal}\0{}\0{op_id}",
+        principal.len(),
+        op_id.len(),
+    );
+    let digest = blake3_hex(preimage.as_bytes());
+    let hex = digest.strip_prefix("blake3:").unwrap_or(&digest);
+    format!("msg_{}", &hex[..32])
+}
+
+/// Parse a legacy positive decimal `msg_<u64>` ID.
+pub(crate) fn legacy_mail_message_number(id: &str) -> Option<u64> {
+    id.strip_prefix("msg_")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n > 0 && id == format!("msg_{n}"))
+}
+
+/// Whether `id` is a valid live mail ID for `(principal, op_id)`: either a legacy
+/// positive decimal `msg_<u64>` or `live_mail_message_id(principal, op_id)`.
+pub fn is_valid_live_mail_id(id: &str, principal: &str, op_id: &str) -> bool {
+    legacy_mail_message_number(id).is_some() || id == live_mail_message_id(principal, op_id)
 }
 
 /// The body itself is private and volatile. A replay can still check the
@@ -687,21 +713,19 @@ impl MailAdmission {
 impl MailIndex {
     fn allocate(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
         let id = req_str(&rec.payload, "message_id")?;
-        let number = id.strip_prefix("msg_").and_then(|s| s.parse::<u64>().ok());
-        let Some(number) = number.filter(|n| *n > 0 && id == format!("msg_{n}")) else {
-            return Err(mail_fault(rec, "invalid message number"));
-        };
+        if !is_valid_live_mail_id(&id, &rec.principal, &rec.op_id) {
+            return Err(mail_fault(rec, "invalid message id"));
+        }
         let admission = self
             .by_operation
             .get_mut(&rec.op_id)
             .filter(|a| a.binds(rec) && a.message_id.is_none())
             .ok_or_else(|| mail_fault(rec, "message does not match an open intent"))?;
         if self.allocated.contains_key(&id) {
-            return Err(mail_fault(rec, "message number already allocated"));
+            return Err(mail_fault(rec, "message id already allocated"));
         }
         admission.message_id = Some(id.clone());
         self.allocated.insert(id, rec.op_id.clone());
-        self.last_number = self.last_number.max(number);
         Ok(())
     }
 
@@ -785,6 +809,10 @@ pub struct OpProjection {
     pub commit_seq: Option<u64>,
     pub execution_count: u64,
     pub receipt: Option<JsonValue>,
+    /// Whether the operation's `request.done` (or `anchor.capture` commit) was recorded
+    /// by an operator (`Some(true)`), a non-operator (`Some(false)`), or an older log
+    /// without that flag (`None`, `#59697` point 6).
+    pub operator: Option<bool>,
 }
 
 impl OpProjection {
@@ -799,6 +827,7 @@ impl OpProjection {
             commit_seq: None,
             execution_count: 0,
             receipt: None,
+            operator: None,
         }
     }
 }
@@ -876,6 +905,7 @@ pub fn method_visibility_policy(method: &str) -> VisibilityPolicy {
         // Privileged or caller-private records: hidden from strangers, visible to
         // the calling principal and to operators.
         SWARM_RUN_METHOD
+        | "anchor.capture"
         | "exposure.grant"
         | "atlas.rebuild"
         | "approval.challenge"
@@ -924,7 +954,6 @@ pub fn method_visibility_policy(method: &str) -> VisibilityPolicy {
         // Explicit public allowlist for shared plane/workspace operations.
         "allowance.settle"
         | "allowance.spend"
-        | "anchor.capture"
         | "audit.record"
         | "budget.carve"
         | "workspace.budget.carve"
@@ -962,13 +991,44 @@ pub fn method_visibility_policy(method: &str) -> VisibilityPolicy {
     }
 }
 
+/// Visibility of a `SessionEvent("request.done")` record (and its `OpProjection`,
+/// `#59697` point 6 / `#59685` point 5):
+/// - Any `PrincipalOnly` method recorded with `"operator": true` is `OperatorOnly`,
+///   so an agent sharing the operator's principal name cannot read the operator's receipt.
+/// - An `"atlas.rebuild"` record without `"operator"` (`None`, older logs) fails closed
+///   to `OperatorOnly`; only `"operator": false` is visible to its non-operator principal.
+pub fn request_done_visibility_policy(method: &str, operator: Option<bool>) -> VisibilityPolicy {
+    let base = method_visibility_policy(method);
+    match base {
+        VisibilityPolicy::PrincipalOnly => {
+            if operator == Some(true)
+                || (matches!(method, "atlas.rebuild" | "anchor.capture") && operator != Some(false))
+            {
+                VisibilityPolicy::OperatorOnly
+            } else {
+                VisibilityPolicy::PrincipalOnly
+            }
+        }
+        other => other,
+    }
+}
+
 /// Shared `SessionEvent` visibility table by `event` (and `method` for
 /// `request.done`). Every unlisted event fails closed to `OperatorOnly`.
 pub fn event_visibility_policy(event: &str, method: Option<&str>) -> VisibilityPolicy {
+    event_visibility_policy_with_operator(event, method, None)
+}
+
+/// Same as [`event_visibility_policy`], factoring in `"operator"` on `request.done`.
+pub fn event_visibility_policy_with_operator(
+    event: &str,
+    method: Option<&str>,
+    operator: Option<bool>,
+) -> VisibilityPolicy {
     match event {
-        crate::witness::REQUEST_DONE => {
-            method.map_or(VisibilityPolicy::OperatorOnly, method_visibility_policy)
-        }
+        crate::witness::REQUEST_DONE => method.map_or(VisibilityPolicy::OperatorOnly, |m| {
+            request_done_visibility_policy(m, operator)
+        }),
         crate::migration::TRANSCRIPT_IMPORT_EVENT => VisibilityPolicy::OperatorOnly,
         "crash.vault_opened" | "crash.vault_closed" | "approval.spend" | "approval.return" => {
             VisibilityPolicy::PrincipalOnly
@@ -985,8 +1045,17 @@ pub fn event_visibility_policy(event: &str, method: Option<&str>) -> VisibilityP
     }
 }
 
-/// Unified policy by principal, `WitnessKind`, `method`, and `event`.
-pub fn record_policy(rec: &WitnessRecord) -> VisibilityPolicy {
+/// Whether this `anchor.capture` fixed the whole log, for operators, and not what one
+/// agent sees. Anything but a name in `scoped_principal` names no agent.
+fn is_anchor_of_operator(payload: &JsonValue) -> bool {
+    let agent = payload.get("scoped_principal");
+    agent.and_then(JsonValue::as_str).is_none()
+}
+
+/// Unified policy by principal, `WitnessKind`, `method`, and `event`. `said` is what
+/// earlier records of this operation say about who made it. A `request.done` without
+/// `operator` leaves that as it is, so the whole operation has one answer.
+pub fn record_policy(rec: &WitnessRecord, said: Option<bool>) -> VisibilityPolicy {
     if rec.principal == ARCHIVE_IMPORTER_PRINCIPAL {
         return VisibilityPolicy::OperatorOnly;
     }
@@ -998,16 +1067,26 @@ pub fn record_policy(rec: &WitnessRecord) -> VisibilityPolicy {
         WitnessKind::MailIntent | WitnessKind::MailDeliver | WitnessKind::MailAck => {
             VisibilityPolicy::MailSession
         }
-        WitnessKind::OpIntent | WitnessKind::OpCommit => rec
-            .payload
-            .get("method")
-            .and_then(JsonValue::as_str)
-            .map_or(VisibilityPolicy::OperatorOnly, method_visibility_policy),
+        WitnessKind::OpIntent | WitnessKind::OpCommit => {
+            let Some(method) = rec.payload.get("method").and_then(JsonValue::as_str) else {
+                return VisibilityPolicy::OperatorOnly;
+            };
+            if method == "anchor.capture"
+                && rec.kind == WitnessKind::OpCommit
+                && is_anchor_of_operator(&rec.payload)
+            {
+                VisibilityPolicy::OperatorOnly
+            } else {
+                method_visibility_policy(method)
+            }
+        }
         WitnessKind::SessionEvent => {
             let event = rec.payload.get("event").and_then(JsonValue::as_str);
             let method = rec.payload.get("method").and_then(JsonValue::as_str);
+            let operator = rec.payload.get("operator").and_then(JsonValue::as_bool);
+            let operator = operator.or(said);
             event.map_or(VisibilityPolicy::OperatorOnly, |ev| {
-                event_visibility_policy(ev, method)
+                event_visibility_policy_with_operator(ev, method, operator)
             })
         }
     }
@@ -1247,12 +1326,6 @@ impl HostedAtlas {
         Ok(atlas)
     }
 
-    /// Include message numbers allocated just before a crash, even when the
-    /// corresponding deliveries never reached Witness.
-    pub(crate) fn next_mail_number(&self) -> Option<u64> {
-        self.mail_index.last_number.checked_add(1)
-    }
-
     pub(crate) fn recipient_delivery_count(&self, recipient: &str) -> u64 {
         self.mail_index
             .delivered_to
@@ -1382,7 +1455,7 @@ impl HostedAtlas {
         if operation.principal == ARCHIVE_IMPORTER_PRINCIPAL {
             return false;
         }
-        match method_visibility_policy(&operation.method) {
+        match request_done_visibility_policy(&operation.method, operation.operator) {
             VisibilityPolicy::Public => true,
             VisibilityPolicy::OperatorOnly => false,
             VisibilityPolicy::PrincipalOnly => caller.principal == operation.principal,
@@ -1403,7 +1476,8 @@ impl HostedAtlas {
     /// Classify one Witness record under the single visibility table shared by
     /// `can_read_record`, `can_read_operation`, and `VisibleSeqMap`.
     fn record_visibility(&self, rec: &WitnessRecord) -> RecordVisibility {
-        match record_policy(rec) {
+        let said = self.operations.get(&rec.op_id).and_then(|op| op.operator);
+        match record_policy(rec, said) {
             VisibilityPolicy::Public => RecordVisibility::Public,
             VisibilityPolicy::OperatorOnly => RecordVisibility::OperatorOnly,
             VisibilityPolicy::PrincipalOnly => {
@@ -1853,6 +1927,16 @@ impl HostedAtlas {
                 self.leases.apply(rec)?;
                 if is_request_done(rec.kind, &rec.payload) {
                     let method = req_str(&rec.payload, "method")?;
+                    let operator = match rec.payload.get("operator") {
+                        None => None,
+                        Some(JsonValue::Bool(b)) => Some(*b),
+                        Some(_) => {
+                            return Err(PlaneError::ChainTampered(format!(
+                                "request.done at seq {} has non-boolean `operator`",
+                                rec.seq
+                            )));
+                        }
+                    };
                     if is_admitted_mail_method(&method) {
                         self.check_mail_receipt(rec, &method, true)?;
                     }
@@ -1861,6 +1945,9 @@ impl HostedAtlas {
                     op.commit_seq = Some(rec.seq);
                     op.execution_count = 1;
                     op.receipt = rec.payload.get("receipt").cloned();
+                    if let Some(flag) = operator {
+                        op.operator = Some(flag);
+                    }
                 }
                 if rec.kind == WitnessKind::SessionEvent
                     && rec.payload.get("event").and_then(JsonValue::as_str)
@@ -1928,6 +2015,7 @@ impl HostedAtlas {
                         commit_seq: receipt.as_ref().map(|_| rec.seq),
                         execution_count: u64::from(receipt.is_some()),
                         receipt,
+                        operator: None,
                     });
                 self.record_session_seq(&rec.principal, rec.seq);
             }
@@ -1950,6 +2038,7 @@ impl HostedAtlas {
                         rec.op_id
                     )));
                 }
+                let is_anchor_capture = method == "anchor.capture";
                 let entry = self.operations.entry(rec.op_id.clone()).or_insert_with(|| {
                     OpProjection::begun(&rec.op_id, &rec.principal, method.clone(), rec.seq)
                 });
@@ -1978,6 +2067,9 @@ impl HostedAtlas {
                         );
                     }
                     self.keyed_ops.commit(&rec.op_id, commit_receipt);
+                }
+                if is_anchor_capture {
+                    entry.operator = Some(is_anchor_of_operator(&rec.payload));
                 }
                 self.record_session_seq(&rec.principal, rec.seq);
             }
@@ -2585,7 +2677,7 @@ mod tests {
             )]),
         );
         assert_eq!(
-            record_policy(&non_importer_tr),
+            record_policy(&non_importer_tr, None),
             VisibilityPolicy::OperatorOnly
         );
     }

@@ -51,9 +51,14 @@ ready again. It is written only if the effect was refused and the log shows that
   another terminal and no agent works on this one. An agent works on a terminal if it introduced a
   session from there and starts its commands elsewhere. Everybody else is refused, whoever asked for
   the approval. The same rule holds for ending the session of somebody else on `oper.sock`, because
-  its name is free afterwards. Both rules count a session until 24 hours after its end time, when no
-  approval that it asked for can still be open. Introducing a session on `oper.sock` is open to
-  every process: such a session can read a pending request and hold its name for ten minutes.
+  its name is free afterwards, and for every report there, because it shows the work of everybody
+  (`PERMISSION_DENIED`). These rules count a session until 24 hours after its end time, when no
+  approval that it asked for can still be open. Introducing a session on `oper.sock` and ending it
+  are open to every process. Such a session can hold its name for ten minutes. Its vote is refused. The
+  refusal says whether there is such a request and until when, as `approval.status` does for every
+  agent, and whether the nonce, the digest and the text of the vote belong to it. None of these answers
+  tells where the log ends (`meta.anchor` is `Unknown`) or where it is damaged. A person is refused too under a program that opens a terminal of its own, such as `sudo`
+  with `use_pty`, and where the system hides the processes of other users (`hidepid`).
 - What that does not prove: every process of one user can open both sockets and read that user's
   files. An agent that wants to deceive can detach a process from its own terminal, open another one
   and vote from there. The check stops mistakes and ordinary agents. The posture therefore stays
@@ -85,6 +90,9 @@ ready again. It is written only if the effect was refused and the log shows that
     after. The effect names at most 50 files and says how many it left out. Its digest covers all of
     them. The effect also names each lease of another agent that `force` overrides. All of this is
     compared once more when the promotion has read the files.
+  - `workspace.discard`: `branch`, `agent`, `base_tree_digest`, and `fork_id` (a BLAKE3 digest of the
+    branch, agent, base tree digest, and fork operation ID — no raw Witness sequence number, so the
+    proposer, operator, and execution share one exact effect text).
   - `config.commit`: the head of the settings, and each changed key with its value before and after.
   - `config.rollback`: the revision, the head of the settings, and each key that would change.
   - `service.stop`, `service.fault`, `service.restart` and `service.token`: the region and the
@@ -96,7 +104,8 @@ ready again. It is written only if the effect was refused and the log shows that
 - A caller cannot state the identity or the summary of an effect. A challenge in a log from before
   `fos-9is0m.2` has only such words. The log opens, and that approval cannot be used.
 - Only the one who asked for an approval can use it (plan §22.5). Whoever approved it was told that
-  name. For anybody else it is refused with `APPROVAL_EFFECT_MISMATCH`, and stays unused.
+  name. For anybody else it stays unused: an operator gets `APPROVAL_EFFECT_MISMATCH`, and an agent
+  the same `APPROVAL_REQUIRED` as for a name that nobody has used.
 - Who needs one (`fos-zckc7.6`, plan §22.5): each method that is R2 or R3 says so in its definition
   in `nerve/`, and `nervec` refuses a definition that does not. The server checks this in one place,
   before the method runs. A request without the approval it needs gets `APPROVAL_REQUIRED`. Nothing
@@ -129,16 +138,23 @@ ready again. It is written only if the effect was refused and the log shows that
   the proposer, or comes from the same process or terminal, or no person was asked. The reply says
   what to do: approve in another terminal.
 - `APPROVAL_REQUIRED`: the request needs an approval and names none, or names one that nobody has
-  voted for yet. `fos` prints the three commands that lead to one.
-- `WRONG_CHANNEL`: a vote on the socket of the agents, or another call on the socket of the people.
+  voted for yet. `fos` prints the three commands that lead to one. An agent that names an approval
+  which somebody else asked for gets this refusal too, and it does not say that there is one.
+- `OP_ID_CONFLICT`: a challenge under an operation id that is taken. It shows that somebody has used
+  the id, so choose ids that nobody can guess.
+- `WRONG_CHANNEL`: `approval.vote` on the agent sockets (`nerve.sock`/`mcp.sock`), or a method
+  outside the operator socket's eight methods (`approval.list`, `approval.status`, `approval.vote`,
+  `atlas.query`, `atlas.rebuild`, `plane.doctor`, `session.end`, `session.register`) on `oper.sock`.
 - `TERMINAL_REQUIRED` and `NOT_DECIDED`, from the shell: nobody could be asked, or the answer was
   neither `approve` nor `deny`. The request stays open.
 - `ApprovalError::ChallengeExpired` / `UnknownChallenge`.
-- `APPROVAL_ALREADY_CONSUMED`: the reply and `approval.status` say which request used the approval
-  and whether the log shows its effect (`COMMITTED`) or not (`UNKNOWN`).
+- `APPROVAL_ALREADY_CONSUMED`: the reply and `approval.status` tell the one who asked, and an
+  operator, which request used the approval and whether the log shows its effect (`COMMITTED`) or
+  not (`UNKNOWN`).
 - `APPROVAL_EFFECT_MISMATCH`: the approval is for another request, or its target changed since the
   vote. The reply has the method, the target and the identity of both effects, and no value that
-  either would write. If somebody else asked for the approval, the reply names them in `asked_by`.
+  either would write. If somebody else asked for the approval, only an operator gets this
+  refusal, and it names them in `asked_by`.
 
 ## Nerve interface
 
@@ -150,7 +166,11 @@ shows nowhere; a second answer to the same request is refused (`STALE_PRESENCE_R
 reviewer can safely answer again (`fos-ykkdu`). A challenge takes
 `effect_method` and `effect_args`, the arguments of that method as the text of a JSON object.
 `approval.status` states the effect, so a reviewer need not trust the words of the proposer. It
-gives the nonce on `oper.sock` only. `approval.list` returns active (unspent, unexpired, and not
+gives the nonce on `oper.sock` only. Of a request of somebody else an agent sees `operation_id`,
+`admitted_count`, `ready_for_execution`, `consumed` and `expires_at_ms`, and the warning
+`REQUEST_OF_ANOTHER` says that the rest is missing. `fos approval status <operation> --full` and
+`fos approval list --full` ask on `oper.sock` and need a person at a terminal (`TERMINAL_REQUIRED`).
+They show who asked, the whole effect and how to undo it, and the requests of everybody. `approval.list` returns active (unspent, unexpired, and not
 predating `issued_at_ms`) requests in short form (`operation_id`, `proposer_id`, `effect_method`,
 `effect_identity`, `expires_at_ms`, `admitted_count`, `ready_for_execution`, ordered by
 `(expires_at_ms, operation_id)` and capped at 50 entries with `total` and `truncated`), separating

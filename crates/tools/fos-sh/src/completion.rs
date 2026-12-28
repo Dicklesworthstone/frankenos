@@ -578,10 +578,10 @@ pub const FOS_COMMANDS: &[FosCommandSpec] = &[
     // Plane diagnostics & confinement
     fos_cmd!(
         "doctor", None,
-        opts: &[],
+        opts: &[flag("--full")],
         pos: pos_exact(0),
         json: true, approval: false, dry_run: DryRunSupport::None, plane: true,
-        usage: "usage: fos doctor [--json]"
+        usage: "usage: fos doctor [--full] [--json]"
     ),
     fos_cmd!(
         "confinement", None,
@@ -607,17 +607,17 @@ pub const FOS_COMMANDS: &[FosCommandSpec] = &[
     ),
     fos_cmd!(
         "approval", Some("list"),
-        opts: &[],
+        opts: &[flag("--full")],
         pos: pos_exact(0),
         json: true, approval: false, dry_run: DryRunSupport::None, plane: true,
-        usage: "usage: fos approval list [--json]"
+        usage: "usage: fos approval list [--full] [--json]"
     ),
     fos_cmd!(
         "approval", Some("status"),
-        opts: &[],
+        opts: &[flag("--full")],
         pos: pos_exact(1),
         json: true, approval: false, dry_run: DryRunSupport::None, plane: true,
-        usage: "usage: fos approval status <op_id> [--json]"
+        usage: "usage: fos approval status <op_id> [--full] [--json]"
     ),
     fos_cmd!(
         "session", Some("end"),

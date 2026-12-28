@@ -692,6 +692,45 @@ fn has_client_capabilities(meta: &J) -> bool {
         .is_some()
 }
 
+fn is_valid_initialized_notification(request: &J) -> bool {
+    if !is_valid_notification(request)
+        || string(request, "method") != Some("notifications/initialized")
+    {
+        return false;
+    }
+    let empty = J::obj(vec![]);
+    let params = request.get("params").unwrap_or(&empty);
+    let meta = params.get("_meta").unwrap_or(&empty);
+    params.as_object().is_some()
+        && meta.as_object().is_some()
+        && meta.get(VERSION_KEY).is_none()
+        && only(params, &["_meta"])
+}
+
+/// Reject a `2026-07-28` request missing object
+/// `_meta["io.modelcontextprotocol/clientCapabilities"]` with `-32602`
+/// before allocating an `op_id` or waiting on the turn queue.
+fn missing_modern_capabilities(session: &Session, request: &J) -> Option<DispatchOutcome> {
+    if !matches!(session, Session::New)
+        || string(request, "jsonrpc") != Some("2.0")
+        || string(request, "method").is_none()
+        || !only(request, &["jsonrpc", "id", "method", "params"])
+    {
+        return None;
+    }
+    let id = request
+        .get("id")
+        .filter(|id| matches!(id, J::Int(_) | J::Str(_)))?;
+    let empty = J::obj(vec![]);
+    let params = request.get("params").unwrap_or(&empty);
+    let meta = params.get("_meta").unwrap_or(&empty);
+    if params.as_object().is_none() || meta.as_object().is_none() {
+        return None;
+    }
+    (string(meta, VERSION_KEY) == Some(MODERN) && !has_client_capabilities(meta))
+        .then(|| error(id, -32602, "invalid MCP parameters"))
+}
+
 fn serve(
     stream: UnixStream,
     state: &Mutex<HostedState>,
@@ -725,13 +764,7 @@ fn serve(
                 if is_valid_notification(&request)
                     && string(&request, "method") == Some("notifications/initialized")
                 {
-                    let empty = J::obj(vec![]);
-                    let params = request.get("params").unwrap_or(&empty);
-                    let meta = params.get("_meta").unwrap_or(&empty);
-                    if params.as_object().is_some()
-                        && meta.as_object().is_some()
-                        && meta.get(VERSION_KEY).is_none()
-                        && only(params, &["_meta"])
+                    if is_valid_initialized_notification(&request)
                         && let Session::Initializing(who) = &mut session
                     {
                         session = Session::Ready(who.take());
@@ -739,6 +772,8 @@ fn serve(
                     None
                 } else if let Some(pong) = fast_ping(&session, &request, state, lines, stop) {
                     Some(pong)
+                } else if let Some(err) = missing_modern_capabilities(&session, &request) {
+                    Some(err)
                 } else {
                     let meta = request.get("params").and_then(|params| params.get("_meta"));
                     match turn::limit_of(meta.and_then(|meta| meta.get(DEADLINE_KEY))) {
@@ -1010,7 +1045,7 @@ fn choose_op(session: &Session, request: &J) -> Result<Option<CallOp>, DispatchO
     let (who, modern) = match session {
         Session::Ready(Some(who)) => (who.clone(), false),
         Session::New => {
-            if string(meta, VERSION_KEY) != Some(MODERN) {
+            if string(meta, VERSION_KEY) != Some(MODERN) || !has_client_capabilities(meta) {
                 return Ok(None);
             }
             match Who::presented(meta) {
@@ -1081,6 +1116,9 @@ fn refused_early(
     call_op: Option<&CallOp>,
     e: &WorkflowError,
 ) -> Option<DispatchOutcome> {
+    if let Some(err) = missing_modern_capabilities(session, request) {
+        return Some(err);
+    }
     let id = request.get("id")?;
     if !matches!(id, J::Int(_) | J::Str(_)) || string(request, "method") != Some("tools/call") {
         let code = match e.code {
@@ -1094,7 +1132,9 @@ fn refused_early(
         .get("params")
         .and_then(|params| params.get("_meta"))
         .unwrap_or(&empty);
-    let modern = matches!(session, Session::New) && string(meta, VERSION_KEY) == Some(MODERN);
+    let modern = matches!(session, Session::New)
+        && string(meta, VERSION_KEY) == Some(MODERN)
+        && has_client_capabilities(meta);
     let presented = modern
         .then(|| Who::presented(meta).ok().flatten())
         .flatten();
@@ -2047,6 +2087,7 @@ enum NextInput {
         line: String,
         request: Option<J>,
         opens: bool,
+        has_version_meta: bool,
         null: bool,
         id: J,
         modern: bool,
@@ -2590,15 +2631,15 @@ where
                         break NextInput::Notification(said.clone());
                     }
                     let method = request.as_ref().and_then(|req| string(req, "method"));
-                    let has_version_meta = request
+                    let meta = request
                         .as_ref()
                         .and_then(|request| request.get("params"))
-                        .and_then(|params| params.get("_meta"))
-                        .and_then(|meta| string(meta, VERSION_KEY))
-                        .is_some();
+                        .and_then(|params| params.get("_meta"));
+                    let has_version_meta = meta.and_then(|meta| meta.get(VERSION_KEY)).is_some();
+                    let version_meta = meta.and_then(|meta| string(meta, VERSION_KEY));
                     let opens = method == Some("initialize") && !has_version_meta;
                     let non_cancellable = matches!(method, Some("initialize" | "server/discover"));
-                    let modern = opening.is_empty() && has_version_meta;
+                    let modern = opening.is_empty() && version_meta == Some(MODERN);
                     let barrier_modern = opening.is_empty();
                     let null = request.as_ref().is_none_or(expects_null_error_id);
                     let id = request
@@ -2620,6 +2661,7 @@ where
                         line,
                         request,
                         opens,
+                        has_version_meta,
                         null,
                         id,
                         modern,
@@ -2637,21 +2679,22 @@ where
                     .0;
             }
         };
-        let (line, mut request, opens, null, id_owned, modern) = match next {
+        let (line, mut request, opens, has_version_meta, null, id_owned, modern) = match next {
             NextInput::Request {
                 line,
                 request,
                 opens,
+                has_version_meta,
                 null,
                 id,
                 modern,
-            } => (line, request, opens, null, id, modern),
+            } => (line, request, opens, has_version_meta, null, id, modern),
             NextInput::Notification(said) => {
-                if string(&said, "method") == Some("notifications/initialized")
-                    && !opening.is_empty()
-                    && opening.last() != Some(&said)
-                {
-                    opening.push(said);
+                if opening.len() == 1 && is_valid_initialized_notification(&said) {
+                    opening.push(J::obj(vec![
+                        ("jsonrpc", J::str_val("2.0")),
+                        ("method", J::str_val("notifications/initialized")),
+                    ]));
                 }
                 continue;
             }
@@ -2671,7 +2714,7 @@ where
                 let session = session_of(&who.principal, &who.secret, who.participating);
                 in_meta(request, SESSION_KEY, session);
             }
-            if !opens {
+            if !opens && ((!opening.is_empty() && !has_version_meta) || modern) {
                 operation = name_operation(who, request);
             }
         }
@@ -2868,13 +2911,21 @@ where
                     && response.get("result").is_some()
                     && let Some(mut saved) = request
                 {
-                    if let Some(negotiated) = response
-                        .get("result")
-                        .and_then(|res| string(res, "protocolVersion"))
-                        && let J::Object(fields) = &mut saved
+                    if let J::Object(fields) = &mut saved
                         && let Some(J::Object(params)) = fields.get_mut("params")
                     {
-                        params.insert("protocolVersion".into(), J::str_val(negotiated));
+                        if let Some(negotiated) = response
+                            .get("result")
+                            .and_then(|res| string(res, "protocolVersion"))
+                        {
+                            params.insert("protocolVersion".into(), J::str_val(negotiated));
+                        }
+                        if let Some(J::Object(meta)) = params.get_mut("_meta") {
+                            meta.remove(DEADLINE_KEY);
+                            if meta.is_empty() {
+                                params.remove("_meta");
+                            }
+                        }
                     }
                     opening.push(saved);
                 }
@@ -7994,7 +8045,8 @@ mod tests {
         }
 
         let mut client = FosUnixClient::new(server.nerve_socket().to_owned());
-        let mut oper = FosUnixClient::new(server.operator_socket().to_owned());
+        let person = crate::terminal::Terminal::beside(server.operator_socket());
+        let mut oper = FosUnixClient::new(person.door().to_owned());
         client.introduce("carol").unwrap();
 
         let started = client
@@ -8183,11 +8235,10 @@ mod tests {
             .and_then(|d| string(d, "retired_token"))
             .expect("retired_token")
             .to_owned();
+        let shows = |text: &str| crate::session::shows_secret(text.as_bytes());
+        assert!(shows(&retired_token), "{retired_token}");
         assert!(
-            !reply
-                .to_canonical_string()
-                .replace(&retired_token, "")
-                .contains("svc:svc:"),
+            !shows(&reply.to_canonical_string().replace(&retired_token, "")),
             "reply for ended session must name no token but the retired one: {reply:?}"
         );
 
@@ -8257,7 +8308,7 @@ mod tests {
             .and_then(|d| string(d, "token"))
             .expect("live service token")
             .to_owned();
-        assert!(real_token.starts_with("svc:svc:"), "{live_tok:?}");
+        assert!(shows(&real_token), "{live_tok:?}");
         assert!(!reply.to_canonical_string().contains(&real_token));
         assert_ne!(real_token, retired_token);
         for (op_id, token, opens) in [
@@ -12267,6 +12318,747 @@ mod tests {
             read_log(&root).len(),
             log_before,
             "universal/op_id/invoke checks must append zero Witness records"
+        );
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+    }
+
+    /// Catches `serve_stdio_io` pushing unbounded invalid or repeated
+    /// `notifications/initialized` frames into `opening` and keeping
+    /// `_meta["fos/deadline_ms"]` from `initialize` so every reconnected
+    /// handshake replays the initial short deadline.
+    #[test]
+    fn bridge_opening_stays_bounded_and_drops_initialize_deadline_on_reconnect() {
+        let (root, ws, server, secret) = start_workspace_plane("d1-open");
+        let mut guard = PlaneGuard {
+            root: root.clone(),
+            ws,
+            server: Some(server),
+        };
+        let real_sock = guard.server.as_ref().unwrap().mcp_socket().to_path_buf();
+        let spy_sock = root.join("spy.sock");
+        let listener = UnixListener::bind(&spy_sock).unwrap();
+        let stop_spy = Arc::new(AtomicBool::new(false));
+        type Calls = Vec<(String, bool)>;
+        let per_conn: Arc<Mutex<Vec<Calls>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop_c = Arc::clone(&stop_spy);
+        let per_conn_c = Arc::clone(&per_conn);
+        let real_c = real_sock.clone();
+        let proxy = thread::spawn(move || {
+            thread::scope(|scope| {
+                for incoming in listener.incoming() {
+                    if stop_c.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(client) = incoming else {
+                        break;
+                    };
+                    let Ok(upstream) = UnixStream::connect(&real_c) else {
+                        break;
+                    };
+                    let idx = {
+                        let mut log = per_conn_c.lock().unwrap();
+                        log.push(Vec::new());
+                        log.len() - 1
+                    };
+                    let per_conn_c = Arc::clone(&per_conn_c);
+                    scope.spawn(move || {
+                        let Ok(mut c_write) = client.try_clone() else {
+                            return;
+                        };
+                        let Ok(mut u_read) = upstream.try_clone() else {
+                            return;
+                        };
+                        let mut u_write = upstream;
+                        let mut c_read = BufReader::new(client);
+                        let back = thread::spawn(move || {
+                            drop(io::copy(&mut u_read, &mut c_write));
+                            drop(c_write.shutdown(Shutdown::Write));
+                        });
+                        let mut line = String::new();
+                        while let Ok(n) = c_read.read_line(&mut line) {
+                            if n == 0 {
+                                break;
+                            }
+                            if let Ok(msg) = parse_json(&line)
+                                && let Some(method) = string(&msg, "method")
+                            {
+                                let has_deadline = msg
+                                    .get("params")
+                                    .and_then(|p| p.get("_meta"))
+                                    .and_then(|m| m.get(DEADLINE_KEY))
+                                    .is_some();
+                                per_conn_c.lock().unwrap()[idx]
+                                    .push((method.to_owned(), has_deadline));
+                            }
+                            if u_write.write_all(line.as_bytes()).is_err() {
+                                break;
+                            }
+                            drop(u_write.flush());
+                            line.clear();
+                        }
+                        drop(u_write.shutdown(Shutdown::Write));
+                        drop(back.join());
+                    });
+                }
+            });
+        });
+
+        let (mut harness, bridge_end) = UnixStream::pair().unwrap();
+        let timeout = Some(Duration::from_secs(10));
+        harness.set_read_timeout(timeout).unwrap();
+        harness.set_write_timeout(timeout).unwrap();
+        let mut replies = BufReader::new(harness.try_clone().unwrap());
+        let bridge_in = BufReader::new(bridge_end.try_clone().unwrap());
+        let bridge_out = bridge_end;
+        let spy_for_bridge = spy_sock.clone();
+        let secret_c = secret.clone();
+        let worker = thread::spawn(move || {
+            serve_stdio_io(
+                &spy_for_bridge,
+                Some(("ann", &secret_c)),
+                bridge_in,
+                bridge_out,
+                BridgeHooks::default(),
+            )
+        });
+
+        let mut send_h = |msg: &J| {
+            let line = format!("{}\n", msg.to_canonical_string());
+            harness.write_all(line.as_bytes()).unwrap();
+            harness.flush().unwrap();
+        };
+        let mut recv_h = || -> J {
+            let mut line = String::new();
+            let n = replies.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF on bridge");
+            parse_json(line.trim_end()).unwrap()
+        };
+
+        // 1. Open legacy session with a deadline of 2 s on `initialize`.
+        let mut init = init_with_version(1, Some(text(V2025_11_25)), None);
+        in_meta(&mut init, DEADLINE_KEY, J::Int(2_000));
+        send_h(&init);
+        assert!(recv_h().get("result").is_some());
+
+        // 2. Flood 64 invalid `notifications/initialized` frames (client never finishes opening).
+        for i in 0..64_i64 {
+            send_h(&J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("method", text("notifications/initialized")),
+                ("params", J::obj(vec![("bogus", J::Int(i))])),
+            ]));
+        }
+        // `ping` succeeds during Initializing; `tools/list` stays refused with -32600.
+        send_h(&ping_msg(2, false));
+        assert_eq!(recv_h().get("result"), Some(&J::obj(vec![])));
+        send_h(&tools_list_msg(3, false));
+        assert_eq!(jsonrpc_error_code(&recv_h()), Some(-32600));
+
+        // 3. Finish opening with one valid `notifications/initialized` (carrying a short deadline),
+        //    then send 64 distinct valid `notifications/initialized` frames with varying `_meta`.
+        for i in 0..65_i64 {
+            send_h(&J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("method", text("notifications/initialized")),
+                (
+                    "params",
+                    J::obj(vec![(
+                        "_meta",
+                        J::obj(vec![(DEADLINE_KEY, J::Int(2_000)), ("n", J::Int(i))]),
+                    )]),
+                ),
+            ]));
+        }
+
+        // 4. Hold Turn #0 longer than 2 s while sending a `tools/list` with a 30 s deadline.
+        //    If `opening[0]` kept its `fos/deadline_ms`, the replayed `initialize` fails
+        //    with `DEADLINE_EXCEEDED` and the `tools/list` fails as "was not sent".
+        let server_ref = guard.server.as_ref().unwrap();
+        let state_arc = Arc::clone(server_ref.state());
+        let busy = state_arc.lock().unwrap();
+        let bob_secret = FosUnixClient::new(server_ref.nerve_socket().to_owned())
+            .secret_of("bob")
+            .unwrap();
+        let nerve_sock = server_ref.nerve_socket().to_owned();
+        let blocker_req = J::obj(vec![
+            ("request_id", text("hold-d1")),
+            ("surface", text("fos")),
+            ("principal", text("bob")),
+            ("session", text(&bob_secret)),
+            ("tool_participating", J::Bool(true)),
+            ("op_id", text("op-hold-d1")),
+            ("method", text("workspace.lease.list")),
+            ("args", J::obj(vec![])),
+        ]);
+        let blocker = thread::spawn(move || roundtrip_unix(&nerve_sock, &blocker_req).unwrap());
+        wait_until("blocker holds turn #0", || {
+            server_ref.lines.turn_waiters() == 1
+        });
+
+        let mut list = tools_list_msg(4, false);
+        in_meta(&mut list, DEADLINE_KEY, J::Int(30_000));
+        send_h(&list);
+        wait_until("replayed initialize queued behind turn #0", || {
+            server_ref.lines.turn_waiters() == 2
+        });
+        thread::sleep(Duration::from_millis(2_200));
+        drop(busy);
+        assert_eq!(blocker.join().unwrap().get("ok"), Some(&J::Bool(true)));
+        let list_rep = recv_h();
+        assert!(
+            list_rep.get("result").is_some(),
+            "replayed initialize must not inherit the first fos/deadline_ms: {list_rep:?}"
+        );
+
+        drop(harness);
+        drop(replies);
+        assert!(worker.join().unwrap().is_ok());
+
+        stop_spy.store(true, Ordering::SeqCst);
+        drop(UnixStream::connect(&spy_sock));
+        proxy.join().unwrap();
+        fs::remove_file(&spy_sock).unwrap();
+
+        let non_empty: Vec<Vec<(String, bool)>> = per_conn
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| !c.is_empty())
+            .cloned()
+            .collect();
+        let expected: Vec<Vec<(String, bool)>> = vec![
+            vec![("initialize".into(), true)],
+            vec![("initialize".into(), false), ("ping".into(), false)],
+            vec![("initialize".into(), false), ("tools/list".into(), false)],
+            vec![
+                ("initialize".into(), false),
+                ("notifications/initialized".into(), false),
+                ("tools/list".into(), true),
+            ],
+        ];
+        assert_eq!(
+            non_empty, expected,
+            "opening must stay bounded to <=2 frames and drop fos/deadline_ms on reconnect"
+        );
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+    }
+
+    /// Catches `serve_stdio_io` setting `modern = opening.is_empty() && has_version_meta`
+    /// for any version string instead of only served stateless versions (`2026-07-28`),
+    /// which attached `fos/session` and `fos/op_id` to unsupported-version requests and
+    /// fabricated `2026-07-28` `resultType: "complete"` replies on loss faults.
+    #[test]
+    fn bridge_treats_only_served_stateless_versions_as_modern() {
+        let (root, ws, server, secret) = start_workspace_plane("d2-mod");
+        let mut guard = PlaneGuard {
+            root: root.clone(),
+            ws,
+            server: Some(server),
+        };
+        let real_sock = guard.server.as_ref().unwrap().mcp_socket().to_path_buf();
+        let spy_sock = root.join("spy.sock");
+        let listener = UnixListener::bind(&spy_sock).unwrap();
+        let stop_spy = Arc::new(AtomicBool::new(false));
+        type Request = (String, Option<String>, bool, bool);
+        let observed: Arc<Mutex<Vec<Request>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop_c = Arc::clone(&stop_spy);
+        let observed_c = Arc::clone(&observed);
+        let real_c = real_sock.clone();
+        let proxy = thread::spawn(move || {
+            thread::scope(|scope| {
+                for incoming in listener.incoming() {
+                    if stop_c.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(client) = incoming else {
+                        break;
+                    };
+                    let Ok(upstream) = UnixStream::connect(&real_c) else {
+                        break;
+                    };
+                    let observed_c = Arc::clone(&observed_c);
+                    scope.spawn(move || {
+                        let Ok(mut c_write) = client.try_clone() else {
+                            return;
+                        };
+                        let Ok(mut u_read) = upstream.try_clone() else {
+                            return;
+                        };
+                        let mut u_write = upstream;
+                        let mut c_read = BufReader::new(client);
+                        let back = thread::spawn(move || {
+                            drop(io::copy(&mut u_read, &mut c_write));
+                            drop(c_write.shutdown(Shutdown::Write));
+                        });
+                        let mut line = String::new();
+                        while let Ok(n) = c_read.read_line(&mut line) {
+                            if n == 0 {
+                                break;
+                            }
+                            if let Ok(msg) = parse_json(&line)
+                                && let Some(method) = string(&msg, "method")
+                            {
+                                let meta = msg.get("params").and_then(|p| p.get("_meta"));
+                                let ver =
+                                    meta.and_then(|m| string(m, VERSION_KEY)).map(str::to_owned);
+                                let has_session = meta.and_then(|m| m.get(SESSION_KEY)).is_some();
+                                let has_op_id = meta.and_then(|m| m.get(OP_ID_KEY)).is_some();
+                                observed_c.lock().unwrap().push((
+                                    method.to_owned(),
+                                    ver,
+                                    has_session,
+                                    has_op_id,
+                                ));
+                            }
+                            if u_write.write_all(line.as_bytes()).is_err() {
+                                break;
+                            }
+                            drop(u_write.flush());
+                            line.clear();
+                        }
+                        drop(u_write.shutdown(Shutdown::Write));
+                        drop(back.join());
+                    });
+                }
+            });
+        });
+
+        let (mut harness, bridge_end) = UnixStream::pair().unwrap();
+        let timeout = Some(Duration::from_secs(10));
+        harness.set_read_timeout(timeout).unwrap();
+        harness.set_write_timeout(timeout).unwrap();
+        let mut replies = BufReader::new(harness.try_clone().unwrap());
+        let bridge_in = BufReader::new(bridge_end.try_clone().unwrap());
+        let bridge_out = bridge_end;
+        let spy_for_bridge = spy_sock.clone();
+        let secret_c = secret.clone();
+        let worker = thread::spawn(move || {
+            serve_stdio_io(
+                &spy_for_bridge,
+                Some(("ann", &secret_c)),
+                bridge_in,
+                bridge_out,
+                BridgeHooks::default(),
+            )
+        });
+
+        let mut send_h = |msg: &J| {
+            let line = format!("{}\n", msg.to_canonical_string());
+            harness.write_all(line.as_bytes()).unwrap();
+            harness.flush().unwrap();
+        };
+        let mut recv_h = || -> J {
+            let mut line = String::new();
+            let n = replies.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF on bridge");
+            parse_json(line.trim_end()).unwrap()
+        };
+
+        // 1. Unsupported stateless versions must return -32022 without receiving
+        //    `fos/session` or `fos/op_id`.
+        for (idx, ver) in ["2099-01-01", V2025_11_25, ""].into_iter().enumerate() {
+            send_h(&J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int((idx + 1) as i64)),
+                ("method", text("tools/call")),
+                (
+                    "params",
+                    J::obj(vec![
+                        ("name", text(SITUATION)),
+                        ("arguments", J::obj(vec![])),
+                        (
+                            "_meta",
+                            J::obj(vec![
+                                (VERSION_KEY, text(ver)),
+                                (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]));
+            let rep = recv_h();
+            assert_eq!(
+                jsonrpc_error_code(&rep),
+                Some(UNSUPPORTED_PROTOCOL_VERSION),
+                "version `{ver}` must return -32022: {rep:?}"
+            );
+        }
+
+        // 2. Positive control: served stateless version `2026-07-28` DOES receive
+        //    `fos/session` and `fos/op_id` and succeeds.
+        send_h(&J::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", J::Int(10)),
+            ("method", text("tools/call")),
+            (
+                "params",
+                J::obj(vec![
+                    ("name", text(SITUATION)),
+                    ("arguments", J::obj(vec![])),
+                    (
+                        "_meta",
+                        J::obj(vec![
+                            (VERSION_KEY, text(MODERN)),
+                            (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]));
+        let ok_rep = recv_h();
+        assert_eq!(
+            ok_rep
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{ok_rep:?}"
+        );
+
+        drop(harness);
+        drop(replies);
+        assert!(worker.join().unwrap().is_ok());
+
+        stop_spy.store(true, Ordering::SeqCst);
+        drop(UnixStream::connect(&spy_sock));
+        proxy.join().unwrap();
+        fs::remove_file(&spy_sock).unwrap();
+
+        let expected: Vec<(String, Option<String>, bool, bool)> = vec![
+            ("tools/call".into(), Some("2099-01-01".into()), false, false),
+            ("tools/call".into(), Some(V2025_11_25.into()), false, false),
+            ("tools/call".into(), Some(String::new()), false, false),
+            ("tools/call".into(), Some(MODERN.into()), true, true),
+        ];
+        assert_eq!(
+            *observed.lock().unwrap(),
+            expected,
+            "bridge must treat only served stateless version 2026-07-28 as modern"
+        );
+
+        // 3. `AnswerOkAfterLoss` after server shutdown confirms `modern` flag directly:
+        //    `"2099-01-01"` has no `resultType: "complete"`, while `"2026-07-28"` does.
+        let (mut h2, b2) = UnixStream::pair().unwrap();
+        h2.set_read_timeout(timeout).unwrap();
+        h2.set_write_timeout(timeout).unwrap();
+        let mut r2 = BufReader::new(h2.try_clone().unwrap());
+        let b2_in = BufReader::new(b2.try_clone().unwrap());
+        let real_c2 = real_sock.clone();
+        let w2 = thread::spawn(move || {
+            serve_stdio_io(
+                &real_c2,
+                None,
+                b2_in,
+                b2,
+                BridgeHooks {
+                    fault: BridgeFault::AnswerOkAfterLoss,
+                    max_open_tries: Some(0),
+                    ..BridgeHooks::default()
+                },
+            )
+        });
+        // Prove `w2` finished startup `opened(&real_c2, &[])` before shutting down the server,
+        // without populating `opening` (`server/discover` leaves `opening` empty).
+        let ready_probe = J::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", J::Int(19)),
+            ("method", text("server/discover")),
+            (
+                "params",
+                J::obj(vec![(
+                    "_meta",
+                    J::obj(vec![
+                        (VERSION_KEY, text(MODERN)),
+                        (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                    ]),
+                )]),
+            ),
+        ]);
+        writeln!(h2, "{}", ready_probe.to_canonical_string()).unwrap();
+        h2.flush().unwrap();
+        let mut probe_line = String::new();
+        assert!(r2.read_line(&mut probe_line).unwrap() > 0);
+        assert!(
+            parse_json(probe_line.trim_end())
+                .unwrap()
+                .get("result")
+                .is_some()
+        );
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+
+        for (id, ver, want_modern) in [(20, "2099-01-01", false), (21, MODERN, true)] {
+            let req = J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(id)),
+                ("method", text("tools/list")),
+                (
+                    "params",
+                    J::obj(vec![(
+                        "_meta",
+                        J::obj(vec![
+                            (VERSION_KEY, text(ver)),
+                            (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                        ]),
+                    )]),
+                ),
+            ]);
+            writeln!(h2, "{}", req.to_canonical_string()).unwrap();
+            h2.flush().unwrap();
+            let mut line = String::new();
+            assert!(r2.read_line(&mut line).unwrap() > 0);
+            let rep = parse_json(line.trim_end()).unwrap();
+            let has_modern_shape = rep
+                .get("result")
+                .and_then(|r| r.get("resultType"))
+                .is_some();
+            assert_eq!(
+                has_modern_shape, want_modern,
+                "version `{ver}` modern flag wrong: {rep:?}"
+            );
+        }
+        drop(h2);
+        drop(r2);
+        assert!(w2.join().unwrap().is_ok());
+    }
+
+    /// Catches `choose_op` (around line 1013) minting a `CallOp` and `refused_early`
+    /// (around line 1097) / `serve` turning a `2026-07-28` request missing
+    /// `io.modelcontextprotocol/clientCapabilities` into a `DEADLINE_EXCEEDED` tool
+    /// result (or `-32603`) when the server is busy instead of returning `-32602`.
+    #[test]
+    fn modern_request_without_client_capabilities_returns_32602_even_when_busy() {
+        let (root, ws, server, secret) = start_workspace_plane("d3-caps");
+        let mut guard = PlaneGuard {
+            root: root.clone(),
+            ws,
+            server: Some(server),
+        };
+        let server_ref = guard.server.as_ref().unwrap();
+        let sock = server_ref.mcp_socket().to_path_buf();
+
+        let missing_caps_call = J::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", J::Int(1)),
+            ("method", text("tools/call")),
+            (
+                "params",
+                J::obj(vec![
+                    ("name", text("fos_lease_acquire")),
+                    ("arguments", J::obj(vec![("path", text("a"))])),
+                    (
+                        "_meta",
+                        J::obj(vec![
+                            (VERSION_KEY, text(MODERN)),
+                            (SESSION_KEY, session_of("ann", &secret, true)),
+                            (DEADLINE_KEY, J::Int(50)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let bad_caps_call = J::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", J::Int(2)),
+            ("method", text("tools/call")),
+            (
+                "params",
+                J::obj(vec![
+                    ("name", text("fos_lease_acquire")),
+                    ("arguments", J::obj(vec![("path", text("a"))])),
+                    (
+                        "_meta",
+                        J::obj(vec![
+                            (VERSION_KEY, text(MODERN)),
+                            (CLIENT_CAPABILITIES_KEY, J::Array(vec![])),
+                            (SESSION_KEY, session_of("ann", &secret, true)),
+                            (DEADLINE_KEY, J::Int(50)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+
+        // 1. Direct unit checks on `choose_op` and `refused_early`:
+        let deadline_err = turn::Ended::Deadline.refusal().unwrap();
+        for req in [&missing_caps_call, &bad_caps_call] {
+            assert!(
+                matches!(choose_op(&Session::New, req), Ok(None)),
+                "choose_op must not mint CallOp without object clientCapabilities"
+            );
+            let Some(DispatchOutcome::Reply(early)) =
+                refused_early(&Session::New, req, None, &deadline_err)
+            else {
+                panic!("expected -32602 reply from refused_early");
+            };
+            assert_eq!(
+                jsonrpc_error_code(&early),
+                Some(-32602),
+                "refused_early must return -32602 when clientCapabilities is missing/invalid: {early:?}"
+            );
+        }
+
+        // 2. Live busy server: hold Turn #0 so any queued request with 50 ms deadline expires.
+        let log_before = read_log(&root).len();
+        let state_arc = Arc::clone(server_ref.state());
+        let busy = state_arc.lock().unwrap();
+        let bob_secret = FosUnixClient::new(server_ref.nerve_socket().to_owned())
+            .secret_of("bob")
+            .unwrap();
+        let nerve_sock = server_ref.nerve_socket().to_owned();
+        let blocker_req = J::obj(vec![
+            ("request_id", text("hold-d3")),
+            ("surface", text("fos")),
+            ("principal", text("bob")),
+            ("session", text(&bob_secret)),
+            ("tool_participating", J::Bool(true)),
+            ("op_id", text("op-hold-d3")),
+            ("method", text("workspace.lease.list")),
+            ("args", J::obj(vec![])),
+        ]);
+        let blocker = thread::spawn(move || roundtrip_unix(&nerve_sock, &blocker_req).unwrap());
+        wait_until("blocker holds turn #0", || {
+            server_ref.lines.turn_waiters() == 1
+        });
+
+        let mut peer = opened(&sock, &[]).unwrap();
+        // 2a. Missing and non-object `clientCapabilities` on `tools/call` -> -32602 immediately.
+        for req in [&missing_caps_call, &bad_caps_call] {
+            let rep = mcp_rpc(&mut peer, req);
+            assert_eq!(
+                jsonrpc_error_code(&rep),
+                Some(-32602),
+                "missing/invalid clientCapabilities must return -32602 while busy: {rep:?}"
+            );
+        }
+        // 2b. Missing `clientCapabilities` on `tools/list` and `server/discover` -> -32602 (not -32603).
+        for (id, method) in [(3, "tools/list"), (4, "server/discover")] {
+            let rep = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(id)),
+                    ("method", text(method)),
+                    (
+                        "params",
+                        J::obj(vec![(
+                            "_meta",
+                            J::obj(vec![
+                                (VERSION_KEY, text(MODERN)),
+                                (DEADLINE_KEY, J::Int(50)),
+                            ]),
+                        )]),
+                    ),
+                ]),
+            );
+            assert_eq!(
+                jsonrpc_error_code(&rep),
+                Some(-32602),
+                "{method} without clientCapabilities must return -32602 while busy: {rep:?}"
+            );
+        }
+        // 2c. Missing `clientCapabilities` + invalid `fos/deadline_ms: 0` -> -32602 (not ToolResult).
+        let bad_deadline_no_caps = mcp_rpc(
+            &mut peer,
+            &J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(5)),
+                ("method", text("tools/call")),
+                (
+                    "params",
+                    J::obj(vec![
+                        ("name", text("fos_lease_acquire")),
+                        ("arguments", J::obj(vec![("path", text("a"))])),
+                        (
+                            "_meta",
+                            J::obj(vec![
+                                (VERSION_KEY, text(MODERN)),
+                                (SESSION_KEY, session_of("ann", &secret, true)),
+                                (DEADLINE_KEY, J::Int(0)),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+        assert_eq!(
+            jsonrpc_error_code(&bad_deadline_no_caps),
+            Some(-32602),
+            "missing clientCapabilities with invalid deadline must stay -32602: {bad_deadline_no_caps:?}"
+        );
+
+        // 2d. Positive control: WITH valid `clientCapabilities: {}` and 50 ms deadline while busy,
+        //     the call queues behind Turn #0 and returns a 2026-07-28 DEADLINE_EXCEEDED ToolResult.
+        let valid_caps_timeout = mcp_rpc(
+            &mut peer,
+            &J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(6)),
+                ("method", text("tools/call")),
+                (
+                    "params",
+                    J::obj(vec![
+                        ("name", text("fos_lease_acquire")),
+                        ("arguments", J::obj(vec![("path", text("a"))])),
+                        (
+                            "_meta",
+                            J::obj(vec![
+                                (VERSION_KEY, text(MODERN)),
+                                (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                                (SESSION_KEY, session_of("ann", &secret, true)),
+                                (DEADLINE_KEY, J::Int(50)),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+        assert_eq!(
+            valid_caps_timeout
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("error"))
+                .and_then(|e| string(e, "code")),
+            Some("DEADLINE_EXCEEDED"),
+            "valid 2026-07-28 call must still return DEADLINE_EXCEEDED ToolResult: {valid_caps_timeout:?}"
+        );
+        assert_eq!(
+            valid_caps_timeout
+                .get("result")
+                .and_then(|r| string(r, "resultType")),
+            Some("complete"),
+            "{valid_caps_timeout:?}"
+        );
+        assert!(
+            valid_caps_timeout
+                .get("result")
+                .and_then(|r| r.get("_meta"))
+                .and_then(|m| string(m, OP_ID_KEY))
+                .is_some(),
+            "{valid_caps_timeout:?}"
+        );
+
+        drop(busy);
+        assert_eq!(blocker.join().unwrap().get("ok"), Some(&J::Bool(true)));
+
+        // 3. Refusal control: on an already-initialized legacy channel, versioned `_meta`
+        //    without `clientCapabilities` stays -32600 (wrong session state), not -32602.
+        let mut legacy = opened(&sock, &[]).unwrap();
+        let init_rep = mcp_rpc(
+            &mut legacy,
+            &init_with_version(10, Some(text(V2025_11_25)), Some(("ann", &secret))),
+        );
+        assert!(init_rep.get("result").is_some(), "{init_rep:?}");
+        let mixed = mcp_rpc(&mut legacy, &missing_caps_call);
+        assert_eq!(
+            jsonrpc_error_code(&mixed),
+            Some(-32600),
+            "legacy Initializing channel with 2026-07-28 _meta must stay -32600: {mixed:?}"
+        );
+
+        assert_eq!(
+            read_log(&root).len(),
+            log_before,
+            "refused calls must append zero Witness records"
         );
         assert!(guard.server.take().unwrap().shutdown().unwrap());
     }

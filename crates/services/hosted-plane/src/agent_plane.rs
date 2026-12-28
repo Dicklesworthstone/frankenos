@@ -407,17 +407,12 @@ pub struct SituationCapsuleReceipt {
     pub receipt_digest: String,
 }
 
-/// Assemble a clearance-scoped situation capsule at one verified Witness cut
-/// (`cut_seq`) plus a fresh live capture (`fos-gy2p`, `fos-iqra`). Refuses stale
-/// live captures after an off-Witness budget spend (`FreshLiveCaptureRequired`)
-/// and refuses future cuts (`cut_seq > witness.head_seq()`).
-///
-/// Any field observed after `cut_seq` is never shown as current (`Unknown`).
-/// Any field above `caller_clearance` emits a constant-size `Withheld` marker
-/// independent of value, length, presence, or cut (`FOS-INV-38`).
-pub fn assemble_situation_capsule_at_cut(
-    witness: &HostedWitness,
-    cut_seq: u64,
+/// Assemble a clearance-scoped situation capsule over an already-resolved cut position
+/// and cut hash (used by both whole-log `assemble_situation_capsule_at_cut` and caller-scoped
+/// capsules on `nerve.sock` / `mcp.sock`, `#59697`).
+pub(crate) fn assemble_situation_capsule_fields(
+    current_cut: u64,
+    witness_hash: String,
     caller_clearance: Clearance,
     live_state: &LiveBudgetCapture,
     expected_live_capture_seq: u64,
@@ -429,27 +424,6 @@ pub fn assemble_situation_capsule_at_cut(
             live_state.capture_seq
         )));
     }
-    let head_seq = witness.head_seq();
-    if cut_seq > head_seq {
-        return Err(PlaneError::InvalidInput(format!(
-            "requested cut_seq={cut_seq} exceeds witness head_seq={head_seq}"
-        )));
-    }
-    let witness_hash = if cut_seq == 0 {
-        GENESIS_HASH.to_string()
-    } else {
-        let idx = usize::try_from(cut_seq - 1)
-            .map_err(|_| PlaneError::InvalidInput(format!("cut_seq index overflow: {cut_seq}")))?;
-        let rec = witness
-            .records()
-            .get(idx)
-            .filter(|r| r.seq == cut_seq)
-            .ok_or_else(|| {
-                PlaneError::ChainTampered(format!("witness record missing at cut_seq={cut_seq}"))
-            })?;
-        rec.record_hash.clone()
-    };
-    let current_cut = cut_seq;
     let mut fields = BTreeMap::new();
     let mut json_fields = Vec::new();
 
@@ -520,6 +494,58 @@ pub fn assemble_situation_capsule_at_cut(
         canonical_bytes,
         receipt_digest,
     })
+}
+
+/// Assemble a clearance-scoped situation capsule at one verified Witness cut
+/// (`cut_seq`) plus a fresh live capture (`fos-gy2p`, `fos-iqra`). Refuses stale
+/// live captures after an off-Witness budget spend (`FreshLiveCaptureRequired`)
+/// and refuses future cuts (`cut_seq > witness.head_seq()`).
+///
+/// Any field observed after `cut_seq` is never shown as current (`Unknown`).
+/// Any field above `caller_clearance` emits a constant-size `Withheld` marker
+/// independent of value, length, presence, or cut (`FOS-INV-38`).
+pub fn assemble_situation_capsule_at_cut(
+    witness: &HostedWitness,
+    cut_seq: u64,
+    caller_clearance: Clearance,
+    live_state: &LiveBudgetCapture,
+    expected_live_capture_seq: u64,
+    specs: &[CapsuleFieldSpec],
+) -> Result<SituationCapsuleReceipt, PlaneError> {
+    if expected_live_capture_seq != live_state.capture_seq {
+        return Err(PlaneError::InvalidInput(format!(
+            "FreshLiveCaptureRequired: caller has live_capture_seq={expected_live_capture_seq}, current={}",
+            live_state.capture_seq
+        )));
+    }
+    let head_seq = witness.head_seq();
+    if cut_seq > head_seq {
+        return Err(PlaneError::InvalidInput(format!(
+            "requested cut_seq={cut_seq} exceeds witness head_seq={head_seq}"
+        )));
+    }
+    let witness_hash = if cut_seq == 0 {
+        GENESIS_HASH.to_string()
+    } else {
+        let idx = usize::try_from(cut_seq - 1)
+            .map_err(|_| PlaneError::InvalidInput(format!("cut_seq index overflow: {cut_seq}")))?;
+        let rec = witness
+            .records()
+            .get(idx)
+            .filter(|r| r.seq == cut_seq)
+            .ok_or_else(|| {
+                PlaneError::ChainTampered(format!("witness record missing at cut_seq={cut_seq}"))
+            })?;
+        rec.record_hash.clone()
+    };
+    assemble_situation_capsule_fields(
+        cut_seq,
+        witness_hash,
+        caller_clearance,
+        live_state,
+        expected_live_capture_seq,
+        specs,
+    )
 }
 
 /// Assemble a clearance-scoped situation capsule at the current Witness head plus a

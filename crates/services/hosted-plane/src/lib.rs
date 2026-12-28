@@ -43,6 +43,7 @@ use depotd::blake3_hex;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::sync::PoisonError;
 
 pub const PROTECTED_SENTINEL: &str = "HST02_SECRET_PROMPT_DO_NOT_LEAK_9481";
 
@@ -545,8 +546,14 @@ pub fn run_hst02_integrated(
     );
 
     // --- Case fos-p7br: query Atlas + replay own session (verifying redaction of PROTECTED_SENTINEL) ---
-    let mut oper = FosUnixClient::new(server.operator_socket().to_path_buf());
-    oper.introduce("op-admin")?;
+    // This process started the server, so it is its owner. On the socket for people, only a
+    // person at a terminal gets the whole view.
+    let as_owner = |op_id: &str, method: &str| {
+        let state = server.state();
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let reply = state.ask_as_owner("op-admin", op_id, method, JsonValue::obj(vec![]));
+        reply.ok_or_else(|| PlaneError::InvalidInput(format!("no reply to `{method}`")))
+    };
     let atlas_scoped = fos.call(
         "agent-alpha",
         true,
@@ -570,13 +577,7 @@ pub fn run_hst02_integrated(
         .and_then(|d| d.get("witness_head_hash"))
         .is_none();
 
-    let atlas_before = oper.call(
-        "op-admin",
-        true,
-        "op-oper-q1",
-        "atlas.query",
-        JsonValue::obj(vec![]),
-    )?;
+    let atlas_before = as_owner("op-oper-q1", "atlas.query")?;
     let cut_before = atlas_before
         .get("data")
         .and_then(|d| d.get("cut_digest"))
@@ -651,13 +652,7 @@ pub fn run_hst02_integrated(
             .and_then(|d| d.get("matched_live_cut"))
             .and_then(JsonValue::as_bool)
             == Some(true);
-    let rebuild_res = oper.call(
-        "op-admin",
-        true,
-        "op-atlas-rebuild",
-        "atlas.rebuild",
-        JsonValue::obj(vec![]),
-    )?;
+    let rebuild_res = as_owner("op-atlas-rebuild", "atlas.rebuild")?;
     let cut_after = rebuild_res
         .get("data")
         .and_then(|d| d.get("cut_digest"))
@@ -905,6 +900,10 @@ pub fn run_hst02_negative_control(
         ))),
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/person/terminal.rs"]
+mod terminal;
 
 #[cfg(test)]
 mod tests {

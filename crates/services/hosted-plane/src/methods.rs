@@ -104,7 +104,7 @@ pub(crate) enum Type {
 }
 
 impl Param {
-    fn is_secret(&self) -> bool {
+    pub(crate) fn is_secret(&self) -> bool {
         matches!(self.ty, Type::Secret)
     }
 }

@@ -146,8 +146,18 @@ guest cleanup.
   `"did-not-run"` `10` (`partial`) if at least one check passed and `7` (`unavailable`) if none did,
   while keeping the complete text or `--json` report on `stdout`,
   and fails closed with `MALFORMED_REPLY` (exit `14`) on any unknown `overall_status` or finding
-  `status`. If every source answered, `fos situation` exits with the code of `fos doctor` and its
-  `--json` reply is `ok: true` with all sections. An
+  `status`, and on a report without `logs`. Each log that needs somebody has a line of its own
+  (`log=… writable=false`, `lost_refusals=…`, `cut_line=true`). `fos doctor --full`,
+  `fos approval list --full` and `fos approval status <op_id> --full` ask on `oper.sock` for what the
+  plane keeps from agents. They need a terminal, without one they exit `5` (`TERMINAL_REQUIRED`), and
+  a hole in such an answer is a `MALFORMED_REPLY`: a request that somebody made has who asked, its effect,
+  how to undo it, its digests, its nonce and its end, and a list for a person counts no request of others.
+  A request in an old log can be without its effect (`effect=-`). Without `--full`, `fos doctor` says
+  `reads=withheld` for what the plane kept, and `fos approval list` and `fos situation` count the requests
+  of others (`others=…`). `fos approval vote` asks nobody about a request with a hole.
+  `fos approval status` has a line `used_by …` for an approval that was used. If every source answered,
+  `fos situation` exits with the code of `fos doctor` and its `--json` reply is `ok: true` with all
+  sections. A report of the doctor without `logs` is a source that failed there. An
   unknown doctor status exits `14` while preserving exit `10` (`PARTIAL_SITUATION`) when any source
   failed or `meta.posture` was omitted (never fabricating `"UNKNOWN"`).
   Missing or wrong-typed required reply fields (including malformed `oci.materialize` replies in

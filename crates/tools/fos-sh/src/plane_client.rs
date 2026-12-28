@@ -1152,11 +1152,21 @@ fn valid_swarm_receipt(data: &JsonVal, request: &JsonVal, actor: &str, status: b
         return false;
     };
     let exact_keys = matches!(data, JsonVal::Obj(fields) if fields.len() == 13);
+    let valid_op_id = data
+        .get("op_id")
+        .and_then(JsonVal::as_str)
+        .and_then(|op| op.strip_prefix(&format!("op-swarm-{id}-")))
+        .is_some_and(|suffix| {
+            suffix == intent.to_string()
+                || suffix.strip_prefix('h').is_some_and(|hex| {
+                    hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+        });
     bound
         && exact_keys
         && data.get("swarm_run_id").and_then(JsonVal::as_str) == Some(id)
         && data.get("actor").and_then(JsonVal::as_str) == Some(actor)
-        && data.get("op_id") == Some(&JsonVal::s(&format!("op-swarm-{id}-{intent}")))
+        && valid_op_id
         && before >= 2
         && head >= min_head
         && first > 0
@@ -1275,6 +1285,14 @@ fn valid_edit_receipt(data: &JsonVal, request: &JsonVal, actor: &str, status: bo
         && charged == if replayed { 0 } else { cost }
 }
 
+/// Whether the plane may have got the request that ended like this.
+fn may_be_heard(reply: &Result<PlaneReply, PlaneError>) -> bool {
+    match reply {
+        Ok(_) | Err(PlaneError::Remote { .. }) => true,
+        Err(lost) => lost.after_dispatch(),
+    }
+}
+
 /// Strict `request_id`-correlating Unix socket client for `hosted-plane` `nerve.sock`.
 #[derive(Clone, Debug)]
 pub struct PlaneClient {
@@ -1283,6 +1301,7 @@ pub struct PlaneClient {
     next_req: Arc<AtomicU64>,
     next_op: Arc<AtomicU64>,
     last_op: String,
+    heard: bool,
     /// Of a person who approves something. An agent's is in a file.
     own_session: Option<PlaneSession>,
     /// For the requests from now on.
@@ -1297,6 +1316,7 @@ impl PlaneClient {
             next_req: Arc::new(AtomicU64::new(1)),
             next_op: Arc::new(AtomicU64::new(1)),
             last_op: String::new(),
+            heard: false,
             own_session: None,
             deadline: Deadline::default(),
         }
@@ -1305,6 +1325,7 @@ impl PlaneClient {
     /// For a person at a terminal, at the socket beside this one.
     pub fn for_a_person(&self) -> io::Result<Self> {
         let mut client = Self::new(self.sock_path.with_file_name(OPERATOR_SOCK));
+        client.deadline = self.deadline;
         client.own_session = Some(PlaneSession::unsaved()?);
         Ok(client)
     }
@@ -1313,9 +1334,14 @@ impl PlaneClient {
         &self.sock_path
     }
 
-    /// The name of the operation that was asked for last.
+    /// The name of the operation that was asked for last. Empty if that request was never sent.
     pub fn last_op_id(&self) -> &str {
         &self.last_op
+    }
+
+    /// Whether the plane may have got anything from this client. Then it may keep a session.
+    pub fn was_heard(&self) -> bool {
+        self.heard
     }
 
     /// The secret of a session of `principal` that the server knows, for a program
@@ -1338,7 +1364,7 @@ impl PlaneClient {
         let op_seq = self.next_op.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let op_id = format!("fos-sh-op-{pid}-{}-{op_seq}", self.client_tag);
-        self.last_op.clone_from(&op_id);
+        self.last_op.clear();
 
         let unsent = |what: &str, e: &dyn fmt::Display| {
             PlaneError::BeforeDispatch(format!("{what} {}: {e}", self.sock_path.display()))
@@ -1371,10 +1397,17 @@ impl PlaneClient {
                 });
             }
         }
+        self.last_op.clone_from(&op_id);
         loop {
             let secret = session.secret();
             let reply = self.exchange(principal, secret, &op_id, method, args.clone());
+            self.heard |= may_be_heard(&reply);
             let code = match &reply {
+                Err(PlaneError::RequestTooLarge { .. }) => {
+                    // Nothing was sent, so there is no operation of this name.
+                    self.last_op.clear();
+                    None
+                }
                 Err(PlaneError::Remote { code, .. }) => Some(code.as_str()),
                 _ => None,
             };
@@ -1385,6 +1418,7 @@ impl PlaneClient {
             let own_op = format!("fos-sh-session-{:016x}", unique());
             let (secret, args) = (session.secret(), JsonVal::obj(vec![]));
             let known = self.exchange(principal, secret, &own_op, "session.register", args);
+            self.heard |= may_be_heard(&known);
             match known {
                 Ok(_) => {}
                 Err(refused @ PlaneError::Remote { .. }) => return Err(refused),
@@ -2324,10 +2358,91 @@ mod tests {
             0,
             "must NOT connect or register a session before refusing oversized frame"
         );
+        assert_eq!(client.last_op_id(), "");
+        assert!(!client.was_heard());
 
         stop.store(true, Ordering::Release);
         drop(UnixStream::connect(&sock));
         srv.join().unwrap();
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn valid_swarm_receipt_accepts_hex_and_legacy_decimal_op_ids() {
+        let req = JsonVal::obj(vec![(
+            "args",
+            JsonVal::obj(vec![
+                ("run_id", JsonVal::s("r1")),
+                ("agents", JsonVal::Int(2)),
+                ("per_agent_budget", JsonVal::Int(5)),
+                ("undo", JsonVal::Bool(false)),
+            ]),
+        )]);
+        let mk = |op_id: &str| {
+            JsonVal::obj(vec![
+                ("swarm_run_id", JsonVal::s("r1")),
+                ("actor", JsonVal::s("bob")),
+                ("op_id", JsonVal::s(op_id)),
+                ("agent_count", JsonVal::Int(2)),
+                ("per_agent_budget", JsonVal::Int(5)),
+                ("undone", JsonVal::Bool(false)),
+                ("replayed", JsonVal::Bool(false)),
+                ("fence_token_1", JsonVal::Int(1)),
+                ("fence_token_2", JsonVal::Int(2)),
+                ("before_witness_seq", JsonVal::Int(2)),
+                ("witness_head_seq", JsonVal::Int(25)),
+                ("lease_conflict_verified", JsonVal::Bool(true)),
+                (
+                    "files_written",
+                    JsonVal::Arr(vec![
+                        JsonVal::s("swarm/r1/shared.txt"),
+                        JsonVal::s("swarm/r1/agent-1.txt"),
+                        JsonVal::s("swarm/r1/agent-2.txt"),
+                    ]),
+                ),
+            ])
+        };
+        assert!(valid_swarm_receipt(
+            &mk("op-swarm-r1-h0123456789abcdef0123456789abcdef"),
+            &req,
+            "bob",
+            false
+        ));
+        assert!(valid_swarm_receipt(
+            &mk("op-swarm-r1-3"),
+            &req,
+            "bob",
+            false
+        ));
+        assert!(!valid_swarm_receipt(
+            &mk("op-swarm-r1-4"),
+            &req,
+            "bob",
+            false
+        ));
+        assert!(!valid_swarm_receipt(
+            &mk("op-swarm-r1-h0123456789abcdef"),
+            &req,
+            "bob",
+            false
+        ));
+        assert!(!valid_swarm_receipt(
+            &mk("op-swarm-r1-h0123456789abcdef0123456789abcde"),
+            &req,
+            "bob",
+            false
+        ));
+        assert!(!valid_swarm_receipt(
+            &mk("op-swarm-r1-h0123456789ABCDEF0123456789abcdef"),
+            &req,
+            "bob",
+            false
+        ));
+        assert!(!valid_swarm_receipt(
+            &mk("op-swarm-r2-h0123456789abcdef0123456789abcdef"),
+            &req,
+            "bob",
+            false
+        ));
     }
 }
