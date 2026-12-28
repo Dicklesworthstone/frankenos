@@ -4,7 +4,8 @@ interface fos.plane@1;
 // from the table that `nervec method-table` makes of both files, so it can serve nothing else.
 // A repeated call of a method with `idempotency key` may get the stored receipt. Its data then
 // also has `replayed`, `receipt`, `op_id`, `execution_count`, `effect_repeated` and
-// `request_compared`.
+// `request_compared`. A repeated `lease.acquire` or `lease.renew` also has `still_live`: whether
+// the lease of that receipt is the one in force now.
 
 /// `alias` is what the principal calls itself. The secret of the session is never in a reply.
 record SessionReport {
@@ -58,6 +59,29 @@ record LeaseReceipt {
   fence_token: u64,
   expires_at_ms: u64,
   advisory_only: bool,
+}
+
+record LeaseReleasedReceipt {
+  lease_id: LeaseId,
+  path: RelPath,
+  holder: PrincipalRef,
+  fence_token: u64,
+  released: bool,
+}
+
+record LeaseCheckEntry {
+  path: RelPath,
+  status: Name,
+  leased_path: Option<Epistemic<Untrusted<Text>>>,
+  holder: Option<PrincipalRef>,
+  lease_id: Option<LeaseId>,
+  fence_token: Option<u64>,
+  expires_at_ms: Option<u64>,
+}
+
+record LeaseCheckReport {
+  count: u64,
+  entries: [LeaseCheckEntry],
 }
 
 record WorkspaceLeaseReceipt {
@@ -144,6 +168,16 @@ record MailInboxReport {
   latest_cursor: u64,
   next_cursor: u64,
   truncated: bool,
+}
+
+record MailSearchReport {
+  messages: [MailMessage],
+  count: u64,
+  acked_cursor: u64,
+  latest_cursor: u64,
+  next_cursor: u64,
+  truncated: bool,
+  unreadable_count: u64,
 }
 
 record MailEventRow {
@@ -723,6 +757,29 @@ service Lease {
     errors InvalidArgument, IdempotencyConflict;
     tier extended;
   }
+
+  /// Extend a lease that the caller still holds, in the same table as `workspace.lease.renew`. Refused after it has ended.
+  method renew(path: RelPath, ttl_ms: Option<u64>) -> LeaseReceipt {
+    effect R1;
+    idempotency key;
+    errors InvalidArgument, PermissionDenied, IdempotencyConflict;
+    tier extended;
+  }
+
+  /// Give back a lease that the caller holds, in the same table as `workspace.lease.release`.
+  method release(path: RelPath) -> LeaseReleasedReceipt {
+    effect R1;
+    idempotency key;
+    errors InvalidArgument, PermissionDenied, IdempotencyConflict;
+    tier extended;
+  }
+
+  /// Check whether one or more paths are free, held by the caller, or held by another agent. Writes nothing and omits holder reasons.
+  method check(paths: [RelPath]) -> LeaseCheckReport {
+    effect R0;
+    errors InvalidArgument;
+    tier extended;
+  }
 }
 
 service WorkspaceLease {
@@ -843,6 +900,18 @@ service Mail {
     idempotency key;
     errors NotFound, InvalidArgument, IdempotencyConflict;
     tier core;
+  }
+
+  /// Search messages addressed to the calling session by plain-text case-insensitive match in subject and body, newest first. Bounded per call: `count: 0, truncated: true` means not finished, not empty; pass `next_cursor` as `before_cursor` to continue. `unreadable_count` counts letters whose body could not be read and whose subject did not match: they may hold the text.
+  method search(
+    query: Text,
+    before_cursor: Option<u64>,
+    limit: u32 = 50,
+    include_bodies: bool = true
+  ) -> MailSearchReport {
+    effect R0;
+    errors InvalidArgument;
+    tier extended;
   }
 }
 

@@ -2174,6 +2174,10 @@ def every_method(binary, root, seed, steps, form=Plane):
             asked_again.add(method)
             text, defined = plane.raw(who, op, method, **fields), served[method]
             sent, again = json.loads(text).get("data") or {}, read(text)
+            # Only these two say whether what they gave still holds. The walk gave the lease back.
+            live = sent.pop("still_live", None)
+            if live is not (False if method in ("lease.acquire", "lease.renew") else None):
+                wrong.append((method, "still_live", live))
             data = again.get("data") or {}
             places = misfits(*without_repetition(sent, defined), defined["records"])
             places += misfits(sent.get("receipt"), defined["reply"], defined["records"], "receipt")
@@ -2213,11 +2217,15 @@ def every_method(binary, root, seed, steps, form=Plane):
         both("gus", "session.end", {"name": "nobody"})
         both("ann", "depot.publish", {"root_name": ""}, domain="d", root_name="r", content="c")
         both("ann", "lease.acquire", {"path": ""}, path="x")
+        both("ann", "lease.check", {"paths": []}, paths=["x", "none"])
+        both("ann", "lease.renew", {"path": "none"}, path="x", ttl_ms=600000)
+        both("ann", "lease.release", {"path": "none"}, path="x")
         both("ann", "mail.send", {"recipient": ""}, ["idempotency_key"], recipient="bob", idempotency_key="k", subject="s", body="b")
         sent_to_ann = send("bob", "mail.send", {"recipient": "ann", "idempotency_key": "k-to-ann", "subject": "hi", "body": "from-bob"})["data"]["message_id"]
         inbox_bob = both("bob", "mail.inbox", {"limit": 0})
         first_for_bob = inbox_bob["messages"][0]["message_id"]
         both("bob", "mail.events", {"limit": 0})
+        both("bob", "mail.search", {"limit": 0}, query="s")
         both("bob", "mail.mark_read", {"message_id": "no-such"}, message_id=first_for_bob)
         both("ann", "mail.reply", {"message_id": "no-such", "body": "r"}, message_id=sent_to_ann, subject="re", body="r")
         both("bob", "mail.ack", {"message_id": "no-such"}, message_id=first_for_bob)

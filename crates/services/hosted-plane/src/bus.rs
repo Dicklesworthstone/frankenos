@@ -15,8 +15,8 @@ use crate::approvals::{
     ApprovalBroker, ApprovalChallenge, ApprovalError, ApprovalVote, Effect, ReviewerIdentity, Spend,
 };
 use crate::atlas::{
-    HostedAtlas, OpLifecycle, OpProjection, SessionProjection, VisibleSeqMap, lease_end,
-    workspace_path,
+    HostedAtlas, KeyedCheck, OpLifecycle, OpProjection, SessionProjection, VisibleSeqMap,
+    lease_end, workspace_path,
 };
 use crate::audit::{
     AuditCheckpoint, AuditEffectKind, AuditGap, AuditVerifier, AuditWitness, CertificateVerdict,
@@ -52,9 +52,10 @@ use crate::witness::{
 };
 use crate::workflow::{
     EditKeyScope, ForkBranchRecord, LiveStores, Touched, WorkflowError, WorkspaceJail,
-    WorkspaceLock, WorkspaceProfile, WorkspaceProjection, depot_error, depot_not_writable,
-    discard_copies, is_protected, is_server_operation, lease_conflict, live_swarm, lock_server,
-    lock_stores, open_depot, open_depot_with_timeout, promotion_effect, query_workspace_records,
+    WorkspaceLock, WorkspaceProfile, WorkspaceProjection, check_leases_in_table, depot_error,
+    depot_not_writable, discard_copies, is_protected, is_server_operation, lease_conflict,
+    live_swarm, lock_server, lock_stores, open_depot, open_depot_with_timeout,
+    prepare_lease_release, prepare_lease_renew, promotion_effect, query_workspace_records,
     record_cut, swarm_receipt, try_lock_dir, undo_effect, wait_for_stores, workspace_budget_carve,
     workspace_compare, workspace_discard, workspace_edit_scoped, workspace_edit_status_for,
     workspace_epoch_advance, workspace_fork_edit, workspace_fork_from, workspace_idem_compact_for,
@@ -1318,6 +1319,7 @@ impl HostedState {
             method,
             Method::MailInbox
                 | Method::MailEvents
+                | Method::MailSearch
                 | Method::MailReply
                 | Method::MailAck
                 | Method::MailMarkRead
@@ -1587,6 +1589,135 @@ impl HostedState {
             ));
         }
         Ok(())
+    }
+
+    /// Whether the exact lease (`path`, `lease_id`, `fence_token`) named in a
+    /// historical receipt is still held and unexpired right now (`fos-lvb12`, §23.7).
+    fn lease_receipt_is_live(&self, receipt: &JsonValue) -> bool {
+        let Some(path) = receipt.get("path").and_then(JsonValue::as_str) else {
+            return false;
+        };
+        let Some(lease_id) = receipt.get("lease_id").and_then(JsonValue::as_str) else {
+            return false;
+        };
+        let Some(fence_token) = receipt.get("fence_token").and_then(JsonValue::as_u64) else {
+            return false;
+        };
+        let now = self.faults.lease_clock_ms.unwrap_or_else(now_ms);
+        self.atlas.leases.on(path).is_some_and(|lease| {
+            lease.lease_id == lease_id && lease.fence_token == fence_token && lease.is_live(now)
+        })
+    }
+
+    /// Annotate a replayed reply object with `still_live` for methods whose
+    /// historical receipt names a time-bounded grant (`lease.acquire`, `lease.renew`).
+    /// Shared by both `op_id` replay (`dispatch_locked`) and `idempotency_key` replay
+    /// (`check_keyed_op`) so both paths report the exact same current status.
+    fn annotate_replay_liveness(
+        &self,
+        method: Method,
+        out: &mut BTreeMap<String, JsonValue>,
+        receipt: &JsonValue,
+    ) {
+        if matches!(method, Method::LeaseAcquire | Method::LeaseRenew) {
+            out.insert(
+                "still_live".into(),
+                JsonValue::Bool(self.lease_receipt_is_live(receipt)),
+            );
+        }
+    }
+
+    /// Shared cross-`op_id` `idempotency_key` check backed by `self.atlas.keyed_ops`
+    /// (`fos-lvb12`, usable by leases and slots alike). Handles `Replay` (with
+    /// unsettled-tail check and `still_live` status), `Conflict`, and `Unresolved`
+    /// (matching `dispatch_locked`'s `UNRESOLVED_OP_REQUIRES_RECONCILE`).
+    #[allow(clippy::too_many_arguments)]
+    fn check_keyed_op(
+        &self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        principal: &str,
+        method: Method,
+        idem_key: Option<&str>,
+        req_digest: &str,
+    ) -> Option<DispatchOutcome> {
+        let idem = idem_key.filter(|s| !s.is_empty())?;
+        let name = method.contract().name;
+        match self
+            .atlas
+            .keyed_ops
+            .check(principal, name, idem, req_digest)
+        {
+            KeyedCheck::Unused => None,
+            KeyedCheck::Replay(mut data) => {
+                let orig_op = data
+                    .get("op_id")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                if let Some(why) = self.doubt_about(orig_op.as_deref()) {
+                    return Some(DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "OUTCOME_UNKNOWN",
+                        &format!(
+                            "the log has this operation, but its end is not certain, so nobody can tell yet whether it stays there. Nothing was done for this request: {why}"
+                        ),
+                        JsonValue::obj(vec![
+                            (
+                                "op_id",
+                                orig_op
+                                    .as_deref()
+                                    .map_or(JsonValue::Null, JsonValue::str_val),
+                            ),
+                            ("effect_repeated", JsonValue::Bool(false)),
+                        ]),
+                    )));
+                }
+                if let JsonValue::Object(ref mut out) = data {
+                    let hist = out.get("receipt").cloned().unwrap_or(JsonValue::Null);
+                    self.annotate_replay_liveness(method, out, &hist);
+                }
+                Some(DispatchOutcome::Reply(Self::ok_envelope(
+                    request_id, posture, surface, data,
+                )))
+            }
+            KeyedCheck::Conflict => Some(DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "IDEMPOTENCY_CONFLICT",
+                &format!("idempotency key already bound to a different `{name}` request"),
+                JsonValue::obj(vec![("effect_repeated", JsonValue::Bool(false))]),
+            ))),
+            KeyedCheck::Unresolved { op_id: first_op } => {
+                let existing = self.operation(&first_op);
+                let mut evidence = vec![
+                    ("op_id", JsonValue::str_val(&first_op)),
+                    (
+                        "status",
+                        JsonValue::str_val(
+                            existing
+                                .as_ref()
+                                .map_or("IntentOnly", |op| op.state.as_str()),
+                        ),
+                    ),
+                ];
+                if let Some(op) = &existing {
+                    evidence.push(("intent_seq", JsonValue::from(op.intent_seq)));
+                }
+                evidence.push(("effect_repeated", JsonValue::Bool(false)));
+                Some(DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "UNRESOLVED_OP_REQUIRES_RECONCILE",
+                    "operation already has a durable Witness intent; reconcile by op_id before retrying",
+                    JsonValue::obj(evidence),
+                )))
+            }
+        }
     }
 
     fn refusal(
@@ -1949,6 +2080,7 @@ impl HostedState {
                         "execution_count".into(),
                         JsonValue::from(existing.execution_count),
                     );
+                    self.annotate_replay_liveness(method, &mut out, &receipt);
                     out.insert("receipt".into(), receipt);
                     let out = JsonValue::Object(out);
                     let mut reply = Self::ok_envelope(request_id, posture, surface, out);
@@ -2203,6 +2335,22 @@ impl HostedState {
                         ));
                     }
                 };
+                let explicit_idem = args
+                    .get("idempotency_key")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty());
+                let req_digest = request_digest(Method::LeaseAcquire.contract(), args);
+                if let Some(outcome) = self.check_keyed_op(
+                    request_id,
+                    posture,
+                    surface,
+                    principal,
+                    Method::LeaseAcquire,
+                    explicit_idem,
+                    &req_digest,
+                ) {
+                    return outcome;
+                }
                 // Check advisory contention first.
                 let other = self.atlas.leases.in_the_way(principal, &path, now);
                 if let Some(existing) = other.cloned() {
@@ -2258,15 +2406,22 @@ impl HostedState {
                         ));
                     }
                 };
-                // Record durable OpIntent before mutation (`FOS-INV-16`).
+                // Record durable OpIntent before mutation (`FOS-INV-16`), including any
+                // explicit `idempotency_key` and `request_digest` so a retry after a crash
+                // before commit is refused as unresolved instead of acting a second time.
+                let mut intent_fields = vec![
+                    ("method", JsonValue::str_val("lease.acquire")),
+                    ("path", JsonValue::str_val(&path)),
+                ];
+                if let Some(idem) = explicit_idem {
+                    intent_fields.push(("idempotency_key", JsonValue::str_val(idem)));
+                    intent_fields.push(("request_digest", JsonValue::str_val(&req_digest)));
+                }
                 if let Err(e) = self.record_and_apply(
                     op_id,
                     principal,
                     WitnessKind::OpIntent,
-                    JsonValue::obj(vec![
-                        ("method", JsonValue::str_val("lease.acquire")),
-                        ("path", JsonValue::str_val(&path)),
-                    ]),
+                    JsonValue::obj(intent_fields),
                 ) {
                     return DispatchOutcome::Reply(Self::record_error(
                         request_id, posture, surface, &e,
@@ -2300,14 +2455,19 @@ impl HostedState {
                     ("expires_at_ms", expires_at_ms),
                     ("advisory_only", JsonValue::Bool(true)),
                 ]);
+                let mut commit_fields = vec![
+                    ("method", JsonValue::str_val("lease.acquire")),
+                    ("receipt", receipt.clone()),
+                ];
+                if let Some(idem) = explicit_idem {
+                    commit_fields.push(("idempotency_key", JsonValue::str_val(idem)));
+                    commit_fields.push(("request_digest", JsonValue::str_val(&req_digest)));
+                }
                 if let Err(e) = self.record_and_apply(
                     op_id,
                     principal,
                     WitnessKind::OpCommit,
-                    JsonValue::obj(vec![
-                        ("method", JsonValue::str_val("lease.acquire")),
-                        ("receipt", receipt.clone()),
-                    ]),
+                    JsonValue::obj(commit_fields),
                 ) {
                     return DispatchOutcome::Reply(Self::record_error(
                         request_id, posture, surface, &e,
@@ -2318,6 +2478,270 @@ impl HostedState {
                     return DispatchOutcome::DropConnection;
                 }
                 DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, receipt))
+            }
+            Method::LeaseRenew => {
+                let path = args.get("path").and_then(JsonValue::as_str);
+                let path = match path.ok_or("missing lease path").and_then(workspace_path) {
+                    Ok(path) => path,
+                    Err(why) => {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "INVALID_ARGUMENT",
+                            &format!("{why}. Name a path below the workspace root, such as src/a"),
+                            JsonValue::Null,
+                        ));
+                    }
+                };
+                let ttl = match Self::parse_opt_u64(args, "ttl_ms") {
+                    Ok(ttl) => ttl,
+                    Err(why) => {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "INVALID_ARGUMENT",
+                            &why,
+                            JsonValue::Null,
+                        ));
+                    }
+                };
+                let explicit_idem = args
+                    .get("idempotency_key")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty());
+                let req_digest = request_digest(Method::LeaseRenew.contract(), args);
+                if let Some(outcome) = self.check_keyed_op(
+                    request_id,
+                    posture,
+                    surface,
+                    principal,
+                    Method::LeaseRenew,
+                    explicit_idem,
+                    &req_digest,
+                ) {
+                    return outcome;
+                }
+                let now = self.faults.lease_clock_ms.unwrap_or_else(now_ms);
+                let prepared =
+                    match prepare_lease_renew(&self.atlas.leases, principal, &path, now, ttl) {
+                        Ok(prepared) => prepared,
+                        Err(e) => return Self::refusal(request_id, posture, surface, &e),
+                    };
+                let mut intent_fields = vec![
+                    ("method", JsonValue::str_val("lease.renew")),
+                    ("path", JsonValue::str_val(&path)),
+                    ("lease_id", JsonValue::str_val(&prepared.lease.lease_id)),
+                ];
+                if let Some(idem) = explicit_idem {
+                    intent_fields.push(("idempotency_key", JsonValue::str_val(idem)));
+                    intent_fields.push(("request_digest", JsonValue::str_val(&req_digest)));
+                }
+                if let Err(e) = self.record_and_apply(
+                    op_id,
+                    principal,
+                    WitnessKind::OpIntent,
+                    JsonValue::obj(intent_fields),
+                ) {
+                    return DispatchOutcome::Reply(Self::record_error(
+                        request_id, posture, surface, &e,
+                    ));
+                }
+                if self.faults.interrupt_after_intent_op.as_deref() == Some(op_id) {
+                    self.faults.interrupt_after_intent_op = None;
+                    return DispatchOutcome::DropConnection;
+                }
+                if let Err(e) = self.record_and_apply(
+                    op_id,
+                    principal,
+                    WitnessKind::SessionEvent,
+                    prepared.event,
+                ) {
+                    return DispatchOutcome::Reply(Self::record_error(
+                        request_id, posture, surface, &e,
+                    ));
+                }
+                let receipt = JsonValue::obj(vec![
+                    ("lease_id", JsonValue::str_val(&prepared.lease.lease_id)),
+                    ("path", JsonValue::str_val(&path)),
+                    ("holder", JsonValue::str_val(principal)),
+                    ("fence_token", JsonValue::from(prepared.lease.fence_token)),
+                    ("expires_at_ms", prepared.lease.end_json()),
+                    ("advisory_only", JsonValue::Bool(true)),
+                ]);
+                let mut commit_fields = vec![
+                    ("method", JsonValue::str_val("lease.renew")),
+                    ("receipt", receipt.clone()),
+                ];
+                if let Some(idem) = explicit_idem {
+                    commit_fields.push(("idempotency_key", JsonValue::str_val(idem)));
+                    commit_fields.push(("request_digest", JsonValue::str_val(&req_digest)));
+                }
+                if let Err(e) = self.record_and_apply(
+                    op_id,
+                    principal,
+                    WitnessKind::OpCommit,
+                    JsonValue::obj(commit_fields),
+                ) {
+                    return DispatchOutcome::Reply(Self::record_error(
+                        request_id, posture, surface, &e,
+                    ));
+                }
+                if self.faults.interrupt_after_commit_op.as_deref() == Some(op_id) {
+                    self.faults.interrupt_after_commit_op = None;
+                    return DispatchOutcome::DropConnection;
+                }
+                DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, receipt))
+            }
+            Method::LeaseRelease => {
+                let path = args.get("path").and_then(JsonValue::as_str);
+                let path = match path.ok_or("missing lease path").and_then(workspace_path) {
+                    Ok(path) => path,
+                    Err(why) => {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "INVALID_ARGUMENT",
+                            &format!("{why}. Name a path below the workspace root, such as src/a"),
+                            JsonValue::Null,
+                        ));
+                    }
+                };
+                let explicit_idem = args
+                    .get("idempotency_key")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty());
+                let req_digest = request_digest(Method::LeaseRelease.contract(), args);
+                if let Some(outcome) = self.check_keyed_op(
+                    request_id,
+                    posture,
+                    surface,
+                    principal,
+                    Method::LeaseRelease,
+                    explicit_idem,
+                    &req_digest,
+                ) {
+                    return outcome;
+                }
+                let now = self.faults.lease_clock_ms.unwrap_or_else(now_ms);
+                let prepared =
+                    match prepare_lease_release(&self.atlas.leases, principal, &path, now) {
+                        Ok(prepared) => prepared,
+                        Err(e) => return Self::refusal(request_id, posture, surface, &e),
+                    };
+                let mut intent_fields = vec![
+                    ("method", JsonValue::str_val("lease.release")),
+                    ("path", JsonValue::str_val(&path)),
+                    ("lease_id", JsonValue::str_val(&prepared.lease.lease_id)),
+                ];
+                if let Some(idem) = explicit_idem {
+                    intent_fields.push(("idempotency_key", JsonValue::str_val(idem)));
+                    intent_fields.push(("request_digest", JsonValue::str_val(&req_digest)));
+                }
+                if let Err(e) = self.record_and_apply(
+                    op_id,
+                    principal,
+                    WitnessKind::OpIntent,
+                    JsonValue::obj(intent_fields),
+                ) {
+                    return DispatchOutcome::Reply(Self::record_error(
+                        request_id, posture, surface, &e,
+                    ));
+                }
+                if self.faults.interrupt_after_intent_op.as_deref() == Some(op_id) {
+                    self.faults.interrupt_after_intent_op = None;
+                    return DispatchOutcome::DropConnection;
+                }
+                if let Err(e) = self.record_and_apply(
+                    op_id,
+                    principal,
+                    WitnessKind::SessionEvent,
+                    prepared.event,
+                ) {
+                    return DispatchOutcome::Reply(Self::record_error(
+                        request_id, posture, surface, &e,
+                    ));
+                }
+                let receipt = JsonValue::obj(vec![
+                    ("lease_id", JsonValue::str_val(&prepared.lease.lease_id)),
+                    ("path", JsonValue::str_val(&path)),
+                    ("holder", JsonValue::str_val(principal)),
+                    ("fence_token", JsonValue::from(prepared.lease.fence_token)),
+                    ("released", JsonValue::Bool(true)),
+                ]);
+                let mut commit_fields = vec![
+                    ("method", JsonValue::str_val("lease.release")),
+                    ("receipt", receipt.clone()),
+                ];
+                if let Some(idem) = explicit_idem {
+                    commit_fields.push(("idempotency_key", JsonValue::str_val(idem)));
+                    commit_fields.push(("request_digest", JsonValue::str_val(&req_digest)));
+                }
+                if let Err(e) = self.record_and_apply(
+                    op_id,
+                    principal,
+                    WitnessKind::OpCommit,
+                    JsonValue::obj(commit_fields),
+                ) {
+                    return DispatchOutcome::Reply(Self::record_error(
+                        request_id, posture, surface, &e,
+                    ));
+                }
+                if self.faults.interrupt_after_commit_op.as_deref() == Some(op_id) {
+                    self.faults.interrupt_after_commit_op = None;
+                    return DispatchOutcome::DropConnection;
+                }
+                DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, receipt))
+            }
+            Method::LeaseCheck => {
+                let max_paths = crate::mail::MAX_PAGE_LIMIT as usize;
+                let Some(raw_paths) = args.get("paths").and_then(JsonValue::as_array) else {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_ARGUMENT",
+                        "missing `paths` list",
+                        JsonValue::Null,
+                    ));
+                };
+                if raw_paths.is_empty() || raw_paths.len() > max_paths {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_ARGUMENT",
+                        &format!("`paths` must contain between 1 and {max_paths} paths"),
+                        JsonValue::Null,
+                    ));
+                }
+                let mut norm_paths = Vec::with_capacity(raw_paths.len());
+                for item in raw_paths {
+                    let norm = item
+                        .as_str()
+                        .ok_or("each path must be a string")
+                        .and_then(workspace_path);
+                    match norm {
+                        Ok(path) => norm_paths.push(path),
+                        Err(why) => {
+                            return DispatchOutcome::Reply(Self::err_envelope(
+                                request_id,
+                                posture,
+                                surface,
+                                "INVALID_ARGUMENT",
+                                &format!(
+                                    "{why}. Name paths below the workspace root, such as src/a"
+                                ),
+                                JsonValue::Null,
+                            ));
+                        }
+                    }
+                }
+                let now = self.faults.lease_clock_ms.unwrap_or_else(now_ms);
+                let report = check_leases_in_table(&self.atlas.leases, principal, &norm_paths, now);
+                DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, report))
             }
             Method::MailSend => {
                 let recipient = match args.get("recipient").and_then(JsonValue::as_str) {
@@ -2600,6 +3024,12 @@ impl HostedState {
                 Err(e) => Self::refusal(request_id, posture, surface, &e),
             },
             Method::MailEvents => match self.mail.events(principal, args) {
+                Ok(report) => {
+                    DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, report))
+                }
+                Err(e) => Self::refusal(request_id, posture, surface, &e),
+            },
+            Method::MailSearch => match self.mail.search(&self.jail, principal, args) {
                 Ok(report) => {
                     DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, report))
                 }
@@ -18724,7 +19154,7 @@ mod recorded_tests {
             }
         }
         assert!(previewed.contains(&"workspace.edit"));
-        assert_eq!((previewed.len(), refused_count), (24, 72), "{previewed:?}");
+        assert_eq!((previewed.len(), refused_count), (24, 76), "{previewed:?}");
 
         // Non-boolean `dry_run` fails closed with INVALID_ARGUMENT (exit 2, wrote: none).
         let bad_type = plane.call(
@@ -22139,6 +22569,27 @@ while True:
             words(&[("path", "x")]),
             "ok",
         );
+        run(
+            &mut plane,
+            "ann",
+            "lease.check",
+            vec![("paths", JsonValue::Array(vec![text("x")]))],
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "lease.renew",
+            words(&[("path", "x")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "ann",
+            "lease.release",
+            words(&[("path", "x")]),
+            "ok",
+        );
         let sent_mail = run(
             &mut plane,
             "ann",
@@ -22159,6 +22610,13 @@ while True:
             .to_string();
         run(&mut plane, "bob", "mail.inbox", vec![], "ok");
         run(&mut plane, "bob", "mail.events", vec![], "ok");
+        run(
+            &mut plane,
+            "bob",
+            "mail.search",
+            words(&[("query", "s")]),
+            "ok",
+        );
         run(
             &mut plane,
             "bob",
@@ -28548,5 +29006,1353 @@ while True:
             elapsed < Duration::from_secs(2),
             "roundtrip_unix allowed trickling peer to extend deadline ({elapsed:?})"
         );
+    }
+}
+
+/// The session forms of the lease calls: `lease.renew`, `lease.release` and `lease.check`.
+#[cfg(test)]
+mod session_lease_tests {
+    use super::lease_tests::{Plane, code};
+    use super::*;
+
+    /// `fos-rf41`: catches a `LEASE_CONFLICT` refusal or `lease.check` reply that leaks
+    /// the holder's `reason` bytes anywhere in raw reply or wire JSON bytes, or disagrees
+    /// on holder visibility between `LEASE_CONFLICT` and `lease.check`.
+    #[test]
+    fn fos_rf41_conflict_and_lease_check_never_leak_holder_reason_bytes() {
+        let mut plane = Plane::new("rf41-no-reason");
+        plane.state.faults.lease_clock_ms = Some(500_000);
+        let secret_reason = "CANARY_RF41_PRIVATE_REASON_7741";
+
+        let acq = plane.call(
+            "ann",
+            "workspace.lease.acquire",
+            vec![
+                ("path", JsonValue::str_val("src/secret_mod")),
+                ("reason", JsonValue::str_val(secret_reason)),
+                ("ttl_ms", JsonValue::from(60_000_u64)),
+            ],
+        );
+        assert_eq!(code(&acq), "ok", "{acq:?}");
+
+        let check_no_reason = |label: &str, method: Method, reply: &JsonValue| {
+            let raw = reply.to_canonical_string();
+            assert!(
+                !raw.as_bytes()
+                    .windows(secret_reason.len())
+                    .any(|w| w == secret_reason.as_bytes()),
+                "{label} leaked holder reason in raw reply bytes: {raw}"
+            );
+            let wire = Way::Out
+                .reply(reply.clone(), Some(method))
+                .to_canonical_string();
+            assert!(
+                !wire
+                    .as_bytes()
+                    .windows(secret_reason.len())
+                    .any(|w| w == secret_reason.as_bytes()),
+                "{label} leaked holder reason in Way::Out wire bytes: {wire}"
+            );
+        };
+
+        // Contend as non-operator `bob` via both `lease.acquire` and `workspace.lease.acquire`.
+        let conflict_plane = plane.agent(
+            "bob",
+            "lease.acquire",
+            &JsonValue::obj(vec![("path", JsonValue::str_val("src/secret_mod"))]),
+        );
+        assert_eq!(
+            code(&conflict_plane),
+            "LEASE_CONFLICT",
+            "{conflict_plane:?}"
+        );
+        check_no_reason(
+            "lease.acquire LEASE_CONFLICT",
+            Method::LeaseAcquire,
+            &conflict_plane,
+        );
+
+        let conflict_ws = plane.agent(
+            "bob",
+            "workspace.lease.acquire",
+            &JsonValue::obj(vec![("path", JsonValue::str_val("src/secret_mod"))]),
+        );
+        assert_eq!(code(&conflict_ws), "LEASE_CONFLICT", "{conflict_ws:?}");
+        check_no_reason(
+            "workspace.lease.acquire LEASE_CONFLICT",
+            Method::WorkspaceLeaseAcquire,
+            &conflict_ws,
+        );
+
+        let conflict_holder = conflict_plane
+            .get("error")
+            .and_then(|e| e.get("evidence"))
+            .and_then(|e| e.get("holder"))
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned);
+        assert_eq!(conflict_holder.as_deref(), Some("ann"));
+
+        // `lease.check` for `bob` (held) and for `ann` (own) must never contain reason bytes,
+        // and `held` must surface the exact same holder as `LEASE_CONFLICT`.
+        let bob_check = plane.agent(
+            "bob",
+            "lease.check",
+            &JsonValue::obj(vec![(
+                "paths",
+                JsonValue::Array(vec![
+                    JsonValue::str_val("src/secret_mod"),
+                    JsonValue::str_val("src"),
+                    JsonValue::str_val("src/secret_mod/inner.rs"),
+                ]),
+            )]),
+        );
+        assert_eq!(code(&bob_check), "ok", "{bob_check:?}");
+        check_no_reason("bob lease.check", Method::LeaseCheck, &bob_check);
+        let entries = bob_check
+            .get("data")
+            .and_then(|d| d.get("entries"))
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(entries.len(), 3);
+        for entry in entries {
+            assert_eq!(
+                entry.get("status").and_then(JsonValue::as_str),
+                Some("held"),
+                "{entry:?}"
+            );
+            assert_eq!(
+                entry
+                    .get("holder")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned),
+                conflict_holder,
+                "lease.check holder must match LEASE_CONFLICT holder: {entry:?}"
+            );
+            assert!(entry.get("reason").is_none(), "{entry:?}");
+            let leased = entry.get("leased_path").unwrap();
+            assert_eq!(
+                leased.get("state").and_then(JsonValue::as_str),
+                Some("Known"),
+                "{leased:?}"
+            );
+            assert_eq!(
+                leased
+                    .get("value")
+                    .and_then(|v| v.get("untrusted"))
+                    .and_then(JsonValue::as_str),
+                Some("src/secret_mod"),
+                "{leased:?}"
+            );
+        }
+
+        let ann_check = plane.agent(
+            "ann",
+            "lease.check",
+            &JsonValue::obj(vec![(
+                "paths",
+                JsonValue::Array(vec![JsonValue::str_val("src/secret_mod")]),
+            )]),
+        );
+        assert_eq!(code(&ann_check), "ok", "{ann_check:?}");
+        check_no_reason("ann lease.check", Method::LeaseCheck, &ann_check);
+
+        plane.remove();
+    }
+
+    /// `fos-iucp` (hosted lease restart rule per `docs/spec/hosted-plane.md:82-83`):
+    /// catches a hosted plane that invents a boot generation wiping live leases on restart,
+    /// fails to reconstruct `lease_id`/`fence_token`/`expires_at_ms` strictly from Witness,
+    /// writes `lease.expire` during read-only `lease.check`, allows renewing/releasing an
+    /// expired lease after restart, or reuses old lease numbers.
+    #[test]
+    fn fos_iucp_hosted_lease_survives_restart_without_boot_generation_and_expires_cleanly() {
+        let mut plane = Plane::new("iucp-lease-restart");
+        plane.state.faults.lease_clock_ms = Some(100_000);
+
+        let live_acq = plane.call(
+            "ann",
+            "lease.acquire",
+            vec![
+                ("path", JsonValue::str_val("src/live.rs")),
+                ("ttl_ms", JsonValue::from(60_000_u64)),
+            ],
+        );
+        assert_eq!(code(&live_acq), "ok", "{live_acq:?}");
+        let live_id = live_acq
+            .get("data")
+            .and_then(|d| d.get("lease_id"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+        let live_token = live_acq
+            .get("data")
+            .and_then(|d| d.get("fence_token"))
+            .and_then(JsonValue::as_u64)
+            .unwrap();
+        let live_end = live_acq
+            .get("data")
+            .and_then(|d| d.get("expires_at_ms"))
+            .and_then(JsonValue::as_u64)
+            .unwrap();
+        assert_eq!(live_end, 160_000);
+
+        let short_acq = plane.call(
+            "ann",
+            "lease.acquire",
+            vec![
+                ("path", JsonValue::str_val("src/short.rs")),
+                ("ttl_ms", JsonValue::from(5_000_u64)),
+            ],
+        );
+        assert_eq!(code(&short_acq), "ok", "{short_acq:?}");
+        let short_token = short_acq
+            .get("data")
+            .and_then(|d| d.get("fence_token"))
+            .and_then(JsonValue::as_u64)
+            .unwrap();
+        assert!(short_token > live_token);
+
+        // Delete cached `atlas.view` and restart at t = 110_000:
+        // `src/live.rs` is still unexpired (ends 160_000), `src/short.rs` expired at 105_000.
+        drop(fs::remove_file(plane.root.join("atlas.view")));
+        plane.restart();
+        plane.state.faults.lease_clock_ms = Some(110_000);
+        let head_after_restart = plane.state.witness.head_seq();
+
+        // Read-only `lease.check` writes ZERO Witness records (no `lease.expire`), keeps
+        // the live lease's exact id/token/end, and reports the expired lease as `free`.
+        for (who, expected_live_status) in [("ann", "own"), ("bob", "held")] {
+            let chk = plane.call(
+                who,
+                "lease.check",
+                vec![(
+                    "paths",
+                    JsonValue::Array(vec![
+                        JsonValue::str_val("src/live.rs"),
+                        JsonValue::str_val("src/short.rs"),
+                    ]),
+                )],
+            );
+            assert_eq!(code(&chk), "ok", "{who}: {chk:?}");
+            let entries = chk
+                .get("data")
+                .and_then(|d| d.get("entries"))
+                .and_then(JsonValue::as_array)
+                .unwrap();
+            assert_eq!(entries.len(), 2);
+            assert_eq!(
+                entries[0].get("status").and_then(JsonValue::as_str),
+                Some(expected_live_status),
+                "{who}: {entries:?}"
+            );
+            assert_eq!(
+                entries[0].get("lease_id").and_then(JsonValue::as_str),
+                Some(live_id.as_str())
+            );
+            assert_eq!(
+                entries[0].get("fence_token").and_then(JsonValue::as_u64),
+                Some(live_token)
+            );
+            assert_eq!(
+                entries[0].get("expires_at_ms").and_then(JsonValue::as_u64),
+                Some(live_end)
+            );
+            assert_eq!(
+                entries[1].get("status").and_then(JsonValue::as_str),
+                Some("free"),
+                "expired lease must count as free without writing lease.expire: {entries:?}"
+            );
+            assert!(entries[1].get("lease_id").is_none());
+        }
+        assert_eq!(
+            plane.state.witness.head_seq(),
+            head_after_restart,
+            "lease.check must write nothing (not even lease.expire)"
+        );
+
+        // Expired lease after restart refuses both renew and release with LEASE_NOT_HELD
+        // and zero Witness writes.
+        let exp_renew = plane.call(
+            "ann",
+            "lease.renew",
+            vec![("path", JsonValue::str_val("src/short.rs"))],
+        );
+        assert_eq!(code(&exp_renew), "LEASE_NOT_HELD", "{exp_renew:?}");
+        let exp_rel = plane.call(
+            "ann",
+            "lease.release",
+            vec![("path", JsonValue::str_val("src/short.rs"))],
+        );
+        assert_eq!(code(&exp_rel), "LEASE_NOT_HELD", "{exp_rel:?}");
+        assert_eq!(plane.state.witness.head_seq(), head_after_restart);
+
+        // Live lease after restart renews with the SAME `lease_id` and `fence_token`.
+        let renewed = plane.call(
+            "ann",
+            "lease.renew",
+            vec![
+                ("path", JsonValue::str_val("src/live.rs")),
+                ("ttl_ms", JsonValue::from(80_000_u64)),
+            ],
+        );
+        assert_eq!(code(&renewed), "ok", "{renewed:?}");
+        let rdata = renewed.get("data").unwrap();
+        assert_eq!(
+            rdata.get("lease_id").and_then(JsonValue::as_str),
+            Some(live_id.as_str())
+        );
+        assert_eq!(
+            rdata.get("fence_token").and_then(JsonValue::as_u64),
+            Some(live_token)
+        );
+        assert_eq!(
+            rdata.get("expires_at_ms").and_then(JsonValue::as_u64),
+            Some(190_000)
+        );
+
+        // Acquiring the expired path gets a strictly higher `lease_id` and `fence_token`.
+        let re_acq = plane.call(
+            "bob",
+            "lease.acquire",
+            vec![
+                ("path", JsonValue::str_val("src/short.rs")),
+                ("ttl_ms", JsonValue::from(10_000_u64)),
+            ],
+        );
+        assert_eq!(code(&re_acq), "ok", "{re_acq:?}");
+        let new_token = re_acq
+            .get("data")
+            .and_then(|d| d.get("fence_token"))
+            .and_then(JsonValue::as_u64)
+            .unwrap();
+        assert!(
+            new_token > short_token,
+            "new lease token {new_token} must exceed old {short_token}"
+        );
+
+        plane.remove();
+    }
+
+    /// `fos-lvb12`: catches a `lease.renew` that shortens TTL or succeeds after end,
+    /// a `lease.release` that lets a stranger release or succeeds twice, or a keyed retry
+    /// after release (and after re-acquisition + restart) that fails to return the first
+    /// receipt or accidentally releases a newer lease.
+    #[test]
+    fn fos_lvb12_lease_renew_release_lifecycle_monotonic_and_idempotent_after_release() {
+        let mut plane = Plane::new("lease-lifecycle");
+        plane.state.faults.lease_clock_ms = Some(100_000);
+
+        let acq = plane.call(
+            "ann",
+            "lease.acquire",
+            vec![
+                ("path", JsonValue::str_val("a")),
+                ("ttl_ms", JsonValue::from(60_000_u64)),
+            ],
+        );
+        assert_eq!(code(&acq), "ok", "{acq:?}");
+        let id1 = acq
+            .get("data")
+            .and_then(|d| d.get("lease_id"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+        let tok1 = acq
+            .get("data")
+            .and_then(|d| d.get("fence_token"))
+            .and_then(JsonValue::as_u64)
+            .unwrap();
+
+        // Renew with a shorter horizon (`101_000 + 5_000 < 160_000`) MUST NOT shorten the lease.
+        plane.state.faults.lease_clock_ms = Some(101_000);
+        let short_ren = plane.call(
+            "ann",
+            "lease.renew",
+            vec![
+                ("path", JsonValue::str_val("a")),
+                ("ttl_ms", JsonValue::from(5_000_u64)),
+            ],
+        );
+        assert_eq!(code(&short_ren), "ok", "{short_ren:?}");
+        assert_eq!(
+            short_ren
+                .get("data")
+                .and_then(|d| d.get("expires_at_ms"))
+                .and_then(JsonValue::as_u64),
+            Some(160_000),
+            "lease.renew must never shorten a live lease"
+        );
+        assert_eq!(
+            short_ren
+                .get("data")
+                .and_then(|d| d.get("fence_token"))
+                .and_then(JsonValue::as_u64),
+            Some(tok1)
+        );
+
+        // Renew forward with explicit `idempotency_key` (`ren-k1`).
+        let long_ren = plane.call_op(
+            "ann",
+            "op-ren-k1",
+            "lease.renew",
+            vec![
+                ("path", JsonValue::str_val("a")),
+                ("ttl_ms", JsonValue::from(120_000_u64)),
+                ("idempotency_key", JsonValue::str_val("ren-k1")),
+            ],
+        );
+        assert_eq!(code(&long_ren), "ok", "{long_ren:?}");
+        assert_eq!(
+            long_ren
+                .get("data")
+                .and_then(|d| d.get("expires_at_ms"))
+                .and_then(JsonValue::as_u64),
+            Some(221_000)
+        );
+
+        // Stranger (`bob`) cannot renew or release `ann`'s lease (zero Witness writes).
+        let head_stranger = plane.state.witness.head_seq();
+        let bob_ren = plane.call(
+            "bob",
+            "lease.renew",
+            vec![("path", JsonValue::str_val("a"))],
+        );
+        assert_eq!(code(&bob_ren), "LEASE_HOLDER_MISMATCH", "{bob_ren:?}");
+        let bob_rel = plane.call(
+            "bob",
+            "lease.release",
+            vec![("path", JsonValue::str_val("a"))],
+        );
+        assert_eq!(code(&bob_rel), "LEASE_HOLDER_MISMATCH", "{bob_rel:?}");
+        assert_eq!(plane.state.witness.head_seq(), head_stranger);
+
+        // Holder releases with explicit `idempotency_key` (`rel-k1`).
+        let rel1 = plane.call_op(
+            "ann",
+            "op-rel-k1",
+            "lease.release",
+            vec![
+                ("path", JsonValue::str_val("a")),
+                ("idempotency_key", JsonValue::str_val("rel-k1")),
+            ],
+        );
+        assert_eq!(code(&rel1), "ok", "{rel1:?}");
+        let rel1_data = rel1.get("data").unwrap().clone();
+        assert_eq!(rel1_data.get("released"), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            rel1_data.get("lease_id").and_then(JsonValue::as_str),
+            Some(id1.as_str())
+        );
+        assert_eq!(
+            rel1_data.get("fence_token").and_then(JsonValue::as_u64),
+            Some(tok1)
+        );
+
+        // Releasing a second time without reusing the key returns LEASE_NOT_HELD (zero writes).
+        let head_after_rel = plane.state.witness.head_seq();
+        let rel_again = plane.call(
+            "ann",
+            "lease.release",
+            vec![("path", JsonValue::str_val("a"))],
+        );
+        assert_eq!(code(&rel_again), "LEASE_NOT_HELD", "{rel_again:?}");
+        assert_eq!(plane.state.witness.head_seq(), head_after_rel);
+
+        // Re-acquire `a` as a brand-new lease (`id2`, `tok2 > tok1`), then restart!
+        let acq2 = plane.call(
+            "ann",
+            "lease.acquire",
+            vec![
+                ("path", JsonValue::str_val("a")),
+                ("ttl_ms", JsonValue::from(5_000_u64)),
+            ],
+        );
+        assert_eq!(code(&acq2), "ok", "{acq2:?}");
+        let id2 = acq2
+            .get("data")
+            .and_then(|d| d.get("lease_id"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+        let tok2 = acq2
+            .get("data")
+            .and_then(|d| d.get("fence_token"))
+            .and_then(JsonValue::as_u64)
+            .unwrap();
+        assert_ne!(id2, id1);
+        assert!(tok2 > tok1);
+
+        plane.restart();
+        plane.state.faults.lease_clock_ms = Some(102_000);
+        let head_before_retries = plane.state.witness.head_seq();
+
+        // Exact retry of `lease.release` with `rel-k1` (both same `op_id` AND fresh `op_id`)
+        // returns the FIRST release receipt (`id1`/`tok1`), writes nothing, and leaves `id2` live!
+        for retry_op in ["op-rel-k1", "op-rel-k1-fresh"] {
+            let retry = plane.call_op(
+                "ann",
+                retry_op,
+                "lease.release",
+                vec![
+                    ("path", JsonValue::str_val("a")),
+                    ("idempotency_key", JsonValue::str_val("rel-k1")),
+                ],
+            );
+            assert_eq!(code(&retry), "ok", "{retry_op}: {retry:?}");
+            let rdata = retry.get("data").unwrap();
+            assert_eq!(rdata.get("replayed"), Some(&JsonValue::Bool(true)));
+            assert_eq!(rdata.get("effect_repeated"), Some(&JsonValue::Bool(false)));
+            assert_eq!(
+                rdata.get("lease_id").and_then(JsonValue::as_str),
+                Some(id1.as_str()),
+                "{retry_op} must return first release's lease_id"
+            );
+            assert_eq!(
+                rdata.get("fence_token").and_then(JsonValue::as_u64),
+                Some(tok1)
+            );
+            assert_eq!(rdata.get("receipt"), Some(&rel1_data));
+        }
+
+        // Exact retry of `lease.renew` with `ren-k1` (both same `op_id` AND fresh `op_id`)
+        // after release + restart also returns the first renew receipt with zero writes.
+        for retry_op in ["op-ren-k1", "op-ren-k1-fresh"] {
+            let retry = plane.call_op(
+                "ann",
+                retry_op,
+                "lease.renew",
+                vec![
+                    ("path", JsonValue::str_val("a")),
+                    ("ttl_ms", JsonValue::from(120_000_u64)),
+                    ("idempotency_key", JsonValue::str_val("ren-k1")),
+                ],
+            );
+            assert_eq!(code(&retry), "ok", "{retry_op}: {retry:?}");
+            let rdata = retry.get("data").unwrap();
+            assert_eq!(rdata.get("replayed"), Some(&JsonValue::Bool(true)));
+            assert_eq!(rdata.get("effect_repeated"), Some(&JsonValue::Bool(false)));
+            assert_eq!(
+                rdata.get("lease_id").and_then(JsonValue::as_str),
+                Some(id1.as_str())
+            );
+            assert_eq!(
+                rdata.get("expires_at_ms").and_then(JsonValue::as_u64),
+                Some(221_000)
+            );
+            assert_eq!(
+                rdata.get("still_live"),
+                Some(&JsonValue::Bool(false)),
+                "{retry_op} must report still_live=false after release and replacement"
+            );
+        }
+
+        // Reusing `rel-k1` or `ren-k1` with different arguments returns `IDEMPOTENCY_CONFLICT`.
+        let conflict_rel = plane.call_op(
+            "ann",
+            "op-rel-k1-bad",
+            "lease.release",
+            vec![
+                ("path", JsonValue::str_val("other")),
+                ("idempotency_key", JsonValue::str_val("rel-k1")),
+            ],
+        );
+        assert_eq!(
+            code(&conflict_rel),
+            "IDEMPOTENCY_CONFLICT",
+            "{conflict_rel:?}"
+        );
+        let conflict_ren = plane.call_op(
+            "ann",
+            "op-ren-k1-bad",
+            "lease.renew",
+            vec![
+                ("path", JsonValue::str_val("a")),
+                ("ttl_ms", JsonValue::from(90_000_u64)),
+                ("idempotency_key", JsonValue::str_val("ren-k1")),
+            ],
+        );
+        assert_eq!(
+            code(&conflict_ren),
+            "IDEMPOTENCY_CONFLICT",
+            "{conflict_ren:?}"
+        );
+        assert_eq!(plane.state.witness.head_seq(), head_before_retries);
+
+        // `id2` survived the stale `rel-k1` retries intact, then expires at `101_000 + 5_000 = 106_000`.
+        let still_live = plane.call(
+            "ann",
+            "lease.check",
+            vec![("paths", JsonValue::Array(vec![JsonValue::str_val("a")]))],
+        );
+        assert_eq!(
+            still_live
+                .get("data")
+                .and_then(|d| d.get("entries"))
+                .and_then(JsonValue::as_array)
+                .unwrap()[0]
+                .get("lease_id")
+                .and_then(JsonValue::as_str),
+            Some(id2.as_str())
+        );
+
+        // At exact expiry (`now == expires_at_ms == 106_000`) and past it (`106_001`),
+        // `lease.renew` refuses with `LEASE_NOT_HELD` and zero Witness writes.
+        for t in [106_000_u64, 106_001_u64] {
+            plane.state.faults.lease_clock_ms = Some(t);
+            let late = plane.call(
+                "ann",
+                "lease.renew",
+                vec![("path", JsonValue::str_val("a"))],
+            );
+            assert_eq!(code(&late), "LEASE_NOT_HELD", "t={t}: {late:?}");
+        }
+        assert_eq!(plane.state.witness.head_seq(), head_before_retries);
+
+        plane.remove();
+    }
+
+    /// `fos-lvb12`: catches a `lease.check` that fails to normalize `a`, `./a`, `a/`,
+    /// misses parent or child overlap, mutates Witness, accepts empty / >200 / invalid
+    /// path lists, or reads a different lease table than `workspace.lease.*`.
+    #[test]
+    fn fos_lvb12_lease_check_normalization_hierarchy_bounds_and_shared_table() {
+        let mut plane = Plane::new("lease-check-norm");
+        plane.state.faults.lease_clock_ms = Some(200_000);
+
+        // `bob` acquires `src/a` via `workspace.lease.acquire`; `ann` acquires `own/x` via `lease.acquire`.
+        let bob_acq = plane.call(
+            "bob",
+            "workspace.lease.acquire",
+            vec![
+                ("path", JsonValue::str_val("src/a")),
+                ("ttl_ms", JsonValue::from(30_000_u64)),
+            ],
+        );
+        assert_eq!(code(&bob_acq), "ok", "{bob_acq:?}");
+        let bob_id = bob_acq
+            .get("data")
+            .and_then(|d| d.get("lease_id"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+
+        let ann_acq = plane.call(
+            "ann",
+            "lease.acquire",
+            vec![
+                ("path", JsonValue::str_val("own/x")),
+                ("ttl_ms", JsonValue::from(20_000_u64)),
+            ],
+        );
+        assert_eq!(code(&ann_acq), "ok", "{ann_acq:?}");
+        let ann_id = ann_acq
+            .get("data")
+            .and_then(|d| d.get("lease_id"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+
+        let head_before = plane.state.witness.head_seq();
+        let chk = plane.call(
+            "ann",
+            "lease.check",
+            vec![(
+                "paths",
+                JsonValue::Array(vec![
+                    JsonValue::str_val("src/a"),
+                    JsonValue::str_val("./src/a"),
+                    JsonValue::str_val("src/a/"),
+                    JsonValue::str_val("src"),
+                    JsonValue::str_val("src/a/child.rs"),
+                    JsonValue::str_val("own"),
+                    JsonValue::str_val("own/x"),
+                    JsonValue::str_val("own/x/sub.rs"),
+                    JsonValue::str_val("free/z"),
+                ]),
+            )],
+        );
+        assert_eq!(code(&chk), "ok", "{chk:?}");
+        assert_eq!(
+            plane.state.witness.head_seq(),
+            head_before,
+            "lease.check must write zero records"
+        );
+        let cdata = chk.get("data").unwrap();
+        assert_eq!(cdata.get("count").and_then(JsonValue::as_u64), Some(9));
+        let entries = cdata.get("entries").and_then(JsonValue::as_array).unwrap();
+        let expected: [(&str, &str, Option<&str>, Option<&str>); 9] = [
+            ("src/a", "held", Some("src/a"), Some(bob_id.as_str())),
+            ("src/a", "held", Some("src/a"), Some(bob_id.as_str())),
+            ("src/a", "held", Some("src/a"), Some(bob_id.as_str())),
+            ("src", "held", Some("src/a"), Some(bob_id.as_str())),
+            (
+                "src/a/child.rs",
+                "held",
+                Some("src/a"),
+                Some(bob_id.as_str()),
+            ),
+            ("own", "free", None, None),
+            ("own/x", "own", Some("own/x"), Some(ann_id.as_str())),
+            ("own/x/sub.rs", "own", Some("own/x"), Some(ann_id.as_str())),
+            ("free/z", "free", None, None),
+        ];
+        for (idx, (exp_path, exp_status, exp_leased, exp_id)) in expected.into_iter().enumerate() {
+            let e = &entries[idx];
+            assert_eq!(
+                e.get("path").and_then(JsonValue::as_str),
+                Some(exp_path),
+                "entry {idx}: {e:?}"
+            );
+            assert_eq!(
+                e.get("status").and_then(JsonValue::as_str),
+                Some(exp_status),
+                "entry {idx}: {e:?}"
+            );
+            assert_eq!(
+                e.get("lease_id").and_then(JsonValue::as_str),
+                exp_id,
+                "entry {idx}: {e:?}"
+            );
+            let got_leased = e
+                .get("leased_path")
+                .and_then(|v| v.get("value"))
+                .and_then(|v| v.get("untrusted"))
+                .and_then(JsonValue::as_str);
+            assert_eq!(got_leased, exp_leased, "entry {idx}: {e:?}");
+        }
+
+        // Cross-surface shared table: `bob` renews via `lease.renew` -> visible in
+        // `workspace.lease.list`; `ann` renews via `workspace.lease.renew` -> visible in `lease.check`.
+        let bob_ren = plane.call(
+            "bob",
+            "lease.renew",
+            vec![
+                ("path", JsonValue::str_val("./src/a/")),
+                ("ttl_ms", JsonValue::from(90_000_u64)),
+            ],
+        );
+        assert_eq!(code(&bob_ren), "ok", "{bob_ren:?}");
+        assert_eq!(
+            bob_ren
+                .get("data")
+                .and_then(|d| d.get("expires_at_ms"))
+                .and_then(JsonValue::as_u64),
+            Some(290_000)
+        );
+        let ws_list = plane.call("ann", "workspace.lease.list", vec![]);
+        assert_eq!(code(&ws_list), "ok", "{ws_list:?}");
+        let bob_listed = ws_list
+            .get("data")
+            .and_then(|d| d.get("leases"))
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .find(|l| l.get("lease_id").and_then(JsonValue::as_str) == Some(bob_id.as_str()))
+            .unwrap();
+        assert_eq!(
+            bob_listed.get("expires_at_ms").and_then(JsonValue::as_u64),
+            Some(290_000)
+        );
+
+        let ann_ws_ren = plane.call(
+            "ann",
+            "workspace.lease.renew",
+            vec![
+                ("path", JsonValue::str_val("own/x")),
+                ("ttl_ms", JsonValue::from(75_000_u64)),
+            ],
+        );
+        assert_eq!(code(&ann_ws_ren), "ok", "{ann_ws_ren:?}");
+        let chk_after_ws_ren = plane.call(
+            "ann",
+            "lease.check",
+            vec![("paths", JsonValue::Array(vec![JsonValue::str_val("own/x")]))],
+        );
+        assert_eq!(code(&chk_after_ws_ren), "ok", "{chk_after_ws_ren:?}");
+        assert_eq!(
+            chk_after_ws_ren
+                .get("data")
+                .and_then(|d| d.get("entries"))
+                .and_then(JsonValue::as_array)
+                .unwrap()[0]
+                .get("expires_at_ms")
+                .and_then(JsonValue::as_u64),
+            Some(275_000)
+        );
+        assert_eq!(
+            code(&plane.call(
+                "bob",
+                "lease.release",
+                vec![("path", JsonValue::str_val("src/a"))],
+            )),
+            "ok"
+        );
+        assert_eq!(
+            code(&plane.call(
+                "ann",
+                "workspace.lease.release",
+                vec![("path", JsonValue::str_val("own/x"))],
+            )),
+            "ok"
+        );
+        let after_both = plane.call(
+            "ann",
+            "lease.check",
+            vec![(
+                "paths",
+                JsonValue::Array(vec![
+                    JsonValue::str_val("src/a"),
+                    JsonValue::str_val("own/x"),
+                ]),
+            )],
+        );
+        assert_eq!(code(&after_both), "ok", "{after_both:?}");
+        for entry in after_both
+            .get("data")
+            .and_then(|d| d.get("entries"))
+            .and_then(JsonValue::as_array)
+            .unwrap()
+        {
+            assert_eq!(
+                entry.get("status").and_then(JsonValue::as_str),
+                Some("free")
+            );
+        }
+
+        // Empty list, over-bound list (> MAX_PAGE_LIMIT), and invalid paths fail closed with zero writes.
+        let head_bounds = plane.state.witness.head_seq();
+        let too_many: Vec<JsonValue> = (0..=(crate::mail::MAX_PAGE_LIMIT as usize))
+            .map(|i| JsonValue::str_val(format!("p/{i}")))
+            .collect();
+        for (tag, paths) in [
+            ("empty", Vec::new()),
+            ("over-bound", too_many),
+            (
+                "escape",
+                vec![JsonValue::str_val("a"), JsonValue::str_val("../escape")],
+            ),
+            ("abs", vec![JsonValue::str_val("/etc/passwd")]),
+            ("dot", vec![JsonValue::str_val(".")]),
+        ] {
+            let refused = plane.call(
+                "ann",
+                "lease.check",
+                vec![("paths", JsonValue::Array(paths))],
+            );
+            assert_eq!(code(&refused), "INVALID_ARGUMENT", "{tag}: {refused:?}");
+        }
+        assert_eq!(plane.state.witness.head_seq(), head_bounds);
+
+        plane.remove();
+    }
+
+    /// `#59960` Point 2 (old-red): catches recording `idempotency_key` only on `OpCommit`
+    /// instead of `OpIntent`. Sequence: `lease.release` with key `k` crashes after its
+    /// `lease.release` event and before `OpCommit`; after restart the same agent acquires
+    /// the path again; repeating the release with key `k` and a fresh `op_id` MUST return
+    /// `UNRESOLVED_OP_REQUIRES_RECONCILE` naming the first `op_id`, write nothing, and
+    /// leave the newer lease alive. Also covers the same crash window for `lease.renew`,
+    /// `lease.acquire`, and real `interrupt_after_intent_op` emission.
+    #[test]
+    fn fos_lvb12_keyed_lease_crash_before_commit_never_acts_on_newer_lease() {
+        let mut plane = Plane::new("keyed-lease-crash-intent");
+        plane.state.faults.lease_clock_ms = Some(100_000);
+
+        // 1. `lease.release` crash after `SessionEvent(lease.release)` and before `OpCommit`.
+        let acq1 = plane.call(
+            "ann",
+            "lease.acquire",
+            vec![
+                ("path", JsonValue::str_val("a")),
+                ("ttl_ms", JsonValue::from(30_000_u64)),
+            ],
+        );
+        assert_eq!(code(&acq1), "ok", "{acq1:?}");
+        let lease1 = plane.state.atlas.leases.on("a").unwrap().clone();
+
+        let rel_args = JsonValue::obj(vec![
+            ("path", JsonValue::str_val("a")),
+            ("idempotency_key", JsonValue::str_val("k-rel-crash")),
+        ]);
+        let fitted_rel = Method::LeaseRelease
+            .contract()
+            .arguments(&as_sent("lease.release", rel_args.clone()))
+            .unwrap();
+        let rel_digest = request_digest(Method::LeaseRelease.contract(), &fitted_rel);
+        plane
+            .state
+            .witness
+            .append(
+                "op-rel-crash-1",
+                "ann",
+                WitnessKind::OpIntent,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("lease.release")),
+                    ("path", JsonValue::str_val("a")),
+                    ("lease_id", JsonValue::str_val(&lease1.lease_id)),
+                    ("idempotency_key", JsonValue::str_val("k-rel-crash")),
+                    ("request_digest", JsonValue::str_val(&rel_digest)),
+                ]),
+            )
+            .unwrap();
+        plane
+            .state
+            .witness
+            .append(
+                "op-rel-crash-1",
+                "ann",
+                WitnessKind::SessionEvent,
+                lease1.release_event(),
+            )
+            .unwrap();
+
+        // Crash & restart without `OpCommit` (remove `atlas.view` so rebuild is strictly from Witness).
+        drop(fs::remove_file(plane.root.join("atlas.view")));
+        plane.restart();
+        plane.state.faults.lease_clock_ms = Some(105_000);
+
+        // Same agent acquires `a` again -> gets brand-new `lease-2` (higher fence token).
+        let acq2 = plane.call(
+            "ann",
+            "lease.acquire",
+            vec![
+                ("path", JsonValue::str_val("a")),
+                ("ttl_ms", JsonValue::from(20_000_u64)),
+            ],
+        );
+        assert_eq!(code(&acq2), "ok", "{acq2:?}");
+        let id2 = acq2
+            .get("data")
+            .and_then(|d| d.get("lease_id"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+        let tok2 = acq2
+            .get("data")
+            .and_then(|d| d.get("fence_token"))
+            .and_then(JsonValue::as_u64)
+            .unwrap();
+        assert_ne!(id2, lease1.lease_id);
+        assert!(tok2 > lease1.fence_token);
+
+        let head_before = plane.state.witness.head_seq();
+        // Repeat the crashed release with key `k-rel-crash` and a FRESH `op_id`:
+        // MUST refuse as unresolved naming `op-rel-crash-1`, write nothing, and NOT release `lease-2`!
+        let retry_rel = plane.call_op(
+            "ann",
+            "op-rel-crash-retry",
+            "lease.release",
+            vec![
+                ("path", JsonValue::str_val("a")),
+                ("idempotency_key", JsonValue::str_val("k-rel-crash")),
+            ],
+        );
+        assert_eq!(
+            code(&retry_rel),
+            "UNRESOLVED_OP_REQUIRES_RECONCILE",
+            "{retry_rel:?}"
+        );
+        let ev = retry_rel
+            .get("error")
+            .and_then(|e| e.get("evidence"))
+            .unwrap();
+        assert_eq!(
+            ev.get("op_id").and_then(JsonValue::as_str),
+            Some("op-rel-crash-1")
+        );
+        assert_eq!(ev.get("effect_repeated"), Some(&JsonValue::Bool(false)));
+        assert_eq!(plane.state.witness.head_seq(), head_before);
+
+        // Reusing `k-rel-crash` with different arguments returns `IDEMPOTENCY_CONFLICT`.
+        let bad_rel = plane.call_op(
+            "ann",
+            "op-rel-crash-conflict",
+            "lease.release",
+            vec![
+                ("path", JsonValue::str_val("other")),
+                ("idempotency_key", JsonValue::str_val("k-rel-crash")),
+            ],
+        );
+        assert_eq!(code(&bad_rel), "IDEMPOTENCY_CONFLICT", "{bad_rel:?}");
+        assert_eq!(plane.state.witness.head_seq(), head_before);
+
+        // Verify `lease-2` is STILL held and untouched!
+        let chk2 = plane.call(
+            "ann",
+            "lease.check",
+            vec![("paths", JsonValue::Array(vec![JsonValue::str_val("a")]))],
+        );
+        let entry2 = &chk2
+            .get("data")
+            .and_then(|d| d.get("entries"))
+            .and_then(JsonValue::as_array)
+            .unwrap()[0];
+        assert_eq!(
+            entry2.get("status").and_then(JsonValue::as_str),
+            Some("own")
+        );
+        assert_eq!(
+            entry2.get("lease_id").and_then(JsonValue::as_str),
+            Some(id2.as_str())
+        );
+        assert_eq!(
+            entry2.get("fence_token").and_then(JsonValue::as_u64),
+            Some(tok2)
+        );
+
+        // 2. `lease.renew` crash after `SessionEvent(lease.renew)` and before `OpCommit`.
+        let lease2 = plane.state.atlas.leases.on("a").unwrap().clone();
+        let ren_args = JsonValue::obj(vec![
+            ("path", JsonValue::str_val("a")),
+            ("ttl_ms", JsonValue::from(40_000_u64)),
+            ("idempotency_key", JsonValue::str_val("k-ren-crash")),
+        ]);
+        let fitted_ren = Method::LeaseRenew
+            .contract()
+            .arguments(&as_sent("lease.renew", ren_args))
+            .unwrap();
+        let ren_digest = request_digest(Method::LeaseRenew.contract(), &fitted_ren);
+        plane
+            .state
+            .witness
+            .append(
+                "op-ren-crash-1",
+                "ann",
+                WitnessKind::OpIntent,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("lease.renew")),
+                    ("path", JsonValue::str_val("a")),
+                    ("lease_id", JsonValue::str_val(&lease2.lease_id)),
+                    ("idempotency_key", JsonValue::str_val("k-ren-crash")),
+                    ("request_digest", JsonValue::str_val(&ren_digest)),
+                ]),
+            )
+            .unwrap();
+        plane
+            .state
+            .witness
+            .append(
+                "op-ren-crash-1",
+                "ann",
+                WitnessKind::SessionEvent,
+                lease2.renewal(145_000),
+            )
+            .unwrap();
+
+        drop(fs::remove_file(plane.root.join("atlas.view")));
+        plane.restart();
+        plane.state.faults.lease_clock_ms = Some(130_000);
+        let head_ren = plane.state.witness.head_seq();
+        let retry_ren = plane.call_op(
+            "ann",
+            "op-ren-crash-retry",
+            "lease.renew",
+            vec![
+                ("path", JsonValue::str_val("a")),
+                ("ttl_ms", JsonValue::from(40_000_u64)),
+                ("idempotency_key", JsonValue::str_val("k-ren-crash")),
+            ],
+        );
+        assert_eq!(
+            code(&retry_ren),
+            "UNRESOLVED_OP_REQUIRES_RECONCILE",
+            "{retry_ren:?}"
+        );
+        assert_eq!(
+            retry_ren
+                .get("error")
+                .and_then(|e| e.get("evidence"))
+                .and_then(|e| e.get("op_id"))
+                .and_then(JsonValue::as_str),
+            Some("op-ren-crash-1")
+        );
+        assert_eq!(plane.state.witness.head_seq(), head_ren);
+        // `expires_at_ms` stays at 145_000 (was NOT extended to 130_000 + 40_000 = 170_000).
+        assert_eq!(
+            plane.state.atlas.leases.on("a").unwrap().expires_at_ms,
+            Some(145_000)
+        );
+
+        // 3. End-to-end check that the production handler writes `idempotency_key` +
+        // `request_digest` into `OpIntent` via `interrupt_after_intent_op`.
+        let acq_z = plane.call(
+            "ann",
+            "lease.acquire",
+            vec![
+                ("path", JsonValue::str_val("z")),
+                ("ttl_ms", JsonValue::from(30_000_u64)),
+            ],
+        );
+        assert_eq!(code(&acq_z), "ok", "{acq_z:?}");
+        plane.state.faults.interrupt_after_intent_op = Some("op-real-int-rel".into());
+        let dropped = plane.state.dispatch_method(
+            "fos",
+            "r-drop",
+            &Caller::local("ann"),
+            true,
+            "op-real-int-rel",
+            "lease.release",
+            &as_sent(
+                "lease.release",
+                JsonValue::obj(vec![
+                    ("path", JsonValue::str_val("z")),
+                    ("idempotency_key", JsonValue::str_val("k-real-int")),
+                ]),
+            ),
+        );
+        assert!(matches!(dropped, DispatchOutcome::DropConnection));
+        plane.restart();
+        plane.state.faults.lease_clock_ms = Some(131_000);
+        let head_z = plane.state.witness.head_seq();
+        let retry_z = plane.call_op(
+            "ann",
+            "op-real-int-rel-fresh",
+            "lease.release",
+            vec![
+                ("path", JsonValue::str_val("z")),
+                ("idempotency_key", JsonValue::str_val("k-real-int")),
+            ],
+        );
+        assert_eq!(
+            code(&retry_z),
+            "UNRESOLVED_OP_REQUIRES_RECONCILE",
+            "{retry_z:?}"
+        );
+        assert_eq!(
+            retry_z
+                .get("error")
+                .and_then(|e| e.get("evidence"))
+                .and_then(|e| e.get("op_id"))
+                .and_then(JsonValue::as_str),
+            Some("op-real-int-rel")
+        );
+        assert_eq!(plane.state.witness.head_seq(), head_z);
+        assert!(plane.state.atlas.leases.on("z").is_some());
+
+        plane.remove();
+    }
+
+    /// `#59960` Point 5 (plan §23.7): catches a repeated `lease.acquire` or `lease.renew`
+    /// that omits `still_live`, falsely reports `still_live: true` after release, expiry,
+    /// or replacement by a newer lease on the same path, diverges between the `op_id` path
+    /// and the `idempotency_key` path, or reacquires on repeat.
+    #[test]
+    fn fos_lvb12_replayed_lease_acquire_and_renew_report_still_live() {
+        let mut plane = Plane::new("lease-replay-still-live");
+        plane.state.faults.lease_clock_ms = Some(100_000);
+
+        let acq1 = plane.call_op(
+            "ann",
+            "op-acq-live-1",
+            "lease.acquire",
+            vec![
+                ("path", JsonValue::str_val("a")),
+                ("ttl_ms", JsonValue::from(10_000_u64)),
+                ("idempotency_key", JsonValue::str_val("k-acq-1")),
+            ],
+        );
+        assert_eq!(code(&acq1), "ok", "{acq1:?}");
+        let id1 = acq1
+            .get("data")
+            .and_then(|d| d.get("lease_id"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+        let tok1 = acq1
+            .get("data")
+            .and_then(|d| d.get("fence_token"))
+            .and_then(JsonValue::as_u64)
+            .unwrap();
+
+        // While `lease-1` is live, repeating `lease.acquire` via BOTH `op_id` and `idempotency_key`
+        // reports `replayed: true, still_live: true` with zero writes.
+        let head_live = plane.state.witness.head_seq();
+        for retry_op in ["op-acq-live-1", "op-acq-live-1-by-key"] {
+            let rep = plane.call_op(
+                "ann",
+                retry_op,
+                "lease.acquire",
+                vec![
+                    ("path", JsonValue::str_val("a")),
+                    ("ttl_ms", JsonValue::from(10_000_u64)),
+                    ("idempotency_key", JsonValue::str_val("k-acq-1")),
+                ],
+            );
+            assert_eq!(code(&rep), "ok", "{retry_op}: {rep:?}");
+            let rdata = rep.get("data").unwrap();
+            assert_eq!(rdata.get("replayed"), Some(&JsonValue::Bool(true)));
+            assert_eq!(rdata.get("effect_repeated"), Some(&JsonValue::Bool(false)));
+            assert_eq!(
+                rdata.get("still_live"),
+                Some(&JsonValue::Bool(true)),
+                "{retry_op} must report still_live=true while lease-1 is live"
+            );
+            assert_eq!(
+                rdata.get("lease_id").and_then(JsonValue::as_str),
+                Some(id1.as_str())
+            );
+            assert_eq!(
+                rdata.get("fence_token").and_then(JsonValue::as_u64),
+                Some(tok1)
+            );
+        }
+        assert_eq!(plane.state.witness.head_seq(), head_live);
+
+        // Renew `lease-1` and verify live replay reports `still_live: true` on both paths.
+        let ren1 = plane.call_op(
+            "ann",
+            "op-ren-live-1",
+            "lease.renew",
+            vec![
+                ("path", JsonValue::str_val("a")),
+                ("ttl_ms", JsonValue::from(20_000_u64)),
+                ("idempotency_key", JsonValue::str_val("k-ren-1")),
+            ],
+        );
+        assert_eq!(code(&ren1), "ok", "{ren1:?}");
+        let head_ren = plane.state.witness.head_seq();
+        for retry_op in ["op-ren-live-1", "op-ren-live-1-by-key"] {
+            let rep = plane.call_op(
+                "ann",
+                retry_op,
+                "lease.renew",
+                vec![
+                    ("path", JsonValue::str_val("a")),
+                    ("ttl_ms", JsonValue::from(20_000_u64)),
+                    ("idempotency_key", JsonValue::str_val("k-ren-1")),
+                ],
+            );
+            assert_eq!(code(&rep), "ok", "{retry_op}: {rep:?}");
+            let rdata = rep.get("data").unwrap();
+            assert_eq!(rdata.get("replayed"), Some(&JsonValue::Bool(true)));
+            assert_eq!(rdata.get("still_live"), Some(&JsonValue::Bool(true)));
+        }
+        assert_eq!(plane.state.witness.head_seq(), head_ren);
+
+        // Release `lease-1`, then repeat BOTH `lease.acquire` and `lease.renew` on BOTH paths:
+        // both must report `still_live: false`, write nothing, and NEVER reacquire `a`.
+        assert_eq!(
+            code(&plane.call(
+                "ann",
+                "lease.release",
+                vec![("path", JsonValue::str_val("a"))],
+            )),
+            "ok"
+        );
+        let head_after_rel = plane.state.witness.head_seq();
+        for retry_op in ["op-acq-live-1", "op-acq-after-rel-key"] {
+            let rep = plane.call_op(
+                "ann",
+                retry_op,
+                "lease.acquire",
+                vec![
+                    ("path", JsonValue::str_val("a")),
+                    ("ttl_ms", JsonValue::from(10_000_u64)),
+                    ("idempotency_key", JsonValue::str_val("k-acq-1")),
+                ],
+            );
+            assert_eq!(code(&rep), "ok", "{retry_op}: {rep:?}");
+            let rdata = rep.get("data").unwrap();
+            assert_eq!(rdata.get("replayed"), Some(&JsonValue::Bool(true)));
+            assert_eq!(rdata.get("effect_repeated"), Some(&JsonValue::Bool(false)));
+            assert_eq!(
+                rdata.get("still_live"),
+                Some(&JsonValue::Bool(false)),
+                "{retry_op} must report still_live=false after release"
+            );
+        }
+        for retry_op in ["op-ren-live-1", "op-ren-after-rel-key"] {
+            let rep = plane.call_op(
+                "ann",
+                retry_op,
+                "lease.renew",
+                vec![
+                    ("path", JsonValue::str_val("a")),
+                    ("ttl_ms", JsonValue::from(20_000_u64)),
+                    ("idempotency_key", JsonValue::str_val("k-ren-1")),
+                ],
+            );
+            assert_eq!(code(&rep), "ok", "{retry_op}: {rep:?}");
+            let rdata = rep.get("data").unwrap();
+            assert_eq!(rdata.get("replayed"), Some(&JsonValue::Bool(true)));
+            assert_eq!(rdata.get("still_live"), Some(&JsonValue::Bool(false)));
+        }
+        assert_eq!(plane.state.witness.head_seq(), head_after_rel);
+        let chk_free = plane.call(
+            "ann",
+            "lease.check",
+            vec![("paths", JsonValue::Array(vec![JsonValue::str_val("a")]))],
+        );
+        assert_eq!(
+            chk_free
+                .get("data")
+                .and_then(|d| d.get("entries"))
+                .and_then(JsonValue::as_array)
+                .unwrap()[0]
+                .get("status")
+                .and_then(JsonValue::as_str),
+            Some("free"),
+            "repeating lease.acquire after release must never reacquire"
+        );
+
+        // Acquire a brand-new `lease-2` on the SAME path `a` (`tok2 > tok1`):
+        // repeating `lease-1` MUST STILL report `still_live: false` because number & token differ!
+        let acq2 = plane.call_op(
+            "ann",
+            "op-acq-live-2",
+            "lease.acquire",
+            vec![
+                ("path", JsonValue::str_val("a")),
+                ("ttl_ms", JsonValue::from(5_000_u64)),
+                ("idempotency_key", JsonValue::str_val("k-acq-2")),
+            ],
+        );
+        assert_eq!(code(&acq2), "ok", "{acq2:?}");
+        for retry_op in ["op-acq-live-1", "op-acq-replaced-key"] {
+            let rep = plane.call_op(
+                "ann",
+                retry_op,
+                "lease.acquire",
+                vec![
+                    ("path", JsonValue::str_val("a")),
+                    ("ttl_ms", JsonValue::from(10_000_u64)),
+                    ("idempotency_key", JsonValue::str_val("k-acq-1")),
+                ],
+            );
+            assert_eq!(code(&rep), "ok", "{retry_op}: {rep:?}");
+            assert_eq!(
+                rep.get("data").and_then(|d| d.get("still_live")),
+                Some(&JsonValue::Bool(false)),
+                "{retry_op} must report still_live=false when path is held by a newer lease"
+            );
+        }
+
+        // Advance clock past `lease-2`'s expiry (`100_000 + 5_000 = 105_000`):
+        // repeating `lease-2` on both paths reports `still_live: false` and writes nothing.
+        plane.state.faults.lease_clock_ms = Some(105_000);
+        let head_exp = plane.state.witness.head_seq();
+        for retry_op in ["op-acq-live-2", "op-acq-expired-key"] {
+            let rep = plane.call_op(
+                "ann",
+                retry_op,
+                "lease.acquire",
+                vec![
+                    ("path", JsonValue::str_val("a")),
+                    ("ttl_ms", JsonValue::from(5_000_u64)),
+                    ("idempotency_key", JsonValue::str_val("k-acq-2")),
+                ],
+            );
+            assert_eq!(code(&rep), "ok", "{retry_op}: {rep:?}");
+            let rdata = rep.get("data").unwrap();
+            assert_eq!(rdata.get("replayed"), Some(&JsonValue::Bool(true)));
+            assert_eq!(
+                rdata.get("still_live"),
+                Some(&JsonValue::Bool(false)),
+                "{retry_op} must report still_live=false after expiry"
+            );
+        }
+        assert_eq!(plane.state.witness.head_seq(), head_exp);
+
+        plane.remove();
     }
 }

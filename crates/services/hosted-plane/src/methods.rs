@@ -650,13 +650,15 @@ mod tests {
 
     /// Arguments with contents, credentials or values that have a check of their own.
     /// No other agent gets them as they were sent.
-    const CONTENTS: [&str; 6] = [
+    const CONTENTS: [&str; 8] = [
         "body",
         "changes",
         "content",
         "contents",
         "effect_args",
+        "paths",
         "payload",
+        "query",
     ];
 
     /// A reader gets a mark on these texts and none on a name. An argument that

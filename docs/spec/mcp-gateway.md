@@ -160,8 +160,11 @@ arguments, effect class, approvals, operation log and envelope.
   * Aliases whose target Nerve method is live (`send_message` -> `mail.send`,
     `reply_message` -> `mail.reply`, `fetch_inbox` -> `mail.inbox`,
     `fetch_inbox_events` -> `mail.events`, `acknowledge_message` -> `mail.ack`,
-    `mark_message_read` -> `mail.mark_read`, `file_reservation_paths` ->
-    `lease.acquire`) translate arguments with identical meaning (`to`
+    `mark_message_read` -> `mail.mark_read`, `search_messages` -> `mail.search`,
+    `file_reservation_paths` -> `lease.acquire`, `renew_file_reservations` ->
+    `lease.renew`, `release_file_reservations` -> `lease.release`,
+    `check_file_reservation_conflicts` -> `lease.check`) translate arguments
+    with identical meaning (`to`
     single-recipient valid principal list -> `recipient`, `body_md` -> `body`,
     `paths` single relative path or subtree `dir` / `dir/**` / `dir/**/*` ->
     `path`, `ttl_seconds` defaulting to `3600` s -> explicit `ttl_ms` with no
@@ -192,14 +195,33 @@ arguments, effect class, approvals, operation log and envelope.
     identity comes from the channel session without disclosing whether the named
     principal exists, and `project_key` refusals disclose neither the served
     workspace path nor whether the supplied path exists (plan §23.7).
+  * Three old names could change their meaning unseen, so they have rules of
+    their own:
+    * `renew_file_reservations` and `release_file_reservations` take exactly one
+      path in `paths`. Without `paths` the old tools mean every reservation of
+      the agent; here that is refused, and so are several paths and
+      `file_reservation_ids`. `extend_seconds` (default `1800`) becomes `ttl_ms`.
+      The old tool adds it to the end that the reservation has; `lease.renew`
+      counts from now and never shortens, so the new end can be earlier than the
+      old tool's. `expires_at_ms` in the reply is the end that holds.
+    * `search_messages` takes one word, or one phrase in double quotes, and looks
+      for exactly that text without regard to case, also inside longer words.
+      Several words, operators (`AND`, `OR`, `NOT`), `*` and `field:` are refused
+      under `query`: as plain text they would find nothing, and that would read
+      as "there is no such letter". Hits come newest first; `ranking` other than
+      `"recency"`, `offset` other than `0` and every filter (`sender`,
+      `importance`, `thread_id`, dates and the like) are refused by name.
+      `cursor` takes `next_cursor` of the last answer. Without
+      `include_body_md: true` the hits have no bodies.
+    * `check_file_reservation_conflicts` takes the `paths` of `lease.check`, each
+      read by the rule for `file_reservation_paths`.
   * `fos_catalogue_invoke` treats `arguments: null` as `{}` for both native
     methods and compatibility aliases, and returns `INVALID_ARGUMENT` for any
     other non-object `arguments` (including for non-live aliases). An invalid
     `op_id` (`""` or failing `reply::is_name`) returns `INVALID_ARGUMENT` and is
     never echoed in `_meta["fos/op_id"]`.
   * Aliases whose target Nerve method does not exist yet on the hosted plane
-    (`session.start`, `lease.renew`, `lease.release`, `lease.revoke`,
-    `lease.check`, `slot.*`, `mail.contact.*`, `mail.search`, `agent.show`)
+    (`session.start`, `lease.revoke`, `slot.*`, `mail.contact.*`, `agent.show`)
     judge invalid `op_id`, non-object `arguments`, and illegal `claim_posture`
     through the native checks first, and otherwise refuse with `isError: true`,
     `COMPAT_ALIAS_UNSUPPORTED` (`class: "unsupported"`, exit code `15`), naming

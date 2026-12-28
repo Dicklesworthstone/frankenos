@@ -8,7 +8,7 @@
 //! verified against `body_digest` on every read.
 
 use crate::agent_plane::EpistemicValue;
-use crate::atlas::MailProjection;
+use crate::atlas::{KeyedCheck, KeyedOps, MailProjection};
 use crate::bus::{HostedState, MAX_REPLY_FRAME_BYTES, MediationPosture};
 use crate::durable;
 use crate::json::JsonValue;
@@ -27,6 +27,17 @@ use std::path::{Path, PathBuf};
 pub(crate) const MAIL_DIR: &str = "mail";
 pub(crate) const DEFAULT_PAGE_LIMIT: u32 = 50;
 pub(crate) const MAX_PAGE_LIMIT: u32 = 200;
+/// Cap plain-text search queries in `mail.search` (`fos-lvb12`, matching `reply::is_name`).
+pub(crate) const MAX_SEARCH_QUERY_BYTES: usize = 256;
+/// Cap mailbox entries examined in one `mail.search` call under the plane lock
+/// (`fos-lvb12`): slightly above `MAX_PAGE_LIMIT` (200) so one full page can fill
+/// in a single call, while preventing a miss over a deep mailbox from stalling peers.
+pub(crate) const MAX_SEARCH_SCAN_MESSAGES: usize = 256;
+/// Cap cumulative raw body bytes read from disk in one `mail.search` call under
+/// the plane lock (`fos-lvb12`): at most 8 maximum-sized (`MAX_BODY_BYTES` = 512 KiB)
+/// body files per call, bounding synchronous disk I/O while guaranteeing forward
+/// progress of at least one message per call.
+pub(crate) const MAX_SEARCH_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Cap single-encoded reply payload size at one third of `MAX_REPLY_FRAME_BYTES`
 /// so MCP replies (which carry `structuredContent` plus a second JSON-escaped
 /// `content[0].text` copy) fit inside one frame (`#59622`, `#59659`).
@@ -39,13 +50,24 @@ const MAX_BODY_BYTES: usize = 512 * 1024;
 
 #[cfg(test)]
 thread_local! {
-    /// Deterministic count of mailbox entries inspected by `inbox` / `events` pagination.
+    /// Deterministic count of mailbox entries inspected by `inbox` / `events` / `search`.
     pub(crate) static MAIL_SCAN_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Deterministic count of raw body bytes read from disk by `mail.search`.
+    pub(crate) static MAIL_SEARCH_BODY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn take_scan_steps() -> u64 {
     MAIL_SCAN_STEPS.with(|n| {
+        let count = n.get();
+        n.set(0);
+        count
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn take_search_body_bytes() -> usize {
+    MAIL_SEARCH_BODY_BYTES.with(|n| {
         let count = n.get();
         n.set(0);
         count
@@ -59,6 +81,14 @@ fn bump_scan_steps() {
 
 #[cfg(not(test))]
 fn bump_scan_steps() {}
+
+#[cfg(test)]
+fn record_search_body_bytes(n: usize) {
+    MAIL_SEARCH_BODY_BYTES.with(|b| b.set(b.get().saturating_add(n)));
+}
+
+#[cfg(not(test))]
+fn record_search_body_bytes(_n: usize) {}
 
 /// A single delivered message projected into a recipient's private mailbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,22 +133,6 @@ impl Default for RecipientMailbox {
 
 fn empty_mailbox_hash() -> String {
     blake3_hex(b"fos-mailbox-empty-v1")
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct KeyedMailOp {
-    op_id: String,
-    request_digest: String,
-    receipt: JsonValue,
-}
-
-/// Outcome of checking an explicit `idempotency_key` on `mail.reply`, `mail.ack`,
-/// or `mail.mark_read`.
-#[derive(Debug)]
-pub(crate) enum KeyedCheck {
-    Unused,
-    Replay(JsonValue),
-    Conflict,
 }
 
 /// Result of preparing a `mail.reply` against the caller's mailbox.
@@ -167,7 +181,7 @@ pub(crate) struct MailStore {
     applied_seq: u64,
     mailboxes: BTreeMap<String, RecipientMailbox>,
     /// Keyed by `(principal, method, idempotency_key)` for cross-`op_id` retries.
-    keyed_ops: BTreeMap<(String, String, String), KeyedMailOp>,
+    keyed_ops: KeyedOps,
 }
 
 impl MailStore {
@@ -300,16 +314,12 @@ impl MailStore {
         else {
             return;
         };
-        let Some(receipt) = rec.payload.get("receipt").cloned() else {
+        let Some(receipt) = rec.payload.get("receipt") else {
             return;
         };
         self.keyed_ops
-            .entry((rec.principal.clone(), method.to_owned(), idem.to_owned()))
-            .or_insert(KeyedMailOp {
-                op_id: rec.op_id.clone(),
-                request_digest: request_digest.to_owned(),
-                receipt,
-            });
+            .begin(&rec.principal, method, idem, &rec.op_id, request_digest);
+        self.keyed_ops.commit(&rec.op_id, receipt);
     }
 
     /// Caller-scoped mailbox anchor (`m1_<latest>_<acked>_<16hex>`). Depends only
@@ -332,35 +342,6 @@ impl MailStore {
                 format!("m1_0_0_{short}")
             }
         }
-    }
-
-    /// Check an explicit `idempotency_key` across retries that may arrive with a
-    /// fresh `op_id`.
-    pub(crate) fn check_keyed(
-        &self,
-        principal: &str,
-        method: &str,
-        idem_key: &str,
-        request_digest: &str,
-    ) -> KeyedCheck {
-        let key = (principal.to_owned(), method.to_owned(), idem_key.to_owned());
-        let Some(existing) = self.keyed_ops.get(&key) else {
-            return KeyedCheck::Unused;
-        };
-        if existing.request_digest != request_digest {
-            return KeyedCheck::Conflict;
-        }
-        let mut out = match &existing.receipt {
-            JsonValue::Object(fields) => fields.clone(),
-            _ => BTreeMap::new(),
-        };
-        out.insert("op_id".into(), JsonValue::str_val(&existing.op_id));
-        out.insert("replayed".into(), JsonValue::Bool(true));
-        out.insert("effect_repeated".into(), JsonValue::Bool(false));
-        out.insert("request_compared".into(), JsonValue::Bool(true));
-        out.insert("execution_count".into(), JsonValue::from(1_u64));
-        out.insert("receipt".into(), existing.receipt.clone());
-        KeyedCheck::Replay(JsonValue::Object(out))
     }
 
     /// Read unacknowledged messages addressed to `principal` strictly above
@@ -412,70 +393,18 @@ impl MailStore {
                 break;
             }
             let body_val = include_bodies.then(|| read_body_epistemic(jail, item));
-            let mut row_fields = vec![
-                ("message_id", JsonValue::str_val(&item.message_id)),
-                ("event_seq", JsonValue::from(item.event_seq)),
-                ("sender", JsonValue::str_val(&item.sender)),
-                ("recipient", JsonValue::str_val(&item.recipient)),
-                ("subject", reply::untrusted(&item.subject, &item.sender)),
-                ("body_digest", JsonValue::str_val(&item.body_digest)),
-                (
-                    "reply_to",
-                    item.reply_to
-                        .as_deref()
-                        .map_or(JsonValue::Null, JsonValue::str_val),
-                ),
-                ("read", JsonValue::Bool(mb.read.contains(&seq))),
-                ("acked", JsonValue::Bool(false)),
-            ];
-            if let Some(body) = body_val {
-                row_fields.push(("body", body));
-            }
-            let mut row = JsonValue::obj(row_fields);
-            let (mut row_wire, mut row_mcp) = row_wire_and_mcp_bytes(&row);
-            let fits_budget = |w: usize, m: usize| {
-                page_wire_bytes.saturating_add(w) <= MAX_PAGE_BYTES
-                    && page_mcp_bytes.saturating_add(m) <= MAX_PAGE_MCP_BYTES
+            let Some((row, row_wire, row_mcp)) = fit_mail_message_row(
+                item,
+                mb.read.contains(&seq),
+                false,
+                body_val,
+                page_wire_bytes,
+                page_mcp_bytes,
+                !messages.is_empty(),
+            ) else {
+                truncated = true;
+                break;
             };
-            if !fits_budget(row_wire, row_mcp) {
-                if !messages.is_empty() {
-                    truncated = true;
-                    break;
-                }
-                // One letter alone exceeded the single-page frame budget: report
-                // the oversized field as `Unknown` naming `message_id` so the reply
-                // fits and advances `next_cursor` instead of looping forever (`#59659`).
-                if include_bodies {
-                    if let JsonValue::Object(fields) = &mut row {
-                        fields.insert(
-                            "body".to_owned(),
-                            EpistemicValue::Unknown {
-                                reason: format!(
-                                    "message `{}` body ({row_wire} encoded bytes) exceeds single-page reply budget ({MAX_PAGE_BYTES} bytes); fetch headers with include_bodies=false",
-                                    item.message_id
-                                ),
-                            }
-                            .to_json(),
-                        );
-                    }
-                    (row_wire, row_mcp) = row_wire_and_mcp_bytes(&row);
-                }
-                if !fits_budget(row_wire, row_mcp) {
-                    if let JsonValue::Object(fields) = &mut row {
-                        fields.insert(
-                            "subject".to_owned(),
-                            EpistemicValue::Unknown {
-                                reason: format!(
-                                    "message `{}` subject ({row_wire} encoded bytes) exceeds single-page reply budget ({MAX_PAGE_BYTES} bytes)",
-                                    item.message_id
-                                ),
-                            }
-                            .to_json(),
-                        );
-                    }
-                    (row_wire, row_mcp) = row_wire_and_mcp_bytes(&row);
-                }
-            }
             messages.push(row);
             page_wire_bytes = page_wire_bytes.saturating_add(row_wire);
             page_mcp_bytes = page_mcp_bytes.saturating_add(row_mcp);
@@ -491,6 +420,166 @@ impl MailStore {
             ("latest_cursor", JsonValue::from(latest_cursor)),
             ("next_cursor", JsonValue::from(next_cursor)),
             ("truncated", JsonValue::Bool(truncated)),
+        ]))
+    }
+
+    /// Search `principal`'s own live mailbox (the exact same `self.mailboxes.get(principal)`
+    /// visibility set as `inbox`, excluding strangers and archive-imported mail) by plain-text
+    /// case-insensitive substring match in subject and verified body, newest first (`fos-lvb12`).
+    pub(crate) fn search(
+        &self,
+        jail: &ProfileJail,
+        principal: &str,
+        args: &JsonValue,
+    ) -> Result<JsonValue, WorkflowError> {
+        let query = args
+            .get("query")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                WorkflowError::new("INVALID_ARGUMENT", "missing `query`", JsonValue::Null)
+            })?;
+        if query.trim().is_empty() || query.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(WorkflowError::new(
+                "INVALID_ARGUMENT",
+                format!(
+                    "`query` must be non-empty plain text of at most {MAX_SEARCH_QUERY_BYTES} bytes"
+                ),
+                JsonValue::Null,
+            ));
+        }
+        let limit = parse_limit(args)?;
+        let before_cursor = args.get("before_cursor").and_then(JsonValue::as_u64);
+        let include_bodies = args
+            .get("include_bodies")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+
+        let Some(mb) = self.mailboxes.get(principal) else {
+            return Ok(JsonValue::obj(vec![
+                ("messages", JsonValue::Array(Vec::new())),
+                ("count", JsonValue::from(0_u64)),
+                ("acked_cursor", JsonValue::from(0_u64)),
+                ("latest_cursor", JsonValue::from(0_u64)),
+                ("next_cursor", JsonValue::from(before_cursor.unwrap_or(0))),
+                ("truncated", JsonValue::Bool(false)),
+                ("unreadable_count", JsonValue::from(0_u64)),
+            ]));
+        };
+
+        let acked_cursor = mb.acked_cursor;
+        let latest_cursor = mb.latest_cursor;
+        let needle = query.to_lowercase();
+
+        let mut messages = Vec::new();
+        // Nobody can say whether these hold the text, so the reply must not read as "no".
+        let mut unreadable = 0u64;
+        let mut next_cursor = before_cursor.unwrap_or(0);
+        let mut truncated = false;
+        let mut page_wire_bytes = 0usize;
+        let mut page_mcp_bytes = 0usize;
+        let mut scanned_messages = 0usize;
+        let mut scanned_body_bytes = 0usize;
+
+        let upper = match before_cursor {
+            Some(cursor) => Bound::Excluded(cursor),
+            None => Bound::Unbounded,
+        };
+        for (&seq, item) in mb.events.range((Bound::Unbounded, upper)).rev() {
+            if scanned_messages >= MAX_SEARCH_SCAN_MESSAGES
+                || (scanned_messages > 0 && scanned_body_bytes >= MAX_SEARCH_BODY_BYTES)
+            {
+                truncated = true;
+                break;
+            }
+            let subject_hit = item.subject.to_lowercase().contains(&needle);
+            let mut loaded_body = None;
+            let matched = if subject_hit {
+                true
+            } else {
+                let remaining = (scanned_messages > 0)
+                    .then(|| MAX_SEARCH_BODY_BYTES.saturating_sub(scanned_body_bytes));
+                match read_body_verified_bounded(jail, item, remaining) {
+                    BodyRead::BudgetExceeded => {
+                        truncated = true;
+                        break;
+                    }
+                    BodyRead::Done { body, bytes_read } => {
+                        scanned_body_bytes = scanned_body_bytes.saturating_add(bytes_read);
+                        record_search_body_bytes(bytes_read);
+                        let hit = matches!(
+                            &body,
+                            VerifiedBody::Known(text) if text.to_lowercase().contains(&needle)
+                        );
+                        loaded_body = Some(body);
+                        hit
+                    }
+                }
+            };
+            if !matched {
+                if matches!(loaded_body, Some(VerifiedBody::Unknown(_))) {
+                    unreadable = unreadable.saturating_add(1);
+                }
+                bump_scan_steps();
+                scanned_messages = scanned_messages.saturating_add(1);
+                next_cursor = seq;
+                continue;
+            }
+            if messages.len() >= limit {
+                truncated = true;
+                break;
+            }
+            let body_val = if include_bodies {
+                let body = match loaded_body {
+                    Some(body) => body,
+                    None => {
+                        let remaining = (scanned_messages > 0)
+                            .then(|| MAX_SEARCH_BODY_BYTES.saturating_sub(scanned_body_bytes));
+                        match read_body_verified_bounded(jail, item, remaining) {
+                            BodyRead::BudgetExceeded => {
+                                truncated = true;
+                                break;
+                            }
+                            BodyRead::Done { body, bytes_read } => {
+                                scanned_body_bytes = scanned_body_bytes.saturating_add(bytes_read);
+                                record_search_body_bytes(bytes_read);
+                                body
+                            }
+                        }
+                    }
+                };
+                Some(body_to_epistemic(body, &item.sender))
+            } else {
+                None
+            };
+            let Some((row, row_wire, row_mcp)) = fit_mail_message_row(
+                item,
+                mb.read.contains(&seq),
+                mb.acked.contains(&seq),
+                body_val,
+                page_wire_bytes,
+                page_mcp_bytes,
+                !messages.is_empty(),
+            ) else {
+                truncated = true;
+                break;
+            };
+            bump_scan_steps();
+            scanned_messages = scanned_messages.saturating_add(1);
+            messages.push(row);
+            page_wire_bytes = page_wire_bytes.saturating_add(row_wire);
+            page_mcp_bytes = page_mcp_bytes.saturating_add(row_mcp);
+            next_cursor = seq;
+        }
+
+        let count = messages.len() as u64;
+        Ok(JsonValue::obj(vec![
+            ("messages", JsonValue::Array(messages)),
+            ("count", JsonValue::from(count)),
+            ("acked_cursor", JsonValue::from(acked_cursor)),
+            ("latest_cursor", JsonValue::from(latest_cursor)),
+            ("next_cursor", JsonValue::from(next_cursor)),
+            ("truncated", JsonValue::Bool(truncated)),
+            ("unreadable_count", JsonValue::from(unreadable)),
         ]))
     }
 
@@ -649,9 +738,13 @@ impl MailStore {
         let req_digest = ack_request_digest("mail.ack", message_id);
 
         if let Some(idem) = explicit_idem {
-            match self.check_keyed(principal, "mail.ack", idem, &req_digest) {
+            match self
+                .keyed_ops
+                .check(principal, "mail.ack", idem, &req_digest)
+            {
                 KeyedCheck::Replay(data) => return Ok(PreparedAck::Replay(data)),
                 KeyedCheck::Conflict => return Err(idempotency_conflict()),
+                KeyedCheck::Unresolved { op_id } => return Err(unresolved_keyed_op(&op_id)),
                 KeyedCheck::Unused => {}
             }
         }
@@ -697,9 +790,13 @@ impl MailStore {
         let req_digest = ack_request_digest("mail.mark_read", message_id);
 
         if let Some(idem) = explicit_idem {
-            match self.check_keyed(principal, "mail.mark_read", idem, &req_digest) {
+            match self
+                .keyed_ops
+                .check(principal, "mail.mark_read", idem, &req_digest)
+            {
                 KeyedCheck::Replay(data) => return Ok(PreparedMarkRead::Replay(data)),
                 KeyedCheck::Conflict => return Err(idempotency_conflict()),
+                KeyedCheck::Unresolved { op_id } => return Err(unresolved_keyed_op(&op_id)),
                 KeyedCheck::Unused => {}
             }
         }
@@ -935,33 +1032,151 @@ pub(crate) fn settle_leftovers(jail: &ProfileJail, delivered: &BTreeMap<String, 
     let _ = durable::sync_dir_of(&mail_dir);
 }
 
-/// Read `profile_root/mail/<message_id>.body` non-blocking without following symlinks
-/// and verify its BLAKE3 digest against `item.body_digest`. Missing, unreadable,
-/// non-UTF-8, or digest-mismatched files return `EpistemicValue::Unknown`, never `""`.
-fn read_body_epistemic(jail: &ProfileJail, item: &MailItem) -> JsonValue {
-    let unknown = |reason: &str| {
-        EpistemicValue::Unknown {
+/// Build one `MailMessage` row with untrusted subject/body markers and enforce
+/// the shared Nerve/MCP single-page frame budget (`#59622`, `#59659`). Returns
+/// `None` when the row would overflow a non-empty page (caller sets `truncated`).
+#[allow(clippy::too_many_arguments)]
+fn fit_mail_message_row(
+    item: &MailItem,
+    read: bool,
+    acked: bool,
+    body_val: Option<JsonValue>,
+    page_wire_bytes: usize,
+    page_mcp_bytes: usize,
+    has_prior_rows: bool,
+) -> Option<(JsonValue, usize, usize)> {
+    let include_bodies = body_val.is_some();
+    let mut row_fields = vec![
+        ("message_id", JsonValue::str_val(&item.message_id)),
+        ("event_seq", JsonValue::from(item.event_seq)),
+        ("sender", JsonValue::str_val(&item.sender)),
+        ("recipient", JsonValue::str_val(&item.recipient)),
+        ("subject", reply::untrusted(&item.subject, &item.sender)),
+        ("body_digest", JsonValue::str_val(&item.body_digest)),
+        (
+            "reply_to",
+            item.reply_to
+                .as_deref()
+                .map_or(JsonValue::Null, JsonValue::str_val),
+        ),
+        ("read", JsonValue::Bool(read)),
+        ("acked", JsonValue::Bool(acked)),
+    ];
+    if let Some(body) = body_val {
+        row_fields.push(("body", body));
+    }
+    let mut row = JsonValue::obj(row_fields);
+    let (mut row_wire, mut row_mcp) = row_wire_and_mcp_bytes(&row);
+    let fits_budget = |w: usize, m: usize| {
+        page_wire_bytes.saturating_add(w) <= MAX_PAGE_BYTES
+            && page_mcp_bytes.saturating_add(m) <= MAX_PAGE_MCP_BYTES
+    };
+    if !fits_budget(row_wire, row_mcp) {
+        if has_prior_rows {
+            return None;
+        }
+        // One letter alone exceeded the single-page frame budget: report the
+        // oversized field as `Unknown` naming `message_id` so the reply fits
+        // and advances `next_cursor` instead of looping forever (`#59659`).
+        if include_bodies {
+            if let JsonValue::Object(fields) = &mut row {
+                fields.insert(
+                    "body".to_owned(),
+                    EpistemicValue::Unknown {
+                        reason: format!(
+                            "message `{}` body ({row_wire} encoded bytes) exceeds single-page reply budget ({MAX_PAGE_BYTES} bytes); fetch headers with include_bodies=false",
+                            item.message_id
+                        ),
+                    }
+                    .to_json(),
+                );
+            }
+            (row_wire, row_mcp) = row_wire_and_mcp_bytes(&row);
+        }
+        if !fits_budget(row_wire, row_mcp) {
+            if let JsonValue::Object(fields) = &mut row {
+                fields.insert(
+                    "subject".to_owned(),
+                    EpistemicValue::Unknown {
+                        reason: format!(
+                            "message `{}` subject ({row_wire} encoded bytes) exceeds single-page reply budget ({MAX_PAGE_BYTES} bytes)",
+                            item.message_id
+                        ),
+                    }
+                    .to_json(),
+                );
+            }
+            (row_wire, row_mcp) = row_wire_and_mcp_bytes(&row);
+        }
+    }
+    Some((row, row_wire, row_mcp))
+}
+
+enum VerifiedBody {
+    Known(String),
+    Unknown(&'static str),
+}
+
+enum BodyRead {
+    Done {
+        body: VerifiedBody,
+        bytes_read: usize,
+    },
+    BudgetExceeded,
+}
+
+fn body_to_epistemic(body: VerifiedBody, sender: &str) -> JsonValue {
+    match body {
+        VerifiedBody::Known(text) => reply::untrusted(&text, sender),
+        VerifiedBody::Unknown(reason) => EpistemicValue::Unknown {
             reason: reason.to_owned(),
         }
-        .to_json()
-    };
+        .to_json(),
+    }
+}
+
+/// Read `profile_root/mail/<message_id>.body` non-blocking without following symlinks
+/// and verify its BLAKE3 digest against `item.body_digest`. Missing, unreadable,
+/// non-UTF-8, or digest-mismatched files return `VerifiedBody::Unknown`, never `""`.
+/// When `max_budget` is `Some(remaining)` and a valid (`<= MAX_BODY_BYTES`) file
+/// exceeds `remaining`, returns `BodyRead::BudgetExceeded` before reading bytes.
+fn read_body_verified_bounded(
+    jail: &ProfileJail,
+    item: &MailItem,
+    max_budget: Option<usize>,
+) -> BodyRead {
+    let done = |body: VerifiedBody, bytes_read: usize| BodyRead::Done { body, bytes_read };
     let Ok(path) = body_file_path(jail, &item.message_id) else {
-        return unknown("invalid message body path");
+        return done(VerifiedBody::Unknown("invalid message body path"), 0);
     };
     let (file, meta) = match open_regular_file(&path) {
         Ok(pair) => pair,
         Err(RegularReadError::NotRegular(_)) => {
-            return unknown("message body path is not a regular file");
+            return done(
+                VerifiedBody::Unknown("message body path is not a regular file"),
+                0,
+            );
         }
         Err(RegularReadError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
-            return unknown("message body file is missing");
+            return done(VerifiedBody::Unknown("message body file is missing"), 0);
         }
         Err(RegularReadError::Io(_)) => {
-            return unknown("message body file could not be read");
+            return done(
+                VerifiedBody::Unknown("message body file could not be read"),
+                0,
+            );
         }
     };
     if meta.len() > MAX_BODY_BYTES as u64 {
-        return unknown("message body file exceeds maximum readable size");
+        return done(
+            VerifiedBody::Unknown("message body file exceeds maximum readable size"),
+            0,
+        );
+    }
+    if let Some(remaining) = max_budget
+        && (meta.len() as usize) > remaining
+    {
+        return BodyRead::BudgetExceeded;
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     if file
@@ -969,18 +1184,42 @@ fn read_body_epistemic(jail: &ProfileJail, item: &MailItem) -> JsonValue {
         .read_to_end(&mut bytes)
         .is_err()
     {
-        return unknown("message body file could not be read");
+        return done(
+            VerifiedBody::Unknown("message body file could not be read"),
+            bytes.len(),
+        );
     }
-    if bytes.len() > MAX_BODY_BYTES {
-        return unknown("message body file exceeds maximum readable size");
+    let bytes_read = bytes.len();
+    if bytes_read > MAX_BODY_BYTES {
+        return done(
+            VerifiedBody::Unknown("message body file exceeds maximum readable size"),
+            bytes_read,
+        );
     }
     if blake3_hex(&bytes) != item.body_digest {
-        return unknown("message body digest does not match witness record");
+        return done(
+            VerifiedBody::Unknown("message body digest does not match witness record"),
+            bytes_read,
+        );
     }
     let Ok(text) = String::from_utf8(bytes) else {
-        return unknown("message body is not valid UTF-8");
+        return done(
+            VerifiedBody::Unknown("message body is not valid UTF-8"),
+            bytes_read,
+        );
     };
-    reply::untrusted(&text, &item.sender)
+    done(VerifiedBody::Known(text), bytes_read)
+}
+
+/// Read `profile_root/mail/<message_id>.body` and wrap it as `Epistemic<Untrusted<Text>>`.
+fn read_body_epistemic(jail: &ProfileJail, item: &MailItem) -> JsonValue {
+    let BodyRead::Done { body, .. } = read_body_verified_bounded(jail, item, None) else {
+        return EpistemicValue::Unknown {
+            reason: "message body file could not be read".to_owned(),
+        }
+        .to_json();
+    };
+    body_to_epistemic(body, &item.sender)
 }
 
 fn body_file_path(jail: &ProfileJail, message_id: &str) -> Result<PathBuf, &'static str> {
@@ -1072,6 +1311,18 @@ fn idempotency_conflict() -> WorkflowError {
         "IDEMPOTENCY_CONFLICT",
         "idempotency key already names a request with other arguments. Nothing was done for this one",
         JsonValue::obj(vec![("effect_repeated", JsonValue::Bool(false))]),
+    )
+}
+
+fn unresolved_keyed_op(op_id: &str) -> WorkflowError {
+    WorkflowError::new(
+        "UNRESOLVED_OP_REQUIRES_RECONCILE",
+        "operation already has a durable Witness intent; reconcile by op_id before retrying",
+        JsonValue::obj(vec![
+            ("op_id", JsonValue::str_val(op_id)),
+            ("status", JsonValue::str_val("IntentOnly")),
+            ("effect_repeated", JsonValue::Bool(false)),
+        ]),
     )
 }
 
@@ -4351,5 +4602,1024 @@ mod tests {
         }
 
         assert!(server.shutdown().unwrap());
+    }
+
+    /// `fos-lvb12`: catches a `mail.search` that scans Witness or `HostedAtlas::mail`
+    /// with a second filter instead of `MailStore::mailboxes.get(principal)`, or lets
+    /// strangers' letters or archive-imported `imp_mail_*` records alter counts,
+    /// cursors, gaps, or the `m1_...` anchor. Also verifies that `fos_mail_search`
+    /// (`tier extended`) is found through the catalogue and is not in the short `tools/list`.
+    #[test]
+    fn fos_lvb12_search_hides_strangers_and_imported_mail_bit_for_bit() {
+        let profile = TestProfile::new("search-stranger-inv");
+        let server = profile.serve();
+        let mut fos_alice = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let mut fos_bob = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let mut fos_carol = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let mut mcp_bob = McpUnixClient::new(&server);
+
+        let tool_names = |tools: Option<&JsonValue>| -> BTreeSet<String> {
+            tools
+                .and_then(|r| r.get("tools"))
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .iter()
+                .filter_map(|t| t.get("name").and_then(JsonValue::as_str).map(str::to_owned))
+                .collect()
+        };
+        let listed = mcp_bob.tools_list(true).unwrap();
+        let listed = tool_names(listed.get("result"));
+        assert!(
+            listed.contains("fos_catalogue_search") && !listed.contains("fos_mail_search"),
+            "{listed:?}"
+        );
+        let found = mcp_bob
+            .call_tool(
+                "bob",
+                true,
+                "op-find-search",
+                "fos_catalogue_search",
+                JsonValue::obj(vec![("query", text("mail.search"))]),
+            )
+            .unwrap();
+        let found = tool_names(
+            found
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|envelope| envelope.get("data")),
+        );
+        assert!(found.contains("fos_mail_search"), "{found:?}");
+
+        // Baseline: Alice sends Bob two messages (one matching `NEEDLE_ALPHA`, one not).
+        assert_eq!(
+            err_code(
+                &fos_alice
+                    .call(
+                        "alice",
+                        true,
+                        "op-s-b1",
+                        "mail.send",
+                        JsonValue::obj(vec![
+                            ("recipient", text("bob")),
+                            ("idempotency_key", text("k-b1")),
+                            ("subject", text("status update")),
+                            ("body", text("contains NEEDLE_ALPHA in body")),
+                        ]),
+                    )
+                    .unwrap()
+            ),
+            "ok"
+        );
+        assert_eq!(
+            err_code(
+                &fos_alice
+                    .call(
+                        "alice",
+                        true,
+                        "op-s-b2",
+                        "mail.send",
+                        JsonValue::obj(vec![
+                            ("recipient", text("bob")),
+                            ("idempotency_key", text("k-b2")),
+                            ("subject", text("unrelated")),
+                            ("body", text("no match here")),
+                        ]),
+                    )
+                    .unwrap()
+            ),
+            "ok"
+        );
+
+        let before = fos_bob
+            .call(
+                "bob",
+                false,
+                "op-search-before",
+                "mail.search",
+                JsonValue::obj(vec![("query", text("needle_alpha"))]),
+            )
+            .unwrap();
+        assert_eq!(err_code(&before), "ok", "{before:?}");
+        let before_data = before.get("data").unwrap().to_canonical_string();
+        let before_anchor = before
+            .get("meta")
+            .and_then(|m| m.get("anchor"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+        assert!(
+            before_anchor.starts_with("m1_2_0_"),
+            "expected m1_2_0_... anchor, got `{before_anchor}`"
+        );
+
+        // Strangers exchange multiple messages carrying the exact same needle,
+        // and Bob himself sends a message carrying the needle to Carol (not addressed to Bob).
+        assert_eq!(
+            err_code(
+                &fos_alice
+                    .call(
+                        "alice",
+                        true,
+                        "op-s-c1",
+                        "mail.send",
+                        JsonValue::obj(vec![
+                            ("recipient", text("carol")),
+                            ("idempotency_key", text("k-c1")),
+                            ("subject", text("NEEDLE_ALPHA secret for carol")),
+                            ("body", text("NEEDLE_ALPHA private body")),
+                        ]),
+                    )
+                    .unwrap()
+            ),
+            "ok"
+        );
+        assert_eq!(
+            err_code(
+                &fos_carol
+                    .call(
+                        "carol",
+                        true,
+                        "op-s-a1",
+                        "mail.send",
+                        JsonValue::obj(vec![
+                            ("recipient", text("alice")),
+                            ("idempotency_key", text("k-a1")),
+                            ("subject", text("Re: NEEDLE_ALPHA")),
+                            ("body", text("NEEDLE_ALPHA reply")),
+                        ]),
+                    )
+                    .unwrap()
+            ),
+            "ok"
+        );
+        assert_eq!(
+            err_code(
+                &fos_bob
+                    .call(
+                        "bob",
+                        true,
+                        "op-s-bc",
+                        "mail.send",
+                        JsonValue::obj(vec![
+                            ("recipient", text("carol")),
+                            ("idempotency_key", text("k-bc")),
+                            ("subject", text("NEEDLE_ALPHA outbound")),
+                            ("body", text("NEEDLE_ALPHA outbound body")),
+                        ]),
+                    )
+                    .unwrap()
+            ),
+            "ok"
+        );
+
+        let after = fos_bob
+            .call(
+                "bob",
+                false,
+                "op-search-after",
+                "mail.search",
+                JsonValue::obj(vec![("query", text("needle_alpha"))]),
+            )
+            .unwrap();
+        assert_eq!(err_code(&after), "ok", "{after:?}");
+        assert_eq!(
+            after.get("data").unwrap().to_canonical_string(),
+            before_data,
+            "stranger traffic altered Bob's mail.search data"
+        );
+        assert_eq!(
+            after
+                .get("meta")
+                .and_then(|m| m.get("anchor"))
+                .and_then(JsonValue::as_str),
+            Some(before_anchor.as_str()),
+            "stranger traffic altered Bob's mail.search m1_... anchor"
+        );
+
+        // Archive-imported mail addressed to Bob with the same needle changes nothing
+        // in `MailStore::search` or `mailbox_anchor` either.
+        let empty_digest = blake3_hex(b"");
+        let make_deliver = |seq: u64, principal: &str, id: &str, subject: &str| WitnessRecord {
+            seq,
+            prev_hash: String::new(),
+            op_id: format!("op-{id}"),
+            principal: principal.to_owned(),
+            kind: WitnessKind::MailDeliver,
+            payload: JsonValue::obj(vec![
+                ("message_id", text(id)),
+                ("recipient", text("bob")),
+                ("idempotency_key", text(id)),
+                ("subject", text(subject)),
+                ("body_digest", text(&empty_digest)),
+            ]),
+            record_hash: String::new(),
+        };
+        let mut with_imported = MailStore::default();
+        with_imported.apply(&make_deliver(1, "alice", "msg_1", "live NEEDLE_ALPHA 1"));
+        with_imported.apply(&make_deliver(
+            2,
+            "system/archive-importer",
+            "imp_mail_0123456789abcdef0123456789abcdef",
+            "archived NEEDLE_ALPHA",
+        ));
+        with_imported.apply(&make_deliver(3, "alice", "msg_2", "live NEEDLE_ALPHA 2"));
+
+        let mut without_imported = MailStore::default();
+        without_imported.apply(&make_deliver(1, "alice", "msg_1", "live NEEDLE_ALPHA 1"));
+        without_imported.apply(&make_deliver(2, "alice", "msg_2", "live NEEDLE_ALPHA 2"));
+
+        let q = JsonValue::obj(vec![
+            ("query", text("needle_alpha")),
+            ("include_bodies", JsonValue::Bool(false)),
+        ]);
+        assert_eq!(
+            with_imported
+                .search(&profile.jail, "bob", &q)
+                .unwrap()
+                .to_canonical_string(),
+            without_imported
+                .search(&profile.jail, "bob", &q)
+                .unwrap()
+                .to_canonical_string(),
+            "archive-imported mail altered mail.search output"
+        );
+        assert_eq!(
+            with_imported.mailbox_anchor("bob"),
+            without_imported.mailbox_anchor("bob")
+        );
+
+        assert!(server.shutdown().unwrap());
+    }
+
+    /// `fos-lvb12`: catches a `mail.search` that only inspects subjects, is case-sensitive,
+    /// skips already-acked letters, drops `Epistemic<Untrusted<Text>>` markers, or fails
+    /// to match bodies when `include_bodies: false`.
+    #[test]
+    fn fos_lvb12_search_body_only_case_insensitive_acked_and_untrusted() {
+        let profile = TestProfile::new("search-body-untrusted");
+        let server = profile.serve();
+        let mut fos_alice = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let mut fos_bob = FosUnixClient::new(server.nerve_socket().to_path_buf());
+
+        let m1 = fos_alice
+            .call(
+                "alice",
+                true,
+                "op-b1",
+                "mail.send",
+                JsonValue::obj(vec![
+                    ("recipient", text("bob")),
+                    ("idempotency_key", text("k1")),
+                    ("subject", text("routine note")),
+                    ("body", text("hidden token: QuAnTuM-42 inside body")),
+                ]),
+            )
+            .unwrap();
+        let id1 = str_field(m1.get("data").unwrap(), "message_id").to_owned();
+
+        let m2 = fos_alice
+            .call(
+                "alice",
+                true,
+                "op-b2",
+                "mail.send",
+                JsonValue::obj(vec![
+                    ("recipient", text("bob")),
+                    ("idempotency_key", text("k2")),
+                    ("subject", text("QUANTUM-42 summary")),
+                    ("body", text("plain body text")),
+                ]),
+            )
+            .unwrap();
+        let id2 = str_field(m2.get("data").unwrap(), "message_id").to_owned();
+
+        assert_eq!(
+            err_code(
+                &fos_alice
+                    .call(
+                        "alice",
+                        true,
+                        "op-b3",
+                        "mail.send",
+                        JsonValue::obj(vec![
+                            ("recipient", text("bob")),
+                            ("idempotency_key", text("k3")),
+                            ("subject", text("unrelated")),
+                            ("body", text("nothing matches")),
+                        ]),
+                    )
+                    .unwrap()
+            ),
+            "ok"
+        );
+
+        // Ack msg 1: `mail.inbox` now omits it, while `mail.search` MUST still find it.
+        assert_eq!(
+            err_code(
+                &fos_bob
+                    .call(
+                        "bob",
+                        true,
+                        "op-ack-1",
+                        "mail.ack",
+                        JsonValue::obj(vec![("message_id", text(&id1))]),
+                    )
+                    .unwrap()
+            ),
+            "ok"
+        );
+
+        let inbox = fos_bob
+            .call("bob", false, "op-in", "mail.inbox", JsonValue::obj(vec![]))
+            .unwrap();
+        let inbox_anchor = inbox
+            .get("meta")
+            .and_then(|m| m.get("anchor"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+
+        let found = fos_bob
+            .call(
+                "bob",
+                false,
+                "op-search-1",
+                "mail.search",
+                JsonValue::obj(vec![("query", text("quantum-42"))]),
+            )
+            .unwrap();
+        assert_eq!(err_code(&found), "ok", "{found:?}");
+        assert_eq!(
+            found
+                .get("meta")
+                .and_then(|m| m.get("anchor"))
+                .and_then(JsonValue::as_str),
+            Some(inbox_anchor.as_str()),
+            "mail.search anchor must match mail.inbox anchor"
+        );
+        let data = found.get("data").unwrap();
+        assert_eq!(u64_field(data, "count"), 2);
+        assert_eq!(u64_field(data, "acked_cursor"), 1);
+        assert_eq!(u64_field(data, "latest_cursor"), 3);
+        assert_eq!(u64_field(data, "next_cursor"), 1);
+        assert_eq!(data.get("truncated"), Some(&JsonValue::Bool(false)));
+
+        let msgs = data.get("messages").unwrap().as_array().unwrap();
+        // Newest first: msg 2 (event_seq 2), then body-only acked msg 1 (event_seq 1).
+        assert_eq!(str_field(&msgs[0], "message_id"), id2);
+        assert_eq!(u64_field(&msgs[0], "event_seq"), 2);
+        assert_eq!(msgs[0].get("acked"), Some(&JsonValue::Bool(false)));
+        assert_known_untrusted(
+            msgs[0].get("subject").unwrap(),
+            "QUANTUM-42 summary",
+            "alice",
+        );
+        assert_known_untrusted(msgs[0].get("body").unwrap(), "plain body text", "alice");
+
+        assert_eq!(str_field(&msgs[1], "message_id"), id1);
+        assert_eq!(u64_field(&msgs[1], "event_seq"), 1);
+        assert_eq!(msgs[1].get("acked"), Some(&JsonValue::Bool(true)));
+        assert_known_untrusted(msgs[1].get("subject").unwrap(), "routine note", "alice");
+        assert_known_untrusted(
+            msgs[1].get("body").unwrap(),
+            "hidden token: QuAnTuM-42 inside body",
+            "alice",
+        );
+
+        // `include_bodies: false` still matches the body-only message while omitting `body`.
+        let headers_only = fos_bob
+            .call(
+                "bob",
+                false,
+                "op-search-hdr",
+                "mail.search",
+                JsonValue::obj(vec![
+                    ("query", text("quantum-42")),
+                    ("include_bodies", JsonValue::Bool(false)),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(err_code(&headers_only), "ok", "{headers_only:?}");
+        let hdr_msgs = headers_only
+            .get("data")
+            .unwrap()
+            .get("messages")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(hdr_msgs.len(), 2);
+        assert_eq!(str_field(&hdr_msgs[1], "message_id"), id1);
+        assert!(hdr_msgs[0].get("body").is_none());
+        assert!(hdr_msgs[1].get("body").is_none());
+
+        assert!(server.shutdown().unwrap());
+    }
+
+    /// `fos-lvb12`: catches a `mail.search` that orders oldest-first, duplicates boundary
+    /// rows on `before_cursor`, sets `truncated: true` when only non-matching rows sit
+    /// below an exact-limit page, drifts on mid-pagination arrival, or accepts empty/oversized
+    /// queries or out-of-range limits.
+    #[test]
+    fn fos_lvb12_search_pagination_boundaries_and_validation() {
+        let profile = TestProfile::new("search-pages");
+        let server = profile.serve();
+        let mut fos_alice = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let mut fos_bob = FosUnixClient::new(server.nerve_socket().to_path_buf());
+
+        // Deliver 6 letters to Bob: seqs 2, 3, 5, 6 match `pagehit`; seqs 1 and 4 do not.
+        for (idx, body) in [
+            (1, "miss-1"),
+            (2, "hit-2 pagehit"),
+            (3, "hit-3 pagehit"),
+            (4, "miss-4"),
+            (5, "hit-5 pagehit"),
+            (6, "hit-6 pagehit"),
+        ] {
+            assert_eq!(
+                err_code(
+                    &fos_alice
+                        .call(
+                            "alice",
+                            true,
+                            &format!("op-p-{idx}"),
+                            "mail.send",
+                            JsonValue::obj(vec![
+                                ("recipient", text("bob")),
+                                ("idempotency_key", text(&format!("kp-{idx}"))),
+                                ("subject", text(&format!("sub-{idx}"))),
+                                ("body", text(body)),
+                            ]),
+                        )
+                        .unwrap()
+                ),
+                "ok"
+            );
+        }
+
+        // Introduce Bob's session before snapshotting `head_seq()` so `session.register`
+        // is already recorded and `mail.search` itself must write zero Witness records.
+        assert_eq!(
+            err_code(
+                &fos_bob
+                    .call(
+                        "bob",
+                        false,
+                        "op-sp-init",
+                        "mail.events",
+                        JsonValue::obj(vec![]),
+                    )
+                    .unwrap()
+            ),
+            "ok"
+        );
+        let head_before = server.state().lock().unwrap().witness().head_seq();
+
+        // Page 1 (`limit: 2`): must return [6, 5], `truncated: true`, with `next_cursor`
+        // advancing across non-matching seq 4 (examined before seq 3 hit the limit).
+        let p1 = fos_bob
+            .call(
+                "bob",
+                false,
+                "op-sp-1",
+                "mail.search",
+                JsonValue::obj(vec![
+                    ("query", text("pagehit")),
+                    ("limit", JsonValue::Int(2)),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(err_code(&p1), "ok", "{p1:?}");
+        let d1 = p1.get("data").unwrap();
+        let seqs1: Vec<u64> = d1
+            .get("messages")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| u64_field(m, "event_seq"))
+            .collect();
+        assert_eq!(seqs1, vec![6, 5]);
+        let p1_cursor = u64_field(d1, "next_cursor");
+        assert_eq!(p1_cursor, 4);
+        assert_eq!(d1.get("truncated"), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            server.state().lock().unwrap().witness().head_seq(),
+            head_before,
+            "mail.search must write zero Witness records"
+        );
+
+        // New matching letter (seq 7) arrives mid-pagination: page 2 with `before_cursor = p1_cursor`
+        // must still return [3, 2], advance `next_cursor` through non-matching seq 1, and set
+        // `truncated: false` even though non-matching seq 1 sits below seq 2!
+        assert_eq!(
+            err_code(
+                &fos_alice
+                    .call(
+                        "alice",
+                        true,
+                        "op-p-7",
+                        "mail.send",
+                        JsonValue::obj(vec![
+                            ("recipient", text("bob")),
+                            ("idempotency_key", text("kp-7")),
+                            ("subject", text("sub-7")),
+                            ("body", text("hit-7 pagehit")),
+                        ]),
+                    )
+                    .unwrap()
+            ),
+            "ok"
+        );
+
+        let p2 = fos_bob
+            .call(
+                "bob",
+                false,
+                "op-sp-2",
+                "mail.search",
+                JsonValue::obj(vec![
+                    ("query", text("pagehit")),
+                    ("before_cursor", JsonValue::from(p1_cursor)),
+                    ("limit", JsonValue::Int(2)),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(err_code(&p2), "ok", "{p2:?}");
+        let d2 = p2.get("data").unwrap();
+        let seqs2: Vec<u64> = d2
+            .get("messages")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| u64_field(m, "event_seq"))
+            .collect();
+        assert_eq!(seqs2, vec![3, 2]);
+        assert_eq!(u64_field(d2, "next_cursor"), 1);
+        assert_eq!(u64_field(d2, "latest_cursor"), 7);
+        assert_eq!(
+            d2.get("truncated"),
+            Some(&JsonValue::Bool(false)),
+            "exact-limit final page with only non-matching older rows must not set truncated=true"
+        );
+
+        // Cursor at/below oldest match returns empty page cleanly.
+        for before_cursor in [2_u64, 0_u64] {
+            let empty = fos_bob
+                .call(
+                    "bob",
+                    false,
+                    &format!("op-sp-empty-{before_cursor}"),
+                    "mail.search",
+                    JsonValue::obj(vec![
+                        ("query", text("pagehit")),
+                        ("before_cursor", JsonValue::from(before_cursor)),
+                    ]),
+                )
+                .unwrap();
+            assert_eq!(err_code(&empty), "ok", "{empty:?}");
+            let de = empty.get("data").unwrap();
+            assert_eq!(u64_field(de, "count"), 0);
+            assert_eq!(de.get("truncated"), Some(&JsonValue::Bool(false)));
+        }
+
+        // Validation refusals write zero Witness records.
+        let head_val = server.state().lock().unwrap().witness().head_seq();
+        let too_long = "x".repeat(MAX_SEARCH_QUERY_BYTES + 1);
+        for (tag, args) in [
+            ("empty", vec![("query", text(""))]),
+            ("spaces", vec![("query", text("   \t\n"))]),
+            ("oversized", vec![("query", text(&too_long))]),
+            (
+                "limit-0",
+                vec![("query", text("ok")), ("limit", JsonValue::Int(0))],
+            ),
+            (
+                "limit-201",
+                vec![
+                    ("query", text("ok")),
+                    ("limit", JsonValue::Int(i64::from(MAX_PAGE_LIMIT) + 1)),
+                ],
+            ),
+        ] {
+            let refused = fos_bob
+                .call(
+                    "bob",
+                    false,
+                    &format!("op-bad-{tag}"),
+                    "mail.search",
+                    JsonValue::obj(args),
+                )
+                .unwrap();
+            assert_eq!(err_code(&refused), "INVALID_ARGUMENT", "{tag}: {refused:?}");
+        }
+        assert_eq!(
+            server.state().lock().unwrap().witness().head_seq(),
+            head_val
+        );
+
+        assert!(server.shutdown().unwrap());
+    }
+
+    /// `fos-lvb12`: catches a `mail.search` that errors on a missing `.body` file,
+    /// substitutes `""` instead of `EpistemicValue::Unknown`, or aborts scanning older
+    /// messages when a body file is missing (must match `mail.inbox`).
+    #[test]
+    fn fos_lvb12_search_missing_body_matches_inbox_and_skips_cleanly() {
+        let profile = TestProfile::new("search-missing-body");
+        let server = profile.serve();
+        let mut fos_alice = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let mut fos_bob = FosUnixClient::new(server.nerve_socket().to_path_buf());
+
+        let send = |client: &mut FosUnixClient, tag: &str, subject: &str, body: &str| {
+            let r = client
+                .call(
+                    "alice",
+                    true,
+                    &format!("op-mb-{tag}"),
+                    "mail.send",
+                    JsonValue::obj(vec![
+                        ("recipient", text("bob")),
+                        ("idempotency_key", text(&format!("kmb-{tag}"))),
+                        ("subject", text(subject)),
+                        ("body", text(body)),
+                    ]),
+                )
+                .unwrap();
+            assert_eq!(err_code(&r), "ok", "{r:?}");
+            str_field(r.get("data").unwrap(), "message_id").to_owned()
+        };
+
+        let id_ok = send(&mut fos_alice, "1", "older note", "Alert surviving-body");
+        let id_body_only_missing = send(&mut fos_alice, "2", "quiet", "Alert only-in-body");
+        let id_subj_hit_missing = send(&mut fos_alice, "3", "Alert subject-hit", "plain body");
+
+        // Remove the `.body` files for msg 2 and msg 3 on disk.
+        fs::remove_file(body_file_path(&profile.jail, &id_body_only_missing).unwrap()).unwrap();
+        fs::remove_file(body_file_path(&profile.jail, &id_subj_hit_missing).unwrap()).unwrap();
+
+        let inbox = fos_bob
+            .call(
+                "bob",
+                false,
+                "op-mb-in",
+                "mail.inbox",
+                JsonValue::obj(vec![]),
+            )
+            .unwrap();
+        assert_eq!(err_code(&inbox), "ok", "{inbox:?}");
+        let inbox_missing_body = inbox
+            .get("data")
+            .unwrap()
+            .get("messages")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| str_field(m, "message_id") == id_subj_hit_missing)
+            .unwrap()
+            .get("body")
+            .unwrap()
+            .clone();
+        assert_eq!(inbox_missing_body.get("state"), Some(&text("Unknown")));
+
+        let found = fos_bob
+            .call(
+                "bob",
+                false,
+                "op-mb-search",
+                "mail.search",
+                JsonValue::obj(vec![("query", text("alert"))]),
+            )
+            .unwrap();
+        assert_eq!(err_code(&found), "ok", "{found:?}");
+        let msgs = found
+            .get("data")
+            .unwrap()
+            .get("messages")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        // Msg 3 matches by subject (body is Unknown, matching mail.inbox);
+        // Msg 2's body is missing and subject does not match (skipped cleanly);
+        // Msg 1 matches by verified body.
+        assert_eq!(msgs.len(), 2, "{msgs:?}");
+        assert_eq!(str_field(&msgs[0], "message_id"), id_subj_hit_missing);
+        assert_eq!(
+            msgs[0].get("body").unwrap(),
+            &inbox_missing_body,
+            "missing body on subject hit must match mail.inbox Unknown value"
+        );
+        assert_eq!(str_field(&msgs[1], "message_id"), id_ok);
+        assert_known_untrusted(
+            msgs[1].get("body").unwrap(),
+            "Alert surviving-body",
+            "alice",
+        );
+        // Msg 2 could have matched. Msg 3 did by its subject, so nothing is open about it.
+        assert_eq!(u64_field(found.get("data").unwrap(), "unreadable_count"), 1);
+
+        // No hit and nothing left to scan, but the text did stand in one of the lost bodies.
+        let lost = fos_bob
+            .call(
+                "bob",
+                false,
+                "op-mb-lost",
+                "mail.search",
+                JsonValue::obj(vec![("query", text("only-in-body"))]),
+            )
+            .unwrap();
+        let lost = lost.get("data").unwrap();
+        assert_eq!(u64_field(lost, "count"), 0, "{lost:?}");
+        assert_eq!(lost.get("truncated"), Some(&JsonValue::Bool(false)));
+        assert_eq!(u64_field(lost, "unreadable_count"), 2, "{lost:?}");
+
+        assert!(server.shutdown().unwrap());
+    }
+
+    /// `fos-iucp`: catches a restart that loses unacknowledged deliveries, resets
+    /// `acked_cursor`, duplicates already-acknowledged letters, or loses `mail.search`
+    /// results when the plane restarts before `mail.ack` (including rebuilding without
+    /// `atlas.view`).
+    #[test]
+    fn fos_iucp_mail_restart_before_ack_resumes_at_cursor_without_dup_or_loss() {
+        let profile = TestProfile::new("iucp-mail-restart");
+
+        let (id1, id2, id3, id4);
+        {
+            let server = profile.serve();
+            let mut fos_alice = FosUnixClient::new(server.nerve_socket().to_path_buf());
+            let mut fos_bob = FosUnixClient::new(server.nerve_socket().to_path_buf());
+
+            let send = |c: &mut FosUnixClient, n: u32| {
+                let r = c
+                    .call(
+                        "alice",
+                        true,
+                        &format!("op-iucp-s-{n}"),
+                        "mail.send",
+                        JsonValue::obj(vec![
+                            ("recipient", text("bob")),
+                            ("idempotency_key", text(&format!("kiucp-{n}"))),
+                            ("subject", text(&format!("iucp letter {n}"))),
+                            ("body", text(&format!("durable-body-{n}"))),
+                        ]),
+                    )
+                    .unwrap();
+                assert_eq!(err_code(&r), "ok", "{r:?}");
+                str_field(r.get("data").unwrap(), "message_id").to_owned()
+            };
+
+            id1 = send(&mut fos_alice, 1);
+            id2 = send(&mut fos_alice, 2);
+            id3 = send(&mut fos_alice, 3);
+
+            // Bob reads and acks only letter 1; letters 2 and 3 remain unacked.
+            let page1 = fos_bob
+                .call(
+                    "bob",
+                    false,
+                    "op-iucp-in1",
+                    "mail.inbox",
+                    JsonValue::obj(vec![("limit", JsonValue::Int(1))]),
+                )
+                .unwrap();
+            assert_eq!(err_code(&page1), "ok");
+            assert_eq!(u64_field(page1.get("data").unwrap(), "next_cursor"), 1);
+
+            let ack1 = fos_bob
+                .call(
+                    "bob",
+                    true,
+                    "op-iucp-ack1",
+                    "mail.ack",
+                    JsonValue::obj(vec![("message_id", text(&id1))]),
+                )
+                .unwrap();
+            assert_eq!(err_code(&ack1), "ok");
+            assert_eq!(u64_field(ack1.get("data").unwrap(), "acked_cursor"), 1);
+
+            // Deliver letter 4 just before the plane restarts without acking 2, 3, or 4.
+            id4 = send(&mut fos_alice, 4);
+            assert!(server.shutdown().unwrap());
+        }
+
+        // Remove cached `atlas.view` so the restarted server rebuilds strictly from Witness.
+        drop(fs::remove_file(profile.root.join("atlas.view")));
+
+        let restarted = profile.serve();
+        let mut fos_bob = FosUnixClient::new(restarted.nerve_socket().to_path_buf());
+
+        let resumed = fos_bob
+            .call(
+                "bob",
+                false,
+                "op-iucp-in-after",
+                "mail.inbox",
+                JsonValue::obj(vec![]),
+            )
+            .unwrap();
+        assert_eq!(err_code(&resumed), "ok", "{resumed:?}");
+        let rdata = resumed.get("data").unwrap();
+        assert_eq!(u64_field(rdata, "acked_cursor"), 1);
+        assert_eq!(u64_field(rdata, "latest_cursor"), 4);
+        assert_eq!(u64_field(rdata, "pending_count"), 3);
+        assert_eq!(u64_field(rdata, "next_cursor"), 4);
+        assert_eq!(rdata.get("truncated"), Some(&JsonValue::Bool(false)));
+        let rmsgs = rdata.get("messages").unwrap().as_array().unwrap();
+        let rids: Vec<&str> = rmsgs.iter().map(|m| str_field(m, "message_id")).collect();
+        let rseqs: Vec<u64> = rmsgs.iter().map(|m| u64_field(m, "event_seq")).collect();
+        assert_eq!(
+            rids,
+            vec![id2.as_str(), id3.as_str(), id4.as_str()],
+            "resumed inbox must contain letters 2..4 with no duplicate of 1 and none lost"
+        );
+        assert_eq!(rseqs, vec![2, 3, 4]);
+        assert_known_untrusted(rmsgs[2].get("body").unwrap(), "durable-body-4", "alice");
+
+        // `mail.search` across the same restart sees all 4 letters newest-first (including acked 1).
+        let searched = fos_bob
+            .call(
+                "bob",
+                false,
+                "op-iucp-search",
+                "mail.search",
+                JsonValue::obj(vec![("query", text("durable-body"))]),
+            )
+            .unwrap();
+        assert_eq!(err_code(&searched), "ok", "{searched:?}");
+        let smsg_ids: Vec<&str> = searched
+            .get("data")
+            .unwrap()
+            .get("messages")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| str_field(m, "message_id"))
+            .collect();
+        assert_eq!(
+            smsg_ids,
+            vec![id4.as_str(), id3.as_str(), id2.as_str(), id1.as_str()]
+        );
+
+        assert!(restarted.shutdown().unwrap());
+    }
+
+    /// `#59960` Point 1: catches an unbounded `mail.search` that walks an entire deep
+    /// mailbox or reads unbounded body bytes in a single call under the plane lock, or
+    /// fails to advance `next_cursor` when `count == 0, truncated == true`.
+    #[test]
+    fn fos_lvb12_search_bounds_messages_and_body_bytes_and_finds_oldest() {
+        let profile = TestProfile::new("search-bounds");
+
+        // Subtest A: message-count bound (`MAX_SEARCH_SCAN_MESSAGES`).
+        // Mailbox has `MAX_SEARCH_SCAN_MESSAGES + 60` messages; needle exists ONLY in seq 1.
+        let total = MAX_SEARCH_SCAN_MESSAGES + 60;
+        let mut store = MailStore::default();
+        for i in 1..=total {
+            let id = format!("msg_{i}");
+            let body = if i == 1 {
+                "found OLDEST_NEEDLE_MSG_BOUND here"
+            } else {
+                "routine miss body"
+            };
+            write_body(&profile.jail, &id, body).unwrap();
+            let digest = blake3_hex(body.as_bytes());
+            store.apply(&WitnessRecord {
+                seq: i as u64,
+                prev_hash: String::new(),
+                op_id: format!("op-{id}"),
+                principal: "alice".to_owned(),
+                kind: WitnessKind::MailDeliver,
+                payload: JsonValue::obj(vec![
+                    ("message_id", text(&id)),
+                    ("recipient", text("bob")),
+                    ("idempotency_key", text(&id)),
+                    ("subject", text(&format!("sub-{i}"))),
+                    ("body_digest", text(&digest)),
+                ]),
+                record_hash: String::new(),
+            });
+        }
+
+        let _ = take_scan_steps();
+        let _ = take_search_body_bytes();
+        let mut before_cursor: Option<u64> = None;
+        let mut pages = 0_u64;
+        let mut found_ids = Vec::new();
+        let mut saw_zero_count_truncated = false;
+        loop {
+            let mut args = vec![("query", text("oldest_needle_msg_bound"))];
+            if let Some(cursor) = before_cursor {
+                args.push(("before_cursor", JsonValue::from(cursor)));
+            }
+            let page = store
+                .search(&profile.jail, "bob", &JsonValue::obj(args))
+                .unwrap();
+            let steps = take_scan_steps();
+            let bytes = take_search_body_bytes();
+            assert!(
+                steps <= MAX_SEARCH_SCAN_MESSAGES as u64,
+                "single search call scanned {steps} > {MAX_SEARCH_SCAN_MESSAGES} messages"
+            );
+            assert!(
+                bytes <= MAX_SEARCH_BODY_BYTES,
+                "single search call read {bytes} > {MAX_SEARCH_BODY_BYTES} body bytes"
+            );
+            pages += 1;
+            let count = u64_field(&page, "count");
+            let next = u64_field(&page, "next_cursor");
+            let truncated = page.get("truncated") == Some(&JsonValue::Bool(true));
+            if count == 0 && truncated {
+                saw_zero_count_truncated = true;
+                assert_eq!(steps, MAX_SEARCH_SCAN_MESSAGES as u64);
+                assert_eq!(next, (total - MAX_SEARCH_SCAN_MESSAGES + 1) as u64);
+            }
+            for m in page.get("messages").unwrap().as_array().unwrap() {
+                found_ids.push(str_field(m, "message_id").to_owned());
+            }
+            if !truncated {
+                break;
+            }
+            if let Some(prev) = before_cursor {
+                assert!(next < prev, "next_cursor must strictly decrease");
+            }
+            before_cursor = Some(next);
+            assert!(pages <= 10, "pagination failed to terminate");
+        }
+        assert!(
+            saw_zero_count_truncated,
+            "first call over deep mailbox must end with count=0, truncated=true"
+        );
+        assert_eq!(pages, 2);
+        assert_eq!(found_ids, vec!["msg_1".to_owned()]);
+
+        // Subtest B: body-byte bound (`MAX_SEARCH_BODY_BYTES`).
+        // 10 messages for `carol`: seqs 2..=10 each have a 500 KiB non-matching body
+        // (`9 * 500_000 > 4 MiB`), and seq 1 has the needle.
+        let filler = "a".repeat(500_000);
+        let filler_digest = blake3_hex(filler.as_bytes());
+        let oldest_body = "hidden OLDEST_NEEDLE_BYTE_BOUND";
+        let oldest_digest = blake3_hex(oldest_body.as_bytes());
+        for i in 1..=10_u64 {
+            let id = format!("cmsg_{i}");
+            let (body, digest) = if i == 1 {
+                (oldest_body, oldest_digest.as_str())
+            } else {
+                (filler.as_str(), filler_digest.as_str())
+            };
+            write_body(&profile.jail, &id, body).unwrap();
+            store.apply(&WitnessRecord {
+                seq: total as u64 + i,
+                prev_hash: String::new(),
+                op_id: format!("op-{id}"),
+                principal: "alice".to_owned(),
+                kind: WitnessKind::MailDeliver,
+                payload: JsonValue::obj(vec![
+                    ("message_id", text(&id)),
+                    ("recipient", text("carol")),
+                    ("idempotency_key", text(&id)),
+                    ("subject", text(&format!("csub-{i}"))),
+                    ("body_digest", text(digest)),
+                ]),
+                record_hash: String::new(),
+            });
+        }
+
+        let _ = take_scan_steps();
+        let _ = take_search_body_bytes();
+        let c1 = store
+            .search(
+                &profile.jail,
+                "carol",
+                &JsonValue::obj(vec![("query", text("oldest_needle_byte_bound"))]),
+            )
+            .unwrap();
+        let c1_steps = take_scan_steps();
+        let c1_bytes = take_search_body_bytes();
+        assert_eq!(u64_field(&c1, "count"), 0);
+        assert_eq!(c1.get("truncated"), Some(&JsonValue::Bool(true)));
+        assert_eq!(u64_field(&c1, "next_cursor"), 3);
+        assert_eq!(c1_steps, 8);
+        assert_eq!(c1_bytes, 4_000_000);
+        assert!(c1_bytes <= MAX_SEARCH_BODY_BYTES);
+
+        let c2 = store
+            .search(
+                &profile.jail,
+                "carol",
+                &JsonValue::obj(vec![
+                    ("query", text("oldest_needle_byte_bound")),
+                    ("before_cursor", JsonValue::from(3_u64)),
+                ]),
+            )
+            .unwrap();
+        let c2_bytes = take_search_body_bytes();
+        assert!(c2_bytes <= MAX_SEARCH_BODY_BYTES);
+        assert_eq!(u64_field(&c2, "count"), 1);
+        assert_eq!(c2.get("truncated"), Some(&JsonValue::Bool(false)));
+        let c2_msgs = c2.get("messages").unwrap().as_array().unwrap();
+        assert_eq!(str_field(&c2_msgs[0], "message_id"), "cmsg_1");
     }
 }

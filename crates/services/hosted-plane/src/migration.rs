@@ -76,6 +76,10 @@ pub fn resolve_compat_alias(legacy_tool: &str) -> Option<&'static str> {
 
 /// Legacy `file_reservation_paths` default TTL in seconds (`reservations.rs:2331, 2372`).
 const DEFAULT_COMPAT_LEASE_TTL_SECONDS: u64 = 3_600;
+/// What `renew_file_reservations` adds when it is not told how much.
+const DEFAULT_COMPAT_LEASE_EXTEND_SECONDS: u64 = 1_800;
+/// How many hits `search_messages` returns when it is not told how many.
+const DEFAULT_COMPAT_SEARCH_LIMIT: i64 = 20;
 
 /// Failure when translating legacy Agent Mail arguments for a live §23.7 compatibility alias.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +107,24 @@ fn refuse_compat_arg(alias: &str, target: &str, key: &str, why: String) -> Compa
 fn refuse_unhonourable_compat_key(alias: &str, target: &str, key: &str) -> CompatArgError {
     let (argument, shown) = safe_compat_arg_name(key);
     let message = match key {
+        "sender" | "sender_name" | "from_agent" | "recipient_kind" | "importance" | "thread_id"
+        | "date_start" | "date_end" | "date_from" | "date_to" | "after" | "before" | "since"
+        | "until"
+            if target == "mail.search" =>
+        {
+            format!(
+                "`{key}` is not supported on `{alias}`: `mail.search` filters by text only; leave it out and choose among the hits by their own fields"
+            )
+        }
+        "offset" => format!(
+            "`offset` other than `0` is not supported on `{alias}`: pass `next_cursor` of the last answer as `cursor`"
+        ),
+        "ranking" => format!(
+            "`ranking` other than `\"recency\"` is not supported on `{alias}`: `mail.search` answers newest first"
+        ),
+        "file_reservation_ids" => format!(
+            "`file_reservation_ids` is not supported on `{alias}`: `{target}` finds a lease by its path; name it in `paths`"
+        ),
         "sender_name" => "`sender_name` does not match this channel's principal: the sender of every message comes from the channel session and cannot be chosen (plan §23.7)".to_owned(),
         "agent_name" => "`agent_name` does not match this channel's principal: caller identity comes from the channel session and cannot be chosen (plan §23.7)".to_owned(),
         "project_key" => "`project_key` does not match the workspace served by this plane".to_owned(),
@@ -122,6 +144,7 @@ fn refuse_unhonourable_compat_key(alias: &str, target: &str, key: &str) -> Compa
         | "urgent_only"
         | "unread_only"
         | "ack_overdue_only"
+        | "explain"
         | "position_now" => format!(
             "`{key}` other than `false` is not supported by `{target}` and cannot be honoured on `{alias}`"
         ),
@@ -258,6 +281,124 @@ fn check_compat_reply_subject_prefix(
             "subject_prefix",
         )),
     }
+}
+
+/// One entry of a legacy `paths` list as a normal workspace path. A lease covers a path and all
+/// that is below it, so `dir`, `dir/**` and `dir/**/*` are the same; any other pattern is refused.
+fn compat_path(alias: &str, target: &str, entry: &JsonValue) -> Result<String, CompatArgError> {
+    const SUBTREE_TAILS: [&str; 2] = ["/**/*", "/**"];
+    const GLOB_CHARS: [char; 4] = ['*', '?', '[', '{'];
+    let refuse = |why: String| refuse_compat_arg(alias, target, "paths", why);
+    let Some(pattern) = entry.as_str() else {
+        return Err(refuse(
+            "`paths` entries must be non-empty relative path strings".into(),
+        ));
+    };
+    let body = SUBTREE_TAILS
+        .iter()
+        .find_map(|tail| pattern.strip_suffix(tail))
+        .unwrap_or(pattern);
+    if body.contains(GLOB_CHARS) {
+        return Err(refuse(format!(
+            "`paths` glob patterns (including `dir/*`, which matches only direct children) are not supported; `{target}` takes a path or subtree (`dir`, `dir/**`, `dir/**/*`), so use `dir/**` for a subtree"
+        )));
+    }
+    crate::atlas::workspace_path(body).map_err(|why| {
+        refuse(format!(
+            "`paths`: {why}. Name a path below the workspace root, such as `src/a` or `src/a/**`"
+        ))
+    })
+}
+
+/// The one path of a legacy `paths` list for a method that takes one path per call. A longer list
+/// is refused, never cut, and so is a missing one, which the old tools read as every reservation.
+fn one_compat_path(
+    alias: &str,
+    target: &str,
+    given: Option<&JsonValue>,
+) -> Result<String, CompatArgError> {
+    let refuse = |why: String| Err(refuse_compat_arg(alias, target, "paths", why));
+    match given {
+        None | Some(JsonValue::Null) if target == "lease.acquire" => {
+            refuse("missing `paths` (must be a single-path list `[path]`)".into())
+        }
+        None | Some(JsonValue::Null) => refuse(format!(
+            "missing `paths`: `{alias}` would mean every reservation of the agent, but `{target}` takes one path per call; name it as `[path]`"
+        )),
+        Some(JsonValue::Array(items)) => match items.as_slice() {
+            [only] => compat_path(alias, target, only),
+            [] => refuse("`paths` must name one path (got an empty list)".into()),
+            more => refuse(format!(
+                "`paths` named {} paths, but `{target}` takes one path per call; call it once for each path",
+                more.len()
+            )),
+        },
+        Some(_) => refuse("`paths` must be a single-path list `[path]`".into()),
+    }
+}
+
+/// A legacy number of seconds as milliseconds in decimal text. Nothing is clamped: a number that
+/// the native method does not take is refused there.
+fn compat_seconds_as_ms(
+    alias: &str,
+    target: &str,
+    key: &str,
+    given: Option<&JsonValue>,
+    default_seconds: u64,
+) -> Result<JsonValue, CompatArgError> {
+    let seconds = match given {
+        None | Some(JsonValue::Null) => Some(default_seconds),
+        Some(JsonValue::Int(n)) => u64::try_from(*n).ok(),
+        Some(JsonValue::Wide(n)) => Some(*n),
+        Some(_) => None,
+    };
+    let Some(seconds) = seconds else {
+        return Err(refuse_compat_arg(
+            alias,
+            target,
+            key,
+            format!("`{key}` must be a non-negative integer number of seconds"),
+        ));
+    };
+    let Some(ms) = seconds.checked_mul(1_000) else {
+        return Err(refuse_compat_arg(
+            alias,
+            target,
+            key,
+            format!("`{key}` overflows milliseconds"),
+        ));
+    };
+    Ok(JsonValue::str_val(ms.to_string()))
+}
+
+/// A legacy search query as the plain text that `mail.search` looks for. One word means nearly the
+/// same in both, and so does one quoted phrase. Several words are joined by AND in the old search,
+/// which also knows operators, prefixes and columns; as plain text they would find nothing, and an
+/// empty answer would be read as "there is no such letter".
+fn compat_search_text(
+    alias: &str,
+    target: &str,
+    given: &JsonValue,
+) -> Result<JsonValue, CompatArgError> {
+    const OPERATORS: [char; 7] = ['"', '*', '(', ')', ':', '^', '+'];
+    let refuse = |why: &str| Err(refuse_compat_arg(alias, target, "query", why.to_owned()));
+    let Some(query) = given.as_str() else {
+        return refuse("`query` must be a text");
+    };
+    let query = query.trim();
+    if let Some(phrase) = query
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        && !phrase.contains('"')
+    {
+        return Ok(JsonValue::str_val(phrase));
+    }
+    if query.contains(char::is_whitespace) || query.contains(OPERATORS) || query.starts_with('-') {
+        return refuse(
+            "`query` with several words, operators or wildcards is not supported: `mail.search` looks for one piece of text exactly as it is given; name one word, or put a phrase in double quotes",
+        );
+    }
+    Ok(JsonValue::str_val(query))
 }
 
 /// Translate legacy Agent Mail arguments for one live §23.7 compatibility alias into
@@ -612,8 +753,6 @@ pub(crate) fn translate_compat_args(
             }
         }
         Method::LeaseAcquire => {
-            const SUBTREE_TAILS: [&str; 2] = ["/**/*", "/**"];
-            const GLOB_CHARS: [char; 4] = ['*', '?', '[', '{'];
             check_allowed(&[
                 "project_key",
                 "agent_name",
@@ -654,120 +793,193 @@ pub(crate) fn translate_compat_args(
                     ));
                 }
             }
-            match obj.get("paths") {
-                None | Some(JsonValue::Null) => {
-                    return Err(refuse_compat_arg(
-                        alias,
-                        target_name,
-                        "paths",
-                        "missing `paths` (must be a single-path list `[path]`)".into(),
-                    ));
-                }
-                Some(JsonValue::Array(items)) if items.len() == 1 => match &items[0] {
-                    JsonValue::Str(pattern) => {
-                        let body = SUBTREE_TAILS
-                            .iter()
-                            .find_map(|tail| pattern.strip_suffix(tail))
-                            .unwrap_or(pattern.as_str());
-                        if body.contains(GLOB_CHARS) {
-                            return Err(refuse_compat_arg(
-                                alias,
-                                target_name,
-                                "paths",
-                                "`paths` glob patterns (including `dir/*`, which matches only direct children) are not supported; `lease.acquire` leases one path or subtree (`dir`, `dir/**`, `dir/**/*`), so use `dir/**` to lease a subtree".into(),
-                            ));
-                        }
-                        let normalized = crate::atlas::workspace_path(body).map_err(|why| {
-                            refuse_compat_arg(
-                                alias,
-                                target_name,
-                                "paths",
-                                format!(
-                                    "`paths`: {why}. Name a path below the workspace root, such as `src/a` or `src/a/**`"
-                                ),
-                            )
-                        })?;
-                        out.insert("path".into(), JsonValue::str_val(normalized));
-                    }
-                    _ => {
-                        return Err(refuse_compat_arg(
-                            alias,
-                            target_name,
-                            "paths",
-                            "`paths` entries must be non-empty relative path strings".into(),
-                        ));
-                    }
-                },
-                Some(JsonValue::Array(items)) if items.is_empty() => {
-                    return Err(refuse_compat_arg(
-                        alias,
-                        target_name,
-                        "paths",
-                        "`paths` must name one path (got an empty list)".into(),
-                    ));
-                }
-                Some(JsonValue::Array(items)) => {
-                    return Err(refuse_compat_arg(
-                        alias,
-                        target_name,
-                        "paths",
-                        format!(
-                            "`paths` named {} paths, but `lease.acquire` leases one path per call; acquire one path at a time",
-                            items.len()
-                        ),
-                    ));
-                }
-                Some(_) => {
-                    return Err(refuse_compat_arg(
-                        alias,
-                        target_name,
-                        "paths",
-                        "`paths` must be a single-path list `[path]`".into(),
-                    ));
-                }
-            }
-            match obj.get("ttl_seconds") {
-                None | Some(JsonValue::Null) => {
-                    let default_ms = DEFAULT_COMPAT_LEASE_TTL_SECONDS * 1_000;
-                    out.insert("ttl_ms".into(), JsonValue::str_val(default_ms.to_string()));
-                }
-                Some(JsonValue::Int(secs)) if *secs >= 0 => {
-                    let Some(ms) = u64::try_from(*secs).ok().and_then(|s| s.checked_mul(1_000))
-                    else {
-                        return Err(refuse_compat_arg(
-                            alias,
-                            target_name,
-                            "ttl_seconds",
-                            "`ttl_seconds` overflows milliseconds".into(),
-                        ));
-                    };
-                    out.insert("ttl_ms".into(), JsonValue::str_val(ms.to_string()));
-                }
-                Some(JsonValue::Wide(secs)) => {
-                    let Some(ms) = secs.checked_mul(1_000) else {
-                        return Err(refuse_compat_arg(
-                            alias,
-                            target_name,
-                            "ttl_seconds",
-                            "`ttl_seconds` overflows milliseconds".into(),
-                        ));
-                    };
-                    out.insert("ttl_ms".into(), JsonValue::str_val(ms.to_string()));
-                }
-                Some(_) => {
-                    return Err(refuse_compat_arg(
-                        alias,
-                        target_name,
-                        "ttl_seconds",
-                        "`ttl_seconds` must be a non-negative integer number of seconds".into(),
-                    ));
-                }
-            }
+            let path = one_compat_path(alias, target_name, obj.get("paths"))?;
+            out.insert("path".into(), JsonValue::str_val(path));
+            let ttl = compat_seconds_as_ms(
+                alias,
+                target_name,
+                "ttl_seconds",
+                obj.get("ttl_seconds"),
+                DEFAULT_COMPAT_LEASE_TTL_SECONDS,
+            )?;
+            out.insert("ttl_ms".into(), ttl);
             if let Some(idem) = obj
                 .get("idempotency_key")
                 .filter(|v| **v != JsonValue::Null)
             {
                 out.insert("idempotency_key".into(), idem.clone());
+            }
+        }
+        Method::LeaseRenew | Method::LeaseRelease => {
+            let renews = target == Method::LeaseRenew;
+            check_allowed(if renews {
+                &[
+                    "project_key",
+                    "agent_name",
+                    "extend_seconds",
+                    "paths",
+                    "file_reservation_ids",
+                ]
+            } else {
+                &["project_key", "agent_name", "paths", "file_reservation_ids"]
+            })?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            check_compat_identity(
+                alias,
+                target_name,
+                "agent_name",
+                obj.get("agent_name"),
+                caller_principal,
+            )?;
+            check_compat_null_only(
+                alias,
+                target_name,
+                "file_reservation_ids",
+                obj.get("file_reservation_ids"),
+            )?;
+            let path = one_compat_path(alias, target_name, obj.get("paths"))?;
+            out.insert("path".into(), JsonValue::str_val(path));
+            if renews {
+                // The old tool adds to the end that the reservation has; `lease.renew` counts from
+                // now and never shortens. So the lease holds at least as long from now as asked,
+                // and the receipt says until when.
+                let ttl = compat_seconds_as_ms(
+                    alias,
+                    target_name,
+                    "extend_seconds",
+                    obj.get("extend_seconds"),
+                    DEFAULT_COMPAT_LEASE_EXTEND_SECONDS,
+                )?;
+                out.insert("ttl_ms".into(), ttl);
+            }
+        }
+        Method::LeaseCheck => {
+            check_allowed(&["project_key", "agent_name", "paths"])?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            check_compat_identity(
+                alias,
+                target_name,
+                "agent_name",
+                obj.get("agent_name"),
+                caller_principal,
+            )?;
+            match obj.get("paths") {
+                None | Some(JsonValue::Null) => {}
+                Some(JsonValue::Array(items)) => {
+                    let paths = items
+                        .iter()
+                        .map(|entry| compat_path(alias, target_name, entry).map(JsonValue::str_val))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    out.insert("paths".into(), JsonValue::Array(paths));
+                }
+                Some(_) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "paths",
+                        "`paths` must be a list of paths".into(),
+                    ));
+                }
+            }
+        }
+        Method::MailSearch => {
+            const FILTERS: [&str; 14] = [
+                "sender",
+                "sender_name",
+                "from_agent",
+                "recipient_kind",
+                "importance",
+                "thread_id",
+                "date_start",
+                "date_end",
+                "date_from",
+                "date_to",
+                "after",
+                "before",
+                "since",
+                "until",
+            ];
+            let mut allowed = vec![
+                "project_key",
+                "query",
+                "limit",
+                "offset",
+                "cursor",
+                "ranking",
+                "explain",
+                "include_body_md",
+            ];
+            allowed.extend(FILTERS);
+            check_allowed(&allowed)?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            for key in FILTERS {
+                check_compat_null_only(alias, target_name, key, obj.get(key))?;
+            }
+            check_compat_false_flag(alias, target_name, "explain", obj.get("explain"))?;
+            if !matches!(
+                obj.get("offset"),
+                None | Some(JsonValue::Null | JsonValue::Int(0))
+            ) {
+                return Err(refuse_unhonourable_compat_key(alias, target_name, "offset"));
+            }
+            match obj.get("ranking") {
+                None | Some(JsonValue::Null) => {}
+                Some(JsonValue::Str(order)) if order == "recency" => {}
+                Some(_) => {
+                    return Err(refuse_unhonourable_compat_key(
+                        alias,
+                        target_name,
+                        "ranking",
+                    ));
+                }
+            }
+            if let Some(query) = obj.get("query").filter(|v| **v != JsonValue::Null) {
+                let text = compat_search_text(alias, target_name, query)?;
+                out.insert("query".into(), text);
+            }
+            let limit = obj.get("limit").filter(|v| **v != JsonValue::Null);
+            let limit = limit
+                .cloned()
+                .unwrap_or(JsonValue::Int(DEFAULT_COMPAT_SEARCH_LIMIT));
+            out.insert("limit".into(), limit);
+            // The old tool leaves the bodies out unless it is asked for them.
+            match obj.get("include_body_md") {
+                None | Some(JsonValue::Null) => {
+                    out.insert("include_bodies".into(), JsonValue::Bool(false));
+                }
+                Some(JsonValue::Bool(wanted)) => {
+                    out.insert("include_bodies".into(), JsonValue::Bool(*wanted));
+                }
+                Some(_) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "include_body_md",
+                        "`include_body_md` must be `true` or `false`".into(),
+                    ));
+                }
+            }
+            let cursor = match obj.get("cursor") {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::Str(token)) => Some(token.parse::<u64>().ok()),
+                Some(token) => Some(token.as_u64()),
+            };
+            match cursor {
+                None => {}
+                Some(Some(before)) => {
+                    out.insert(
+                        "before_cursor".into(),
+                        JsonValue::str_val(before.to_string()),
+                    );
+                }
+                Some(None) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "cursor",
+                        "`cursor` must be the `next_cursor` of an earlier answer".into(),
+                    ));
+                }
             }
         }
         _ => {
@@ -8645,10 +8857,10 @@ mod tests {
             ("acknowledge_message", "mail.ack", true),
             ("mark_message_read", "mail.mark_read", true),
             ("file_reservation_paths", "lease.acquire", true),
-            ("renew_file_reservations", "lease.renew", false),
-            ("release_file_reservations", "lease.release", false),
+            ("renew_file_reservations", "lease.renew", true),
+            ("release_file_reservations", "lease.release", true),
             ("force_release_file_reservation", "lease.revoke", false),
-            ("check_file_reservation_conflicts", "lease.check", false),
+            ("check_file_reservation_conflicts", "lease.check", true),
             ("acquire_build_slot", "slot.acquire", false),
             ("renew_build_slot", "slot.renew", false),
             ("release_build_slot", "slot.release", false),
@@ -8656,7 +8868,7 @@ mod tests {
             ("respond_contact", "mail.contact.respond", false),
             ("set_contact_policy", "mail.contact.policy", false),
             ("list_contacts", "mail.contact.list", false),
-            ("search_messages", "mail.search", false),
+            ("search_messages", "mail.search", true),
             ("whois", "agent.show", false),
         ];
 
@@ -8705,6 +8917,139 @@ mod tests {
                     "non-live alias `{legacy}` -> `{expected_target}` is now in CONTRACTS; update table"
                 );
             }
+        }
+    }
+
+    /// `fos-lvb12.1`: the old names of `lease.renew`, `lease.release`, `lease.check` and
+    /// `mail.search`. What is accepted keeps its old meaning; what the native method cannot do is
+    /// refused under the name that the caller used. Two mistakes would be silent: a release without
+    /// `paths` (the old tool gives everything back) and a search for several words (as plain text
+    /// it finds nothing, which reads as "there is no such letter").
+    #[test]
+    fn fos_lvb12_1_old_lease_and_search_arguments_keep_their_meaning_or_are_refused() {
+        use crate::json::parse_json;
+
+        let translated = |alias: &str, args: &str| {
+            let target = Method::named(resolve_compat_alias(alias).unwrap()).unwrap();
+            let args = parse_json(args).unwrap();
+            translate_compat_args(alias, target, &args, "ann", None, "op-1")
+        };
+        let renew = "renew_file_reservations";
+        let release = "release_file_reservations";
+        let check = "check_file_reservation_conflicts";
+        let search = "search_messages";
+        for (alias, args, native) in [
+            (
+                renew,
+                r#"{"paths":["src/a/**"]}"#,
+                r#"{"path":"src/a","ttl_ms":"1800000"}"#,
+            ),
+            (
+                renew,
+                r#"{"agent_name":"ann","extend_seconds":7200,"paths":["./src//a/"],"file_reservation_ids":null}"#,
+                r#"{"path":"src/a","ttl_ms":"7200000"}"#,
+            ),
+            (
+                release,
+                r#"{"agent_name":"ann","paths":["src/a"]}"#,
+                r#"{"path":"src/a"}"#,
+            ),
+            (
+                check,
+                r#"{"agent_name":"ann","paths":["a/**","b/**/*","c.rs"]}"#,
+                r#"{"paths":["a","b","c.rs"]}"#,
+            ),
+            (
+                search,
+                r#"{"query":" needle "}"#,
+                r#"{"query":"needle","limit":20,"include_bodies":false}"#,
+            ),
+            (
+                search,
+                r#"{"query":"\"build plan\"","limit":5,"cursor":"17","offset":0,"ranking":"recency","explain":false,"include_body_md":true,"sender":null}"#,
+                r#"{"query":"build plan","limit":5,"before_cursor":"17","include_bodies":true}"#,
+            ),
+        ] {
+            assert_eq!(
+                translated(alias, args),
+                Ok(parse_json(native).unwrap()),
+                "{alias} {args}"
+            );
+        }
+        for (alias, argument, args) in [
+            (renew, "paths", r#"{"extend_seconds":600}"#),
+            (renew, "paths", r#"{"paths":["a","b"]}"#),
+            (
+                renew,
+                "extend_seconds",
+                r#"{"paths":["a"],"extend_seconds":-1}"#,
+            ),
+            (
+                renew,
+                "extend_seconds",
+                r#"{"paths":["a"],"extend_seconds":"60"}"#,
+            ),
+            (
+                renew,
+                "file_reservation_ids",
+                r#"{"file_reservation_ids":[7]}"#,
+            ),
+            (release, "paths", "{}"),
+            (release, "paths", r#"{"paths":null}"#),
+            (release, "paths", r#"{"paths":[]}"#),
+            (release, "paths", r#"{"paths":["src/*.rs"]}"#),
+            (
+                release,
+                "file_reservation_ids",
+                r#"{"paths":["a"],"file_reservation_ids":[7]}"#,
+            ),
+            (
+                release,
+                "extend_seconds",
+                r#"{"paths":["a"],"extend_seconds":60}"#,
+            ),
+            (check, "paths", r#"{"paths":"a"}"#),
+            (check, "paths", r#"{"paths":["a","b/*"]}"#),
+            (check, "paths", r#"{"paths":["a","../b"]}"#),
+            (check, "paths", r#"{"paths":["a",7]}"#),
+            (search, "query", r#"{"query":"build plan"}"#),
+            (search, "query", r#"{"query":"migrat*"}"#),
+            (search, "query", r#"{"query":"\"a\" \"b\""}"#),
+            (search, "query", r#"{"query":"subject:plan"}"#),
+            (search, "query", r#"{"query":"-plan"}"#),
+            (search, "query", r#"{"query":7}"#),
+            (search, "offset", r#"{"query":"a","offset":20}"#),
+            (search, "ranking", r#"{"query":"a","ranking":"relevance"}"#),
+            (search, "explain", r#"{"query":"a","explain":true}"#),
+            (search, "cursor", r#"{"query":"a","cursor":"next"}"#),
+            (search, "cursor", r#"{"query":"a","cursor":-1}"#),
+            (
+                search,
+                "include_body_md",
+                r#"{"query":"a","include_body_md":"yes"}"#,
+            ),
+            (search, "sender", r#"{"query":"a","sender":"bob"}"#),
+            (
+                search,
+                "sender_name",
+                r#"{"query":"a","sender_name":"ann"}"#,
+            ),
+            (search, "importance", r#"{"query":"a","importance":"high"}"#),
+            (search, "since", r#"{"query":"a","since":"2026-12-27"}"#),
+            (search, "thread_id", r#"{"query":"a","thread_id":"bd-1"}"#),
+        ] {
+            let refused = translated(alias, args).expect_err(args);
+            assert_eq!(
+                refused.argument.as_deref(),
+                Some(argument),
+                "{alias} {args}"
+            );
+            let named = format!("`{argument}`");
+            assert!(
+                refused.message.contains(&named) && refused.message.contains(alias),
+                "{alias} {args}: {}",
+                refused.message
+            );
         }
     }
 

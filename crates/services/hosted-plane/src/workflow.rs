@@ -2447,25 +2447,32 @@ pub fn workspace_lease_acquire<'a>(
     )
 }
 
+/// Holder name shown to a contending caller on the hosted plane (`fos-rf41`):
+/// shared by `LEASE_CONFLICT` refusals and `lease.check` so holder visibility
+/// matches everywhere and the holder's `reason` is never exposed. The hosted
+/// plane has one clearance level; clearance-based redaction belongs to the native side.
+pub(crate) fn visible_conflict_holder(lease: &Lease) -> &str {
+    lease.holder.as_str()
+}
+
 /// The refusal of a change to `path`, which `author` chose and which this lease
 /// of somebody else covers.
 pub(crate) fn lease_conflict(path: &str, author: &str, lease: &Lease) -> WorkflowError {
-    WorkflowError::new(
-        "LEASE_CONFLICT",
-        format!(
-            "`{}` holds a lease on this path ({}). `evidence` names both paths",
-            lease.holder, lease.lease_id
-        ),
-        JsonValue::obj(vec![
-            ("path", reply::untrusted(path, author)),
-            ("leased_path", reply::untrusted(&lease.path, &lease.holder)),
-            ("holder", JsonValue::str_val(&lease.holder)),
-            ("lease_id", JsonValue::str_val(&lease.lease_id)),
-            ("fence_token", JsonValue::Int(lease.fence_token as i64)),
-            ("expires_at_ms", lease.end_json()),
-            ("advisory_only", JsonValue::Bool(true)),
-        ]),
-    )
+    let who = visible_conflict_holder(lease);
+    let message = format!(
+        "`{who}` holds a lease on this path ({}). `evidence` names both paths",
+        lease.lease_id
+    );
+    let evidence = vec![
+        ("path", reply::untrusted(path, author)),
+        ("leased_path", reply::untrusted(&lease.path, &lease.holder)),
+        ("holder", JsonValue::str_val(who)),
+        ("lease_id", JsonValue::str_val(&lease.lease_id)),
+        ("fence_token", JsonValue::Int(lease.fence_token as i64)),
+        ("expires_at_ms", lease.end_json()),
+        ("advisory_only", JsonValue::Bool(true)),
+    ];
+    WorkflowError::new("LEASE_CONFLICT", message, JsonValue::obj(evidence))
 }
 
 /// The leases of other agents that a change of these files goes against. Without
@@ -2501,6 +2508,105 @@ fn overridden_leases<'p>(
 fn end_of_lease(now: u64, ttl_ms: Option<u64>) -> Result<u64, WorkflowError> {
     lease_end(now, ttl_ms)
         .map_err(|why| WorkflowError::new("INVALID_ARGUMENT", why, JsonValue::Null))
+}
+
+/// Prepared renewal shared by `lease.renew` and `workspace.lease.renew`.
+pub(crate) struct PreparedLeaseRenew {
+    pub(crate) lease: Lease,
+    pub(crate) event: JsonValue,
+}
+
+/// Prepared release shared by `lease.release` and `workspace.lease.release`.
+pub(crate) struct PreparedLeaseRelease {
+    pub(crate) lease: Lease,
+    pub(crate) event: JsonValue,
+}
+
+/// Shared lease renewal logic for both `lease.renew` and `workspace.lease.renew`:
+/// validates TTL, checks `own_lease` (`LEASE_NOT_HELD` / `LEASE_HOLDER_MISMATCH`),
+/// and builds the monotonic `lease.renew` event and updated lease snapshot.
+pub(crate) fn prepare_lease_renew(
+    leases: &LeaseTable,
+    agent: &str,
+    norm_path: &str,
+    now: u64,
+    ttl_ms: Option<u64>,
+) -> Result<PreparedLeaseRenew, WorkflowError> {
+    let until = end_of_lease(now, ttl_ms)?;
+    let existing = own_lease(leases, agent, norm_path, now)?;
+    let event = existing.renewal(until);
+    let mut lease = existing.clone();
+    lease.expires_at_ms = lease.expires_at_ms.map(|end| end.max(until));
+    Ok(PreparedLeaseRenew { lease, event })
+}
+
+/// Shared lease release logic for both `lease.release` and `workspace.lease.release`:
+/// checks `own_lease` (`LEASE_NOT_HELD` / `LEASE_HOLDER_MISMATCH`) and builds
+/// the `lease.release` event.
+pub(crate) fn prepare_lease_release(
+    leases: &LeaseTable,
+    agent: &str,
+    norm_path: &str,
+    now: u64,
+) -> Result<PreparedLeaseRelease, WorkflowError> {
+    let lease = own_lease(leases, agent, norm_path, now)?.clone();
+    let event = lease.release_event();
+    Ok(PreparedLeaseRelease { lease, event })
+}
+
+/// Read-only lease check over one snapshot of `leases` for `agent` at `now` (`lease.check`,
+/// `fos-rf41`). Writes nothing, counts expired leases as `free`, omits holder reasons, and
+/// surfaces `holder` through the same `visible_conflict_holder` policy as `LEASE_CONFLICT`.
+pub(crate) fn check_leases_in_table(
+    leases: &LeaseTable,
+    agent: &str,
+    norm_paths: &[String],
+    now: u64,
+) -> JsonValue {
+    let entries: Vec<JsonValue> = norm_paths
+        .iter()
+        .map(|norm_path| {
+            if let Some(other) = leases.in_the_way(agent, norm_path, now) {
+                let mut fields = vec![
+                    ("path", JsonValue::str_val(norm_path)),
+                    ("status", JsonValue::str_val("held")),
+                    ("leased_path", reply::untrusted(&other.path, &other.holder)),
+                    ("holder", JsonValue::str_val(visible_conflict_holder(other))),
+                    ("lease_id", JsonValue::str_val(&other.lease_id)),
+                    ("fence_token", JsonValue::from(other.fence_token)),
+                ];
+                if other.expires_at_ms.is_some() {
+                    fields.push(("expires_at_ms", other.end_json()));
+                }
+                JsonValue::obj(fields)
+            } else if let Some(own) = leases
+                .covering(norm_path, now)
+                .filter(|lease| lease.holder == agent)
+            {
+                let mut fields = vec![
+                    ("path", JsonValue::str_val(norm_path)),
+                    ("status", JsonValue::str_val("own")),
+                    ("leased_path", reply::untrusted(&own.path, &own.holder)),
+                    ("holder", JsonValue::str_val(&own.holder)),
+                    ("lease_id", JsonValue::str_val(&own.lease_id)),
+                    ("fence_token", JsonValue::from(own.fence_token)),
+                ];
+                if own.expires_at_ms.is_some() {
+                    fields.push(("expires_at_ms", own.end_json()));
+                }
+                JsonValue::obj(fields)
+            } else {
+                JsonValue::obj(vec![
+                    ("path", JsonValue::str_val(norm_path)),
+                    ("status", JsonValue::str_val("free")),
+                ])
+            }
+        })
+        .collect();
+    JsonValue::obj(vec![
+        ("count", JsonValue::from(entries.len() as u64)),
+        ("entries", JsonValue::Array(entries)),
+    ])
 }
 
 /// The caller's own live lease on exactly this path.
@@ -2723,22 +2829,12 @@ fn release_in(
     let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
 
-    let existing = own_lease(&proj.active_leases, agent, &norm_path, now)?.clone();
+    let prepared = prepare_lease_release(&proj.active_leases, agent, &norm_path, now)?;
     drop(proj);
 
     let op_id = format!("op-lease-rel-{}", witness.head_seq() + 1);
     let rec = witness
-        .append(
-            &op_id,
-            agent,
-            WitnessKind::SessionEvent,
-            JsonValue::obj(vec![
-                ("event", JsonValue::str_val("lease.release")),
-                ("path", JsonValue::str_val(&norm_path)),
-                ("lease_id", JsonValue::str_val(&existing.lease_id)),
-                ("fence_token", JsonValue::Int(existing.fence_token as i64)),
-            ]),
-        )
+        .append(&op_id, agent, WitnessKind::SessionEvent, prepared.event)
         .map_err(WorkflowError::from_plane)?;
     let digest = writer.cut_digest()?;
     Ok(ok_envelope(
@@ -2746,7 +2842,7 @@ fn release_in(
         JsonValue::obj(vec![
             ("released", JsonValue::Bool(true)),
             ("path", JsonValue::str_val(&norm_path)),
-            ("lease_id", JsonValue::str_val(&existing.lease_id)),
+            ("lease_id", JsonValue::str_val(&prepared.lease.lease_id)),
             ("witness_seq", JsonValue::Int(rec.seq as i64)),
             ("atlas_cut_digest", JsonValue::str_val(digest)),
         ]),
@@ -2764,7 +2860,6 @@ pub fn workspace_lease_renew<'a>(
     validate_agent_name(agent)?;
     let mut writer = WorkspaceWriter::new(profile.into(), workspace_root);
     let now = writer.profile.now();
-    let until = end_of_lease(now, ttl_ms)?;
     let ws = WorkspaceJail::open(workspace_root)?;
     let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
     let profile = writer.profile;
@@ -2772,24 +2867,24 @@ pub fn workspace_lease_renew<'a>(
     ensure_disjoint_roots(jail, &ws)?;
     let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
-    let renewal = own_lease(&proj.active_leases, agent, &norm_path, now)?.renewal(until);
+    let prepared = prepare_lease_renew(&proj.active_leases, agent, &norm_path, now, ttl_ms)?;
     drop(proj);
     let op_id = format!("op-lease-renew-{}", witness.head_seq() + 1);
     let rec = witness
-        .append(&op_id, agent, WitnessKind::SessionEvent, renewal)
+        .append(&op_id, agent, WitnessKind::SessionEvent, prepared.event)
         .map_err(WorkflowError::from_plane)?;
-    let proj = projection_of(profile, witness.records())?;
-    let lease = own_lease(&proj.active_leases, agent, &norm_path, now)?.clone();
-    drop(proj);
     let digest = writer.cut_digest()?;
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
             ("path", JsonValue::str_val(&norm_path)),
-            ("lease_id", JsonValue::str_val(&lease.lease_id)),
+            ("lease_id", JsonValue::str_val(&prepared.lease.lease_id)),
             ("holder", JsonValue::str_val(agent)),
-            ("fence_token", JsonValue::Int(lease.fence_token as i64)),
-            ("expires_at_ms", lease.end_json()),
+            (
+                "fence_token",
+                JsonValue::Int(prepared.lease.fence_token as i64),
+            ),
+            ("expires_at_ms", prepared.lease.end_json()),
             ("advisory_only", JsonValue::Bool(true)),
             ("witness_seq", JsonValue::Int(rec.seq as i64)),
             ("atlas_cut_digest", JsonValue::str_val(digest)),

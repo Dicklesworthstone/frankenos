@@ -9681,10 +9681,10 @@ mod tests {
         ("acknowledge_message", "mail.ack", true),
         ("mark_message_read", "mail.mark_read", true),
         ("file_reservation_paths", "lease.acquire", true),
-        ("renew_file_reservations", "lease.renew", false),
-        ("release_file_reservations", "lease.release", false),
+        ("renew_file_reservations", "lease.renew", true),
+        ("release_file_reservations", "lease.release", true),
         ("force_release_file_reservation", "lease.revoke", false),
-        ("check_file_reservation_conflicts", "lease.check", false),
+        ("check_file_reservation_conflicts", "lease.check", true),
         ("acquire_build_slot", "slot.acquire", false),
         ("renew_build_slot", "slot.renew", false),
         ("release_build_slot", "slot.release", false),
@@ -9692,7 +9692,7 @@ mod tests {
         ("respond_contact", "mail.contact.respond", false),
         ("set_contact_policy", "mail.contact.policy", false),
         ("list_contacts", "mail.contact.list", false),
-        ("search_messages", "mail.search", false),
+        ("search_messages", "mail.search", true),
         ("whois", "agent.show", false),
     ];
 
@@ -9706,8 +9706,8 @@ mod tests {
     #[test]
     fn fos_lvb12_1_every_compat_alias_runs_native_or_refuses_unsupported_over_mcp_sock() {
         const EXPECTED_ALIAS_ROWS: usize = 23;
-        const EXPECTED_LIVE_ROWS: usize = 7;
-        const EXPECTED_UNSUPPORTED_ROWS: usize = 16;
+        const EXPECTED_LIVE_ROWS: usize = 11;
+        const EXPECTED_UNSUPPORTED_ROWS: usize = 12;
 
         let expected_pairs: Vec<(&str, &str)> = HANDWRITTEN_COMPAT_ALIASES
             .iter()
@@ -9892,6 +9892,61 @@ mod tests {
                             ("idempotency_key", text("k-row-lease")),
                         ]),
                     ),
+                    "renew_file_reservations" => (
+                        ("ann", ann_secret_a.as_str(), true),
+                        ("ann", ann_secret_n.as_str(), true),
+                        J::obj(vec![
+                            ("agent_name", text("ann")),
+                            ("extend_seconds", J::Int(600)),
+                            ("paths", J::Array(vec![text("src/net/**")])),
+                        ]),
+                        J::obj(vec![("path", text("src/net")), ("ttl_ms", text("600000"))]),
+                    ),
+                    "release_file_reservations" => {
+                        // A lease of its own: `src/net` is still needed below.
+                        for (sock, secret) in [(&sock_a, &ann_secret_a), (&sock_n, &ann_secret_n)] {
+                            let args = J::obj(vec![("path", text("docs/x"))]);
+                            let taken = request_as(
+                                sock,
+                                ("ann", secret.as_str(), true),
+                                &tool_req(149, "op-prep-release", "fos_lease_acquire", args),
+                            )
+                            .unwrap();
+                            let failed = taken.get("result").and_then(|r| r.get("isError"));
+                            assert_eq!(failed, Some(&J::Bool(false)), "{taken:?}");
+                        }
+                        (
+                            ("ann", ann_secret_a.as_str(), true),
+                            ("ann", ann_secret_n.as_str(), true),
+                            J::obj(vec![("paths", J::Array(vec![text("docs/x")]))]),
+                            J::obj(vec![("path", text("docs/x"))]),
+                        )
+                    }
+                    "check_file_reservation_conflicts" => (
+                        ("bob", bob_secret_a.as_str(), true),
+                        ("bob", bob_secret_n.as_str(), true),
+                        J::obj(vec![
+                            ("agent_name", text("bob")),
+                            (
+                                "paths",
+                                J::Array(vec![text("src/net/a.rs"), text("docs/x/**/*")]),
+                            ),
+                        ]),
+                        J::obj(vec![(
+                            "paths",
+                            J::Array(vec![text("src/net/a.rs"), text("docs/x")]),
+                        )]),
+                    ),
+                    "search_messages" => (
+                        ("bob", bob_secret_a.as_str(), true),
+                        ("bob", bob_secret_n.as_str(), true),
+                        J::obj(vec![("query", text("ALIAS-body"))]),
+                        J::obj(vec![
+                            ("query", text("ALIAS-body")),
+                            ("limit", J::Int(20)),
+                            ("include_bodies", J::Bool(false)),
+                        ]),
+                    ),
                     other => {
                         panic!("unexpected live compat alias `{other}` -> `{expected_target}`")
                     }
@@ -9961,6 +10016,29 @@ mod tests {
                             .unwrap()
                             .is_empty(),
                         "{bob_after_ack:?}"
+                    );
+                } else if legacy == "renew_file_reservations" {
+                    // 600 seconds from now, where the lease had 120.
+                    let end = string(data, "expires_at_ms");
+                    assert_eq!(end, Some("1700000600000"), "{alias_rep:?}");
+                } else if legacy == "release_file_reservations" {
+                    assert_eq!(data.get("released"), Some(&J::Bool(true)), "{alias_rep:?}");
+                    assert_eq!(string(data, "path"), Some("docs/x"), "{alias_rep:?}");
+                } else if legacy == "check_file_reservation_conflicts" {
+                    let entries = data.get("entries").and_then(J::as_array).unwrap();
+                    let states: Vec<_> = entries.iter().map(|e| string(e, "status")).collect();
+                    assert_eq!(states, [Some("held"), Some("free")], "{alias_rep:?}");
+                    assert_eq!(string(&entries[0], "holder"), Some("ann"), "{alias_rep:?}");
+                } else if legacy == "search_messages" {
+                    // Found by its body, in other letters, after the letter was acknowledged.
+                    assert_eq!(string(data, "count"), Some("1"), "{alias_rep:?}");
+                    let hits = data.get("messages").and_then(J::as_array).unwrap();
+                    let id = string(&hits[0], "message_id");
+                    assert_eq!(id, Some(sent_msg_id.as_str()), "{alias_rep:?}");
+                    let wire = alias_rep.to_canonical_string();
+                    assert!(
+                        !wire.contains("alias-body"),
+                        "nobody asked for bodies: {wire}"
                     );
                 } else if legacy == "mark_message_read" {
                     assert_eq!(data.get("read"), Some(&J::Bool(true)), "{alias_rep:?}");
@@ -10756,6 +10834,33 @@ mod tests {
                 ]),
                 false,
             ),
+            (
+                "renew_file_reservations",
+                "file_reservation_ids",
+                J::obj(vec![("file_reservation_ids", J::Array(vec![J::Int(7)]))]),
+                false,
+            ),
+            (
+                "release_file_reservations",
+                "paths",
+                J::obj(vec![("agent_name", text("ann"))]),
+                false,
+            ),
+            (
+                "check_file_reservation_conflicts",
+                "agent_name",
+                J::obj(vec![
+                    ("agent_name", text("bob")),
+                    ("paths", J::Array(vec![text("src/a")])),
+                ]),
+                true,
+            ),
+            (
+                "search_messages",
+                "query",
+                J::obj(vec![("query", text("build AND plan"))]),
+                false,
+            ),
         ];
 
         for (idx, (alias, expected_arg, args, is_identity)) in cases.into_iter().enumerate() {
@@ -10943,6 +11048,17 @@ mod tests {
                     "fos_mail_mark_read",
                     J::obj(vec![("message_id", text(&target_msg_id))]),
                     J::obj(vec![("message_id", text(&target_msg_id))]),
+                ),
+                (
+                    "op-str-search",
+                    "search_messages",
+                    "fos_mail_search",
+                    J::obj(vec![("query", text("secret")), ("limit", J::Int(50))]),
+                    J::obj(vec![
+                        ("query", text("secret")),
+                        ("limit", J::Int(50)),
+                        ("include_bodies", J::Bool(false)),
+                    ]),
                 ),
             ];
 

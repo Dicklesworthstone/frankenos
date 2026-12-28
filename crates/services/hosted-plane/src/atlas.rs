@@ -62,6 +62,16 @@ impl Lease {
         let until = self.expires_at_ms.map(|end| end.max(until_ms));
         self.event(LEASE_RENEW, until)
     }
+
+    /// The record that gives this lease back (`lease.release` / `workspace.lease.release`).
+    pub fn release_event(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("event", JsonValue::str_val(LEASE_RELEASE)),
+            ("path", JsonValue::str_val(&self.path)),
+            ("lease_id", JsonValue::str_val(&self.lease_id)),
+            ("fence_token", JsonValue::Int(self.fence_token as i64)),
+        ])
+    }
 }
 
 fn end_json(expires_at_ms: Option<u64>) -> JsonValue {
@@ -924,6 +934,8 @@ pub fn method_visibility_policy(method: &str) -> VisibilityPolicy {
         | "exposure.reconcile"
         | "exposure.reserve"
         | "lease.acquire"
+        | "lease.release"
+        | "lease.renew"
         | "log.gap"
         | "oci.import"
         | "oci.materialize"
@@ -1008,6 +1020,103 @@ enum RecordVisibility {
     /// Visible to operators and the session owning the admitting `mail.send` / `mail.reply` op_id.
     MailOp(String),
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KeyedEntry {
+    op_id: String,
+    request_digest: String,
+    receipt: Option<JsonValue>,
+}
+
+/// Outcome of checking an explicit `idempotency_key` across retries that may
+/// arrive with a fresh `op_id`. Shared by mail, leases, and slots (`fos-lvb12`).
+#[derive(Debug)]
+pub(crate) enum KeyedCheck {
+    Unused,
+    Replay(JsonValue),
+    Conflict,
+    Unresolved { op_id: String },
+}
+
+/// Witness-derived index of `(principal, method, idempotency_key)` admissions
+/// from `OpIntent` through `OpCommit`, so an exact retry replays after commit,
+/// a different request conflicts, and an intent without commit forces reconcile
+/// instead of acting a second time on a newer resource.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeyedOps {
+    by_key: BTreeMap<(String, String, String), KeyedEntry>,
+    by_op: BTreeMap<String, (String, String, String)>,
+}
+
+impl KeyedOps {
+    pub(crate) fn begin(
+        &mut self,
+        principal: &str,
+        method: &str,
+        key: &str,
+        op_id: &str,
+        request_digest: &str,
+    ) {
+        let lookup = (principal.to_owned(), method.to_owned(), key.to_owned());
+        if self.by_key.contains_key(&lookup) {
+            return;
+        }
+        self.by_op.insert(op_id.to_owned(), lookup.clone());
+        self.by_key.insert(
+            lookup,
+            KeyedEntry {
+                op_id: op_id.to_owned(),
+                request_digest: request_digest.to_owned(),
+                receipt: None,
+            },
+        );
+    }
+
+    pub(crate) fn commit(&mut self, op_id: &str, receipt: &JsonValue) {
+        let Some(lookup) = self.by_op.get(op_id) else {
+            return;
+        };
+        if let Some(entry) = self.by_key.get_mut(lookup)
+            && entry.op_id == op_id
+            && entry.receipt.is_none()
+        {
+            entry.receipt = Some(receipt.clone());
+        }
+    }
+
+    pub(crate) fn check(
+        &self,
+        principal: &str,
+        method: &str,
+        key: &str,
+        request_digest: &str,
+    ) -> KeyedCheck {
+        let lookup = (principal.to_owned(), method.to_owned(), key.to_owned());
+        let Some(existing) = self.by_key.get(&lookup) else {
+            return KeyedCheck::Unused;
+        };
+        if existing.request_digest != request_digest {
+            return KeyedCheck::Conflict;
+        }
+        let Some(receipt) = &existing.receipt else {
+            return KeyedCheck::Unresolved {
+                op_id: existing.op_id.clone(),
+            };
+        };
+        let mut out = match receipt {
+            JsonValue::Object(fields) => fields.clone(),
+            _ => BTreeMap::new(),
+        };
+        out.insert("op_id".into(), JsonValue::str_val(&existing.op_id));
+        out.insert("replayed".into(), JsonValue::Bool(true));
+        out.insert("effect_repeated".into(), JsonValue::Bool(false));
+        out.insert("request_compared".into(), JsonValue::Bool(true));
+        out.insert("execution_count".into(), JsonValue::from(1_u64));
+        out.insert("receipt".into(), receipt.clone());
+        KeyedCheck::Replay(JsonValue::Object(out))
+    }
+}
+
 /// Strictly derived read catalogue rebuilt from `witness.log`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostedAtlas {
@@ -1015,6 +1124,7 @@ pub struct HostedAtlas {
     pub witness_head_hash: String,
     pub sessions: BTreeMap<String, SessionProjection>,
     pub leases: LeaseTable,
+    pub(crate) keyed_ops: KeyedOps,
     pub mail: BTreeMap<String, MailProjection>,
     pub mail_by_idem: BTreeMap<(String, String), String>,
     mail_index: MailIndex,
@@ -1096,6 +1206,7 @@ impl HostedAtlas {
             witness_head_hash: GENESIS_HASH.to_string(),
             sessions: BTreeMap::new(),
             leases: LeaseTable::default(),
+            keyed_ops: KeyedOps::default(),
             mail: BTreeMap::new(),
             mail_by_idem: BTreeMap::new(),
             mail_index: MailIndex::default(),
@@ -1765,6 +1876,23 @@ impl HostedAtlas {
                         .insert(rec.op_id.clone(), admission);
                 }
                 let receipt = receipt_of_request(rec);
+                if let Some(idem) = rec
+                    .payload
+                    .get("idempotency_key")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                    && let Some(request_digest) = rec
+                        .payload
+                        .get("request_digest")
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.is_empty())
+                {
+                    self.keyed_ops
+                        .begin(&rec.principal, &method, idem, &rec.op_id, request_digest);
+                    if let Some(ref committed) = receipt {
+                        self.keyed_ops.commit(&rec.op_id, committed);
+                    }
+                }
                 self.operations
                     .entry(rec.op_id.clone())
                     .or_insert_with(|| OpProjection {
@@ -1799,12 +1927,34 @@ impl HostedAtlas {
                     )));
                 }
                 let entry = self.operations.entry(rec.op_id.clone()).or_insert_with(|| {
-                    OpProjection::begun(&rec.op_id, &rec.principal, method, rec.seq)
+                    OpProjection::begun(&rec.op_id, &rec.principal, method.clone(), rec.seq)
                 });
                 entry.state = OpLifecycle::Committed;
                 entry.commit_seq = Some(rec.seq);
                 entry.execution_count = entry.execution_count.saturating_add(1);
-                entry.receipt = receipt;
+                entry.receipt = receipt.clone();
+                if let Some(ref commit_receipt) = receipt {
+                    if let Some(idem) = rec
+                        .payload
+                        .get("idempotency_key")
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.is_empty())
+                        && let Some(request_digest) = rec
+                            .payload
+                            .get("request_digest")
+                            .and_then(JsonValue::as_str)
+                            .filter(|s| !s.is_empty())
+                    {
+                        self.keyed_ops.begin(
+                            &rec.principal,
+                            &method,
+                            idem,
+                            &rec.op_id,
+                            request_digest,
+                        );
+                    }
+                    self.keyed_ops.commit(&rec.op_id, commit_receipt);
+                }
                 self.record_session_seq(&rec.principal, rec.seq);
             }
         }
