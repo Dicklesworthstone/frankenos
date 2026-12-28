@@ -252,6 +252,9 @@ ISOLATED = {
     "fos-lab-asupersync": dict(
         root="lab/fos-lab-asupersync",
         network=True,
+        embedding="Simulated",
+        # Its tests print so many rows of each kind, and the report keeps them.
+        rows={"lab02-g1": 20, "lab02-g1-control": 11},
         targets={
             "src/lib.rs": ("lib", "fos_lab_asupersync", None),
             "src/main.rs": ("bin", "fos-lab-asupersync", None),
@@ -265,6 +268,17 @@ ISOLATED = {
                 "fos_tdc8x_a_timer_an_io_event_and_a_wake_come_in_every_order",
                 "fos_tdc8x_a_wake_from_a_foreign_thread_ends_the_run",
                 "fos_tdc8x_the_turn_of_a_cancelled_timer_fires_no_other_one",
+                "fos_v2lyy_a_foreign_wake_is_refused_in_every_turn",
+                "fos_v2lyy_a_foreign_wake_that_changes_nothing_is_refused_too",
+                "fos_v2lyy_a_lost_wake_is_a_fault_of_the_run",
+                "fos_v2lyy_a_replay_refuses_a_record_of_something_else",
+                "fos_v2lyy_a_runtime_that_is_at_work_refuses_everything_else",
+                "fos_v2lyy_a_runtime_that_is_not_admitted_does_not_run",
+                "fos_v2lyy_a_timer_between_two_ticks_fires_in_the_later_one",
+                "fos_v2lyy_a_trace_of_something_else_does_not_pass",
+                "fos_v2lyy_every_trace_is_the_one_that_the_rules_give",
+                "fos_v2lyy_the_seed_also_decides_which_started_task_runs_first",
+                "fos_v2lyy_one_host_thread_runs_at_a_time",
             ],
         },
     ),
@@ -3384,7 +3398,7 @@ def validate_isolated_manifest(isolated_map, *, expected_specs=None, require_all
             seen_suites.add(suite)
             row = fixtures[suite]
             cases = row.get("cases") if isinstance(row, dict) else None
-            want_embedding = "CompileFail" if suite == doc_suite else "Static"
+            want_embedding = "CompileFail" if suite == doc_suite else spec.get("embedding", "Static")
             want_cases = doc[2] if suite == doc_suite else spec["cases"][suite]
             require(isinstance(row, dict)
                     and row.get("embedding") == want_embedding
@@ -3437,7 +3451,7 @@ def freeze_isolated(crate):
         require(isinstance(cases, list) and bool(cases) and len(cases) == len(set(cases))
                 and all(isinstance(c, str) and c for c in cases),
                 f"empty or duplicate {crate} cases")
-        fixtures[suite] = dict(embedding="Static", cases=cases,
+        fixtures[suite] = dict(embedding=spec.get("embedding", "Static"), cases=cases,
                                fixture=sha(ROOT / "crates" / spec["root"] / source))
     doc = _isolated_doctests(spec)
     if doc is not None:
@@ -3479,7 +3493,9 @@ def isolated_commands(remote):
                   "--config", "profile.dev.debug=0", "--config", "profile.test.debug=0"]
         commands[f"{crate}-clippy"] = remote + ["clippy", *common, "--all-targets",
                                                 "--", "-D", "warnings"]
-        commands[f"{crate}-test"] = remote + ["test", *common, "--no-fail-fast"]
+        # Tests that print rows for the report say so. `record` keeps the lines that begin with `row=`.
+        rows = ["--", "--show-output"] if spec.get("rows") else []
+        commands[f"{crate}-test"] = remote + ["test", *common, "--no-fail-fast", *rows]
         # The host never compiles what is behind cfg(target_os = "uefi"), so its clippy says nothing of it.
         for isa in spec.get("uefi", ()):
             commands[f"{crate}-{isa}-uefi-clippy"] = remote + [
@@ -5591,6 +5607,21 @@ def tier0_verdict(log, rc, manifest, arch, efi, builder):
                            {"efi_sha256": efi, "builder_sha256": builder})
 
 
+def with_rows(results, log, wanted):
+    """The verdicts of a suite that has to print so many rows of each kind.
+
+    A test that must not run prints a row `KIND-unrun test=NAME`, and Cargo counts it as failed. If no other test failed,
+    the suite did not run."""
+    unrun = re.findall(r"(?m)^row=[\w-]+-unrun test=(\w+) ", log)
+    failed = re.findall(r"(?m)^test (.+) \.\.\. FAILED$", log)
+    if failed and sorted(failed) == sorted(unrun):
+        return {name: MISSING if verdict == FAIL else verdict for name, verdict in results.items()}
+    printed = Counter(re.findall(r"(?m)^row=([\w-]+) ", log))
+    if any(printed[kind] != count for kind, count in wanted.items()):
+        return {name: MISSING if verdict == PASS else verdict for name, verdict in results.items()}
+    return results
+
+
 def web_verdict(log, rc, fixtures):
     """Each frozen test of the website's kernel passed once, in its own file."""
     passed, name = {name: [] for name in fixtures}, None
@@ -5773,7 +5804,9 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
                 results[target] = verdict_value
         elif target in isolated_tests:
             crate = isolated[isolated_tests[target]]
-            results.update(tests(log, rc, crate["fixtures"], crate["harnesses"], aggregate=target))
+            verdicts = tests(log, rc, crate["fixtures"], crate["harnesses"], aggregate=target)
+            wanted = ISOLATED[isolated_tests[target]].get("rows")
+            results.update(with_rows(verdicts, log, wanted) if wanted else verdicts)
         elif target == "cargo-test":
             # A staged preview with no changed paths still runs --no-overlay.
             # It retains the unrun committed-tree obligation either way.

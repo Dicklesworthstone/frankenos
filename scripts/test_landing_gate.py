@@ -3595,6 +3595,74 @@ class Landing(unittest.TestCase):
                     row = gate.record(expected, name, rc, log)
                     self.assertEqual(gate.judge(expected, dict(manifest=expected, receipts=[row]))[name], want, (rc, log))
 
+    def test_the_report_keeps_the_rows_of_a_suite_that_prints_them(self):
+        commands = gate.isolated_commands(["rch", "exec", "--require-remote", "--", "cargo"])
+        target = "fos-lab-asupersync-test"
+        self.assertEqual({name for name, command in commands.items() if "--show-output" in command}, {target})
+        fixtures = gate.freeze_isolated("fos-lab-asupersync")
+        self.assertEqual(fixtures["lab02"]["embedding"], "Simulated")
+        harnesses = gate.expected_isolated_harnesses("fos-lab-asupersync")
+        isolated = {"fos-lab-asupersync": dict(fixtures=fixtures, harnesses=harnesses)}
+        self.assertTrue(gate.validate_isolated_manifest(isolated))
+        fixtures["lab02"]["embedding"] = "Native"
+        with self.assertRaisesRegex(ValueError, "isolated cases mismatch"):
+            gate.validate_isolated_manifest(isolated)
+
+        row = "row=lab02-g1 embedding=Simulated seed=4 attempt=1"
+        log = signed(commands[target], f"successes:\n\n---- a_test stdout ----\n{row}\nand something else\n")
+        expected = dict(self.expected, commands={target: commands[target]})
+        kept = gate.record(expected, target, 0, log)["log"].splitlines()
+        self.assertEqual([line for line in kept if not line.startswith("[RCH]")], [row])
+
+        fixtures = gate.freeze_isolated("fos-lab-asupersync")
+        cases = fixtures["lab02"]["cases"]
+        expected["isolated"] = {"fos-lab-asupersync": dict(fixtures=fixtures, harnesses=harnesses)}
+
+        def judged(rows, failed=()):
+            lines = []
+            for banner, suite in harnesses.items():
+                path, _, stem = banner.rpartition(" ")
+                names = cases if suite else []
+                bad = [name for name in names if name in failed]
+                lines += [f"   {banner}" if path == "Doc-tests"
+                          else f"     Running {path} (target/debug/deps/{stem}-0123abcd)",
+                          f"running {len(names)} tests",
+                          *(f"test {name} ... {'FAILED' if name in bad else 'ok'}" for name in names),
+                          *(rows if suite else []),
+                          f"test result: {'FAILED' if bad else 'ok'}. {len(names) - len(bad)} passed; {len(bad)} failed; "
+                          "0 ignored; 0 measured; 0 filtered out;"]
+            log = signed(commands[target], "\n".join(lines) + "\n")
+            row = gate.record(expected, target, 101 if failed else 0, log)
+            verdicts = gate.judge(expected, dict(manifest=expected, receipts=[row]))
+            self.assertEqual(verdicts["lab02"], verdicts[target])
+            return verdicts[target]
+
+        # It passes with all its rows and no other number of them.
+        rows = [f"row={kind} seed=4" for kind, count in gate.ISOLATED["fos-lab-asupersync"]["rows"].items()
+                for _ in range(count)]
+        self.assertEqual(judged(rows), gate.PASS)
+        for wrong in ([], rows[1:], rows[:-1], [*rows, rows[0]], [*rows[1:], rows[-1]]):
+            self.assertEqual(judged(wrong), gate.MISSING, len(wrong))
+
+        # Without an admission no test runs that starts the program, and Cargo calls that failed. Any other failure is one.
+        source = (gate.ROOT / "crates/lab/fos-lab-asupersync/tests/lab02.rs").read_text()
+        tests = dict(re.findall(r"(?ms)^#\[test\]\nfn (\w+)\(\) \{\n(.*?)^\}$", source))
+        self.assertEqual(sorted(tests), sorted(cases))
+        unrun = [name for name, body in tests.items() if "program(" in body]
+        self.assertEqual(len(unrun), 4)
+        for name, body in tests.items():
+            self.assertEqual(re.findall(r'\badmitted\("(\w+)"\)', body), [name] if name in unrun else [])
+        why = [f'row=lab02-g1-unrun test={name} reason="no commit"' for name in unrun]
+        self.assertEqual(judged(why, unrun), gate.MISSING)
+        another = next(name for name in cases if name not in unrun)
+        self.assertEqual(judged(why, [*unrun, another]), gate.FAIL)
+        self.assertEqual(judged(why[1:], unrun), gate.FAIL)
+        self.assertEqual(judged(rows, unrun), gate.FAIL)
+        only_unrun = "".join(f"{row}\ntest {name} ... FAILED\n" for row, name in zip(why, unrun, strict=True))
+        for more, want in (("", gate.MISSING), ("test tests::a_unit ... FAILED\n", gate.FAIL),
+                           ("test src/lib.rs - Runtime (line 7) ... FAILED\n", gate.FAIL)):
+            self.assertEqual(gate.with_rows({"lab02": gate.FAIL}, only_unrun + more, {}), {"lab02": want}, more)
+
     def test_only_a_networked_crate_may_download_and_an_unreachable_host_is_not_a_failure(self):
         remote = ["rch", "exec", "--require-remote", "--", "cargo"]
         commands = gate.isolated_commands(remote)

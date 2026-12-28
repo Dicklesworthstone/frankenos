@@ -643,6 +643,8 @@ def build_complete_positive_receipts(manifest, verifiers, lab10_stdout):
         elif name.endswith("-test") and name[:-5] in manifest["isolated"]:
             crate = manifest["isolated"][name[:-5]]
             body = build_cargo_blocks(crate["harnesses"], crate["fixtures"])
+            for kind, count in gate.ISOLATED[name[:-5]].get("rows", {}).items():
+                body += f"row={kind} seed=4\n" * count
             receipts.append(gate.record(manifest, name, 0, signed_rch_log(cmd, body, files)))
         elif name in verifiers:
             log = build_transition_log(manifest, name, verifiers[name])
