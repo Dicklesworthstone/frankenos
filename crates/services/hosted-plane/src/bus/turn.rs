@@ -2058,8 +2058,23 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn write_gated_worker_script(gate_dir: &Path) -> PathBuf {
+    /// Write a program that a test will run. `cp` makes the file, so this process never has it open
+    /// for writing. If it had, another test that starts a program at that moment would leave it open
+    /// in its child for a while, and nobody could run it then ("Text file busy").
+    pub(crate) fn write_program(path: &Path, text: &str) {
         use std::os::unix::fs::PermissionsExt;
+
+        let written = path.with_extension("written");
+        fs::write(&written, text).unwrap();
+        fs::set_permissions(&written, fs::Permissions::from_mode(0o700)).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg(&written)
+            .arg(path)
+            .status();
+        assert!(copied.unwrap().success());
+    }
+
+    pub(crate) fn write_gated_worker_script(gate_dir: &Path) -> PathBuf {
         let script = gate_dir.join("gated_worker.py");
         let body = format!(
             r#"#!/usr/bin/env python3
@@ -2137,8 +2152,7 @@ while True:
 "#,
             gate_dir = gate_dir.to_string_lossy()
         );
-        fs::write(&script, body).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        write_program(&script, &body);
         script
     }
 
@@ -2448,14 +2462,12 @@ while True:
     /// fails (`fos-zckc7.26` / L1-4).
     #[test]
     fn fos_zckc7_26_mcp_service_restart_op_id_matches_op_status() {
-        use std::os::unix::fs::PermissionsExt;
         let plane = Running::new("t-l1-4-opid");
         let gate_dir = RemoveDir(plane.root.with_extension("gate"));
         fs::create_dir(&gate_dir.0).unwrap();
         let good_script = write_gated_worker_script(&gate_dir.0);
         let fail_script = gate_dir.0.join("fail_worker.sh");
-        fs::write(&fail_script, "#!/bin/sh\nexit 1\n").unwrap();
-        fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o700)).unwrap();
+        write_program(&fail_script, "#!/bin/sh\nexit 1\n");
 
         {
             let mut state = plane.server.state().lock().unwrap();

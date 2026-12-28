@@ -178,6 +178,12 @@ owner = "AGT.06"
 entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
 
 [[scripts]]
+path = "scripts/test_agt06_hosted_e2e.py"
+disposition = "gated"
+owner = "AGT.06"
+entry = "rust:crates/tools/fos-sh/tests/mail_live.rs"
+
+[[scripts]]
 path = "scripts/test_agt07_e2e.py"
 disposition = "gated"
 owner = "AGT.07"

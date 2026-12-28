@@ -1340,6 +1340,30 @@ fn fos_lvb12_1_live_pagination_with_mid_walk_arrival() {
     assert_eq!(ev_ids.iter().collect::<BTreeSet<_>>().len(), 5);
 }
 
+/// The scenario of AGT.06 for G1: a lease and the other names of its file, the sender of a letter,
+/// the cursor after a killed server, what a refusal tells, and the plane's own account of it. The
+/// script also has to see each fault that it puts between the clients and the server.
+#[test]
+fn fos_808v_mail_and_leases_end_to_end() {
+    let (fos_sh, hosted_plane) = find_programs();
+    let out = Command::new("python3")
+        .arg("-IB")
+        .arg(live::repo_root().join("scripts/test_agt06_hosted_e2e.py"))
+        .arg("--fos-sh")
+        .arg(fos_sh)
+        .arg("--hosted-plane")
+        .arg(hosted_plane)
+        .output()
+        .expect("did-not-run: python3 does not start");
+    assert!(
+        out.status.success(),
+        "the scenario ended with {:?}:\n{}\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// Without an RAII guard around `workspace-serve` startup, a panic while parsing or
 /// validating the `ready` line leaks the running server child process.
 #[test]
@@ -1349,15 +1373,21 @@ fn live_plane_kills_child_on_unparseable_ready_line() {
     let scratch = live::temp_root("bad-ready");
     fs::create_dir_all(&scratch).expect("mkdir scratch");
     let pid_file = scratch.join("child.pid");
+    let written = scratch.join("written.sh");
     let fake_bin = scratch.join("fake-hosted-plane.sh");
     let script = format!(
         "#!/bin/sh\nif [ \"$1\" = \"workspace-init\" ]; then\n  exit 0\nfi\necho $$ > \"{}\"\nprintf 'not-valid-json\\n'\nexec sleep 30\n",
         pid_file.display()
     );
-    fs::write(&fake_bin, script).expect("write fake script");
-    let mut perms = fs::metadata(&fake_bin).expect("stat script").permissions();
+    fs::write(&written, script).expect("write fake script");
+    let mut perms = fs::metadata(&written).expect("stat script").permissions();
     perms.set_mode(0o700);
-    fs::set_permissions(&fake_bin, perms).expect("chmod script");
+    fs::set_permissions(&written, perms).expect("chmod script");
+    // Another test can start a program while this process has a file open for writing. Its child
+    // then has the file open too, and until it runs its own program nobody can run that file
+    // ("Text file busy"). So the file that is run is never open in this process.
+    let copied = Command::new("cp").arg(&written).arg(&fake_bin).status();
+    assert!(copied.expect("start cp").success(), "cp of the fake script");
 
     let (fos_sh_bin, _) = find_programs();
     let res = std::panic::catch_unwind(move || {

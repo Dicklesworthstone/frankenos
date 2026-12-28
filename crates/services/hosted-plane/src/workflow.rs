@@ -37,7 +37,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::ops::{Deref, DerefMut};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -277,17 +277,21 @@ impl WorkspaceJail {
         &self.root
     }
 
+    fn refused(rel: &str, why: String) -> WorkflowError {
+        let evidence = vec![("path", JsonValue::str_val(rel))];
+        WorkflowError::new("WORKSPACE_ESCAPE_REFUSED", why, JsonValue::obj(evidence))
+    }
+
+    /// The normalized name alone, without a look at the disk.
+    fn normal_name(&self, rel: &str) -> Result<String, WorkflowError> {
+        workspace_path(rel).map_err(|why| Self::refused(rel, format!("{why}: `{rel}`")))
+    }
+
     /// Normalize and confine a workspace-relative path, rejecting absolute paths,
     /// `..` traversal, NUL/backslash bytes, and any symlink escape (including dangling symlinks).
     pub fn resolve_rel(&self, rel: &str) -> Result<(String, PathBuf), WorkflowError> {
-        let refused = |why: String| {
-            WorkflowError::new(
-                "WORKSPACE_ESCAPE_REFUSED",
-                why,
-                JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
-            )
-        };
-        let norm_path = workspace_path(rel).map_err(|why| refused(format!("{why}: `{rel}`")))?;
+        let refused = |why| Self::refused(rel, why);
+        let norm_path = self.normal_name(rel)?;
         let mut cur = self.root.clone();
         for part in norm_path.split('/') {
             cur.push(part);
@@ -306,6 +310,52 @@ impl WorkspaceJail {
             }
         }
         Ok((norm_path, cur))
+    }
+
+    /// Where a normalized path leads now. It ends at a symbolic link and does not follow it.
+    fn place(&self, norm_path: &str) -> io::Result<Place> {
+        let object = |meta: &fs::Metadata| (meta.dev(), meta.ino());
+        let mut place = Place {
+            there: vec![object(&fs::symlink_metadata(&self.root)?)],
+            missing: Vec::new(),
+            more_links: false,
+        };
+        let mut dir = self.root.clone();
+        let mut names = norm_path.split('/').map(String::from);
+        for name in names.by_ref() {
+            match fs::symlink_metadata(dir.join(&name)) {
+                Ok(meta) => {
+                    place.there.push(object(&meta));
+                    place.more_links = !meta.is_dir() && meta.nlink() > 1;
+                    if meta.is_symlink() {
+                        break;
+                    }
+                    dir.push(name);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::NotADirectory
+                            | io::ErrorKind::InvalidFilename
+                    ) =>
+                {
+                    place.missing.push(name);
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        place.missing.extend(names);
+        if !place.missing.is_empty() {
+            place.more_links = false;
+            if ignores_case(&dir) {
+                for name in &mut place.missing {
+                    *name = name.to_lowercase();
+                }
+            }
+        }
+        Ok(place)
     }
 
     /// Return deterministic `rel_path -> blake3_hex(bytes)` for every regular file under root.
@@ -2478,20 +2528,153 @@ pub(crate) fn lease_conflict(path: &str, author: &str, lease: &Lease) -> Workflo
     WorkflowError::new("LEASE_CONFLICT", message, JsonValue::obj(evidence))
 }
 
+/// What exists of a path, by device and inode from the root of the workspace down, and the
+/// names after that. `more_links` says that it is a file with another hard link.
+struct Place {
+    there: Vec<(u64, u64)>,
+    missing: Vec<String>,
+    more_links: bool,
+}
+
+impl Place {
+    /// Whether this is the same place as the other or a directory above it.
+    fn covers(&self, other: &Place) -> bool {
+        let last = self.there.last();
+        if self.missing.is_empty() {
+            return last.is_some_and(|object| other.there.contains(object));
+        }
+        last == other.there.last() && other.missing.starts_with(&self.missing)
+    }
+}
+
+/// Whether a directory takes a name in another case for the same one. An entry with a letter in
+/// its name tells. If it has none, the directory above tells by the name of this one.
+fn ignores_case(dir: &Path) -> bool {
+    let object = |path: &Path| {
+        let meta = fs::symlink_metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    };
+    let same_in_other_case = |path: PathBuf| {
+        let name = path.file_name()?.to_str()?;
+        let flipped = name.chars().map(|c| match c {
+            'a'..='z' => c.to_ascii_uppercase(),
+            _ => c.to_ascii_lowercase(),
+        });
+        let flipped: String = flipped.collect();
+        let here = object(&path);
+        (flipped != name).then(|| here.is_some() && here == object(&path.with_file_name(flipped)))
+    };
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .map(|entry| entry.path())
+        .chain(dir.ancestors().map(PathBuf::from))
+        .find_map(same_in_other_case)
+        .unwrap_or(false)
+}
+
+/// The lease table beside the disk (`fos-fz7l`). A lease is taken by name, but a file can have
+/// more than one: a second hard link, or another spelling where the disk ignores case. A change
+/// by one of them goes against the lease on the other. Of two leases that meet only on the disk,
+/// the older one holds.
+pub(crate) struct LeaseView<'l> {
+    table: &'l LeaseTable,
+    now: u64,
+    ws: Option<&'l WorkspaceJail>,
+    /// Each live lease with its place, or without one if the disk does not say where that is.
+    held: Vec<(&'l Lease, Option<Place>)>,
+}
+
+impl<'l> LeaseView<'l> {
+    /// Without a workspace there are only names.
+    pub(crate) fn new(table: &'l LeaseTable, ws: Option<&'l WorkspaceJail>, now: u64) -> Self {
+        let place = |lease: &Lease| ws?.place(&lease.path).ok();
+        Self {
+            table,
+            now,
+            ws,
+            held: table.live(now).map(|lease| (lease, place(lease))).collect(),
+        }
+    }
+
+    /// Leases of others that meet the path on the disk but not by name, the oldest first. One
+    /// that is younger than the agent's own lease there does not count.
+    fn by_other_names(
+        &self,
+        agent: &str,
+        path: &str,
+        also_below: bool,
+    ) -> Result<Vec<&'l Lease>, WorkflowError> {
+        let Some(ws) = self.ws else {
+            return Ok(Vec::new());
+        };
+        ws.resolve_rel(path)?;
+        let place = ws.place(path).map_err(|e| {
+            let why = format!("looking for other names of the file: {e}");
+            WorkflowError::new("IO_ERROR", why, JsonValue::Null)
+        })?;
+        let covered = |at: &Option<Place>| at.as_ref().is_some_and(|at| at.covers(&place));
+        let own = self
+            .held
+            .iter()
+            .filter(|(lease, at)| lease.holder == agent && covered(at))
+            .map(|(lease, _)| lease.fence_token)
+            .min();
+        let same_name = |lease: &Lease| {
+            path.strip_prefix(&lease.path)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let mut others: Vec<&Lease> = self
+            .held
+            .iter()
+            .filter(|(_, at)| match at {
+                Some(below) if also_below && place.covers(below) => true,
+                Some(_) => covered(at),
+                // Any file with another link could be the leased one. That is no reason to take a
+                // lease away from the agent that has one here.
+                None => place.more_links && own.is_none(),
+            })
+            .map(|(lease, _)| *lease)
+            .filter(|lease| lease.holder != agent && !same_name(lease))
+            .filter(|lease| own.is_none_or(|own| lease.fence_token < own))
+            .collect();
+        others.sort_by_key(|lease| lease.fence_token);
+        Ok(others)
+    }
+
+    /// A live lease that keeps the agent from taking one on the path.
+    pub(crate) fn in_the_way(
+        &self,
+        agent: &str,
+        path: &str,
+    ) -> Result<Option<&'l Lease>, WorkflowError> {
+        match self.table.in_the_way(agent, path, self.now) {
+            Some(other) => Ok(Some(other)),
+            None => Ok(self.by_other_names(agent, path, true)?.first().copied()),
+        }
+    }
+
+    /// The live leases that keep the agent from changing the file. The last one is the nearest
+    /// by name, if there is one.
+    fn against(&self, agent: &str, path: &str) -> Result<Vec<&'l Lease>, WorkflowError> {
+        let mut others = self.by_other_names(agent, path, false)?;
+        others.extend(self.table.against(agent, path, self.now));
+        Ok(others)
+    }
+}
+
 /// The leases of other agents that a change of these files goes against. Without
 /// `force` one of them refuses the change. With it, the record of the change has
 /// to name them (`fos-zckc7.12`).
 fn overridden_leases<'p>(
-    leases: &LeaseTable,
+    leases: &LeaseView<'_>,
     agent: &str,
     author: &str,
     paths: impl IntoIterator<Item = &'p str>,
-    now: u64,
     force: bool,
 ) -> Result<JsonValue, WorkflowError> {
     let mut named = BTreeMap::new();
     for path in paths {
-        let others = leases.against(agent, path, now);
+        let others = leases.against(agent, path)?;
         if let (Some(nearest), false) = (others.last(), force) {
             return Err(lease_conflict(path, author, nearest));
         }
@@ -2561,15 +2744,14 @@ pub(crate) fn prepare_lease_release(
 /// `fos-rf41`). Writes nothing, counts expired leases as `free`, omits holder reasons, and
 /// surfaces `holder` through the same `visible_conflict_holder` policy as `LEASE_CONFLICT`.
 pub(crate) fn check_leases_in_table(
-    leases: &LeaseTable,
+    leases: &LeaseView<'_>,
     agent: &str,
     norm_paths: &[String],
-    now: u64,
-) -> JsonValue {
-    let entries: Vec<JsonValue> = norm_paths
+) -> Result<JsonValue, WorkflowError> {
+    let entries = norm_paths
         .iter()
         .map(|norm_path| {
-            if let Some(other) = leases.in_the_way(agent, norm_path, now) {
+            Ok(if let Some(other) = leases.in_the_way(agent, norm_path)? {
                 let mut fields = vec![
                     ("path", JsonValue::str_val(norm_path)),
                     ("status", JsonValue::str_val("held")),
@@ -2583,7 +2765,8 @@ pub(crate) fn check_leases_in_table(
                 }
                 JsonValue::obj(fields)
             } else if let Some(own) = leases
-                .covering(norm_path, now)
+                .table
+                .covering(norm_path, leases.now)
                 .filter(|lease| lease.holder == agent)
             {
                 let mut fields = vec![
@@ -2603,13 +2786,13 @@ pub(crate) fn check_leases_in_table(
                     ("path", JsonValue::str_val(norm_path)),
                     ("status", JsonValue::str_val("free")),
                 ])
-            }
+            })
         })
-        .collect();
-    JsonValue::obj(vec![
+        .collect::<Result<Vec<JsonValue>, WorkflowError>>()?;
+    Ok(JsonValue::obj(vec![
         ("count", JsonValue::from(entries.len() as u64)),
         ("entries", JsonValue::Array(entries)),
-    ])
+    ]))
 }
 
 /// The caller's own live lease on exactly this path.
@@ -2672,10 +2855,16 @@ fn acquire_in(
     let own_existing = own_lease(&proj.active_leases, agent, &norm_path, now)
         .ok()
         .cloned();
-    let conflict_existing = proj
-        .active_leases
-        .in_the_way(agent, &norm_path, now)
-        .cloned();
+    let leases = LeaseView::new(&proj.active_leases, Some(&ws), now);
+    let conflict_existing = match own_existing {
+        // Its own lease stands, unless an older one holds the file by another name.
+        Some(_) => leases
+            .by_other_names(agent, &norm_path, false)?
+            .first()
+            .copied(),
+        None => leases.in_the_way(agent, &norm_path)?,
+    };
+    let conflict_existing = conflict_existing.cloned();
     let expirations = proj.active_leases.expirations(&norm_path, now);
     let next_numbers = proj.active_leases.next_numbers();
     drop(proj);
@@ -2697,7 +2886,7 @@ fn acquire_in(
             .map_err(WorkflowError::from_plane)?;
     }
 
-    if let Some(existing) = own_existing {
+    if let (Some(existing), None) = (own_existing, &conflict_existing) {
         let digest = writer.cut_digest()?;
         return Ok(ok_envelope(
             "COOPERATIVE_GATE",
@@ -2825,7 +3014,8 @@ fn release_in(
     validate_agent_name(agent)?;
     let now = writer.profile.now();
     let ws = WorkspaceJail::open(writer.workspace_root)?;
-    let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
+    // By its name, so that a lease can also be given back after the path became a symbolic link.
+    let norm_path = ws.normal_name(rel_path)?;
     let profile = writer.profile;
     let (jail, witness, ..) = writer.stores()?;
     ensure_disjoint_roots(jail, &ws)?;
@@ -3453,17 +3643,27 @@ fn edit_in_scoped(
         return Ok(edit_receipt(edit, &atlas, caller));
     }
 
-    // 2. Lease check: caller MUST hold an active advisory lease on the target path.
-    let lease = match proj.active_leases.covering(&norm_path, profile.now()) {
-        Some(active) if active.holder == agent => active.clone(),
-        Some(active) => return Err(lease_conflict(&norm_path, agent, active)),
-        None => {
-            return Err(WorkflowError::new(
-                "LEASE_REQUIRED",
-                format!("agent `{agent}` must acquire a lease on `{norm_path}` before editing"),
-                JsonValue::obj(vec![("path", JsonValue::str_val(&norm_path))]),
-            ));
-        }
+    // 2. Lease check: caller MUST hold an active advisory lease on the target path. Whatever would
+    // keep the caller from taking one is named instead of asking for it.
+    let leases = LeaseView::new(&proj.active_leases, Some(&ws), profile.now());
+    let lease = proj.active_leases.covering(&norm_path, profile.now());
+    let lease = lease.filter(|lease| lease.holder == agent).cloned();
+    let other = match lease {
+        Some(_) => leases
+            .by_other_names(agent, &norm_path, false)?
+            .first()
+            .copied(),
+        None => leases.in_the_way(agent, &norm_path)?,
+    };
+    if let Some(other) = other {
+        return Err(lease_conflict(&norm_path, agent, other));
+    }
+    let Some(lease) = lease else {
+        return Err(WorkflowError::new(
+            "LEASE_REQUIRED",
+            format!("agent `{agent}` must acquire a lease on `{norm_path}` before editing"),
+            JsonValue::obj(vec![("path", JsonValue::str_val(&norm_path))]),
+        ));
     };
 
     // 4a. Snapshot budget ledger before dropping the projection borrow; check happens after custody.
@@ -3872,14 +4072,15 @@ fn undo_in(
         });
     }
 
-    let leases = &proj.active_leases;
-    let paths = plan.iter().map(|step| step.edit.path.as_str());
-    let overridden = overridden_leases(leases, actor, actor, paths, now, force)?;
+    let leases = LeaseView::new(&proj.active_leases, Some(&ws), now);
+    let paths = || plan.iter().map(|step| step.edit.path.as_str());
+    let overridden = overridden_leases(&leases, actor, actor, paths(), force)?;
+    // Before the first file changes, because a change gives its name a new file.
+    let against = paths().map(|path| overridden_leases(&leases, actor, actor, [path], true));
+    let against = against.collect::<Result<Vec<JsonValue>, WorkflowError>>()?;
 
     let mut restored_records: Vec<JsonValue> = Vec::with_capacity(plan.len());
-    for step in plan {
-        let path = [step.edit.path.as_str()];
-        let against = overridden_leases(leases, actor, actor, path, now, true)?;
+    for (step, against) in plan.into_iter().zip(against) {
         let undo_seq = witness.head_seq() + 1;
         let undo_op_id = format!("op-undo-{undo_seq}");
         witness
@@ -4297,6 +4498,7 @@ pub(crate) fn live_swarm(
     let files = swarm_files(run_id, agents);
     let run_dir = format!("swarm/{run_id}");
     let dirs = [("swarm", true), (run_dir.as_str(), true)];
+    let leases = LeaseView::new(&proj.active_leases, Some(&ws), profile.now());
     for (path, dir) in dirs
         .into_iter()
         .chain(files.iter().map(|s| (s.as_str(), false)))
@@ -4315,13 +4517,12 @@ pub(crate) fn live_swarm(
             }
         };
         // No agent has the empty name, so every lease is somebody else's.
-        let leases = &proj.active_leases;
         let leased = if dir {
-            leases.covering(path, profile.now())
+            !leases.against("", path)?.is_empty()
         } else {
-            leases.in_the_way("", path, profile.now())
+            leases.in_the_way("", path)?.is_some()
         };
-        if !available || leased.is_some() {
+        if !available || leased {
             return Err(WorkflowError::new(
                 "LEASE_CONFLICT",
                 "swarm path unavailable",
@@ -5697,8 +5898,8 @@ fn plan_promotion(
     let paths = changes.iter().map(|change| match change {
         PromoteChange::Write { rel, .. } | PromoteChange::Remove { rel, .. } => rel.as_str(),
     });
-    let (leases, now) = (&proj.active_leases, profile.now());
-    let overridden = overridden_leases(leases, actor, &br.agent, paths, now, force)?;
+    let leases = LeaseView::new(&proj.active_leases, Some(ws), profile.now());
+    let overridden = overridden_leases(&leases, actor, &br.agent, paths, force)?;
     Ok(Promotion {
         author: br.agent,
         changes,
@@ -6065,6 +6266,38 @@ mod tests {
 
     fn unblock_fifo_reader(fifo: &Path) {
         drop(OpenOptions::new().write(true).open(fifo));
+    }
+
+    /// A place that exists covers itself and all below it. One that does not exist yet has its
+    /// directory and its names.
+    #[test]
+    fn fos_fz7l_a_place_covers_itself_and_what_is_below() {
+        let place = |there: &[u64], missing: &[&str]| Place {
+            there: there.iter().map(|ino| (1, *ino)).collect(),
+            missing: missing.iter().map(ToString::to_string).collect(),
+            more_links: false,
+        };
+        let dir = place(&[1, 2], &[]);
+        for below in [
+            place(&[1, 2], &[]),
+            place(&[1, 2, 3], &[]),
+            place(&[1, 2], &["new"]),
+        ] {
+            assert!(dir.covers(&below));
+        }
+        assert!(!dir.covers(&place(&[1, 3], &[])));
+        assert!(!place(&[1, 2, 3], &[]).covers(&dir));
+
+        let new = place(&[1, 2], &["new"]);
+        assert!(new.covers(&place(&[1, 2], &["new", "a"])));
+        for other in [
+            place(&[1, 2], &["other"]),
+            place(&[1], &["new"]),
+            place(&[1, 2], &[]),
+            place(&[1, 2, 3], &[]),
+        ] {
+            assert!(!new.covers(&other));
+        }
     }
 
     fn run_with_timeout<T: Send + 'static>(

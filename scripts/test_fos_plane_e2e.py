@@ -697,6 +697,11 @@ class CommandWalk(KeptWalk):
         return faults
 
 
+def a_moment(name: str, value: object) -> bool:
+    """Whether this is a time in milliseconds since 1970 and not a length of time."""
+    return name.endswith("_ms") and str(value).isdecimal() and int(str(value)) > 10**12
+
+
 def in_order(value: object) -> object:
     """Atlas sorts operations by their ids, and those differ. Sort them by their places in the log. A request and the
     operation that it consists of begin with the same record. Which terminal a person has and at which millisecond
@@ -705,7 +710,8 @@ def in_order(value: object) -> object:
     which it ends. Only the type of such a value counts."""
     chance = ("_at_ms", "expires_ms", "terminal", "ciphertext_bytes", "canonical_digest")
     if isinstance(value, dict):
-        return {name: type(item).__name__ if name.endswith(chance) else in_order(item) for name, item in value.items()}
+        return {name: type(item).__name__ if name.endswith(chance) or a_moment(name, item) else in_order(item)
+                for name, item in value.items()}
     if isinstance(value, list):
         kept = [in_order(item) for item in value]
         of_log = all(isinstance(item, dict) and "intent_seq" in item for item in kept)

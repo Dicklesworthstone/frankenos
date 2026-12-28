@@ -51,7 +51,7 @@ use crate::witness::{
     request_in,
 };
 use crate::workflow::{
-    EditKeyScope, ForkBranchRecord, LiveStores, Touched, WorkflowError, WorkspaceJail,
+    EditKeyScope, ForkBranchRecord, LeaseView, LiveStores, Touched, WorkflowError, WorkspaceJail,
     WorkspaceLock, WorkspaceProfile, WorkspaceProjection, check_leases_in_table, depot_error,
     depot_not_writable, discard_copies, is_protected, is_server_operation, lease_conflict,
     live_swarm, lock_server, lock_stores, open_depot, open_depot_with_timeout,
@@ -1720,6 +1720,17 @@ impl HostedState {
         }
     }
 
+    /// The live leases beside the files of the bound workspace, if there is one.
+    fn with_leases<T>(
+        &self,
+        now: u64,
+        ask: impl FnOnce(&LeaseView<'_>) -> Result<T, WorkflowError>,
+    ) -> Result<T, WorkflowError> {
+        let ws = self.workspace_root.as_deref();
+        let ws = ws.map(WorkspaceJail::open).transpose()?;
+        ask(&LeaseView::new(&self.atlas.leases, ws.as_ref(), now))
+    }
+
     fn refusal(
         request_id: &str,
         posture: MediationPosture,
@@ -2352,8 +2363,14 @@ impl HostedState {
                     return outcome;
                 }
                 // Check advisory contention first.
-                let other = self.atlas.leases.in_the_way(principal, &path, now);
-                if let Some(existing) = other.cloned() {
+                let other = self.with_leases(now, |leases| {
+                    Ok(leases.in_the_way(principal, &path)?.cloned())
+                });
+                let other = match other {
+                    Ok(other) => other,
+                    Err(e) => return Self::refusal(request_id, posture, surface, &e),
+                };
+                if let Some(existing) = other {
                     let conflict_payload = JsonValue::obj(vec![
                         ("path", JsonValue::str_val(&path)),
                         ("leased_path", JsonValue::str_val(&existing.path)),
@@ -2740,8 +2757,15 @@ impl HostedState {
                     }
                 }
                 let now = self.faults.lease_clock_ms.unwrap_or_else(now_ms);
-                let report = check_leases_in_table(&self.atlas.leases, principal, &norm_paths, now);
-                DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, report))
+                let report = self.with_leases(now, |leases| {
+                    check_leases_in_table(leases, principal, &norm_paths)
+                });
+                match report {
+                    Ok(report) => DispatchOutcome::Reply(Self::ok_envelope(
+                        request_id, posture, surface, report,
+                    )),
+                    Err(e) => Self::refusal(request_id, posture, surface, &e),
+                }
             }
             Method::MailSend => {
                 let recipient = match args.get("recipient").and_then(JsonValue::as_str) {
@@ -16699,7 +16723,7 @@ mod recorded_tests {
         JsonValue::str_val(s)
     }
 
-    fn data(reply: &JsonValue) -> JsonValue {
+    pub(super) fn data(reply: &JsonValue) -> JsonValue {
         assert_eq!(code(reply), "ok", "{reply:?}");
         reply.get("data").unwrap().clone()
     }
@@ -22515,7 +22539,7 @@ mod recorded_tests {
         let mock_dir = plane.root.with_extension("mockw");
         fs::create_dir(&mock_dir).unwrap();
         let mock_worker = mock_dir.join("worker.py");
-        fs::write(
+        turn::tests::write_program(
             &mock_worker,
             r#"#!/usr/bin/env python3
 import json, os, socket, sys
@@ -22541,9 +22565,7 @@ while True:
     conn.sendall((json.dumps({"ok": True, "service": name, "pid": os.getpid(), "region": region, "gen": gen, "token_digest": "ok"}) + "\n").encode())
     conn.close()
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&mock_worker, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         plane.state.faults.service_worker_bin = Some(mock_worker);
         plane.state.faults.service_worker_limit = Some(Duration::from_secs(10));
 
@@ -27917,7 +27939,7 @@ mod deadlock_audit_tests {
         let script_dir = root.with_extension("sigign");
         fs::create_dir(&script_dir).unwrap();
         let script = script_dir.join("sigign_worker.py");
-        fs::write(
+        turn::tests::write_program(
             &script,
             r#"#!/usr/bin/env python3
 import json, os, signal, socket, sys
@@ -27944,9 +27966,7 @@ while True:
         conn.sendall((json.dumps(reply) + "\n").encode())
     conn.close()
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut server = HostedServer::start(ProfileJail::open(&root).unwrap()).unwrap();
         {
@@ -29080,6 +29100,7 @@ while True:
 #[cfg(test)]
 mod session_lease_tests {
     use super::lease_tests::{Plane, code};
+    use super::recorded_tests::data;
     use super::*;
 
     /// `fos-rf41`: catches a `LEASE_CONFLICT` refusal or `lease.check` reply that leaks
@@ -30196,6 +30217,269 @@ mod session_lease_tests {
         assert_eq!(plane.state.witness.head_seq(), head_z);
         assert!(plane.state.atlas.leases.on("z").is_some());
 
+        plane.remove();
+    }
+
+    /// A lease holds for the file, not only for the name that it was taken by. A second hard
+    /// link is no way past it, whether a call takes the path or changes the file.
+    #[test]
+    fn fos_fz7l_a_second_name_of_a_file_is_no_way_past_its_lease() {
+        let mut plane = Plane::new("two-names");
+        let text = |s: &str| JsonValue::str_val(s);
+        let on = |path| vec![("path", text(path))];
+        let put = |path, content| vec![("path", text(path)), ("content", text(content))];
+        let ws = plane.ws.clone();
+        let read = |path: &str| fs::read_to_string(ws.join(path)).unwrap();
+        for dir in ["src", "alt"] {
+            fs::create_dir(ws.join(dir)).unwrap();
+        }
+        fs::write(ws.join("src/real"), "first").unwrap();
+        fs::write(ws.join("alt/other"), "first").unwrap();
+        fs::hard_link(ws.join("src/real"), ws.join("alt/link")).unwrap();
+        std::os::unix::fs::symlink(ws.join("src"), ws.join("linked")).unwrap();
+        let named = |reply: &JsonValue| {
+            let all = data(reply).get("overridden_leases").cloned().unwrap();
+            let all = all.as_array().unwrap().iter();
+            all.map(|lease| lease.get("leased_path").unwrap().to_canonical_string())
+                .collect::<Vec<_>>()
+        };
+
+        data(&plane.call("ann", "workspace.lease.acquire", on("src/real")));
+        for method in ["workspace.lease.acquire", "lease.acquire"] {
+            let refused = plane.call("bob", method, on("alt/link"));
+            assert_eq!(code(&refused), "LEASE_CONFLICT", "{method}: {refused:?}");
+            let through = plane.call("bob", method, on("linked/real"));
+            assert_eq!(code(&through), "WORKSPACE_ESCAPE_REFUSED", "{through:?}");
+        }
+        // Without a lease of his own too, Bob hears of hers and is not told to take one.
+        let refused = plane.call("bob", "workspace.edit", put("alt/link", "bob"));
+        assert_eq!(code(&refused), "LEASE_CONFLICT", "{refused:?}");
+        let refused = plane.call("bob", "workspace.edit", put("alt/other", "bob"));
+        assert_eq!(code(&refused), "LEASE_REQUIRED", "{refused:?}");
+        data(&plane.call("ann", "workspace.lease.acquire", on("new/below")));
+        let refused = plane.call("bob", "workspace.edit", put("new", "bob"));
+        assert_eq!(code(&refused), "LEASE_CONFLICT", "{refused:?}");
+        let paths = JsonValue::Array(vec![text("alt/link"), text("alt/other")]);
+        let checked = data(&plane.call("bob", "lease.check", vec![("paths", paths)]));
+        let entries = checked.get("entries").unwrap().as_array().unwrap();
+        let status = |entry: &JsonValue| entry.get("status").cloned();
+        let status: Vec<_> = entries.iter().map(status).collect();
+        assert_eq!(status, [Some(text("held")), Some(text("free"))]);
+
+        // The directory is free, but one file in it is not.
+        data(&plane.call("bob", "workspace.lease.acquire", on("alt")));
+        data(&plane.call("bob", "workspace.edit", put("alt/other", "bob")));
+        let refused = plane.call("bob", "workspace.edit", put("alt/link", "bob"));
+        assert_eq!(code(&refused), "LEASE_CONFLICT", "{refused:?}");
+        assert_eq!(read("alt/link"), "first");
+
+        let branch = || ("branch", text("b"));
+        data(&plane.call("bob", "workspace.fork", vec![branch()]));
+        let mut change = put("alt/link", "fork");
+        change.push(branch());
+        data(&plane.call("bob", "workspace.fork.edit", change));
+        let promote = |force| vec![branch(), ("force", JsonValue::Bool(force))];
+        let refused = plane.call("bob", "workspace.promote", promote(false));
+        assert_eq!(code(&refused), "LEASE_CONFLICT", "{refused:?}");
+        assert_eq!(read("alt/link"), "first");
+        let forced = plane.call("bob", "workspace.promote", promote(true));
+        let [lease] = &named(&forced)[..] else {
+            panic!("{forced:?}");
+        };
+        assert!(lease.contains("src/real"), "{forced:?}");
+
+        // A change gives its name a new file. Then the two names have nothing in common.
+        assert_eq!([read("src/real"), read("alt/link")], ["first", "fork"]);
+        for content in ["between", "bob"] {
+            data(&plane.call("bob", "workspace.edit", put("alt/link", content)));
+        }
+
+        // The same for taking a change back.
+        data(&plane.call("bob", "workspace.lease.release", on("alt")));
+        fs::hard_link(ws.join("alt/link"), ws.join("src/again")).unwrap();
+        data(&plane.call("ann", "workspace.lease.acquire", on("src/again")));
+        let undo = |force| vec![("agent", text("bob")), ("force", JsonValue::Bool(force))];
+        let refused = plane.call("bob", "workspace.undo", undo(false));
+        assert_eq!(code(&refused), "LEASE_CONFLICT", "{refused:?}");
+        assert_eq!(read("alt/link"), "bob");
+        let forced = plane.call("bob", "workspace.undo", undo(true));
+        assert!(
+            named(&forced).iter().any(|path| path.contains("src/again")),
+            "{forced:?}"
+        );
+        // Each step says so in the log, also after the first one gave the name a new file.
+        let undone = |rec: &&WitnessRecord| {
+            let is = |field, value: &str| rec.payload.get(field) == Some(&text(value));
+            rec.kind == WitnessKind::OpIntent
+                && is("method", "workspace.undo")
+                && is("path", "alt/link")
+        };
+        let steps: Vec<_> = plane
+            .state
+            .witness
+            .records()
+            .iter()
+            .filter(undone)
+            .collect();
+        assert!(steps.len() > 1, "{steps:?}");
+        for step in steps {
+            let over = step.payload.get("overridden_leases").unwrap();
+            assert!(over.to_canonical_string().contains("src/again"), "{step:?}");
+        }
+        plane.remove();
+    }
+
+    /// A leased name can become a symbolic link. The plane changes nothing through it, so the lease
+    /// keeps nobody from anything else, and its holder can give it back.
+    #[test]
+    fn fos_fz7l_a_leased_name_that_becomes_a_link_stops_nobody_elsewhere() {
+        let mut plane = Plane::new("became-a-link");
+        let text = |s: &str| JsonValue::str_val(s);
+        let on = |path| vec![("path", text(path))];
+        let put = |path| vec![("path", text(path)), ("content", text("new"))];
+        let ws = plane.ws.clone();
+        fs::create_dir(ws.join("src")).unwrap();
+        fs::write(ws.join("src/real"), "first").unwrap();
+        for (path, target) in [("src/real", "moved"), ("all", ".")] {
+            data(&plane.call("ann", "workspace.lease.acquire", on(path)));
+            let link = ws.join(path.split('/').next().unwrap());
+            if link.exists() {
+                fs::rename(&link, ws.join(target)).unwrap();
+            }
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        data(&plane.call("bob", "workspace.lease.acquire", on("moved/real")));
+        data(&plane.call("bob", "workspace.edit", put("moved/real")));
+        for path in ["src/real", "all"] {
+            for who in ["ann", "bob"] {
+                let refused = plane.call(who, "workspace.edit", put(path));
+                assert_eq!(
+                    code(&refused),
+                    "WORKSPACE_ESCAPE_REFUSED",
+                    "{who}: {refused:?}"
+                );
+            }
+            data(&plane.call("ann", "workspace.lease.release", on(path)));
+        }
+        plane.remove();
+    }
+
+    /// If nobody can look at a leased path, any file with another link could be that one, and nobody
+    /// gets a new lease on it. Who has a lease there already goes on, or two agents could stop each
+    /// other. As root nothing is unreadable, and then the plane finds the file by its inode.
+    #[test]
+    fn fos_fz7l_a_leased_path_that_nobody_can_look_at_stops_new_leases_only() {
+        let mut plane = Plane::new("unreadable");
+        let text = |s: &str| JsonValue::str_val(s);
+        let on = |path| vec![("path", text(path))];
+        let put = |path| vec![("path", text(path)), ("content", text("new"))];
+        let ws = plane.ws.clone();
+        for dir in ["p", "q", "a", "b", "alt"] {
+            fs::create_dir(ws.join(dir)).unwrap();
+        }
+        for file in ["p/x", "q/y", "a/f", "b/g", "alt/other"] {
+            fs::write(ws.join(file), "first").unwrap();
+        }
+        for (file, link) in [("p/x", "alt/link"), ("a/f", "f"), ("b/g", "g")] {
+            fs::hard_link(ws.join(file), ws.join(link)).unwrap();
+        }
+        for (who, path) in [("ann", "p/x"), ("bob", "q/y"), ("ann", "a"), ("bob", "b")] {
+            data(&plane.call(who, "workspace.lease.acquire", on(path)));
+        }
+        let mode = |mode: u32| {
+            for dir in ["p", "q"] {
+                fs::set_permissions(ws.join(dir), fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        mode(0o000);
+        let link = plane.call("bob", "workspace.lease.acquire", on("alt/link"));
+        let other = plane.call("bob", "workspace.lease.acquire", on("alt/other"));
+        let own = [("ann", "a/f"), ("bob", "b/g")]
+            .map(|(who, path)| code(&plane.call(who, "workspace.edit", put(path))).to_owned());
+        mode(0o700);
+        assert_eq!(code(&link), "LEASE_CONFLICT", "{link:?}");
+        assert_eq!(code(&other), "ok", "{other:?}");
+        assert_eq!(own, ["ok", "ok"]);
+        plane.remove();
+    }
+
+    /// Two leases can come to meet later, when a second link is made. One of them has to hold,
+    /// or nobody could change the file any more: the older one.
+    #[test]
+    fn fos_fz7l_of_two_leases_that_come_to_meet_the_older_one_holds() {
+        let mut plane = Plane::new("older-holds");
+        let text = |s: &str| JsonValue::str_val(s);
+        let on = |path| vec![("path", text(path))];
+        let put = |path| vec![("path", text(path)), ("content", text("new"))];
+        fs::write(plane.ws.join("a"), "first").unwrap();
+        data(&plane.call("bob", "workspace.lease.acquire", on("a")));
+        data(&plane.call("ann", "workspace.lease.acquire", on("b")));
+        fs::hard_link(plane.ws.join("a"), plane.ws.join("b")).unwrap();
+
+        for (method, args) in [
+            ("workspace.edit", put("b")),
+            ("workspace.lease.acquire", on("b")),
+            ("lease.acquire", on("b")),
+        ] {
+            let refused = plane.call("ann", method, args);
+            assert_eq!(code(&refused), "LEASE_CONFLICT", "{method}: {refused:?}");
+        }
+        data(&plane.call("bob", "workspace.lease.acquire", on("a")));
+        data(&plane.call("bob", "workspace.edit", put("a")));
+        // Bob's change gave `a` a new file, so `b` is Ann's alone.
+        data(&plane.call("ann", "workspace.edit", put("b")));
+        plane.remove();
+    }
+
+    /// Where the disk ignores case, another spelling is the same directory. Elsewhere it is
+    /// another one, and both agents get their lease.
+    #[test]
+    fn fos_fz7l_another_spelling_meets_a_lease_only_where_the_disk_says_so() {
+        let mut plane = Plane::new("spelling");
+        for dir in ["src", "lib"] {
+            fs::create_dir(plane.ws.join(dir)).unwrap();
+        }
+        let on = |path: &str| vec![("path", JsonValue::str_val(path))];
+        let same = fs::symlink_metadata(plane.ws.join("SRC")).is_ok();
+        for path in ["src", "lib/new", "New"] {
+            data(&plane.call("ann", "workspace.lease.acquire", on(path)));
+        }
+        let expected = if same { "LEASE_CONFLICT" } else { "ok" };
+        for method in ["workspace.lease.acquire", "lease.acquire"] {
+            for path in ["SRC/new", "LIB", "nEW/file"] {
+                let reply = plane.call("bob", method, on(path));
+                assert_eq!(code(&reply), expected, "{method} {path}: {reply:?}");
+            }
+        }
+        plane.remove();
+    }
+
+    /// A swarm run would change its files, so it asks for them by all their names.
+    #[test]
+    fn fos_fz7l_a_swarm_run_stops_at_a_lease_on_another_name_of_its_file() {
+        let mut plane = Plane::new("swarm-names");
+        let text = |s: &str| JsonValue::str_val(s);
+        let notes = plane.ws.join("notes");
+        fs::write(&notes, "first").unwrap();
+        fs::create_dir_all(plane.ws.join("swarm/r")).unwrap();
+        fs::hard_link(&notes, plane.ws.join("swarm/r/shared.txt")).unwrap();
+        let run = |plane: &mut Plane| {
+            let args = vec![
+                ("run_id", text("r")),
+                ("agents", JsonValue::Int(2)),
+                ("per_agent_budget", JsonValue::Int(10)),
+            ];
+            plane.call("op", "workspace.swarm.run", args)
+        };
+        let on = || vec![("path", text("notes"))];
+        data(&plane.call("bob", "workspace.lease.acquire", on()));
+        let before = plane.state.witness.head_seq();
+        let refused = run(&mut plane);
+        assert_eq!(code(&refused), "LEASE_CONFLICT", "{refused:?}");
+        assert_eq!(plane.state.witness.head_seq(), before, "the run began");
+        data(&plane.call("bob", "workspace.lease.release", on()));
+        data(&run(&mut plane));
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "first");
         plane.remove();
     }
 

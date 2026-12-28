@@ -6594,8 +6594,13 @@ while True:
 "#,
             pidfile = pidfile.to_string_lossy()
         );
-        fs::write(&script, body).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        // The file that runs is never open for writing here, because a child that another test
+        // starts at that moment would have it open too, and nobody could run it then.
+        let written = script.with_extension("written");
+        fs::write(&written, body).unwrap();
+        fs::set_permissions(&written, fs::Permissions::from_mode(0o700)).unwrap();
+        let copied = Command::new("cp").arg(&written).arg(&script).status();
+        assert!(copied.unwrap().success());
         script
     }
 

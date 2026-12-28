@@ -1975,6 +1975,7 @@ ISOLATED = {
                 "workflow::tests::fifo_and_symlink_refused_without_hanging_in_undo",
                 "workflow::tests::read_file_skips_fifo_and_symlink_without_hanging",
                 "workflow::tests::workspace_undo_marks_restored_paths_as_untrusted",
+                "workflow::tests::fos_fz7l_a_place_covers_itself_and_what_is_below",
                 "agent_plane::stranger_tests::stranger_p4_wide_u64_budget_must_not_break_capsule_assembly",
                 "confinement::tests::behavior_59286_1_active_grant_for_a_refuses_send_to_allowed_b",
                 "confinement::tests::fos_bx8n_broker_ending_after_admission_lowers_posture",
@@ -2087,6 +2088,12 @@ ISOLATED = {
                 "bus::session_lease_tests::fos_lvb12_replayed_lease_acquire_and_renew_report_still_live",
                 "bus::session_lease_tests::fos_lvb12_lease_renew_release_lifecycle_monotonic_and_idempotent_after_release",
                 "bus::session_lease_tests::fos_rf41_conflict_and_lease_check_never_leak_holder_reason_bytes",
+                "bus::session_lease_tests::fos_fz7l_a_second_name_of_a_file_is_no_way_past_its_lease",
+                "bus::session_lease_tests::fos_fz7l_of_two_leases_that_come_to_meet_the_older_one_holds",
+                "bus::session_lease_tests::fos_fz7l_another_spelling_meets_a_lease_only_where_the_disk_says_so",
+                "bus::session_lease_tests::fos_fz7l_a_swarm_run_stops_at_a_lease_on_another_name_of_its_file",
+                "bus::session_lease_tests::fos_fz7l_a_leased_name_that_becomes_a_link_stops_nobody_elsewhere",
+                "bus::session_lease_tests::fos_fz7l_a_leased_path_that_nobody_can_look_at_stops_new_leases_only",
             ],
             "hosted-plane-main": [
                 "tests::workspace_serve_stopped_event_reports_reason_on_unclean_teardown",
@@ -2641,6 +2648,7 @@ ISOLATED = {
                 "fos_lvb12_1_live_lost_reply_retry_delivers_one_letter",
                 "fos_lvb12_1_live_pagination_with_mid_walk_arrival",
                 "live_plane_kills_child_on_unparseable_ready_line",
+                "fos_808v_mail_and_leases_end_to_end",
             ],
             "mcp_versions": [
                 "fos_du69l_1_mcp_serve_and_socket_allow_initialize_after_2026_07_28",

@@ -7979,15 +7979,13 @@ mod tests {
     #[test]
     fn fos_59587_3a_modern_mcp_restart_finishes_when_session_ends_between_turns() {
         use crate::agent_plane::EpistemicValue;
-        use std::os::unix::fs::PermissionsExt;
 
         let (root, ws, server, _ann_secret) = start_workspace_plane("59587-3a-mcp");
         let gate_dir = root.with_extension("gate");
         fs::create_dir(&gate_dir).unwrap();
         let good_script = turn::tests::write_gated_worker_script(&gate_dir);
         let fail_script = gate_dir.join("fail_worker.sh");
-        fs::write(&fail_script, "#!/bin/sh\nexit 1\n").unwrap();
-        fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o700)).unwrap();
+        turn::tests::write_program(&fail_script, "#!/bin/sh\nexit 1\n");
 
         {
             let mut st = server.state().lock().unwrap();
