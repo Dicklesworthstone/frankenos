@@ -45,6 +45,18 @@ CONSTELLATION_LOCK = ROOT / "constellation.lock"
 ATLASD = ROOT / "crates" / "services" / "atlasd"
 ORACLE_VERSION = "sta02-frankensqlite-qual-v2"
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin")
+# The build scripts of these graphs. Each was searched, in this version, for what it tells Cargo and which programs
+# it starts. None names a library to link. Three can compile C, and only with a package of `C_BUILD_TOOLS`: `blake3`
+# without `pure`, and `io-uring` and `signal-hook` with a feature.
+KNOWN_BUILD_SCRIPTS = frozenset({
+    "anyhow 1.0.104", "asupersync 0.7.0", "bincode-next 3.2.0", "blake3 1.8.7", "crc32c 0.6.9", "crc32fast 1.5.5",
+    "crossbeam-deque 0.8.8", "crossbeam-epoch 0.9.21", "crossbeam-utils 0.8.23", "curve25519-dalek 4.1.3",
+    "generic-array 0.14.7", "getrandom 0.4.3", "io-uring 0.7.16", "libc 0.2.191", "memoffset 0.9.1", "nix 0.31.4",
+    "nix 0.32.0", "num-traits 0.2.19", "objc2 0.6.5", "parking_lot_core 0.9.12", "portable-atomic 1.15.0",
+    "proc-macro2 1.0.107", "quote 1.0.47", "rustix 1.1.6", "rustversion 1.0.23", "serde 1.0.229",
+    "serde_core 1.0.229", "serde_json 1.0.154", "signal-hook 0.4.6", "thiserror 2.0.21", "zerocopy 0.8.64",
+    "zmij 1.0.23",
+})
 
 sys.path.insert(0, str(ROOT / "scripts"))
 from check_constellation import C_BUILD_TOOLS, check_linked_closure  # noqa: E402
@@ -210,6 +222,10 @@ def judge_graph(metadata: dict[str, Any], commit: str) -> tuple[list[str], dict[
         name, source = package["name"], package["source"] or "path"
         if package["links"]:
             problems.append(f"links the library {package['links']}: {ways[one]}")
+        # A build script can compile and link whatever it likes, with a tool that no list of ours has.
+        script = f"{name} {package['version']}"
+        if any("custom-build" in target["kind"] for target in package["targets"]) and script not in KNOWN_BUILD_SCRIPTS:
+            problems.append(f"has a build script that is not known, {script}: {ways[one]}")
         if name.startswith("fsqlite") and not source.endswith(f"#{commit}"):
             problems.append(f"another FrankenSQLite, {source}: {ways[one]}")
         for dep in nodes[one]["deps"]:

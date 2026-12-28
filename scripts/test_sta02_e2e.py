@@ -154,15 +154,18 @@ class Sta02UnitTests(unittest.TestCase):
         commit = "c" * 40
 
         def judged(tool: str = "cc", user: str = "blake3", pure: bool = True, kind: str | None = "build",
-                   links: str | None = None, revision: str = commit) -> list[str]:
-            """`atlasd` uses FrankenSQLite, which uses BLAKE3 and `psm`. `user` has a build script that uses `tool`."""
+                   links: str | None = None, revision: str = commit, script: str = "blake3",
+                   version: str = "1.8.7") -> list[str]:
+            """`atlasd` uses FrankenSQLite, which uses BLAKE3 and `psm`. `script` has a build script, `user` needs `tool`."""
             uses: dict[str, list[str]] = {
                 "atlasd": ["fsqlite"], "fsqlite": ["blake3", "psm"], "blake3": [], "psm": [], tool: []}
             uses[user].append(tool)
             kinds = {name: [{"kind": kind if name == tool else None}] for name in uses}
             problems, summary = sta02.judge_graph({
                 "packages": [
-                    {"id": name, "name": name, "version": "1.0.0", "links": links if name == "psm" else None,
+                    {"id": name, "name": name, "version": version if name == "blake3" else "1.0.0",
+                     "links": links if name == "psm" else None,
+                     "targets": [{"kind": ["lib"]}, *([{"kind": ["custom-build"]}] if name == script else [])],
                      "source": f"git+https://host/{name}#{revision}" if name == "fsqlite" else None}
                     for name in uses],
                 "resolve": {"root": "atlasd", "nodes": [
@@ -182,6 +185,11 @@ class Sta02UnitTests(unittest.TestCase):
         self.assertEqual(judged(links="z"), ["links the library z: atlasd -> fsqlite -> psm"])
         (other,) = judged(revision="d" * 40)
         self.assertIn("another FrankenSQLite", other)
+        # A build script needs no tool that we know of. So each one has to be known, in its version, also that of `atlasd`.
+        unknown = "has a build script that is not known"
+        self.assertEqual(judged(version="1.8.8"), [f"{unknown}, blake3 1.8.8: atlasd -> fsqlite -> blake3"])
+        self.assertEqual(judged(script="psm"), [f"{unknown}, psm 1.0.0: atlasd -> fsqlite -> psm"])
+        self.assertEqual(judged(script="atlasd"), [f"{unknown}, atlasd 1.0.0: atlasd"])
 
     @staticmethod
     def pinned() -> str:
