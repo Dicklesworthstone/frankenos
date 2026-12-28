@@ -852,6 +852,11 @@ impl IommuController {
 
     /// Register a firmware reserved memory window and exclude it from the frame allocator (`fos-jkt9`).
     pub fn add_reserved_window(&mut self, window: ReservedWindow) -> Result<(), IommuError> {
+        if let ReservedWindowScope::DeviceRange { start, end } = window.scope
+            && start.0 > end.0
+        {
+            return Err(IommuError::InvalidReservedWindow);
+        }
         if window.len == 0
             || !window.base.is_multiple_of(IOMMU_PAGE_BYTES)
             || !window.len.is_multiple_of(IOMMU_PAGE_BYTES)
@@ -863,6 +868,34 @@ impl IommuController {
             && window.base + window.len > limit
         {
             return Err(IommuError::InvalidReservedWindow);
+        }
+        for m in self.mappings[..self.mapping_count].iter().flatten() {
+            if m.state != MappingState::Retired
+                && (window.overlaps_range(m.paddr, m.len) || window.overlaps_range(m.iova, m.len))
+            {
+                return Err(IommuError::OverlapsReservedWindow);
+            }
+        }
+        if window.scope != ReservedWindowScope::AllPeripherals {
+            for slot in self.devices[..self.device_count].iter().flatten() {
+                if let Some(dom_id) = slot.attached_domain
+                    && self
+                        .find_domain(dom_id)
+                        .is_some_and(|d| d.state == DomainState::Active)
+                    && window.applies_to(slot.desc.segment, slot.desc.id)
+                {
+                    let expands = self.devices[..self.device_count]
+                        .iter()
+                        .flatten()
+                        .any(|other| {
+                            other.attached_domain != Some(dom_id)
+                                && window.applies_to(other.desc.segment, other.desc.id)
+                        });
+                    if expands || window.firmware_trust_domain != slot.desc.firmware_trust_domain {
+                        return Err(IommuError::ReservedWindowBoundaryViolation);
+                    }
+                }
+            }
         }
         if self.reserved_count >= MAX_RESERVED_WINDOWS {
             return Err(IommuError::CapacityExceeded);
@@ -960,11 +993,40 @@ impl IommuController {
 
     /// Register an enumerated device in the default-blocking domain with bus mastering disabled (`fos-jkt9`).
     pub fn register_device(&mut self, desc: DeviceDescriptor) -> Result<GroupId, IommuError> {
+        if let Some(prot_page) = desc.protected_mmio_granule {
+            if !prot_page.is_multiple_of(IOMMU_PAGE_BYTES)
+                || prot_page.checked_add(IOMMU_PAGE_BYTES).is_none()
+            {
+                return Err(IommuError::InvalidAddressRange);
+            }
+            let prot_end = prot_page + IOMMU_PAGE_BYTES;
+            for m in self.mappings[..self.mapping_count].iter().flatten() {
+                if m.state != MappingState::Retired
+                    && m.paddr < prot_end
+                    && prot_page < m.paddr + m.len
+                {
+                    return Err(IommuError::ProtectedRegisterGranuleAlias);
+                }
+            }
+        }
         if self.device_count >= MAX_IOMMU_DEVICES {
             return Err(IommuError::CapacityExceeded);
         }
         if self.find_device_index(desc.id).is_some() {
             return Err(IommuError::DuplicateDevice);
+        }
+        // Refuse hotplugging a sibling into an already-Active domain's isolation group without a
+        // prior `notify_topology_change()`, which would silently leave an Active domain owning a
+        // partial group (`FOS-INV-24`).
+        for existing in self.devices[..self.device_count].iter().flatten() {
+            if let Some(dom_id) = existing.attached_domain
+                && self
+                    .find_domain(dom_id)
+                    .is_some_and(|d| d.state == DomainState::Active)
+                && self.devices_coupled(&existing.desc, &desc)
+            {
+                return Err(IommuError::PartialGroupOwnership);
+            }
         }
         let idx = self.device_count;
         self.devices[idx] = Some(DeviceSlot {
@@ -1149,7 +1211,7 @@ impl IommuController {
             slot.bus_mastering_enabled = false;
         }
         for m in self.mappings[..self.mapping_count].iter_mut().flatten() {
-            if m.state == MappingState::Active {
+            if m.state != MappingState::Retired {
                 m.state = MappingState::Quarantined;
             }
         }
@@ -1244,8 +1306,9 @@ impl IommuController {
         // Reject subpage/granule alias with any protected register page (MSI-X table/PBA).
         for slot in self.devices[..self.device_count].iter().flatten() {
             if let Some(prot_page) = slot.desc.protected_mmio_granule {
-                let prot_end = prot_page.saturating_add(page);
-                if paddr < prot_end && prot_page < paddr + len {
+                let prot_start = prot_page & !(page - 1);
+                let prot_end = prot_start.saturating_add(page);
+                if paddr < prot_end && prot_start < paddr + len {
                     return Err(IommuError::ProtectedRegisterGranuleAlias);
                 }
             }
@@ -1257,7 +1320,8 @@ impl IommuController {
             DmaDirection::FromDevice | DmaDirection::Bidirectional
         );
         let new_cl_start = paddr & !(DMA_CACHE_LINE_BYTES - 1);
-        let new_cl_end = (paddr + len + DMA_CACHE_LINE_BYTES - 1) & !(DMA_CACHE_LINE_BYTES - 1);
+        let new_cl_end =
+            (paddr + len).saturating_add(DMA_CACHE_LINE_BYTES - 1) & !(DMA_CACHE_LINE_BYTES - 1);
         for m in self.mappings[..self.mapping_count].iter().flatten() {
             if m.state == MappingState::Retired {
                 continue;
@@ -1272,8 +1336,8 @@ impl IommuController {
                 );
                 if new_writable || existing_writable {
                     let old_cl_start = m.paddr & !(DMA_CACHE_LINE_BYTES - 1);
-                    let old_cl_end =
-                        (m.paddr + m.len + DMA_CACHE_LINE_BYTES - 1) & !(DMA_CACHE_LINE_BYTES - 1);
+                    let old_cl_end = (m.paddr + m.len).saturating_add(DMA_CACHE_LINE_BYTES - 1)
+                        & !(DMA_CACHE_LINE_BYTES - 1);
                     if new_cl_start < old_cl_end && old_cl_start < new_cl_end {
                         return Err(IommuError::SharedCacheLine);
                     }
@@ -1476,12 +1540,21 @@ impl IommuController {
         let dom = self
             .find_domain(region.domain_id)
             .ok_or(IommuError::DomainNotFound)?;
+        match dom.state {
+            DomainState::Active => {}
+            DomainState::Quarantined => return Err(IommuError::DomainQuarantined),
+            DomainState::Quiescing | DomainState::Retired => {
+                return Err(IommuError::DomainNotActive);
+            }
+        }
         let ats_enabled = dom.ats_enabled;
         for m in self.mappings[..self.mapping_count].iter_mut().flatten() {
             if m.domain_id == region.domain_id
                 && m.mapping_gen == region.mapping_gen
                 && m.epoch == region.epoch
                 && m.iova == region.iova
+                && m.paddr == region.paddr
+                && m.len == region.len
                 && m.state == MappingState::Active
             {
                 m.state = MappingState::PendingInvalidation {
@@ -1570,8 +1643,12 @@ impl IommuController {
             .find_domain(token.domain_id)
             .ok_or(IommuError::DomainNotFound)?
             .state;
-        if dom_state == DomainState::Quarantined {
-            return Err(IommuError::DomainQuarantined);
+        match dom_state {
+            DomainState::Active => {}
+            DomainState::Quarantined => return Err(IommuError::DomainQuarantined),
+            DomainState::Quiescing | DomainState::Retired => {
+                return Err(IommuError::DomainNotActive);
+            }
         }
         let defect = self.defect;
         let (retired_paddr, retired_len) = {
@@ -1952,6 +2029,14 @@ impl IommuController {
             {
                 return Err("mapping overlaps firmware reserved window (FOS-INV-24)");
             }
+            for slot in self.devices[..self.device_count].iter().flatten() {
+                if let Some(prot_page) = slot.desc.protected_mmio_granule {
+                    let prot_end = prot_page.saturating_add(IOMMU_PAGE_BYTES);
+                    if m.paddr < prot_end && prot_page < m.paddr + m.len {
+                        return Err("mapping aliases protected MMIO granule (FOS-INV-24)");
+                    }
+                }
+            }
         }
 
         // 4. Every active IRTE must belong to an Active domain owning its requester and valid APIC width.
@@ -1964,6 +2049,13 @@ impl IommuController {
             };
             if dom.state != DomainState::Active {
                 return Err("active IRTE belongs to non-active domain (FOS-INV-24)");
+            }
+            let owns_requester = self
+                .find_device_index(irte.requester)
+                .and_then(|idx| self.devices[idx])
+                .is_some_and(|slot| slot.attached_domain == Some(irte.domain_id));
+            if !owns_requester {
+                return Err("active IRTE requester not owned by domain (FOS-INV-24)");
             }
             if self.irte_mode == IrteMode::Legacy32Bit && irte.dest_apic_id > LEGACY_MAX_APIC_ID {
                 return Err("legacy 32-bit IRTE holds sparse/broadcast destination (FOS-INV-24)");
@@ -2106,6 +2198,24 @@ impl IommuController {
         }
     }
 
+    fn devices_coupled(&self, a: &DeviceDescriptor, b: &DeviceDescriptor) -> bool {
+        if a.segment != b.segment {
+            return false;
+        }
+        let same_alias = a.dma_alias_group != 0 && a.dma_alias_group == b.dma_alias_group;
+        let same_peer = (!a.acs_isolated || !b.acs_isolated)
+            && a.peer_group != 0
+            && a.peer_group == b.peer_group;
+        let same_irq = a.interrupt_group != 0 && a.interrupt_group == b.interrupt_group;
+        let same_reset = a.reset_group != 0 && a.reset_group == b.reset_group;
+        let same_scoped_window = self.reserved[..self.reserved_count].iter().any(|w| {
+            w.scope != ReservedWindowScope::AllPeripherals
+                && w.applies_to(a.segment, a.id)
+                && w.applies_to(b.segment, b.id)
+        });
+        same_alias || same_peer || same_irq || same_reset || same_scoped_window
+    }
+
     /// Compute transitive union over DMA alias, peer (non-ACS), interrupt, reset, and scoped
     /// reserved-window dependencies (§11.1).
     fn recompute_isolation_groups(&mut self) {
@@ -2139,24 +2249,7 @@ impl IommuController {
             let Some(a) = self.devices[i] else { continue };
             for j in (i + 1)..n {
                 let Some(b) = self.devices[j] else { continue };
-                if a.desc.segment != b.desc.segment {
-                    continue;
-                }
-                let same_alias =
-                    a.desc.dma_alias_group != 0 && a.desc.dma_alias_group == b.desc.dma_alias_group;
-                let same_peer = (!a.desc.acs_isolated || !b.desc.acs_isolated)
-                    && a.desc.peer_group != 0
-                    && a.desc.peer_group == b.desc.peer_group;
-                let same_irq =
-                    a.desc.interrupt_group != 0 && a.desc.interrupt_group == b.desc.interrupt_group;
-                let same_reset =
-                    a.desc.reset_group != 0 && a.desc.reset_group == b.desc.reset_group;
-                let same_scoped_window = self.reserved[..self.reserved_count].iter().any(|w| {
-                    w.scope != ReservedWindowScope::AllPeripherals
-                        && w.applies_to(a.desc.segment, a.desc.id)
-                        && w.applies_to(b.desc.segment, b.desc.id)
-                });
-                if same_alias || same_peer || same_irq || same_reset || same_scoped_window {
+                if self.devices_coupled(&a.desc, &b.desc) {
                     union(&mut parent, i, j);
                 }
             }

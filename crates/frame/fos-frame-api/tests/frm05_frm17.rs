@@ -20,7 +20,9 @@ use fos_frame_api::seam::{
     SeamRefusal, SeamVector, SeededDefect, SimulatedFrameBackend, UnsupportedVector,
     compare_backends, expected_common_outcome,
 };
-use fos_frame_api::space::{ENTRIES, Words, read_bytes, write_bytes};
+use fos_frame_api::space::{
+    ENTRIES, Machine, Over, PageNumber, Sealed, Space, Spaces, Words, read_bytes, write_bytes,
+};
 use fos_frame_api::trap::CallReport;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
@@ -1298,4 +1300,97 @@ fn fos_gmu0o_3_3_bytes_of_a_page_are_where_they_belong() {
     write_bytes(&page, PAGE + 3, &[9; 24]);
     read_bytes(&page, PAGE + 3, &mut back);
     assert_eq!((&back[..9], &back[9..]), (&[7; 9][..], &[0xEE; 15][..]));
+
+    // `Spaces::above` must never let `Over::Top` touch kernel-half PML4 slots (`>= own_entries()`).
+    struct HalfMachine {
+        pages: Vec<Words>,
+        records: Vec<AtomicU64>,
+        free: Mutex<Vec<u32>>,
+        sealed: Sealed,
+    }
+    impl HalfMachine {
+        fn new(count: u32) -> Self {
+            Self {
+                pages: (0..count)
+                    .map(|_| [const { AtomicU64::new(0) }; ENTRIES])
+                    .collect(),
+                records: (0..count).map(|_| AtomicU64::new(0)).collect(),
+                free: Mutex::new((0..count).rev().collect()),
+                sealed: Sealed::new(),
+            }
+        }
+    }
+    impl Machine for HalfMachine {
+        fn pages(&self) -> u32 {
+            self.pages.len() as u32
+        }
+        fn record(&self, page: PageNumber) -> &AtomicU64 {
+            &self.records[page.0 as usize]
+        }
+        fn take(&self) -> Option<PageNumber> {
+            let page = PageNumber(self.free.lock().unwrap().pop()?);
+            for w in &self.pages[page.0 as usize] {
+                w.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+            Some(page)
+        }
+        fn give(&self, page: PageNumber) {
+            self.free.lock().unwrap().push(page.0);
+        }
+        fn address(&self, page: PageNumber) -> u64 {
+            u64::from(page.0 + 1) * 4096
+        }
+        fn page_at(&self, address: u64) -> Option<PageNumber> {
+            let idx = (address / 4096).checked_sub(1)?;
+            (idx < self.pages.len() as u64).then_some(PageNumber(idx as u32))
+        }
+        fn words(&self, page: PageNumber) -> &Words {
+            &self.pages[page.0 as usize]
+        }
+        fn publish(&self) {}
+        fn leaf(&self, address: u64, _perm: Perm) -> u64 {
+            address | 1
+        }
+        fn table(&self, address: u64) -> u64 {
+            address | 1
+        }
+        fn furnish(&self, top: PageNumber) {
+            // Populate one kernel-half slot (`256`) and leave `257` zeroed to prove bounds check
+            // rejects kernel-half indices even when the slot word is 0.
+            self.pages[top.0 as usize][256].store(0xDEAD_0001, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn own_entries(&self) -> usize {
+            256
+        }
+        fn sealed(&self) -> &Sealed {
+            &self.sealed
+        }
+        fn seal(&self, _page: PageNumber) {}
+        fn unseal(&self, _page: PageNumber) {}
+        fn drop_kernel_translations(&self, _cpu: usize, _pause: &mut dyn FnMut()) {}
+        fn say_inside(&self, _cpu: usize, _space: Option<usize>) {}
+        fn is_visited(&self, _space: usize) -> bool {
+            false
+        }
+        fn await_exits(&self, _space: usize, _pause: &mut dyn FnMut()) {}
+        fn drop_translations(&self, _cpu: usize, _space: usize, _pause: &mut dyn FnMut()) {}
+    }
+
+    let spaces = Spaces::new(HalfMachine::new(4), [Space::empty()]);
+    assert!(spaces.open(0));
+    let mut tbl = spaces.take_table().unwrap();
+    // Kernel-half PML4 indices (256 occupied, 257 empty, 511 top) MUST all be refused!
+    spaces.link(Over::Top(0), 256, &mut tbl);
+    spaces.link(Over::Top(0), 257, &mut tbl);
+    spaces.link(Over::Top(0), ENTRIES - 1, &mut tbl);
+    assert_eq!(spaces.census().refused, 3);
+    // Highest valid user-half index (`255`) succeeds, unlinks, flushes, and closes cleanly.
+    spaces.link(Over::Top(0), 255, &mut tbl);
+    assert_eq!(spaces.census().refused, 3);
+    spaces.unlink(Over::Top(0), 255, &mut tbl);
+    spaces.flush(0, 0, &mut || {});
+    spaces.give_table(tbl);
+    spaces.close(0, 0, &mut || {});
+    let final_census = spaces.census();
+    assert_eq!((final_census.tables, final_census.refused), (0, 3));
 }

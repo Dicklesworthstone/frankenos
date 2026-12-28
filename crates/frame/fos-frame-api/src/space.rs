@@ -740,18 +740,24 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
 
     /// The page, the level and the space of what stands above, if it has this entry.
     fn above(&self, over: &Over<'_>, index: usize) -> Option<(PageNumber, u8, u32)> {
-        let found = match over {
+        let (found, limit) = match over {
             Over::Top(place) => {
                 let top = self.space(*place)?.top.load(SeqCst);
                 let open = top != NO_TOP && top != CLOSING;
-                open.then(|| (PageNumber(top - 1), TOP, *place as u32))
+                (
+                    open.then(|| (PageNumber(top - 1), TOP, *place as u32)),
+                    self.machine.own_entries().min(ENTRIES),
+                )
             }
-            Over::Table(table) => match table.link {
-                Link::In { space, level } => Some((table.page, level, space)),
-                Link::New | Link::Out { .. } => None,
-            },
+            Over::Table(table) => (
+                match table.link {
+                    Link::In { space, level } => Some((table.page, level, space)),
+                    Link::New | Link::Out { .. } => None,
+                },
+                ENTRIES,
+            ),
         };
-        found.filter(|&(_, level, _)| index < ENTRIES && level > 1)
+        found.filter(|&(_, level, _)| index < limit && level > 1)
     }
 
     /// Change an entry above a table. A top table cannot go meanwhile. The answer is whether that was

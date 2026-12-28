@@ -1021,4 +1021,116 @@ fn fos_pwgh_wedged_hardware_drain_timeout_retains_charged_quarantine_across_retr
         broken.domain_snapshot(bdom).unwrap().state,
         DomainState::Retired
     );
+
+    assert_iommu_hardening_regressions();
+}
+
+fn assert_iommu_hardening_regressions() {
+    let caps = IommuHardwareCaps::arm_smmu_v3(Provenance::Simulated, 64, true, true, true).unwrap();
+    let mut ctrl = IommuController::new(caps, IrteMode::ArmSmmuV3Its).unwrap();
+    let dev_a = DeviceId::from_bdf(2, 0, 0);
+    let dev_b = DeviceId::from_bdf(2, 1, 0);
+
+    // Inverted DeviceRange reserved window and unaligned protected MMIO granule fail closed.
+    assert_eq!(
+        ctrl.add_reserved_window(ReservedWindow {
+            segment: 0,
+            base: 0x1000_0000,
+            len: 4096,
+            kind: ReservedWindowKind::ArmSmmuReserved,
+            scope: ReservedWindowScope::DeviceRange {
+                start: dev_b,
+                end: dev_a,
+            },
+            unity_mapped: false,
+            readable: false,
+            writable: false,
+            exclusion_range: true,
+            firmware_trust_domain: 1,
+        }),
+        Err(IommuError::InvalidReservedWindow)
+    );
+    assert_eq!(
+        ctrl.register_device(make_dev(dev_a, 7, 0, true, true, 1, Some(0x2000_0004))),
+        Err(IommuError::InvalidAddressRange)
+    );
+
+    // 4 KiB-aligned protected MMIO granule inside a 16 KiB mapping must still be caught as alias.
+    ctrl.register_device(make_dev(dev_a, 7, 0, true, true, 1, Some(0x2000_1000)))
+        .unwrap();
+    let dom = ctrl
+        .admit_group(PrincipalId(700), &[dev_a], 1, true)
+        .unwrap();
+    assert_eq!(
+        ctrl.map_dma(
+            dom,
+            0x3000_0000,
+            0x2000_0000,
+            16_384,
+            DmaRights::ReadWrite,
+            DmaDirection::Bidirectional,
+            Granule::Page16K,
+            false,
+        ),
+        Err(IommuError::ProtectedRegisterGranuleAlias)
+    );
+
+    // Hotplugging a reset-group sibling onto an already-Active domain fails closed instead of
+    // silently leaving an Active domain owning a partial isolation group.
+    assert_eq!(
+        ctrl.register_device(make_dev(dev_b, 7, 0, true, true, 1, None)),
+        Err(IommuError::PartialGroupOwnership)
+    );
+
+    // Mapping near u64::MAX on 64-bit host_address_width must not overflow cache-line end calc.
+    let high_paddr = u64::MAX - 4095 - 4096; // 4 KiB aligned: 0xFFFF_FFFF_FFFF_E000
+    let reg = ctrl
+        .map_dma(
+            dom,
+            0x4000_0000,
+            high_paddr,
+            4096,
+            DmaRights::ReadWrite,
+            DmaDirection::Bidirectional,
+            Granule::Page4K,
+            false,
+        )
+        .unwrap();
+
+    // Adding a reserved window overlapping an active mapping fails closed.
+    assert_eq!(
+        ctrl.add_reserved_window(ReservedWindow {
+            segment: 0,
+            base: 0x4000_0000,
+            len: 4096,
+            kind: ReservedWindowKind::ArmSmmuReserved,
+            scope: ReservedWindowScope::AllPeripherals,
+            unity_mapped: false,
+            readable: false,
+            writable: false,
+            exclusion_range: true,
+            firmware_trust_domain: 1,
+        }),
+        Err(IommuError::OverlapsReservedWindow)
+    );
+
+    // Quiescing domain must not allow individual unmap/retire to drift pinned_bytes vs quarantine charge.
+    let tok = ctrl.begin_unmap_dma(&reg).unwrap();
+    ctrl.complete_iommu_invalidation(&tok, true).unwrap();
+    ctrl.complete_device_atc_invalidation(&tok, true).unwrap();
+    ctrl.complete_platform_drain(&tok, true).unwrap();
+    ctrl.begin_domain_teardown(dom).unwrap();
+    assert_eq!(ctrl.retire_dma_frame(tok), Err(IommuError::DomainNotActive));
+
+    // Topology change quarantines PendingInvalidation mappings too, blocking completion/retirement.
+    let _gen2 = ctrl.notify_topology_change();
+    assert_eq!(
+        ctrl.complete_iommu_invalidation(&tok, true),
+        Err(IommuError::StaleRetirementToken)
+    );
+    assert_eq!(
+        ctrl.retire_dma_frame(tok),
+        Err(IommuError::DomainQuarantined)
+    );
+    ctrl.verify_invariants().unwrap();
 }

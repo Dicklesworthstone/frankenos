@@ -120,6 +120,48 @@ fn fos_a1jl_reserved_boot_overlap_refusal_and_single_frame_accounting() {
     pool.release_frame(live_tok).unwrap();
     FrameCensusOracle::verify(&pool, &heap).unwrap();
 
+    // Generation saturation across `alloc_frame`, `release_frame`, and `ack_shootdown` must
+    // permanently retire each slot to `Reserved` AND keep `reserved_frames` / census exact.
+    let (mut sat_pool, _) = TypedFramePool::from_firmware_ranges(
+        base,
+        GRANULE_4K,
+        &[PhysicalRange {
+            start: base,
+            end: base + 4 * GRANULE_4K,
+            kind: MemoryRangeKind::Conventional,
+        }],
+        true,
+    )
+    .unwrap();
+    let sat_heap = KernelSlabHeap::try_new(1).unwrap();
+    sat_pool.force_saturated_generation_for_test(0);
+    let mut t1 = sat_pool.alloc_frame(FrameKind::Anon).unwrap();
+    assert_eq!(t1.index, 1);
+    assert_eq!(
+        (sat_pool.reserved_frames(), sat_pool.total_frames()),
+        (1, 3)
+    );
+    FrameCensusOracle::verify(&sat_pool, &sat_heap).unwrap();
+    sat_pool.force_saturated_generation_for_test(t1.index);
+    t1.generation = u32::MAX;
+    sat_pool.release_frame(t1).unwrap();
+    assert_eq!(
+        (sat_pool.reserved_frames(), sat_pool.total_frames()),
+        (2, 2)
+    );
+    FrameCensusOracle::verify(&sat_pool, &sat_heap).unwrap();
+    let mut t2 = sat_pool.alloc_frame(FrameKind::Anon).unwrap();
+    sat_pool.mark_mapped(&t2).unwrap();
+    sat_pool.force_saturated_generation_for_test(t2.index);
+    t2.generation = u32::MAX;
+    sat_pool.release_frame(t2).unwrap();
+    sat_pool.ack_shootdown(t2.index, u32::MAX).unwrap();
+    assert_eq!(
+        (sat_pool.reserved_frames(), sat_pool.total_frames()),
+        (3, 1)
+    );
+    FrameCensusOracle::verify(&sat_pool, &sat_heap).unwrap();
+
     // Seeded negative control: corrupting available count trips FrameCensusOracle!
     pool.corrupt_available_for_test(99);
     assert_eq!(

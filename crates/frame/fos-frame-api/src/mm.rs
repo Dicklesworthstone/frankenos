@@ -366,6 +366,7 @@ impl TypedFramePool {
                     // Saturated generation: retire the slot permanently to prevent ABA revival.
                     *slot = FrameSlotState::Reserved;
                     self.total_managed = self.total_managed.saturating_sub(1);
+                    self.reserved_count += 1;
                 }
                 Ok(())
             }
@@ -387,6 +388,19 @@ impl TypedFramePool {
             self.quarantined += 1;
         }
     }
+
+    /// Test helper: sets a live slot's generation counter to `u32::MAX` so callers can
+    /// verify ABA-safe permanent retirement and `reserved_count` accounting deterministically.
+    pub fn force_saturated_generation_for_test(&mut self, index: usize) {
+        if let Some(slot) = self.slots.get_mut(index) {
+            match slot {
+                FrameSlotState::Free { generation }
+                | FrameSlotState::Allocated { generation, .. }
+                | FrameSlotState::Quarantined { generation } => *generation = u32::MAX,
+                FrameSlotState::Absent | FrameSlotState::Reserved | FrameSlotState::BootUsed => {}
+            }
+        }
+    }
 }
 
 impl FrameSource for TypedFramePool {
@@ -401,6 +415,7 @@ impl FrameSource for TypedFramePool {
                     *slot = FrameSlotState::Reserved;
                     self.available -= 1;
                     self.total_managed = self.total_managed.saturating_sub(1);
+                    self.reserved_count += 1;
                     continue;
                 };
                 *slot = FrameSlotState::Allocated {
@@ -444,6 +459,7 @@ impl FrameSource for TypedFramePool {
                 } else {
                     self.slots[token.index] = FrameSlotState::Reserved;
                     self.total_managed = self.total_managed.saturating_sub(1);
+                    self.reserved_count += 1;
                 }
                 Ok(())
             }
@@ -1477,12 +1493,16 @@ impl FrameCensusOracle {
         let mut counted_free = 0usize;
         let mut counted_alloc = 0usize;
         let mut counted_quarantined = 0usize;
+        let mut counted_reserved = 0usize;
+        let mut counted_boot = 0usize;
         for slot in pool.slots() {
             match slot {
                 FrameSlotState::Free { .. } => counted_free += 1,
                 FrameSlotState::Allocated { .. } => counted_alloc += 1,
                 FrameSlotState::Quarantined { .. } => counted_quarantined += 1,
-                FrameSlotState::Absent | FrameSlotState::Reserved | FrameSlotState::BootUsed => {}
+                FrameSlotState::Reserved => counted_reserved += 1,
+                FrameSlotState::BootUsed => counted_boot += 1,
+                FrameSlotState::Absent => {}
             }
         }
         if counted_free != pool.available_frames() {
@@ -1495,6 +1515,18 @@ impl FrameCensusOracle {
             return Err(MmOracleFault::FrameCountConservationMismatch {
                 expected_total: pool.quarantined_frames(),
                 observed_total: counted_quarantined,
+            });
+        }
+        if counted_reserved != pool.reserved_frames() {
+            return Err(MmOracleFault::FrameCountConservationMismatch {
+                expected_total: pool.reserved_frames(),
+                observed_total: counted_reserved,
+            });
+        }
+        if counted_boot != pool.boot_frames() {
+            return Err(MmOracleFault::FrameCountConservationMismatch {
+                expected_total: pool.boot_frames(),
+                observed_total: counted_boot,
             });
         }
         let observed_total = counted_free + counted_alloc + counted_quarantined;

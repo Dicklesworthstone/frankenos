@@ -329,9 +329,34 @@ impl Granule16KTable {
     }
 
     pub fn verify_invariants(&self) -> Result<(), &'static str> {
-        for s in self.slots[..self.count].iter().flatten() {
-            if s.state != Slot16KState::Retired && s.level == BlockLevel16K::L1BlockForbidden {
+        for (i, slot_opt) in self.slots[..self.count].iter().enumerate() {
+            let Some(s) = slot_opt else { continue };
+            if s.state == Slot16KState::Retired {
+                continue;
+            }
+            if s.level == BlockLevel16K::L1BlockForbidden {
                 return Err("forbidden L1 block present in baseline 16 KiB table");
+            }
+            let req_align = match s.level {
+                BlockLevel16K::L3Page16K => GRANULE_16K_BYTES,
+                BlockLevel16K::L2Block32M => L2_BLOCK_32M_BYTES,
+                BlockLevel16K::L1BlockForbidden => unreachable!(),
+            };
+            if s.len != req_align
+                || !s.va.is_multiple_of(req_align)
+                || !s.pa.is_multiple_of(req_align)
+                || s.va.checked_add(s.len).is_none()
+                || s.pa.checked_add(s.len).is_none()
+            {
+                return Err("misaligned or overflowing mapping in 16 KiB table");
+            }
+            for other in self.slots[(i + 1)..self.count].iter().flatten() {
+                if other.state != Slot16KState::Retired
+                    && s.va < other.va + other.len
+                    && other.va < s.va + s.len
+                {
+                    return Err("overlapping non-retired mappings in 16 KiB table");
+                }
             }
         }
         Ok(())
@@ -797,6 +822,15 @@ impl HeterogeneousTopology16K {
     }
 
     pub fn verify_snapshot(&self, rec: TopologyClockRecord) -> Result<(), &'static str> {
+        if rec.configured_cpus != self.count {
+            return Err("topology record configured_cpus disagrees with actual CPU count");
+        }
+        if (rec.participating_mask & rec.delayed_mask) != 0 {
+            return Err("topology record marks a CPU both participating and delayed");
+        }
+        let mut expected_p = 0usize;
+        let mut expected_e = 0usize;
+        let mut expected_delayed = 0u32;
         for (i, slot_opt) in self.cpus.iter().enumerate().take(self.count) {
             let Some(slot) = *slot_opt else { continue };
             let active = slot.joined && slot.timer_irq_seen;
@@ -804,6 +838,20 @@ impl HeterogeneousTopology16K {
             if active != ((rec.participating_mask & bit) != 0) {
                 return Err("topology record disagrees with actual participating CPUs");
             }
+            if active {
+                match slot.cluster {
+                    CoreClusterKind::Performance => expected_p += 1,
+                    CoreClusterKind::Efficiency => expected_e += 1,
+                }
+            } else {
+                expected_delayed |= bit;
+            }
+        }
+        if rec.delayed_mask != expected_delayed {
+            return Err("topology record delayed_mask disagrees with actual delayed CPUs");
+        }
+        if rec.participating_p_cores != expected_p || rec.participating_e_cores != expected_e {
+            return Err("topology record cluster core counts disagree with participating CPUs");
         }
         Ok(())
     }
@@ -861,8 +909,9 @@ impl AppleDartHarness {
         {
             return Err(Granule16KError::Unaligned16KAddress);
         }
-        let sentinel_end = self.neighbor_sentinel_addr.saturating_add(8);
-        if iova < sentinel_end && self.neighbor_sentinel_addr < iova + len {
+        let sentinel_granule = self.neighbor_sentinel_addr & !(GRANULE_16K_BYTES - 1);
+        let sentinel_granule_end = sentinel_granule.saturating_add(GRANULE_16K_BYTES);
+        if iova < sentinel_granule_end && sentinel_granule < iova + len {
             return Err(Granule16KError::OverlappingMapping);
         }
         for m in self.mappings[..self.count].iter().flatten() {

@@ -772,4 +772,137 @@ fn fos_e4yk_save_migrate_and_restore_vmx_and_svm_contexts() {
         broken.verify_invariants(),
         Err("VMX vCPU migrated without VMCLEAR on source CPU")
     );
+
+    assert_virt_hardening_regressions();
+}
+
+fn assert_virt_hardening_regressions() {
+    // 1. AArch32 M[4]=1 SPSR_EL2 (0x10) must be rejected as an illegal guest return state.
+    let mut aarch32_ctx = El2GuestContext::empty();
+    aarch32_ctx.spsr_el2 = 0x10;
+    assert!(!aarch32_ctx.is_valid_guest_spsr());
+    let arm_host = VirtHostCaps::new(
+        VirtArch::ArmEl2Vhe,
+        Provenance::Simulated,
+        true,
+        true,
+        SAVE_BASE_GPRS,
+        2,
+        2,
+    );
+    let mut arm = VirtController::new(arm_host).unwrap();
+    let vm1 = arm
+        .create_vm(
+            VmCapabilitySet::new(VirtArch::ArmEl2Vhe, SAVE_BASE_GPRS),
+            CpuFeaturePolicy::default_deny(0),
+        )
+        .unwrap();
+    // 2. VMID exhaustion (max_asid_or_vmid=2 only permits VMID 1) must fail closed instead of colliding.
+    assert_eq!(
+        arm.create_vm(
+            VmCapabilitySet::new(VirtArch::ArmEl2Vhe, SAVE_BASE_GPRS),
+            CpuFeaturePolicy::default_deny(0),
+        ),
+        Err(VirtError::CapacityExceeded)
+    );
+    // 3. offer_vm_feature cannot bypass host.supported_save_state via an overstated caller mask.
+    assert_eq!(
+        arm.offer_vm_feature(vm1, VmFeature::ArmPac, SAVE_BASE_GPRS | SAVE_ARM_PAC),
+        Err(VirtError::MissingRequiredSaveState)
+    );
+    let v0 = arm.create_vcpu(vm1, 0).unwrap();
+    assert_eq!(
+        arm.set_el2_context(v0, aarch32_ctx),
+        Err(VirtError::IllegalGuestReturnState)
+    );
+
+    // 4. Cross-mapping same HPA with RW+RX or incompatible memtypes must fail closed.
+    arm.vm_map_guest(
+        vm1,
+        0x1000_0000,
+        0x8000_0000,
+        4096,
+        Stage2Perm::ReadExec,
+        Stage2MemType::NormalWb,
+        Granule::Page4K,
+        true,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        arm.vm_map_guest(
+            vm1,
+            0x2000_0000,
+            0x8000_0000,
+            4096,
+            Stage2Perm::ReadWrite,
+            Stage2MemType::NormalWb,
+            Granule::Page4K,
+            false,
+            false,
+            false,
+        ),
+        Err(VirtError::ExecutableRequiresWriterExclusion)
+    );
+    assert_eq!(
+        arm.vm_map_guest(
+            vm1,
+            0x2000_0000,
+            0x8000_0000,
+            4096,
+            Stage2Perm::Read,
+            Stage2MemType::DeviceUc,
+            Granule::Page4K,
+            false,
+            false,
+            false,
+        ),
+        Err(VirtError::IncompatibleMemoryType)
+    );
+
+    // 5. Failed SVM migration must not mutate target CPU ASID sequence, and offlining a CPU with a
+    //    running vCPU must fail closed.
+    let svm_host = VirtHostCaps::new(
+        VirtArch::AmdSvm,
+        Provenance::Simulated,
+        false,
+        false,
+        SAVE_BASE_GPRS,
+        8,
+        2,
+    );
+    let mut svm = VirtController::new(svm_host).unwrap();
+    let svm_vm = svm
+        .create_vm(
+            VmCapabilitySet::new(VirtArch::AmdSvm, SAVE_BASE_GPRS),
+            CpuFeaturePolicy::default_deny(0),
+        )
+        .unwrap();
+    let svm_vcpu = svm.create_vcpu(svm_vm, 0).unwrap();
+    svm.save_vcpu_snapshot(svm_vcpu, VcpuSnapshot::empty(), true, None)
+        .unwrap();
+    assert_eq!(
+        svm.set_cpu_offline(0, true),
+        Err(VirtError::VcpuStillRunning)
+    );
+    let hs = MigrationHandshake {
+        target_cpu: 1,
+        migration_ipi_acked: true,
+        vmx_vmclear_acked_on_source: false,
+        svm_gif_disciplined: true,
+        svm_vmsave_vmload_done: true,
+        rsb_stuffed: true,
+        verw_cleared: true,
+    };
+    // Running vCPU fails before touching target ASID sequence (so first good migration still gets ASID 2).
+    assert_eq!(
+        svm.migrate_vcpu(svm_vcpu, hs),
+        Err(VirtError::VcpuStillRunning)
+    );
+    svm.save_vcpu_snapshot(svm_vcpu, VcpuSnapshot::empty(), false, None)
+        .unwrap();
+    svm.migrate_vcpu(svm_vcpu, hs).unwrap();
+    assert_eq!(svm.vcpu_status(svm_vcpu).unwrap().svm_asid, 2);
+    svm.verify_invariants().unwrap();
 }

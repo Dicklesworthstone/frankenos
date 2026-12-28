@@ -580,4 +580,33 @@ fn fos_844r_g5_matrix_detects_missing_g3_workload_distinct_from_app_and_recovery
         bad.overall_passed,
         "seeded defect must visibly contradict !g3_workloads_complete so reconciliation fails"
     );
+
+    assert_granule16k_hardening_regressions();
+}
+
+fn assert_granule16k_hardening_regressions() {
+    // 1. Topology snapshot verifier must reject forged delayed_mask or core-cluster counts.
+    let mut topo = HeterogeneousTopology16K::new();
+    let p0 = topo.add_cpu(CoreClusterKind::Performance).unwrap();
+    let _e0 = topo.add_cpu(CoreClusterKind::Efficiency).unwrap();
+    topo.record_cpu_join_and_timer(p0, 1_000).unwrap();
+    let good = topo.snapshot();
+    topo.verify_snapshot(good).unwrap();
+    let mut forged_counts = good;
+    forged_counts.participating_p_cores = 2;
+    assert!(topo.verify_snapshot(forged_counts).is_err());
+    let mut forged_delayed = good;
+    forged_delayed.delayed_mask = 0;
+    assert!(topo.verify_snapshot(forged_delayed).is_err());
+
+    // 2. DART 16 KiB mapping must refuse aliasing anywhere in the neighbor sentinel's 16 KiB granule
+    //    even when the sentinel resides at a non-zero subpage offset within that granule.
+    let sentinel_in_granule = GRANULE_16K_BYTES * 3 + 0x100;
+    let mut dart = AppleDartHarness::new(sentinel_in_granule, 0xABCD, Seeded16KDefect::None);
+    assert_eq!(
+        dart.admit_16k_mapping(GRANULE_16K_BYTES * 3, GRANULE_16K_BYTES, true),
+        Err(Granule16KError::OverlappingMapping)
+    );
+    dart.admit_16k_mapping(GRANULE_16K_BYTES * 4, GRANULE_16K_BYTES, true)
+        .unwrap();
 }

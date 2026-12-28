@@ -409,10 +409,11 @@ impl El2GuestContext {
         }
     }
 
-    /// True if `spsr_el2` targets a valid guest privilege level (EL0/EL1 only, never EL2/EL3).
+    /// True if `spsr_el2` targets a valid AArch64 guest privilege level (`M[4:0]` = EL0t/EL1t/EL1h only;
+    /// rejects AArch32 `M[4]=1` as well as EL2/EL3 host modes).
     pub const fn is_valid_guest_spsr(&self) -> bool {
         matches!(
-            self.spsr_el2 & 0xF,
+            self.spsr_el2 & 0x1F,
             ARM64_GUEST_SPSR_EL0T | ARM64_GUEST_SPSR_EL1T | ARM64_GUEST_SPSR_EL1H
         )
     }
@@ -672,6 +673,14 @@ impl VirtController {
         if cpu >= self.host.max_cpus {
             return Err(VirtError::TargetCpuOffline);
         }
+        if offline
+            && self.vcpus[..self.vcpu_count]
+                .iter()
+                .flatten()
+                .any(|v| v.running && v.loaded_cpu == cpu)
+        {
+            return Err(VirtError::VcpuStillRunning);
+        }
         let bit = 1u64 << cpu;
         if offline {
             self.offline_cpu_mask |= bit;
@@ -690,17 +699,40 @@ impl VirtController {
         if caps.arch != self.host.arch {
             return Err(VirtError::WrongVirtArch);
         }
-        if self.defect != SeededVirtDefect::AdmitFeatureWithoutSaveState
-            && (caps.bound_save_state & self.host.supported_save_state) != caps.bound_save_state
-        {
-            return Err(VirtError::MissingRequiredSaveState);
+        if self.defect != SeededVirtDefect::AdmitFeatureWithoutSaveState {
+            if (caps.bound_save_state & self.host.supported_save_state) != caps.bound_save_state {
+                return Err(VirtError::MissingRequiredSaveState);
+            }
+            for feat in [
+                VmFeature::NestedPaging,
+                VmFeature::XsaveAvx,
+                VmFeature::XsaveAvx512,
+                VmFeature::DebugRegs,
+                VmFeature::Lbr,
+                VmFeature::CetShadowStack,
+                VmFeature::ArmSve,
+                VmFeature::ArmPac,
+                VmFeature::PostedInterrupts,
+            ] {
+                if caps.contains(feat) {
+                    if !feat.supported_on(self.host.arch) {
+                        return Err(VirtError::UnsupportedFeatureForArch);
+                    }
+                    let req = feat.required_save_state();
+                    if (self.host.supported_save_state & req) != req
+                        || (caps.bound_save_state & req) != req
+                    {
+                        return Err(VirtError::MissingRequiredSaveState);
+                    }
+                }
+            }
         }
-        if self.vm_count >= MAX_VMS {
+        if self.vm_count >= MAX_VMS || self.next_vm_id >= self.host.max_asid_or_vmid {
             return Err(VirtError::CapacityExceeded);
         }
         let id = VmId(self.next_vm_id);
         self.next_vm_id = self.next_vm_id.saturating_add(1);
-        let vmid_or_asid_base = id.0.min(self.host.max_asid_or_vmid - 1);
+        let vmid_or_asid_base = id.0;
         let idx = self.vm_count;
         self.vms[idx] = Some(VmSlot {
             id,
@@ -721,9 +753,10 @@ impl VirtController {
         available_save_state: u32,
     ) -> Result<(), VirtError> {
         let ignore = self.defect == SeededVirtDefect::AdmitFeatureWithoutSaveState;
+        let effective_save_state = available_save_state & self.host.supported_save_state;
         let vm = self.find_vm_mut(vm_id).ok_or(VirtError::VmNotFound)?;
         vm.caps
-            .offer_feature_inner(feature, available_save_state, ignore)
+            .offer_feature_inner(feature, effective_save_state, ignore)
     }
 
     pub fn vm_capabilities(&self, vm_id: VmId) -> Option<VmCapabilitySet> {
@@ -859,6 +892,9 @@ impl VirtController {
             return Err(VirtError::IllegalGuestReturnState);
         }
         let v = self.find_vcpu_mut(vcpu_id).ok_or(VirtError::VcpuNotFound)?;
+        if v.running {
+            return Err(VirtError::VcpuStillRunning);
+        }
         v.el2_ctx = ctx;
         Ok(())
     }
@@ -957,12 +993,21 @@ impl VirtController {
             }
         }
         for m in self.mappings[..self.mapping_count].iter().flatten() {
-            if m.state != Stage2State::Retired
-                && m.vm_id == vm_id
-                && gpa < m.gpa + m.len
-                && m.gpa < gpa + len
-            {
+            if m.state == Stage2State::Retired {
+                continue;
+            }
+            if m.vm_id == vm_id && gpa < m.gpa + m.len && m.gpa < gpa + len {
                 return Err(VirtError::OverlappingGpa);
+            }
+            if hpa < m.hpa + m.len && m.hpa < hpa + len {
+                if m.mem_type != mem_type {
+                    return Err(VirtError::IncompatibleMemoryType);
+                }
+                let wx_alias = (perm == Stage2Perm::ReadExec && m.perm == Stage2Perm::ReadWrite)
+                    || (perm == Stage2Perm::ReadWrite && m.perm == Stage2Perm::ReadExec);
+                if wx_alias {
+                    return Err(VirtError::ExecutableRequiresWriterExclusion);
+                }
             }
         }
 
@@ -1223,7 +1268,36 @@ impl VirtController {
         let defect = self.defect;
         let max_asid = self.host.max_asid_or_vmid;
 
-        // Allocate fresh local SVM ASID on target CPU when migrating under AMD SVM.
+        // Validate every precondition on the vCPU and architecture handshake BEFORE mutating
+        // `cpu_asid_seq` or any vCPU field so failed migrations are side-effect free.
+        {
+            let v = self.find_vcpu(vcpu_id).ok_or(VirtError::VcpuNotFound)?;
+            if v.running {
+                return Err(VirtError::VcpuStillRunning);
+            }
+            if v.pending_irq.is_some() {
+                return Err(VirtError::PendingInjectionUndrained);
+            }
+            match arch {
+                VirtArch::IntelVmx => {
+                    if !handshake.vmx_vmclear_acked_on_source
+                        && defect != SeededVirtDefect::SkipVmclearOnVmxMigration
+                    {
+                        return Err(VirtError::MissingVmclearOnSourceCpu);
+                    }
+                }
+                VirtArch::AmdSvm => {
+                    if !handshake.svm_gif_disciplined || !handshake.svm_vmsave_vmload_done {
+                        return Err(VirtError::InvalidSvmWorldSwitch);
+                    }
+                }
+                VirtArch::ArmEl2Vhe | VirtArch::ArmEl1El2Stub => {
+                    return Err(VirtError::WrongVirtArch);
+                }
+            }
+        }
+
+        // Allocate fresh local SVM ASID on target CPU only after every validation succeeds.
         let fresh_svm_asid = if arch == VirtArch::AmdSvm {
             let slot = &mut self.cpu_asid_seq[usize::from(handshake.target_cpu)];
             let next = if *slot + 1 >= max_asid { 1 } else { *slot + 1 };
@@ -1234,27 +1308,12 @@ impl VirtController {
         };
 
         let v = self.find_vcpu_mut(vcpu_id).ok_or(VirtError::VcpuNotFound)?;
-        if v.running {
-            return Err(VirtError::VcpuStillRunning);
-        }
-        if v.pending_irq.is_some() {
-            return Err(VirtError::PendingInjectionUndrained);
-        }
-
         match arch {
             VirtArch::IntelVmx => {
-                if !handshake.vmx_vmclear_acked_on_source
-                    && defect != SeededVirtDefect::SkipVmclearOnVmxMigration
-                {
-                    return Err(VirtError::MissingVmclearOnSourceCpu);
-                }
                 v.vmcs_launched = false;
                 v.vmx_vmclear_clean = handshake.vmx_vmclear_acked_on_source;
             }
             VirtArch::AmdSvm => {
-                if !handshake.svm_gif_disciplined || !handshake.svm_vmsave_vmload_done {
-                    return Err(VirtError::InvalidSvmWorldSwitch);
-                }
                 v.svm_asid = fresh_svm_asid;
                 v.svm_vmcb_clean_bits = 0; // conservative clean bits after migration (§12.1)
             }
