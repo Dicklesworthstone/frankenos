@@ -192,6 +192,32 @@ fn only_successful_exit_can_supply_frames() {
     assert!(fos_boot::memory_map::summarize_map(&mixed[..47], 48, 0).is_none());
 }
 
+/// The size of an image decides whether the loader goes on with it, at every address alike.
+#[test]
+fn fos_a5lit_an_image_is_refused_for_its_size_and_not_for_its_place() {
+    use fos_boot::memory_map::{BootRam, loaded_span};
+
+    let invalid = Err("reason=invalid_image_span");
+    for (ram, most, ram_start) in [
+        (BootRam::X86, 8 << 20, 0x0600_0000),
+        (BootRam::ArmVirt, 8 << 20, 0x4400_0000),
+    ] {
+        for base in (0..512).map(|page| ram_start + page * 4096) {
+            for bytes in [4096, most - 1, most] {
+                assert_eq!(loaded_span(ram, base, bytes), Ok(base..base + bytes));
+            }
+            for bytes in [most + 1, most + 4096, u64::MAX] {
+                let refused = loaded_span(ram, base, bytes);
+                assert_eq!(refused, Err("reason=image_too_large"), "{base:#x} {bytes}");
+            }
+            assert_eq!(loaded_span(ram, base, 4095), invalid);
+            assert_eq!(loaded_span(ram, base + 1, 4096), invalid);
+        }
+        assert_eq!(loaded_span(ram, 0, 4096), invalid);
+        assert_eq!(loaded_span(ram, 0u64.wrapping_sub(4096), 4096), invalid);
+    }
+}
+
 /// What a loan recorded of the boot volume: first block, blocks, first block's bytes.
 type VolumeRead = Result<(u64, u64, [u8; 512], Option<u64>), &'static str>;
 

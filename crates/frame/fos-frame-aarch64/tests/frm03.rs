@@ -13,9 +13,9 @@ use fos_frame_aarch64::features::{
 use fos_frame_aarch64::markers::{format_marker, marker_line, ready_line};
 use fos_frame_aarch64::mmu::{
     COMPONENT_SPACE, DESC_AF, DESC_AP_RO_EL1, DESC_AP_RW_EL1, DESC_AP_USER, DESC_ATTR_NORMAL,
-    DESC_NG, DESC_PXN, DESC_TABLE_OR_PAGE, DESC_UXN, DESC_VALID, EarlyArmTables, KERNEL_SPACE,
-    MAIR_VALUE, MmuError, PAGE_SIZE_4K, TCR_VALUE_4K, TranslationTable, make_el1_page_4k,
-    translation_base, validate_el1_leaf,
+    DESC_NG, DESC_PXN, DESC_TABLE_OR_PAGE, DESC_UXN, DESC_VALID, EARLY_SPLITS, EarlyArmTables,
+    KERNEL_SPACE, MAIR_VALUE, MOST_IMAGE_BYTES, MmuError, PAGE_SIZE_4K, TCR_VALUE_4K,
+    TranslationTable, make_el1_page_4k, translation_base, validate_el1_leaf,
 };
 use fos_frame_aarch64::vectors::{
     ArmFaultFixup, EC_BRK64, EC_DATA_ABORT_SAME_EL, ExceptionClass, decode_esr_el1,
@@ -758,13 +758,12 @@ fn el0_image_rejects_aliases_and_permission_drift() {
     let mut tables = EarlyArmTables::empty();
     tables
         .build_virt_early(
-            root + 8192,
-            root + 12288,
-            root + 16384,
+            root,
             image.program,
             image.stack,
             [0x4420_4000, 0x4420_5000],
             image.info,
+            image.stack,
         )
         .unwrap();
     let built = snapshot(&tables);
@@ -807,20 +806,23 @@ fn el0_image_rejects_aliases_and_permission_drift() {
     };
     let mut empty = copy_arm(&tables);
     empty.install_user_image(root, bare).unwrap();
-    assert_eq!(empty.l3_a.entries[3], 0);
+    assert_eq!(empty.splits[0].entries[3], 0);
     assert!(empty.maps_user_image(root, bare));
     assert!(!empty.maps_user_image(root, image));
     tables.install_user_image(root, image).unwrap();
     assert!(!tables.maps_user_image(root, bare));
-    assert_eq!(tables.l3_a.entries[3] & ADDR_MASK_4K, image.info + 3 * 4096);
+    assert_eq!(
+        tables.splits[0].entries[3] & ADDR_MASK_4K,
+        image.info + 3 * 4096
+    );
     assert!(!tables.maps_boot_data(root, image.stack + 8192, 1));
     assert!(tables.maps_user_image(root, image));
     assert!(!tables.maps_boot_data(root, image.stack, 1));
-    assert_eq!(tables.l3_a.entries[4], 0);
+    assert_eq!(tables.splits[0].entries[4], 0);
     for slot in 8..12 {
-        tables.l3_a.entries[slot] ^= DESC_AP_USER;
+        tables.splits[0].entries[slot] ^= DESC_AP_USER;
         assert!(!tables.maps_user_image(root, image));
-        tables.l3_a.entries[slot] ^= DESC_AP_USER;
+        tables.splits[0].entries[slot] ^= DESC_AP_USER;
     }
     for (slot, ro, nx) in [
         (0, true, false),
@@ -828,7 +830,7 @@ fn el0_image_rejects_aliases_and_permission_drift() {
         (2, true, true),
         (3, true, true),
     ] {
-        let leaf = tables.l3_a.entries[slot];
+        let leaf = tables.splits[0].entries[slot];
         assert_eq!(leaf & DESC_AP_RO_EL1 != 0, ro);
         assert_eq!(leaf & DESC_UXN != 0, nx);
         for bit in [
@@ -839,9 +841,9 @@ fn el0_image_rejects_aliases_and_permission_drift() {
             DESC_NG,
             PAGE_SIZE_4K,
         ] {
-            tables.l3_a.entries[slot] ^= bit;
+            tables.splits[0].entries[slot] ^= bit;
             assert!(!tables.maps_user_image(root, image));
-            tables.l3_a.entries[slot] = leaf;
+            tables.splits[0].entries[slot] = leaf;
         }
     }
 }
@@ -889,30 +891,24 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     let guard = 0x4420_5000;
     let rw_pg = 0x4420_6000;
     let info = 0x4421_0000;
+    let user = 0x4420_b000;
+    let root = 0x4100_0000;
+    let guards = [guard, 0x4420_a000];
     tables
-        .build_virt_early(
-            0x4100_2000,
-            0x4100_3000,
-            0x4100_4000,
-            text_start,
-            text_end,
-            [guard, 0x4420_a000],
-            info,
-        )
+        .build_virt_early(root, text_start, text_end, guards, info, user)
         .unwrap();
     let text_i = ((text_start >> 12) & 0x1FF) as usize;
     let guard_i = ((guard >> 12) & 0x1FF) as usize;
     let rw_i = ((rw_pg >> 12) & 0x1FF) as usize;
-    assert_eq!(tables.l3_a.entries[guard_i] & DESC_VALID, 0);
-    assert_eq!(validate_el1_leaf(tables.l3_a.entries[text_i]), Ok(()));
-    assert_eq!(tables.l3_a.entries[text_i] & DESC_PXN, 0);
-    assert_eq!(validate_el1_leaf(tables.l3_a.entries[rw_i]), Ok(()));
-    assert_ne!(tables.l3_a.entries[rw_i] & DESC_PXN, 0);
-    let root = 0x4100_0000;
+    assert_eq!(tables.splits[0].entries[guard_i] & DESC_VALID, 0);
+    assert_eq!(validate_el1_leaf(tables.splits[0].entries[text_i]), Ok(()));
+    assert_eq!(tables.splits[0].entries[text_i] & DESC_PXN, 0);
+    assert_eq!(validate_el1_leaf(tables.splits[0].entries[rw_i]), Ok(()));
+    assert_ne!(tables.splits[0].entries[rw_i] & DESC_PXN, 0);
     assert!(tables.maps_boot_info(root, info));
     assert!(tables.maps_boot_data(root, rw_pg, 4097));
     assert!(!tables.maps_boot_data(root, 0x4420_9fff, 2));
-    assert_eq!(tables.l3_a.entries[10], 0);
+    assert_eq!(tables.splits[0].entries[10], 0);
     assert!(tables.maps_boot_data(root, 0x4420_b000, 4 * 4096));
     assert!(tables.maps_boot_data(root, info - 1, 1));
     for i in 0..4 {
@@ -926,9 +922,9 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
             DESC_UXN,
             PAGE_SIZE_4K,
         ] {
-            tables.l3_a.entries[slot] ^= bit;
+            tables.splits[0].entries[slot] ^= bit;
             assert!(!tables.maps_boot_info(root, info));
-            tables.l3_a.entries[slot] ^= bit;
+            tables.splits[0].entries[slot] ^= bit;
         }
     }
     assert!(tables.maps_boot_data(root, info + 4 * PAGE_SIZE_4K, 1));
@@ -961,16 +957,16 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
             DESC_UXN,
             4096,
         ] {
-            tables.l3_a.entries[slot] ^= bit;
+            tables.splits[0].entries[slot] ^= bit;
             assert!(!tables.maps_text(root, page));
-            tables.l3_a.entries[slot] ^= bit;
+            tables.splits[0].entries[slot] ^= bit;
         }
     }
     for other in [guard, rw_pg, info, 0x4000_0000, 0x8000_0000] {
         assert!(!tables.maps_text(root, other));
     }
     let info_i = ((info >> 12) & 511) as usize;
-    let original = tables.l3_a.entries[info_i];
+    let original = tables.splits[0].entries[info_i];
     for bit in [
         DESC_VALID,
         DESC_PXN,
@@ -979,10 +975,10 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
         DESC_AP_USER,
         4096,
     ] {
-        tables.l3_a.entries[info_i] = original ^ bit;
+        tables.splits[0].entries[info_i] = original ^ bit;
         assert!(!tables.maps_boot_info(root, info));
     }
-    tables.l3_a.entries[info_i] = original;
+    tables.splits[0].entries[info_i] = original;
     assert!(!tables.maps_boot_info(root + 4096, info));
     // EL1 executes the text and nothing else. Nothing is for EL0 and nothing is global.
     let run = |t: &EarlyArmTables| -> Vec<u64> {
@@ -1000,31 +996,22 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     // 2 MiB boundary straddle (`.text` in block N, `guard` in block N+1) MUST succeed cleanly!
     tables
         .build_virt_early(
-            0x4100_2000,
-            0x4100_3000,
-            0x4100_4000,
+            root,
             0x441F_E000,
             0x4420_2000,
             [0x4420_5000, 0x441f_c000],
             0x4420_6000,
+            user,
         )
         .unwrap();
     assert_eq!(
         run(&tables),
         [0x441F_E000, 0x441F_F000, 0x4420_0000, 0x4420_1000]
     );
-    assert_eq!(tables.l3_b.entries[508], 0);
+    assert_eq!(tables.splits[1].entries[508], 0);
     assert!(tables.maps_boot_info(root, 0x4420_6000));
     tables
-        .build_virt_early(
-            root + 8192,
-            root + 12288,
-            root + 16384,
-            text_start,
-            text_end,
-            [guard, 0x4420_a000],
-            0x443f_e000,
-        )
+        .build_virt_early(root, text_start, text_end, guards, 0x443f_e000, user)
         .unwrap();
     assert!(tables.maps_boot_info(root, 0x443f_e000));
     assert!(tables.maps_boot_data(root, 0x4440_2000, 1));
@@ -1041,44 +1028,42 @@ fn fos_hoi_mmu_wx_esr_decoding_entropy_and_markers() {
     ] {
         assert!(
             tables
-                .build_virt_early(
-                    0x4100_2000,
-                    0x4100_3000,
-                    0x4100_4000,
-                    text_start,
-                    text_end,
-                    [guard, 0x4420_a000],
-                    bad,
-                )
+                .build_virt_early(root, text_start, text_end, guards, bad, user)
                 .is_err()
         );
     }
     for second in [guard, info, text_start, 0x8000_0000, guard + 1] {
         assert!(
             tables
-                .build_virt_early(
-                    0x4100_2000,
-                    0x4100_3000,
-                    0x4100_4000,
-                    text_start,
-                    text_end,
-                    [guard, second],
-                    info,
-                )
+                .build_virt_early(root, text_start, text_end, [guard, second], info, user)
                 .is_err()
         );
     }
+    // The user data pages need leaves of their own, so they lie in RAM. The bundle ends within
+    // what an entry can name. A refusal comes before the first write.
+    let built = copy_arm(&tables);
+    let fits = (1 << 40) - size_of::<EarlyArmTables>() as u64;
+    for (at, user, want) in [
+        (root, user + 1, MmuError::MisalignedAddress),
+        (root + 8, user, MmuError::MisalignedAddress),
+        (root, 0x3fff_f000, MmuError::OutOfEarlyRange),
+        (root, 0x7fff_e000, MmuError::OutOfEarlyRange),
+        (root, u64::MAX - 4095, MmuError::OutOfEarlyRange),
+        (fits + 4096, user, MmuError::OutOfEarlyRange),
+    ] {
+        assert_eq!(
+            tables.build_virt_early(at, text_start, text_end, guards, info, user),
+            Err(want),
+            "{at:#x} {user:#x}"
+        );
+        assert!(same_arm(&tables, &built));
+    }
+    let mut last = copy_arm(&tables);
+    last.build_virt_early(fits, text_start, text_end, guards, info, 0x7fff_d000)
+        .unwrap();
     // Overlapping `.text` and `guard_vaddr` MUST fail closed!
     assert_eq!(
-        tables.build_virt_early(
-            0x4100_2000,
-            0x4100_3000,
-            0x4100_4000,
-            0x4420_1000,
-            0x4420_6000,
-            [0x4420_5000, 0x4420_a000],
-            0x4420_7000,
-        ),
+        tables.build_virt_early(root, 0x4420_1000, 0x4420_6000, guards, 0x4420_7000, user),
         Err(MmuError::WritableAndExecutable)
     );
 
@@ -1209,12 +1194,10 @@ fn copy_arm(t: &EarlyArmTables) -> Box<EarlyArmTables> {
         l0: t.l0,
         l1: t.l1,
         l2_ram: t.l2_ram,
-        l3_a: t.l3_a,
-        l3_b: t.l3_b,
+        splits: t.splits,
         l2_dev: t.l2_dev,
         l2_remap: t.l2_remap,
         l2_low: t.l2_low,
-        l3_c: t.l3_c,
         probe_l2: t.probe_l2,
         probe_l3: t.probe_l3,
         leaves: t.leaves,
@@ -1223,9 +1206,10 @@ fn copy_arm(t: &EarlyArmTables) -> Box<EarlyArmTables> {
 
 /// Every table of the bundle, in the order in which it has them.
 fn tables_of(t: &EarlyArmTables) -> Vec<&TranslationTable> {
-    let mut tables = vec![&t.l0, &t.l1, &t.l2_ram, &t.l3_a, &t.l3_b];
+    let mut tables = vec![&t.l0, &t.l1, &t.l2_ram];
+    tables.extend(&t.splits);
     tables.extend([&t.l2_dev, &t.l2_remap]);
-    tables.extend([&t.l2_low, &t.l3_c, &t.probe_l2, &t.probe_l3]);
+    tables.extend([&t.l2_low, &t.probe_l2, &t.probe_l3]);
     // After them comes where the leaf tables of the pool are.
     assert_eq!((tables.len() + 1) * 4096, size_of::<EarlyArmTables>());
     tables
@@ -1557,13 +1541,12 @@ fn fos_op9q_arm_ecam_windows_map_device_list_and_quiesce_virt() {
     let mut tables = EarlyArmTables::empty();
     tables
         .build_virt_early(
-            root + 8192,
-            root + 12288,
-            root + 16384,
+            root,
             0x4420_1000,
             0x4420_4000,
             [0x4420_5000, 0x4420_a000],
             0x4421_0000,
+            0x4420_b000,
         )
         .unwrap();
     // `highmem=off` puts the window in the low device gigabyte instead.
@@ -1630,7 +1613,8 @@ fn fos_op9q_arm_ecam_windows_map_device_list_and_quiesce_virt() {
 
     let fresh = copy_arm(&tables);
     tables.map_device(root, virt.base, virt.span()).unwrap();
-    let link = (root + 5 * 4096) | DESC_VALID | DESC_TABLE_OR_PAGE;
+    let table = root + std::mem::offset_of!(EarlyArmTables, l2_dev) as u64;
+    let link = table | DESC_VALID | DESC_TABLE_OR_PAGE;
     assert_eq!(tables.l1.entries[256], link);
     for (i, &entry) in tables.l2_dev.entries.iter().enumerate() {
         let want = (128..256).contains(&i).then(|| {
@@ -1648,13 +1632,12 @@ fn fos_op9q_arm_ecam_windows_map_device_list_and_quiesce_virt() {
     let mut rebuilt = copy_arm(&tables);
     rebuilt
         .build_virt_early(
-            root + 8192,
-            root + 12288,
-            root + 16384,
+            root,
             0x4420_1000,
             0x4420_4000,
             [0x4420_5000, 0x4420_a000],
             0x4421_0000,
+            0x4420_b000,
         )
         .unwrap();
     assert!(same_arm(&rebuilt, &fresh));
@@ -1943,13 +1926,12 @@ fn fos_op9q_arm_claim_maps_virtio_blk_bars_and_decodes_memory() {
     let mut tables = EarlyArmTables::empty();
     tables
         .build_virt_early(
-            root + 8192,
-            root + 12288,
-            root + 16384,
+            root,
             0x4420_1000,
             0x4420_4000,
             [0x4420_5000, 0x4420_a000],
             0x4421_0000,
+            0x4420_b000,
         )
         .unwrap();
     let virt = Ecam {
@@ -2051,7 +2033,8 @@ fn fos_op9q_arm_claim_maps_virtio_blk_bars_and_decodes_memory() {
         })
     };
     let remap = REMAP_GIGABYTE << 30;
-    let link = (root + 6 * 4096) | DESC_VALID | DESC_TABLE_OR_PAGE;
+    let table = root + std::mem::offset_of!(EarlyArmTables, l2_remap) as u64;
+    let link = table | DESC_VALID | DESC_TABLE_OR_PAGE;
     // Device-nGnRnE is attribute 0.
     let device = DESC_VALID | DESC_AF | DESC_AP_RW_EL1 | DESC_NG | DESC_PXN | DESC_UXN;
 
@@ -2243,13 +2226,12 @@ fn fos_op9q_arm_claim_maps_virtio_blk_bars_and_decodes_memory() {
     );
     // A rebuilt root starts with an empty remap directory.
     seam.build_virt_early(
-        root + 8192,
-        root + 12288,
-        root + 16384,
+        root,
         0x4420_1000,
         0x4420_4000,
         [0x4420_5000, 0x4420_a000],
         0x4421_0000,
+        0x4420_b000,
     )
     .unwrap();
     assert!(seam.l2_remap.entries.iter().all(|&e| e == 0));
@@ -5915,13 +5897,12 @@ fn fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back() {
         let mut tables = Box::new(EarlyArmTables::empty());
         tables
             .build_virt_early(
-                root + 8192,
-                root + 12288,
-                root + 16384,
+                root,
                 0x4420_1000,
                 0x4420_4000,
                 [0x4420_5000, 0x4420_a000],
                 0x4421_0000,
+                0x4420_b000,
             )
             .unwrap();
         tables
@@ -6520,15 +6501,7 @@ fn fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map() {
     let root = 0x4100_0000;
     let (text, info) = (0x4420_1000, 0x4420_6000);
     let build = |tables: &mut EarlyArmTables, text_end, guards, info| {
-        tables.build_virt_early(
-            root + 8192,
-            root + 12288,
-            root + 16384,
-            text,
-            text_end,
-            guards,
-            info,
-        )
+        tables.build_virt_early(root, text, text_end, guards, info, info + 4 * 4096)
     };
     let mut tables = Box::new(EarlyArmTables::empty());
     let guards = [0x4420_4000, 0x4420_5000];
@@ -6554,11 +6527,8 @@ fn fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map() {
     assert!(executes(&tables, text..text + 0x3000));
     assert!(tables.maps_boot_info(root, info));
     assert_eq!(tables.unmap_guard(root, 0x4460_0000), Ok(()));
-    let sound = |table: &TranslationTable| {
-        let mut leaves = table.entries.iter();
-        leaves.all(|&leaf| validate_el1_leaf(leaf).is_ok())
-    };
-    assert!(sound(&tables.l3_a) && sound(&tables.l3_b) && sound(&tables.l3_c));
+    let leaves = tables.splits.iter().flat_map(|table| &table.entries);
+    assert!(leaves.clone().all(|&leaf| validate_el1_leaf(leaf).is_ok()));
 
     let before = copy_arm(&tables);
     for (page, what) in [
@@ -6566,7 +6536,6 @@ fn fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map() {
         (text, "text"),
         (info, "the handoff"),
         (first + 1, "no page"),
-        (0x4480_0000, "a fourth block"),
         (0x3000_0000, "a device"),
         (0x8000_0000, "past the RAM"),
         (u64::MAX - 4095, "past everything"),
@@ -6577,8 +6546,8 @@ fn fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map() {
     assert!(tables.unmap_guard(root + 4096, first + 4096).is_err());
     assert!(same_arm(&tables, &before));
 
-    // The image itself may lie in three blocks, but not in four. With three
-    // split already, no block is left for a guard.
+    // What the build needs may lie in as many blocks as there are tables, and in no more. The
+    // guards have what it leaves.
     let far = [0x4440_4000, 0x4440_5000];
     build(&mut tables, 0x4440_1000, far, 0x4460_0000).unwrap();
     for block in [0x4420_0000, 0x4440_0000, 0x4460_0000] {
@@ -6587,18 +6556,108 @@ fn fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map() {
     assert!(tables.maps_boot_info(root, 0x4460_0000));
     assert!(executes(&tables, text..0x4440_1000));
     assert!(!tables.maps_boot_data(root, far[0], 1));
-    assert_eq!(tables.unmap_guard(root, 0x4470_0000), Ok(()));
-    assert!(tables.unmap_guard(root, 0x4480_0000).is_err());
-    let fourth = [0x4440_4000, 0x4480_5000];
+    for guard in [0x4470_0000, 0x4480_0000, 0x44a0_0000] {
+        assert_eq!(tables.unmap_guard(root, guard), Ok(()), "{guard:#x}");
+    }
+    let full = copy_arm(&tables);
+    assert!(tables.unmap_guard(root, 0x44c0_0000).is_err());
+    assert!(same_arm(&tables, &full));
+    // Text in three blocks, one guard in a fourth and the hand-over pages in a fifth one.
+    let wide = [0x4460_4000, 0x4480_5000];
+    build(&mut tables, 0x4460_1000, wide, 0x44a0_0000).unwrap();
+    assert!(executes(&tables, text..0x4460_1000));
+    assert!(tables.maps_boot_info(root, 0x44a0_0000));
+    assert!(
+        wide.iter()
+            .all(|&guard| !tables.maps_boot_data(root, guard, 1))
+    );
+    let empty = |table: &TranslationTable| table.entries == [0; 512];
+    assert!(!tables.splits.iter().any(empty));
+    let full = copy_arm(&tables);
     assert_eq!(
-        build(&mut tables, 0x4440_1000, fourth, 0x4460_0000),
+        build(&mut tables, 0x4460_1000, wide, 0x44bf_f000),
         Err(MmuError::OutOfEarlyRange)
     );
+    assert!(same_arm(&tables, &full));
     // A table that the next build does not need holds nothing from before.
-    build(&mut tables, 0x4440_1000, far, 0x4460_0000).unwrap();
-    assert_ne!(tables.l3_c.entries, TranslationTable::empty().entries);
     build(&mut tables, text + 0x3000, guards, info).unwrap();
-    assert_eq!(tables.l3_c.entries, TranslationTable::empty().entries);
+    assert!(!empty(&tables.splits[0]) && tables.splits[1..].iter().all(empty));
+}
+
+/// Wherever in a 2 MiB block the firmware puts an image of the largest size, the early tables
+/// hold for it: text runs, its guards and those of the thread stacks are gone, and the rest is
+/// data. With three tables, FRM.03 stopped at `reason=thread_guard` on the machines whose
+/// firmware put the image across four blocks.
+#[test]
+fn fos_a5lit_the_largest_image_fits_at_every_page() {
+    const PAGES: u64 = MOST_IMAGE_BYTES / 4096;
+    const STACK: u64 = 5 * 4096;
+    let root = 0x4100_0000;
+    let mut tables = Box::new(EarlyArmTables::empty());
+    // How many tables an image of so many pages needs, or nothing if there are too few. Its first
+    // page is text, its last one is a guard, and each block between them has text or a guard.
+    let mut needs = |start: u64, pages: u64| {
+        let end = start + pages * 4096;
+        let text = start..start + (5 << 20);
+        let guards = [text.end, text.end + STACK];
+        let info = text.end + 2 * STACK;
+        let user = info + 4 * 4096;
+        let first = user + 3 * 4096;
+        let is_guard = |page: u64| {
+            let of_stack = page >= first && (page - first).is_multiple_of(STACK);
+            of_stack || page == end - 4096
+        };
+        tables
+            .build_virt_early(root, text.start, text.end, guards, info, user)
+            .ok()?;
+        for page in (first..end).step_by(4096).filter(|&page| is_guard(page)) {
+            tables.unmap_guard(root, page).ok()?;
+        }
+        // The entry of a page in the leaf table to which its block's entry leads.
+        let leaf = |page: u64| {
+            let link = tables.l2_ram.entries[((page >> 21) & 511) as usize];
+            let offset = std::mem::offset_of!(EarlyArmTables, splits) as u64;
+            let table = ((link & 0x0000_FFFF_FFFF_F000) - root - offset) / 4096;
+            tables.splits[table as usize].entries[((page >> 12) & 511) as usize]
+        };
+        let gone = |page: u64| guards.contains(&page) || is_guard(page);
+        for page in (start..end).step_by(4096) {
+            assert_eq!(leaf(page) == 0, gone(page), "{page:#x}");
+            let is_text = text.contains(&page);
+            let is_info = (info..info + 4 * 4096).contains(&page);
+            let is_data = !is_text && !is_info && !gone(page);
+            assert_eq!(tables.maps_text(root, page), is_text, "{page:#x}");
+            assert_eq!(
+                tables.maps_boot_data(root, page, 4096),
+                is_data,
+                "{page:#x}"
+            );
+        }
+        assert!(tables.maps_boot_info(root, info));
+        Some(
+            tables
+                .splits
+                .iter()
+                .filter(|t| t.entries != [0; 512])
+                .count(),
+        )
+    };
+    let mut positions = |pages: u64| -> Vec<_> {
+        let starts = (0..512).map(|page| 0x4420_0000 + page * 4096);
+        starts.map(|start| needs(start, pages)).collect()
+    };
+    let all = positions(PAGES);
+    assert_eq!(all.iter().position(Option::is_none), None);
+    assert_eq!(all.into_iter().max(), Some(Some(EARLY_SPLITS)));
+    // The limit leaves one page. Beyond that, the position decides: an image that is 20 pages too
+    // large would still boot at 493 of the 512.
+    let mut refused = |more| {
+        positions(PAGES + more)
+            .iter()
+            .filter(|n| n.is_none())
+            .count()
+    };
+    assert_eq!([1, 2, 20].map(&mut refused), [0, 1, 19]);
 }
 
 /// Memory for leaf tables, with what somebody else has left in it.
@@ -6652,11 +6711,10 @@ fn fos_gmu0o_3_3_pages_of_the_pool_have_an_entry_each() {
         boot_file: true,
     };
     let guards = [0x4420_4000, 0x4420_5000];
-    let [l2, l3_a, l3_b] = [2, 3, 4].map(|table| root + table * 4096);
     let boot = || {
         let mut tables = Box::new(EarlyArmTables::empty());
         let (text, end) = (image.program, image.stack);
-        let built = tables.build_virt_early(l2, l3_a, l3_b, text, end, guards, image.info);
+        let built = tables.build_virt_early(root, text, end, guards, image.info, image.stack);
         assert_eq!(built, Ok(()));
         assert_eq!(tables.install_user_image(root, image), Ok(()));
         assert_eq!(tables.unmap_guard(root, 0x4460_0000), Ok(()));
@@ -6668,9 +6726,7 @@ fn fos_gmu0o_3_3_pages_of_the_pool_have_an_entry_each() {
     assert_eq!(tables.split_blocks(root, RAM, first, &blocks), Ok(()));
     assert!(pages(&tables) == pages(&whole));
     // The tables of the bundle that the blocks had are empty, and so is each that nobody uses.
-    for table in [&tables.l3_a, &tables.l3_b, &tables.l3_c] {
-        assert!(table.entries == [0; 512]);
-    }
+    assert!(tables.splits.iter().all(|table| table.entries == [0; 512]));
     for (block, table) in first.as_chunks::<512>().0.iter().enumerate() {
         let is_used = blocks[block / 64] >> (block % 64) & 1 != 0;
         let is_empty = table.iter().all(|leaf| leaf.load(Ordering::Relaxed) == 0);

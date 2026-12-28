@@ -211,15 +211,26 @@ pub const fn validate_el1_leaf(desc: u64) -> Result<(), MmuError> {
     Ok(())
 }
 
+/// How many 2 MiB blocks of the early map can be split into 4 KiB pages. An image of
+/// [`MOST_IMAGE_BYTES`] lies in no more than that, at whatever page the firmware loads it.
+pub const EARLY_SPLITS: usize = 5;
+
+/// The loader refuses a larger image, so that its size decides and never where it lies.
+pub const MOST_IMAGE_BYTES: u64 = (EARLY_SPLITS as u64 - 1) * PAGE_SIZE_2M;
+
+/// Pages from the user data address: stack, control page, file window.
+pub const USER_DATA_PAGES: u64 = 3;
+
 /// Static 4 KiB EL1 translation tables covering QEMU `virt` (`0..2 GiB`) with
 /// strict hardware-enforced W^X (`SCTLR_EL1.WXN = 1`, FOS-INV-11):
 /// - L0[0]: the root's one entry, which leads to L1 and so to the first 512 GiB.
 /// - L1[0] (`0x0000_0000..0x4000_0000`): L2 table of 2 MiB Device-nGnRnE MMIO blocks (PL011, GIC, flash),
 ///   all `RW + UXN + PXN`.
 /// - L1[1] (`0x4000_0000..0x8000_0000`): L2 table of 512 × 2 MiB Normal WBWA blocks, all `RW + UXN + PXN`.
-/// - Up to three 2 MiB blocks covering text, all guards and BootInfo are split into
-///   4 KiB L3 pages: `[text_start, text_end)` mapped strictly `RO + X + UXN` (`PXN = 0`),
-///   guards unmapped, all handoff pages RO + UXN + PXN, other data RW + UXN + PXN.
+/// - Up to [`EARLY_SPLITS`] 2 MiB blocks covering text, all guards, BootInfo and the user data
+///   pages are split into 4 KiB L3 pages: `[text_start, text_end)` mapped strictly
+///   `RO + X + UXN` (`PXN = 0`), guards unmapped, all handoff pages RO + UXN + PXN, other data
+///   RW + UXN + PXN.
 /// - One device directory of writable Device-nGnRnE 2 MiB blocks for PCI
 ///   configuration windows in a single gigabyte from 2 GiB up ([`Self::map_device`]).
 /// - One remap directory of the same blocks for device registers in a single
@@ -237,13 +248,11 @@ pub struct EarlyArmTables {
     pub l0: TranslationTable,
     pub l1: TranslationTable,
     pub l2_ram: TranslationTable,
-    pub l3_a: TranslationTable,
-    pub l3_b: TranslationTable,
+    /// The leaf tables of the split blocks, in the order the build found them.
+    pub splits: [TranslationTable; EARLY_SPLITS],
     pub l2_dev: TranslationTable,
     pub l2_remap: TranslationTable,
     pub l2_low: TranslationTable,
-    /// The third split block. The kernel's image can lie in three.
-    pub l3_c: TranslationTable,
     pub probe_l2: TranslationTable,
     pub probe_l3: TranslationTable,
     /// The tables that [`Self::split_blocks`] has linked. Entry `i` is for page
@@ -262,9 +271,8 @@ impl EarlyArmTables {
         if !(PAGE_SIZE_1G..2 * PAGE_SIZE_1G).contains(&addr) || root & !ADDR_MASK_4K != 0 {
             return None;
         }
-        let link = |offset: usize| (root + offset as u64) | DESC_VALID | DESC_TABLE_OR_PAGE;
         if !self.leads_to_l1(root)
-            || self.l1.entries[1] != link(core::mem::offset_of!(Self, l2_ram))
+            || self.l1.entries[1] != Self::bundle_link(root, core::mem::offset_of!(Self, l2_ram))
         {
             return None;
         }
@@ -272,17 +280,11 @@ impl EarlyArmTables {
         if entry & DESC_TABLE_OR_PAGE == 0 {
             return Some((entry, PAGE_SIZE_2M));
         }
-        let table = if entry == link(core::mem::offset_of!(Self, l3_a)) {
-            &self.l3_a
-        } else if entry == link(core::mem::offset_of!(Self, l3_b)) {
-            &self.l3_b
-        } else if entry == link(core::mem::offset_of!(Self, l3_c)) {
-            &self.l3_c
-        } else {
-            let leaf = self.pool_leaf(entry, addr)?;
-            return Some((leaf.load(Ordering::Relaxed), PAGE_SIZE_4K));
+        let leaf = match Self::split_of(root, entry) {
+            Some(split) => self.splits[split].entries[((addr >> 12) & 511) as usize],
+            None => self.pool_leaf(entry, addr)?.load(Ordering::Relaxed),
         };
-        Some((table.entries[((addr >> 12) & 511) as usize], PAGE_SIZE_4K))
+        Some((leaf, PAGE_SIZE_4K))
     }
 
     /// The entry for `addr` in the pool's leaf tables, if `link` leads to the
@@ -373,16 +375,7 @@ impl EarlyArmTables {
     /// The leaf table that splits the block of `addr`, which lies in RAM.
     fn split_table(&mut self, root: u64, addr: u64) -> Option<&mut TranslationTable> {
         let link = self.l2_ram.entries[((addr >> 21) & 511) as usize];
-        let is = |offset: usize| link == (root + offset as u64) | DESC_VALID | DESC_TABLE_OR_PAGE;
-        if is(core::mem::offset_of!(Self, l3_a)) {
-            Some(&mut self.l3_a)
-        } else if is(core::mem::offset_of!(Self, l3_b)) {
-            Some(&mut self.l3_b)
-        } else if is(core::mem::offset_of!(Self, l3_c)) {
-            Some(&mut self.l3_c)
-        } else {
-            None
-        }
+        Some(&mut self.splits[Self::split_of(root, link)?])
     }
 
     /// Unmap `page`, the guard below the stack of a kernel thread
@@ -397,23 +390,15 @@ impl EarlyArmTables {
         match self.ram_entry(root, page) {
             Some((entry, PAGE_SIZE_4K)) if entry == data => {}
             Some((entry, PAGE_SIZE_2M)) if entry == Self::whole_block(block) => {
-                let spare = [
-                    core::mem::offset_of!(Self, l3_a),
-                    core::mem::offset_of!(Self, l3_b),
-                    core::mem::offset_of!(Self, l3_c),
-                ]
-                .map(|table| (root + table as u64) | DESC_VALID | DESC_TABLE_OR_PAGE)
-                .into_iter()
-                .find(|link| !self.l2_ram.entries.contains(link))
-                .ok_or(MmuError::OutOfEarlyRange)?;
-                self.l2_ram.entries[((page >> 21) & 511) as usize] = spare;
-                let table = self
-                    .split_table(root, page)
+                let (spare, link) = (0..EARLY_SPLITS)
+                    .map(|split| (split, Self::split_link(root, split)))
+                    .find(|(_, link)| !self.l2_ram.entries.contains(link))
                     .ok_or(MmuError::OutOfEarlyRange)?;
-                for (i, slot) in table.entries.iter_mut().enumerate() {
+                for (i, slot) in self.splits[spare].entries.iter_mut().enumerate() {
                     let addr = block + i as u64 * PAGE_SIZE_4K;
                     *slot = make_el1_page_4k(addr, true, false, false, true)?;
                 }
+                self.l2_ram.entries[((page >> 21) & 511) as usize] = link;
             }
             _ => return Err(MmuError::OutOfEarlyRange),
         }
@@ -523,10 +508,10 @@ impl EarlyArmTables {
     }
 
     fn has_bootstrap_user_leaves(&self) -> bool {
-        let tables = [&self.l3_a, &self.l3_b, &self.l3_c].into_iter();
-        let own = tables.flat_map(|table| table.entries);
+        let own = self.splits.iter().flat_map(|table| &table.entries);
         let pool = self.leaves.into_iter().flatten();
-        own.chain(pool.map(|leaf| leaf.load(Ordering::Relaxed)))
+        own.copied()
+            .chain(pool.map(|leaf| leaf.load(Ordering::Relaxed)))
             .any(|e| (e & (DESC_VALID | DESC_AP_USER)) == (DESC_VALID | DESC_AP_USER))
     }
 
@@ -565,6 +550,17 @@ impl EarlyArmTables {
     /// A link into the bundle at `root`, to its table at `offset`.
     fn bundle_link(root: u64, offset: usize) -> u64 {
         (root + offset as u64) | DESC_VALID | DESC_TABLE_OR_PAGE
+    }
+
+    /// The link to the bundle's leaf table `split`.
+    fn split_link(root: u64, split: usize) -> u64 {
+        let table = split * core::mem::size_of::<TranslationTable>();
+        Self::bundle_link(root, core::mem::offset_of!(Self, splits) + table)
+    }
+
+    /// Which of the bundle's leaf tables `link` leads to.
+    fn split_of(root: u64, link: u64) -> Option<usize> {
+        (0..EARLY_SPLITS).find(|&split| link == Self::split_link(root, split))
     }
 
     /// Frame's own block over the 2 MiB at `start`: what [`Self::build_virt_early`] wrote.
@@ -817,53 +813,49 @@ impl EarlyArmTables {
             l0: TranslationTable::empty(),
             l1: TranslationTable::empty(),
             l2_ram: TranslationTable::empty(),
-            l3_a: TranslationTable::empty(),
-            l3_b: TranslationTable::empty(),
+            splits: [TranslationTable::empty(); EARLY_SPLITS],
             l2_dev: TranslationTable::empty(),
             l2_remap: TranslationTable::empty(),
             l2_low: TranslationTable::empty(),
-            l3_c: TranslationTable::empty(),
             probe_l2: TranslationTable::empty(),
             probe_l3: TranslationTable::empty(),
             leaves: None,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Write the whole bundle, which lies at `root`. The [`USER_DATA_PAGES`] from
+    /// `user_data` get 4 KiB leaves too, for [`Self::install_user_image`]. Everything is
+    /// checked, including that [`EARLY_SPLITS`] blocks suffice, before any table is written.
     pub fn build_virt_early(
         &mut self,
-        l2_ram_phys: u64,
-        l3_a_phys: u64,
-        l3_b_phys: u64,
+        root: u64,
         text_start: u64,
         text_end: u64,
         guards: [u64; 2],
         boot_info: u64,
+        user_data: u64,
     ) -> Result<(), MmuError> {
         if guards.iter().any(|addr| addr & 0xFFF != 0)
             || (boot_info & 0xFFF) != 0
+            || (user_data & 0xFFF) != 0
             || (text_start & 0xFFF) != 0
             || (text_end & 0xFFF) != 0
-            || (l2_ram_phys & !ADDR_MASK_4K) != 0
-            || (l3_a_phys & !ADDR_MASK_4K) != 0
-            || (l3_b_phys & !ADDR_MASK_4K) != 0
+            || (root & !ADDR_MASK_4K) != 0
         {
             return Err(MmuError::MisalignedAddress);
         }
-        let l2_ram_off = core::mem::offset_of!(Self, l2_ram) as u64;
-        if l2_ram_phys < l2_ram_off
-            || l2_ram_phys >= OUTPUT_LIMIT
-            || l3_a_phys >= OUTPUT_LIMIT
-            || l3_b_phys >= OUTPUT_LIMIT
-            || (l2_ram_phys - l2_ram_off)
-                .checked_add(core::mem::size_of::<Self>() as u64)
-                .is_none_or(|bundle_end| bundle_end > OUTPUT_LIMIT)
+        if root
+            .checked_add(core::mem::size_of::<Self>() as u64)
+            .is_none_or(|bundle_end| bundle_end > OUTPUT_LIMIT)
         {
             return Err(MmuError::OutOfEarlyRange);
         }
         if text_start >= text_end {
             return Err(MmuError::OutOfEarlyRange);
         }
+        let user_end = user_data
+            .checked_add(USER_DATA_PAGES * PAGE_SIZE_4K)
+            .ok_or(MmuError::OutOfEarlyRange)?;
         // Text, guards and the protected copy must be distinct.
         let end = boot_info
             .checked_add(fos_frame_mm::BootPages::BYTES)
@@ -886,40 +878,14 @@ impl EarlyArmTables {
             || guards[0] == guards[1]
             || !(ram_lo..ram_hi).contains(&text_start)
             || text_end > ram_hi
+            || user_data < ram_lo
+            || user_end > ram_hi
         {
             return Err(MmuError::OutOfEarlyRange);
         }
 
-        self.l0 = TranslationTable::empty();
-        self.l1 = TranslationTable::empty();
-        self.l2_ram = TranslationTable::empty();
-        self.l3_a = TranslationTable::empty();
-        self.l3_b = TranslationTable::empty();
-        self.l3_c = TranslationTable::empty();
-        self.l2_dev = TranslationTable::empty();
-        self.l2_remap = TranslationTable::empty();
-        self.probe_l2 = TranslationTable::empty();
-        self.probe_l3 = TranslationTable::empty();
-        self.leaves = None;
-
-        // L1[0]: Device-nGnRnE blocks (`0x0000_0000..0x3FFF_FFFF`), RW + UXN + PXN. The
-        // directory is in this same bundle.
-        let root = l2_ram_phys.wrapping_sub(core::mem::offset_of!(Self, l2_ram) as u64);
-        self.l0.entries[0] = Self::bundle_link(root, core::mem::offset_of!(Self, l1));
-        self.l1.entries[0] = Self::low_link(root);
-        for (i, slot) in self.l2_low.entries.iter_mut().enumerate() {
-            *slot = ((i as u64) << 21) | DEVICE_BLOCK;
-        }
-        // L1[1]: Table pointer to L2 covering `0x4000_0000..0x7FFF_FFFF`.
-        self.l1.entries[1] = l2_ram_phys | DESC_VALID | DESC_TABLE_OR_PAGE;
-
-        // Populate every L2 2 MiB Normal WBWA block as strictly non-executable (`RW + UXN + PXN`).
-        for (i, slot) in self.l2_ram.entries.iter_mut().enumerate() {
-            *slot = Self::whole_block(PAGE_SIZE_1G + (i as u64) * PAGE_SIZE_2M);
-        }
-
-        // Collect the distinct 2 MiB blocks for guards, BootInfo and text.
-        let mut split_l2 = [usize::MAX; 3];
+        // Collect the distinct 2 MiB blocks for guards, BootInfo, text and user data.
+        let mut split_l2 = [usize::MAX; EARLY_SPLITS];
         let mut split_count = 0usize;
         let mut push_l2 = |vaddr: u64| -> Result<(), MmuError> {
             let idx = ((vaddr >> 21) & 0x1FF) as usize;
@@ -945,6 +911,39 @@ impl EarlyArmTables {
             push_l2(cur)?;
             cur = (cur & ADDR_MASK_2M).saturating_add(PAGE_SIZE_2M);
         }
+        for page in 0..USER_DATA_PAGES {
+            push_l2(user_data + page * PAGE_SIZE_4K)?;
+        }
+
+        for table in [
+            &mut self.l0,
+            &mut self.l1,
+            &mut self.l2_dev,
+            &mut self.l2_remap,
+            &mut self.probe_l2,
+            &mut self.probe_l3,
+        ]
+        .into_iter()
+        .chain(&mut self.splits)
+        {
+            table.entries.fill(0);
+        }
+        self.leaves = None;
+
+        // L1[0]: Device-nGnRnE blocks (`0x0000_0000..0x3FFF_FFFF`), RW + UXN + PXN. The
+        // directory is in this same bundle.
+        self.l0.entries[0] = Self::bundle_link(root, core::mem::offset_of!(Self, l1));
+        self.l1.entries[0] = Self::low_link(root);
+        for (i, slot) in self.l2_low.entries.iter_mut().enumerate() {
+            *slot = ((i as u64) << 21) | DEVICE_BLOCK;
+        }
+        // L1[1]: Table pointer to L2 covering `0x4000_0000..0x7FFF_FFFF`.
+        self.l1.entries[1] = Self::bundle_link(root, core::mem::offset_of!(Self, l2_ram));
+
+        // Populate every L2 2 MiB Normal WBWA block as strictly non-executable (`RW + UXN + PXN`).
+        for (i, slot) in self.l2_ram.entries.iter_mut().enumerate() {
+            *slot = Self::whole_block(PAGE_SIZE_1G + (i as u64) * PAGE_SIZE_2M);
+        }
 
         let fill_l3 = |table: &mut TranslationTable, l2_idx: usize| -> Result<(), MmuError> {
             let split_base = PAGE_SIZE_1G + (l2_idx as u64) * PAGE_SIZE_2M;
@@ -966,18 +965,9 @@ impl EarlyArmTables {
             Ok(())
         };
 
-        if split_count >= 1 {
-            fill_l3(&mut self.l3_a, split_l2[0])?;
-            self.l2_ram.entries[split_l2[0]] = l3_a_phys | DESC_VALID | DESC_TABLE_OR_PAGE;
-        }
-        if split_count >= 2 {
-            fill_l3(&mut self.l3_b, split_l2[1])?;
-            self.l2_ram.entries[split_l2[1]] = l3_b_phys | DESC_VALID | DESC_TABLE_OR_PAGE;
-        }
-        if split_count == 3 {
-            fill_l3(&mut self.l3_c, split_l2[2])?;
-            let l3_c_phys = root + core::mem::offset_of!(Self, l3_c) as u64;
-            self.l2_ram.entries[split_l2[2]] = l3_c_phys | DESC_VALID | DESC_TABLE_OR_PAGE;
+        for (split, &block) in split_l2[..split_count].iter().enumerate() {
+            fill_l3(&mut self.splits[split], block)?;
+            self.l2_ram.entries[block] = Self::split_link(root, split);
         }
 
         // Full-table W^X & UXN postcondition audit across every single leaf descriptor!
@@ -990,29 +980,14 @@ impl EarlyArmTables {
                 validate_el1_leaf(entry)?;
             }
         }
-        for &entry in &self.l3_a.entries {
+        for &entry in self.splits.iter().flat_map(|table| &table.entries) {
             validate_el1_leaf(entry)?;
         }
-        for &entry in &self.l3_b.entries {
-            validate_el1_leaf(entry)?;
-        }
-        for &entry in &self.l3_c.entries {
-            validate_el1_leaf(entry)?;
-        }
-
-        for guard in guards {
-            let guard_l2 = ((guard >> 21) & 0x1FF) as usize;
-            let guard_l3 = ((guard >> 12) & 0x1FF) as usize;
-            let guard_desc = if split_l2[0] == guard_l2 {
-                self.l3_a.entries[guard_l3]
-            } else if split_l2[1] == guard_l2 {
-                self.l3_b.entries[guard_l3]
-            } else {
-                self.l3_c.entries[guard_l3]
-            };
-            if (guard_desc & DESC_VALID) != 0 {
-                return Err(MmuError::GuardPageMapped);
-            }
+        if guards
+            .iter()
+            .any(|&guard| self.ram_entry(root, guard) != Some((0, PAGE_SIZE_4K)))
+        {
+            return Err(MmuError::GuardPageMapped);
         }
         Ok(())
     }

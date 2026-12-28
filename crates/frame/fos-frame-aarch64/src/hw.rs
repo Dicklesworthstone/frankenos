@@ -16,7 +16,7 @@ use crate::entropy::condition_boot_entropy;
 use crate::entry::EntryFrames;
 use crate::features::{ArmFeatures, BootTimer, RawArmIds};
 use crate::markers::{MarkerBuf, READY_CAPACITY, marker_line, ready_line};
-use crate::mmu::{EarlyArmTables, LOADED, MAIR_VALUE, MmuError, TCR_VALUE_4K};
+use crate::mmu::{EarlyArmTables, LOADED, MAIR_VALUE, MmuError, TCR_VALUE_4K, USER_DATA_PAGES};
 use crate::smp;
 use crate::vectors::{EntryPlan, ExceptionClass, UserTrap, decode_esr_el1};
 use fos_frame_api::trap::LoadedImage;
@@ -431,15 +431,10 @@ fn install_el1(
         page.install(cfg.boot)?;
         let tables = &mut *EARLY_TABLES.get();
         let root = &tables.l0 as *const _ as u64;
-        let l2_phys = &tables.l2_ram as *const _ as u64;
-        let l3_a_phys = &tables.l3_a as *const _ as u64;
-        let l3_b_phys = &tables.l3_b as *const _ as u64;
-        tables
-            .build_virt_early(
-                l2_phys, l3_a_phys, l3_b_phys, text_start, text_end, guards, info_addr,
-            )
-            .map_err(|_| "early_arm_mmu_build_failed")?;
         let user = user_image(cfg.boot.is_some());
+        tables
+            .build_virt_early(root, text_start, text_end, guards, info_addr, user.stack)
+            .map_err(|_| "early_arm_mmu_build_failed")?;
         if !cfg.frames.excludes_boot_span(user.program, 4096)
             || !cfg.frames.excludes_boot_span(user.gateway, 4096)
             || !cfg
@@ -1526,7 +1521,6 @@ fn run_workers(
 // Reserve stack, immutable control page and a virtual file window. The file
 // window's backing frame stays reserved even when it aliases the bootfs body.
 // Access the file window only by virtual address after the root switch.
-const USER_DATA_PAGES: u64 = 3;
 static USER_DATA: BootCell<[AlignedPage; USER_DATA_PAGES as usize]> =
     BootCell::new([const { AlignedPage([0; 4096]) }; USER_DATA_PAGES as usize]);
 

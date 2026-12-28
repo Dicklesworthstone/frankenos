@@ -37,6 +37,29 @@ pub enum BootRam {
     ArmVirt,
 }
 
+/// The addresses of the image of `bytes` that the firmware loaded at `base`, or why the kernel does
+/// not start from there. Too large an image is refused at every address. Frame's early tables would
+/// hold for it at some of them, and then it would depend on the firmware whether this build boots
+/// (`fos-a5lit`).
+pub fn loaded_span(
+    ram: BootRam,
+    base: u64,
+    bytes: u64,
+) -> Result<core::ops::Range<u64>, &'static str> {
+    let most = match ram {
+        BootRam::X86 => fos_frame_x86_64::paging::MOST_IMAGE_BYTES,
+        BootRam::ArmVirt => fos_frame_aarch64::mmu::MOST_IMAGE_BYTES,
+    };
+    if base == 0 || !base.is_multiple_of(PAGE) || bytes < PAGE {
+        return Err("reason=invalid_image_span");
+    }
+    if bytes > most {
+        return Err("reason=image_too_large");
+    }
+    let end = base.checked_add(bytes).ok_or("reason=invalid_image_span")?;
+    Ok(base..end)
+}
+
 struct Descriptor {
     start: u64,
     end: u64,

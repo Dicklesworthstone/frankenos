@@ -1215,6 +1215,7 @@ ISOLATED = {
                 "fos_yr6x_the_nmi_line_passes_only_with_every_place_and_both_watchdogs",
                 "fos_n1sn_pauses_reach_both_a_window_and_a_whole_round",
                 "fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map",
+                "fos_a5lit_the_largest_image_fits_at_every_page",
             ],
             "two_roots_x86_64": [
                 "fos_gmu0o_3_3_an_nmi_at_any_instruction_of_the_entry_part_leaves_no_trace",
@@ -1271,6 +1272,7 @@ ISOLATED = {
                 "fos_vggb_a_processor_signs_with_both_kinds_of_keys_or_not_at_all",
                 "fos_91zi_arm_call_from_a_program_page_needs_the_gateway_there",
                 "fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map",
+                "fos_a5lit_the_largest_image_fits_at_every_page",
             ],
             "two_roots_aarch64": [
                 "fos_gmu0o_3_3_a_program_and_the_kernel_get_back_all_that_was_theirs",
@@ -1443,6 +1445,7 @@ ISOLATED = {
             "boot": [
                 "fos_boot_links_both_frame_arch_crates_safely",
                 "only_successful_exit_can_supply_frames",
+                "fos_a5lit_an_image_is_refused_for_its_size_and_not_for_its_place",
                 "kernel_inspection_stages_bytes_and_rejects_probe",
                 "boot_disk_read_refuses_before_touching_and_ends_with_bus_mastering_off",
                 "boot_volume_finds_the_esp_through_blockd_and_reads_only_inside_it",

@@ -17,9 +17,10 @@ use fos_frame_x86_64::idt::{
 };
 use fos_frame_x86_64::markers::{format_marker, is_valid_attempt, marker_line, ready_line};
 use fos_frame_x86_64::paging::{
-    EarlyPageTables, PAGE_SIZE_4K, PTE_ACCESSED, PTE_CACHE_DISABLE, PTE_DIRTY, PTE_GLOBAL,
-    PTE_HUGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE, PTE_WRITE_THROUGH, PageTable,
-    PagingError, USER_DATA_PAGES, is_canonical_48, make_leaf_4k, split_vaddr, validate_leaf_pte,
+    EARLY_SPLITS, EarlyPageTables, MOST_IMAGE_BYTES, PAGE_SIZE_4K, PTE_ACCESSED, PTE_CACHE_DISABLE,
+    PTE_DIRTY, PTE_GLOBAL, PTE_HUGE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE,
+    PTE_WRITE_THROUGH, PageTable, PagingError, USER_DATA_PAGES, is_canonical_48, make_leaf_4k,
+    split_vaddr, validate_leaf_pte,
 };
 use fos_frame_x86_64::smp::{
     self, ApPlan, CpuPlace, Entries, Machine, SmpRefusal, SmpReport, Wait, layout, slot,
@@ -198,7 +199,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
         .build_identity_4g(
             0x0010_0000,
             [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-            [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
+            PTS,
             text_start,
             text_end,
             [guard_vaddr, 0x0620_a000],
@@ -329,7 +330,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
         .build_identity_4g(
             0x0010_0000,
             [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-            [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
+            PTS,
             0x061F_E000,
             0x0620_2000,
             [0x0620_5000, 0x061f_c000],
@@ -347,7 +348,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
         .build_identity_4g(
             0x0010_0000,
             [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-            [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
+            PTS,
             text_start,
             text_end,
             [guard_vaddr, 0x0620_a000],
@@ -373,7 +374,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
                 .build_identity_4g(
                     0x0010_0000,
                     [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-                    [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
+                    PTS,
                     text_start,
                     text_end,
                     [guard_vaddr, 0x0620_a000],
@@ -389,7 +390,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
                 .build_identity_4g(
                     0x0010_0000,
                     [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-                    [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
+                    PTS,
                     text_start,
                     text_end,
                     [guard_vaddr, second],
@@ -404,7 +405,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
         tables.build_identity_4g(
             0x0010_0000,
             [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-            [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
+            PTS,
             0x0620_1000,
             0x0620_6000,
             [0x0620_5000, 0x0620_a000],
@@ -659,6 +660,15 @@ fn fos_721_idt_descriptors_fixup_lookup_and_markers() {
     );
 }
 
+/// Where the leaf tables of a bundle at 0x000f_f000 lie.
+const PTS: [u64; EARLY_SPLITS] = [
+    0x0010_5000,
+    0x0010_6000,
+    0x0010_7000,
+    0x0010_8000,
+    0x0010_9000,
+];
+
 /// The live layout of the existing paging test: text 0x0620_1000..0x0620_4000,
 /// guards at 0x0620_5000 and 0x0620_a000, BootInfo at 0x0621_0000.
 /// The bundle on the heap: with a leaf table for each block of the loaded
@@ -669,7 +679,7 @@ fn early_tables() -> (Box<EarlyPageTables>, u64) {
         .build_identity_4g(
             0x0010_0000,
             [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-            [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
+            PTS,
             0x0620_1000,
             0x0620_4000,
             [0x0620_5000, 0x0620_a000],
@@ -775,7 +785,7 @@ fn build_with(t: &mut EarlyPageTables, info: u64, user_data: u64) -> Result<(), 
     t.build_identity_4g(
         0x0010_0000,
         [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-        [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
+        PTS,
         0x0620_1000,
         0x0620_4000,
         [0x0620_5000, 0x0620_a000],
@@ -834,14 +844,16 @@ fn fos_anc01_user_data_across_a_2mib_boundary_gets_its_own_window() {
     assert!(!tables.maps_boot_data(root, window, 1));
     assert_eq!(tables.pds[0].entries[block] & PTE_USER, PTE_USER);
 
-    // Up to four windows are split (fos-w6zq5): BootInfo ends in the next
-    // block, and the user data lies one or two blocks on.
+    // Up to five windows are split (fos-w6zq5, fos-a5lit): BootInfo ends in
+    // the next block, and the user data lies one or two blocks on. In the last
+    // case each of them crosses into a block of its own.
     let good = snapshot(&tables);
     let mut shared = EarlyPageTables::empty();
     for (info, user_data) in [
         (0x063f_e000, 0x0680_0000),
         (0x063f_e000, 0x063f_f000 + 0x20_0000),
         (0x063f_e000, 0x067f_f000),
+        (0x065f_e000, 0x069f_f000),
     ] {
         build_with(&mut shared, info, user_data).unwrap();
         assert!(shared.maps_boot_info(root, info), "{user_data:#x}");
@@ -855,10 +867,20 @@ fn fos_anc01_user_data_across_a_2mib_boundary_gets_its_own_window() {
             "{user_data:#x}"
         );
     }
-    // A fifth is refused before anything is written: BootInfo and the user
-    // data each cross into blocks of their own.
+    assert!(shared.pts.iter().all(|table| table.entries != [0; 512]));
+    // A sixth is refused before anything is written: the same with a guard in
+    // the block before the text.
     assert_eq!(
-        build_with(&mut tables, 0x065f_e000, 0x069f_f000),
+        tables.build_identity_4g(
+            0x0010_0000,
+            [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
+            PTS,
+            0x0620_1000,
+            0x0620_4000,
+            [0x061f_f000, 0x0620_a000],
+            0x065f_e000,
+            0x069f_f000,
+        ),
         Err(PagingError::OutOfEarlyIdentityRange)
     );
     assert!(snapshot(&tables) == good);
@@ -888,7 +910,7 @@ fn fos_anc01_user_data_across_a_2mib_boundary_gets_its_own_window() {
         tables.build_identity_4g(
             0x0010_0000,
             [0x0010_1000, 0x0010_2000, 0x0010_3008, 0x0010_4000],
-            [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
+            PTS,
             0x0620_1000,
             0x0620_4000,
             [0x0620_5000, 0x0620_a000],
@@ -914,7 +936,7 @@ fn fos_w6zq5_an_image_across_three_blocks_still_maps() {
         .build_identity_4g(
             0x0010_0000,
             [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-            [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
+            PTS,
             text_start,
             text_end,
             guards,
@@ -951,7 +973,89 @@ fn fos_w6zq5_an_image_across_three_blocks_still_maps() {
     assert!(tables.maps_boot_info(root, info));
     let bytes = USER_DATA_PAGES * PAGE_SIZE_4K;
     assert!(tables.maps_boot_data(root, user_data, bytes));
-    assert!(tables.pts[3].entries.iter().all(|&entry| entry == 0));
+    assert!(
+        tables.pts[3..]
+            .iter()
+            .all(|table| table.entries == [0; 512])
+    );
+}
+
+/// Wherever in a 2 MiB block the firmware puts an image of the largest size, the early tables
+/// hold for it: text runs, its guards and those of the thread stacks are gone, and the rest is
+/// data.
+#[test]
+fn fos_a5lit_the_largest_image_fits_at_every_page() {
+    const PAGES: u64 = MOST_IMAGE_BYTES / PAGE_SIZE_4K;
+    const STACK: u64 = 5 * PAGE_SIZE_4K;
+    let root = 0x000f_f000;
+    let mut tables = Box::new(EarlyPageTables::empty());
+    // How many tables an image of so many pages needs, or nothing if there are too few. Its first
+    // page is text, its last one is a guard, and each block between them has text or a guard.
+    let mut needs = |start: u64, pages: u64| {
+        let end = start + pages * PAGE_SIZE_4K;
+        let text = start..start + (5 << 20);
+        let guards = [text.end, text.end + STACK];
+        let info = text.end + 2 * STACK;
+        let user = info + 4 * PAGE_SIZE_4K;
+        let first = user + USER_DATA_PAGES * PAGE_SIZE_4K;
+        let is_guard = |page: u64| {
+            let of_stack = page >= first && (page - first).is_multiple_of(STACK);
+            of_stack || page == end - PAGE_SIZE_4K
+        };
+        tables
+            .build_identity_4g(
+                0x0010_0000,
+                [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
+                PTS,
+                text.start,
+                text.end,
+                guards,
+                info,
+                user,
+            )
+            .ok()?;
+        for page in (first..end).step_by(4096).filter(|&page| is_guard(page)) {
+            tables.unmap_guard(root, page).ok()?;
+        }
+        // The entry of a page in the leaf table to which its block's entry leads.
+        let leaf = |page: u64| {
+            let (_, gb, block, at) = split_vaddr(page).unwrap();
+            let link = tables.pds[gb].entries[block] & 0x000F_FFFF_FFFF_F000;
+            let table = PTS.iter().position(|&table| table == link).unwrap();
+            tables.pts[table].entries[at]
+        };
+        let gone = |page: u64| guards.contains(&page) || is_guard(page);
+        for page in (start..end).step_by(4096) {
+            assert_eq!(leaf(page) == 0, gone(page), "{page:#x}");
+            let is_text = text.contains(&page);
+            let is_info = (info..user).contains(&page);
+            let is_data = !is_text && !is_info && !gone(page);
+            assert_eq!(tables.maps_text(root, page), is_text, "{page:#x}");
+            assert_eq!(
+                tables.maps_boot_data(root, page, 4096),
+                is_data,
+                "{page:#x}"
+            );
+        }
+        assert!(tables.maps_boot_info(root, info));
+        Some(tables.pts.iter().filter(|t| t.entries != [0; 512]).count())
+    };
+    let mut positions = |pages: u64| -> Vec<_> {
+        let starts = (0..512).map(|page| 0x0620_0000 + page * PAGE_SIZE_4K);
+        starts.map(|start| needs(start, pages)).collect()
+    };
+    let all = positions(PAGES);
+    assert_eq!(all.iter().position(Option::is_none), None);
+    assert_eq!(all.into_iter().max(), Some(Some(EARLY_SPLITS)));
+    // The limit leaves one page. Beyond that, the position decides: an image that is 20 pages too
+    // large would still boot at 493 of the 512.
+    let mut refused = |more| {
+        positions(PAGES + more)
+            .iter()
+            .filter(|n| n.is_none())
+            .count()
+    };
+    assert_eq!([1, 2, 20].map(&mut refused), [0, 1, 19]);
 }
 
 #[test]
@@ -994,8 +1098,9 @@ fn fos_qjph_msix_table_page_alone_becomes_uncached_in_its_block() {
     let changed: Vec<usize> = (0..before.len())
         .filter(|&i| before[i] != after[i])
         .collect();
-    // The gigabyte's directory (2 + 2) and pt_dev (12).
-    assert_eq!(changed, [4, 12]);
+    // The gigabyte's directory (2 + 2) and pt_dev.
+    let pt_dev = std::mem::offset_of!(EarlyPageTables, pt_dev) / 4096;
+    assert_eq!(changed, [4, pt_dev]);
     // Accessed and dirty bits on the new leaves are the CPU's.
     let idx = ((page >> 12) & 511) as usize;
     tables.pt_dev.entries[idx] |= PTE_ACCESSED | PTE_DIRTY;
@@ -8393,8 +8498,8 @@ fn fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map() {
         assert!(snapshot(&tables) == before, "{what}");
     }
     assert!(tables.unmap_guard(root + 4096, first + 4096).is_err());
-    // Two blocks are split, two leaf tables are left. A block with a device in
-    // it does not get one.
+    // Two blocks are split, three leaf tables are left. A block with a device
+    // in it does not get one.
     let device = 0x2000_0000;
     assert_eq!(tables.map_uncached_page(root, device), Ok(()));
     let before = snapshot(&tables);
@@ -8402,10 +8507,11 @@ fn fos_gmu0o_3_2_guards_of_thread_stacks_leave_the_map() {
         assert!(tables.unmap_guard(root, page).is_err());
         assert!(snapshot(&tables) == before);
     }
-    assert_eq!(tables.unmap_guard(root, 0x0700_0000), Ok(()));
-    assert_eq!(tables.unmap_guard(root, 0x0900_0000), Ok(()));
+    for guard in [0x0700_0000, 0x0900_0000, 0x0B00_0000] {
+        assert_eq!(tables.unmap_guard(root, guard), Ok(()), "{guard:#x}");
+    }
     let before = snapshot(&tables);
-    assert!(tables.unmap_guard(root, 0x0B00_0000).is_err());
+    assert!(tables.unmap_guard(root, 0x0D00_0000).is_err());
     assert!(snapshot(&tables) == before);
 }
 

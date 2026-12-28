@@ -299,35 +299,37 @@ mod uefi_entry {
     fn try_read_loaded_image(
         image_handle: EfiHandle,
         bs: &EfiBootServices,
-    ) -> Option<(EfiHandle, u64, u64, core::ops::Range<u64>)> {
+    ) -> Result<(EfiHandle, u64, u64, core::ops::Range<u64>), &'static str> {
+        use fos_boot::memory_map::{BootRam, loaded_span};
         let mut li_ptr: *mut c_void = core::ptr::null_mut();
         // SAFETY: `HandleProtocol` is a standard UEFI Boot Service called before `ExitBootServices`.
         let st = (bs.handle_protocol)(image_handle, &EFI_LOADED_IMAGE_PROTOCOL_GUID, &mut li_ptr);
         if st != EFI_SUCCESS || li_ptr.is_null() {
-            return None;
+            return Err("reason=no_loaded_image");
         }
         // SAFETY: SITE-BOOT-001: `HandleProtocol` succeeded for `EFI_LOADED_IMAGE_PROTOCOL_GUID`.
         let li = unsafe { &*(li_ptr as *const EfiLoadedImageProtocol) };
-        let image_base = li.image_base as u64;
-        let image_size = li.image_size;
-        let image_end = image_base.checked_add(image_size)?;
-        if image_base == 0
-            || !image_base.is_multiple_of(4096)
-            || image_size < crate::cfg::PE_HEADER_BYTES as u64
-        {
-            return None;
-        }
+        let ram = if cfg!(target_arch = "aarch64") {
+            BootRam::ArmVirt
+        } else {
+            BootRam::X86
+        };
+        let image = loaded_span(ram, li.image_base as u64, li.image_size)?;
         let hdr_len = crate::cfg::PE_HEADER_BYTES;
+        const { assert!(crate::cfg::PE_HEADER_BYTES <= fos_frame_mm::PAGE as usize) };
         // SAFETY: SITE-BOOT-002: UEFI guarantees `[image_base, image_base + image_size)` is mapped
-        // and readable.
+        // and readable, and `loaded_span` that it has a whole page, which the header fits into.
         let hdr_slice = unsafe { core::slice::from_raw_parts(li.image_base as *const u8, hdr_len) };
-        let range = parse_pe_exec_range(hdr_slice)?;
-        if range.end_rva > image_size {
-            return None;
-        }
-        let start = image_base.checked_add(range.start_rva)?;
-        let end = image_base.checked_add(range.end_rva)?;
-        Some((li.device_handle, start, end, image_base..image_end))
+        let text = parse_pe_exec_range(hdr_slice)
+            .filter(|text| text.end_rva <= li.image_size)
+            .ok_or("reason=invalid_pe_text_range")?;
+        let at = |rva: u64| image.start + rva;
+        Ok((
+            li.device_handle,
+            at(text.start_rva),
+            at(text.end_rva),
+            image,
+        ))
     }
 
     #[allow(unsafe_code)]
@@ -1003,16 +1005,15 @@ mod uefi_entry {
         // `ExitBootServices`.
         let rs = unsafe { &*st.runtime_services };
 
-        let Some((device_handle, text_start, text_end, loaded_image)) =
-            try_read_loaded_image(image_handle, bs)
-        else {
-            emit_early_loader_marker(
-                BootCfg::default_for_arch(is_aarch64).attempt(),
-                false,
-                "reason=invalid_pe_text_range",
-            );
-            (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
-        };
+        let (device_handle, text_start, text_end, loaded_image) =
+            match try_read_loaded_image(image_handle, bs) {
+                Ok(image) => image,
+                Err(reason) => {
+                    let attempt = BootCfg::default_for_arch(is_aarch64);
+                    emit_early_loader_marker(attempt.attempt(), false, reason);
+                    (rs.reset_system)(EFI_RESET_SHUTDOWN, 1, 0, core::ptr::null());
+                }
+            };
 
         // 2. Parse optional `\EFI\FOS\BOOT.CFG` (fail closed; +1 byte detects truncation).
         let mut scratch = LoaderScratch([0; fos_frame_mm::PAGE as usize]);

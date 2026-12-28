@@ -165,9 +165,13 @@ pub const fn validate_leaf_pte(pte: u64) -> Result<(), PagingError> {
 }
 
 /// How many 2 MiB blocks of the early identity map can be split into 4 KiB
-/// pages: enough for text, guards, BootInfo and user data that span up to
-/// 6 MiB, wherever in a block the firmware loads the image.
-pub const EARLY_SPLITS: usize = 4;
+/// pages. An image of [`MOST_IMAGE_BYTES`] lies in no more than that, at
+/// whatever page the firmware loads it.
+pub const EARLY_SPLITS: usize = 5;
+
+/// The loader refuses a larger image, so that its size decides and never where
+/// it lies.
+pub const MOST_IMAGE_BYTES: u64 = (EARLY_SPLITS as u64 - 1) * PAGE_SIZE_2M;
 
 /// Static 4-level early identity page-table bundle covering `0..4 GiB` with strict W^X
 /// across every single leaf descriptor (FOS-INV-11, plan §6.5):
