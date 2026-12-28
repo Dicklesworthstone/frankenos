@@ -845,7 +845,9 @@ impl AllocBudget {
     }
 
     pub fn charge(&mut self) -> Result<(), SyncError> {
-        let next = self.allocations.saturating_add(1);
+        let Some(next) = self.allocations.checked_add(1) else {
+            return Err(SyncError::AllocFailed);
+        };
         if self
             .fail_at
             .is_some_and(|at| next == at || (self.lasting && next > at))
@@ -1688,14 +1690,13 @@ impl<S> IrqSpinLock<S> {
         ahead <= 0 || waited >= (ahead as u64).saturating_mul(self.turns_per_place.into())
     }
 
-    /// Mask IRQs on the caller CPU and acquire the ticket spin lock.
-    pub fn lock<'a, M: IrqMask>(
+    fn lock_after_mask<'a, M: IrqMask>(
         &'a self,
         cpu_id: usize,
         mask: &'a M,
+        prev_masked: bool,
         hook: &dyn YieldHook,
     ) -> IrqSpinGuard<'a, S, M> {
-        let prev_masked = mask.save_and_mask();
         let my_ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
         let mut local_spins = 0u64;
         while !(self.has_its_turn(my_ticket, local_spins) && self.enter()) {
@@ -1720,15 +1721,33 @@ impl<S> IrqSpinLock<S> {
         }
     }
 
+    /// Mask IRQs on the caller CPU and acquire the ticket spin lock.
+    pub fn lock<'a, M: IrqMask>(
+        &'a self,
+        cpu_id: usize,
+        mask: &'a M,
+        hook: &dyn YieldHook,
+    ) -> IrqSpinGuard<'a, S, M> {
+        let prev_masked = mask.save_and_mask();
+        self.lock_after_mask(cpu_id, mask, prev_masked, hook)
+    }
+
     /// Acquire the lock and fail closed if the caller's [`IrqMask`] did not
-    /// actually mask interrupts (catching unmasked critical sections).
+    /// actually mask interrupts (catching unmasked critical sections before
+    /// spinning and again after acquisition).
     pub fn lock_strict<'a, M: IrqMask>(
         &'a self,
         cpu_id: usize,
         mask: &'a M,
         hook: &dyn YieldHook,
     ) -> Result<IrqSpinGuard<'a, S, M>, SyncError> {
-        let guard = self.lock(cpu_id, mask, hook);
+        let prev_masked = mask.save_and_mask();
+        if !mask.is_masked() {
+            self.irq_violations.fetch_add(1, Ordering::Relaxed);
+            mask.restore(prev_masked);
+            return Err(SyncError::IrqNotMaskedWhileHeld);
+        }
+        let guard = self.lock_after_mask(cpu_id, mask, prev_masked, hook);
         if !mask.is_masked() {
             drop(guard);
             return Err(SyncError::IrqNotMaskedWhileHeld);
@@ -1795,15 +1814,16 @@ impl<S> IrqSpinLock<S> {
                 .expect("MaskIrq just acquired in lock_with_cpu_state must release cleanly");
             return Err(err);
         }
-        let guard = self.lock(cpu.cpu_id(), mask, hook);
-        if !mask.is_masked() {
-            drop(guard);
-            cpu.release(LockClass::IrqShared(self.lock_id), hook)
-                .expect("IrqShared just acquired in lock_with_cpu_state must release cleanly");
-            cpu.release(LockClass::MaskIrq, hook)
-                .expect("MaskIrq just acquired in lock_with_cpu_state must release cleanly");
-            return Err(SyncError::IrqNotMaskedWhileHeld);
-        }
+        let guard = match self.lock_strict(cpu.cpu_id(), mask, hook) {
+            Ok(guard) => guard,
+            Err(err) => {
+                cpu.release(LockClass::IrqShared(self.lock_id), hook)
+                    .expect("IrqShared just acquired in lock_with_cpu_state must release cleanly");
+                cpu.release(LockClass::MaskIrq, hook)
+                    .expect("MaskIrq just acquired in lock_with_cpu_state must release cleanly");
+                return Err(err);
+            }
+        };
         Ok(CheckedIrqSpinGuard { guard: Some(guard) })
     }
 
@@ -2035,10 +2055,18 @@ impl<'a, T, M: IrqMask, const N: usize> IrqSpinMutexSet<'a, T, M, N> {
         }
     }
 
-    /// Take one more, see [`IrqSpinLock::lock`]. `false` says that the set is full and has
-    /// not taken it.
+    /// Take one more, see [`IrqSpinLock::lock`]. `false` says that the set is full, or
+    /// already holds `mutex`, and has not taken it.
     #[must_use]
     pub fn lock(&mut self, mutex: &'a IrqSpinMutex<T>, hook: &dyn YieldHook) -> bool {
+        if self
+            .taken
+            .iter()
+            .take(self.len)
+            .any(|one| one.is_some_and(|one| ptr::eq(one, mutex)))
+        {
+            return false;
+        }
         let Some(slot) = self.taken.get_mut(self.len) else {
             return false;
         };
@@ -2129,9 +2157,12 @@ impl Patience {
         (self.now)()
     }
 
-    /// The same time in turns that last `ticks` each.
+    /// The same time in turns that last `ticks` each. Returns `0` if `ticks == 0`.
     pub const fn turns(&self, ticks: u64) -> u64 {
-        self.ticks / ticks
+        match self.ticks.checked_div(ticks) {
+            Some(v) => v,
+            None => 0,
+        }
     }
 
     /// Wait until `done`. `progress` is a number that changes with everything
@@ -2141,7 +2172,7 @@ impl Patience {
         let (mut seen, mut last, mut waited) = (progress(), self.now(), 0u64);
         while !done() {
             let now = self.now();
-            waited += now.wrapping_sub(last).min(self.ticks / 64 + 1);
+            waited = waited.saturating_add(now.wrapping_sub(last).min(self.ticks / 64 + 1));
             last = now;
             let at = progress();
             if at != seen {
@@ -2224,6 +2255,12 @@ mod irq_spinlock_tests {
         LOOKS.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// A clock that jumps by `2^60` on each look so `Patience` saturation at `u64::MAX` finishes in 64 turns.
+    fn huge_leaps() -> u64 {
+        static HUGE: AtomicU64 = AtomicU64::new(0);
+        HUGE.fetch_add(1u64 << 60, Ordering::Relaxed)
+    }
+
     #[test]
     fn fos_ay93u_patience_ends_only_without_progress() {
         // One step in every 40 looks, 100 steps: 80 times the patience in all.
@@ -2250,6 +2287,12 @@ mod irq_spinlock_tests {
         let waited = turns.load(Ordering::Relaxed);
         assert!((120 + 49..=120 + 52).contains(&waited), "{waited}");
         assert!(Patience::new(looks, 0).until(|| true, || 0));
+
+        // Regression: `ticks == u64::MAX` must saturate rather than overflow/wrap,
+        // and `turns(0)` must fail closed to `0` rather than panicking on divide-by-zero.
+        assert!(!Patience::new(huge_leaps, u64::MAX).until(|| false, || 0));
+        assert_eq!(slow.turns(10), 5);
+        assert_eq!(slow.turns(0), 0);
     }
 
     #[test]
@@ -2403,6 +2446,30 @@ mod irq_spinlock_tests {
         );
         assert_eq!(cpu.hold_count(), 0);
         assert!(lock_a.stats().irq_violations >= 2);
+
+        // Regression: broken UnmaskedFaultIrq must fail closed BEFORE spinning or
+        // bumping `acquires`, even while another CPU holds `lock_a`.
+        let held_by_cpu0 = lock_a.lock(0, &mask, &NoopYield);
+        let stats_before = lock_a.stats();
+        let mut cpu1 = CpuLockState::try_new(1, 8, 4).unwrap();
+        assert_eq!(
+            lock_a.lock_strict(1, &bad_mask, &NoopYield).err(),
+            Some(SyncError::IrqNotMaskedWhileHeld)
+        );
+        assert_eq!(
+            lock_a
+                .lock_with_cpu_state(&mut cpu1, &bad_mask, &mut budget, &NoopYield)
+                .err(),
+            Some(SyncError::IrqNotMaskedWhileHeld)
+        );
+        assert_eq!(cpu1.hold_count(), 0);
+        assert_eq!(lock_a.stats().acquires, stats_before.acquires);
+        assert_eq!(lock_a.stats().spins, stats_before.spins);
+        assert_eq!(
+            lock_a.stats().irq_violations,
+            stats_before.irq_violations + 2
+        );
+        drop(held_by_cpu0);
 
         // Seeded fault: unmasking mid-hold and taking an interrupt is caught.
         let guard = lock_a.lock(0, &mask, &NoopYield);

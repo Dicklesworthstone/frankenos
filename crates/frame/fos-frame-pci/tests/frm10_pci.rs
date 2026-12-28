@@ -670,6 +670,97 @@ fn frm10_hostile_bars_are_refused_and_restored() {
     let mut io_bus = Bus::default();
     io_bus.funcs.insert(RNG, overlap_io);
     assert_eq!(size_bars(&mut io_bus, RNG), Err(PciError::BarOverlap(1)));
+    verify_hostile_io_and_mid_probe_vanish();
+}
+
+fn verify_hostile_io_and_mid_probe_vanish() {
+    let rng = || Func::new(0x1AF4, 0x1044, 0x00_FF_00, 0);
+
+    // Planted-negative: I/O BAR with reserved bit 1 set (`0b11`) must be refused and restored.
+    let mut bad_io_bit1 = rng();
+    bad_io_bit1.regs[4] = 0xC003;
+    bad_io_bit1.bar_writable[0] = 0xFFE0;
+    let before = bad_io_bit1.regs;
+    let mut bus = Bus::default();
+    bus.funcs.insert(RNG, bad_io_bit1);
+    assert_eq!(size_bars(&mut bus, RNG), Err(PciError::ReservedBarType(0)));
+    assert_eq!(bus.funcs[&RNG].regs, before);
+    assert!(bus.violations.is_empty());
+
+    // Planted-negative: 16-bit I/O BAR whose base exceeds 64 KiB must fail closed.
+    let mut io16_over = rng();
+    io16_over.regs[4] = 0x0002_C001;
+    io16_over.bar_writable[0] = 0xFFE0;
+    let before = io16_over.regs;
+    let mut bus = Bus::default();
+    bus.funcs.insert(RNG, io16_over);
+    assert_eq!(size_bars(&mut bus, RNG), Err(PciError::BarWraps(0)));
+    assert_eq!(bus.funcs[&RNG].regs, before);
+    assert!(bus.violations.is_empty());
+
+    // Positive: 32-bit I/O decoder above 64 KiB sizes cleanly.
+    let mut io32 = rng();
+    io32.regs[4] = 0x0002_C001;
+    io32.bar_writable[0] = 0xFFFF_FFE0;
+    let mut bus = Bus::default();
+    bus.funcs.insert(RNG, io32);
+    assert_eq!(
+        size_bars(&mut bus, RNG).unwrap()[0],
+        Some(Bar {
+            base: 0x0002_C000,
+            len: 0x20,
+            memory: false,
+            prefetchable: false,
+        })
+    );
+
+    // Planted-negative: device vanishing mid-`size_bars` (at BAR0 or at 64-bit BAR4 upper half)
+    // must report `Absent(RNG)` without fabricating an I/O BAR at `0xFFFF_FFFC` or writing to an
+    // absent function.
+    struct VanishAtOffset {
+        bus: Bus,
+        target: Function,
+        trigger_offset: u16,
+        vanished: bool,
+    }
+    impl ConfigRead for VanishAtOffset {
+        fn read32(&mut self, f: Function, offset: u16) -> u32 {
+            if f == self.target && offset == self.trigger_offset && !self.vanished {
+                self.bus.funcs.remove(&f);
+                self.vanished = true;
+            }
+            self.bus.read32(f, offset)
+        }
+    }
+    impl ConfigSpace for VanishAtOffset {
+        fn write32(&mut self, f: Function, offset: u16, value: u32) {
+            self.bus.write32(f, offset, value);
+        }
+    }
+
+    for (trigger_offset, func) in [
+        (0x10u16, rng().mem32(1, 0xFEB0_0000, 0x1000)),
+        (0x24u16, rng().mem64(4, 0x80_0000_0000, 0x4000, true)),
+    ] {
+        let mut bus = Bus::default();
+        bus.funcs.insert(RNG, func);
+        let mut cfg = VanishAtOffset {
+            bus,
+            target: RNG,
+            trigger_offset,
+            vanished: false,
+        };
+        assert_eq!(
+            size_bars(&mut cfg, RNG),
+            Err(PciError::Absent(RNG)),
+            "vanish at {trigger_offset:#x}"
+        );
+        assert!(
+            cfg.bus.violations.is_empty(),
+            "unexpected writes after vanish at {trigger_offset:#x}: {:?}",
+            cfg.bus.violations
+        );
+    }
 }
 
 #[test]
@@ -1624,6 +1715,51 @@ fn frm10_isolation_splits_a_device_only_with_reset_and_acs() {
         groups(&facts_direct_p2p),
         vec![vec![at(0, 5, 0), at(0, 5, 1)]]
     );
+    verify_vanished_function_isolation_fail_closed();
+}
+
+fn verify_vanished_function_isolation_fail_closed() {
+    let mut bus = Bus::default();
+    bus.funcs.insert(
+        at(0, 5, 0),
+        Func::new(0x1B36, 0x0010, 0x01_08_02, 0x80)
+            .express(INTEGRATED, true)
+            .acs(0b1100),
+    );
+    bus.funcs.insert(
+        at(0, 5, 1),
+        Func::new(0x1B36, 0x0010, 0x01_08_02, 0)
+            .express(INTEGRATED, true)
+            .acs(0b1100),
+    );
+    let found = present(&mut bus);
+    assert_eq!(found.len(), 2);
+
+    // Positive baseline: both functions present with FLR + ACS split into separate domains.
+    let mut out = [None; 4];
+    let n = isolation(&mut bus, &window(), &found, &mut out).unwrap();
+    let base: Vec<Isolation> = out[..n].iter().flatten().copied().collect();
+    assert!(fact(&base, at(0, 5, 1)).acs_isolated);
+    assert_eq!(fact(&base, at(0, 5, 1)).reset_domain, 0x0029);
+
+    // Planted-negative 1: `00:05.1` vanishes after enumeration -> must fail closed (grouped
+    // to head reset domain and not ACS-isolated).
+    bus.funcs.remove(&at(0, 5, 1));
+    let mut out = [None; 4];
+    let n = isolation(&mut bus, &window(), &found, &mut out).unwrap();
+    let one_gone: Vec<Isolation> = out[..n].iter().flatten().copied().collect();
+    assert!(!fact(&one_gone, at(0, 5, 1)).acs_isolated);
+    assert_eq!(fact(&one_gone, at(0, 5, 1)).reset_domain, 0x0028);
+
+    // Planted-negative 2: both functions vanish -> neither may report FLR split or ACS isolation.
+    bus.funcs.remove(&at(0, 5, 0));
+    let mut out = [None; 4];
+    let n = isolation(&mut bus, &window(), &found, &mut out).unwrap();
+    let both_gone: Vec<Isolation> = out[..n].iter().flatten().copied().collect();
+    for f in [at(0, 5, 0), at(0, 5, 1)] {
+        assert!(!fact(&both_gone, f).acs_isolated);
+        assert_eq!(fact(&both_gone, f).reset_domain, 0x0028);
+    }
 }
 
 #[test]
@@ -1977,6 +2113,33 @@ fn frm10_mcfg_discovery_refuses_bad_tables() {
         with_xsdt(sdt(b"XSDT", &0x1234_0000u64.to_le_bytes())),
         Err(PciError::Unreadable(0x1234_0000))
     );
+    verify_null_rsdp_and_xsdt_refused(&q35);
+}
+
+fn verify_null_rsdp_and_xsdt_refused(q35: &[u8]) {
+    let q35_owned = q35.to_vec();
+    // Planted-negative 1: null `rsdp = 0` must fail closed without invoking the reader.
+    let mut null_rsdp = Firmware::q35(std::slice::from_ref(&q35_owned));
+    null_rsdp.tables.insert(0, rsdp(XSDT_AT, 2));
+    assert_eq!(
+        discover_mcfg(0, |at, len| {
+            null_rsdp.asked.borrow_mut().push((at, len));
+            let t = null_rsdp.tables.get(&at)?;
+            t.get(..len.min(t.len()))
+        }),
+        Err(PciError::Unreadable(0))
+    );
+    assert!(null_rsdp.asked.borrow().is_empty());
+
+    // Planted-negative 2: valid RSDP naming `xsdt_address = 0` must fail closed without
+    // reading physical address 0 even if a permissive reader maps bytes there.
+    let mut null_xsdt = Firmware::q35(std::slice::from_ref(&q35_owned));
+    null_xsdt.tables.insert(RSDP_AT, rsdp(0, 2));
+    null_xsdt
+        .tables
+        .insert(0, sdt(b"XSDT", &0x7FE3_0000u64.to_le_bytes()));
+    assert_eq!(null_xsdt.discover(), Err(PciError::Unreadable(0)));
+    assert!(null_xsdt.asked.borrow().iter().all(|&(at, _)| at != 0));
 }
 
 /// Frame's side of a loan as a model: configuration dwords in the window go
@@ -2688,6 +2851,48 @@ fn frm10_loan_routes_one_msix_entry_and_masks_it_again_at_close() {
         Err(PciError::CommandBits(COMMAND_BUS_MASTER))
     );
     assert_eq!(lent.close(), Err("pages_poisoned"));
+    verify_msix_io_bar_and_unaligned_route_refused(blk);
+}
+
+fn verify_msix_io_bar_and_unaligned_route_refused(blk: Function) {
+    // Planted-negative 1: `Claim::touches_msix` must fail closed when the MSI-X BAR slot
+    // is a non-memory I/O BAR rather than a memory BAR.
+    let (func, reset, mut bad_claim) = msix_disk(blk);
+    let msix_bar_idx = usize::from(bad_claim.msix.unwrap().table.bar);
+    let mapped_bar = bad_claim.bars[4].unwrap();
+    assert!(bad_claim.register(mapped_bar.base, 4).is_some());
+    bad_claim.bars[msix_bar_idx] = Some(Bar {
+        base: 0xC000,
+        len: 0x1000,
+        memory: false,
+        prefetchable: false,
+    });
+    assert_eq!(bad_claim.register(mapped_bar.base, 4), None);
+
+    // Planted-negative 2: `route_msix` must refuse null or non-dword-aligned message addresses
+    // before touching MSI-X control or table registers.
+    let (_, _, c) = msix_disk(blk);
+    let port = seen(&[]);
+    port.borrow_mut().memory = reset;
+    let mut bus = Bus::default();
+    bus.funcs.insert(blk, func);
+    let bus = RefCell::new(bus);
+    let mut lent = Lent::new(c, LENT, model(&bus, &port)).unwrap();
+    for bad_addr in [0u64, 0xFEE0_0001, 0xFEE0_0002, 0xFEE0_0003] {
+        assert_eq!(
+            lent.route_msix(
+                MSIX_TABLE,
+                MsixRoute {
+                    entry: 0,
+                    address: bad_addr,
+                    data: 0x40,
+                }
+            ),
+            Err(RouteError::NoEntry),
+            "addr={bad_addr:#x}"
+        );
+    }
+    assert!(port.borrow().mmio.is_empty() && port.borrow().config.is_empty());
 }
 
 #[test]
@@ -5397,6 +5602,317 @@ fn verify_nvme_simulator_and_fault_controls() {
         let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, PAGES, sim).unwrap();
         assert_eq!(probe_readonly_bounded(&mut loan, 16), Err("nvme_msix"));
         assert_eq!(loan.close(), Err("nvme_msix"));
+    }
+
+    verify_nvme_audit_regressions(ecam, PAGES);
+}
+
+fn verify_nvme_audit_regressions(ecam: Ecam, pages: [u64; fos_frame_pci::nvme::NVME_PAGES]) {
+    use fos_frame_pci::nvme::{
+        GPT_TYPE_ESP, GPT_TYPE_LINUX_ROOT_X64, crc32_ieee, probe_readonly, probe_readonly_bounded,
+    };
+    use fos_frame_pci::{LentNvme, claim_nvme};
+
+    const NVME_BAR0: u64 = 0xFE80_0000;
+    let build_nvme = |behind_bridge: bool| {
+        let mut bus = Bus::default();
+        let nvme_fn = if behind_bridge {
+            let rp = Func::bridge(0, 1, 1)
+                .express(ROOT_PORT, false)
+                .acs(PORT_ACS);
+            bus.funcs.insert(at(0, 0x1C, 0), rp);
+            at(1, 0, 0)
+        } else {
+            at(0, 4, 0)
+        };
+        let mut nvme = Func::new(0x1B36, 0x0010, 0x01_08_02, 0).mem64(0, NVME_BAR0, 0x4000, false);
+        nvme.regs[1] = 0x0010_0000;
+        nvme.regs[13] = 0x60;
+        nvme.regs[0x60 / 4] = 0x0003_0011;
+        nvme.regs[0x64 / 4] = 0x2000;
+        nvme.regs[0x68 / 4] = 0x3000;
+        nvme.msix = Some((0x60, 0xC000_0000));
+        bus.funcs.insert(nvme_fn, nvme);
+        let cell = RefCell::new(bus);
+        let (read, write) = physical(&cell);
+        assert!(quiesce(&[Some(ecam)], read, write).is_ok());
+        let (read, write) = physical(&cell);
+        let nc = claim_nvme(&[Some(ecam)], read, write, |bar| Some(bar.base))
+            .unwrap()
+            .expect("NVMe claimed");
+        assert!(cell.borrow().violations.is_empty());
+        (cell, nvme_fn, nc)
+    };
+
+    // 1. Early `probe_inner` rollback: when endpoint `bus_master(true)` fails after
+    //    `enable_bridges()`, upstream bridge bus mastering must be cleared immediately
+    //    (even before `loan.close()`).
+    {
+        let (cell, nvme_fn, nc) = build_nvme(true);
+        let root_port = at(0, 0x1C, 0);
+        cell.borrow_mut().funcs.get_mut(&nvme_fn).unwrap().stuck = (4, 0);
+        let sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![root_port],
+            NVME_BAR0,
+            &cell,
+            pages,
+            9,
+            vec![0; 512],
+        );
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, pages, sim).unwrap();
+        assert_eq!(
+            probe_readonly_bounded(&mut loan, 16),
+            Err("nvme_bus_master")
+        );
+        assert_eq!(
+            cell.borrow().funcs[&root_port].regs[1] & u32::from(COMMAND_BUS_MASTER),
+            0,
+            "bridge BME must roll back immediately on endpoint bus_master(true) failure"
+        );
+        assert_eq!(loan.close(), Err("nvme_bus_master"));
+    }
+
+    let make_gpt = |first_usable: u64,
+                    last_usable: u64,
+                    alt_lba: u64,
+                    entries: &[([u8; 16], u64, u64)]|
+     -> BTreeMap<u64, Vec<u8>> {
+        let mut disk: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let mut sec0 = vec![0u8; 512];
+        sec0[510] = 0x55;
+        sec0[511] = 0xAA;
+        disk.insert(0, sec0);
+
+        let mut arr = vec![0u8; 128 * 128];
+        for (i, &(guid, first, last)) in entries.iter().enumerate() {
+            let off = i * 128;
+            arr[off..off + 16].copy_from_slice(&guid);
+            arr[off + 16..off + 32].fill((i + 1) as u8);
+            arr[off + 32..off + 40].copy_from_slice(&first.to_le_bytes());
+            arr[off + 40..off + 48].copy_from_slice(&last.to_le_bytes());
+        }
+        let arr_crc = crc32_ieee(&arr);
+        for (blk_idx, chunk) in arr.chunks(512).enumerate() {
+            disk.insert(2 + blk_idx as u64, chunk.to_vec());
+        }
+        let mut hdr = vec![0u8; 512];
+        hdr[0..8].copy_from_slice(b"EFI PART");
+        hdr[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&92u32.to_le_bytes());
+        hdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+        hdr[32..40].copy_from_slice(&alt_lba.to_le_bytes());
+        hdr[40..48].copy_from_slice(&first_usable.to_le_bytes());
+        hdr[48..56].copy_from_slice(&last_usable.to_le_bytes());
+        hdr[72..80].copy_from_slice(&2u64.to_le_bytes());
+        hdr[80..84].copy_from_slice(&128u32.to_le_bytes());
+        hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
+        hdr[88..92].copy_from_slice(&arr_crc.to_le_bytes());
+        let hdr_crc = crc32_ieee(&hdr[0..92]);
+        hdr[16..20].copy_from_slice(&hdr_crc.to_le_bytes());
+        disk.insert(1, hdr);
+        disk
+    };
+
+    // 2. GPT layout & partition-overlap controls (all CRC32-valid headers/arrays).
+    for (case, first_usable, last_usable, alt_lba, entries, want_err) in [
+        (
+            "entry_array_overlaps_usable",
+            2u64,
+            10000u64,
+            10239u64,
+            vec![(GPT_TYPE_ESP, 2048, 4095)],
+            "gpt_layout",
+        ),
+        (
+            "alt_lba_inside_usable",
+            34u64,
+            10000u64,
+            5000u64,
+            vec![(GPT_TYPE_ESP, 2048, 4095)],
+            "gpt_layout",
+        ),
+        (
+            "overlapping_partitions",
+            34u64,
+            10000u64,
+            10239u64,
+            vec![
+                (GPT_TYPE_ESP, 2048, 4095),
+                (GPT_TYPE_LINUX_ROOT_X64, 4000, 6000),
+            ],
+            "gpt_bounds",
+        ),
+    ] {
+        let (cell, nvme_fn, nc) = build_nvme(false);
+        let disk = make_gpt(first_usable, last_usable, alt_lba, &entries);
+        let mut sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            pages,
+            9,
+            disk[&0].clone(),
+        );
+        sim.disk = disk;
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, pages, sim).unwrap();
+        let probe = probe_readonly(&mut loan).unwrap();
+        assert_eq!(loan.close(), Ok(probe));
+        assert_eq!(probe.gpt, Err(want_err), "gpt case {case}");
+    }
+
+    let write_part = |disk: &mut BTreeMap<u64, Vec<u8>>, part_first: u64, off: u64, data: &[u8]| {
+        let mut written = 0usize;
+        while written < data.len() {
+            let cur = off + written as u64;
+            let lba = part_first + cur / 512;
+            let lo = (cur % 512) as usize;
+            let take = (512 - lo).min(data.len() - written);
+            let blk = disk.entry(lba).or_insert_with(|| vec![0u8; 512]);
+            blk[lo..lo + take].copy_from_slice(&data[written..written + take]);
+            written += take;
+        }
+    };
+
+    // 3a. ext4 inode table spilling past `total_blocks * block_size` into trailing partition
+    //     slack must fail closed with `ext4_bounds`.
+    {
+        let lx_first = 2048u64;
+        let lx_blocks = 1024u64; // 512 KiB partition, while ext4 declares only 64 * 4 KiB = 256 KiB
+        let (cell, nvme_fn, nc) = build_nvme(false);
+        let mut disk = make_gpt(
+            34,
+            10000,
+            10239,
+            &[(GPT_TYPE_LINUX_ROOT_X64, lx_first, lx_first + lx_blocks - 1)],
+        );
+        let mut sb = [0u8; 512];
+        sb[0..4].copy_from_slice(&32u32.to_le_bytes()); // inodes_count = 32
+        sb[4..8].copy_from_slice(&64u32.to_le_bytes()); // total_blocks = 64 (fs_bytes = 256 KiB)
+        sb[24..28].copy_from_slice(&2u32.to_le_bytes()); // block_size = 4096
+        sb[32..36].copy_from_slice(&64u32.to_le_bytes()); // blocks_per_group = 64
+        sb[40..44].copy_from_slice(&32u32.to_le_bytes()); // inodes_per_group = 32
+        sb[56..58].copy_from_slice(&0xEF53u16.to_le_bytes());
+        sb[76..80].copy_from_slice(&1u32.to_le_bytes());
+        sb[88..90].copy_from_slice(&256u16.to_le_bytes()); // inode_size = 256
+        write_part(&mut disk, lx_first, 1024, &sb);
+
+        // Place Group 0 inode table at the very last block (block 63): inode 2 fits inside
+        // block 63, while inode 20 (offset 19 * 256 = 4864) spills into block 64 (slack!).
+        let mut bgd = [0u8; 32];
+        bgd[8..12].copy_from_slice(&63u32.to_le_bytes());
+        write_part(&mut disk, lx_first, 4096, &bgd);
+
+        let mut root_ino = [0u8; 256];
+        root_ino[0..2].copy_from_slice(&0x41EDu16.to_le_bytes());
+        root_ino[4..8].copy_from_slice(&4096u32.to_le_bytes());
+        root_ino[0x28..0x2C].copy_from_slice(&10u32.to_le_bytes()); // direct block 10
+        write_part(&mut disk, lx_first, 63 * 4096 + 256, &root_ino);
+
+        let mut root_dir = vec![0u8; 4096];
+        root_dir[0..4].copy_from_slice(&20u32.to_le_bytes()); // "etc" -> inode 20
+        root_dir[4..6].copy_from_slice(&4096u16.to_le_bytes());
+        root_dir[6] = 3;
+        root_dir[7] = 2;
+        root_dir[8..11].copy_from_slice(b"etc");
+        write_part(&mut disk, lx_first, 10 * 4096, &root_dir);
+
+        // Seed a fake directory inode in partition slack at block 64 so an unchecked reader
+        // would read it without error.
+        let mut slack_ino = [0u8; 256];
+        slack_ino[0..2].copy_from_slice(&0x41EDu16.to_le_bytes());
+        write_part(&mut disk, lx_first, 63 * 4096 + 19 * 256, &slack_ino);
+
+        let mut sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            pages,
+            9,
+            disk[&0].clone(),
+        );
+        sim.disk = disk;
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, pages, sim).unwrap();
+        let probe = probe_readonly(&mut loan).unwrap();
+        assert_eq!(loan.close(), Ok(probe));
+        let fs = probe.fs.expect("ext4 inode slack summary");
+        assert_eq!(fs.error, Some("ext4_bounds"));
+    }
+
+    // 3b. ext4 BGDT descriptor spilling past `total_blocks * block_size` into partition slack
+    //     must fail closed with `ext4_bounds`.
+    {
+        let lx_first = 2048u64;
+        let lx_blocks = 1024u64; // 512 KiB partition, while ext4 declares 5 * 1 KiB = 5120 B
+        let (cell, nvme_fn, nc) = build_nvme(false);
+        let mut disk = make_gpt(
+            34,
+            10000,
+            10239,
+            &[(GPT_TYPE_LINUX_ROOT_X64, lx_first, lx_first + lx_blocks - 1)],
+        );
+        let mut sb = [0u8; 512];
+        sb[0..4].copy_from_slice(&8u32.to_le_bytes()); // inodes_count = 8
+        sb[4..8].copy_from_slice(&5u32.to_le_bytes()); // total_blocks = 5 (fs_bytes = 5120)
+        sb[20..24].copy_from_slice(&1u32.to_le_bytes()); // first_data_block = 1
+        sb[24..28].copy_from_slice(&0u32.to_le_bytes()); // block_size = 1024
+        sb[32..36].copy_from_slice(&1u32.to_le_bytes()); // blocks_per_group = 1 -> 4 groups
+        sb[40..44].copy_from_slice(&2u32.to_le_bytes()); // inodes_per_group = 2
+        sb[56..58].copy_from_slice(&0xEF53u16.to_le_bytes());
+        sb[76..80].copy_from_slice(&1u32.to_le_bytes());
+        sb[88..90].copy_from_slice(&128u16.to_le_bytes());
+        sb[96..100].copy_from_slice(&0x0080u32.to_le_bytes()); // 64BIT
+        sb[0xFE..0x100].copy_from_slice(&1024u16.to_le_bytes()); // desc_size = 1024
+        write_part(&mut disk, lx_first, 1024, &sb);
+
+        // Group 0 descriptor at byte 2048..3072 points to inode table block 3 (inside fs_bytes).
+        let mut bgd0 = [0u8; 64];
+        bgd0[8..12].copy_from_slice(&3u32.to_le_bytes());
+        write_part(&mut disk, lx_first, 2048, &bgd0);
+
+        // Group 3 descriptor lies at byte 2048 + 3 * 1024 = 5120..6144 (outside fs_bytes = 5120,
+        // inside partition slack!). Seed a valid-looking descriptor there.
+        let mut bgd3 = [0u8; 64];
+        bgd3[8..12].copy_from_slice(&3u32.to_le_bytes());
+        write_part(&mut disk, lx_first, 5120, &bgd3);
+
+        // Root inode 2 (group 0, idx 1 -> offset 3072 + 128) points to dir block 4.
+        let mut root_ino = [0u8; 128];
+        root_ino[0..2].copy_from_slice(&0x41EDu16.to_le_bytes());
+        root_ino[4..8].copy_from_slice(&1024u32.to_le_bytes());
+        root_ino[0x28..0x2C].copy_from_slice(&4u32.to_le_bytes());
+        write_part(&mut disk, lx_first, 3072 + 128, &root_ino);
+
+        // Root dir points "etc" -> inode 7 (group 3 -> BGDT descriptor spills past fs_bytes).
+        let mut root_dir = vec![0u8; 1024];
+        root_dir[0..4].copy_from_slice(&7u32.to_le_bytes());
+        root_dir[4..6].copy_from_slice(&1024u16.to_le_bytes());
+        root_dir[6] = 3;
+        root_dir[7] = 2;
+        root_dir[8..11].copy_from_slice(b"etc");
+        write_part(&mut disk, lx_first, 4 * 1024, &root_dir);
+
+        let mut sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            pages,
+            9,
+            disk[&0].clone(),
+        );
+        sim.disk = disk;
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, pages, sim).unwrap();
+        let probe = probe_readonly(&mut loan).unwrap();
+        assert_eq!(loan.close(), Ok(probe));
+        let fs = probe.fs.expect("ext4 bgdt slack summary");
+        assert_eq!(fs.error, Some("ext4_bounds"));
     }
 }
 

@@ -898,6 +898,7 @@ impl Claim {
                 .get(usize::from(r.bar))
                 .copied()
                 .flatten()
+                .filter(|b| b.memory)
                 .is_none_or(|bar| {
                     let start = u128::from(bar.base) + u128::from(r.offset);
                     pa < start + u128::from(r.len) && start < end
@@ -1843,6 +1844,8 @@ impl<P: Port, R, const N: usize> Loan<P, R, N> {
             .filter(|va| {
                 table_va != 0
                     && table_va.is_multiple_of(4)
+                    && route.address != 0
+                    && route.address.is_multiple_of(4)
                     && route.entry < m.vectors
                     && va.checked_add(16).is_some()
             })
@@ -2341,12 +2344,11 @@ pub fn set_command(
     Ok(read)
 }
 
-fn probe(cfg: &mut impl ConfigSpace, f: Function, offset: u16) -> (u32, u32) {
-    let original = cfg.read32(f, offset);
+fn probe_mask(cfg: &mut impl ConfigSpace, f: Function, offset: u16, original: u32) -> u32 {
     cfg.write32(f, offset, u32::MAX);
     let mask = cfg.read32(f, offset);
     cfg.write32(f, offset, original);
-    (original, mask)
+    mask
 }
 
 /// Size the six BARs of a type 0 function with decoding disabled, restoring
@@ -2379,7 +2381,9 @@ pub fn size_bars(cfg: &mut impl ConfigSpace, f: Function) -> Result<[Option<Bar>
     } else {
         size_with_decode_off(cfg, f)
     };
-    cfg.write32(f, COMMAND, command);
+    if !matches!(sized, Err(PciError::Absent(_))) {
+        cfg.write32(f, COMMAND, command);
+    }
     sized
 }
 
@@ -2391,7 +2395,18 @@ fn size_with_decode_off(
     let mut i = 0;
     while i < 6 {
         let offset = 0x10 + 4 * i as u16;
-        let (original, mask) = probe(cfg, f, offset);
+        let original = cfg.read32(f, offset);
+        if original == u32::MAX && cfg.read32(f, 0) & 0xFFFF == 0xFFFF {
+            return Err(PciError::Absent(f));
+        }
+        // I/O BAR bit 1 is reserved (PCI Local Bus 3.0 §6.2.5.1) and must be 0.
+        if original & 0b11 == 0b11 {
+            return Err(PciError::ReservedBarType(i));
+        }
+        let mask = probe_mask(cfg, f, offset, original);
+        if mask == u32::MAX && cfg.read32(f, 0) & 0xFFFF == 0xFFFF {
+            return Err(PciError::Absent(f));
+        }
         let index = i;
         i += 1;
         if original & 1 == 1 {
@@ -2400,13 +2415,17 @@ fn size_with_decode_off(
                 continue;
             }
             // A 16-bit I/O decoder reads 0 in the upper half.
-            let size_bits = if size_bits & 0xFFFF_0000 == 0 {
+            let is_io16 = size_bits & 0xFFFF_0000 == 0;
+            let size_bits = if is_io16 {
                 size_bits | 0xFFFF_0000
             } else {
                 size_bits
             };
             let len = u64::from((!size_bits).wrapping_add(1));
             let base = u64::from(original & !0x3);
+            if is_io16 && base.checked_add(len).is_none_or(|end| end > 0x1_0000) {
+                return Err(PciError::BarWraps(index));
+            }
             let bar = check(index, base, len, false, false)?;
             if bars.iter().flatten().any(|&prior| bars_overlap(prior, bar)) {
                 return Err(PciError::BarOverlap(index));
@@ -2430,7 +2449,14 @@ fn size_with_decode_off(
                 if i >= 6 {
                     return Err(PciError::UpperHalfMissing(index));
                 }
-                let (high, high_mask) = probe(cfg, f, offset + 4);
+                let high = cfg.read32(f, offset + 4);
+                if high == u32::MAX && cfg.read32(f, 0) & 0xFFFF == 0xFFFF {
+                    return Err(PciError::Absent(f));
+                }
+                let high_mask = probe_mask(cfg, f, offset + 4, high);
+                if high_mask == u32::MAX && cfg.read32(f, 0) & 0xFFFF == 0xFFFF {
+                    return Err(PciError::Absent(f));
+                }
                 i += 1;
                 (
                     (u64::from(high) << 32) | u64::from(original & !0xF),
@@ -2618,16 +2644,23 @@ fn acs(cfg: &mut impl ConfigRead, f: Function, required: u32) -> bool {
 /// Whether `f`'s device is single-function or every present sibling enforces
 /// ACS (`PORT_ACS` for root/downstream ports, `FUNCTION_ACS` otherwise).
 fn device_acs(cfg: &mut impl ConfigRead, f: Function) -> bool {
+    if cfg.read32(f, 0) & 0xFFFF == 0xFFFF {
+        return false;
+    }
     let fn0 = Function { function: 0, ..f };
     let header0 = cfg.read32(fn0, 0x0C);
     let multi = f.function != 0 || header0 == u32::MAX || ((header0 >> 16) as u8 & 0x80 != 0);
     if !multi {
         return true;
     }
+    let mut saw_self = false;
     for function in 0..8 {
         let g = Function { function, ..f };
         if cfg.read32(g, 0) & 0xFFFF == 0xFFFF {
             continue;
+        }
+        if g == f {
+            saw_self = true;
         }
         let needed = if matches!(pcie(cfg, g), Some((PORT_ROOT | PORT_DOWNSTREAM, _))) {
             PORT_ACS
@@ -2638,7 +2671,7 @@ fn device_acs(cfg: &mut impl ConfigRead, f: Function) -> bool {
             return false;
         }
     }
-    true
+    saw_self
 }
 
 /// A root port that enforces ACS on everything below it and across any
@@ -2674,14 +2707,18 @@ fn parent(
 
 /// Whether every present function of `f`'s device can reset alone.
 fn device_flr(cfg: &mut impl ConfigRead, f: Function) -> bool {
+    let mut saw_self = false;
     for function in 0..8 {
         let g = Function { function, ..f };
         let present = cfg.read32(g, 0) & 0xFFFF != 0xFFFF;
+        if g == f {
+            saw_self = present;
+        }
         if present && !pcie(cfg, g).is_some_and(|(_, flr)| flr) {
             return false;
         }
     }
-    true
+    saw_self
 }
 
 /// Derive [`Isolation`] for each function in `present`, the functions
@@ -2778,8 +2815,11 @@ pub fn discover_mcfg<'a>(
     rsdp: u64,
     read: impl Fn(u64, usize) -> Option<&'a [u8]>,
 ) -> Result<([Option<Ecam>; MAX_ECAM], usize), PciError> {
-    // A range that wraps is refused before the reader sees it.
+    // Address 0 or a range that wraps is refused before the reader sees it.
     let fetch = |at: u64, len: usize| {
+        if at == 0 {
+            return Err(PciError::Unreadable(0));
+        }
         at.checked_add(len as u64)
             .and_then(|_| read(at, len))
             .filter(|bytes| bytes.len() == len)

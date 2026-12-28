@@ -186,6 +186,26 @@ fn fos_twuo4_a_set_lends_what_its_locks_protect_until_it_frees_them() {
         values += mutex.into_inner().len();
     }
     assert_eq!(values, 3 * CPUS * ROUNDS);
+
+    // Planted-negative: re-locking a mutex already held in the same set fails closed
+    // (`false`) instead of self-deadlocking the CPU with IRQs masked.
+    let dup_mask = AtomicIrqMask::new(false);
+    let dup_a = IrqSpinMutex::new(50, 10u64);
+    let dup_b = IrqSpinMutex::new(51, 20u64);
+    {
+        let mut dup_set = IrqSpinMutexSet::<_, _, 3>::new(0, &dup_mask);
+        assert!(dup_set.lock(&dup_a, &NoopYield));
+        assert!(dup_mask.is_masked());
+        assert!(!dup_set.lock(&dup_a, &NoopYield));
+        assert!(dup_set.lock(&dup_b, &NoopYield));
+        assert!(!dup_set.lock(&dup_b, &NoopYield));
+        *dup_set.get_mut(&dup_a).expect("held a") += 1;
+        *dup_set.get_mut(&dup_b).expect("held b") += 2;
+        assert_eq!(dup_a.raw().stats().acquires, 1);
+        assert_eq!(dup_b.raw().stats().acquires, 1);
+    }
+    assert!(!dup_mask.is_masked());
+    assert_eq!((dup_a.into_inner(), dup_b.into_inner()), (11, 22));
 }
 
 #[test]
@@ -696,6 +716,17 @@ fn fos_pkf_allocator_failure_injection_cancellation_and_pi_donation() {
         answers(AllocBudget::fail_from(2)),
         [true, false, false, false]
     );
+    // Regression: counter exhaustion at `usize::MAX` fails closed instead of silently
+    // saturating and granting uncounted allocations.
+    let mut near_max = AllocBudget {
+        allocations: usize::MAX - 1,
+        fail_at: None,
+        lasting: false,
+    };
+    assert_eq!(near_max.charge(), Ok(()));
+    assert_eq!(near_max.allocations, usize::MAX);
+    assert_eq!(near_max.charge(), Err(SyncError::AllocFailed));
+    assert_eq!(near_max.allocations, usize::MAX);
 
     // 2. Cancellation before acquire refused; cancellation inside critical section refused
     //    and delivered cleanly after release.

@@ -534,12 +534,27 @@ fn probe_inner<P: Port>(
         .ok_or("nvme_mmio")?;
 
     // Enable upstream PCIe bridge bus mastering (if behind a root port/switch)
-    // and endpoint bus mastering before setting CC.EN = 1.
+    // and endpoint bus mastering before setting CC.EN = 1; roll back cleanly on
+    // any early setup error so bus mastering never stays enabled past failure.
     loan.enable_bridges().map_err(|_| "nvme_bridge_master")?;
-    loan.bus_master(true).map_err(|_| "nvme_bus_master")?;
+    if loan.bus_master(true).is_err() {
+        if loan.disable_bridges().is_err() {
+            loan.poison();
+        }
+        return Err("nvme_bus_master");
+    }
 
-    loan.write(bar0 + REG_CC, 4, CC_BASE_CONFIG | CC_EN)
-        .ok_or("nvme_mmio")?;
+    if loan
+        .write(bar0 + REG_CC, 4, CC_BASE_CONFIG | CC_EN)
+        .is_none()
+    {
+        let bm_err = loan.bus_master(false).is_err();
+        let br_err = loan.disable_bridges().is_err();
+        if bm_err || br_err {
+            loan.poison();
+        }
+        return Err("nvme_mmio");
+    }
 
     let outcome = run_enabled_probe(
         loan, bar0, stride, depth, pages, ver_major, ver_minor, poll_limit,
@@ -873,9 +888,13 @@ fn inspect_gpt_readonly<P: Port>(
     }
     let array_bytes = u64::from(num_entries) * u64::from(entry_size);
     let array_blocks = array_bytes.div_ceil(u64::from(lba_bytes));
-    if entry_lba
-        .checked_add(array_blocks)
-        .is_none_or(|end| end > sectors)
+    let Some(entry_end) = entry_lba.checked_add(array_blocks) else {
+        return Err("gpt_layout");
+    };
+    if entry_end > sectors
+        || (entry_lba <= last_usable && entry_end > first_usable)
+        || (entry_lba..entry_end).contains(&alt_lba)
+        || (first_usable..=last_usable).contains(&alt_lba)
     {
         return Err("gpt_layout");
     }
@@ -887,6 +906,8 @@ fn inspect_gpt_readonly<P: Port>(
     let mut esp: Option<(u64, u64)> = None;
     let mut data: Option<(u64, u64)> = None;
     let mut linux: Option<(u64, u64)> = None;
+    let mut seen_spans: [(u64, u64); 16] = [(0, 0); 16];
+    let mut seen_count = 0usize;
     let mut bounds_err: Option<&'static str> = None;
     let entries_per_block = lba_bytes / entry_size;
     let mut entries_left = num_entries;
@@ -938,6 +959,25 @@ fn inspect_gpt_readonly<P: Port>(
                 bounds_err.get_or_insert("gpt_bounds");
                 continue;
             };
+            let overlaps_seen = seen_spans[..seen_count]
+                .iter()
+                .any(|&(s_first, s_last)| first <= s_last && s_first <= last);
+            let overlaps_named =
+                [esp, data, linux]
+                    .into_iter()
+                    .flatten()
+                    .any(|(n_first, n_blocks)| {
+                        let n_last = n_first + n_blocks - 1;
+                        first <= n_last && n_first <= last
+                    });
+            if overlaps_seen || overlaps_named {
+                bounds_err.get_or_insert("gpt_bounds");
+                continue;
+            }
+            if seen_count < seen_spans.len() {
+                seen_spans[seen_count] = (first, last);
+                seen_count += 1;
+            }
             parts = parts.saturating_add(1);
             if type_guid == GPT_TYPE_ESP && esp.is_none() {
                 esp = Some((first, blocks));
@@ -1121,9 +1161,9 @@ fn fat_parse_bpb<P: Port>(
 ) -> Result<Option<FatLayout>, &'static str> {
     let mut bpb = [0u8; 64];
     reader.read_bytes(part_first, part_blocks, 0, &mut bpb, "fat_bounds")?;
-    let mut sig = [0u8; 2];
-    reader.read_bytes(part_first, part_blocks, 510, &mut sig, "fat_bounds")?;
-    if sig != [0x55, 0xAA] {
+    let mut boot_magic = [0u8; 2];
+    reader.read_bytes(part_first, part_blocks, 510, &mut boot_magic, "fat_bounds")?;
+    if boot_magic != [0x55, 0xAA] {
         return Ok(None);
     }
 
@@ -1533,6 +1573,10 @@ impl Ext4Layout {
         }
     }
 
+    fn fs_bytes(&self) -> u64 {
+        self.total_blocks * u64::from(self.block_size)
+    }
+
     fn group_count(&self) -> u64 {
         self.total_blocks
             .saturating_sub(u64::from(self.first_data_block))
@@ -1645,10 +1689,17 @@ fn ext4_read_inode<P: Port>(
         return Err("ext4_bounds");
     }
 
+    let fs_bytes = fs.fs_bytes();
     let bg_off = fs
         .bgdt_byte_off()
         .checked_add(u64::from(group) * u64::from(fs.desc_size))
         .ok_or("ext4_bounds")?;
+    if bg_off
+        .checked_add(u64::from(fs.desc_size))
+        .is_none_or(|end| end > fs_bytes)
+    {
+        return Err("ext4_bounds");
+    }
     let mut lo_bytes = [0u8; 4];
     reader.read_bytes(
         fs.part_first,
@@ -1677,6 +1728,12 @@ fn ext4_read_inode<P: Port>(
         .checked_mul(u64::from(fs.block_size))
         .and_then(|base| base.checked_add(u64::from(idx) * u64::from(fs.inode_size)))
         .ok_or("ext4_bounds")?;
+    if inode_off
+        .checked_add(u64::from(fs.inode_size))
+        .is_none_or(|end| end > fs_bytes)
+    {
+        return Err("ext4_bounds");
+    }
     let mut raw = [0u8; 128];
     reader.read_bytes(
         fs.part_first,
@@ -1745,7 +1802,13 @@ fn ext4_map_logical_block<P: Port>(
             if u64::from(ind) >= fs.total_blocks {
                 return Err("ext4_bounds");
             }
-            let off = u64::from(ind) * u64::from(fs.block_size) + u64::from(lblock - 12) * 4;
+            let off = u64::from(ind)
+                .checked_mul(u64::from(fs.block_size))
+                .and_then(|base| base.checked_add(u64::from(lblock - 12) * 4))
+                .ok_or("ext4_bounds")?;
+            if off.checked_add(4).is_none_or(|end| end > fs.fs_bytes()) {
+                return Err("ext4_bounds");
+            }
             let mut raw = [0u8; 4];
             reader.read_bytes(fs.part_first, fs.part_blocks, off, &mut raw, "ext4_bounds")?;
             let pb = u32::from_le_bytes(raw);

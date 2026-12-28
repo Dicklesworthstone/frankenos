@@ -482,8 +482,13 @@ impl BootFramesState {
             .store(NO_LAST_ALLOC, Ordering::Relaxed);
     }
 
+    fn is_initialized(&self) -> bool {
+        self.total.load(Ordering::Relaxed) > 0 || self.records.load(Ordering::Relaxed) != 0
+    }
+
     fn is_idle(&self) -> bool {
-        self.available.load(Ordering::Relaxed) == self.total.load(Ordering::Relaxed)
+        self.is_initialized()
+            && self.available.load(Ordering::Relaxed) == self.total.load(Ordering::Relaxed)
             && self.mapped_count.load(Ordering::Relaxed) == 0
             && self.quarantined_count.load(Ordering::Relaxed) == 0
     }
@@ -687,12 +692,15 @@ impl BootFramesState {
         None
     }
 
-    fn addr_in_extra_extents(&self, addr: u64) -> bool {
-        let count = self.extra_count.load(Ordering::Relaxed);
+    fn addr_in_bumped_extra_extents(&self, addr: u64) -> bool {
+        let count = self
+            .extra_count
+            .load(Ordering::Relaxed)
+            .min(MAX_EXTRA_EXTENTS);
         (0..count).any(|i| {
             let s = self.extra_extents[i].start.load(Ordering::Relaxed);
-            let e = self.extra_extents[i].end.load(Ordering::Relaxed);
-            addr >= s && addr < e && addr.is_multiple_of(PAGE)
+            let next = self.extra_extents[i].next_alloc.load(Ordering::Relaxed);
+            addr >= s && addr < next && addr.is_multiple_of(PAGE)
         })
     }
 
@@ -748,11 +756,19 @@ impl BootFramesState {
         let mut ext_total = 0usize;
         let mut ext_virgin = 0usize;
         let ext_count = self.extra_count.load(Ordering::Relaxed);
+        if ext_count > MAX_EXTRA_EXTENTS {
+            return Err("extra_extent_cursor_corrupt");
+        }
         for i in 0..ext_count {
             let s = self.extra_extents[i].start.load(Ordering::Relaxed);
             let e = self.extra_extents[i].end.load(Ordering::Relaxed);
             let next = self.extra_extents[i].next_alloc.load(Ordering::Relaxed);
-            if next < s || next > e {
+            if !s.is_multiple_of(PAGE)
+                || !e.is_multiple_of(PAGE)
+                || !next.is_multiple_of(PAGE)
+                || next < s
+                || next > e
+            {
                 return Err("extra_extent_cursor_corrupt");
             }
             let pages = ((e - s) / PAGE) as usize;
@@ -768,14 +784,21 @@ impl BootFramesState {
         let mut ext_alloc_unmapped = 0usize;
         let mut ext_mapped = 0usize;
         let mut ext_quarantined = 0usize;
-        for slot in &self.extra_tracked {
+        for (slot_idx, slot) in self.extra_tracked.iter().enumerate() {
             let st = slot.state.load(Ordering::Relaxed);
             if st == EXTRA_EMPTY {
                 continue;
             }
             let addr = slot.addr.load(Ordering::Relaxed);
-            if !self.addr_in_extra_extents(addr) {
+            if !self.addr_in_bumped_extra_extents(addr) {
                 return Err("extra_slot_out_of_extent");
+            }
+            for prior in &self.extra_tracked[..slot_idx] {
+                if prior.state.load(Ordering::Relaxed) != EXTRA_EMPTY
+                    && prior.addr.load(Ordering::Relaxed) == addr
+                {
+                    return Err("duplicate_extra_slot");
+                }
             }
             match st {
                 EXTRA_FREED => {
@@ -1116,6 +1139,9 @@ impl BootFrames {
     /// [`Self::take_block`] can ever give.
     pub fn numbered_mapped(&self, mapped: impl Fn(u64, u64) -> bool) -> bool {
         let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        if !state.is_initialized() {
+            return false;
+        }
         let base = state.base.load(Ordering::Relaxed);
         let words = state.active_words.load(Ordering::Relaxed).min(WORDS);
         (0..words).all(|word| {
@@ -1214,7 +1240,18 @@ impl BootFrames {
         &self,
         use_heap: impl FnOnce(u64, usize) -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
-        let (heap_addr, remaining_after_loan, start, first, last, before, expected_total) = {
+        struct HeapLoan {
+            addr: u64,
+            remaining: usize,
+            base: u64,
+            start: usize,
+            first: usize,
+            last: usize,
+            before: [u64; 2],
+            expected_total: usize,
+        }
+
+        let loan = {
             let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
             if !state.audited.load(Ordering::Relaxed) || !state.is_idle() {
                 return Err("reason=heap_busy");
@@ -1250,34 +1287,52 @@ impl BootFrames {
             let total = state.total.load(Ordering::Relaxed);
             let avail = total - HEAP_PAGES;
             state.available.store(avail, Ordering::Relaxed);
-            (
-                base + start as u64 * PAGE,
-                avail,
+            HeapLoan {
+                addr: base + start as u64 * PAGE,
+                remaining: avail,
+                base,
                 start,
                 first,
                 last,
                 before,
-                total,
-            )
+                expected_total: total,
+            }
         };
 
-        let result = use_heap(heap_addr, remaining_after_loan)?;
+        let result = use_heap(loan.addr, loan.remaining)?;
 
         let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
-        if state.available.load(Ordering::Relaxed) != expected_total - HEAP_PAGES
+        if state.available.load(Ordering::Relaxed) != loan.expected_total - HEAP_PAGES
             || state.mapped_count.load(Ordering::Relaxed) != 0
             || state.quarantined_count.load(Ordering::Relaxed) != 0
         {
             return Err("reason=heap_frame_leak");
         }
-        for i in start..start + HEAP_PAGES {
+        let limit_frames = state.active_words.load(Ordering::Relaxed).min(WORDS) * 64;
+        let end = loan.start + HEAP_PAGES;
+        if state.base.load(Ordering::Relaxed) != loan.base
+            || state.total.load(Ordering::Relaxed) != loan.expected_total
+            || end > limit_frames
+            || (loan.start..end).any(|i| {
+                let w = i / 64;
+                let bit = 1u64 << (i % 64);
+                state.managed[w].load(Ordering::Relaxed) & bit == 0
+                    || state.free[w].load(Ordering::Relaxed) & bit != 0
+                    || state.mapped[w].load(Ordering::Relaxed) & bit != 0
+                    || state.quarantined[w].load(Ordering::Relaxed) & bit != 0
+            })
+        {
+            return Err("reason=heap_frame_restore");
+        }
+        for i in loan.start..end {
             state.release_bitmap_locked(i);
         }
-        if state.available.load(Ordering::Relaxed) != expected_total
+        if state.available.load(Ordering::Relaxed) != loan.expected_total
             || [
-                state.free[first].load(Ordering::Relaxed),
-                state.free[last].load(Ordering::Relaxed),
-            ] != before
+                state.free[loan.first].load(Ordering::Relaxed),
+                state.free[loan.last].load(Ordering::Relaxed),
+            ] != loan.before
+            || state.verify_locked(self.lock.stats()).is_err()
         {
             return Err("reason=heap_frame_restore");
         }
@@ -1438,6 +1493,7 @@ impl BootFrames {
         budget: &mut AllocBudget,
         hook: &dyn YieldHook,
     ) -> Result<FrameId, FrameError> {
+        let cpu_id = cpu.cpu_id();
         let guard = self
             .lock
             .lock_with_cpu_state(cpu, mask, budget, hook)
@@ -1459,12 +1515,21 @@ impl BootFrames {
         } else {
             Err(FrameError::OutOfMemory)
         };
-        guard.unlock(cpu, hook).map_err(|err| match err {
-            SyncError::IrqNotMaskedWhileHeld | SyncError::IrqTakenWhileLockHeld => {
-                FrameError::IrqNotMaskedWhileHeld
+        if let Err(err) = guard.unlock(cpu, hook) {
+            if let Ok(id) = res {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "rolling back a freshly allocated frame after CheckedIrqSpinGuard::unlock failed"
+                )]
+                let _ = self.free_id(id, cpu_id, &AlreadyMaskedIrq, &NoopYield);
             }
-            other => FrameError::LockSync(other),
-        })?;
+            return Err(match err {
+                SyncError::IrqNotMaskedWhileHeld | SyncError::IrqTakenWhileLockHeld => {
+                    FrameError::IrqNotMaskedWhileHeld
+                }
+                other => FrameError::LockSync(other),
+            });
+        }
         res
     }
 
@@ -1843,13 +1908,16 @@ impl BootFrames {
     pub fn census_twice(&self) -> Result<usize, &'static str> {
         let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
         state.audited.store(false, Ordering::Relaxed);
+        let total = state.total.load(Ordering::Relaxed);
+        if total == 0 {
+            return Err("no_boot_frames");
+        }
         if !state.is_idle() {
             return Err("outstanding_boot_frame");
         }
         let limit = state.active_words.load(Ordering::Relaxed).min(WORDS);
         let bm_total = state.bitmap_total.load(Ordering::Relaxed);
         let ext_total = state.extra_total.load(Ordering::Relaxed);
-        let total = state.total.load(Ordering::Relaxed);
         let mut counted = 0usize;
         for w in 0..limit {
             let f = state.free[w].load(Ordering::Relaxed);
@@ -1903,6 +1971,9 @@ impl BootFrames {
     /// It waits for the boot processor without a limit. That one always
     /// answers: with the start, or with the end if it gave up or was done.
     pub fn smp_ap_worker(&self, cpu_id: usize) {
+        if cpu_id == 0 || cpu_id >= SMP_CHECK_CPUS {
+            return;
+        }
         self.smp_reach(cpu_id, SMP_READY);
         let phase = loop {
             match self.smp_phase.load(Ordering::Acquire) {
@@ -1945,10 +2016,11 @@ impl BootFrames {
         // Whoever comes later finds the check over and leaves the pool alone.
         self.smp_phase.store(2, Ordering::Release);
         let late = |cpu: &usize| self.smp_stage[*cpu].load(Ordering::Acquire) < stage;
+        let bound = expected_aps.min(SMP_CHECK_CPUS - 1);
         Err(SmpCheckStuck {
             cpus: 1 + self.smp_reached(SMP_DONE),
             expected_cpus: 1 + expected_aps,
-            first_missing: (1..SMP_CHECK_CPUS).find(late).unwrap_or(0),
+            first_missing: (1..=bound).find(late).unwrap_or(0),
         })
     }
 
@@ -1964,6 +2036,22 @@ impl BootFrames {
         expected_aps: usize,
         patience: Patience,
     ) -> Result<SmpCheckReport, SmpCheckStuck> {
+        if self.smp_phase.load(Ordering::Acquire) != 0 {
+            return Err(SmpCheckStuck {
+                cpus: 1,
+                expected_cpus: 1 + expected_aps,
+                first_missing: usize::from(expected_aps > 0),
+            });
+        }
+        if expected_aps >= SMP_CHECK_CPUS {
+            self.smp_phase.store(2, Ordering::Release);
+            let late = |cpu: &usize| self.smp_stage[*cpu].load(Ordering::Acquire) < SMP_READY;
+            return Err(SmpCheckStuck {
+                cpus: 1 + self.smp_reached(SMP_DONE),
+                expected_cpus: 1 + expected_aps,
+                first_missing: (1..SMP_CHECK_CPUS).find(late).unwrap_or(SMP_CHECK_CPUS),
+            });
+        }
         let before_free = self.available();
         let before_stats = self.lock.stats();
         let high_total = self.above_512m_total();
@@ -2191,6 +2279,68 @@ mod tests {
         drop(second);
         assert_eq!(pool.allocate().unwrap().address(), 2 * PAGE);
         assert_eq!(pool.available(), 1);
+        verify_heap_restore_and_uninit_fail_closed();
+    }
+
+    fn verify_heap_restore_and_uninit_fail_closed() {
+        // Uninitialized or failed-init pools must fail closed (never claim exclusion or audit).
+        let empty = Box::new(BootFrames::empty());
+        assert!(!empty.excludes_boot_span(PAGE, PAGE));
+        assert!(!empty.excludes_boot_page(PAGE));
+        assert!(!empty.numbered_mapped(|_, _| true));
+        assert_eq!(empty.census_twice(), Err("no_boot_frames"));
+        assert_eq!(empty.carve_records(), Err("page_records_order"));
+
+        empty.init(PAGE, core::iter::once(PAGE..3 * PAGE)).unwrap();
+        assert!(empty.excludes_boot_page(3 * PAGE));
+        assert!(empty.numbered_mapped(|_, _| true));
+        assert_eq!(empty.census_twice(), Ok(2));
+
+        assert!(empty.init(0, [0..PAGE, 0..PAGE]).is_err());
+        assert!(!empty.excludes_boot_page(PAGE));
+        assert!(!empty.numbered_mapped(|_, _| true));
+        assert_eq!(empty.census_twice(), Err("no_boot_frames"));
+
+        // Positive: clean `with_heap` restores all 64 loaned frames and preserves invariants.
+        let clean = boxed_pool(0, core::iter::once(BLOCK..3 * BLOCK)).unwrap();
+        assert!(clean.prepare_heap(|_, _| true));
+        assert_eq!(clean.census_twice(), Ok(128));
+        let ok = clean.with_heap(|heap_addr, remaining| {
+            assert_eq!((heap_addr, remaining), (BLOCK, 64));
+            let tmp = clean.alloc_id(0, &AlreadyMaskedIrq, &NoopYield).unwrap();
+            assert_eq!(tmp.address, 2 * BLOCK);
+            assert_eq!(
+                clean.free_id(tmp, 0, &AlreadyMaskedIrq, &NoopYield),
+                Ok(FreeOutcome::Freed)
+            );
+            Ok(42usize)
+        });
+        assert_eq!(ok, Ok(42));
+        assert_eq!(clean.available(), 128);
+        assert!(clean.verify_invariants().is_ok());
+
+        // Planted-negative: freeing one loaned heap frame early while leaking one non-heap frame
+        // leaves `available == expected_total - HEAP_PAGES`, but must fail closed without
+        // double-incrementing `available` or corrupting the census.
+        let corrupt = boxed_pool(0, core::iter::once(BLOCK..3 * BLOCK)).unwrap();
+        assert!(corrupt.prepare_heap(|_, _| true));
+        assert_eq!(corrupt.census_twice(), Ok(128));
+        let res = corrupt.with_heap(|heap_addr, _| {
+            let leaked = corrupt.alloc_id(0, &AlreadyMaskedIrq, &NoopYield).unwrap();
+            assert_eq!(leaked.address, 2 * BLOCK);
+            let early = FrameId {
+                index: (heap_addr / PAGE) as usize,
+                address: heap_addr,
+            };
+            assert_eq!(
+                corrupt.free_id(early, 0, &AlreadyMaskedIrq, &NoopYield),
+                Ok(FreeOutcome::Freed)
+            );
+            Ok(())
+        });
+        assert_eq!(res, Err("reason=heap_frame_restore"));
+        assert_eq!(corrupt.available(), 64);
+        assert!(corrupt.verify_invariants().is_ok());
     }
 
     /// `fos-gmu0o.3.3`: the records have room for every page with a number, lie as high as they can,
@@ -2528,6 +2678,79 @@ mod tests {
         assert_eq!(end.quarantined, 0);
         assert_eq!(end.allocated_mapped, 0);
         assert!(end.lock_stats.acquires > 0);
+        verify_unlock_rollback_and_extra_invariants();
+    }
+
+    fn verify_unlock_rollback_and_extra_invariants() {
+        const GIB: u64 = 1 << 30;
+        struct UnmaskOnUnlock {
+            checks: AtomicUsize,
+        }
+        impl IrqMask for UnmaskOnUnlock {
+            fn save_and_mask(&self) -> bool {
+                false
+            }
+            fn restore(&self, _prev_masked: bool) {}
+            fn is_masked(&self) -> bool {
+                // `lock()` and `lock_with_cpu_state()` observe masked (calls 0 and 1);
+                // `CheckedIrqSpinGuard::unlock()` observes unmasked (call 2).
+                self.checks.fetch_add(1, Ordering::Relaxed) < 2
+            }
+        }
+
+        // Planted-negative: `alloc_id_checked` failing during `unlock` must roll back the
+        // allocated frame for both bitmap and overflow-extent pools (zero frame leak).
+        for range in [PAGE..3 * PAGE, 4 * GIB..4 * GIB + 2 * PAGE] {
+            let pool = boxed_pool(0, core::iter::once(range)).unwrap();
+            let mut cpu = CpuLockState::try_new(0, 8, 4).unwrap();
+            let mut budget = AllocBudget::unlimited();
+            let bad_mask = UnmaskOnUnlock {
+                checks: AtomicUsize::new(0),
+            };
+            assert_eq!(
+                pool.alloc_id_checked(&mut cpu, &bad_mask, &mut budget, &NoopYield),
+                Err(FrameError::IrqNotMaskedWhileHeld)
+            );
+            assert_eq!(cpu.hold_count(), 0);
+            assert_eq!(pool.available(), 2);
+            assert!(pool.verify_invariants().is_ok());
+        }
+
+        // Planted-negative: `verify_invariants` must reject an extra-extent tracked slot
+        // aliasing the unbumped virgin tail or duplicating another bumped slot.
+        let mut extra_pool = boxed_pool(0, core::iter::once(4 * GIB..4 * GIB + 4 * PAGE)).unwrap();
+        let a = extra_pool
+            .alloc_id(0, &AlreadyMaskedIrq, &NoopYield)
+            .unwrap();
+        assert_eq!(a.address, 4 * GIB);
+        assert!(extra_pool.verify_invariants().is_ok());
+
+        extra_pool.lock.get_mut().extra_tracked[1]
+            .addr
+            .store(4 * GIB + PAGE, Ordering::Relaxed);
+        extra_pool.lock.get_mut().extra_tracked[1]
+            .state
+            .store(EXTRA_ALLOCATED, Ordering::Relaxed);
+        assert_eq!(
+            extra_pool.verify_invariants(),
+            Err("extra_slot_out_of_extent")
+        );
+
+        extra_pool.lock.get_mut().extra_tracked[1]
+            .addr
+            .store(4 * GIB, Ordering::Relaxed);
+        assert_eq!(extra_pool.verify_invariants(), Err("duplicate_extra_slot"));
+
+        extra_pool.lock.get_mut().extra_tracked[1]
+            .addr
+            .store(0, Ordering::Relaxed);
+        extra_pool.lock.get_mut().extra_tracked[1]
+            .state
+            .store(EXTRA_EMPTY, Ordering::Relaxed);
+        extra_pool
+            .free_id(a, 0, &AlreadyMaskedIrq, &NoopYield)
+            .unwrap();
+        assert_eq!(extra_pool.verify_invariants().unwrap().free, 4);
     }
 
     #[test]
@@ -2651,5 +2874,74 @@ mod tests {
             });
             assert_eq!(pool.run_smp_check(2, patience), Err(stuck(2, 1)));
         });
+
+        verify_smp_barrier_reuse_and_bounds();
+    }
+
+    fn verify_smp_barrier_reuse_and_bounds() {
+        static TICKS: AtomicU64 = AtomicU64::new(0);
+        fn tick() -> u64 {
+            TICKS.fetch_add(1, Ordering::Relaxed)
+        }
+        let patience = Patience::new(tick, 64);
+
+        // Invalid AP IDs (0 and >= SMP_CHECK_CPUS) are ignored without blocking.
+        let pool = checked_pool();
+        pool.smp_ap_worker(0);
+        pool.smp_ap_worker(SMP_CHECK_CPUS);
+        assert_eq!(pool.smp_reached(SMP_READY), 0);
+
+        // Positive: single-CPU run (`expected_aps = 0`) succeeds once.
+        let first = pool.run_smp_check(0, patience).unwrap();
+        assert!(first.passed());
+
+        // Planted-negative: reusing a spent SMP barrier must fail closed without touching the
+        // pool or returning a false-pass report even if stale `SMP_DONE` stages exist.
+        pool.smp_reach(1, SMP_DONE);
+        let before_acquires = pool.lock_stats().acquires;
+        assert_eq!(
+            pool.run_smp_check(1, patience),
+            Err(SmpCheckStuck {
+                cpus: 1,
+                expected_cpus: 2,
+                first_missing: 1,
+            })
+        );
+        assert_eq!(
+            pool.run_smp_check(0, patience),
+            Err(SmpCheckStuck {
+                cpus: 1,
+                expected_cpus: 1,
+                first_missing: 0,
+            })
+        );
+        assert_eq!(pool.lock_stats().acquires, before_acquires);
+
+        // Planted-negative: `expected_aps >= SMP_CHECK_CPUS` fails closed immediately without
+        // spinning or misattributing `first_missing = 0`.
+        let over = checked_pool();
+        let before_ticks = TICKS.load(Ordering::Relaxed);
+        assert_eq!(
+            over.run_smp_check(SMP_CHECK_CPUS, patience),
+            Err(SmpCheckStuck {
+                cpus: 1,
+                expected_cpus: 1 + SMP_CHECK_CPUS,
+                first_missing: 1,
+            })
+        );
+        assert_eq!(TICKS.load(Ordering::Relaxed), before_ticks);
+
+        let full_ready = checked_pool();
+        for cpu in 1..SMP_CHECK_CPUS {
+            full_ready.smp_reach(cpu, SMP_READY);
+        }
+        assert_eq!(
+            full_ready.run_smp_check(SMP_CHECK_CPUS, patience),
+            Err(SmpCheckStuck {
+                cpus: 1,
+                expected_cpus: 1 + SMP_CHECK_CPUS,
+                first_missing: SMP_CHECK_CPUS,
+            })
+        );
     }
 }
