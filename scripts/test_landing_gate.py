@@ -1165,7 +1165,7 @@ class Landing(unittest.TestCase):
     def test_lab10_replays_actual_bounded_cases_and_redacts_foreign_rows(self):
         run, tree = str(uuid.uuid4()), "b" * 40
         cmd = ["python3", "-IB", "scripts/test_lab10_e2e.py", "--tree", tree, "--landing-run", run]
-        proc = subprocess.run(cmd, cwd=gate.ROOT, capture_output=True, text=True, timeout=60)
+        proc = subprocess.run(cmd, cwd=gate.ROOT, capture_output=True, text=True, timeout=900)
         self.assertEqual(proc.returncode, 0)
         lane = gate.LAB10_LANE
         manifest = dict(self.expected, run=run, tree=tree, commands={lane: cmd},
@@ -1473,7 +1473,7 @@ class Landing(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cargo.parse_args(target + pair + extra)
         result = subprocess.run(["python3", "-IB", "scripts/cargo_inventory.py", *target, *pair],
-                                cwd=gate.ROOT, capture_output=True, text=True, timeout=60)
+                                cwd=gate.ROOT, capture_output=True, text=True, timeout=900)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stderr, "")
         self.assertNotIn("SECRET_UNKNOWN", result.stdout)
@@ -1522,7 +1522,7 @@ class Landing(unittest.TestCase):
             result = subprocess.run(["python3", "-IB", "scripts/cargo_inventory.py",
                                      "--manifest-path", "Cargo.toml", "--target",
                                      "x86_64-unknown-linux-gnu", "--package", name],
-                                    cwd=gate.ROOT, capture_output=True, text=True, timeout=60)
+                                    cwd=gate.ROOT, capture_output=True, text=True, timeout=900)
             self.assertEqual(result.returncode, code)
             self.assertEqual(result.stderr, "")
             self.assertNotIn(str(gate.ROOT), result.stdout)
@@ -4278,12 +4278,15 @@ class Landing(unittest.TestCase):
                 raise subprocess.TimeoutExpired(command, options["timeout"], output=b"partial")
             return subprocess.CompletedProcess(command, 0, receipt("completed") if command[-1] == "build" else b"", b"")
 
-        with mock.patch.object(gate.subprocess, "run", side_effect=invoke), \
+        with mock.patch.dict(os.environ), \
+                mock.patch.object(gate.subprocess, "run", side_effect=invoke), \
                 mock.patch.object(gate, "matching_overlay", return_value=True), \
                 mock.patch.object(gate, "efi_product", return_value="c" * 64), \
                 mock.patch.object(gate, "verify_source", return_value=True), \
                 mock.patch.object(gate, "record", side_effect=lambda manifest, *receipt: receipt), \
                 mock.patch("builtins.print"), mock.patch.object(gate.sys, "stderr", io.StringIO()):
+            # The run that starts this test may have a wait of its own.
+            os.environ.pop("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS", None)
             receipts = gate.execute(manifest, [], timeout=100)["receipts"]
         self.assertEqual(limits, dict(fmt=100, build=gate.OFFLOAD_QUEUE + 200, frm03=400, nic=400))
         # One that takes even longer did not run. Its lane has no exit status.

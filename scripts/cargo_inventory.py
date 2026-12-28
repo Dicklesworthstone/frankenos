@@ -21,9 +21,11 @@ def run_cargo(manifest, options, features, no_defaults):
         options.extend(["--features", features])
     if no_defaults:
         options.append("--no-default-features")
+    # The limit ends a Cargo that hangs. A call takes about a second, but a full machine can hold one up for long, and
+    # the gate's own tests would take a late answer for a wrong one.
     result = subprocess.run(["cargo", *options, "--locked", "--offline",
                              "--manifest-path", str(manifest)],
-                            cwd=manifest.parent, capture_output=True, check=True, timeout=60)
+                            cwd=manifest.parent, capture_output=True, check=True, timeout=600)
     return result.stdout.decode()
 
 
