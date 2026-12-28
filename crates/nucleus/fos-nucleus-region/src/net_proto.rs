@@ -3142,6 +3142,26 @@ impl TcpStream {
         } else {
             0
         };
+        // A SYN and a FIN take a number each, like a byte.
+        let marks = [TCP_SYN, TCP_FIN].map(|flag| u32::from((tcp.flags & flag) != 0));
+        let last = tcp
+            .seq
+            .wrapping_add(payload.len() as u32 + marks[0] + marks[1]);
+        // An ACK without a number of its own has the one that comes after all that the peer has sent. That is the edge
+        // if the peer has filled the window, one more if it then probed with a byte, and two if a FIN followed.
+        let bare = last == tcp.seq;
+        let limit = edge.wrapping_add(if bare { 3 } else { 0 });
+        let fits = if seq_lt(tcp.seq, self.ep.rcv_nxt) {
+            seq_lt(self.ep.rcv_nxt, last)
+        } else {
+            tcp.seq == self.ep.rcv_nxt || seq_lt(tcp.seq, limit)
+        };
+        if !opening && !fits {
+            // Nothing in it lies in the receive window, so its acknowledgement does not count either. The peer hears
+            // where the connection stands (RFC 9293 §3.10.7.4). The number that is due next fits also without any
+            // room: a peer that probes a closed window still acknowledges.
+            return Ok(Some(self.ep.make_seg(self.ep.snd_nxt, TCP_ACK, &[])?));
+        }
         if (tcp.flags & TCP_ACK) != 0
             && seq_le(self.ep.snd_una, tcp.ack)
             && seq_le(tcp.ack, self.ep.snd_nxt)
@@ -3166,8 +3186,10 @@ impl TcpStream {
             )?);
         }
         // A repeated handshake, a probe of the window, or bytes: all are owed
-        // the acknowledgement that stands.
-        let owed = tcp.seq != self.ep.rcv_nxt || !payload.is_empty() || (tcp.flags & TCP_SYN) != 0;
+        // the acknowledgement that stands. A bare one from ahead is not, or two
+        // sides that both miss bytes would go on answering each other.
+        let owed = !bare
+            && (tcp.seq != self.ep.rcv_nxt || !payload.is_empty() || (tcp.flags & TCP_SYN) != 0);
         let end = tcp.seq.wrapping_add(payload.len() as u32);
         if self.deaf && self.finished && !payload.is_empty() && seq_lt(self.ep.rcv_nxt, end) {
             self.refusal = Some(self.ep.make_seg(tcp.ack, TCP_RST | TCP_ACK, &[])?);
@@ -4751,10 +4773,21 @@ mod receive_tests {
         sockets: &mut SocketRx<'_>,
         budget: &mut AllocBudget,
     ) -> (TcpStream, u32) {
+        open_from(cfg, 8, window, sockets, budget)
+    }
+
+    // The peer's SYN has the number `first`.
+    fn open_from(
+        cfg: L2LinkConfig,
+        first: u32,
+        window: u16,
+        sockets: &mut SocketRx<'_>,
+        budget: &mut AllocBudget,
+    ) -> (TcpStream, u32) {
         let mut stream = TcpStream::new(cfg);
         stream.register(sockets.tcp, budget).unwrap();
         let ack = start(&mut stream);
-        let frame = peer_window(cfg, TCP_SYN | TCP_ACK, 8, ack, &[], window);
+        let frame = peer_window(cfg, TCP_SYN | TCP_ACK, first, ack, &[], window);
         assert_eq!(sockets.deliver(&frame, None, budget), Routed::Taken);
         stream
             .run_shared(
@@ -5405,7 +5438,7 @@ mod receive_tests {
                 let grant = stream.send_edge;
                 let edge = 9 + STREAM_WINDOW as u32;
                 let after = seq.wrapping_add(1);
-                for (start, bytes) in [(8, &b""[..]), (8, b"x"), (edge, b""), (edge, b"x")] {
+                for (start, bytes) in [(8, &b""[..]), (8, b"x"), (edge + 3, b""), (edge, b"x")] {
                     let frame = peer_window(cfg, TCP_ACK, start, after, bytes, 0);
                     let reply = stream
                         .on_frame(StreamInput::Raw(frame.len()), &frame, &mut budget)
@@ -5429,6 +5462,84 @@ mod receive_tests {
         assert!(stream.ended() && !stream.unacknowledged());
         assert!(stream.finish_acknowledged());
         assert_eq!(acknowledged, [seq.wrapping_add(1)]);
+    }
+
+    #[test]
+    fn fos_p3cu_an_ack_counts_only_in_a_segment_that_the_window_holds() {
+        let cfg = link(4034);
+        let budget = &mut AllocBudget::unlimited();
+        let edge = 9 + STREAM_WINDOW as u32;
+        let full = [b'.'; 1024];
+        // One number inside the window is enough, and a FIN has one. With the room used up the number that is due next
+        // still counts: a peer that probes the closed window acknowledges as well. Its bare ACKs come from the edge
+        // when it has filled the window, from one further after a probe, and from two if its FIN followed that.
+        let rows = [
+            (false, 7, &b"xy"[..], 0, false),
+            (false, 8, b"", 0, false),
+            (false, 8, b"", TCP_FIN, false),
+            (false, edge, b"", TCP_FIN, false),
+            (false, edge, b"x", 0, false),
+            (false, 9, b"", 0, true),
+            (false, 9, b"x", 0, true),
+            (false, 8, b"xy", 0, true),
+            (false, 8, b"x", TCP_FIN, true),
+            (false, edge - 1, b"", 0, true),
+            (false, edge - 1, b"x", 0, true),
+            (false, edge, b"", 0, true),
+            (false, edge + 2, b"", 0, true),
+            (false, edge + 3, b"", 0, false),
+            (true, edge - 1, b"x", 0, false),
+            (true, edge - 1, b"xy", 0, true),
+            (true, edge, b"", 0, true),
+            (true, edge, b"x", 0, true),
+            (true, edge + 1, b"", 0, true),
+            (true, edge + 1, b"x", 0, false),
+            (true, edge + 2, b"", 0, true),
+            (true, edge + 3, b"", 0, false),
+        ];
+        // The second time the numbers start again from 0 in the middle of the window.
+        for (shift, (is_full, start, bytes, flags, counts)) in [0, u32::MAX - 8_000]
+            .into_iter()
+            .flat_map(|shift| rows.map(|row| (shift, row)))
+        {
+            let mut sockets = SocketRx {
+                own: (cfg.local_mac, cfg.local_ip),
+                tcp: &mut TcpTable::default(),
+                datagrams: &mut DatagramTable::new(),
+            };
+            let first = shift.wrapping_add(8);
+            let (mut stream, seq) = open_from(cfg, first, 4096, &mut sockets, budget);
+            stream
+                .run_shared(
+                    StreamCall::Finish,
+                    free_turn(200),
+                    &mut sockets,
+                    |_, _, _| Ok(None),
+                    budget,
+                )
+                .unwrap();
+            let mut take = |stream: &mut TcpStream, flags: u8, at: u32, ack: u32, bytes: &[u8]| {
+                let frame = peer(cfg, TCP_ACK | flags, shift.wrapping_add(at), ack, bytes);
+                stream
+                    .on_frame(StreamInput::Raw(frame.len()), &frame, budget)
+                    .unwrap()
+            };
+            if is_full {
+                for at in (9..edge).step_by(full.len()) {
+                    take(&mut stream, 0, at, seq, &full);
+                }
+                assert_eq!(stream.room(), 0);
+            }
+            assert!(stream.unacknowledged());
+            let answer = take(&mut stream, flags, start, seq.wrapping_add(1), bytes);
+            let case = (shift, is_full, start, bytes, flags);
+            assert_eq!(stream.finish_acknowledged(), counts, "{case:?}");
+            // Two sides that both miss bytes must not go on answering each other's bare ACKs.
+            let bare = bytes.is_empty() && flags == 0;
+            assert_eq!(answer.is_none(), counts && bare, "{case:?}");
+            // The bytes without room stay outside, also of a segment that counts.
+            assert!(stream.ready().len() <= STREAM_WINDOW, "{case:?}");
+        }
     }
 
     #[test]

@@ -708,6 +708,7 @@ ISOLATED = {
                 "net_proto::receive_tests::fos_82bch_an_empty_wait_leaves_a_late_frame_on_the_card",
                 "net_proto::receive_tests::fos_p3cu_a_partial_send_resumes_at_the_same_byte_after_a_window_probe",
                 "net_proto::receive_tests::fos_p3cu_a_queued_byte_probes_closed_credit_without_duplicate_delivery",
+                "net_proto::receive_tests::fos_p3cu_an_ack_counts_only_in_a_segment_that_the_window_holds",
                 "net_proto::receive_tests::fos_p3cu_an_oversized_segment_cannot_retire_a_write_or_enter_the_queue",
                 "net_proto::receive_tests::fos_p3cu_filling_the_gap_keeps_the_fin_even_when_its_bytes_are_duplicates",
                 "net_proto::receive_tests::fos_p3cu_the_final_drain_reports_a_refused_receive_allocation",

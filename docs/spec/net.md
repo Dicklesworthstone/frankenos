@@ -32,12 +32,22 @@ have bytes acknowledged, receive, wait for room, or finish.
 
 * On an established stream check the segment's sequence space before
   applying its ACK or advertised window (RFC 9293 §3.10.7.4, table 6).
-  For an empty segment the next expected sequence is acceptable even
-  with no room. Otherwise require the first or last sequence number
-  inside the receive window, counting FIN. Answer an out-of-window
-  segment with the current ACK. It cannot complete a write or a FIN,
-  reset a retry timer or wake an edge-triggered reader. RST has its
-  own checks.
+  Require the first or last sequence number inside the receive window,
+  counting SYN and FIN. A segment that holds the next expected number
+  is acceptable even with no room, also with bytes: the RFC asks to
+  take a valid ACK while the window is closed, and a peer that probes
+  it with a byte could otherwise never acknowledge a waiting write.
+  The bytes without room stay outside. Accept a segment that holds no
+  number up to two past the edge of the window. An ordinary ACK has
+  the number after all that its sender has sent: the edge once the
+  window is full, one more after a probe of one byte, two if a FIN
+  followed that.
+  Refusing those can leave two ends with full windows waiting for each
+  other (RFC 9293 appendix A.2). Do not answer such a segment from
+  ahead, or two ends that both miss bytes go on answering each other
+  until one sends its bytes again. Answer an out-of-window segment with the
+  current ACK. It cannot complete a write or a FIN, reset a retry
+  timer or wake an edge-triggered reader. RST has its own checks.
 * A shared card takes a monotone time in milliseconds from the caller. The
   simulator supplies virtual time and the guest supplies the instance clock.
   Polling again at the same time spends no time. Reject a backwards clock.

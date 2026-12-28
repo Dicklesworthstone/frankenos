@@ -29009,7 +29009,9 @@ mod tests {
         frames: usize,
         heard: usize,
         owes: Vec<u8>,
-        room: u16,
+        /// The number after the last that the machine has room for. It sends nothing from there on: it has no
+        /// timer that would send a refused byte again.
+        edge: u32,
         wire: std::collections::VecDeque<Vec<u8>>,
         /// For so many looks at the card nothing of it arrives, and what is
         /// sent to it is lost.
@@ -29109,7 +29111,7 @@ mod tests {
                 frames: 0,
                 heard: 0,
                 owes: Vec::new(),
-                room: 0,
+                edge: 0,
                 wire: std::collections::VecDeque::new(),
                 silent,
                 called: false,
@@ -29158,7 +29160,9 @@ mod tests {
             }
             if let Some(frame) = tx {
                 let (_, _, hdr, bytes) = decode_tcp_eth_frame(frame).unwrap();
-                self.room = hdr.window;
+                if hdr.flags & TCP_ACK != 0 {
+                    self.edge = hdr.ack.wrapping_add(u32::from(hdr.window));
+                }
                 self.lost |= hdr.flags & TCP_RST != 0;
                 let resets = link.remote_port == PORT_RESETS && !bytes.is_empty();
                 if talks {
@@ -29198,14 +29202,18 @@ mod tests {
                 state => state == TcpState::CloseWait,
             };
             let answered = self.heard > 0 && link.remote_port == PORT_FINISHES;
-            let cwnd_free = self.ep.cwnd_available();
-            if open && !self.owes.is_empty() && self.room > 0 && cwnd_free > 0 {
+            // What is on the way takes room as well.
+            let room = self.edge.wrapping_sub(self.ep.snd_nxt) as i32;
+            let free = usize::try_from(room)
+                .unwrap_or(0)
+                .min(self.ep.cwnd_available());
+            if open && !self.owes.is_empty() && free > 0 {
                 let most = match link.remote_port {
                     PORT_PIECES => 7,
                     PORT_PAUSES => 4,
                     _ => 128,
                 }
-                .min(cwnd_free);
+                .min(free);
                 let piece: Vec<u8> = self.owes.drain(..self.owes.len().min(most)).collect();
                 let segment = self.ep.send_data(&piece, 0, budget).unwrap();
                 self.put(link, segment.hdr, segment.payload_slice());

@@ -9418,24 +9418,23 @@ fn fos_zqnn7_no_peer_keeps_a_call_for_ever() {
         (stream, 1_001u32, first)
     };
 
-    // One that opens its window with an old segment, and closes it with the next.
-    let (mut stream, seq, ack) = open(0);
-    let mut steps = 0;
-    let done = stream.run(
-        StreamCall::Send(b"hello"),
-        1,
-        |_, rx, _| {
-            steps += 1;
-            assert!(steps < LONG, "it never ends");
-            let (before, window) = [(0, 0), (1, 500)][steps % 2];
-            Ok(says((seq - before, ack), TCP_ACK, window, &[], rx))
-        },
-        budget,
-    );
-    assert!(
-        matches!(done, Ok(1..) | Err(StreamError::TimedOut)),
-        "{done:?}"
-    );
+    // One that opens its window, and closes it with the next segment. An old segment opens nothing.
+    for (old, sent) in [(0, Ok(5)), (1, Err(StreamError::TimedOut))] {
+        let (mut stream, seq, ack) = open(0);
+        let mut steps = 0;
+        let done = stream.run(
+            StreamCall::Send(b"hello"),
+            1,
+            |_, rx, _| {
+                steps += 1;
+                assert!(steps < LONG, "it never ends");
+                let (before, window) = [(0, 0), (old, 500)][steps % 2];
+                Ok(says((seq - before, ack), TCP_ACK, window, &[], rx))
+            },
+            budget,
+        );
+        assert_eq!(done, sent, "{old} numbers before the next one");
+    }
 
     // One that says a byte in each step: the read has something, and ends.
     let (mut stream, seq, ack) = open(500);
