@@ -1404,8 +1404,8 @@ pub struct LoadedThreads {
 }
 
 impl LoadedThreads {
-    /// Plan on copies of the ownership and program records. Frame commits
-    /// both only after the operation succeeds. The returned mask names the
+    /// A refusal changes nothing. The loader calls this on a copy, which it keeps
+    /// only if the step succeeds, but `record` changes at once. The returned mask names the
     /// register files to retire with their group, never memory runs.
     pub fn change(
         &mut self,

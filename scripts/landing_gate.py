@@ -351,6 +351,7 @@ ISOLATED = {
                 "fos_gmu0o_3_3_lab_loaded_programs_have_the_bytes_and_rights_of_their_images",
                 "fos_gmu0o_3_3_lab_code_can_fill_a_block",
                 "fos_gmu0o_3_3_lab_a_long_line_of_children_is_never_refused",
+                "fos_gmu0o_3_3_lab_no_number_of_interrupts_ends_a_program",
                 "fos_gmu0o_3_3_lab_there_is_a_loaded_program_in_each_slot",
                 "fos_gmu0o_3_3_lab_a_kept_program_goes_before_a_child_is_refused",
                 "fos_gmu0o_3_3_lab_loaded_programs_bear_a_short_supply",

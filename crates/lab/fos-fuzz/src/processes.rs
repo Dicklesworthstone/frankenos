@@ -16,7 +16,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 
-use fos_boot::processes::{Entry, Processes, Ran, Runner};
+use fos_boot::processes::{Entry, Processes, Ran, Runner, TURNS};
 use fos_frame_aarch64::mmu;
 use fos_frame_aarch64::vectors::{
     self, EC_DATA_ABORT_LOWER_EL, EC_INSTRUCTION_ABORT_LOWER_EL, LoadedArm, PointerKeys,
@@ -329,8 +329,8 @@ struct Turn<I: Isa> {
     reused: u32,
     /// It has done what it may not.
     guilty: bool,
-    /// An interrupt comes before its first instruction.
-    cut: bool,
+    /// So many interrupts come before its first instruction.
+    cut: u32,
     /// Its first page fault comes at the very end of its time.
     long: bool,
     done: bool,
@@ -497,10 +497,14 @@ impl<I: Isa> Board<I> {
                 .fail(format!("a turn of {time:?} for a program that had {had}"));
         }
         self.places.insert(place, Rc::downgrade(&turn.memory));
-        self.compare(root, &turn.memory.borrow());
+        // Between two interrupts nothing happens, so of very many entries it looks at some.
+        if turn.cut < 2 || turn.cut.is_multiple_of(1 << 12) {
+            self.compare(root, &turn.memory.borrow());
+        }
         self.ram.come_in(0, root);
         turn.state.mark = turn.mark;
-        let why = if std::mem::take(&mut turn.cut) {
+        let why = if turn.cut > 0 {
+            turn.cut -= 1;
             Why::Tick
         } else {
             loop {
@@ -694,13 +698,16 @@ enum Kind {
     Line,
     /// The first program has a child in each slot of the loader.
     Crowd,
+    /// The first program is a native one, and before it does anything more interrupts come than there
+    /// are turns for something that the loader waits for.
+    Interrupted,
 }
 
 impl Kind {
     /// The kernel uses so many slots.
     fn slots(self) -> usize {
         match self {
-            Self::Usual | Self::Filled | Self::Line => FEW,
+            Self::Usual | Self::Filled | Self::Line | Self::Interrupted => FEW,
             Self::Crowd => LOADED_SPARES,
         }
     }
@@ -759,10 +766,11 @@ struct Play<I: Isa> {
 /// So many pages a region pays at most for the lists that the core keeps of one space.
 const LISTS: usize = 1;
 /// A step that loads or keeps a program, one that only makes tables, and one for a single page of a
-/// program each need fewer pages than this.
+/// program each need no more pages than this. A page of a space in which nobody has run yet needs three
+/// tables too.
 const LOAD: usize = 24;
 const TABLES: usize = 12;
-const ONE: usize = 3;
+const ONE: usize = 4;
 
 impl<I: Isa> Play<I> {
     fn below(&mut self, limit: u64) -> u64 {
@@ -854,7 +862,7 @@ impl<I: Isa> Play<I> {
         programs.count() + 4 + self.closing.as_ref().map_or(0, Vec::len)
     }
 
-    /// Under a limit, whether so few pages are left that a step can be refused which needs fewer than
+    /// Under a limit, whether so few pages are left that a step can be refused which needs at most
     /// `need`.
     fn is_tight(&self, left: usize, need: usize) -> bool {
         !matches!(self.supply, Supply::Limit(_)) || left < need
@@ -1181,6 +1189,7 @@ impl<I: Isa> Play<I> {
         let alone = self.parked.iter().all(Option::is_none);
         let with_children = matches!(self.kind, Kind::Line | Kind::Crowd) && !self.has_begun;
         let linux = (replaces.is_some() || with_children).then_some(true);
+        let linux = linux.or((self.kind == Kind::Interrupted && !self.has_begun).then_some(false));
         let kind = self.killed.filter(|_| alone).or(linux);
         let candidates: Vec<usize> = (0..self.files.len())
             .filter(|file| kind.is_none_or(|kind| is_linux(self, file) == kind))
@@ -1372,7 +1381,13 @@ impl<I: Isa> Play<I> {
             End::Linux(I::NUMBERS[number])
         };
         let mark = self.rng.next_u64();
-        let cut = !image.is_linux() && self.one_in(8);
+        let cut = if self.kind == Kind::Interrupted && !self.has_begun {
+            self.has_begun = true;
+            self.count("interrupted without end");
+            TURNS + 1
+        } else {
+            u32::from(!image.is_linux() && self.one_in(8))
+        };
         let long = image.is_linux() && !in_order && self.one_in(8);
         let what = format!("{what}, {acts:x?}, {end:?}");
         let live = self.live.as_mut().expect("a program is live");
@@ -1401,7 +1416,7 @@ impl<I: Isa> Play<I> {
         for _ in 0..turn.reused {
             self.count("write to a page that it could read");
         }
-        if cut && turn.done {
+        if cut > 0 && turn.done {
             self.count("interrupted");
         }
         let state = turn.state;
@@ -2382,7 +2397,7 @@ fn play<I: Isa>(
     said: &Rc<RefCell<VecDeque<String>>>,
 ) -> Outcome {
     let pages = match kind {
-        Kind::Usual | Kind::Line => 1200,
+        Kind::Usual | Kind::Line | Kind::Interrupted => 1200,
         Kind::Crowd => 6400,
         Kind::Filled => 8000,
     };
@@ -2436,14 +2451,18 @@ fn play<I: Isa>(
         outcome: Outcome::default(),
         said: said.clone(),
     };
-    let first = kind == Kind::Crowd || !seed.is_multiple_of(4);
+    let first = match kind {
+        Kind::Crowd => true,
+        Kind::Interrupted => false,
+        _ => !seed.is_multiple_of(4),
+    };
     for linux in [first, true, true, seed.is_multiple_of(2)] {
         let file = play.file(linux);
         play.files.push(file);
     }
     let mut turns = 0..steps;
     match kind {
-        Kind::Usual | Kind::Filled => {}
+        Kind::Usual | Kind::Filled | Kind::Interrupted => {}
         Kind::Crowd => play.crowd(),
         Kind::Line => {
             play.line(steps as u64);
@@ -2475,6 +2494,18 @@ pub fn run(
 /// The same with programs whose code fills a block of their window, so that nothing private is there.
 pub fn filled(seed: u64, steps: usize, arch: Arch) -> Result<Outcome, String> {
     go(Kind::Filled, seed, steps, arch, Supply::Ample, Slip::None)
+}
+
+/// The same as `run`, but more interrupts than the loader ever waits come to the first program.
+pub fn interrupted(seed: u64, steps: usize, arch: Arch) -> Result<Outcome, String> {
+    go(
+        Kind::Interrupted,
+        seed,
+        steps,
+        arch,
+        Supply::Ample,
+        Slip::None,
+    )
 }
 
 /// So many programs, each the child of the one before.

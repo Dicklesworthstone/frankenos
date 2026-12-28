@@ -584,8 +584,10 @@ pub(super) fn run_pair<I: LoadedIo>(
     })();
     // Unmap and scrub both before anything else, whatever they did.
     let started = run.as_ref().is_some_and(|run| run.started);
-    retire_both(enter, live, started)?;
+    let retired = retire_both(enter, live, started);
+    // What went wrong first is the reason. After it the loader can refuse this too.
     outcome?;
+    retired?;
 
     // The client exited, and the last run of the service never runs again.
     if sched.exit_current(0, budget, &NoopYield) != Ok(client.loaded.thread) {
@@ -994,6 +996,8 @@ mod tests {
         Service,
         /// The service is no program at all.
         Image,
+        /// Frame fails as the service starts, and refuses everything after that.
+        Frame,
     }
 
     /// The protocol of the assembled client and service in `main.rs`, one
@@ -1136,6 +1140,8 @@ mod tests {
         parked: Option<Program>,
         staged: Option<Vec<u8>>,
         names: Names,
+        /// It answers nothing any more.
+        failed: bool,
         unloads: usize,
         steps: Vec<&'static str>,
         heard: Vec<Vec<u8>>,
@@ -1150,7 +1156,14 @@ mod tests {
         }
 
         fn step(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
+            if self.failed {
+                return Err(ORDER);
+            }
             Ok(match step {
+                LoadedStep::Start(_) if self.defect == Defect::Frame && self.parked.is_some() => {
+                    self.failed = true;
+                    return Err("reason=loaded_rule");
+                }
                 LoadedStep::Plan(_) if self.live.is_none() => {
                     self.staged = None;
                     LoadedStop::MemoryOk(0)
@@ -1530,5 +1543,7 @@ mod tests {
             assert!(seen.window.live.is_none() && seen.window.parked.is_none());
             assert_eq!(seen.console, Vec::<Vec<u8>>::new(), "{defect:?}");
         }
+        let seen = boot_with(PairFault::None, Defect::Frame);
+        assert_eq!(seen.result, Err("reason=loaded_rule"), "the first reason");
     }
 }

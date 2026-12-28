@@ -43,7 +43,7 @@ const MORE: usize = 8;
 const FEW: usize = 8;
 /// So often a call is made again while something else is under way there. Only another CPU can have
 /// something under way, so this is never reached as long as the others run no programs.
-const TURNS: u32 = 1 << 20;
+pub const TURNS: u32 = 1 << 20;
 
 const ORDER: &str = "reason=loaded_order";
 const LAYOUT: &str = "reason=loaded_layout";
@@ -1309,7 +1309,7 @@ impl<R: Runner> Processes<R> {
         let live = self.live.ok_or(ORDER)?;
         let memory = at(&mut self.processes, live)?.memory;
         let is_linux = at(&mut self.memories, memory)?.image.is_linux();
-        let (mut left, mut turns) = (is_linux.then_some(TICK_NS), 0);
+        let mut left = is_linux.then_some(TICK_NS);
         loop {
             let Memory { space, image, .. } = at(&mut self.memories, memory)?;
             let program = &mut at(&mut self.processes, live)?.program;
@@ -1333,7 +1333,8 @@ impl<R: Runner> Processes<R> {
                         return self.program()?.end_turn();
                     }
                 }
-                LoadedEvent::Interrupted => self.wait(&mut turns)?,
+                // It goes on, however often one comes. Nobody waits for anything here.
+                LoadedEvent::Interrupted => {}
             }
         }
     }

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use fos_frame_api::trap::LOADED_SPARES;
-use fos_fuzz::processes::{Outcome, Supply, crowd, filled, line, run};
+use fos_fuzz::processes::{Outcome, Supply, crowd, filled, interrupted, line, run};
 use fos_fuzz::programs::{Arch, Slip};
 use fos_nucleus_vm::MAX_SPACE_MAPPINGS;
 
@@ -112,6 +112,13 @@ fn fos_gmu0o_3_3_lab_a_long_line_of_children_is_never_refused() {
     let programs = MAX_SPACE_MAPPINGS / 2 + 2;
     let tally = gather("a line", 0..4, |seed, arch| line(seed, programs, arch));
     assert_eq!(tally["line of children"], 8);
+}
+
+/// A native program has no turns. It runs on after each interrupt, and no number of them ends it.
+#[test]
+fn fos_gmu0o_3_3_lab_no_number_of_interrupts_ends_a_program() {
+    let tally = gather("interrupts", 0..1, |seed, arch| interrupted(seed, 40, arch));
+    assert_eq!(tally["interrupted without end"], 2);
 }
 
 /// The loader has room for a child in each slot, also when it gets the memory for one only later.
