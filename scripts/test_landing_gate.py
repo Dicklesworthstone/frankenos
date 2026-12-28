@@ -3436,8 +3436,10 @@ class Landing(unittest.TestCase):
                                ("web/engine/disk.py", []), ("crates/a/used/tests/t.rs", []), ("crates/a/unused/src/lib.rs", [])):
                 with self.subTest(changed=name):
                     write(name, files[name] + "\n# changed")
-                    self.assertEqual(gate.web_older(), want)
-                    write(name, files[name])
+                    try:
+                        self.assertEqual(gate.web_older(), want)
+                    finally:
+                        write(name, files[name])
             write("crates/a/used/target/debug/x.rs", "what a build leaves")
             self.assertEqual(gate.web_older(), [])
             moved = gate.ROOT / "crates/a/used/src/deep/lib.rs"
