@@ -224,6 +224,9 @@ impl Nic {
         rx_slots: usize,
         tx_slots: usize,
     ) -> Result<Self, NetError> {
+        if info.mtu < MIN_MTU || !(1..=MAX_PAIRS).contains(&info.max_pairs) {
+            return Err(NetError::Config);
+        }
         let (Some(rx), Some(tx)) = (Slots::new(rx_slots), Slots::new(tx_slots)) else {
             return Err(NetError::Range);
         };
@@ -293,6 +296,9 @@ impl Nic {
             direction: Direction::DeviceWrite,
         }];
         let token = queue.submit(&chain).map_err(NetError::Queue)?;
+        if self.rx.find(token).is_some() {
+            return Err(self.stop(NetAnomaly::UnknownToken(token)));
+        }
         self.rx.fill(slot, token, buffer);
         Ok(())
     }
@@ -331,9 +337,13 @@ impl Nic {
                 direction: Direction::DeviceRead,
             },
         ];
+        let next_tx = self.next.checked_add(1).ok_or(NetError::Busy)?;
         let token = queue.submit(&chain).map_err(NetError::Queue)?;
+        if self.tx.find(token).is_some() {
+            return Err(self.stop(NetAnomaly::UnknownToken(token)));
+        }
         let id = TxId(self.next);
-        self.next += 1;
+        self.next = next_tx;
         self.tx.fill(slot, token, id);
         Ok(id)
     }

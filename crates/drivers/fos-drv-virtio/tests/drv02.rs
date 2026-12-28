@@ -4,12 +4,13 @@
 //! Simulated evidence about the ring and the model only.
 
 use fos_drv_virtio::ring::{
-    DESC_F_NEXT, DESC_F_WRITE, Desc, Dma, Layout, RingAnomaly, RingError, RingQueue, SplitRing,
-    USED_F_NO_NOTIFY,
+    AVAIL_F_NO_INTERRUPT, BoundedRingQueue, BufferRegion, DESC_F_NEXT, DESC_F_WRITE, Desc, Dma,
+    Layout, RingAnomaly, RingError, RingQueue, SplitRing, USED_F_NO_NOTIFY,
 };
 use fos_drv_virtio::{
-    BLK_F_FLUSH, Buffer, Completion, Disk, DiskInfo, F_VERSION_1, Kind, MAX_CHAIN, MemError,
-    Memory, Outcome, QueueError, S_OK, SECTOR, T_FLUSH, T_IN, T_OUT, Token,
+    BLK_F_FLUSH, Buffer, Completion, Direction, Disk, DiskInfo, F_VERSION_1, Kind, MAX_CHAIN,
+    MemError, Memory, Outcome, Queue, QueueError, S_OK, SECTOR, Segment, T_FLUSH, T_IN, T_OUT,
+    Token,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -169,6 +170,9 @@ fn drv02_ring_geometry_and_round_trip() {
             used: u64::MAX - 3,
             ..LAYOUT
         },
+        Layout { desc: 0, ..LAYOUT },
+        Layout { avail: 0, ..LAYOUT },
+        Layout { used: 0, ..LAYOUT },
     ];
     for layout in bad {
         assert_eq!(
@@ -177,6 +181,21 @@ fn drv02_ring_geometry_and_round_trip() {
             "{layout:?}"
         );
     }
+    // Polled-mode avail.flags (AVAIL_F_NO_INTERRUPT) round-trips, rejects unknown bits,
+    // toggles via set_interrupts, and survives reset.
+    assert_eq!(
+        SplitRing::new_with_flags(&mut bus, LAYOUT, 2).unwrap_err(),
+        RingError::Geometry
+    );
+    let mut polled = SplitRing::new_with_flags(&mut bus, LAYOUT, AVAIL_F_NO_INTERRUPT).unwrap();
+    assert_eq!(polled.avail_flags(), AVAIL_F_NO_INTERRUPT);
+    assert_eq!(bus.u16(LAYOUT.avail), AVAIL_F_NO_INTERRUPT);
+    polled.reset(&mut bus).unwrap();
+    assert_eq!(bus.u16(LAYOUT.avail), AVAIL_F_NO_INTERRUPT);
+    polled.set_interrupts(&mut bus, true).unwrap();
+    assert_eq!(bus.u16(LAYOUT.avail), 0);
+    polled.set_interrupts(&mut bus, false).unwrap();
+    assert_eq!(bus.u16(LAYOUT.avail), AVAIL_F_NO_INTERRUPT);
     let (mut bus, mut ring, mut dev) = setup();
     let shapes = [
         vec![desc(0x8000, 16, false)],
@@ -572,5 +591,72 @@ fn drv02_reset_forgets_chains_but_never_reuses_tokens() {
         );
         assert_eq!((ring.in_flight(), ring.free_descriptors()), (0, 8));
     }
+    // BoundedRingQueue enforces per-buffer byte bounds and write permission before publishing.
+    let region = |buf: Buffer| match buf.0 {
+        0 => Some(BufferRegion {
+            iova: 0x8000,
+            len: 64,
+            writable: false,
+        }),
+        1 => Some(BufferRegion {
+            iova: 0x9000,
+            len: 64,
+            writable: true,
+        }),
+        _ => None,
+    };
+    let mut bq = BoundedRingQueue {
+        ring: &mut ring,
+        dma: &mut bus,
+        region,
+    };
+    // DeviceWrite into read-only Buffer(0) refused.
+    assert_eq!(
+        bq.submit(&[Segment {
+            buffer: Buffer(0),
+            offset: 0,
+            len: 16,
+            direction: Direction::DeviceWrite,
+        }]),
+        Err(QueueError::Refused)
+    );
+    // Out-of-bounds offset + len refused.
+    assert_eq!(
+        bq.submit(&[Segment {
+            buffer: Buffer(1),
+            offset: 48,
+            len: 32,
+            direction: Direction::DeviceWrite,
+        }]),
+        Err(QueueError::Refused)
+    );
+    // Unmapped buffer refused.
+    assert_eq!(
+        bq.submit(&[Segment {
+            buffer: Buffer(9),
+            offset: 0,
+            len: 8,
+            direction: Direction::DeviceRead,
+        }]),
+        Err(QueueError::Refused)
+    );
+    // Valid read + write chain succeeds.
+    assert!(
+        bq.submit(&[
+            Segment {
+                buffer: Buffer(0),
+                offset: 0,
+                len: 16,
+                direction: Direction::DeviceRead,
+            },
+            Segment {
+                buffer: Buffer(1),
+                offset: 0,
+                len: 64,
+                direction: Direction::DeviceWrite,
+            },
+        ])
+        .is_ok()
+    );
     assert!(ring.census());
 }

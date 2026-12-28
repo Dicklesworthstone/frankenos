@@ -379,6 +379,36 @@ fn drv02_console_and_entropy_refusals_change_nothing() {
         Err(StreamError::Queue(QueueError::Full))
     );
     assert_eq!(c2.writing(), 0);
+    // Duplicate in-flight token from a misbehaving queue must stop Console/Entropy without
+    // corrupting the slot census.
+    struct DupQueue;
+    impl Queue for DupQueue {
+        fn submit(&mut self, _chain: &[Segment]) -> Result<Token, QueueError> {
+            Ok(Token(42))
+        }
+    }
+    let mut dup_q = DupQueue;
+    let mut c_dup = Console::new(F_VERSION_1, &[], 4, 4).unwrap();
+    c_dup.post(&mut dup_q, input(0, 8)).unwrap();
+    assert_eq!(
+        c_dup.post(&mut dup_q, input(1, 8)),
+        Err(StreamError::Stopped(StreamAnomaly::UnknownToken(Token(42))))
+    );
+    assert!(c_dup.census());
+    let mut c_tx_dup = Console::new(F_VERSION_1, &[], 4, 4).unwrap();
+    c_tx_dup.write(&mut dup_q, line).unwrap();
+    assert_eq!(
+        c_tx_dup.write(&mut dup_q, line),
+        Err(StreamError::Stopped(StreamAnomaly::UnknownToken(Token(42))))
+    );
+    assert!(c_tx_dup.census());
+    let mut e_dup = Entropy::new(F_VERSION_1, 4).unwrap();
+    e_dup.request(&mut dup_q, input(0, 8)).unwrap();
+    assert_eq!(
+        e_dup.request(&mut dup_q, input(1, 8)),
+        Err(StreamError::Stopped(StreamAnomaly::UnknownToken(Token(42))))
+    );
+    assert!(e_dup.census());
     assert!(c.census() && e.census() && c2.census());
     assert_eq!(p.violations, Vec::<String>::new());
 }

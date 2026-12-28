@@ -16,6 +16,8 @@ use crate::{
 
 pub const DESC_F_NEXT: u16 = 1;
 pub const DESC_F_WRITE: u16 = 2;
+/// Available-ring flag: the driver polls and wants no interrupts (virtio 1.2 §2.7.6).
+pub const AVAIL_F_NO_INTERRUPT: u16 = 1;
 pub const USED_F_NO_NOTIFY: u16 = 1;
 /// The largest queue this increment supports (virtio allows 32768).
 pub const MAX_QUEUE: usize = 256;
@@ -109,6 +111,7 @@ impl Layout {
 #[derive(Debug)]
 pub struct SplitRing {
     layout: Layout,
+    avail_flags: u16,
     /// Free descriptor indices, oldest first: `free[(head + i) % size]`.
     free: [u16; MAX_QUEUE],
     free_head: usize,
@@ -133,6 +136,19 @@ impl SplitRing {
     /// Check the geometry and zero both rings' flags and indices before the
     /// queue is enabled.
     pub fn new(dma: &mut impl Dma, layout: Layout) -> Result<Self, RingError> {
+        Self::new_with_flags(dma, layout, 0)
+    }
+
+    /// Like [`SplitRing::new`], configuring `avail.flags` (0 for interrupts or
+    /// [`AVAIL_F_NO_INTERRUPT`] for polled queues) before the queue is enabled.
+    pub fn new_with_flags(
+        dma: &mut impl Dma,
+        layout: Layout,
+        avail_flags: u16,
+    ) -> Result<Self, RingError> {
+        if avail_flags & !AVAIL_F_NO_INTERRUPT != 0 {
+            return Err(RingError::Geometry);
+        }
         let size = usize::from(layout.size);
         let Layout {
             desc, avail, used, ..
@@ -152,6 +168,9 @@ impl SplitRing {
         });
         if !layout.size.is_power_of_two()
             || size > MAX_QUEUE
+            || desc == 0
+            || avail == 0
+            || used == 0
             || !desc.is_multiple_of(16)
             || !avail.is_multiple_of(2)
             || !used.is_multiple_of(4)
@@ -160,7 +179,8 @@ impl SplitRing {
         {
             return Err(RingError::Geometry);
         }
-        dma.write(avail, &[0; 4])
+        let [f0, f1] = avail_flags.to_le_bytes();
+        dma.write(avail, &[f0, f1, 0, 0])
             .and_then(|()| dma.write(used, &[0; 4]))
             .map_err(|MemError| RingError::Memory)?;
         let mut free = [0u16; MAX_QUEUE];
@@ -169,6 +189,7 @@ impl SplitRing {
         }
         Ok(Self {
             layout,
+            avail_flags,
             free,
             free_head: 0,
             free_len: size,
@@ -182,13 +203,28 @@ impl SplitRing {
         })
     }
 
+    /// Update `avail.flags` (`AVAIL_F_NO_INTERRUPT` cleared when `enabled` is true,
+    /// set when false) so callers can switch between polled and interrupt-driven modes.
+    pub fn set_interrupts(&mut self, dma: &mut impl Dma, enabled: bool) -> Result<(), RingError> {
+        let flags = if enabled { 0 } else { AVAIL_F_NO_INTERRUPT };
+        dma.write(self.layout.avail, &flags.to_le_bytes())
+            .map_err(|MemError| RingError::Memory)?;
+        self.avail_flags = flags;
+        Ok(())
+    }
+
+    pub const fn avail_flags(&self) -> u16 {
+        self.avail_flags
+    }
+
     /// Rebuild the rings in place after the device was reset: flags and
     /// indices zeroed, every descriptor free and every chain forgotten.
     /// Tokens keep counting, so a completion from before the reset never
     /// names a chain submitted after it.
     pub fn reset(&mut self, dma: &mut impl Dma) -> Result<(), RingError> {
         let tokens = self.tokens;
-        *self = Self::new(dma, self.layout)?;
+        let flags = self.avail_flags;
+        *self = Self::new_with_flags(dma, self.layout, flags)?;
         self.tokens = tokens;
         Ok(())
     }
@@ -250,6 +286,7 @@ impl SplitRing {
         if chain.len() > self.free_len {
             return Err(QueueError::Full);
         }
+        let next_tokens = self.tokens.checked_add(1).ok_or(QueueError::Refused)?;
         let mut taken = [0u16; MAX_CHAIN];
         for slot in taken.iter_mut().take(chain.len()) {
             *slot = self.take_free();
@@ -264,7 +301,7 @@ impl SplitRing {
         }
         let head = taken[0];
         let token = Token(self.tokens);
-        self.tokens += 1;
+        self.tokens = next_tokens;
         self.chains[usize::from(head)] = Some(Chain {
             len: chain.len() as u16,
             writable: writable as u32,
@@ -428,6 +465,60 @@ impl<D: Dma, F: Fn(Buffer) -> Option<u64>> Queue for RingQueue<'_, D, F> {
                 addr: addr.ok_or(QueueError::Refused)?,
                 len: seg.len,
                 writable: seg.direction == Direction::DeviceWrite,
+            };
+        }
+        self.ring.submit(self.dma, &descs[..chain.len()])
+    }
+}
+
+/// One admitted DMA buffer region in translated mode: base IOVA, byte length,
+/// and whether the device is allowed to write into it (`FOS-INV-24`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferRegion {
+    pub iova: u64,
+    pub len: u64,
+    pub writable: bool,
+}
+
+/// Translated-mode split-ring queue that checks every segment against its
+/// registered [`BufferRegion`] bounds and write permission before publishing.
+pub struct BoundedRingQueue<'a, D: Dma, F: Fn(Buffer) -> Option<BufferRegion>> {
+    pub ring: &'a mut SplitRing,
+    pub dma: &'a mut D,
+    pub region: F,
+}
+
+impl<D: Dma, F: Fn(Buffer) -> Option<BufferRegion>> Queue for BoundedRingQueue<'_, D, F> {
+    fn submit(&mut self, chain: &[Segment]) -> Result<Token, QueueError> {
+        if chain.len() > MAX_CHAIN {
+            return Err(QueueError::Refused);
+        }
+        let mut descs = [Desc {
+            addr: 0,
+            len: 0,
+            writable: false,
+        }; MAX_CHAIN];
+        for (desc, seg) in descs.iter_mut().zip(chain) {
+            let reg = (self.region)(seg.buffer).ok_or(QueueError::Refused)?;
+            let writable = seg.direction == Direction::DeviceWrite;
+            if writable && !reg.writable {
+                return Err(QueueError::Refused);
+            }
+            let seg_end = seg
+                .offset
+                .checked_add(u64::from(seg.len))
+                .ok_or(QueueError::Refused)?;
+            if seg_end > reg.len {
+                return Err(QueueError::Refused);
+            }
+            let addr = reg
+                .iova
+                .checked_add(seg.offset)
+                .ok_or(QueueError::Refused)?;
+            *desc = Desc {
+                addr,
+                len: seg.len,
+                writable,
             };
         }
         self.ring.submit(self.dma, &descs[..chain.len()])

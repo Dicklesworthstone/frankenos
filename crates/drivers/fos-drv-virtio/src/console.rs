@@ -99,6 +99,9 @@ impl Inbound {
             direction: Direction::DeviceWrite,
         }];
         let token = queue.submit(&chain).map_err(StreamError::Queue)?;
+        if self.rx.find(token).is_some() {
+            return Err(self.stop(StreamAnomaly::UnknownToken(token)));
+        }
         self.rx.fill(slot, token, buffer);
         Ok(())
     }
@@ -199,9 +202,13 @@ impl Console {
             len: bytes.len,
             direction: Direction::DeviceRead,
         }];
+        let next_write = self.next.checked_add(1).ok_or(StreamError::Busy)?;
         let token = queue.submit(&chain).map_err(StreamError::Queue)?;
+        if self.tx.find(token).is_some() {
+            return Err(self.inbound.stop(StreamAnomaly::UnknownToken(token)));
+        }
         let id = WriteId(self.next);
-        self.next += 1;
+        self.next = next_write;
         self.tx.fill(slot, token, id);
         Ok(id)
     }

@@ -363,6 +363,13 @@ pub struct Disk {
 impl Disk {
     /// `slots` request slots in `header`, which must hold `slots * SLOT_BYTES`.
     pub fn new(info: DiskInfo, header: Buffer, slots: usize) -> Result<Self, DiskError> {
+        if !info.block.is_power_of_two()
+            || !(512..=65_536).contains(&info.block)
+            || info.size_max == Some(0)
+            || info.seg_max == Some(0)
+        {
+            return Err(DiskError::Config);
+        }
         if slots == 0 || slots > MAX_SLOTS {
             return Err(DiskError::Range);
         }
@@ -531,15 +538,22 @@ impl Disk {
             len: 1,
             direction: Direction::DeviceWrite,
         };
+        let next_req = self.next.checked_add(1).ok_or(DiskError::Busy)?;
         let token = queue
             .submit(&chain[..data.len() + 2])
             .map_err(DiskError::Queue)?;
+        if self.slots[..self.count]
+            .iter()
+            .any(|s| matches!(s, Slot::Busy { token: live, .. } if *live == token))
+        {
+            return Err(self.stop(Anomaly::UnknownToken(token)));
+        }
         let device_data: u32 = match direction {
             Direction::DeviceWrite => data.iter().map(|d| d.len).sum(),
             Direction::DeviceRead => 0,
         };
         let req = ReqId(self.next);
-        self.next += 1;
+        self.next = next_req;
         self.slots[slot] = Slot::Busy {
             req,
             token,

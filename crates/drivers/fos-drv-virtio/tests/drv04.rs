@@ -764,6 +764,52 @@ fn drv04_refusals_change_nothing() {
         ctrl.set_pairs(&info, &mut q, &mut mem, 0x8000),
         Err(NetError::Unsupported)
     );
+    // Nic::new must also reject mutated public NicInfo fields outside valid MTU / pair bounds.
+    let mut bad_mtu = NicInfo::new(BASIC, &config(1, 1500)).unwrap();
+    bad_mtu.mtu = 67;
+    assert_eq!(
+        Nic::new(bad_mtu, HEADER, 2, 2).err(),
+        Some(NetError::Config)
+    );
+    let mut zero_pairs = NicInfo::new(BASIC, &config(1, 1500)).unwrap();
+    zero_pairs.max_pairs = 0;
+    assert_eq!(
+        Nic::new(zero_pairs, HEADER, 2, 2).err(),
+        Some(NetError::Config)
+    );
+    assert_eq!(Nic::new(info, HEADER, 2, 2).err(), Some(NetError::Config));
+    // A queue returning a duplicate live token must quarantine Nic while keeping census intact.
+    struct DupQueue;
+    impl Queue for DupQueue {
+        fn submit(&mut self, _chain: &[Segment]) -> Result<Token, QueueError> {
+            Ok(Token(88))
+        }
+    }
+    let mut dup_q = DupQueue;
+    let mut dup_rx = rig(BASIC, 1, 4, 4);
+    dup_rx
+        .nic
+        .post_rx(&mut dup_q, &mut dup_rx.mem, rx_buffer(0))
+        .unwrap();
+    assert_eq!(
+        dup_rx
+            .nic
+            .post_rx(&mut dup_q, &mut dup_rx.mem, rx_buffer(1)),
+        Err(NetError::Stopped(NetAnomaly::UnknownToken(Token(88))))
+    );
+    assert!(dup_rx.nic.census());
+    let mut dup_tx = rig(BASIC, 1, 4, 4);
+    dup_tx
+        .nic
+        .transmit(&mut dup_q, &mut dup_tx.mem, frame_at(60))
+        .unwrap();
+    assert_eq!(
+        dup_tx
+            .nic
+            .transmit(&mut dup_q, &mut dup_tx.mem, frame_at(60)),
+        Err(NetError::Stopped(NetAnomaly::UnknownToken(Token(88))))
+    );
+    assert!(dup_tx.nic.census());
 }
 
 #[test]

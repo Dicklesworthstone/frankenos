@@ -659,4 +659,49 @@ fn drv03_refusals_change_nothing() {
             .read(&mut stopped.model, &mut stopped.mem, SECTORS, &[data(0, 1)]),
         Err(expected)
     );
+    // Direct construction of invalid DiskInfo (bypassing DiskInfo::new) must fail closed in Disk::new.
+    let valid_info = DiskInfo::new(F_VERSION_1, &config(SECTORS, 512, 0)).unwrap();
+    for bad_info in [
+        DiskInfo {
+            block: 0,
+            ..valid_info
+        },
+        DiskInfo {
+            block: 3000,
+            ..valid_info
+        },
+        DiskInfo {
+            size_max: Some(0),
+            ..valid_info
+        },
+        DiskInfo {
+            seg_max: Some(0),
+            ..valid_info
+        },
+    ] {
+        assert_eq!(
+            Disk::new(bad_info, HEADER, 2).err(),
+            Some(DiskError::Config)
+        );
+    }
+    // A queue returning a duplicate live token must quarantine Disk while keeping census intact.
+    struct DupQueue;
+    impl Queue for DupQueue {
+        fn submit(&mut self, _chain: &[Segment]) -> Result<Token, QueueError> {
+            Ok(Token(77))
+        }
+    }
+    let mut dup_disk = Disk::new(valid_info, HEADER, 4).unwrap();
+    let mut dup_mem = Mem {
+        bufs: vec![vec![0; 4 * SLOT_BYTES as usize], vec![0; 4 * S]],
+    };
+    let mut dup_q = DupQueue;
+    dup_disk
+        .read(&mut dup_q, &mut dup_mem, 0, &[data(0, 1)])
+        .unwrap();
+    assert_eq!(
+        dup_disk.read(&mut dup_q, &mut dup_mem, 1, &[data(S, 1)]),
+        Err(DiskError::Stopped(Anomaly::UnknownToken(Token(77))))
+    );
+    assert!(dup_disk.census());
 }
