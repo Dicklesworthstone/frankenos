@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use fos_frame_sync::{AllocBudget, CountingYield, NoopYield};
+use fos_frame_sync::{AllocBudget, CountingYield, NoopYield, SyncError};
 use fos_nucleus_collections::slots::{
-    Chain, ChainRoom, MAX_CHUNKS, Room, Slots, chunk_len, chunk_of,
+    Chain, ChainRoom, MAX_CHUNKS, Own, Room, Slots, chunk_len, chunk_of,
 };
 use fos_nucleus_collections::{
     CollectionError, FallibleMap, FallibleVec, RadixDirectory, RadixWriter,
@@ -100,6 +100,16 @@ fn fos_twuo4_slots_hand_out_the_lowest_and_never_move() {
     }
     let beyond = Room::<u64>::try_new(MAX_CHUNKS, budget);
     assert_eq!(beyond.err(), Some(CollectionError::SlotsExhausted));
+
+    // Planted-negative: out-of-range chunk indices and `usize::MAX` slot queries must never
+    // panic with shift/multiply overflow or out-of-bounds indexing.
+    assert_eq!(chunk_len((usize::BITS / 2) as usize), 0);
+    assert_eq!(chunk_len(usize::MAX), 0);
+    assert!(!slots.is_taken(usize::MAX));
+    assert!(slots.get(usize::MAX).is_none());
+    assert!(slots.get_mut(usize::MAX).is_none());
+    slots.give(usize::MAX);
+    assert_eq!(slots.len(), model.len());
 }
 
 #[test]
@@ -528,6 +538,17 @@ fn fos_4sup2_radix_oom_rollback_and_key_bounds_refused() {
         fresh_writer.try_insert(&fresh_dir, 0, 777, &mut budget, &NoopYield),
         Ok(None)
     );
+
+    // Planted-negative: invalid `max_readers` (0 or > 256) must fail closed with InvalidCapacity
+    // BEFORE charging AllocBudget or allocating root/leaf arrays.
+    for bad_readers in [0usize, 257] {
+        let mut strict_budget = AllocBudget::fail_on(1);
+        assert_eq!(
+            RadixDirectory::try_new(128, bad_readers, 8, &mut strict_budget).err(),
+            Some(CollectionError::Sync(SyncError::InvalidCapacity))
+        );
+        assert_eq!(strict_budget.allocations, 0);
+    }
 }
 
 /// Counts its own drops, so a test can prove no value is lost or dropped twice.
@@ -709,4 +730,41 @@ fn fos_c6l_refused_values_return_to_the_caller_and_every_value_drops_once() {
     let stored = (fv.len() + map.len()) as u32;
     drop((fv, map));
     assert_eq!(drops.get(), 4 + stored);
+
+    // Drop conservation for `Own<Counted>` and `Chain<Counted>` (refused OOM, full chain,
+    // relinking moves, removal, and final drop).
+    let slot_drops = Rc::new(Cell::new(0));
+    let mk = |id| Counted {
+        id,
+        drops: Rc::clone(&slot_drops),
+    };
+    assert_eq!(
+        Own::try_new(mk(1), &mut AllocBudget::fail_on(1)).err(),
+        Some(CollectionError::AllocFailed)
+    );
+    assert_eq!(slot_drops.get(), 1);
+    let own = Own::try_new(mk(2), &mut AllocBudget::unlimited()).unwrap();
+    assert_eq!(own.id, 2);
+    assert_eq!(slot_drops.get(), 1);
+    drop(own);
+    assert_eq!(slot_drops.get(), 2);
+
+    let mut chain: Chain<Counted> = Chain::new();
+    let returned = chain.push_front(mk(3)).unwrap_err();
+    assert_eq!((returned.id, slot_drops.get()), (3, 2));
+    drop(returned);
+    assert_eq!(slot_drops.get(), 3);
+    let mut room = ChainRoom::try_new(0, &mut AllocBudget::unlimited()).unwrap();
+    chain.grow(&mut room);
+    let s0 = chain.push_front(mk(4)).unwrap();
+    let s1 = chain.push_front(mk(5)).unwrap();
+    chain.move_to_back(s1);
+    chain.move_to_front(s1);
+    assert_eq!(slot_drops.get(), 3);
+    let removed = chain.remove(s0).unwrap();
+    assert_eq!((removed.id, slot_drops.get()), (4, 3));
+    drop(removed);
+    assert_eq!(slot_drops.get(), 4);
+    drop(chain);
+    assert_eq!(slot_drops.get(), 5);
 }

@@ -51,9 +51,13 @@ pub const MAX_CHUNKS: usize = 15;
 /// Words of 64 bits over one another, enough for the largest chunk.
 const MAX_LEVELS: usize = 6;
 
-/// How many slots a chunk has.
+/// How many slots a chunk has, or `0` when the chunk does not fit in `usize`.
 pub const fn chunk_len(chunk: usize) -> usize {
-    FIRST << (2 * chunk)
+    if chunk >= (usize::BITS / 2) as usize {
+        0
+    } else {
+        FIRST << (2 * chunk)
+    }
 }
 
 /// The chunk of a slot, and the place in it.
@@ -197,8 +201,8 @@ impl<T> Slots<T> {
 
     /// `None` if so many are free. Otherwise the number of the chunk that is missing.
     pub fn wants(&self, free: usize) -> Option<usize> {
-        let all = (chunk_len(self.chunks.len()) - FIRST) / 3;
-        (all - self.taken < free).then_some(self.chunks.len())
+        let all = chunk_len(self.chunks.len()).wrapping_sub(FIRST) / 3;
+        (all.saturating_sub(self.taken) < free).then_some(self.chunks.len())
     }
 
     /// Put the chunk in, unless another CPU was faster. What is left in `room` must

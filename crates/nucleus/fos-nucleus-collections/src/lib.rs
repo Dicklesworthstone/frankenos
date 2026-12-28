@@ -451,6 +451,8 @@ impl RadixDirectory {
     ) -> Result<Self, CollectionError> {
         if key_limit == 0
             || key_limit > RADIX_FANOUT * RADIX_FANOUT
+            || max_readers == 0
+            || max_readers > 256
             || max_slots == 0
             || max_slots > MAX_EPOCH_SLOTS
         {
