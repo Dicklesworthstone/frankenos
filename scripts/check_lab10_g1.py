@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """LAB.10 G1 readiness verifier (`fos-98ty9` + all 9 due G1 models + receipt check).
 
-Implements bounded formal model checking, finite lattice verification, independent
-trace reconstruction, and stale proof-receipt rejection for the 9 G1 formal models
-(`plan §29.7`):
+Implements exhaustive bounded formal model checking matching the exact TLA+ state
+spaces in `models/M3..M22`, finite `(C, I, T)` lattice verification + real Lean 4
+kernel checking on `models/M7_labels.lean`, and stale proof-receipt rejection for
+the 9 G1 formal models (`plan §29.7`):
   - `M3`  (`fos-5j7e`): Completion rings and channel calls (`models/M3_rings.tla`)
   - `M4`  (`fos-09ht`): Pager epochs and write-back (`models/M4_pager.tla`)
   - `M5`  (`fos-p8wr`): Effect state machine, permits and receipts (`models/M5_effects.tla`)
@@ -37,7 +38,7 @@ from typing import Any, NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = ROOT / "models"
-ENGINE_ID = "fos-lab10-g1-bounded-v1"
+ENGINE_ID = "fos-lab10-g1-bounded-v2"
 
 G1_MODEL_META: dict[str, dict[str, Any]] = {
     "M3": {
@@ -149,6 +150,18 @@ _M7_REQUIRED_THEOREMS = (
     "FosLabelAlgebra.join_least_upper_bound",
     "FosLabelAlgebra.incomparable_lub_symmetric",
     "FosLabelAlgebra.downward_flow_requires_declassify",
+    "FosLabelAlgebra.full_flowsTo_refl",
+    "FosLabelAlgebra.full_flowsTo_antisymm",
+    "FosLabelAlgebra.full_flowsTo_trans",
+    "FosLabelAlgebra.full_join_comm",
+    "FosLabelAlgebra.full_join_idem",
+    "FosLabelAlgebra.full_join_assoc",
+    "FosLabelAlgebra.full_join_upper_left",
+    "FosLabelAlgebra.full_join_upper_right",
+    "FosLabelAlgebra.full_join_least_upper_bound",
+    "FosLabelAlgebra.full_conf_down_requires_declassify",
+    "FosLabelAlgebra.full_integrity_up_requires_endorse",
+    "FosLabelAlgebra.full_taint_clear_requires_sanitize",
 )
 _LEAN_ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
@@ -180,8 +193,27 @@ def _check_m7_axioms_output(text: str) -> bool:
     return seen == set(_M7_REQUIRED_THEOREMS)
 
 
+def _run_lean_negative_control(lean_bin: str, raw_src: str, snippet: str, expected_prop: str) -> tuple[bool, int]:
+    proc = subprocess.run(
+        [lean_bin, "--stdin"],
+        input=raw_src + "\n" + snippet + "\n",
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    out = proc.stdout + "\n" + proc.stderr
+    rejected = (
+        proc.returncode != 0
+        and "Tactic `decide` proved that the proposition" in out
+        and expected_prop in out
+        and "is false" in out
+    )
+    return rejected, proc.returncode
+
+
 def verify_m7_lean(model_path: Path = MODELS_DIR / "M7_labels.lean") -> dict[str, Any]:
-    """Run real Lean 4 type-checking on M7_labels.lean plus positive/axiom and downward-flow controls."""
+    """Run real Lean 4 type-checking on M7_labels.lean plus axiom audit & 3 negative controls."""
     display_path = _display_model_path(model_path)
     lean_bin = shutil.which("lean")
     if not lean_bin or not Path(lean_bin).exists():
@@ -204,13 +236,16 @@ def verify_m7_lean(model_path: Path = MODELS_DIR / "M7_labels.lean") -> dict[str
     pos_text = pos.stdout + "\n" + pos.stderr
     sorry_free = "sorry" not in pos_text.lower()
 
-    # Positive witness & axiom audit: verify allowed upward `.direct` flow type-checks and all
-    # required theorems exist without `sorryAx` or custom axioms (defeats empty/stub files).
+    # Positive witness & axiom audit across all 23 theorems (11 Label + 12 FullLabel).
     witness_lines = [
         raw_src,
         "",
         "example : FosLabelAlgebra.FlowStep FosLabelAlgebra.Public FosLabelAlgebra.Alpha :=",
         "  .direct FosLabelAlgebra.Public FosLabelAlgebra.Alpha (by decide)",
+        "example : FosLabelAlgebra.FullFlowStep FosLabelAlgebra.FullPublicSystem FosLabelAlgebra.FullAlphaAgent :=",
+        "  .direct FosLabelAlgebra.FullPublicSystem FosLabelAlgebra.FullAlphaAgent (by decide)",
+        "example : FosLabelAlgebra.FullFlowStep FosLabelAlgebra.FullAlphaAgent FosLabelAlgebra.FullPublicAgentClean :=",
+        "  .declassify FosLabelAlgebra.FullAlphaAgent FosLabelAlgebra.FullPublicAgentClean 7 (by decide) (by decide)",
         *(f"#print axioms {thm}" for thm in _M7_REQUIRED_THEOREMS),
         "",
     ]
@@ -230,41 +265,47 @@ def verify_m7_lean(model_path: Path = MODELS_DIR / "M7_labels.lean") -> dict[str
     )
     pos_ok = pos.returncode == 0 and sorry_free and axioms_clean
 
-    # Seeded negative control: attempting an unauthorized downward `.direct` flow from Alpha -> Public
-    # with the exact 3-argument constructor signature MUST be refuted by `decide` on
-    # `flowsTo Alpha Public = true` (not rejected due to arity/syntax/unknown-identifier errors!).
-    neg_src = (
-        raw_src
-        + "\nexample : FosLabelAlgebra.FlowStep FosLabelAlgebra.Alpha FosLabelAlgebra.Public :=\n"
-        + "  .direct FosLabelAlgebra.Alpha FosLabelAlgebra.Public (by decide)\n"
+    # 1. Seeded negative control: unauthorized downward confidentiality flow Alpha -> Public
+    neg_conf_ok, neg_conf_rc = _run_lean_negative_control(
+        lean_bin,
+        raw_src,
+        "example : FosLabelAlgebra.FlowStep FosLabelAlgebra.Alpha FosLabelAlgebra.Public :=\n"
+        "  .direct FosLabelAlgebra.Alpha FosLabelAlgebra.Public (by decide)",
+        "FosLabelAlgebra.flowsTo FosLabelAlgebra.Alpha FosLabelAlgebra.Public = true",
     )
-    neg = subprocess.run(
-        [lean_bin, "--stdin"],
-        input=neg_src,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
+    # 2. Seeded negative control: unauthorized integrity elevation untrusted -> agent via .direct
+    neg_int_ok, neg_int_rc = _run_lean_negative_control(
+        lean_bin,
+        raw_src,
+        "example : FosLabelAlgebra.FullFlowStep ⟨0#2, .untrusted, 0#2⟩ ⟨0#2, .agent, 0#2⟩ :=\n"
+        "  .direct ⟨0#2, .untrusted, 0#2⟩ ⟨0#2, .agent, 0#2⟩ (by decide)",
+        "FosLabelAlgebra.fullFlowsTo",
     )
-    neg_text = neg.stdout + "\n" + neg.stderr
-    neg_rejected = (
-        neg.returncode != 0
-        and "Tactic `decide` proved that the proposition" in neg_text
-        and "FosLabelAlgebra.flowsTo FosLabelAlgebra.Alpha FosLabelAlgebra.Public = true" in neg_text
-        and "is false" in neg_text
+    # 3. Seeded negative control: unauthorized taint stripping via .declassify (wrong exception axis!)
+    neg_taint_ok, neg_taint_rc = _run_lean_negative_control(
+        lean_bin,
+        raw_src,
+        "example : FosLabelAlgebra.FullFlowStep ⟨1#2, .agent, 1#2⟩ ⟨0#2, .agent, 0#2⟩ :=\n"
+        "  .declassify ⟨1#2, .agent, 1#2⟩ ⟨0#2, .agent, 0#2⟩ 9 (by decide) (by decide)",
+        "FosLabelAlgebra.bitSubset",
     )
 
-    ok = pos_ok and neg_rejected
+    ok = pos_ok and neg_conf_ok and neg_int_ok and neg_taint_ok
     return {
         "status": "passed" if ok else "failed",
         "lean_version": version_line,
         "model_path": display_path,
         "model_sha256": sha256_file(model_path),
+        "theorems_verified": len(_M7_REQUIRED_THEOREMS),
         "positive_exit": pos.returncode,
         "positive_sorry_free": sorry_free,
         "positive_axioms_clean": axioms_clean,
-        "negative_downward_flow_rejected": neg_rejected,
-        "negative_exit": neg.returncode,
+        "negative_downward_flow_rejected": neg_conf_ok,
+        "negative_integrity_rise_rejected": neg_int_ok,
+        "negative_taint_strip_via_declassify_rejected": neg_taint_ok,
+        "negative_exit": neg_conf_rc,
+        "negative_integrity_exit": neg_int_rc,
+        "negative_taint_exit": neg_taint_rc,
     }
 
 
@@ -328,101 +369,192 @@ def _model_envelope(
 
 
 # ---------------------------------------------------------------------------
-# M3 (`fos-5j7e`): Completion rings and channel calls
+# M3 (`fos-5j7e`): Completion rings and channel calls (exact twin of M3_rings.tla)
 # ---------------------------------------------------------------------------
 
 
 class M3State(NamedTuple):
     closed: bool
+    published_at_close: int
     parked: bool
     armed_fence: bool
     wake_pending: bool
-    published: int
-    consumed: int
-    reply_consumed: int
-    lost_wake: bool
-    post_close_publish: bool
+    cq_published: int
+    cq_consumed: int
+    op_state: tuple[str, str]
+    term_count: tuple[int, int]
+    late_cancel_done: tuple[bool, bool]
+    buf_state: str  # KernelFree, DeliveredToUser, Returned
+    buf_gen: int
+    buf_reused: bool
 
 
-def check_m3(mutant: str = "none", max_depth: int = 10) -> dict[str, Any]:
-    allowed = ("none", "sleep-past-wake", "double-consume-reply", "complete-after-close")
+def check_m3(mutant: str = "none") -> dict[str, Any]:
+    allowed = (
+        "none",
+        "sleep-past-wake",
+        "double-consume-reply",
+        "complete-after-close",
+        "reuse-buffer-before-return",
+    )
     if mutant not in allowed:
         raise ValueError(f"unsupported M3 mutant: {mutant}")
     max_credit = 2
-    bounds = {"slots": [0, 1], "max_credit": max_credit, "max_depth": max_depth}
-    init = M3State(False, False, False, False, 0, 0, 0, False, False)
+    bounds = {"ops": [0, 1], "max_credit": max_credit, "buf_gens": [1, 2]}
+    init = M3State(
+        False, 0, False, False, False, 0, 0,
+        ("Free", "Free"), (0, 0), (False, False),
+        "KernelFree", 1, False,
+    )
     visited: set[M3State] = {init}
     queue: deque[tuple[M3State, list[str]]] = deque([(init, [])])
     transitions = 0
     park_races = 0
     closed_reached = 0
+    buf_reuses = 0
 
     def check_inv(st: M3State) -> tuple[str, str] | None:
-        if st.lost_wake or (st.parked and st.published > st.consumed and not st.wake_pending):
+        if st.parked and st.cq_published > st.cq_consumed and not st.wake_pending:
             return ("M3:InvNoLostWake", "consumer parked with unread published completion and no wake")
-        if st.reply_consumed > st.published or st.reply_consumed != st.consumed or st.consumed > st.published:
+        if (
+            any(tc > 1 for tc in st.term_count)
+            or any(st.op_state[i] in ("Completed", "Cancelled") and st.term_count[i] != 1 for i in (0, 1))
+            or st.cq_published != st.term_count[0] + st.term_count[1]
+            or st.cq_consumed > st.cq_published
+        ):
             return (
                 "M3:InvSingleTerminalReply",
-                f"reply_consumed={st.reply_consumed} consumed={st.consumed} published={st.published}",
+                f"term_count={st.term_count} cq_published={st.cq_published} cq_consumed={st.cq_consumed}",
             )
-        if st.post_close_publish or (st.closed and st.published != st.consumed):
-            return ("M3:InvNoCompletionAfterClose", "completion published after ring close")
+        if st.closed and (
+            st.cq_published != st.published_at_close
+            or st.cq_published != st.cq_consumed
+            or any(s == "Submitted" for s in st.op_state)
+        ):
+            return ("M3:InvNoCompletionAfterClose", "completion published or submitted op active after ring close")
+        if (st.buf_reused and (st.buf_state != "Returned" or st.buf_gen != 2)) or (
+            st.closed and st.buf_state == "DeliveredToUser"
+        ):
+            return (
+                "M3:InvBufferReturnBeforeReuse",
+                f"buf_reused={st.buf_reused} buf_state={st.buf_state} buf_gen={st.buf_gen}",
+            )
         return None
 
     while queue:
         cur, trace = queue.popleft()
         if cur.closed:
             closed_reached += 1
-        if len(trace) >= max_depth:
-            continue
+        if cur.buf_reused:
+            buf_reuses += 1
         nxt_list: list[tuple[str, M3State]] = []
+
+        for op in (0, 1):
+            if not cur.closed and cur.op_state[op] == "Free":
+                ops = list(cur.op_state)
+                ops[op] = "Submitted"
+                nxt_list.append((f"SubmitOp({op})", cur._replace(op_state=(ops[0], ops[1]))))
+
         if not cur.closed and not cur.parked and not cur.armed_fence:
             nxt_list.append(("ArmFence", cur._replace(armed_fence=True)))
-        if not cur.closed and cur.published < max_credit:
-            wake = cur.wake_pending
-            if cur.armed_fence or cur.parked:
-                if mutant != "sleep-past-wake":
+
+        for op in (0, 1):
+            if (
+                not cur.closed
+                and cur.op_state[op] == "Submitted"
+                and cur.cq_published < max_credit
+                and (op != 0 or cur.buf_state == "KernelFree")
+            ):
+                ops = list(cur.op_state)
+                ops[op] = "Completed"
+                tcs = list(cur.term_count)
+                tcs[op] += 1
+                wake = cur.wake_pending
+                if (cur.armed_fence or cur.parked) and mutant != "sleep-past-wake":
                     wake = True
-            nxt_list.append((
-                "PublishCompletion",
-                cur._replace(published=cur.published + 1, wake_pending=wake),
-            ))
-        if not cur.closed and cur.armed_fence and not cur.parked:
-            if cur.published > cur.consumed or cur.wake_pending:
-                park_races += 1
-                if mutant == "sleep-past-wake" and not cur.wake_pending:
+                nxt_list.append((
+                    f"PublishCompletion({op})",
+                    cur._replace(
+                        op_state=(ops[0], ops[1]),
+                        term_count=(tcs[0], tcs[1]),
+                        cq_published=cur.cq_published + 1,
+                        wake_pending=wake,
+                        buf_state="DeliveredToUser" if op == 0 else cur.buf_state,
+                    ),
+                ))
+
+        for op in (0, 1):
+            if not cur.closed and cur.op_state[op] == "Submitted" and cur.cq_published < max_credit:
+                ops = list(cur.op_state)
+                ops[op] = "Cancelled"
+                tcs = list(cur.term_count)
+                tcs[op] += 1
+                lcs = list(cur.late_cancel_done)
+                lcs[op] = True
+                wake = cur.wake_pending
+                if (cur.armed_fence or cur.parked) and mutant != "sleep-past-wake":
+                    wake = True
+                nxt_list.append((
+                    f"ControlCancelOp({op})",
+                    cur._replace(
+                        op_state=(ops[0], ops[1]),
+                        term_count=(tcs[0], tcs[1]),
+                        cq_published=cur.cq_published + 1,
+                        wake_pending=wake,
+                        late_cancel_done=(lcs[0], lcs[1]),
+                    ),
+                ))
+
+        for op in (0, 1):
+            if not cur.closed and cur.op_state[op] in ("Completed", "Cancelled") and not cur.late_cancel_done[op]:
+                lcs = list(cur.late_cancel_done)
+                lcs[op] = True
+                if mutant == "double-consume-reply":
+                    tcs = list(cur.term_count)
+                    tcs[op] += 1
                     nxt_list.append((
-                        "ParkAfterFence_MUTANT_LOST_WAKE",
-                        cur._replace(parked=True, armed_fence=False, lost_wake=True),
+                        f"RefuseLateCancel_MUTANT_DOUBLE_TERMINAL({op})",
+                        cur._replace(term_count=(tcs[0], tcs[1]), late_cancel_done=(lcs[0], lcs[1])),
                     ))
                 else:
-                    nxt_list.append((
-                        "AbortParkOnPendingCompletion",
-                        cur._replace(armed_fence=False, wake_pending=False),
-                    ))
+                    nxt_list.append((f"RefuseLateCancel({op})", cur._replace(late_cancel_done=(lcs[0], lcs[1]))))
+
+        if not cur.closed and cur.armed_fence and not cur.parked:
+            if cur.cq_published > cur.cq_consumed or cur.wake_pending:
+                park_races += 1
+                if mutant == "sleep-past-wake" and not cur.wake_pending:
+                    nxt_list.append(("ParkAfterFence_MUTANT_LOST_WAKE", cur._replace(parked=True, armed_fence=False)))
+                else:
+                    nxt_list.append(("ParkAfterFence", cur._replace(armed_fence=False, wake_pending=False)))
             else:
                 nxt_list.append(("ParkAfterFence", cur._replace(parked=True, armed_fence=False)))
-        if cur.consumed < cur.published:
+
+        if cur.cq_consumed < cur.cq_published:
             nxt_list.append((
                 "WakeAndConsume",
-                cur._replace(
-                    consumed=cur.consumed + 1,
-                    reply_consumed=cur.reply_consumed + 1,
-                    parked=False,
-                    wake_pending=False,
-                ),
+                cur._replace(cq_consumed=cur.cq_consumed + 1, parked=False, wake_pending=False),
             ))
-        if mutant == "double-consume-reply" and cur.reply_consumed >= 1:
+
+        if cur.buf_state == "DeliveredToUser" and cur.cq_consumed > 0:
+            nxt_list.append(("ReturnBuffer", cur._replace(buf_state="Returned", buf_gen=2)))
+
+        if not cur.closed and cur.buf_state == "Returned" and cur.buf_gen == 2 and not cur.buf_reused:
+            nxt_list.append(("ReuseReturnedBuffer", cur._replace(buf_reused=True)))
+        elif mutant == "reuse-buffer-before-return" and not cur.closed and cur.buf_state == "DeliveredToUser" and cur.cq_consumed > 0 and not cur.buf_reused:
+            nxt_list.append(("ReuseReturnedBuffer_MUTANT_UNRETURNED", cur._replace(buf_reused=True)))
+
+        ops_done = all(s in ("Completed", "Cancelled") for s in cur.op_state) or (
+            mutant == "complete-after-close" and any(s == "Submitted" for s in cur.op_state)
+        )
+        if (
+            not cur.closed
+            and ops_done
+            and cur.cq_published == cur.cq_consumed
+            and cur.buf_state != "DeliveredToUser"
+        ):
             nxt_list.append((
-                "ConsumeReply_MUTANT_DOUBLE",
-                cur._replace(reply_consumed=cur.reply_consumed + 1),
-            ))
-        if not cur.closed and cur.published == cur.consumed and cur.published > 0:
-            nxt_list.append(("CloseRing", cur._replace(closed=True, parked=False, armed_fence=False)))
-        if mutant == "complete-after-close" and cur.closed:
-            nxt_list.append((
-                "PublishCompletion_MUTANT_AFTER_CLOSE",
-                cur._replace(published=cur.published + 1, post_close_publish=True),
+                "CloseRing",
+                cur._replace(closed=True, published_at_close=cur.cq_published, parked=False, armed_fence=False),
             ))
 
         for act, nxt in nxt_list:
@@ -432,96 +564,184 @@ def check_m3(mutant: str = "none", max_depth: int = 10) -> dict[str, Any]:
                 return _model_envelope(
                     "M3", mutant, "failed", bounds, len(visited), transitions,
                     viol[0], act, viol[1], [*trace, act],
-                    {"park_races_checked": park_races, "closed_states_reached": closed_reached},
+                    {"park_races_checked": park_races, "closed_states_reached": closed_reached, "buf_reuses_checked": buf_reuses},
                 )
             if nxt not in visited:
                 visited.add(nxt)
                 queue.append((nxt, [*trace, act]))
 
-    ok = len(visited) >= 12 and park_races > 0 and closed_reached > 0
+    ok = len(visited) >= 100 and park_races > 0 and closed_reached > 0 and buf_reuses > 0
     return _model_envelope(
         "M3", mutant, "passed" if ok else "failed", bounds, len(visited), transitions,
         None if ok else "VacuousExploration", None,
-        "all bounded M3 completion-ring invariants held" if ok else "vacuous exploration",
+        "all bounded M3 completion-ring, cancel-control, and buffer-return invariants held" if ok else "vacuous exploration",
         None,
-        {"park_races_checked": park_races, "closed_states_reached": closed_reached},
+        {"park_races_checked": park_races, "closed_states_reached": closed_reached, "buf_reuses_checked": buf_reuses},
     )
 
 
 # ---------------------------------------------------------------------------
-# M4 (`fos-09ht`): Pager epochs and write-back
+# M4 (`fos-09ht`): Pager epochs and write-back (exact twin of M4_pager.tla)
 # ---------------------------------------------------------------------------
 
 
 class M4State(NamedTuple):
     epoch: int
-    w1_epoch: int
-    w2_epoch: int
-    w1_done: bool
-    w2_done: bool
+    staged_gen: tuple[int, int]
+    ticket_epoch: tuple[int, int]
+    ticket_gen: tuple[int, int]
+    visible_gen: tuple[int, int]
+    durable_gen: tuple[int, int]
+    write_epoch: tuple[int, int]
     synced_prefix: int
+    truncated: bool
     sticky_error: bool
     dirty: bool
-    false_clean: bool
+    stale_rejected: bool
 
 
-def check_m4(mutant: str = "none", max_depth: int = 8) -> dict[str, Any]:
-    allowed = ("none", "sync-across-hole", "false-clean-on-error")
+def check_m4(mutant: str = "none") -> dict[str, Any]:
+    allowed = (
+        "none",
+        "sync-across-hole",
+        "false-clean-on-error",
+        "durable-exceeds-visible",
+        "overwrite-cleaned-by-old-ticket",
+    )
     if mutant not in allowed:
         raise ValueError(f"unsupported M4 mutant: {mutant}")
-    bounds = {"max_epoch": 2, "writes": [1, 2], "max_depth": max_depth}
-    init = M4State(1, 0, 0, False, False, 0, False, True, False)
+    bounds = {"max_epoch": 2, "ranges": [1, 2], "overwrite_gens": [1, 2]}
+    init = M4State(1, (1, 1), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), 0, False, False, True, False)
     visited: set[M4State] = {init}
     queue: deque[tuple[M4State, list[str]]] = deque([(init, [])])
     transitions = 0
     out_of_order_seen = 0
     full_sync_seen = 0
+    stale_rejected_seen = 0
 
     def check_inv(st: M4State) -> tuple[str, str] | None:
-        if st.synced_prefix >= 1 and not st.w1_done:
-            return ("M4:InvCompletePrefix", f"synced_prefix={st.synced_prefix} across unresolved hole at write 1")
-        if st.synced_prefix >= 2 and not st.w2_done:
-            return ("M4:InvCompletePrefix", "synced_prefix=2 while write 2 incomplete")
-        if (st.w1_done and not (1 <= st.w1_epoch <= st.epoch)) or (
-            st.w2_done and not (1 <= st.w2_epoch <= st.epoch)
-        ):
-            return (
-                "M4:InvWriteEpochBound",
-                f"write epochs ({st.w1_epoch},{st.w2_epoch}) out of 1..{st.epoch}",
-            )
-        if st.false_clean or (not st.dirty and (st.synced_prefix < 2 or st.sticky_error)):
-            return (
-                "M4:InvNoFalseClean",
-                f"page marked clean with synced_prefix={st.synced_prefix}, sticky_error={st.sticky_error}",
-            )
+        for k in range(st.synced_prefix):
+            if (st.truncated and k == 1) or st.durable_gen[k] != st.staged_gen[k]:
+                return (
+                    "M4:InvCompletePrefix",
+                    f"synced_prefix={st.synced_prefix} uncovered at range {k + 1} (durable={st.durable_gen}, staged={st.staged_gen}, trunc={st.truncated})",
+                )
+        for r in (0, 1):
+            if not (st.durable_gen[r] <= st.visible_gen[r] <= st.staged_gen[r]):
+                return (
+                    "M4:InvEpochOrder",
+                    f"range {r + 1} broke durable<=visible<=staged ({st.durable_gen[r]}, {st.visible_gen[r]}, {st.staged_gen[r]})",
+                )
+            if st.durable_gen[r] > 0 and not (1 <= st.write_epoch[r] <= st.epoch):
+                return (
+                    "M4:InvWriteEpochBound",
+                    f"range {r + 1} write_epoch={st.write_epoch[r]} out of 1..{st.epoch}",
+                )
+        if not st.dirty:
+            if st.sticky_error or any(
+                (not st.truncated or r == 0) and st.durable_gen[r] != st.staged_gen[r] for r in (0, 1)
+            ):
+                return (
+                    "M4:InvNoFalseClean",
+                    f"page clean with sticky_error={st.sticky_error}, durable={st.durable_gen}, staged={st.staged_gen}",
+                )
         return None
 
     while queue:
         cur, trace = queue.popleft()
-        if cur.w2_done and not cur.w1_done:
+        if cur.durable_gen[1] > 0 and cur.durable_gen[0] == 0:
             out_of_order_seen += 1
-        if cur.synced_prefix == 2 and not cur.dirty:
+        if not cur.dirty and ((cur.truncated and cur.synced_prefix == 1) or (not cur.truncated and cur.synced_prefix == 2)):
             full_sync_seen += 1
-        if len(trace) >= max_depth:
-            continue
+        if cur.stale_rejected:
+            stale_rejected_seen += 1
+
         nxt_list: list[tuple[str, M4State]] = []
-        if not cur.w1_done and not cur.sticky_error:
-            nxt_list.append(("CompleteWrite(1)", cur._replace(w1_done=True, w1_epoch=cur.epoch)))
-        if not cur.w2_done and not cur.sticky_error:
-            nxt_list.append(("CompleteWrite(2)", cur._replace(w2_done=True, w2_epoch=cur.epoch)))
-        if not cur.sticky_error and cur.w1_done and cur.synced_prefix < 1:
-            nxt_list.append(("SyncPrefix(1)", cur._replace(synced_prefix=1)))
-        if not cur.sticky_error and cur.w1_done and cur.w2_done and cur.synced_prefix < 2:
-            nxt_list.append(("SyncPrefix(2)", cur._replace(synced_prefix=2, dirty=False)))
-        if mutant == "sync-across-hole" and cur.w2_done and not cur.w1_done and not cur.sticky_error:
+        for idx in (0, 1):
+            r = idx + 1
+            if not cur.sticky_error and cur.dirty and not (cur.truncated and r == 2) and cur.ticket_epoch[idx] == 0 and cur.durable_gen[idx] < cur.staged_gen[idx]:
+                te = list(cur.ticket_epoch); te[idx] = cur.epoch
+                tg = list(cur.ticket_gen); tg[idx] = cur.staged_gen[idx]
+                nxt_list.append((f"SubmitWriteTicket({r})", cur._replace(ticket_epoch=(te[0], te[1]), ticket_gen=(tg[0], tg[1]))))
+            if not cur.sticky_error and cur.ticket_epoch[idx] == cur.epoch and not (cur.truncated and r == 2):
+                vg = list(cur.visible_gen)
+                dg = list(cur.durable_gen)
+                we = list(cur.write_epoch)
+                te = list(cur.ticket_epoch); te[idx] = 0
+                tg = list(cur.ticket_gen); tg[idx] = 0
+                if mutant != "durable-exceeds-visible":
+                    vg[idx] = max(vg[idx], cur.ticket_gen[idx])
+                dg[idx] = max(dg[idx], cur.ticket_gen[idx])
+                we[idx] = cur.ticket_epoch[idx]
+                nxt_list.append((
+                    f"CompleteWrite({r})",
+                    cur._replace(
+                        visible_gen=(vg[0], vg[1]),
+                        durable_gen=(dg[0], dg[1]),
+                        write_epoch=(we[0], we[1]),
+                        ticket_epoch=(te[0], te[1]),
+                        ticket_gen=(tg[0], tg[1]),
+                    ),
+                ))
+            if cur.ticket_epoch[idx] > 0 and (cur.ticket_epoch[idx] < cur.epoch or (cur.truncated and r == 2)):
+                te = list(cur.ticket_epoch); te[idx] = 0
+                tg = list(cur.ticket_gen); tg[idx] = 0
+                nxt_list.append((
+                    f"RejectStaleReply({r})",
+                    cur._replace(ticket_epoch=(te[0], te[1]), ticket_gen=(tg[0], tg[1]), stale_rejected=True),
+                ))
+            if not cur.sticky_error and cur.dirty and not (cur.truncated and r == 2) and cur.staged_gen[idx] == 1:
+                sg = list(cur.staged_gen); sg[idx] = 2
+                sp = idx if cur.synced_prefix >= r else cur.synced_prefix
+                nxt_list.append((f"OverwriteRange({r})", cur._replace(staged_gen=(sg[0], sg[1]), synced_prefix=sp)))
+
+        if not cur.truncated and not cur.sticky_error and cur.dirty:
+            nxt_list.append(("TruncateRange2", cur._replace(truncated=True, synced_prefix=1 if cur.synced_prefix == 2 else cur.synced_prefix)))
+
+        for cutoff in (1, 2):
+            if not cur.sticky_error and (not cur.truncated or cutoff == 1):
+                if mutant == "sync-across-hole" and cutoff == 2 and cur.durable_gen[1] == cur.staged_gen[1] and cur.durable_gen[0] < cur.staged_gen[0]:
+                    nxt_list.append(("SyncPrefix_MUTANT_HOLE(2)", cur._replace(synced_prefix=2, dirty=False)))
+                elif mutant == "overwrite-cleaned-by-old-ticket":
+                    covered = all(cur.durable_gen[k] > 0 and 1 <= cur.write_epoch[k] <= cur.epoch for k in range(cutoff))
+                else:
+                    covered = all(cur.durable_gen[k] == cur.staged_gen[k] and 1 <= cur.write_epoch[k] <= cur.epoch for k in range(cutoff))
+                if mutant != "sync-across-hole" and covered:
+                    full_clean = (cur.truncated and cutoff == 1) or (not cur.truncated and cutoff == 2)
+                    if cutoff > cur.synced_prefix or (cur.dirty and full_clean):
+                        nxt_list.append((
+                            f"SyncPrefix({cutoff})",
+                            cur._replace(
+                                synced_prefix=max(cutoff, cur.synced_prefix),
+                                dirty=False if full_clean else cur.dirty,
+                            ),
+                        ))
+                elif mutant == "sync-across-hole" and all(cur.durable_gen[k] == cur.staged_gen[k] and 1 <= cur.write_epoch[k] <= cur.epoch for k in range(cutoff)):
+                    full_clean = (cur.truncated and cutoff == 1) or (not cur.truncated and cutoff == 2)
+                    if cutoff > cur.synced_prefix or (cur.dirty and full_clean):
+                        nxt_list.append((
+                            f"SyncPrefix({cutoff})",
+                            cur._replace(
+                                synced_prefix=max(cutoff, cur.synced_prefix),
+                                dirty=False if full_clean else cur.dirty,
+                            ),
+                        ))
+
+        if not cur.sticky_error and cur.dirty:
+            te = (0 if cur.ticket_epoch[0] == cur.epoch else cur.ticket_epoch[0],
+                  0 if cur.ticket_epoch[1] == cur.epoch else cur.ticket_epoch[1])
+            tg = (0 if cur.ticket_epoch[0] == cur.epoch else cur.ticket_gen[0],
+                  0 if cur.ticket_epoch[1] == cur.epoch else cur.ticket_gen[1])
             nxt_list.append((
-                "SyncPrefix_MUTANT_HOLE(2)",
-                cur._replace(synced_prefix=2, dirty=False),
+                "InjectStickyError",
+                cur._replace(
+                    sticky_error=True,
+                    dirty=False if mutant == "false-clean-on-error" else True,
+                    ticket_epoch=te,
+                    ticket_gen=tg,
+                ),
             ))
-        if not cur.sticky_error:
-            nxt_list.append(("InjectStickyError", cur._replace(sticky_error=True, dirty=True)))
-        if mutant == "false-clean-on-error" and cur.sticky_error:
-            nxt_list.append(("MarkClean_MUTANT_STICKY", cur._replace(dirty=False, false_clean=True)))
+
         if cur.epoch < 2:
             nxt_list.append(("RestartNewEpoch", cur._replace(epoch=cur.epoch + 1)))
 
@@ -532,102 +752,147 @@ def check_m4(mutant: str = "none", max_depth: int = 8) -> dict[str, Any]:
                 return _model_envelope(
                     "M4", mutant, "failed", bounds, len(visited), transitions,
                     viol[0], act, viol[1], [*trace, act],
-                    {"out_of_order_states": out_of_order_seen, "full_sync_states": full_sync_seen},
+                    {"out_of_order_states": out_of_order_seen, "full_sync_states": full_sync_seen, "stale_rejected_states": stale_rejected_seen},
                 )
             if nxt not in visited:
                 visited.add(nxt)
                 queue.append((nxt, [*trace, act]))
 
-    ok = len(visited) >= 12 and out_of_order_seen > 0 and full_sync_seen > 0
+    ok = len(visited) >= 500 and out_of_order_seen > 0 and full_sync_seen > 0 and stale_rejected_seen > 0
     return _model_envelope(
         "M4", mutant, "passed" if ok else "failed", bounds, len(visited), transitions,
         None if ok else "VacuousExploration", None,
-        "all bounded M4 pager prefix invariants held" if ok else "vacuous exploration",
+        "all bounded M4 split-range, overwrite, truncation, and stale-reply pager invariants held" if ok else "vacuous exploration",
         None,
-        {"out_of_order_states": out_of_order_seen, "full_sync_states": full_sync_seen},
+        {"out_of_order_states": out_of_order_seen, "full_sync_states": full_sync_seen, "stale_rejected_states": stale_rejected_seen},
     )
 
 
 # ---------------------------------------------------------------------------
-# M5 (`fos-p8wr`): Effect state machine, permits and receipts
+# M5 (`fos-p8wr`): Effect state machine, permits and receipts (exact twin of M5_effects.tla)
 # ---------------------------------------------------------------------------
 
 
 class M5State(NamedTuple):
-    intent_durable: bool
+    intent_durable: tuple[bool, bool]
     exec_gen: int
     permit_gen: int
-    permit_spent: bool
-    dispatch_count: int
-    outcome: str  # None, Dispatched, Unknown, Confirmed
-    caller_closed: bool
-    stale_gen_spent: bool
+    spent_gen: tuple[int, int]
+    permit_spent: tuple[bool, bool]
+    dispatch_count: tuple[int, int]
+    active_unit: int
+    confirmed_prefix: int
+    uncertain_unit: int
+    stream_closed: bool
+    outcome: str
+    caller_phase: str
+    stale_gen_refused: bool
 
 
-def check_m5(mutant: str = "none", max_depth: int = 8) -> dict[str, Any]:
-    allowed = ("none", "redispatch-on-unknown", "spend-stale-gen", "dispatch-without-intent")
+def check_m5(mutant: str = "none") -> dict[str, Any]:
+    allowed = (
+        "none",
+        "redispatch-on-unknown",
+        "spend-stale-gen",
+        "dispatch-without-intent",
+        "confirm-prefix-without-dispatch",
+    )
     if mutant not in allowed:
         raise ValueError(f"unsupported M5 mutant: {mutant}")
-    bounds = {"exec_gens": [1, 2], "permits": 1, "max_depth": max_depth}
-    init = M5State(False, 1, 1, False, 0, "None", False, False)
+    bounds = {"units": [1, 2], "exec_gens": [1, 2], "caller_phases": ["Open", "Draining", "Closed"]}
+    init = M5State((False, False), 1, 1, (0, 0), (False, False), (0, 0), 0, 0, 0, False, "None", "Open", False)
     visited: set[M5State] = {init}
     queue: deque[tuple[M5State, list[str]]] = deque([(init, [])])
     transitions = 0
     unknown_closed_reconciled = 0
+    stale_refused_seen = 0
 
     def check_inv(st: M5State) -> tuple[str, str] | None:
-        if st.dispatch_count > 0 and not st.intent_durable:
-            return ("M5:InvIntentBeforeDispatch", "external dispatch executed without durable intent")
-        if st.dispatch_count > 1:
-            return ("M5:InvOneUsePerPermit", f"permit authorized dispatch_count={st.dispatch_count} > 1")
-        if st.stale_gen_spent:
-            return ("M5:InvCurrentGenSpend", f"stale permit_gen={st.permit_gen} spent in exec_gen={st.exec_gen}")
-        if st.outcome == "Unknown" and (not st.permit_spent or st.dispatch_count != 1):
-            return ("M5:InvUnknownBlocksSecondDispatch", "Unknown state inconsistent with single spend")
+        for i in (0, 1):
+            if st.dispatch_count[i] > 0 and not st.intent_durable[i]:
+                return ("M5:InvIntentBeforeDispatch", f"unit {i + 1} dispatched without durable intent")
+            if st.dispatch_count[i] > 1:
+                return ("M5:InvOneUsePerPermit", f"unit {i + 1} dispatched {st.dispatch_count[i]} times")
+            if st.permit_spent[i] and st.spent_gen[i] != st.permit_gen:
+                return ("M5:InvCurrentGenSpend", f"unit {i + 1} spent_gen={st.spent_gen[i]} != permit_gen={st.permit_gen}")
+        if st.outcome == "Unknown":
+            if (
+                not st.stream_closed
+                or st.uncertain_unit not in (1, 2)
+                or not st.permit_spent[st.uncertain_unit - 1]
+                or st.dispatch_count[st.uncertain_unit - 1] != 1
+                or (st.uncertain_unit == 1 and st.dispatch_count[1] != 0)
+            ):
+                return ("M5:InvUnknownBlocksSecondDispatch", f"Unknown inconsistent: {st}")
+        if st.stream_closed and not st.permit_spent[1] and st.dispatch_count[1] != 0:
+            return ("M5:InvUnknownBlocksSecondDispatch", "unit 2 dispatched on closed stream")
+        if st.confirmed_prefix < 0 or st.confirmed_prefix > 2 or any(
+            st.dispatch_count[k] != 1 or not st.intent_durable[k] for k in range(st.confirmed_prefix)
+        ):
+            return ("M5:InvPrefixRecoveryMonotone", f"confirmed_prefix={st.confirmed_prefix} lacks dispatched durable unit")
         return None
 
     while queue:
         cur, trace = queue.popleft()
-        if cur.caller_closed and cur.outcome == "Confirmed":
+        if cur.caller_phase == "Closed" and cur.stream_closed and cur.outcome in ("Confirmed", "ConfirmedNotExecuted"):
             unknown_closed_reconciled += 1
-        if len(trace) >= max_depth:
-            continue
+        if cur.stale_gen_refused:
+            stale_refused_seen += 1
         nxt_list: list[tuple[str, M5State]] = []
-        if not cur.intent_durable:
-            nxt_list.append(("RecordIntent", cur._replace(intent_durable=True)))
-        if cur.intent_durable and not cur.permit_spent and cur.permit_gen == cur.exec_gen:
+
+        for idx in (0, 1):
+            u = idx + 1
+            ready_for_u = (u == 1 and cur.confirmed_prefix == 0) or (u == 2 and cur.confirmed_prefix == 1)
+            if cur.caller_phase == "Open" and not cur.stream_closed and not cur.intent_durable[idx] and cur.outcome in ("None", "Confirmed") and ready_for_u:
+                id_ = list(cur.intent_durable); id_[idx] = True
+                nxt_list.append((f"RecordIntent({u})", cur._replace(intent_durable=(id_[0], id_[1]))))
+
+            gen_ok = (cur.permit_gen == cur.exec_gen) or (mutant == "spend-stale-gen")
+            intent_ok = cur.intent_durable[idx] or (mutant == "dispatch-without-intent")
+            if cur.caller_phase == "Open" and not cur.stream_closed and intent_ok and not cur.permit_spent[idx] and gen_ok and cur.outcome in ("None", "Confirmed") and ready_for_u:
+                sg = list(cur.spent_gen); sg[idx] = cur.exec_gen
+                ps = list(cur.permit_spent); ps[idx] = True
+                dc = list(cur.dispatch_count); dc[idx] += 1
+                nxt_list.append((
+                    f"SpendAndDispatch({u})",
+                    cur._replace(
+                        spent_gen=(sg[0], sg[1]),
+                        permit_spent=(ps[0], ps[1]),
+                        dispatch_count=(dc[0], dc[1]),
+                        active_unit=u,
+                        outcome="Dispatched",
+                    ),
+                ))
+
+            if cur.caller_phase == "Open" and not cur.stream_closed and cur.intent_durable[idx] and not cur.permit_spent[idx] and cur.permit_gen < cur.exec_gen and cur.outcome in ("None", "Confirmed") and not cur.stale_gen_refused:
+                nxt_list.append((f"RejectStaleGenSpend({u})", cur._replace(stale_gen_refused=True, outcome="Cancelled")))
+
+        if cur.outcome == "Dispatched" and cur.active_unit in (1, 2):
+            nxt_list.append(("ConfirmReceipt", cur._replace(outcome="Confirmed", confirmed_prefix=cur.active_unit, active_unit=0)))
+            nxt_list.append(("LoseReply", cur._replace(outcome="Unknown", uncertain_unit=cur.active_unit, stream_closed=True, active_unit=0)))
+
+        if mutant == "confirm-prefix-without-dispatch" and cur.outcome == "None" and cur.confirmed_prefix == 0:
+            nxt_list.append(("ConfirmReceipt_MUTANT_NO_DISPATCH", cur._replace(confirmed_prefix=1)))
+
+        if mutant == "redispatch-on-unknown" and cur.outcome == "Unknown" and cur.uncertain_unit in (1, 2):
+            idx = cur.uncertain_unit - 1
+            dc = list(cur.dispatch_count); dc[idx] += 1
+            nxt_list.append(("Redispatch_MUTANT_UNKNOWN", cur._replace(dispatch_count=(dc[0], dc[1]), outcome="Dispatched", active_unit=cur.uncertain_unit)))
+
+        if cur.caller_phase == "Open" and cur.outcome in ("None", "Unknown", "Confirmed", "ConfirmedNotExecuted", "Cancelled"):
             nxt_list.append((
-                "SpendAndDispatch",
-                cur._replace(permit_spent=True, dispatch_count=cur.dispatch_count + 1, outcome="Dispatched"),
+                "CallerBeginDrain",
+                cur._replace(caller_phase="Draining", outcome="Cancelled" if cur.outcome == "None" else cur.outcome),
             ))
-        if mutant == "dispatch-without-intent" and not cur.intent_durable:
-            nxt_list.append((
-                "Dispatch_MUTANT_NO_INTENT",
-                cur._replace(permit_spent=True, dispatch_count=cur.dispatch_count + 1, outcome="Dispatched"),
-            ))
-        if cur.outcome == "Dispatched":
-            nxt_list.append(("LoseReply", cur._replace(outcome="Unknown")))
-        if cur.outcome == "Unknown" and not cur.caller_closed:
-            nxt_list.append(("CloseCallerWhileUnknown", cur._replace(caller_closed=True)))
-        if cur.outcome in ("Dispatched", "Unknown"):
-            nxt_list.append(("ReconcileReceipt", cur._replace(outcome="Confirmed")))
-        if mutant == "redispatch-on-unknown" and cur.outcome == "Unknown":
-            nxt_list.append((
-                "Redispatch_MUTANT_UNKNOWN",
-                cur._replace(dispatch_count=cur.dispatch_count + 1, outcome="Dispatched"),
-            ))
-        if cur.exec_gen == 1 and not cur.permit_spent:
+        if cur.caller_phase == "Draining":
+            nxt_list.append(("CallerCloseRegion", cur._replace(caller_phase="Closed")))
+
+        if cur.outcome == "Unknown" and cur.uncertain_unit in (1, 2):
+            nxt_list.append(("ReconcileUnknownConfirmed", cur._replace(outcome="Confirmed", confirmed_prefix=cur.uncertain_unit, uncertain_unit=0)))
+            nxt_list.append(("ReconcileUnknownNotExecuted", cur._replace(outcome="ConfirmedNotExecuted", uncertain_unit=0)))
+
+        if cur.exec_gen == 1 and cur.caller_phase == "Open" and not cur.stream_closed and cur.outcome in ("None", "Confirmed") and any(not p for p in cur.permit_spent):
             nxt_list.append(("RotateExecGen", cur._replace(exec_gen=2)))
-        if mutant == "spend-stale-gen" and cur.intent_durable and not cur.permit_spent and cur.permit_gen < cur.exec_gen:
-            nxt_list.append((
-                "SpendStaleGen_MUTANT",
-                cur._replace(
-                    permit_spent=True,
-                    dispatch_count=cur.dispatch_count + 1,
-                    outcome="Dispatched",
-                    stale_gen_spent=True,
-                ),
-            ))
 
         for act, nxt in nxt_list:
             transitions += 1
@@ -636,38 +901,49 @@ def check_m5(mutant: str = "none", max_depth: int = 8) -> dict[str, Any]:
                 return _model_envelope(
                     "M5", mutant, "failed", bounds, len(visited), transitions,
                     viol[0], act, viol[1], [*trace, act],
-                    {"unknown_caller_closed_reconciled": unknown_closed_reconciled},
+                    {"unknown_caller_closed_reconciled": unknown_closed_reconciled, "stale_refused_states": stale_refused_seen},
                 )
             if nxt not in visited:
                 visited.add(nxt)
                 queue.append((nxt, [*trace, act]))
 
-    ok = len(visited) >= 8 and unknown_closed_reconciled > 0
+    ok = len(visited) >= 40 and unknown_closed_reconciled > 0 and stale_refused_seen > 0
     return _model_envelope(
         "M5", mutant, "passed" if ok else "failed", bounds, len(visited), transitions,
         None if ok else "VacuousExploration", None,
-        "all bounded M5 permit & Unknown recovery invariants held" if ok else "vacuous exploration",
+        "all bounded M5 stream-prefix, stale-gen, and Unknown-across-caller-close invariants held" if ok else "vacuous exploration",
         None,
-        {"unknown_caller_closed_reconciled": unknown_closed_reconciled},
+        {"unknown_caller_closed_reconciled": unknown_closed_reconciled, "stale_refused_states": stale_refused_seen},
     )
 
 
 # ---------------------------------------------------------------------------
-# M7 (`fos-4onb`): The label algebra (lattice laws + downward flow gate)
+# M7 (`fos-4onb`): The label algebra (C, I, T product lattice + downward gates)
 # ---------------------------------------------------------------------------
 
 
 def check_m7(mutant: str = "none") -> dict[str, Any]:
-    allowed = ("none", "asymmetric-join", "unauthorized-downward-flow")
+    allowed = (
+        "none",
+        "asymmetric-join",
+        "unauthorized-downward-flow",
+        "unauthorized-integrity-rise",
+        "unauthorized-taint-clear",
+    )
     if mutant not in allowed:
         raise ValueError(f"unsupported M7 mutant: {mutant}")
-    # 3-bit lattice (8 labels): Public=0, Alpha=1, Beta=2, Gamma=4, etc.
     labels = list(range(8))
-    bounds = {"compartments": ["Alpha", "Beta", "Gamma"], "lattice_size": len(labels)}
+    integrities = list(range(5))  # 0=untrusted .. 4=system
+    taints = list(range(4))       # 2-bit taint set
+    bounds = {
+        "compartments": ["Alpha", "Beta", "Gamma"],
+        "lattice_size": len(labels),
+        "full_product_lattice_size": 4 * len(integrities) * len(taints),
+    }
 
     def join(a: int, b: int) -> int:
         if mutant == "asymmetric-join" and a == 1 and b == 2:
-            return 1  # Breaks commutativity for incomparable (Alpha, Beta)
+            return 1
         return a | b
 
     def flows_to(src: int, dst: int, has_declass_receipt: bool = False) -> bool:
@@ -677,8 +953,17 @@ def check_m7(mutant: str = "none") -> dict[str, Any]:
             return True
         return has_declass_receipt
 
+    def full_flows_to(
+        sc: int, si: int, st: int,
+        dc: int, di: int, dt: int,
+        *, declass: bool = False, endorse: bool = False, sanitize: bool = False,
+    ) -> bool:
+        conf_ok = ((sc & dc) == sc) or declass
+        int_ok = (si >= di) or endorse or (mutant == "unauthorized-integrity-rise" and si == 0 and di == 2)
+        taint_ok = ((st & dt) == st) or sanitize or (mutant == "unauthorized-taint-clear" and st == 1 and dt == 0)
+        return conf_ok and int_ok and taint_ok
+
     checks = 0
-    # 1. Explicit incomparable pair check in both orders: Alpha (1) vs Beta (2) -> AlphaBeta (3)
     ab = join(1, 2)
     ba = join(2, 1)
     checks += 2
@@ -691,14 +976,12 @@ def check_m7(mutant: str = "none") -> dict[str, Any]:
             {"incomparable_lub_ab": ab, "incomparable_lub_ba": ba},
         )
 
-    # 2. Exhaustive commutativity, idempotence, associativity
     for a in labels:
         checks += 1
         if join(a, a) != a:
             return _model_envelope(
                 "M7", mutant, "failed", bounds, len(labels), checks,
-                "M7:InvJoinIdempotent", f"Join({a}, {a})",
-                f"join({a},{a}) != {a}", [f"Join({a},{a})"],
+                "M7:InvJoinIdempotent", f"Join({a}, {a})", f"join({a},{a}) != {a}", [f"Join({a},{a})"],
             )
         for b in labels:
             checks += 1
@@ -718,14 +1001,12 @@ def check_m7(mutant: str = "none") -> dict[str, Any]:
                         "join failed associativity", [f"Assoc({a},{b},{c})"],
                     )
 
-    # 3. Exhaustive downward-flow gate: unauthorized downward flow MUST be rejected
     downward_blocked = 0
     for src in labels:
         for dst in labels:
             checks += 1
             is_up_or_eq = (src & dst) == src
-            permitted = flows_to(src, dst, has_declass_receipt=False)
-            if not is_up_or_eq and permitted:
+            if not is_up_or_eq and flows_to(src, dst, has_declass_receipt=False):
                 return _model_envelope(
                     "M7", mutant, "failed", bounds, len(labels), checks,
                     "M7:InvOnlyDeclassificationFlowsDown",
@@ -733,59 +1014,118 @@ def check_m7(mutant: str = "none") -> dict[str, Any]:
                     f"unauthorized downward flow permitted from {src} to {dst} without declassification receipt",
                     [f"AttemptDirectFlow(src={src},dst={dst},declass=False)"],
                 )
-            if not is_up_or_eq and not permitted:
+            if not is_up_or_eq:
                 downward_blocked += 1
+
+    integrity_rises_blocked = 0
+    taint_clears_blocked = 0
+    for si in integrities:
+        for di in integrities:
+            checks += 1
+            if si < di:
+                if full_flows_to(0, si, 0, 0, di, 0, endorse=False):
+                    return _model_envelope(
+                        "M7", mutant, "failed", bounds, len(labels), checks,
+                        "M7:InvOnlyEndorseRaisesIntegrity",
+                        f"DirectFlow_MUTANT_INT(si={si},di={di})",
+                        f"unauthorized integrity elevation from {si} to {di} without endorsement receipt",
+                        [f"AttemptDirectFlow(integrity={si}->{di},endorse=False)"],
+                    )
+                integrity_rises_blocked += 1
+    for st in taints:
+        for dt in taints:
+            checks += 1
+            if (st & dt) != st:
+                if full_flows_to(0, 2, st, 0, 2, dt, sanitize=False):
+                    return _model_envelope(
+                        "M7", mutant, "failed", bounds, len(labels), checks,
+                        "M7:InvOnlySanitizeClearsTaint",
+                        f"DirectFlow_MUTANT_TAINT(st={st},dt={dt})",
+                        f"unauthorized taint clearing from {st} to {dt} without sanitizer receipt",
+                        [f"AttemptDirectFlow(taint={st}->{dt},sanitize=False)"],
+                    )
+                taint_clears_blocked += 1
 
     return _model_envelope(
         "M7", mutant, "passed", bounds, len(labels), checks,
         None, None,
-        "all bounded M7 semilattice laws and declassification-only downward gates held",
+        "all bounded M7 (C, I, T) semilattice laws and declassify/endorse/sanitize separation gates held",
         None,
         {
             "incomparable_lub_ab": ab,
             "incomparable_lub_ba": ba,
             "unauthorized_downward_flows_blocked": downward_blocked,
+            "unauthorized_integrity_rises_blocked": integrity_rises_blocked,
+            "unauthorized_taint_clears_blocked": taint_clears_blocked,
         },
     )
 
 
 # ---------------------------------------------------------------------------
-# M17 (`fos-f0zn`): VM and CodeVault (stale RX translation across alias)
+# M17 (`fos-f0zn`): VM and CodeVault (exact twin of M17_vm_codevault.tla)
 # ---------------------------------------------------------------------------
 
 
 class M17State(NamedTuple):
     frame_gen: int
-    root0_perm: str  # None, RO, RW, RX
-    root1_perm: str  # None, RO, RW, RX
-    stale_exec_tlb: bool
+    code_gen: int
+    root0_perm: str
+    root1_perm: str
+    cpu_exec_tlb: tuple[bool, bool]
+    cpu_icache_gen: tuple[int, int]
+    writer_drained: bool
     pinned_alias: bool
+    walker_active: bool
+    table_detached: bool
     retired: bool
 
 
-def check_m17(mutant: str = "none", max_depth: int = 8) -> dict[str, Any]:
-    allowed = ("none", "stale-exec-alias-wx", "retire-before-shootdown")
+def check_m17(mutant: str = "none") -> dict[str, Any]:
+    allowed = (
+        "none",
+        "stale-exec-alias-wx",
+        "retire-before-shootdown",
+        "retire-while-walker-active",
+        "flip-without-icache-sync",
+    )
     if mutant not in allowed:
         raise ValueError(f"unsupported M17 mutant: {mutant}")
-    bounds = {"roots": [0, 1], "generations": [1, 2], "max_depth": max_depth}
-    init = M17State(1, "RX", "None", True, False, False)
+    bounds = {"roots": [0, 1], "cpus": [0, 1], "generations": [1, 2], "code_gens": [1, 2]}
+    init = M17State(1, 1, "RX", "None", (True, True), (1, 1), True, False, False, False, False)
     visited: set[M17State] = {init}
     queue: deque[tuple[M17State, list[str]]] = deque([(init, [])])
     transitions = 0
     flips_reached = 0
     retires_reached = 0
     pins_exercised = 0
+    walkers_preempted = 0
 
     def check_inv(st: M17State) -> tuple[str, str] | None:
         writable = st.root0_perm == "RW" or st.root1_perm == "RW"
-        executable = st.root0_perm == "RX" or st.root1_perm == "RX" or st.stale_exec_tlb
+        executable = st.root0_perm == "RX" or st.root1_perm == "RX" or any(st.cpu_exec_tlb)
         if writable and executable:
             return (
                 "M17:InvFrameWxorX",
-                f"frame simultaneously writable (r0={st.root0_perm}, r1={st.root1_perm}) and executable (stale_exec_tlb={st.stale_exec_tlb})",
+                f"frame simultaneously writable (r0={st.root0_perm}, r1={st.root1_perm}) and executable (cpu_exec_tlb={st.cpu_exec_tlb})",
             )
-        if st.retired and (st.root0_perm != "None" or st.root1_perm != "None" or st.stale_exec_tlb or st.pinned_alias):
-            return ("M17:InvNoRetireWhileLiveOrStale", "frame retired with active alias or stale RX TLB")
+        if (st.root0_perm == "RX" or st.root1_perm == "RX") and (
+            not st.writer_drained or any(g != st.code_gen for g in st.cpu_icache_gen)
+        ):
+            return (
+                "M17:InvExecRequiresSyncedIcache",
+                f"executable mapping without drained writers or per-CPU icache sync ({st.writer_drained}, {st.cpu_icache_gen}, code_gen={st.code_gen})",
+            )
+        if st.retired and (
+            st.root0_perm != "None"
+            or st.root1_perm != "None"
+            or any(st.cpu_exec_tlb)
+            or st.pinned_alias
+            or st.walker_active
+        ):
+            return (
+                "M17:InvNoRetireWhileLiveOrStale",
+                f"frame retired with active alias, stale TLB, pin, or preempted walker ({st})",
+            )
         return None
 
     while queue:
@@ -796,29 +1136,55 @@ def check_m17(mutant: str = "none", max_depth: int = 8) -> dict[str, Any]:
             retires_reached += 1
         if cur.pinned_alias:
             pins_exercised += 1
-        if len(trace) >= max_depth:
-            continue
+        if cur.walker_active and cur.table_detached:
+            walkers_preempted += 1
+
         nxt_list: list[tuple[str, M17State]] = []
-        if (cur.root0_perm == "RX" or cur.root1_perm == "RX") and not cur.pinned_alias:
+        if not cur.walker_active and not cur.table_detached and not cur.retired:
+            nxt_list.append(("EnterWalker", cur._replace(walker_active=True)))
+        if cur.walker_active:
+            nxt_list.append(("ExitWalker", cur._replace(walker_active=False)))
+        if (cur.root0_perm == "RX" or cur.root1_perm == "RX") and not cur.pinned_alias and not cur.retired:
             nxt_list.append(("PinAlias", cur._replace(pinned_alias=True)))
         if cur.pinned_alias:
             nxt_list.append(("UnpinAlias", cur._replace(pinned_alias=False)))
         if cur.root0_perm == "RX" and not cur.pinned_alias:
-            nxt_list.append(("UnmapExecRoot0", cur._replace(root0_perm="None")))
-        if cur.root0_perm != "RX" and cur.root1_perm != "RX" and cur.stale_exec_tlb:
-            nxt_list.append(("ShootdownExecTlb", cur._replace(stale_exec_tlb=False)))
-        if cur.root1_perm == "None" and cur.root0_perm != "RX" and not cur.stale_exec_tlb and not cur.retired:
-            nxt_list.append(("MapWritableAliasRoot1", cur._replace(root1_perm="RW")))
-        if mutant == "stale-exec-alias-wx" and cur.root1_perm == "None" and cur.root0_perm == "None" and cur.stale_exec_tlb:
-            nxt_list.append(("MapWritableAliasRoot1_MUTANT_STALE_RX", cur._replace(root1_perm="RW")))
+            nxt_list.append(("UnmapExecRoot0", cur._replace(root0_perm="None", table_detached=True)))
+        for c in (0, 1):
+            if cur.root0_perm != "RX" and cur.root1_perm != "RX" and cur.cpu_exec_tlb[c]:
+                tlb = list(cur.cpu_exec_tlb); tlb[c] = False
+                nxt_list.append((f"ShootdownExecTlb({c})", cur._replace(cpu_exec_tlb=(tlb[0], tlb[1]))))
+        tlb_clear = (not any(cur.cpu_exec_tlb)) or (mutant == "stale-exec-alias-wx")
+        if cur.code_gen == 1 and cur.root1_perm == "None" and cur.root0_perm != "RX" and tlb_clear and not cur.retired:
+            nxt_list.append((
+                "MapWritableAliasRoot1",
+                cur._replace(root1_perm="RW", code_gen=2, writer_drained=False),
+            ))
         if cur.root1_perm == "RW" and cur.root0_perm != "RW":
-            nxt_list.append(("FlipRoot1ToReadExec", cur._replace(root1_perm="RX", stale_exec_tlb=True)))
+            nxt_list.append(("DowngradeAndDrainWriters", cur._replace(root1_perm="RO", writer_drained=True)))
+        for c in (0, 1):
+            if cur.root1_perm == "RO" and cur.root0_perm != "RW" and cur.writer_drained and cur.cpu_icache_gen[c] < cur.code_gen:
+                ic = list(cur.cpu_icache_gen); ic[c] = cur.code_gen
+                nxt_list.append((f"SyncIcacheCpu({c})", cur._replace(cpu_icache_gen=(ic[0], ic[1]))))
+        icache_ok = all(g == cur.code_gen for g in cur.cpu_icache_gen) or (mutant == "flip-without-icache-sync")
+        if cur.root1_perm == "RO" and cur.root0_perm != "RW" and cur.writer_drained and icache_ok:
+            nxt_list.append((
+                "FlipRoot1ToReadExec",
+                cur._replace(root1_perm="RX", cpu_exec_tlb=(True, True), table_detached=False),
+            ))
         if cur.root1_perm == "RX" and not cur.pinned_alias:
-            nxt_list.append(("UnmapExecRoot1", cur._replace(root1_perm="None")))
-        if cur.root0_perm == "None" and cur.root1_perm == "None" and not cur.stale_exec_tlb and not cur.pinned_alias and not cur.retired:
-            nxt_list.append(("RetireFrame", cur._replace(retired=True, frame_gen=cur.frame_gen + 1)))
-        if mutant == "retire-before-shootdown" and cur.root0_perm == "None" and cur.root1_perm == "None" and cur.stale_exec_tlb and not cur.retired:
-            nxt_list.append(("RetireFrame_MUTANT_STALE_TLB", cur._replace(retired=True, frame_gen=cur.frame_gen + 1)))
+            nxt_list.append(("UnmapExecRoot1", cur._replace(root1_perm="None", table_detached=True)))
+        retire_tlb_ok = (not any(cur.cpu_exec_tlb)) or (mutant == "retire-before-shootdown")
+        retire_walker_ok = (not cur.walker_active) or (mutant == "retire-while-walker-active")
+        if (
+            cur.root0_perm == "None"
+            and cur.root1_perm == "None"
+            and retire_tlb_ok
+            and not cur.pinned_alias
+            and retire_walker_ok
+            and not cur.retired
+        ):
+            nxt_list.append(("RetireFrame", cur._replace(retired=True, frame_gen=2)))
 
         for act, nxt in nxt_list:
             transitions += 1
@@ -827,109 +1193,162 @@ def check_m17(mutant: str = "none", max_depth: int = 8) -> dict[str, Any]:
                 return _model_envelope(
                     "M17", mutant, "failed", bounds, len(visited), transitions,
                     viol[0], act, viol[1], [*trace, act],
-                    {"flips_reached": flips_reached, "retires_reached": retires_reached, "pins_exercised": pins_exercised},
+                    {"flips_reached": flips_reached, "retires_reached": retires_reached, "pins_exercised": pins_exercised, "walkers_preempted": walkers_preempted},
                 )
             if nxt not in visited:
                 visited.add(nxt)
                 queue.append((nxt, [*trace, act]))
 
-    ok = len(visited) >= 8 and flips_reached > 0 and retires_reached > 0 and pins_exercised > 0
+    ok = len(visited) >= 30 and flips_reached > 0 and retires_reached > 0 and pins_exercised > 0 and walkers_preempted > 0
     return _model_envelope(
         "M17", mutant, "passed" if ok else "failed", bounds, len(visited), transitions,
         None if ok else "VacuousExploration", None,
-        "all bounded M17 VM/CodeVault W^X and retirement invariants held" if ok else "vacuous exploration",
+        "all bounded M17 dual-CPU TLB/icache, preempted-walker, and CodeVault invariants held" if ok else "vacuous exploration",
         None,
-        {"flips_reached": flips_reached, "retires_reached": retires_reached, "pins_exercised": pins_exercised},
+        {"flips_reached": flips_reached, "retires_reached": retires_reached, "pins_exercised": pins_exercised, "walkers_preempted": walkers_preempted},
     )
 
 
 # ---------------------------------------------------------------------------
-# M18 (`fos-o5nk`): Dynamic label propagation (retained floor after ctx pop)
+# M18 (`fos-o5nk`): Dynamic label propagation (exact twin of M18_dynamic_labels.tla)
 # ---------------------------------------------------------------------------
 
 
 class M18State(NamedTuple):
-    active_label: int  # 0=Public, 1=Private
+    node_label: tuple[int, int, int]
+    active_label: int
     retained_floor: int
-    in_child_ctx: bool
-    peer_label: int
-    copier_ack: bool
-    released_public: bool
-    released_private_unacked: bool
-    released_before_ack: bool
+    ctx_state: str  # Before, InChild, Popped
+    edge23: str  # Absent, Active, Cut
+    copier_state: str  # Idle, InFlight, Acked
+    prop_state: str  # Idle, Propagating, Committed, Denied
+    prop_visited: frozenset[int]
+    exposed_private: bool
+    overflow_denied: bool
+    release_state: str  # None, Pending, Released, Denied
+    release_frozen_public: bool
     declass_receipt: bool
 
 
-def check_m18(mutant: str = "none", max_depth: int = 8) -> dict[str, Any]:
-    allowed = ("none", "restore-lower-floor-on-pop", "release-before-copier-ack")
+def check_m18(mutant: str = "none") -> dict[str, Any]:
+    allowed = (
+        "none",
+        "restore-lower-floor-on-pop",
+        "release-before-copier-ack",
+        "expose-before-edge-cut",
+        "expose-despite-overflow",
+    )
     if mutant not in allowed:
         raise ValueError(f"unsupported M18 mutant: {mutant}")
-    bounds = {"labels": ["Public", "Private"], "peers": 1, "max_depth": max_depth}
-    init = M18State(0, 0, False, 0, False, False, False, False, False)
+    bounds = {"nodes": [1, 2, 3], "cycle": [[1, 2], [2, 1]], "dynamic_edge": [2, 3]}
+    init = M18State((0, 0, 0), 0, 0, "Before", "Absent", "Idle", "Idle", frozenset(), False, False, "None", False, False)
     visited: set[M18State] = {init}
     queue: deque[tuple[M18State, list[str]]] = deque([(init, [])])
     transitions = 0
     popped_with_floor = 0
     peer_acked = 0
+    edges_cut = 0
+    overflows_denied = 0
 
     def check_inv(st: M18State) -> tuple[str, str] | None:
-        if st.active_label < st.retained_floor:
+        if st.active_label < st.retained_floor or (st.retained_floor == 1 and st.node_label[0] != 1) or st.node_label[2] != 0:
             return (
                 "M18:InvRetainedFloorMonotone",
-                f"active_label={st.active_label} dropped below retained_floor={st.retained_floor} after context pop",
+                f"active_label={st.active_label} retained_floor={st.retained_floor} node_label={st.node_label}",
             )
-        if st.released_private_unacked:
-            return ("M18:InvNoUnackedPublicRelease", "private bytes released to public sink without declassification receipt")
-        if st.released_before_ack:
-            return ("M18:InvJoinBeforeRelease", "public release occurred before async copier join/cut ack")
+        if st.exposed_private and (st.node_label[1] != 1 or st.edge23 == "Active" or st.copier_state == "InFlight"):
+            return (
+                "M18:InvJoinAndCutBeforeExposure",
+                f"private bytes exposed before join/cut/copier-drain (node2={st.node_label[1]}, edge23={st.edge23}, copier={st.copier_state})",
+            )
+        if st.release_state == "Released" and not st.release_frozen_public:
+            if not st.declass_receipt or st.prop_state != "Committed":
+                return ("M18:InvNoUnackedPublicRelease", "post-rise public release without declassification receipt and committed propagation")
+            if st.node_label[1] != 1 or st.edge23 == "Active" or st.copier_state == "InFlight":
+                return ("M18:InvJoinBeforeRelease", "public release before peer join, edge cut, and async copier drain")
+        if st.overflow_denied and (
+            st.prop_state != "Denied"
+            or st.exposed_private
+            or (st.release_state == "Released" and not st.release_frozen_public)
+        ):
+            return ("M18:InvOverflowFailsClosed", "propagation overflow exposed private bytes or released un-frozen output")
         return None
 
     while queue:
         cur, trace = queue.popleft()
-        if not cur.in_child_ctx and cur.retained_floor == 1:
+        if cur.ctx_state == "Popped" and cur.retained_floor == 1:
             popped_with_floor += 1
-        if cur.copier_ack:
+        if cur.copier_state == "Acked":
             peer_acked += 1
-        if len(trace) >= max_depth:
-            continue
+        if cur.edge23 == "Cut":
+            edges_cut += 1
+        if cur.overflow_denied:
+            overflows_denied += 1
+
         nxt_list: list[tuple[str, M18State]] = []
-        if not cur.in_child_ctx:
-            nxt_list.append(("EnterChildCtx", cur._replace(in_child_ctx=True)))
-        if cur.in_child_ctx and cur.active_label == 0:
-            nxt_list.append(("ReadPrivateInChild", cur._replace(active_label=1, retained_floor=1)))
-        if cur.in_child_ctx:
-            if mutant == "restore-lower-floor-on-pop" and cur.retained_floor == 1:
-                nxt_list.append((
-                    "PopChildCtx_MUTANT_LOWER_FLOOR",
-                    cur._replace(in_child_ctx=False, active_label=0),
-                ))
-            else:
-                nxt_list.append((
-                    "PopChildCtx",
-                    cur._replace(in_child_ctx=False, active_label=max(cur.active_label, cur.retained_floor)),
-                ))
-        if cur.active_label == 1 and not cur.copier_ack:
-            nxt_list.append(("PropagateToPeerAndAck", cur._replace(peer_label=1, copier_ack=True)))
-        if not cur.in_child_ctx and cur.active_label == 1 and cur.copier_ack and not cur.declass_receipt:
+        if cur.edge23 == "Absent" and cur.prop_state in ("Idle", "Propagating") and cur.release_state in ("None", "Pending"):
+            nxt_list.append(("AddEdge23", cur._replace(edge23="Active")))
+        if cur.copier_state == "Idle" and cur.prop_state in ("Idle", "Propagating") and cur.release_state in ("None", "Pending"):
+            nxt_list.append(("StartAsyncCopier", cur._replace(copier_state="InFlight")))
+        if cur.copier_state == "InFlight":
+            nxt_list.append(("DrainAsyncCopier", cur._replace(copier_state="Acked")))
+        if cur.ctx_state == "Before":
+            nxt_list.append(("EnterChildCtx", cur._replace(ctx_state="InChild")))
+        if cur.ctx_state == "InChild" and cur.prop_state == "Idle":
+            nxt_list.append((
+                "ReadPrivateInChild",
+                cur._replace(
+                    active_label=1,
+                    retained_floor=1,
+                    node_label=(1, cur.node_label[1], cur.node_label[2]),
+                    prop_state="Propagating",
+                    prop_visited=frozenset({1}),
+                ),
+            ))
+        if cur.ctx_state == "InChild":
+            new_active = 0 if (mutant == "restore-lower-floor-on-pop" and cur.retained_floor == 1) else max(cur.active_label, cur.retained_floor)
+            nxt_list.append(("PopChildCtx", cur._replace(ctx_state="Popped", active_label=new_active)))
+        if cur.prop_state == "Propagating" and 1 in cur.prop_visited and 2 not in cur.prop_visited:
+            nxt_list.append((
+                "PropagateToPeer",
+                cur._replace(node_label=(cur.node_label[0], 1, cur.node_label[2]), prop_visited=frozenset({1, 2})),
+            ))
+        if cur.prop_state == "Propagating" and 2 in cur.prop_visited and cur.edge23 == "Active":
+            nxt_list.append(("CutIncompatibleEdge23", cur._replace(edge23="Cut")))
+        edge_ok = (cur.edge23 != "Active") or (mutant == "expose-before-edge-cut")
+        if cur.prop_state == "Propagating" and 2 in cur.prop_visited and edge_ok and cur.copier_state != "InFlight":
+            nxt_list.append(("CommitPropagation", cur._replace(prop_state="Committed", exposed_private=True)))
+        if cur.prop_state == "Propagating" and not cur.exposed_private:
+            expose_on_ovf = (
+                mutant == "expose-despite-overflow"
+                and 2 in cur.prop_visited
+                and cur.edge23 != "Active"
+                and cur.copier_state != "InFlight"
+            )
+            nxt_list.append((
+                "DenyOnOverflow",
+                cur._replace(
+                    prop_state="Denied",
+                    overflow_denied=True,
+                    exposed_private=expose_on_ovf,
+                ),
+            ))
+        if cur.release_state == "None":
+            nxt_list.append((
+                "QueuePublicRelease",
+                cur._replace(release_state="Pending", release_frozen_public=(cur.retained_floor == 0 and not cur.exposed_private)),
+            ))
+        if cur.ctx_state == "Popped" and cur.prop_state == "Committed" and cur.release_state == "Pending" and not cur.release_frozen_public and not cur.declass_receipt:
             nxt_list.append(("IssueDeclassReceipt", cur._replace(declass_receipt=True)))
-        if not cur.released_public and (cur.active_label == 0 or (cur.declass_receipt and cur.copier_ack)):
-            nxt_list.append((
-                "ReleaseToPublic",
-                cur._replace(
-                    released_public=True,
-                    released_private_unacked=cur.retained_floor > 0 and not cur.declass_receipt,
-                    released_before_ack=cur.retained_floor > 0 and not cur.copier_ack,
-                ),
-            ))
-        if mutant == "release-before-copier-ack" and cur.active_label == 1 and not cur.copier_ack and not cur.released_public:
-            nxt_list.append((
-                "ReleaseToPublic_MUTANT_BEFORE_ACK",
-                cur._replace(
-                    declass_receipt=True,
-                    released_public=True,
-                    released_before_ack=True,
-                ),
-            ))
+        if cur.release_state == "Pending":
+            if cur.release_frozen_public or (cur.declass_receipt and cur.prop_state == "Committed" and cur.edge23 != "Active" and cur.copier_state != "InFlight"):
+                nxt_list.append(("CompletePublicRelease", cur._replace(release_state="Released")))
+            elif mutant == "release-before-copier-ack" and not cur.release_frozen_public and cur.prop_state == "Propagating" and cur.copier_state == "InFlight":
+                nxt_list.append(("CompletePublicRelease_MUTANT_BEFORE_COPIER_ACK", cur._replace(declass_receipt=True, prop_state="Committed", release_state="Released")))
+        if cur.release_state == "Pending" and not cur.release_frozen_public and not cur.declass_receipt and (
+            cur.prop_state == "Denied" or (cur.ctx_state == "Popped" and cur.prop_state == "Committed")
+        ):
+            nxt_list.append(("DenyPublicRelease", cur._replace(release_state="Denied")))
 
         for act, nxt in nxt_list:
             transitions += 1
@@ -938,93 +1357,149 @@ def check_m18(mutant: str = "none", max_depth: int = 8) -> dict[str, Any]:
                 return _model_envelope(
                     "M18", mutant, "failed", bounds, len(visited), transitions,
                     viol[0], act, viol[1], [*trace, act],
-                    {"popped_with_retained_floor": popped_with_floor, "peer_acked": peer_acked},
+                    {"popped_with_retained_floor": popped_with_floor, "peer_acked": peer_acked, "edges_cut": edges_cut, "overflows_denied": overflows_denied},
                 )
             if nxt not in visited:
                 visited.add(nxt)
                 queue.append((nxt, [*trace, act]))
 
-    ok = len(visited) >= 8 and popped_with_floor > 0 and peer_acked > 0
+    ok = len(visited) >= 200 and popped_with_floor > 0 and peer_acked > 0 and edges_cut > 0 and overflows_denied > 0
     return _model_envelope(
         "M18", mutant, "passed" if ok else "failed", bounds, len(visited), transitions,
         None if ok else "VacuousExploration", None,
-        "all bounded M18 dynamic label propagation invariants held" if ok else "vacuous exploration",
+        "all bounded M18 cycle-safe graph, edge-cut, async-copier, and overflow invariants held" if ok else "vacuous exploration",
         None,
-        {"popped_with_retained_floor": popped_with_floor, "peer_acked": peer_acked},
+        {"popped_with_retained_floor": popped_with_floor, "peer_acked": peer_acked, "edges_cut": edges_cut, "overflows_denied": overflows_denied},
     )
 
 
 # ---------------------------------------------------------------------------
-# M19 (`fos-lykt`): Guarded DMA and IRQ handoff (delayed DMA past reset)
+# M19 (`fos-lykt`): Guarded DMA and IRQ handoff (exact twin of M19_dma_irq.tla)
 # ---------------------------------------------------------------------------
 
 
 class M19State(NamedTuple):
-    queue_gen: int
-    dma_in_flight: bool
+    queue_gen: tuple[int, int]
+    group_reset_pending: bool
+    dma_in_flight: tuple[bool, bool]
+    res_pin_held: bool
     iotlb_retired: bool
+    dev_cache_retired: bool
     buffer_owner_gen: int
     buffer_reused: bool
-    irq_pending: bool
-    irq_armed: bool
+    irq_seq: int
+    driver_cursor: int
+    port_overflow: bool
+    irq_masked: bool
+    poll_state: str  # Polling, Rechecking, Sleeping
 
 
-def check_m19(mutant: str = "none", max_depth: int = 8) -> dict[str, Any]:
-    allowed = ("none", "reuse-pinned-after-reset", "arm-with-pending-edge")
+def check_m19(mutant: str = "none") -> dict[str, Any]:
+    allowed = (
+        "none",
+        "reuse-pinned-after-reset",
+        "arm-with-pending-edge",
+        "release-pin-before-dev-cache",
+        "arm-ignoring-port-overflow",
+    )
     if mutant not in allowed:
         raise ValueError(f"unsupported M19 mutant: {mutant}")
-    bounds = {"queue_gens": [1, 2], "shared_slot": 0, "max_depth": max_depth}
-    init = M19State(1, True, False, 1, False, False, False)
+    bounds = {"queues": [0, 1], "queue_gens": [1, 2], "shared_slot": 0}
+    init = M19State((1, 1), False, (True, True), True, False, False, 1, False, 0, 0, False, True, "Polling")
     visited: set[M19State] = {init}
     queue: deque[tuple[M19State, list[str]]] = deque([(init, [])])
     transitions = 0
     safe_reuses = 0
     delayed_past_reset = 0
+    port_overflows_seen = 0
 
     def check_inv(st: M19State) -> tuple[str, str] | None:
-        if st.buffer_reused and (st.dma_in_flight or not st.iotlb_retired or st.buffer_owner_gen != st.queue_gen):
+        if st.buffer_reused and (
+            any(st.dma_in_flight)
+            or not st.iotlb_retired
+            or not st.dev_cache_retired
+            or st.res_pin_held
+            or st.buffer_owner_gen != st.queue_gen[0]
+        ):
             return (
                 "M19:InvNoPrematureDmaReuse",
-                f"buffer reused on slot 0 queue_gen={st.queue_gen} while dma_in_flight={st.dma_in_flight}, iotlb_retired={st.iotlb_retired}",
+                f"buffer reused on slot 0 while dma={st.dma_in_flight}, iotlb={st.iotlb_retired}, dev_cache={st.dev_cache_retired}, pin={st.res_pin_held}",
             )
-        if st.irq_armed and st.irq_pending:
-            return ("M19:InvNoLostIrqEdge", "IRQ armed while pending edge was unconsumed")
+        if not st.res_pin_held and (
+            not st.group_reset_pending
+            or any(st.dma_in_flight)
+            or not st.iotlb_retired
+            or not st.dev_cache_retired
+        ):
+            return (
+                "M19:InvResetGroupQuiescence",
+                f"resource pin released before reset-group quiescence ({st})",
+            )
+        if (not st.irq_masked or st.poll_state == "Sleeping") and (
+            st.driver_cursor != st.irq_seq or st.port_overflow
+        ):
+            return (
+                "M19:InvNoLostIrqEdge",
+                f"IRQ unmasked/sleeping with unread edge or overflow (cursor={st.driver_cursor}, seq={st.irq_seq}, overflow={st.port_overflow})",
+            )
         return None
 
     while queue:
         cur, trace = queue.popleft()
-        if cur.queue_gen == 2 and cur.dma_in_flight:
+        if cur.group_reset_pending and any(cur.dma_in_flight):
             delayed_past_reset += 1
         if cur.buffer_reused:
             safe_reuses += 1
-        if len(trace) >= max_depth:
-            continue
+        if cur.port_overflow:
+            port_overflows_seen += 1
+
         nxt_list: list[tuple[str, M19State]] = []
-        if cur.queue_gen == 1:
-            nxt_list.append(("ResetQueueSameSlot(slot=0,gen=2)", cur._replace(queue_gen=2)))
-        if cur.dma_in_flight:
-            nxt_list.append((
-                "CompleteDelayedDma",
-                cur._replace(dma_in_flight=False, irq_pending=True, irq_armed=False),
-            ))
-        if not cur.dma_in_flight and not cur.iotlb_retired:
+        if not cur.group_reset_pending:
+            nxt_list.append(("TriggerGroupReset", cur._replace(group_reset_pending=True, queue_gen=(2, 2))))
+        for q in (0, 1):
+            if cur.dma_in_flight[q] and cur.irq_seq < 2:
+                dma = list(cur.dma_in_flight); dma[q] = False
+                nxt_list.append((
+                    f"CompleteDelayedDma({q})",
+                    cur._replace(
+                        dma_in_flight=(dma[0], dma[1]),
+                        irq_seq=cur.irq_seq + 1,
+                        irq_masked=True,
+                        poll_state="Polling" if cur.poll_state == "Sleeping" else cur.poll_state,
+                    ),
+                ))
+        if cur.irq_seq > cur.driver_cursor and not cur.port_overflow and not cur.buffer_reused:
+            nxt_list.append(("PortQueueOverflow", cur._replace(port_overflow=True)))
+        if cur.group_reset_pending and not any(cur.dma_in_flight) and not cur.iotlb_retired:
             nxt_list.append(("RetireIotlb", cur._replace(iotlb_retired=True)))
-        if cur.queue_gen == 2 and not cur.dma_in_flight and cur.iotlb_retired and not cur.buffer_reused:
+        if cur.group_reset_pending and not any(cur.dma_in_flight) and not cur.dev_cache_retired:
+            nxt_list.append(("RetireDevCache", cur._replace(dev_cache_retired=True)))
+        pin_dev_ok = cur.dev_cache_retired or (mutant == "release-pin-before-dev-cache")
+        if cur.group_reset_pending and not any(cur.dma_in_flight) and cur.iotlb_retired and pin_dev_ok and cur.res_pin_held:
+            nxt_list.append(("ReleaseResourcePin", cur._replace(res_pin_held=False)))
+        if cur.group_reset_pending and cur.queue_gen[0] == 2 and not cur.buffer_reused:
+            if not any(cur.dma_in_flight) and cur.iotlb_retired and cur.dev_cache_retired and not cur.res_pin_held:
+                nxt_list.append(("ReuseBufferForNewQueue", cur._replace(buffer_owner_gen=2, buffer_reused=True)))
+            elif mutant == "reuse-pinned-after-reset" and not cur.dma_in_flight[0] and cur.dma_in_flight[1]:
+                nxt_list.append(("ReuseBuffer_MUTANT_Q1_DMA_IN_FLIGHT", cur._replace(buffer_owner_gen=2, buffer_reused=True)))
+        if cur.irq_seq > cur.driver_cursor:
             nxt_list.append((
-                "ReuseBufferForNewQueue(slot=0,gen=2)",
-                cur._replace(buffer_owner_gen=2, buffer_reused=True),
+                "DriverDrainAndConsume",
+                cur._replace(
+                    driver_cursor=cur.irq_seq,
+                    port_overflow=cur.port_overflow if mutant == "arm-ignoring-port-overflow" else False,
+                    poll_state="Rechecking",
+                ),
             ))
-        if mutant == "reuse-pinned-after-reset" and cur.queue_gen == 2 and cur.dma_in_flight and not cur.buffer_reused:
-            nxt_list.append((
-                "ReuseBuffer_MUTANT_PINNED_DMA(slot=0,gen=2)",
-                cur._replace(buffer_owner_gen=2, buffer_reused=True),
-            ))
-        if cur.irq_pending:
-            nxt_list.append(("PollConsumeIrqEdge", cur._replace(irq_pending=False, irq_armed=False)))
-            if mutant == "arm-with-pending-edge":
-                nxt_list.append(("ArmIrq_MUTANT_STALE_EDGE", cur._replace(irq_armed=True)))
-        elif not cur.irq_armed:
-            nxt_list.append(("ArmIrqAfterEmptyRecheck", cur._replace(irq_armed=True)))
+        if cur.poll_state == "Polling" and cur.irq_seq == cur.driver_cursor and not cur.port_overflow:
+            nxt_list.append(("EnterRecheck", cur._replace(poll_state="Rechecking")))
+        if cur.irq_masked and cur.poll_state == "Rechecking":
+            seq_ok = (cur.driver_cursor == cur.irq_seq) or (mutant == "arm-with-pending-edge")
+            ovf_ok = (not cur.port_overflow) or (mutant == "arm-ignoring-port-overflow")
+            if seq_ok and ovf_ok:
+                nxt_list.append(("ArmIrqChecked", cur._replace(irq_masked=False, poll_state="Sleeping")))
+            else:
+                nxt_list.append(("ArmIrqChecked", cur._replace(poll_state="Polling")))
 
         for act, nxt in nxt_list:
             transitions += 1
@@ -1033,114 +1508,180 @@ def check_m19(mutant: str = "none", max_depth: int = 8) -> dict[str, Any]:
                 return _model_envelope(
                     "M19", mutant, "failed", bounds, len(visited), transitions,
                     viol[0], act, viol[1], [*trace, act],
-                    {"delayed_dma_past_reset_states": delayed_past_reset, "safe_reuses": safe_reuses},
+                    {"delayed_dma_past_reset_states": delayed_past_reset, "safe_reuses": safe_reuses, "port_overflows_seen": port_overflows_seen},
                 )
             if nxt not in visited:
                 visited.add(nxt)
                 queue.append((nxt, [*trace, act]))
 
-    ok = len(visited) >= 8 and delayed_past_reset > 0 and safe_reuses > 0
+    ok = len(visited) >= 80 and delayed_past_reset > 0 and safe_reuses > 0 and port_overflows_seen > 0
     return _model_envelope(
         "M19", mutant, "passed" if ok else "failed", bounds, len(visited), transitions,
         None if ok else "VacuousExploration", None,
-        "all bounded M19 guarded DMA & IRQ handoff invariants held" if ok else "vacuous exploration",
+        "all bounded M19 dual-queue reset-group, IOTLB/dev-cache, and Port-overflow IRQ invariants held" if ok else "vacuous exploration",
         None,
-        {"delayed_dma_past_reset_states": delayed_past_reset, "safe_reuses": safe_reuses},
+        {"delayed_dma_past_reset_states": delayed_past_reset, "safe_reuses": safe_reuses, "port_overflows_seen": port_overflows_seen},
     )
 
 
 # ---------------------------------------------------------------------------
-# M20 (`fos-l4ew`): Filesystem publication & StorageTx
+# M20 (`fos-l4ew`): Filesystem publication & StorageTx (exact twin of M20_fs_publish.tla)
 # ---------------------------------------------------------------------------
 
 
 class M20State(NamedTuple):
-    tx0_dec: str  # Staged, Committed, Aborted
-    tx1_dec: str
-    tx0_vis: bool
-    tx1_vis: bool
-    tx0_jrn: bool
-    tx1_jrn: bool
-    tx0_rep: str  # None, Ok, Cancelled
-    tx1_rep: str
-    pin0: bool
-    pin1: bool
+    server_gen: int
+    server_up: bool
+    tx_prepared: tuple[bool, bool]
+    tx_prep_gen: tuple[int, int]
+    tx_commit_gen: tuple[int, int]
+    tx_decision: tuple[str, str]
+    tx_lsn: tuple[int, int]
+    next_lsn: int
+    tx_visible: tuple[bool, bool]
+    tx_applied: tuple[bool, bool]
+    applied_lsn: int
+    journal_lsn: int
+    tx_reply: tuple[str, str]
+    pin_held: tuple[bool, bool]
     reconciled: bool
+    stale_refused: bool
 
 
-def check_m20(mutant: str = "none", max_depth: int = 7) -> dict[str, Any]:
-    allowed = ("none", "visible-after-cancel", "abandoned-pin")
+def check_m20(mutant: str = "none") -> dict[str, Any]:
+    allowed = (
+        "none",
+        "visible-after-cancel",
+        "abandoned-pin",
+        "commit-stale-gen-after-remount",
+        "drop-pin-before-durable",
+        "journal-ahead-of-apply",
+    )
     if mutant not in allowed:
         raise ValueError(f"unsupported M20 mutant: {mutant}")
-    bounds = {"staged_mutations": 2, "max_depth": max_depth}
-    init = M20State("Staged", "Staged", False, False, False, False, "None", "None", True, True, False)
+    bounds = {"staged_mutations": 2, "server_gens": [1, 2]}
+    init = M20State(
+        1, True, (False, False), (0, 0), (0, 0), ("Pending", "Pending"),
+        (0, 0), 1, (False, False), (False, False), 0, 0,
+        ("None", "None"), (False, False), False, False,
+    )
     visited: set[M20State] = {init}
     queue: deque[tuple[M20State, list[str]]] = deque([(init, [])])
     transitions = 0
     cancel_reconciled = 0
+    remount_stale_fenced = 0
 
     def check_inv(st: M20State) -> tuple[str, str] | None:
-        for idx, (dec, vis, jrn, rep) in enumerate((
-            (st.tx0_dec, st.tx0_vis, st.tx0_jrn, st.tx0_rep),
-            (st.tx1_dec, st.tx1_vis, st.tx1_jrn, st.tx1_rep),
-        )):
-            committed = dec == "Committed"
-            if vis != committed or jrn != committed:
-                return (
-                    f"M20:InvTx{idx}Agreement",
-                    f"tx{idx} disagrees: dec={dec} visible={vis} journal={jrn} reply={rep}",
-                )
-            if (rep == "Ok" and not committed) or (rep == "Cancelled" and dec != "Aborted"):
-                return (
-                    f"M20:InvTx{idx}Agreement",
-                    f"tx{idx} reply={rep} contradicts dec={dec}",
-                )
-        if st.tx1_jrn and st.tx0_dec == "Staged":
-            return (
-                "M20:InvContiguousJournalPrefix",
-                f"tx1 journalled while tx0 is still {st.tx0_dec}",
-            )
-        if st.reconciled and (st.pin0 or st.pin1):
-            return ("M20:InvNoAbandonedPin", f"provisional pin abandoned after reconciliation (pin0={st.pin0}, pin1={st.pin1})")
+        for t in (0, 1):
+            dec = st.tx_decision[t]
+            vis = st.tx_visible[t]
+            rep = st.tx_reply[t]
+            if vis != (dec == "Committed"):
+                return ("M20:InvTxDecisionAgreement", f"tx{t} visible={vis} disagrees with dec={dec}")
+            if dec == "Aborted" and (vis or st.tx_lsn[t] != 0 or st.tx_applied[t]):
+                return ("M20:InvTxDecisionAgreement", f"aborted tx{t} leaked visibility/lsn/apply")
+            if (rep == "Ok" and not (dec == "Committed" and vis)) or (rep == "Cancelled" and not (dec == "Aborted" and not vis)):
+                return ("M20:InvTxDecisionAgreement", f"tx{t} reply={rep} contradicts dec={dec}/vis={vis}")
+        if st.journal_lsn > st.applied_lsn or st.applied_lsn >= st.next_lsn:
+            return ("M20:InvContiguousJournalPrefix", f"journal_lsn={st.journal_lsn} applied_lsn={st.applied_lsn} next_lsn={st.next_lsn}")
+        for lsn in range(1, st.journal_lsn + 1):
+            if not any(st.tx_decision[t] == "Committed" and st.tx_lsn[t] == lsn and st.tx_applied[t] for t in (0, 1)):
+                return ("M20:InvContiguousJournalPrefix", f"journal hole at LSN {lsn}")
+        for t in (0, 1):
+            if st.tx_applied[t] and not (st.tx_decision[t] == "Committed" and 1 <= st.tx_lsn[t] <= st.applied_lsn):
+                return ("M20:InvContiguousJournalPrefix", f"tx{t} applied out of contiguous LSN prefix")
+            if st.tx_decision[t] == "Committed" and not (st.tx_prep_gen[t] > 0 and st.tx_prep_gen[t] == st.tx_commit_gen[t]):
+                return ("M20:InvStaleGenFenced", f"tx{t} committed under gen {st.tx_commit_gen[t]} from stale prep gen {st.tx_prep_gen[t]}")
+            if st.tx_decision[t] == "Committed" and st.tx_lsn[t] > st.journal_lsn and not st.pin_held[t]:
+                return ("M20:InvPinSafety", f"tx{t} dropped pin before durable journal coverage")
+        if st.reconciled and any(st.pin_held):
+            return ("M20:InvPinSafety", f"provisional pin abandoned after reconciliation ({st.pin_held})")
         return None
 
     while queue:
         cur, trace = queue.popleft()
-        if cur.reconciled and cur.tx0_dec == "Committed" and cur.tx1_dec == "Aborted":
+        if cur.reconciled and cur.tx_decision[0] == "Committed" and cur.tx_decision[1] == "Aborted":
             cancel_reconciled += 1
-        if len(trace) >= max_depth:
-            continue
+        if cur.stale_refused:
+            remount_stale_fenced += 1
+
         nxt_list: list[tuple[str, M20State]] = []
-        if cur.tx0_dec == "Staged":
-            nxt_list.append((
-                "CommitTx0",
-                cur._replace(tx0_dec="Committed", tx0_vis=True, tx0_jrn=True, tx0_rep="Ok"),
-            ))
-            nxt_list.append((
-                "CancelTx0AtBoundary",
-                cur._replace(tx0_dec="Aborted", tx0_vis=False, tx0_jrn=False, tx0_rep="Cancelled"),
-            ))
-        if cur.tx1_dec == "Staged":
-            if cur.tx0_dec != "Staged":
+        for t in (0, 1):
+            if cur.server_up and cur.tx_decision[t] == "Pending" and not cur.tx_prepared[t]:
+                pr = list(cur.tx_prepared); pr[t] = True
+                pg = list(cur.tx_prep_gen); pg[t] = cur.server_gen
+                ph = list(cur.pin_held); ph[t] = True
+                nxt_list.append((f"PrepareTx({t})", cur._replace(tx_prepared=(pr[0], pr[1]), tx_prep_gen=(pg[0], pg[1]), pin_held=(ph[0], ph[1]))))
+
+            gen_ok = (cur.tx_prep_gen[t] == cur.server_gen) or (mutant == "commit-stale-gen-after-remount")
+            if cur.tx_decision[t] == "Pending" and cur.tx_prepared[t] and gen_ok and cur.next_lsn <= 2:
+                dc = list(cur.tx_decision); dc[t] = "Committed"
+                cg = list(cur.tx_commit_gen); cg[t] = cur.server_gen
+                ls = list(cur.tx_lsn); ls[t] = cur.next_lsn
+                vs = list(cur.tx_visible); vs[t] = True
                 nxt_list.append((
-                    "CommitTx1",
-                    cur._replace(tx1_dec="Committed", tx1_vis=True, tx1_jrn=True, tx1_rep="Ok"),
+                    f"DecideCommit({t})",
+                    cur._replace(
+                        tx_decision=(dc[0], dc[1]),
+                        tx_commit_gen=(cg[0], cg[1]),
+                        tx_lsn=(ls[0], ls[1]),
+                        next_lsn=cur.next_lsn + 1,
+                        tx_visible=(vs[0], vs[1]),
+                    ),
                 ))
-            if mutant == "visible-after-cancel":
-                nxt_list.append((
-                    "CancelTx1_MUTANT_STILL_VISIBLE",
-                    cur._replace(tx1_dec="Aborted", tx1_vis=True, tx1_jrn=False, tx1_rep="Cancelled"),
-                ))
-            else:
-                nxt_list.append((
-                    "CancelTx1AtBoundary",
-                    cur._replace(tx1_dec="Aborted", tx1_vis=False, tx1_jrn=False, tx1_rep="Cancelled"),
-                ))
-        if cur.tx0_dec != "Staged" and cur.tx1_dec != "Staged" and not cur.reconciled:
-            if mutant == "abandoned-pin":
-                nxt_list.append(("ReconcilePins_MUTANT_LEAK", cur._replace(pin0=False, pin1=True, reconciled=True)))
-            else:
-                nxt_list.append(("ReconcilePins", cur._replace(pin0=False, pin1=False, reconciled=True)))
+
+            if cur.tx_decision[t] == "Pending":
+                dc = list(cur.tx_decision); dc[t] = "Aborted"
+                vs = list(cur.tx_visible)
+                if mutant == "visible-after-cancel" and t == 1:
+                    vs[t] = True
+                nxt_list.append((f"CancelAtBoundary({t})", cur._replace(tx_decision=(dc[0], dc[1]), tx_visible=(vs[0], vs[1]))))
+
+            if cur.server_up and cur.tx_decision[t] == "Pending" and cur.tx_prepared[t] and cur.tx_prep_gen[t] < cur.server_gen:
+                dc = list(cur.tx_decision); dc[t] = "Aborted"
+                nxt_list.append((f"RefuseStaleCommit({t})", cur._replace(tx_decision=(dc[0], dc[1]), stale_refused=True)))
+
+            if cur.server_up and cur.tx_decision[t] == "Committed" and not cur.tx_applied[t] and cur.tx_lsn[t] == cur.applied_lsn + 1:
+                ap = list(cur.tx_applied); ap[t] = True
+                nxt_list.append((f"ApplyCommitted({t})", cur._replace(tx_applied=(ap[0], ap[1]), applied_lsn=cur.tx_lsn[t])))
+
+            if cur.tx_decision[t] != "Pending" and cur.tx_reply[t] in ("None", "Lost"):
+                rp = list(cur.tx_reply); rp[t] = "Ok" if cur.tx_decision[t] == "Committed" else "Cancelled"
+                nxt_list.append((f"DeliverReply({t})", cur._replace(tx_reply=(rp[0], rp[1]))))
+
+            if cur.tx_decision[t] != "Pending" and cur.tx_reply[t] == "None":
+                rp = list(cur.tx_reply); rp[t] = "Lost"
+                nxt_list.append((f"LoseReply({t})", cur._replace(tx_reply=(rp[0], rp[1]))))
+
+            if cur.server_up and cur.pin_held[t]:
+                abort_ok = cur.tx_decision[t] == "Aborted" and cur.tx_reply[t] == "Cancelled"
+                commit_dur_ok = (cur.tx_applied[t] and cur.tx_lsn[t] <= cur.journal_lsn) or (mutant == "drop-pin-before-durable")
+                commit_ok = cur.tx_decision[t] == "Committed" and commit_dur_ok and cur.tx_reply[t] == "Ok"
+                if abort_ok or commit_ok:
+                    ph = list(cur.pin_held); ph[t] = False
+                    nxt_list.append((f"ReconcilePin({t})", cur._replace(pin_held=(ph[0], ph[1]))))
+
+        if cur.server_up and (cur.journal_lsn < cur.applied_lsn or (mutant == "journal-ahead-of-apply" and cur.journal_lsn < cur.next_lsn - 1)):
+            nxt_list.append(("CommitJournal", cur._replace(journal_lsn=cur.journal_lsn + 1)))
+
+        if cur.server_up and cur.server_gen == 1 and any(cur.tx_prepared[t] or cur.tx_decision[t] != "Pending" for t in (0, 1)) and not cur.reconciled:
+            ap = (
+                cur.tx_decision[0] == "Committed" and 0 < cur.tx_lsn[0] <= cur.journal_lsn,
+                cur.tx_decision[1] == "Committed" and 0 < cur.tx_lsn[1] <= cur.journal_lsn,
+            )
+            nxt_list.append(("ServerCrash", cur._replace(server_up=False, applied_lsn=cur.journal_lsn, tx_applied=ap)))
+
+        if not cur.server_up and cur.server_gen == 1:
+            nxt_list.append(("RemountFence", cur._replace(server_up=True, server_gen=2)))
+
+        pins_ok = (not any(cur.pin_held)) or (mutant == "abandoned-pin")
+        if cur.server_up and not cur.reconciled and all(
+            cur.tx_decision[t] != "Pending"
+            and cur.tx_reply[t] in ("Ok", "Cancelled")
+            and (cur.tx_decision[t] != "Committed" or cur.tx_lsn[t] <= cur.journal_lsn)
+            for t in (0, 1)
+        ) and pins_ok:
+            nxt_list.append(("FinishReconcile", cur._replace(reconciled=True)))
 
         for act, nxt in nxt_list:
             transitions += 1
@@ -1149,90 +1690,170 @@ def check_m20(mutant: str = "none", max_depth: int = 7) -> dict[str, Any]:
                 return _model_envelope(
                     "M20", mutant, "failed", bounds, len(visited), transitions,
                     viol[0], act, viol[1], [*trace, act],
-                    {"cancel_boundary_reconciled": cancel_reconciled},
+                    {"cancel_boundary_reconciled": cancel_reconciled, "remount_stale_fenced": remount_stale_fenced},
                 )
             if nxt not in visited:
                 visited.add(nxt)
                 queue.append((nxt, [*trace, act]))
 
-    ok = len(visited) >= 8 and cancel_reconciled > 0
+    ok = len(visited) >= 1000 and cancel_reconciled > 0 and remount_stale_fenced > 0
     return _model_envelope(
         "M20", mutant, "passed" if ok else "failed", bounds, len(visited), transitions,
         None if ok else "VacuousExploration", None,
-        "all bounded M20 filesystem publication & pin invariants held" if ok else "vacuous exploration",
+        "all bounded M20 non-atomic publication, crash/remount fence, and pin invariants held" if ok else "vacuous exploration",
         None,
-        {"cancel_boundary_reconciled": cancel_reconciled},
+        {"cancel_boundary_reconciled": cancel_reconciled, "remount_stale_fenced": remount_stale_fenced},
     )
 
 
 # ---------------------------------------------------------------------------
-# M22 (`fos-37m9`): Contract composition & independent trace reconstruction
+# M22 (`fos-37m9`): Contract composition (exact twin of M22_contract_comp.tla)
 # ---------------------------------------------------------------------------
 
 
 class M22State(NamedTuple):
-    scope: int
-    payer_present: bool
-    mem_epoch: int
+    scope_live: tuple[bool, bool]
+    scope_floor: tuple[int, int]
+    private_read: bool
+    client_state: tuple[str, str]
+    client_exec_gen: tuple[int, int]
     exec_gen: int
-    units_spent: int
+    mem_epoch: int
+    desc_refs: frozenset[int]
+    desc_payer: int
+    range_dirty: tuple[bool, bool]
+    range_durable: tuple[bool, bool]
+    seal_state: str
+    seal_payer: int
+    stream_state: str
+    stream_payer: int
+    units_dispatched: int
+    units_confirmed: int
+    units_high_water: int
     crashed: bool
-    outcome: str  # Pending, Recovered, Success, Cancelled, Timeout
-    unit_rewound: bool
+    reader_eligible: tuple[bool, bool]
+    format_version: int
 
 
-def check_m22(mutant: str = "none", max_depth: int = 7) -> dict[str, Any]:
-    allowed = ("none", "lose-cleanup-payer", "rewind-spent-unit")
+def check_m22(mutant: str = "none") -> dict[str, Any]:
+    allowed = (
+        "none",
+        "lose-cleanup-payer",
+        "rewind-spent-unit",
+        "resurrect-stale-client",
+        "seal-with-undurable-range",
+        "upgrade-format-with-reader1",
+    )
     if mutant not in allowed:
         raise ValueError(f"unsupported M22 mutant: {mutant}")
-    bounds = {"scopes": 2, "stream_units": 2, "crashes": 1, "max_depth": max_depth}
-    init = M22State(1, True, 1, 1, 0, False, "Pending", False)
+    bounds = {"scopes": 2, "clients": 2, "ranges": 2, "shared_desc": 1, "stream_units": 2, "crashes": 1, "readers": 2}
+    init_desc_payer = 2 if mutant == "lose-cleanup-payer" else 1
+    init = M22State(
+        (True, True), (0, 0), False, ("Live", "Live"), (1, 1), 1, 1,
+        frozenset({1}), init_desc_payer, (False, False), (False, False),
+        "None", 0, "Open", 1, 0, 0, 0, False, (True, True), 1,
+    )
     visited: set[M22State] = {init}
     queue: deque[tuple[M22State, list[str]]] = deque([(init, [])])
     transitions = 0
     fair_recovered_success = 0
 
+    def scope_is_live(st: M22State, sid: int) -> bool:
+        return sid in (1, 2) and st.scope_live[sid - 1]
+
     def check_inv(st: M22State) -> tuple[str, str] | None:
-        if not st.payer_present:
-            return (
-                "M22:InvCleanupPayerPreserved",
-                f"adapter lost cleanup payer on outcome={st.outcome} (mem_epoch={st.mem_epoch}, exec_gen={st.exec_gen})",
-            )
-        if st.unit_rewound or not (0 <= st.units_spent <= 2):
-            return ("M22:InvMonotoneSpend", f"fallback rewound or overflowed spent units ({st.units_spent})")
+        if st.desc_refs and not scope_is_live(st, st.desc_payer):
+            return ("M22:InvCleanupPayerPreserved", f"shared description held by {sorted(st.desc_refs)} lost live payer scope {st.desc_payer}")
+        if st.seal_state == "Pending" and not scope_is_live(st, st.seal_payer):
+            return ("M22:InvCleanupPayerPreserved", f"pending seal lost live payer scope {st.seal_payer}")
+        if st.stream_state in ("Open", "Uncertain") and not scope_is_live(st, st.stream_payer):
+            return ("M22:InvCleanupPayerPreserved", f"stream {st.stream_state} lost live payer scope {st.stream_payer}")
+        if not (0 <= st.units_dispatched <= 2) or st.units_confirmed > st.units_dispatched or st.units_dispatched < st.units_high_water:
+            return ("M22:InvMonotoneSpend", f"dispatched={st.units_dispatched} confirmed={st.units_confirmed} high_water={st.units_high_water}")
+        if any(st.client_state[i] == "Live" and st.client_exec_gen[i] != st.exec_gen for i in (0, 1)) or (
+            not st.scope_live[1] and st.client_state[0] != "Closed"
+        ):
+            return ("M22:InvNoAuthorityResurrection", f"client_state={st.client_state} client_gen={st.client_exec_gen} exec_gen={st.exec_gen}")
+        if st.seal_state == "Durable" and any(st.range_dirty[i] and not st.range_durable[i] for i in (0, 1)):
+            return ("M22:InvPrefixFloorAndReaderCompat", f"seal Durable with undurable range (dirty={st.range_dirty}, durable={st.range_durable})")
+        if st.private_read and st.scope_floor[0] != 1:
+            return ("M22:InvPrefixFloorAndReaderCompat", f"enclosing scope floor dropped after private read ({st.scope_floor})")
+        if st.reader_eligible[0] and st.format_version != 1:
+            return ("M22:InvPrefixFloorAndReaderCompat", f"format_version={st.format_version} upgraded while reader 1 still eligible")
         return None
 
     while queue:
         cur, trace = queue.popleft()
-        if cur.crashed and cur.outcome == "Success":
+        if cur.crashed and cur.seal_state == "Durable" and cur.stream_state == "Closed" and not cur.scope_live[0]:
             fair_recovered_success += 1
-        if len(trace) >= max_depth:
-            continue
+
         nxt_list: list[tuple[str, M22State]] = []
-        if cur.outcome == "Pending" and cur.units_spent < 2:
-            nxt_list.append(("SpendStreamUnit", cur._replace(units_spent=cur.units_spent + 1)))
-        if cur.outcome == "Pending" and not cur.crashed:
-            if mutant == "rewind-spent-unit" and cur.units_spent > 0:
-                nxt_list.append((
-                    "CrashFallback_MUTANT_REWIND",
-                    cur._replace(crashed=True, mem_epoch=2, units_spent=cur.units_spent - 1, outcome="Recovered", unit_rewound=True),
-                ))
+        if cur.scope_live[1] and not cur.private_read:
+            nxt_list.append(("ReadPrivateInChild", cur._replace(private_read=True, scope_floor=(1, 1))))
+        if 1 in cur.desc_refs and 2 not in cur.desc_refs and cur.client_state == ("Live", "Live") and scope_is_live(cur, cur.desc_payer):
+            nxt_list.append(("ShareDescription", cur._replace(desc_refs=frozenset({1, 2}))))
+        for c in (1, 2):
+            if c in cur.desc_refs and (c != 1 or cur.client_state[0] != "Live" or 2 in cur.desc_refs):
+                rem = cur.desc_refs - {c}
+                nxt_list.append((f"ReleaseDescRef({c})", cur._replace(desc_refs=rem, desc_payer=0 if not rem else cur.desc_payer)))
+        for idx in (0, 1):
+            r = idx + 1
+            if cur.scope_live[0] and not cur.range_dirty[idx] and cur.seal_state == "None":
+                rd = list(cur.range_dirty); rd[idx] = True
+                nxt_list.append((f"DirtyRange({r})", cur._replace(range_dirty=(rd[0], rd[1]))))
+            if cur.range_dirty[idx] and not cur.range_durable[idx]:
+                ru = list(cur.range_durable); ru[idx] = True
+                nxt_list.append((f"FlushRange({r})", cur._replace(range_durable=(ru[0], ru[1]))))
+        if cur.seal_state == "None" and cur.scope_live[0] and cur.range_dirty == (True, True):
+            nxt_list.append(("SubmitSeal", cur._replace(seal_state="Pending", seal_payer=1)))
+        seal_dur_ok = all(not cur.range_dirty[i] or cur.range_durable[i] for i in (0, 1)) or (mutant == "seal-with-undurable-range")
+        if cur.seal_state == "Pending" and scope_is_live(cur, cur.seal_payer) and seal_dur_ok:
+            nxt_list.append(("CompleteSeal", cur._replace(seal_state="Durable", seal_payer=0)))
+        if cur.stream_state == "Open" and scope_is_live(cur, cur.stream_payer) and cur.client_state[0] == "Live" and cur.client_exec_gen[0] == cur.exec_gen and cur.units_dispatched < 2:
+            ud = cur.units_dispatched + 1
+            nxt_list.append(("DispatchStreamUnit", cur._replace(units_dispatched=ud, units_high_water=max(ud, cur.units_high_water))))
+        if cur.stream_state == "Open" and cur.units_confirmed < cur.units_dispatched:
+            nxt_list.append(("ConfirmStreamUnit", cur._replace(units_confirmed=cur.units_confirmed + 1)))
+        if not cur.crashed and cur.scope_live[0] and cur.client_state[0] == "Live":
+            if cur.stream_state == "Open" and cur.units_confirmed < cur.units_dispatched:
+                new_ss, new_sp = "Uncertain", cur.stream_payer
+            elif cur.stream_state == "Open":
+                new_ss, new_sp = "Closed", 0
             else:
-                nxt_list.append((
-                    "InjectCrashAndRecover",
-                    cur._replace(crashed=True, mem_epoch=2, outcome="Recovered"),
-                ))
-        if cur.outcome in ("Pending", "Recovered"):
-            nxt_list.append(("FinishSuccess", cur._replace(outcome="Success")))
-        if cur.outcome == "Pending":
-            nxt_list.append(("FinishCancelled", cur._replace(outcome="Cancelled")))
-            if mutant == "lose-cleanup-payer":
-                nxt_list.append((
-                    "AdapterTimeout_MUTANT_DROP_PAYER",
-                    cur._replace(payer_present=False, outcome="Timeout"),
-                ))
-            else:
-                nxt_list.append(("FinishTimeout", cur._replace(outcome="Timeout")))
+                new_ss, new_sp = cur.stream_state, cur.stream_payer
+            new_ud = 0 if (mutant == "rewind-spent-unit" and cur.units_dispatched > 0) else cur.units_dispatched
+            new_c1 = "Live" if mutant == "resurrect-stale-client" else "Detached"
+            nxt_list.append((
+                "InjectCrashAndRecover",
+                cur._replace(
+                    crashed=True,
+                    mem_epoch=2,
+                    exec_gen=2,
+                    client_state=(new_c1, cur.client_state[1]),
+                    client_exec_gen=(cur.client_exec_gen[0], 2),
+                    stream_state=new_ss,
+                    stream_payer=new_sp,
+                    units_dispatched=new_ud,
+                ),
+            ))
+        if cur.stream_state == "Uncertain" and scope_is_live(cur, cur.stream_payer):
+            nxt_list.append(("ReconcileStream", cur._replace(stream_state="Closed", stream_payer=0)))
+        if cur.stream_state == "Open" and cur.units_dispatched > 0 and cur.units_confirmed == cur.units_dispatched:
+            nxt_list.append(("CloseStreamClean", cur._replace(stream_state="Closed", stream_payer=0)))
+        if cur.scope_live[1] and 1 not in cur.desc_refs and (cur.client_state[0] == "Detached" or cur.stream_state == "Closed"):
+            nxt_list.append((
+                "CloseChildScope",
+                cur._replace(scope_live=(cur.scope_live[0], False), client_state=("Closed", cur.client_state[1])),
+            ))
+        if cur.reader_eligible[0]:
+            nxt_list.append(("RetireReader1", cur._replace(reader_eligible=(False, cur.reader_eligible[1]))))
+        if cur.format_version == 1 and ((not cur.reader_eligible[0]) or mutant == "upgrade-format-with-reader1"):
+            nxt_list.append(("UpgradeFormat", cur._replace(format_version=2)))
+        if cur.scope_live[0] and not cur.scope_live[1] and not cur.desc_refs and cur.seal_state in ("None", "Durable") and cur.stream_state == "Closed":
+            nxt_list.append((
+                "CloseEnclosingScope",
+                cur._replace(scope_live=(False, False), client_state=(cur.client_state[0], "Closed")),
+            ))
 
         for act, nxt in nxt_list:
             transitions += 1
@@ -1247,11 +1868,11 @@ def check_m22(mutant: str = "none", max_depth: int = 7) -> dict[str, Any]:
                 visited.add(nxt)
                 queue.append((nxt, [*trace, act]))
 
-    ok = len(visited) >= 10 and fair_recovered_success > 0
+    ok = len(visited) >= 5000 and fair_recovered_success > 0
     return _model_envelope(
         "M22", mutant, "passed" if ok else "failed", bounds, len(visited), transitions,
         None if ok else "VacuousExploration", None,
-        "all bounded M22 contract-composition invariants held" if ok else "vacuous exploration",
+        "all bounded M22 multi-scope payer, shared-desc, stream-crash, and reader-compat invariants held" if ok else "vacuous exploration",
         None,
         {"fair_recovered_success_states": fair_recovered_success},
     )
@@ -1402,7 +2023,7 @@ def main(argv: list[str] | None = None) -> int:
         choices=("none", "stale-input", "stale-tool", "drop-m22", "forged-count", "wrong-gate"),
     )
 
-    sub.add_parser("lean-check", help="Run real Lean 4 type-check + negative downward-flow control on M7_labels.lean")
+    sub.add_parser("lean-check", help="Run real Lean 4 type-check + 3 negative flow controls on M7_labels.lean")
 
     args = parser.parse_args(argv)
     try:

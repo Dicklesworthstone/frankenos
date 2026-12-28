@@ -73,12 +73,14 @@ EXTENDS Integers, TLC
 CONSTANTS Challenge, MaxObject
 VARIABLES cursor, phase, parent, freeCost, spentCost, escrowCost, cleanupLeft,
           oblState, oblOwner, oblCost, oblSettleCount, activeGuests,
-          objLive, objRevoked, objHome, slotLive, slotGen, slotOwner,
-          slotObj, slotRights, maxGranted, issuedLog, badAccess, granted
+          objLive, objRevoked, objHome, objWrites, writesAtRevoke, slotLive,
+          slotGen, slotOwner, slotObj, slotRights, maxGranted, issuedLog,
+          activeOp, granted
 RV == <<phase, parent, freeCost, spentCost, escrowCost, cleanupLeft,
         oblState, oblOwner, oblCost, oblSettleCount, activeGuests>>
-HV == <<objLive, objRevoked, objHome, slotLive, slotGen, slotOwner,
-        slotObj, slotRights, maxGranted, issuedLog, badAccess>>
+HV == <<objLive, objRevoked, objHome, objWrites, writesAtRevoke, slotLive,
+        slotGen, slotOwner, slotObj, slotRights, maxGranted, issuedLog,
+        activeOp>>
 R == INSTANCE M1_regions WITH Regions <- {0,1,2}, Obligations <- {0,1},
                               RootBudget <- 12, CleanupReserve <- 2
 H == INSTANCE M2_handles WITH Regions <- {1,2}, Slots <- {0,1,2},
@@ -525,11 +527,24 @@ STANDALONE_MODELS = {
         "owner": "NUC.01",
         "bounds": {"Regions": [1, 2], "Slots": [0, 1], "Objects": [0, 1], "MaxGen": 3},
         "invariants": ("TypeOK", "InvRightsNeverGrow", "InvNoStaleOrRevokedAccess"),
-        "actions": ("Create", "Duplicate", "Transfer", "ReleaseEntry", "RevokeObject", "Access"),
+        "actions": (
+            "Create",
+            "Duplicate",
+            "Transfer",
+            "ReleaseEntry",
+            "RevokeObject",
+            "Access",
+            "CompleteAccess",
+            "RefuseReleased",
+            "RefuseStaleGen",
+            "RefuseRevoked",
+            "RefuseInsufficientRights",
+        ),
         "python_twin": "g0_depth_capped",
         "python_note": (
-            "check_lab10.check_m2 runs depth-capped BFS (max_depth=7) over fixed masks rather than "
-            "all 2^5 SUBSET RightsSet masks; standalone TLC exhaustively checks M2_handles.cfg."
+            "check_lab10.check_m2 runs depth-capped BFS (max_depth=7) over a reduced mask "
+            "subset; standalone TLC exhaustively checks M2_handles.cfg with TOCTOU fencing, "
+            "post-revoke mutation tracking, and all four refusal paths."
         ),
         "mutants": (
             (
@@ -553,12 +568,66 @@ STANDALONE_MODELS = {
                 ),
             ),
             (
-                "m2-access-revoked-object",
+                "m2-access-skip-revoked-check",
                 "InvNoStaleOrRevokedAccess",
                 (
                     (
-                        "       IN /\\ slotLive[s] /\\ slotGen[s] = g\n          /\\ ~objRevoked[slotObj[s]]\n          /\\ reqRight \\in slotRights[s]",
-                        "       IN /\\ slotLive[s] /\\ slotGen[s] = g\n          /\\ TRUE\n          /\\ reqRight \\in slotRights[s]",
+                        "KernelAdmitsAccess(s, g, reqRight) ==\n    /\\ slotLive[s]\n    /\\ slotGen[s] = g\n    /\\ ~objRevoked[slotObj[s]]\n    /\\ reqRight \\in slotRights[s]",
+                        "KernelAdmitsAccess(s, g, reqRight) ==\n    /\\ slotLive[s]\n    /\\ slotGen[s] = g\n    /\\ TRUE\n    /\\ reqRight \\in slotRights[s]",
+                    ),
+                ),
+            ),
+            (
+                "m2-access-skip-stale-gen-check",
+                "InvNoStaleOrRevokedAccess",
+                (
+                    (
+                        "KernelAdmitsAccess(s, g, reqRight) ==\n    /\\ slotLive[s]\n    /\\ slotGen[s] = g\n    /\\ ~objRevoked[slotObj[s]]\n    /\\ reqRight \\in slotRights[s]",
+                        "KernelAdmitsAccess(s, g, reqRight) ==\n    /\\ slotLive[s]\n    /\\ TRUE\n    /\\ ~objRevoked[slotObj[s]]\n    /\\ reqRight \\in slotRights[s]",
+                    ),
+                ),
+            ),
+            (
+                "m2-access-skip-live-check",
+                "InvNoStaleOrRevokedAccess",
+                (
+                    (
+                        "KernelAdmitsAccess(s, g, reqRight) ==\n    /\\ slotLive[s]\n    /\\ slotGen[s] = g\n    /\\ ~objRevoked[slotObj[s]]\n    /\\ reqRight \\in slotRights[s]",
+                        "KernelAdmitsAccess(s, g, reqRight) ==\n    /\\ TRUE\n    /\\ slotGen[s] = g\n    /\\ ~objRevoked[slotObj[s]]\n    /\\ reqRight \\in slotRights[s]",
+                    ),
+                    (
+                        "    /\\ slotRights' = [slotRights EXCEPT ![s] = {}]\n    /\\ maxGranted' = [maxGranted EXCEPT ![s] = {}]",
+                        "    /\\ slotRights' = slotRights\n    /\\ maxGranted' = maxGranted",
+                    ),
+                ),
+            ),
+            (
+                "m2-release-without-inflight-fence",
+                "InvNoStaleOrRevokedAccess",
+                (
+                    (
+                        "ReleaseEntry(s) ==\n    /\\ s \\in Slots /\\ slotLive[s]\n    /\\ ~(activeOp.active /\\ activeOp.slot = s)",
+                        "ReleaseEntry(s) ==\n    /\\ s \\in Slots /\\ slotLive[s]\n    /\\ TRUE",
+                    ),
+                ),
+            ),
+            (
+                "m2-access-skip-rights-check",
+                "InvNoStaleOrRevokedAccess",
+                (
+                    (
+                        "KernelAdmitsAccess(s, g, reqRight) ==\n    /\\ slotLive[s]\n    /\\ slotGen[s] = g\n    /\\ ~objRevoked[slotObj[s]]\n    /\\ reqRight \\in slotRights[s]",
+                        "KernelAdmitsAccess(s, g, reqRight) ==\n    /\\ slotLive[s]\n    /\\ slotGen[s] = g\n    /\\ ~objRevoked[slotObj[s]]\n    /\\ TRUE",
+                    ),
+                ),
+            ),
+            (
+                "m2-revoke-without-inflight-fence",
+                "InvNoStaleOrRevokedAccess",
+                (
+                    (
+                        "          /\\ ~(activeOp.active /\\ activeOp.obj = o)",
+                        "          /\\ TRUE",
                     ),
                 ),
             ),
@@ -568,42 +637,79 @@ STANDALONE_MODELS = {
         "stem": "M3_rings",
         "due_gate": "G1",
         "owner": "NUC.07/NUC.08",
-        "bounds": {"MaxCredit": 2},
-        "invariants": ("InvNoLostWake", "InvSingleTerminalReply", "InvNoCompletionAfterClose"),
-        "actions": ("ArmFence", "PublishCompletion", "ParkAfterFence", "WakeAndConsume", "CloseRing"),
+        "bounds": {"Ops": [0, 1], "MaxCredit": 2, "BufGens": [1, 2]},
+        "invariants": (
+            "TypeOK",
+            "InvNoLostWake",
+            "InvSingleTerminalReply",
+            "InvNoCompletionAfterClose",
+            "InvBufferReturnBeforeReuse",
+        ),
+        "actions": (
+            "SubmitOp",
+            "ArmFence",
+            "PublishCompletion",
+            "ControlCancelOp",
+            "RefuseLateCancel",
+            "ParkAfterFence",
+            "WakeAndConsume",
+            "ReturnBuffer",
+            "ReuseReturnedBuffer",
+            "CloseRing",
+        ),
         "python_twin": "g1_exact",
         "mutants": (
+            (
+                "m3-typeok-bufgen-overflow",
+                "TypeOK",
+                (
+                    (
+                        "    /\\ bufGen'   = 2",
+                        "    /\\ bufGen'   = 3",
+                    ),
+                ),
+            ),
             (
                 "m3-sleep-past-wake",
                 "InvNoLostWake",
                 (
                     (
-                        "    /\\ wakePending' = IF armedFence \\/ parked THEN TRUE ELSE wakePending",
-                        "    /\\ wakePending' = wakePending",
+                        '    /\\ wakePending\' = IF armedFence \\/ parked THEN TRUE ELSE wakePending\n    /\\ bufState\'    = IF op = 0 THEN "DeliveredToUser" ELSE bufState',
+                        '    /\\ wakePending\' = wakePending\n    /\\ bufState\'    = IF op = 0 THEN "DeliveredToUser" ELSE bufState',
                     ),
                     (
-                        "    /\\ IF published > consumed \\/ wakePending",
+                        "    /\\ IF cqPublished > cqConsumed \\/ wakePending",
                         "    /\\ IF wakePending",
                     ),
                 ),
             ),
             (
-                "m3-double-consume-reply",
+                "m3-late-cancel-emits-second-cqe",
                 "InvSingleTerminalReply",
                 (
                     (
-                        "    /\\ replyConsumed' = replyConsumed + 1",
-                        "    /\\ replyConsumed' = replyConsumed + 2",
+                        "    /\\ lateCancelDone' = [lateCancelDone EXCEPT ![op] = TRUE]\n    /\\ UNCHANGED <<closed, publishedAtClose, parked, armedFence, wakePending,\n                   cqPublished, cqConsumed, opState, termCount,\n                   bufState, bufGen, bufReused>>",
+                        "    /\\ lateCancelDone' = [lateCancelDone EXCEPT ![op] = TRUE]\n    /\\ termCount'      = [termCount EXCEPT ![op] = @ + 1]\n    /\\ UNCHANGED <<closed, publishedAtClose, parked, armedFence, wakePending,\n                   cqPublished, cqConsumed, opState,\n                   bufState, bufGen, bufReused>>",
                     ),
                 ),
             ),
             (
-                "m3-publish-after-close",
+                "m3-close-with-submitted-op",
                 "InvNoCompletionAfterClose",
                 (
                     (
-                        "    /\\ ~closed /\\ published < MaxCredit",
-                        "    /\\ published < MaxCredit",
+                        '    /\\ \\A op \\in Ops : opState[op] \\in {"Completed", "Cancelled"}\n    /\\ cqPublished = cqConsumed',
+                        "    /\\ TRUE\n    /\\ cqPublished = cqConsumed",
+                    ),
+                ),
+            ),
+            (
+                "m3-reuse-buffer-before-return",
+                "InvBufferReturnBeforeReuse",
+                (
+                    (
+                        '    /\\ ~closed /\\ bufState = "Returned" /\\ bufGen = 2 /\\ ~bufReused',
+                        '    /\\ ~closed /\\ bufState = "DeliveredToUser" /\\ ~bufReused',
                     ),
                 ),
             ),
@@ -613,18 +719,53 @@ STANDALONE_MODELS = {
         "stem": "M4_pager",
         "due_gate": "G1",
         "owner": "NUC.09",
-        "bounds": {"MaxWrites": 2, "MaxEpoch": 2},
-        "invariants": ("InvCompletePrefix", "InvWriteEpochBound", "InvNoFalseClean"),
-        "actions": ("CompleteWrite", "SyncPrefix", "InjectStickyError", "RestartNewEpoch"),
+        "bounds": {"MaxWrites": 2, "MaxEpoch": 2, "OverwriteGens": [1, 2]},
+        "invariants": (
+            "TypeOK",
+            "InvCompletePrefix",
+            "InvEpochOrder",
+            "InvWriteEpochBound",
+            "InvNoFalseClean",
+        ),
+        "actions": (
+            "SubmitWriteTicket",
+            "CompleteWrite",
+            "RejectStaleReply",
+            "OverwriteRange",
+            "TruncateRange2",
+            "SyncPrefix",
+            "InjectStickyError",
+            "RestartNewEpoch",
+        ),
         "python_twin": "g1_exact",
         "mutants": (
+            (
+                "m4-typeok-epoch-overflow",
+                "TypeOK",
+                (
+                    (
+                        "RestartNewEpoch ==\n    /\\ epoch < MaxEpoch\n    /\\ epoch' = epoch + 1",
+                        "RestartNewEpoch ==\n    /\\ epoch <= MaxEpoch\n    /\\ epoch' = epoch + 1",
+                    ),
+                ),
+            ),
             (
                 "m4-sync-across-prefix-hole",
                 "InvCompletePrefix",
                 (
                     (
-                        "    /\\ \\A k \\in 1..cutoff : writeDone[k]",
-                        "    /\\ TRUE",
+                        "    /\\ \\A k \\in 1..cutoff : durableGen[k] = stagedGen[k] /\\ writeEpoch[k] \\in 1..epoch",
+                        "    /\\ durableGen[cutoff] = stagedGen[cutoff] /\\ writeEpoch[cutoff] \\in 1..epoch",
+                    ),
+                ),
+            ),
+            (
+                "m4-durable-exceeds-visible",
+                "InvEpochOrder",
+                (
+                    (
+                        "    /\\ visibleGen'  = [visibleGen EXCEPT ![r] = Max2(@, ticketGen[r])]",
+                        "    /\\ visibleGen'  = visibleGen",
                     ),
                 ),
             ),
@@ -633,8 +774,8 @@ STANDALONE_MODELS = {
                 "InvWriteEpochBound",
                 (
                     (
-                        "    /\\ replyEpoch = epoch",
-                        "    /\\ TRUE",
+                        "    /\\ writeEpoch'  = [writeEpoch EXCEPT ![r] = ticketEpoch[r]]",
+                        "    /\\ writeEpoch'  = [writeEpoch EXCEPT ![r] = MaxEpoch]",
                     ),
                 ),
             ),
@@ -643,8 +784,8 @@ STANDALONE_MODELS = {
                 "InvNoFalseClean",
                 (
                     (
-                        "InjectStickyError ==\n    /\\ ~stickyError\n    /\\ stickyError' = TRUE\n    /\\ dirty' = TRUE",
-                        "InjectStickyError ==\n    /\\ ~stickyError\n    /\\ stickyError' = TRUE\n    /\\ dirty' = FALSE",
+                        "InjectStickyError ==\n    /\\ ~stickyError /\\ dirty\n    /\\ stickyError' = TRUE\n    /\\ dirty'       = TRUE",
+                        "InjectStickyError ==\n    /\\ ~stickyError /\\ dirty\n    /\\ stickyError' = TRUE\n    /\\ dirty'       = FALSE",
                     ),
                 ),
             ),
@@ -654,30 +795,46 @@ STANDALONE_MODELS = {
         "stem": "M5_effects",
         "due_gate": "G1",
         "owner": "SEC.03",
-        "bounds": {"execGen": [1, 2], "permits": 1},
+        "bounds": {"Units": [1, 2], "execGen": [1, 2], "callerPhases": ["Open", "Draining", "Closed"]},
         "invariants": (
+            "TypeOK",
             "InvIntentBeforeDispatch",
             "InvOneUsePerPermit",
             "InvUnknownBlocksSecondDispatch",
             "InvCurrentGenSpend",
+            "InvPrefixRecoveryMonotone",
         ),
         "actions": (
             "RecordIntent",
             "SpendAndDispatch",
+            "RejectStaleGenSpend",
+            "ConfirmReceipt",
             "LoseReply",
-            "CloseCallerWhileUnknown",
-            "ReconcileReceipt",
+            "CallerBeginDrain",
+            "CallerCloseRegion",
+            "ReconcileUnknownConfirmed",
+            "ReconcileUnknownNotExecuted",
             "RotateExecGen",
         ),
         "python_twin": "g1_exact",
         "mutants": (
             (
+                "m5-typeok-execgen-overflow",
+                "TypeOK",
+                (
+                    (
+                        "    /\\ execGen' = 2",
+                        "    /\\ execGen' = 3",
+                    ),
+                ),
+            ),
+            (
                 "m5-dispatch-without-intent",
                 "InvIntentBeforeDispatch",
                 (
                     (
-                        "    /\\ intentDurable /\\ ~permitSpent /\\ permitGen = execGen",
-                        "    /\\ ~permitSpent /\\ permitGen = execGen",
+                        "    /\\ intentDurable[u] /\\ ~permitSpent[u] /\\ permitGen = execGen",
+                        "    /\\ ~permitSpent[u] /\\ permitGen = execGen",
                     ),
                 ),
             ),
@@ -686,18 +843,18 @@ STANDALONE_MODELS = {
                 "InvOneUsePerPermit",
                 (
                     (
-                        "    /\\ intentDurable /\\ ~permitSpent /\\ permitGen = execGen",
-                        "    /\\ intentDurable /\\ permitGen = execGen",
+                        '    /\\ intentDurable[u] /\\ ~permitSpent[u] /\\ permitGen = execGen\n    /\\ outcome \\in {"None", "Confirmed"}\n    /\\ (u = 1 => confirmedPrefix = 0)',
+                        '    /\\ intentDurable[u] /\\ permitGen = execGen\n    /\\ outcome \\in {"None", "Confirmed"}\n    /\\ TRUE',
                     ),
                 ),
             ),
             (
-                "m5-clear-spent-on-unknown",
+                "m5-leave-stream-open-on-unknown",
                 "InvUnknownBlocksSecondDispatch",
                 (
                     (
-                        'LoseReply ==\n    /\\ outcome = "Dispatched"\n    /\\ outcome\' = "Unknown"\n    /\\ UNCHANGED <<intentDurable, execGen, permitGen, spentGen, permitSpent, dispatchCount, callerClosed>>',
-                        'LoseReply ==\n    /\\ outcome = "Dispatched"\n    /\\ outcome\' = "Unknown"\n    /\\ permitSpent\' = FALSE\n    /\\ UNCHANGED <<intentDurable, execGen, permitGen, spentGen, dispatchCount, callerClosed>>',
+                        "    /\\ streamClosed'  = TRUE",
+                        "    /\\ streamClosed'  = FALSE",
                     ),
                 ),
             ),
@@ -706,8 +863,18 @@ STANDALONE_MODELS = {
                 "InvCurrentGenSpend",
                 (
                     (
-                        "    /\\ intentDurable /\\ ~permitSpent /\\ permitGen = execGen",
-                        "    /\\ intentDurable /\\ ~permitSpent",
+                        "    /\\ intentDurable[u] /\\ ~permitSpent[u] /\\ permitGen = execGen",
+                        "    /\\ intentDurable[u] /\\ ~permitSpent[u]",
+                    ),
+                ),
+            ),
+            (
+                "m5-confirm-prefix-ahead-of-dispatch",
+                "InvPrefixRecoveryMonotone",
+                (
+                    (
+                        "ConfirmReceipt ==\n    /\\ outcome = \"Dispatched\" /\\ activeUnit \\in Units\n    /\\ outcome'         = \"Confirmed\"\n    /\\ confirmedPrefix' = activeUnit",
+                        "ConfirmReceipt ==\n    /\\ outcome = \"Dispatched\" /\\ activeUnit \\in Units\n    /\\ outcome'         = \"Confirmed\"\n    /\\ confirmedPrefix' = 2",
                     ),
                 ),
             ),
@@ -717,14 +884,23 @@ STANDALONE_MODELS = {
         "stem": "M17_vm_codevault",
         "due_gate": "G1",
         "owner": "FRM.05/NUC.05",
-        "bounds": {"roots": [0, 1], "generations": [1, 2]},
-        "invariants": ("InvFrameWxorX", "InvNoRetireWhileLiveOrStale"),
+        "bounds": {"roots": [0, 1], "cpus": [0, 1], "generations": [1, 2], "codeGens": [1, 2]},
+        "invariants": (
+            "TypeOK",
+            "InvFrameWxorX",
+            "InvExecRequiresSyncedIcache",
+            "InvNoRetireWhileLiveOrStale",
+        ),
         "actions": (
+            "EnterWalker",
+            "ExitWalker",
             "PinAlias",
             "UnpinAlias",
             "UnmapExecRoot0",
             "ShootdownExecTlb",
             "MapWritableAliasRoot1",
+            "DowngradeAndDrainWriters",
+            "SyncIcacheCpu",
             "FlipRoot1ToReadExec",
             "UnmapExecRoot1",
             "RetireFrame",
@@ -732,12 +908,32 @@ STANDALONE_MODELS = {
         "python_twin": "g1_exact",
         "mutants": (
             (
+                "m17-typeok-codegen-overflow",
+                "TypeOK",
+                (
+                    (
+                        "    /\\ codeGen'       = 2",
+                        "    /\\ codeGen'       = 3",
+                    ),
+                ),
+            ),
+            (
                 "m17-map-rw-with-stale-rx-tlb",
                 "InvFrameWxorX",
                 (
                     (
-                        '    /\\ root1Perm = "None" /\\ root0Perm # "RX" /\\ ~staleExecTlb /\\ ~retired',
-                        '    /\\ root1Perm = "None" /\\ root0Perm # "RX" /\\ ~retired',
+                        '    /\\ root1Perm = "None" /\\ root0Perm # "RX"\n    /\\ (\\A c \\in Cpus : ~cpuExecTlb[c])',
+                        '    /\\ root1Perm = "None" /\\ root0Perm # "RX"\n    /\\ TRUE',
+                    ),
+                ),
+            ),
+            (
+                "m17-flip-without-icache-sync",
+                "InvExecRequiresSyncedIcache",
+                (
+                    (
+                        'FlipRoot1ToReadExec ==\n    /\\ root1Perm = "RO" /\\ root0Perm # "RW"\n    /\\ writerDrained\n    /\\ \\A c \\in Cpus : cpuIcacheGen[c] = codeGen',
+                        'FlipRoot1ToReadExec ==\n    /\\ root1Perm = "RO" /\\ root0Perm # "RW"\n    /\\ writerDrained\n    /\\ TRUE',
                     ),
                 ),
             ),
@@ -746,8 +942,18 @@ STANDALONE_MODELS = {
                 "InvNoRetireWhileLiveOrStale",
                 (
                     (
-                        '    /\\ root0Perm = "None" /\\ root1Perm = "None" /\\ ~staleExecTlb /\\ ~pinnedAlias /\\ ~retired',
-                        '    /\\ root0Perm = "None" /\\ root1Perm = "None" /\\ ~pinnedAlias /\\ ~retired',
+                        'RetireFrame ==\n    /\\ root0Perm = "None" /\\ root1Perm = "None"\n    /\\ (\\A c \\in Cpus : ~cpuExecTlb[c])',
+                        'RetireFrame ==\n    /\\ root0Perm = "None" /\\ root1Perm = "None"\n    /\\ TRUE',
+                    ),
+                ),
+            ),
+            (
+                "m17-retire-while-walker-active",
+                "InvNoRetireWhileLiveOrStale",
+                (
+                    (
+                        "    /\\ ~pinnedAlias /\\ ~walkerActive /\\ ~retired",
+                        "    /\\ ~pinnedAlias /\\ ~retired",
                     ),
                 ),
             ),
@@ -757,22 +963,43 @@ STANDALONE_MODELS = {
         "stem": "M18_dynamic_labels",
         "due_gate": "G1",
         "owner": "SEC.04",
-        "bounds": {"labels": ["Public", "Private"], "peers": 1},
+        "bounds": {"nodes": [1, 2, 3], "cycle": [[1, 2], [2, 1]], "dynamicEdge": [2, 3]},
         "invariants": (
+            "TypeOK",
             "InvRetainedFloorMonotone",
+            "InvJoinAndCutBeforeExposure",
             "InvNoUnackedPublicRelease",
             "InvJoinBeforeRelease",
+            "InvOverflowFailsClosed",
         ),
         "actions": (
+            "AddEdge23",
+            "StartAsyncCopier",
+            "DrainAsyncCopier",
             "EnterChildCtx",
             "ReadPrivateInChild",
             "PopChildCtx",
-            "PropagateToPeerAndAck",
+            "PropagateToPeer",
+            "CutIncompatibleEdge23",
+            "CommitPropagation",
+            "DenyOnOverflow",
+            "QueuePublicRelease",
             "IssueDeclassReceipt",
-            "ReleaseToPublic",
+            "CompletePublicRelease",
+            "DenyPublicRelease",
         ),
         "python_twin": "g1_exact",
         "mutants": (
+            (
+                "m18-typeok-label-overflow",
+                "TypeOK",
+                (
+                    (
+                        "    /\\ activeLabel'   = 1",
+                        "    /\\ activeLabel'   = 2",
+                    ),
+                ),
+            ),
             (
                 "m18-lower-floor-on-pop",
                 "InvRetainedFloorMonotone",
@@ -784,12 +1011,22 @@ STANDALONE_MODELS = {
                 ),
             ),
             (
+                "m18-expose-before-edge-cut",
+                "InvJoinAndCutBeforeExposure",
+                (
+                    (
+                        'CommitPropagation ==\n    /\\ propState = "Propagating"\n    /\\ 2 \\in propVisited\n    /\\ edge23 # "Active"',
+                        'CommitPropagation ==\n    /\\ propState = "Propagating"\n    /\\ 2 \\in propVisited\n    /\\ TRUE',
+                    ),
+                ),
+            ),
+            (
                 "m18-release-without-declass-receipt",
                 "InvNoUnackedPublicRelease",
                 (
                     (
-                        "    /\\ (activeLabel = 0 \\/ (declassReceipt /\\ copierAck))",
-                        "    /\\ (activeLabel = 0 \\/ copierAck)",
+                        '       \\/ (declassReceipt /\\ propState = "Committed" /\\ edge23 # "Active" /\\ copierState # "InFlight")',
+                        '       \\/ (propState = "Committed" /\\ edge23 # "Active" /\\ copierState # "InFlight")',
                     ),
                 ),
             ),
@@ -798,12 +1035,18 @@ STANDALONE_MODELS = {
                 "InvJoinBeforeRelease",
                 (
                     (
-                        "    /\\ ~inChildCtx /\\ activeLabel = 1 /\\ copierAck /\\ ~declassReceipt",
-                        "    /\\ ~inChildCtx /\\ activeLabel = 1 /\\ ~declassReceipt",
+                        'CompletePublicRelease ==\n    /\\ releaseState = "Pending"\n    /\\ \\/ releaseFrozenPublic\n       \\/ (declassReceipt /\\ propState = "Committed" /\\ edge23 # "Active" /\\ copierState # "InFlight")\n    /\\ releaseState\' = "Released"\n    /\\ UNCHANGED <<nodeLabel, activeLabel, retainedFloor, ctxState, edge23,\n                   copierState, propState, propVisited, exposedPrivate,\n                   overflowDenied, releaseFrozenPublic, declassReceipt>>',
+                        'CompletePublicRelease ==\n    /\\ releaseState = "Pending"\n    /\\ IF ~releaseFrozenPublic /\\ propState = "Propagating" /\\ copierState = "InFlight"\n       THEN /\\ propState\'      = "Committed"\n            /\\ declassReceipt\' = TRUE\n            /\\ releaseState\'   = "Released"\n            /\\ UNCHANGED <<nodeLabel, activeLabel, retainedFloor, ctxState, edge23,\n                           copierState, propVisited, exposedPrivate,\n                           overflowDenied, releaseFrozenPublic>>\n       ELSE /\\ \\/ releaseFrozenPublic\n               \\/ (declassReceipt /\\ propState = "Committed" /\\ edge23 # "Active" /\\ copierState # "InFlight")\n            /\\ releaseState\' = "Released"\n            /\\ UNCHANGED <<nodeLabel, activeLabel, retainedFloor, ctxState, edge23,\n                           copierState, propState, propVisited, exposedPrivate,\n                           overflowDenied, releaseFrozenPublic, declassReceipt>>',
                     ),
+                ),
+            ),
+            (
+                "m18-expose-despite-overflow",
+                "InvOverflowFailsClosed",
+                (
                     (
-                        "    /\\ (activeLabel = 0 \\/ (declassReceipt /\\ copierAck))",
-                        "    /\\ (activeLabel = 0 \\/ declassReceipt)",
+                        'DenyOnOverflow ==\n    /\\ propState = "Propagating" /\\ ~exposedPrivate\n    /\\ propState\'      = "Denied"\n    /\\ overflowDenied\' = TRUE\n    /\\ UNCHANGED <<nodeLabel, activeLabel, retainedFloor, ctxState, edge23,\n                   copierState, propVisited, exposedPrivate, releaseState,\n                   releaseFrozenPublic, declassReceipt>>',
+                        'DenyOnOverflow ==\n    /\\ propState = "Propagating" /\\ ~exposedPrivate /\\ 2 \\in propVisited /\\ edge23 # "Active" /\\ copierState # "InFlight"\n    /\\ propState\'      = "Denied"\n    /\\ overflowDenied\' = TRUE\n    /\\ exposedPrivate\' = TRUE\n    /\\ UNCHANGED <<nodeLabel, activeLabel, retainedFloor, ctxState, edge23,\n                   copierState, propVisited, releaseState,\n                   releaseFrozenPublic, declassReceipt>>',
                     ),
                 ),
             ),
@@ -813,24 +1056,54 @@ STANDALONE_MODELS = {
         "stem": "M19_dma_irq",
         "due_gate": "G1",
         "owner": "DRV.01/NET.02/NUC.19",
-        "bounds": {"queueGen": [1, 2], "sharedSlot": 0},
-        "invariants": ("InvNoPrematureDmaReuse", "InvNoLostIrqEdge"),
+        "bounds": {"queues": [0, 1], "queueGen": [1, 2], "sharedSlot": 0},
+        "invariants": (
+            "TypeOK",
+            "InvNoPrematureDmaReuse",
+            "InvResetGroupQuiescence",
+            "InvNoLostIrqEdge",
+        ),
         "actions": (
-            "ResetQueueSameSlot",
+            "TriggerGroupReset",
             "CompleteDelayedDma",
+            "PortQueueOverflow",
             "RetireIotlb",
+            "RetireDevCache",
+            "ReleaseResourcePin",
             "ReuseBufferForNewQueue",
-            "PollAndArmIrq",
+            "DriverDrainAndConsume",
+            "EnterRecheck",
+            "ArmIrqChecked",
         ),
         "python_twin": "g1_exact",
         "mutants": (
+            (
+                "m19-typeok-irqseq-overflow",
+                "TypeOK",
+                (
+                    (
+                        "    /\\ irqSeq'      = irqSeq + 1",
+                        "    /\\ irqSeq'      = 3",
+                    ),
+                ),
+            ),
             (
                 "m19-reuse-while-dma-in-flight",
                 "InvNoPrematureDmaReuse",
                 (
                     (
-                        "    /\\ queueGen = 2 /\\ ~dmaInFlight /\\ iotlbRetired /\\ ~bufferReused",
-                        "    /\\ queueGen = 2 /\\ ~bufferReused",
+                        "    /\\ groupResetPending /\\ queueGen[0] = 2\n    /\\ \\A q \\in Queues : ~dmaInFlight[q]\n    /\\ iotlbRetired /\\ devCacheRetired /\\ ~resPinHeld /\\ ~bufferReused",
+                        "    /\\ groupResetPending /\\ queueGen[0] = 2\n    /\\ ~bufferReused",
+                    ),
+                ),
+            ),
+            (
+                "m19-release-pin-before-dev-cache",
+                "InvResetGroupQuiescence",
+                (
+                    (
+                        "    /\\ iotlbRetired /\\ devCacheRetired /\\ resPinHeld",
+                        "    /\\ iotlbRetired /\\ resPinHeld",
                     ),
                 ),
             ),
@@ -839,8 +1112,8 @@ STANDALONE_MODELS = {
                 "InvNoLostIrqEdge",
                 (
                     (
-                        "       THEN /\\ irqPending' = FALSE /\\ irqArmed' = FALSE",
-                        "       THEN /\\ irqPending' = TRUE /\\ irqArmed' = TRUE",
+                        "    /\\ IF driverCursor = irqSeq /\\ ~portOverflow",
+                        "    /\\ IF TRUE",
                     ),
                 ),
             ),
@@ -850,59 +1123,87 @@ STANDALONE_MODELS = {
         "stem": "M20_fs_publish",
         "due_gate": "G1",
         "owner": "STO.04/STO.05",
-        "bounds": {"stagedMutations": 2},
+        "bounds": {"stagedMutations": 2, "serverGens": [1, 2]},
         "invariants": (
-            "InvTx0Agreement",
-            "InvTx1Agreement",
+            "TypeOK",
+            "InvTxDecisionAgreement",
             "InvContiguousJournalPrefix",
-            "InvNoAbandonedPin",
+            "InvStaleGenFenced",
+            "InvPinSafety",
         ),
         "actions": (
-            "CommitTx0",
-            "CancelTx0AtBoundary",
-            "CancelTx1AtBoundary",
-            "CommitTx1",
-            "ReconcilePins",
+            "PrepareTx",
+            "DecideCommit",
+            "CancelAtBoundary",
+            "RefuseStaleCommit",
+            "ApplyCommitted",
+            "CommitJournal",
+            "DeliverReply",
+            "LoseReply",
+            "ServerCrash",
+            "RemountFence",
+            "ReconcilePin",
+            "FinishReconcile",
         ),
         "python_twin": "g1_exact",
         "mutants": (
             (
-                "m20-tx0-visible-after-cancel",
-                "InvTx0Agreement",
+                "m20-typeok-servergen-overflow",
+                "TypeOK",
                 (
                     (
-                        'CancelTx0AtBoundary ==\n    /\\ tx0Decision = "Staged"\n    /\\ tx0Decision\' = "Aborted"\n    /\\ tx0Journal\' = FALSE\n    /\\ tx0Visible\' = FALSE',
-                        'CancelTx0AtBoundary ==\n    /\\ tx0Decision = "Staged"\n    /\\ tx0Decision\' = "Aborted"\n    /\\ tx0Journal\' = FALSE\n    /\\ tx0Visible\' = TRUE',
+                        "    /\\ serverGen' = 2",
+                        "    /\\ serverGen' = 3",
                     ),
                 ),
             ),
             (
-                "m20-tx1-visible-after-cancel",
-                "InvTx1Agreement",
+                "m20-visible-after-cancel",
+                "InvTxDecisionAgreement",
                 (
                     (
-                        'CancelTx1AtBoundary ==\n    /\\ tx1Decision = "Staged"\n    /\\ tx1Decision\' = "Aborted"\n    /\\ tx1Journal\' = FALSE\n    /\\ tx1Visible\' = FALSE',
-                        'CancelTx1AtBoundary ==\n    /\\ tx1Decision = "Staged"\n    /\\ tx1Decision\' = "Aborted"\n    /\\ tx1Journal\' = FALSE\n    /\\ tx1Visible\' = TRUE',
+                        'CancelAtBoundary(t) ==\n    /\\ t \\in Txs\n    /\\ txDecision[t] = "Pending"\n    /\\ txDecision\' = [txDecision EXCEPT ![t] = "Aborted"]\n    /\\ UNCHANGED <<serverGen, serverUp, txPrepared, txPrepGen, txCommitGen,\n                   txLsn, nextLsn, txVisible, txApplied, appliedLsn, journalLsn,\n                   txReply, pinHeld, reconciled, staleRefused>>',
+                        'CancelAtBoundary(t) ==\n    /\\ t \\in Txs\n    /\\ txDecision[t] = "Pending"\n    /\\ txDecision\' = [txDecision EXCEPT ![t] = "Aborted"]\n    /\\ txVisible\'  = [txVisible EXCEPT ![t] = TRUE]\n    /\\ UNCHANGED <<serverGen, serverUp, txPrepared, txPrepGen, txCommitGen,\n                   txLsn, nextLsn, txApplied, appliedLsn, journalLsn,\n                   txReply, pinHeld, reconciled, staleRefused>>',
                     ),
                 ),
             ),
             (
-                "m20-commit-tx1-before-tx0",
+                "m20-journal-ahead-of-apply",
                 "InvContiguousJournalPrefix",
                 (
                     (
-                        '    /\\ tx1Decision = "Staged" /\\ tx0Decision # "Staged"',
-                        '    /\\ tx1Decision = "Staged"',
+                        "    /\\ journalLsn < appliedLsn",
+                        "    /\\ journalLsn < nextLsn - 1",
+                    ),
+                ),
+            ),
+            (
+                "m20-commit-stale-gen-after-remount",
+                "InvStaleGenFenced",
+                (
+                    (
+                        "    /\\ txPrepGen[t] = serverGen",
+                        "    /\\ TRUE",
+                    ),
+                ),
+            ),
+            (
+                "m20-drop-pin-before-durable",
+                "InvPinSafety",
+                (
+                    (
+                        '       \\/ (txDecision[t] = "Committed" /\\ txApplied[t] /\\ txLsn[t] <= journalLsn /\\ txReply[t] = "Ok")',
+                        '       \\/ (txDecision[t] = "Committed" /\\ txReply[t] = "Ok")',
                     ),
                 ),
             ),
             (
                 "m20-abandoned-pin-after-reconcile",
-                "InvNoAbandonedPin",
+                "InvPinSafety",
                 (
                     (
-                        'ReconcilePins ==\n    /\\ tx0Decision # "Staged" /\\ tx1Decision # "Staged" /\\ ~reconciled\n    /\\ pin0Held\' = FALSE\n    /\\ pin1Held\' = FALSE',
-                        'ReconcilePins ==\n    /\\ tx0Decision # "Staged" /\\ tx1Decision # "Staged" /\\ ~reconciled\n    /\\ pin0Held\' = FALSE\n    /\\ pin1Held\' = TRUE',
+                        "        /\\ ~pinHeld[t]",
+                        "        /\\ TRUE",
                     ),
                 ),
             ),
@@ -912,28 +1213,59 @@ STANDALONE_MODELS = {
         "stem": "M22_contract_comp",
         "due_gate": "G1",
         "owner": "LAB.14-LAB.17",
-        "bounds": {"streamUnits": 2, "crashes": 1},
+        "bounds": {
+            "scopes": 2,
+            "clients": 2,
+            "ranges": 2,
+            "sharedDesc": 1,
+            "streamUnits": 2,
+            "crashes": 1,
+            "readers": 2,
+        },
         "invariants": (
+            "TypeOK",
             "InvCleanupPayerPreserved",
             "InvMonotoneSpend",
             "InvNoAuthorityResurrection",
+            "InvPrefixFloorAndReaderCompat",
         ),
         "actions": (
-            "SpendUnit",
+            "ReadPrivateInChild",
+            "ShareDescription",
+            "ReleaseDescRef",
+            "DirtyRange",
+            "FlushRange",
+            "SubmitSeal",
+            "CompleteSeal",
+            "DispatchStreamUnit",
+            "ConfirmStreamUnit",
             "InjectCrashAndRecover",
-            "FinishSuccess",
-            "FinishCancelled",
-            "FinishTimeout",
+            "ReconcileStream",
+            "CloseStreamClean",
+            "CloseChildScope",
+            "RetireReader1",
+            "UpgradeFormat",
+            "CloseEnclosingScope",
         ),
         "python_twin": "g1_exact",
         "mutants": (
             (
-                "m22-drop-cleanup-payer-on-timeout",
+                "m22-typeok-format-overflow",
+                "TypeOK",
+                (
+                    (
+                        "    /\\ formatVersion' = 2",
+                        "    /\\ formatVersion' = 3",
+                    ),
+                ),
+            ),
+            (
+                "m22-lose-cleanup-payer-on-child-close",
                 "InvCleanupPayerPreserved",
                 (
                     (
-                        'FinishTimeout ==\n    /\\ outcome = "Pending" /\\ authorityLive /\\ payerPresent\n    /\\ authorityLive\' = FALSE\n    /\\ outcome\' = "Timeout"\n    /\\ UNCHANGED <<payerPresent, memEpoch, effectUnitSpent, maxUnitSpent, crashed>>',
-                        'FinishTimeout ==\n    /\\ outcome = "Pending" /\\ authorityLive /\\ payerPresent\n    /\\ authorityLive\' = FALSE\n    /\\ outcome\' = "Timeout"\n    /\\ payerPresent\' = FALSE\n    /\\ UNCHANGED <<memEpoch, effectUnitSpent, maxUnitSpent, crashed>>',
+                        "    /\\ descPayer       = 1   \\* Pre-funded on surviving enclosing scope 1 before fork/transfer",
+                        "    /\\ descPayer       = 2   \\* MUTANT: funded on child scope 2 that closes early",
                     ),
                 ),
             ),
@@ -942,18 +1274,38 @@ STANDALONE_MODELS = {
                 "InvMonotoneSpend",
                 (
                     (
-                        'InjectCrashAndRecover ==\n    /\\ outcome = "Pending" /\\ authorityLive /\\ ~crashed /\\ payerPresent\n    /\\ crashed\' = TRUE\n    /\\ memEpoch\' = 2\n    /\\ outcome\' = "Recovered"\n    /\\ UNCHANGED <<payerPresent, authorityLive, effectUnitSpent, maxUnitSpent>>',
-                        'InjectCrashAndRecover ==\n    /\\ outcome = "Pending" /\\ authorityLive /\\ ~crashed /\\ payerPresent\n    /\\ crashed\' = TRUE\n    /\\ memEpoch\' = 2\n    /\\ outcome\' = "Recovered"\n    /\\ effectUnitSpent\' = 0\n    /\\ UNCHANGED <<payerPresent, authorityLive, maxUnitSpent>>',
+                        "    /\\ UNCHANGED <<scopeLive, scopeFloor, privateRead, descRefs, descPayer,\n                   rangeDirty, rangeDurable, sealState, sealPayer,\n                   unitsDispatched, unitsConfirmed, unitsHighWater,\n                   readerEligible, formatVersion>>",
+                        "    /\\ unitsDispatched' = 0\n    /\\ UNCHANGED <<scopeLive, scopeFloor, privateRead, descRefs, descPayer,\n                   rangeDirty, rangeDurable, sealState, sealPayer,\n                   unitsConfirmed, unitsHighWater,\n                   readerEligible, formatVersion>>",
                     ),
                 ),
             ),
             (
-                "m22-resurrect-authority-on-success",
+                "m22-resurrect-stale-client-on-crash",
                 "InvNoAuthorityResurrection",
                 (
                     (
-                        'FinishSuccess ==\n    /\\ outcome \\in {"Pending", "Recovered"} /\\ authorityLive /\\ payerPresent\n    /\\ authorityLive\' = FALSE',
-                        'FinishSuccess ==\n    /\\ outcome \\in {"Pending", "Recovered"} /\\ authorityLive /\\ payerPresent\n    /\\ authorityLive\' = TRUE',
+                        '    /\\ clientState\'   = [clientState EXCEPT ![1] = "Detached"]',
+                        "    /\\ clientState'   = clientState",
+                    ),
+                ),
+            ),
+            (
+                "m22-seal-with-undurable-range",
+                "InvPrefixFloorAndReaderCompat",
+                (
+                    (
+                        "    /\\ \\A r \\in Ranges : rangeDirty[r] => rangeDurable[r]",
+                        "    /\\ TRUE",
+                    ),
+                ),
+            ),
+            (
+                "m22-upgrade-format-with-reader1",
+                "InvPrefixFloorAndReaderCompat",
+                (
+                    (
+                        "    /\\ formatVersion = 1 /\\ ~readerEligible[1]",
+                        "    /\\ formatVersion = 1",
                     ),
                 ),
             ),

@@ -50,31 +50,49 @@ FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
     ("fos-5j7e-m3-sleep-past-wake", ["model-check", "--model", "M3", "--mutant", "sleep-past-wake"], 1),
     ("fos-5j7e-m3-double-consume-reply", ["model-check", "--model", "M3", "--mutant", "double-consume-reply"], 1),
     ("fos-5j7e-m3-complete-after-close", ["model-check", "--model", "M3", "--mutant", "complete-after-close"], 1),
+    ("fos-5j7e-m3-reuse-buffer-before-return", ["model-check", "--model", "M3", "--mutant", "reuse-buffer-before-return"], 1),
     ("fos-09ht-m4-clean", ["model-check", "--model", "M4", "--mutant", "none"], 0),
     ("fos-09ht-m4-sync-across-hole", ["model-check", "--model", "M4", "--mutant", "sync-across-hole"], 1),
     ("fos-09ht-m4-false-clean-on-error", ["model-check", "--model", "M4", "--mutant", "false-clean-on-error"], 1),
+    ("fos-09ht-m4-durable-exceeds-visible", ["model-check", "--model", "M4", "--mutant", "durable-exceeds-visible"], 1),
+    ("fos-09ht-m4-overwrite-cleaned-by-old-ticket", ["model-check", "--model", "M4", "--mutant", "overwrite-cleaned-by-old-ticket"], 1),
     ("fos-p8wr-m5-clean", ["model-check", "--model", "M5", "--mutant", "none"], 0),
     ("fos-p8wr-m5-redispatch-on-unknown", ["model-check", "--model", "M5", "--mutant", "redispatch-on-unknown"], 1),
     ("fos-p8wr-m5-spend-stale-gen", ["model-check", "--model", "M5", "--mutant", "spend-stale-gen"], 1),
     ("fos-p8wr-m5-dispatch-without-intent", ["model-check", "--model", "M5", "--mutant", "dispatch-without-intent"], 1),
+    ("fos-p8wr-m5-confirm-prefix-without-dispatch", ["model-check", "--model", "M5", "--mutant", "confirm-prefix-without-dispatch"], 1),
     ("fos-4onb-m7-clean", ["model-check", "--model", "M7", "--mutant", "none"], 0),
     ("fos-4onb-m7-asymmetric-join", ["model-check", "--model", "M7", "--mutant", "asymmetric-join"], 1),
     ("fos-4onb-m7-unauthorized-downward-flow", ["model-check", "--model", "M7", "--mutant", "unauthorized-downward-flow"], 1),
+    ("fos-4onb-m7-unauthorized-integrity-rise", ["model-check", "--model", "M7", "--mutant", "unauthorized-integrity-rise"], 1),
+    ("fos-4onb-m7-unauthorized-taint-clear", ["model-check", "--model", "M7", "--mutant", "unauthorized-taint-clear"], 1),
     ("fos-f0zn-m17-clean", ["model-check", "--model", "M17", "--mutant", "none"], 0),
     ("fos-f0zn-m17-stale-exec-alias-wx", ["model-check", "--model", "M17", "--mutant", "stale-exec-alias-wx"], 1),
     ("fos-f0zn-m17-retire-before-shootdown", ["model-check", "--model", "M17", "--mutant", "retire-before-shootdown"], 1),
+    ("fos-f0zn-m17-retire-while-walker-active", ["model-check", "--model", "M17", "--mutant", "retire-while-walker-active"], 1),
+    ("fos-f0zn-m17-flip-without-icache-sync", ["model-check", "--model", "M17", "--mutant", "flip-without-icache-sync"], 1),
     ("fos-o5nk-m18-clean", ["model-check", "--model", "M18", "--mutant", "none"], 0),
     ("fos-o5nk-m18-restore-lower-floor-on-pop", ["model-check", "--model", "M18", "--mutant", "restore-lower-floor-on-pop"], 1),
     ("fos-o5nk-m18-release-before-copier-ack", ["model-check", "--model", "M18", "--mutant", "release-before-copier-ack"], 1),
+    ("fos-o5nk-m18-expose-before-edge-cut", ["model-check", "--model", "M18", "--mutant", "expose-before-edge-cut"], 1),
+    ("fos-o5nk-m18-expose-despite-overflow", ["model-check", "--model", "M18", "--mutant", "expose-despite-overflow"], 1),
     ("fos-lykt-m19-clean", ["model-check", "--model", "M19", "--mutant", "none"], 0),
     ("fos-lykt-m19-reuse-pinned-after-reset", ["model-check", "--model", "M19", "--mutant", "reuse-pinned-after-reset"], 1),
     ("fos-lykt-m19-arm-with-pending-edge", ["model-check", "--model", "M19", "--mutant", "arm-with-pending-edge"], 1),
+    ("fos-lykt-m19-release-pin-before-dev-cache", ["model-check", "--model", "M19", "--mutant", "release-pin-before-dev-cache"], 1),
+    ("fos-lykt-m19-arm-ignoring-port-overflow", ["model-check", "--model", "M19", "--mutant", "arm-ignoring-port-overflow"], 1),
     ("fos-l4ew-m20-clean", ["model-check", "--model", "M20", "--mutant", "none"], 0),
     ("fos-l4ew-m20-visible-after-cancel", ["model-check", "--model", "M20", "--mutant", "visible-after-cancel"], 1),
     ("fos-l4ew-m20-abandoned-pin", ["model-check", "--model", "M20", "--mutant", "abandoned-pin"], 1),
+    ("fos-l4ew-m20-commit-stale-gen-after-remount", ["model-check", "--model", "M20", "--mutant", "commit-stale-gen-after-remount"], 1),
+    ("fos-l4ew-m20-drop-pin-before-durable", ["model-check", "--model", "M20", "--mutant", "drop-pin-before-durable"], 1),
+    ("fos-l4ew-m20-journal-ahead-of-apply", ["model-check", "--model", "M20", "--mutant", "journal-ahead-of-apply"], 1),
     ("fos-37m9-m22-clean", ["model-check", "--model", "M22", "--mutant", "none"], 0),
     ("fos-37m9-m22-lose-cleanup-payer", ["model-check", "--model", "M22", "--mutant", "lose-cleanup-payer"], 1),
     ("fos-37m9-m22-rewind-spent-unit", ["model-check", "--model", "M22", "--mutant", "rewind-spent-unit"], 1),
+    ("fos-37m9-m22-resurrect-stale-client", ["model-check", "--model", "M22", "--mutant", "resurrect-stale-client"], 1),
+    ("fos-37m9-m22-seal-with-undurable-range", ["model-check", "--model", "M22", "--mutant", "seal-with-undurable-range"], 1),
+    ("fos-37m9-m22-upgrade-format-with-reader1", ["model-check", "--model", "M22", "--mutant", "upgrade-format-with-reader1"], 1),
     ("fos-znmx-receipts-valid", ["receipt-check", "--mutate", "none"], 0),
     ("fos-znmx-receipts-stale-input", ["receipt-check", "--mutate", "stale-input"], 1),
     ("fos-znmx-receipts-stale-tool", ["receipt-check", "--mutate", "stale-tool"], 1),
@@ -88,23 +106,41 @@ EXPECTED_VIOLATIONS: dict[str, str] = {
     "fos-5j7e-m3-sleep-past-wake": "M3:InvNoLostWake",
     "fos-5j7e-m3-double-consume-reply": "M3:InvSingleTerminalReply",
     "fos-5j7e-m3-complete-after-close": "M3:InvNoCompletionAfterClose",
+    "fos-5j7e-m3-reuse-buffer-before-return": "M3:InvBufferReturnBeforeReuse",
     "fos-09ht-m4-sync-across-hole": "M4:InvCompletePrefix",
     "fos-09ht-m4-false-clean-on-error": "M4:InvNoFalseClean",
+    "fos-09ht-m4-durable-exceeds-visible": "M4:InvEpochOrder",
+    "fos-09ht-m4-overwrite-cleaned-by-old-ticket": "M4:InvCompletePrefix",
     "fos-p8wr-m5-redispatch-on-unknown": "M5:InvOneUsePerPermit",
     "fos-p8wr-m5-spend-stale-gen": "M5:InvCurrentGenSpend",
     "fos-p8wr-m5-dispatch-without-intent": "M5:InvIntentBeforeDispatch",
+    "fos-p8wr-m5-confirm-prefix-without-dispatch": "M5:InvPrefixRecoveryMonotone",
     "fos-4onb-m7-asymmetric-join": "M7:InvJoinCommutative",
     "fos-4onb-m7-unauthorized-downward-flow": "M7:InvOnlyDeclassificationFlowsDown",
+    "fos-4onb-m7-unauthorized-integrity-rise": "M7:InvOnlyEndorseRaisesIntegrity",
+    "fos-4onb-m7-unauthorized-taint-clear": "M7:InvOnlySanitizeClearsTaint",
     "fos-f0zn-m17-stale-exec-alias-wx": "M17:InvFrameWxorX",
     "fos-f0zn-m17-retire-before-shootdown": "M17:InvNoRetireWhileLiveOrStale",
+    "fos-f0zn-m17-retire-while-walker-active": "M17:InvNoRetireWhileLiveOrStale",
+    "fos-f0zn-m17-flip-without-icache-sync": "M17:InvExecRequiresSyncedIcache",
     "fos-o5nk-m18-restore-lower-floor-on-pop": "M18:InvRetainedFloorMonotone",
     "fos-o5nk-m18-release-before-copier-ack": "M18:InvJoinBeforeRelease",
+    "fos-o5nk-m18-expose-before-edge-cut": "M18:InvJoinAndCutBeforeExposure",
+    "fos-o5nk-m18-expose-despite-overflow": "M18:InvOverflowFailsClosed",
     "fos-lykt-m19-reuse-pinned-after-reset": "M19:InvNoPrematureDmaReuse",
     "fos-lykt-m19-arm-with-pending-edge": "M19:InvNoLostIrqEdge",
-    "fos-l4ew-m20-visible-after-cancel": "M20:InvTx1Agreement",
-    "fos-l4ew-m20-abandoned-pin": "M20:InvNoAbandonedPin",
+    "fos-lykt-m19-release-pin-before-dev-cache": "M19:InvResetGroupQuiescence",
+    "fos-lykt-m19-arm-ignoring-port-overflow": "M19:InvNoLostIrqEdge",
+    "fos-l4ew-m20-visible-after-cancel": "M20:InvTxDecisionAgreement",
+    "fos-l4ew-m20-abandoned-pin": "M20:InvPinSafety",
+    "fos-l4ew-m20-commit-stale-gen-after-remount": "M20:InvStaleGenFenced",
+    "fos-l4ew-m20-drop-pin-before-durable": "M20:InvPinSafety",
+    "fos-l4ew-m20-journal-ahead-of-apply": "M20:InvContiguousJournalPrefix",
     "fos-37m9-m22-lose-cleanup-payer": "M22:InvCleanupPayerPreserved",
     "fos-37m9-m22-rewind-spent-unit": "M22:InvMonotoneSpend",
+    "fos-37m9-m22-resurrect-stale-client": "M22:InvNoAuthorityResurrection",
+    "fos-37m9-m22-seal-with-undurable-range": "M22:InvPrefixFloorAndReaderCompat",
+    "fos-37m9-m22-upgrade-format-with-reader1": "M22:InvPrefixFloorAndReaderCompat",
 }
 
 EXPECTED_RECEIPT_ERRORS: dict[str, str] = {
@@ -166,14 +202,14 @@ def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
 
     # Clean model cases
     checks: dict[str, Callable[[dict[str, Any]], bool]] = {
-        "fos-5j7e-m3-clean": lambda p: p.get("status") == "passed" and int(p.get("park_races_checked", 0)) > 0 and int(p.get("closed_states_reached", 0)) > 0,
-        "fos-09ht-m4-clean": lambda p: p.get("status") == "passed" and int(p.get("out_of_order_states", 0)) > 0 and int(p.get("full_sync_states", 0)) > 0,
-        "fos-p8wr-m5-clean": lambda p: p.get("status") == "passed" and int(p.get("unknown_caller_closed_reconciled", 0)) > 0,
-        "fos-4onb-m7-clean": lambda p: p.get("status") == "passed" and p.get("incomparable_lub_ab") == 3 and p.get("incomparable_lub_ba") == 3 and int(p.get("unauthorized_downward_flows_blocked", 0)) > 0,
-        "fos-f0zn-m17-clean": lambda p: p.get("status") == "passed" and int(p.get("flips_reached", 0)) > 0 and int(p.get("retires_reached", 0)) > 0 and int(p.get("pins_exercised", 0)) > 0,
-        "fos-o5nk-m18-clean": lambda p: p.get("status") == "passed" and int(p.get("popped_with_retained_floor", 0)) > 0 and int(p.get("peer_acked", 0)) > 0,
-        "fos-lykt-m19-clean": lambda p: p.get("status") == "passed" and int(p.get("delayed_dma_past_reset_states", 0)) > 0 and int(p.get("safe_reuses", 0)) > 0,
-        "fos-l4ew-m20-clean": lambda p: p.get("status") == "passed" and int(p.get("cancel_boundary_reconciled", 0)) > 0,
+        "fos-5j7e-m3-clean": lambda p: p.get("status") == "passed" and int(p.get("park_races_checked", 0)) > 0 and int(p.get("closed_states_reached", 0)) > 0 and int(p.get("buf_reuses_checked", 0)) > 0,
+        "fos-09ht-m4-clean": lambda p: p.get("status") == "passed" and int(p.get("out_of_order_states", 0)) > 0 and int(p.get("full_sync_states", 0)) > 0 and int(p.get("stale_rejected_states", 0)) > 0,
+        "fos-p8wr-m5-clean": lambda p: p.get("status") == "passed" and int(p.get("unknown_caller_closed_reconciled", 0)) > 0 and int(p.get("stale_refused_states", 0)) > 0,
+        "fos-4onb-m7-clean": lambda p: p.get("status") == "passed" and p.get("incomparable_lub_ab") == 3 and p.get("incomparable_lub_ba") == 3 and int(p.get("unauthorized_downward_flows_blocked", 0)) > 0 and int(p.get("unauthorized_integrity_rises_blocked", 0)) > 0 and int(p.get("unauthorized_taint_clears_blocked", 0)) > 0,
+        "fos-f0zn-m17-clean": lambda p: p.get("status") == "passed" and int(p.get("flips_reached", 0)) > 0 and int(p.get("retires_reached", 0)) > 0 and int(p.get("pins_exercised", 0)) > 0 and int(p.get("walkers_preempted", 0)) > 0,
+        "fos-o5nk-m18-clean": lambda p: p.get("status") == "passed" and int(p.get("popped_with_retained_floor", 0)) > 0 and int(p.get("peer_acked", 0)) > 0 and int(p.get("edges_cut", 0)) > 0 and int(p.get("overflows_denied", 0)) > 0,
+        "fos-lykt-m19-clean": lambda p: p.get("status") == "passed" and int(p.get("delayed_dma_past_reset_states", 0)) > 0 and int(p.get("safe_reuses", 0)) > 0 and int(p.get("port_overflows_seen", 0)) > 0,
+        "fos-l4ew-m20-clean": lambda p: p.get("status") == "passed" and int(p.get("cancel_boundary_reconciled", 0)) > 0 and int(p.get("remount_stale_fenced", 0)) > 0,
         "fos-37m9-m22-clean": lambda p: p.get("status") == "passed" and int(p.get("fair_recovered_success_states", 0)) > 0,
     }
     fn = checks.get(case_id)
@@ -408,10 +444,13 @@ class Lab10G1UnitTests(unittest.TestCase):
             self.assertIn("lean not found", res.get("reason", ""))
             return
         self.assertEqual(res["status"], "passed", res)
+        self.assertEqual(res["theorems_verified"], 23)
         self.assertEqual(res["positive_exit"], 0)
         self.assertTrue(res["positive_sorry_free"])
         self.assertTrue(res["positive_axioms_clean"])
         self.assertTrue(res["negative_downward_flow_rejected"])
+        self.assertTrue(res["negative_integrity_rise_rejected"])
+        self.assertTrue(res["negative_taint_strip_via_declassify_rejected"])
 
         # Regression controls: empty file, permissive `flowsTo := true`, custom axiom, and missing path.
         with tempfile.TemporaryDirectory() as td:
@@ -427,32 +466,52 @@ class Lab10G1UnitTests(unittest.TestCase):
             self.assertFalse(empty_res["negative_downward_flow_rejected"])
 
             orig = (lab10_g1.MODELS_DIR / "M7_labels.lean").read_text(encoding="utf-8")
-            permissive = tmp / "permissive.lean"
-            permissive.write_text(
-                orig.replace(
-                    "def flowsTo (src dst : Label) : Bool :=\n  (src.bits &&& dst.bits) == src.bits",
-                    "def flowsTo (_src _dst : Label) : Bool := true",
-                ),
-                encoding="utf-8",
+            permissive_src = orig.replace(
+                "def flowsTo (src dst : Label) : Bool :=\n  (src.bits &&& dst.bits) == src.bits",
+                "def flowsTo (_src _dst : Label) : Bool := true",
             )
+            self.assertNotEqual(permissive_src, orig)
+            permissive = tmp / "permissive.lean"
+            permissive.write_text(permissive_src, encoding="utf-8")
             perm_res = lab10_g1.verify_m7_lean(permissive)
             self.assertEqual(perm_res["status"], "failed", perm_res)
             self.assertFalse(perm_res["negative_downward_flow_rejected"])
 
-            cheated = tmp / "cheated.lean"
-            cheated.write_text(
-                orig.replace(
-                    "theorem join_comm (a b : Label) : join a b = join b a := by\n"
-                    "  cases a with | mk ab =>\n"
-                    "  cases b with | mk bb =>\n"
-                    "  simp [join]\n"
-                    "  revert ab bb\n"
-                    "  decide",
-                    "axiom cheat_join_comm (a b : Label) : join a b = join b a\n"
-                    "theorem join_comm (a b : Label) : join a b = join b a := cheat_join_comm a b",
-                ),
-                encoding="utf-8",
+            perm_int_src = orig.replace(
+                "def Integrity.ge (src dst : Integrity) : Bool :=\n  decide (dst.rank <= src.rank)",
+                "def Integrity.ge (_src _dst : Integrity) : Bool := true",
             )
+            self.assertNotEqual(perm_int_src, orig)
+            perm_int = tmp / "permissive_int.lean"
+            perm_int.write_text(perm_int_src, encoding="utf-8")
+            perm_int_res = lab10_g1.verify_m7_lean(perm_int)
+            self.assertEqual(perm_int_res["status"], "failed", perm_int_res)
+            self.assertFalse(perm_int_res["negative_integrity_rise_rejected"])
+
+            perm_taint_src = orig.replace(
+                "def bitSubset (a b : BitVec 2) : Bool :=\n  (a &&& b) == a",
+                "def bitSubset (_a _b : BitVec 2) : Bool := true",
+            )
+            self.assertNotEqual(perm_taint_src, orig)
+            perm_taint = tmp / "permissive_taint.lean"
+            perm_taint.write_text(perm_taint_src, encoding="utf-8")
+            perm_taint_res = lab10_g1.verify_m7_lean(perm_taint)
+            self.assertEqual(perm_taint_res["status"], "failed", perm_taint_res)
+            self.assertFalse(perm_taint_res["negative_taint_strip_via_declassify_rejected"])
+
+            cheated_src = orig.replace(
+                "theorem join_comm (a b : Label) : join a b = join b a := by\n"
+                "  cases a with | mk ab =>\n"
+                "  cases b with | mk bb =>\n"
+                "  simp [join]\n"
+                "  revert ab bb\n"
+                "  decide",
+                "axiom cheat_join_comm (a b : Label) : join a b = join b a\n"
+                "theorem join_comm (a b : Label) : join a b = join b a := cheat_join_comm a b",
+            )
+            self.assertNotEqual(cheated_src, orig)
+            cheated = tmp / "cheated.lean"
+            cheated.write_text(cheated_src, encoding="utf-8")
             cheat_res = lab10_g1.verify_m7_lean(cheated)
             self.assertEqual(cheat_res["status"], "failed", cheat_res)
             self.assertFalse(cheat_res["positive_axioms_clean"])
