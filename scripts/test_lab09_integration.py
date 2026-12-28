@@ -130,7 +130,7 @@ def cell_problem(identity: tuple[str, str], cell: dict, seed: int, iterations: i
             ):
                 return f"frm01 mismatches={observed.get('mismatches')} subs={subs}"
     elif name == "boot_info-efi":
-        layouts = observed.get("layouts") or {}
+        layouts = observed.get("layouts")
         if not isinstance(layouts, dict):
             return f"malformed layouts={layouts!r}"
         div = observed.get("divergences")
@@ -155,11 +155,11 @@ def cell_problem(identity: tuple[str, str], cell: dict, seed: int, iterations: i
         if observed.get("legacy_substitution_refused") is not True:
             return f"legacy_substitution_refused={observed.get('legacy_substitution_refused')}"
     elif name == "handle_ops-campaign":
-        corpus = observed.get("corpus") or {}
+        corpus = observed.get("corpus")
         cov = corpus.get("coverage") if isinstance(corpus, dict) else None
-        cov = cov if isinstance(cov, dict) else {}
         if (
             not isinstance(corpus, dict)
+            or not isinstance(cov, dict)
             or corpus.get("status") != "passed"
             or type(corpus.get("cases_run")) is not int or corpus["cases_run"] < 5
             or corpus.get("mismatches") != []
@@ -170,7 +170,7 @@ def cell_problem(identity: tuple[str, str], cell: dict, seed: int, iterations: i
             return f"corpus invalid: {corpus}"
         if observed.get("unfuzzed_target_refused") is not True:
             return f"unfuzzed_target_refused={observed.get('unfuzzed_target_refused')}"
-        camp = observed.get("campaign") or {}
+        camp = observed.get("campaign")
         if (
             not isinstance(camp, dict)
             or camp.get("status") != "passed"
@@ -178,6 +178,7 @@ def cell_problem(identity: tuple[str, str], cell: dict, seed: int, iterations: i
             or type(camp.get("iterations")) is not int or camp.get("iterations") != iterations
             or not isinstance(camp.get("campaign_digest"), str)
             or not re.fullmatch(r"[0-9a-f]{64}", camp["campaign_digest"])
+            or camp["campaign_digest"] == "0" * 64
         ):
             return f"campaign invalid: {camp}"
         for target in ("boot_info", "handle_ops"):
@@ -234,8 +235,9 @@ def match_inventory(
             code = "ReadinessSubstituted" if cell.get("producer") == READINESS else "WrongProducer"
             bad(code, cell, producer, cell.get("producer"))
             continue
-        if cell.get("run") not in runs:
-            bad("StaleResult", cell, "a run launched by this integration", cell.get("run"))
+        run_val = cell.get("run")
+        if not isinstance(run_val, str) or not run_val or run_val not in runs:
+            bad("StaleResult", cell, "a run launched by this integration", run_val)
             continue
         if cell.get("tree") not in valid_trees:
             bad("StaleResult", cell, "this checkout's tree", cell.get("tree"))
@@ -276,14 +278,51 @@ def match_inventory(
     return out
 
 
+def _blob_contains(blob: bytes | str | None, needle: bytes) -> bool:
+    if not blob:
+        return False
+    if isinstance(blob, str):
+        blob = blob.encode("utf-8", errors="replace")
+    return needle in blob
+
+
+def is_legacy_substitution_refused(rc2: int | None, rep2: object, rc1: int | None, rep1: object) -> bool:
+    return (
+        rc2 == 1
+        and isinstance(rep2, dict)
+        and rep2.get("code") == "LoaderDivergence"
+        and type(rep2.get("step")) is int
+        and rep2.get("step") == 2
+        and rc1 == 1
+        and isinstance(rep1, dict)
+        and rep1.get("code") == "LoaderDivergence"
+        and type(rep1.get("step")) is int
+        and rep1.get("step") == 1
+    )
+
+
+def is_unfuzzed_target_refused(rc_o: int | None, rep_o: object) -> bool:
+    if rc_o != 1 or not isinstance(rep_o, dict) or rep_o.get("status") != "failed":
+        return False
+    cov = rep_o.get("coverage")
+    if not isinstance(cov, dict):
+        return False
+    unfuzzed = cov.get("unfuzzed_targets")
+    return isinstance(unfuzzed, list) and all(isinstance(x, str) for x in unfuzzed) and "handle_ops" in unfuzzed
+
+
 def run_cli(cmd: list[str], canary: str, timeout: int = 300) -> tuple[int | None, dict | None, bytes, bool, int]:
     started = time.monotonic()
     env = {**os.environ, "FOS_LAB09_INT_CANARY": canary}
+    needle = canary.encode("utf-8")
     try:
-        proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
+        proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        leaked = _blob_contains(exc.stdout, needle) or _blob_contains(exc.stderr, needle)
+        return None, None, b"", leaked, int((time.monotonic() - started) * 1000)
+    except OSError:
         return None, None, b"", False, int((time.monotonic() - started) * 1000)
-    leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
+    leaked = needle in proc.stdout or needle in proc.stderr
     try:
         parsed = base._strict_json_loads(proc.stdout)
     except (ValueError, UnicodeDecodeError, RecursionError):
@@ -402,14 +441,18 @@ def main(argv: list[str] | None = None) -> int:
     ) -> dict | None:
         started = time.monotonic()
         env = {**os.environ, "FOS_LAB09_INT_CANARY": canary}
+        needle = canary.encode("utf-8")
         try:
-            proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout)
+            proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout, check=False)
             rc: int | None = proc.returncode
             summary = base.last_json(proc.stdout)
             stderr_tail = proc.stderr[-2000:]
             leaked = canary in proc.stdout or canary in proc.stderr
-        except subprocess.TimeoutExpired:
-            rc, summary, stderr_tail, leaked = None, None, f"did not finish within {timeout}s", False
+        except subprocess.TimeoutExpired as exc:
+            leaked = _blob_contains(exc.stdout, needle) or _blob_contains(exc.stderr, needle)
+            rc, summary, stderr_tail = None, None, f"did not finish within {timeout}s"
+        except OSError as exc:
+            rc, summary, stderr_tail, leaked = None, None, f"failed to invoke: {exc}", False
         elapsed = int((time.monotonic() - started) * 1000)
         res = (
             "failed"
@@ -434,11 +477,14 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         if rc == 2 or rc is None:
-            unrun.append(f"{scope}/{name}")
+            if not leaked:
+                unrun.append(f"{scope}/{name}")
             return None
         if summary is None:
             return None
-        runs.add(str(summary.get("run")))
+        run_val = summary.get("run")
+        if isinstance(run_val, str) and run_val:
+            runs.add(run_val)
         passed = summary.get("cases_passed", summary.get("cells_matched"))
         total = summary.get("cases_expected", summary.get("cases_total", summary.get("cells_expected")))
         cells.append(
@@ -544,29 +590,28 @@ def main(argv: list[str] | None = None) -> int:
     rc1, rep1, _, leak1, el1 = run_cli([str(bins["fuzz"]), "loader-replay", "x86_64", str(sub_step1)], canary, timeout=120)
     efi_elapsed += el2 + el1
     efi_leaked = efi_leaked or leak2 or leak1
-    legacy_refused = (
-        rc2 == 1
-        and isinstance(rep2, dict)
-        and rep2.get("code") == "LoaderDivergence"
-        and rep2.get("step") == 2
-        and rc1 == 1
-        and isinstance(rep1, dict)
-        and rep1.get("code") == "LoaderDivergence"
-        and rep1.get("step") == 1
-    )
+    if rc2 is None or rc1 is None:
+        efi_unrun = True
+    legacy_refused = is_legacy_substitution_refused(rc2, rep2, rc1, rep1)
     efi_observed = dict(
         layouts=efi_layouts,
-        total_cases=sum(int(r.get("cases_run") or 0) for r in efi_layouts.values()),
-        divergences=0 if (not efi_failed and not efi_unrun) else 1,
+        total_cases=sum(
+            r["cases_run"]
+            for r in efi_layouts.values()
+            if isinstance(r, dict) and type(r.get("cases_run")) is int
+        ),
+        divergences=0 if (not efi_failed and not efi_unrun and not efi_leaked) else 1,
         legacy_substitution_refused=legacy_refused,
         legacy_step2=rep2,
         legacy_step1=rep1,
     )
     efi_status = (
-        "did-not-run"
+        "failed"
+        if efi_leaked
+        else "did-not-run"
         if efi_unrun
         else "passed"
-        if (not efi_failed and legacy_refused and not efi_leaked)
+        if (not efi_failed and legacy_refused)
         else "failed"
     )
     efi_replay_cmd = [str(bins["fuzz"]), "loader-replay", "x86_64", str(x86_corpus_path)]
@@ -582,7 +627,7 @@ def main(argv: list[str] | None = None) -> int:
             result=efi_status,
         )
     )
-    if efi_unrun:
+    if efi_status == "did-not-run":
         unrun.append("fuzz/boot_info-efi")
     else:
         cells.append(
@@ -609,12 +654,7 @@ def main(argv: list[str] | None = None) -> int:
     rc_f, rep_f, _, leak_f, el_f = run_cli(camp_cmd, canary, timeout=300)
     camp_leaked = leak_c or leak_o or leak_f
     camp_unrun = any(x is None for x in (rc_c, rep_c, rc_o, rep_o, rc_f, rep_f))
-    unfuzzed_refused = (
-        rc_o == 1
-        and isinstance(rep_o, dict)
-        and rep_o.get("status") == "failed"
-        and "handle_ops" in ((rep_o.get("coverage") or {}).get("unfuzzed_targets") or [])
-    )
+    unfuzzed_refused = is_unfuzzed_target_refused(rc_o, rep_o)
     camp_observed = dict(
         corpus=rep_c,
         unfuzzed_target_refused=unfuzzed_refused,
@@ -622,10 +662,12 @@ def main(argv: list[str] | None = None) -> int:
         campaign=rep_f,
     )
     camp_status = (
-        "did-not-run"
+        "failed"
+        if camp_leaked
+        else "did-not-run"
         if camp_unrun
         else "passed"
-        if (rc_c == 0 and rc_f == 0 and unfuzzed_refused and not camp_leaked)
+        if (rc_c == 0 and rc_f == 0 and unfuzzed_refused)
         else "failed"
     )
     events.append(
@@ -640,7 +682,7 @@ def main(argv: list[str] | None = None) -> int:
             result=camp_status,
         )
     )
-    if camp_unrun:
+    if camp_status == "did-not-run":
         unrun.append("fuzz/handle_ops-campaign")
     else:
         cells.append(
@@ -998,6 +1040,40 @@ class Lab09IntegrationUnitTests(unittest.TestCase):
             mismatches=[], substitutions_rejected={"readiness-for-frm02": "false"}
         )
         self.assertEqual(self.codes(cells_str, trees_s, runs_s), [("FailedResult", "product", "FRM.01")])
+
+    def test_all_zero_campaign_digest_and_non_string_run_fail_closed(self) -> None:
+        cells, trees, runs = _inventory()
+        idx = _find(cells, "fuzz", "handle_ops-campaign")
+        camp = dict(cells[idx]["observed"]["campaign"], campaign_digest="0" * 64)
+        cells[idx]["observed"] = dict(cells[idx]["observed"], campaign=camp)
+        self.assertEqual(self.codes(cells, trees, runs), [("FailedResult", "fuzz", "handle_ops-campaign")])
+
+        cells2, trees2, runs2 = _inventory()
+        cells2[_find(cells2, "product", "NUC.01")]["run"] = ""
+        self.assertEqual(self.codes(cells2, trees2, runs2 | {""}), [("StaleResult", "product", "NUC.01")])
+
+    def test_legacy_and_unfuzzed_refusal_helpers_reject_bool_step_and_string_targets(self) -> None:
+        good2 = {"code": "LoaderDivergence", "step": 2}
+        good1 = {"code": "LoaderDivergence", "step": 1}
+        self.assertTrue(is_legacy_substitution_refused(1, good2, 1, good1))
+        self.assertFalse(is_legacy_substitution_refused(1, good2, 1, {"code": "LoaderDivergence", "step": True}))
+        self.assertTrue(is_unfuzzed_target_refused(1, {"status": "failed", "coverage": {"unfuzzed_targets": ["handle_ops"]}}))
+        self.assertFalse(is_unfuzzed_target_refused(1, {"status": "failed", "coverage": {"unfuzzed_targets": "handle_ops"}}))
+        self.assertFalse(is_unfuzzed_target_refused(1, {"status": "failed", "coverage": ["bad"]}))
+
+    def test_run_cli_detects_canary_leak_on_timeout_and_handles_oserror(self) -> None:
+        from unittest import mock
+
+        canary = "CANARY_TEST_123"
+        timeout_exc = subprocess.TimeoutExpired(["x"], 1, output=b"leaked " + canary.encode(), stderr=b"")
+        with mock.patch.object(subprocess, "run", side_effect=timeout_exc):
+            rc, parsed, _, leaked, _ = run_cli(["x"], canary, timeout=1)
+        self.assertIsNone(rc)
+        self.assertIsNone(parsed)
+        self.assertTrue(leaked)
+
+        rc2, parsed2, raw2, leaked2, _ = run_cli(["/nonexistent/fos-missing-bin-xyz"], canary, timeout=1)
+        self.assertEqual((rc2, parsed2, raw2, leaked2), (None, None, b"", False))
 
 
 if __name__ == "__main__":

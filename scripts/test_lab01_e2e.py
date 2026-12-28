@@ -135,8 +135,9 @@ def sha256_file(path: Path) -> str:
 
 def safe_scratch_base() -> Path:
     candidates: list[Path] = []
-    if os.environ.get("BIG_SCRATCH"):
-        candidates.append(Path(os.environ["BIG_SCRATCH"]))
+    raw_scratch = os.environ.get("BIG_SCRATCH", "").strip()
+    if raw_scratch:
+        candidates.append(Path(raw_scratch))
     candidates.append(Path("/Volumes/SANDISK_SSD/scratch"))
     candidates.append(Path(tempfile.gettempdir()))
     for candidate in candidates:
@@ -350,13 +351,16 @@ def reconcile_inventory(
 
         # 2. Readiness-for-product substitution rejection (explicit fos-oul gate).
         obs = rec.get("observations")
-        obs_list = obs if isinstance(obs, list) and all(isinstance(x, str) for x in obs) else []
+        obs_valid = isinstance(obs, list) and all(isinstance(x, str) for x in obs)
+        has_seam_row = isinstance(obs, list) and any(
+            isinstance(item, str) and item.startswith("row=seam ") for item in obs
+        )
         if spec["role"] == "product":
             is_readiness_sub = (
                 rec.get("role") == "readiness"
                 or rec.get("bead") in READINESS_BEADS
                 or rec.get("embedding") == "Contract"
-                or any(item.startswith("row=seam ") for item in obs_list)
+                or has_seam_row
             )
             if is_readiness_sub:
                 failed_cells.append(sid)
@@ -406,16 +410,22 @@ def reconcile_inventory(
             first_mismatch = first_mismatch or f"stale_digest:{sid}"
             continue
 
+        if not obs_valid:
+            failed_cells.append(sid)
+            first_mismatch = first_mismatch or f"malformed_observations:{sid}"
+            continue
+        obs_list = obs
         prefix = spec["observation_prefix"]
         if len(obs_list) < spec["min_observations"]:
-            unrun_cells.append(sid)
+            failed_cells.append(sid)
             first_mismatch = first_mismatch or f"insufficient_observations:{sid}"
             continue
         if not all(item.startswith(prefix) for item in obs_list):
             failed_cells.append(sid)
             first_mismatch = first_mismatch or f"foreign_observation_prefix:{sid}"
             continue
-        if rec.get("observed_count") != len(obs_list):
+        obs_count = rec.get("observed_count")
+        if type(obs_count) is not int or obs_count != len(obs_list):
             failed_cells.append(sid)
             first_mismatch = first_mismatch or f"count_mismatch:{sid}"
             continue
@@ -514,14 +524,20 @@ def export_git_tree(mode: str, scratch: Path) -> tuple[str, str, Path, list[str]
         stdout=subprocess.PIPE,
     )
     assert archive.stdout is not None
-    extract = subprocess.run(
-        ["tar", "-xf", "-", "-C", str(export_dir)],
-        stdin=archive.stdout,
-        capture_output=True,
-        timeout=60,
-        check=False,
-    )
-    archive.stdout.close()
+    try:
+        extract = subprocess.run(
+            ["tar", "-xf", "-", "-C", str(export_dir)],
+            stdin=archive.stdout,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    except Exception:
+        archive.kill()
+        archive.wait(timeout=10)
+        raise
+    finally:
+        archive.stdout.close()
     arc_rc = archive.wait(timeout=60)
     if arc_rc != 0 or extract.returncode != 0:
         raise RuntimeError(f"git archive export failed (arc={arc_rc}, tar={extract.returncode})")
@@ -654,28 +670,40 @@ def run_lab02_fresh_process_replay(
     observations: list[str] = []
     reproducer: dict[str, Any] | None = None
 
+    def _run_tool(
+        cmd: list[str], *, data: bytes | None = None
+    ) -> tuple[subprocess.CompletedProcess[bytes] | None, str | None, str | None]:
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(bin_dir),
+                input=data,
+                capture_output=True,
+                timeout=60,
+                env=env,
+                check=False,
+            )
+            return proc, None, None
+        except subprocess.TimeoutExpired:
+            return None, FAIL, f"{cmd[0].lstrip('./')}_timeout"
+        except OSError:
+            return None, MISSING, f"{cmd[0].lstrip('./')}_unavailable"
+
     # 1. `budgets` profile: exercises metered Simulated `fos-seam` ServiceTraffic + QueuedService!
-    p1 = subprocess.run(
-        ["./fos-lab", "budgets"],
-        cwd=str(bin_dir),
-        capture_output=True,
-        timeout=60,
-        env=env,
-        check=False,
-    )
-    p2 = subprocess.run(
-        ["./fos-lab", "budgets"],
-        cwd=str(bin_dir),
-        capture_output=True,
-        timeout=60,
-        env=env,
-        check=False,
-    )
+    p1, st_err, reason_err = _run_tool(["./fos-lab", "budgets"])
+    if p1 is None:
+        return st_err or FAIL, observations, reason_err, None
+    p2, st_err, reason_err = _run_tool(["./fos-lab", "budgets"])
+    if p2 is None:
+        return st_err or FAIL, observations, reason_err, None
     if p1.returncode != 0 or p2.returncode != 0 or p1.stderr or p2.stderr:
         return FAIL, observations, "budgets_capture_failed", None
     if p1.stdout != p2.stdout or not p1.stdout:
         return FAIL, observations, "budgets_nondeterministic", None
-    trace_text = p1.stdout.decode("utf-8")
+    try:
+        trace_text = p1.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return FAIL, observations, "budgets_non_utf8", None
     trace_sha = sha256_bytes(p1.stdout)
     if "case=ServiceTraffic\n" not in trace_text or "case=QueuedService\n" not in trace_text:
         return FAIL, observations, "budgets_missing_seam_cases", None
@@ -683,15 +711,9 @@ def run_lab02_fresh_process_replay(
         f"row=lab02 profile=budgets deterministic=1 lines={len(trace_text.splitlines())} sha256={trace_sha[:16]}"
     )
 
-    clean = subprocess.run(
-        ["./spark-replay", "budgets"],
-        cwd=str(bin_dir),
-        input=p1.stdout,
-        capture_output=True,
-        timeout=60,
-        env=env,
-        check=False,
-    )
+    clean, st_err, reason_err = _run_tool(["./spark-replay", "budgets"], data=p1.stdout)
+    if clean is None:
+        return st_err or FAIL, observations, reason_err, None
     if clean.returncode != 0 or clean.stderr or clean.stdout != b"Simulated campaign replayed byte for byte\n":
         return FAIL, observations, "budgets_clean_replay_failed", None
     observations.append("row=lab02 profile=budgets clean_replay=ok")
@@ -706,15 +728,9 @@ def run_lab02_fresh_process_replay(
     expected_line = hit_indices[0]
     perturbed_text = trace_text.replace(old_tok, new_tok, 1)
     perturbed_bytes = perturbed_text.encode("utf-8")
-    pert = subprocess.run(
-        ["./spark-replay", "budgets"],
-        cwd=str(bin_dir),
-        input=perturbed_bytes,
-        capture_output=True,
-        timeout=60,
-        env=env,
-        check=False,
-    )
+    pert, st_err, reason_err = _run_tool(["./spark-replay", "budgets"], data=perturbed_bytes)
+    if pert is None:
+        return st_err or FAIL, observations, reason_err, None
     stderr_str = pert.stderr.decode(errors="replace")
     if pert.returncode != 1 or pert.stdout or f"budget replay diverged at line {expected_line}" not in stderr_str:
         return FAIL, observations, f"budgets_perturbation_missed:line={expected_line}", None
@@ -736,42 +752,31 @@ def run_lab02_fresh_process_replay(
     )
 
     # 2. `unified` profile: LAB.02 unified scheduler + I/O + timer + task wake replay + perturbation.
-    u_cap = subprocess.run(
-        ["./fos-lab", "unified"],
-        cwd=str(bin_dir),
-        capture_output=True,
-        timeout=60,
-        env=env,
-        check=False,
-    )
+    u_cap, st_err, reason_err = _run_tool(["./fos-lab", "unified"])
+    if u_cap is None:
+        return st_err or FAIL, observations, reason_err, reproducer
     if u_cap.returncode != 0 or u_cap.stderr or not u_cap.stdout:
         return FAIL, observations, "unified_capture_failed", reproducer
-    u_clean = subprocess.run(
-        ["./spark-replay", "unified"],
-        cwd=str(bin_dir),
-        input=u_cap.stdout,
-        capture_output=True,
-        timeout=60,
-        env=env,
-        check=False,
-    )
+    u_clean, st_err, reason_err = _run_tool(["./spark-replay", "unified"], data=u_cap.stdout)
+    if u_clean is None:
+        return st_err or FAIL, observations, reason_err, reproducer
     if u_clean.returncode != 0 or u_clean.stderr or u_clean.stdout != b"Simulated campaign replayed byte for byte\n":
         return FAIL, observations, "unified_clean_replay_failed", reproducer
-    u_text = u_cap.stdout.decode("utf-8")
+    try:
+        u_text = u_cap.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return FAIL, observations, "unified_non_utf8", reproducer
     u_old = "result=Written(1) byte=66"
     u_new = "result=Cancelled byte=65"
     u_lines = [i + 1 for i, row in enumerate(u_text.splitlines()) if row == u_old]
     if not u_lines:
         return FAIL, observations, "unified_perturbation_anchor_missing", reproducer
-    u_pert = subprocess.run(
+    u_pert, st_err, reason_err = _run_tool(
         ["./spark-replay", "unified"],
-        cwd=str(bin_dir),
-        input=u_text.replace(u_old, u_new, 1).encode("utf-8"),
-        capture_output=True,
-        timeout=60,
-        env=env,
-        check=False,
+        data=u_text.replace(u_old, u_new, 1).encode("utf-8"),
     )
+    if u_pert is None:
+        return st_err or FAIL, observations, reason_err, reproducer
     if u_pert.returncode != 1 or u_pert.stdout or f"diverged at line {u_lines[0]}" not in u_pert.stderr.decode(errors="replace"):
         return FAIL, observations, f"unified_perturbation_missed:line={u_lines[0]}", reproducer
     observations.append(
@@ -779,34 +784,17 @@ def run_lab02_fresh_process_replay(
     )
 
     # 3. `objects 42` fixed-seed replay + foreign seed 43 refusal.
-    o_cap = subprocess.run(
-        ["./fos-lab", "objects", "42"],
-        cwd=str(bin_dir),
-        capture_output=True,
-        timeout=60,
-        env=env,
-        check=False,
-    )
+    o_cap, st_err, reason_err = _run_tool(["./fos-lab", "objects", "42"])
+    if o_cap is None:
+        return st_err or FAIL, observations, reason_err, reproducer
     if o_cap.returncode != 0 or o_cap.stderr or not o_cap.stdout:
         return FAIL, observations, "objects_capture_failed", reproducer
-    o_clean = subprocess.run(
-        ["./spark-replay", "objects", "42"],
-        cwd=str(bin_dir),
-        input=o_cap.stdout,
-        capture_output=True,
-        timeout=60,
-        env=env,
-        check=False,
-    )
-    o_foreign = subprocess.run(
-        ["./spark-replay", "objects", "43"],
-        cwd=str(bin_dir),
-        input=o_cap.stdout,
-        capture_output=True,
-        timeout=60,
-        env=env,
-        check=False,
-    )
+    o_clean, st_err, reason_err = _run_tool(["./spark-replay", "objects", "42"], data=o_cap.stdout)
+    if o_clean is None:
+        return st_err or FAIL, observations, reason_err, reproducer
+    o_foreign, st_err, reason_err = _run_tool(["./spark-replay", "objects", "43"], data=o_cap.stdout)
+    if o_foreign is None:
+        return st_err or FAIL, observations, reason_err, reproducer
     if (
         o_clean.returncode != 0
         or o_clean.stdout != b"Simulated campaign replayed byte for byte\n"
@@ -1120,6 +1108,72 @@ class Lab01UnitTests(unittest.TestCase):
         self.assertNotIn("CANARY-SECRET-DO-NOT-LEAK-42", rendered)
         self.assertNotIn("0123456789abcdef0123456789abcdef", rendered)
         self.assertIn("budget replay diverged at line 99", repro["diagnostic"])
+
+    def test_malformed_observations_and_readiness_smuggling_fail_closed(self) -> None:
+        # Malformed observations on a PASS receipt must fail (exit 1), never downgrade to unrun (exit 2).
+        bad_obs = [
+            dict(r, observations="not-a-list") if r["subject_id"] == "LAB.02-G0" else r
+            for r in self.receipts
+        ]
+        code, summary = reconcile_inventory(
+            bad_obs, expected_tree=self.tree, expected_run=self.run_id
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(summary["status"], FAIL)
+        self.assertEqual(summary["first_mismatch"], "malformed_observations:LAB.02-G0")
+
+        # Mixing a non-string into `row=seam ` observations must NOT bypass readiness substitution rejection.
+        smuggled = [
+            dict(r, observations=[123, "row=seam case=ready step=0 expected=pending/0 observed=pending/0"])
+            if r["subject_id"] == "HST.01-G0-linux"
+            else r
+            for r in self.receipts
+        ]
+        code2, summary2 = reconcile_inventory(
+            smuggled, expected_tree=self.tree, expected_run=self.run_id
+        )
+        self.assertEqual(code2, 1)
+        self.assertEqual(summary2["first_mismatch"], "readiness_substitution:HST.01-G0-linux")
+
+    def test_empty_passing_receipt_and_non_int_observed_count_fail_closed(self) -> None:
+        empty_pass = [
+            dict(r, observations=[], observed_count=0)
+            if r["subject_id"] == "LAB.02-G0"
+            else r
+            for r in self.receipts
+        ]
+        code, summary = reconcile_inventory(
+            empty_pass, expected_tree=self.tree, expected_run=self.run_id
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(summary["status"], FAIL)
+        self.assertEqual(summary["first_mismatch"], "insufficient_observations:LAB.02-G0")
+
+        float_count = [
+            dict(r, observed_count=float(r["observed_count"]))
+            if r["subject_id"] == "LAB.02-G0"
+            else r
+            for r in self.receipts
+        ]
+        code2, summary2 = reconcile_inventory(
+            float_count, expected_tree=self.tree, expected_run=self.run_id
+        )
+        self.assertEqual(code2, 1)
+        self.assertEqual(summary2["first_mismatch"], "count_mismatch:LAB.02-G0")
+
+    def test_lab02_fresh_process_replay_handles_unavailable_binary_as_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st, obs, reason, repro = run_lab02_fresh_process_replay(
+                bin_dir=Path(tmp),
+                tree=self.tree,
+                run_id=self.run_id,
+                scratch=Path(tmp),
+                replay_cmd="replay",
+            )
+        self.assertEqual(st, MISSING)
+        self.assertEqual(obs, [])
+        self.assertEqual(reason, "fos-lab_unavailable")
+        self.assertIsNone(repro)
 
 
 # ---------------------------------------------------------------------------

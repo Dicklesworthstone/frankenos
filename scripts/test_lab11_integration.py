@@ -197,7 +197,7 @@ def verify_seed_records(
         if not isinstance(chain, str) or not re.fullmatch(r"[0-9a-f]{64}", chain) or chain == "0" * 64:
             errors.append(dict(code="AllZeroOrInvalidSeedDigest", page_size=page_size, seed=seed, observed=chain))
             continue
-        if type(committed) is not bool or type(revoked) is not bool:
+        if not isinstance(committed, bool) or not isinstance(revoked, bool):
             errors.append(dict(code="MalformedOutcomeFlag", page_size=page_size, seed=seed))
             continue
         parsed.append(rec)
@@ -219,61 +219,72 @@ def verify_seed_records(
 
     # Compare EVERY result field by `(page_size, seed)` in canonical seed order BEFORE reducing!
     if reference_records is not None:
-        ref_by_key = {
-            (r.get("page_size", page_size), r["seed"]): r
-            for r in reference_records
-            if isinstance(r, dict) and type(r.get("seed")) is int
-        }
-        for rec in sorted_recs:
-            seed = rec["seed"]
-            ref = ref_by_key.get((page_size, seed))
-            if ref is None:
-                errors.append(dict(code="MissingReferenceSeed", page_size=page_size, seed=seed))
-                continue
-            if rec["steps"] != ref["steps"]:
-                errors.append(
-                    dict(
-                        code="SeedFieldMismatch",
-                        page_size=page_size,
-                        seed=seed,
-                        field="steps",
-                        expected=ref["steps"],
-                        observed=rec["steps"],
+        if not isinstance(reference_records, list):
+            errors.append(dict(code="MalformedReferenceRecords", page_size=page_size))
+        else:
+            ref_by_key = {
+                (r.get("page_size", page_size), r["seed"]): r
+                for r in reference_records
+                if isinstance(r, dict) and type(r.get("seed")) is int
+            }
+            for rec in sorted_recs:
+                seed = rec["seed"]
+                ref = ref_by_key.get((page_size, seed))
+                if ref is None:
+                    errors.append(dict(code="MissingReferenceSeed", page_size=page_size, seed=seed))
+                    continue
+                if (
+                    type(ref.get("steps")) is not int
+                    or not isinstance(ref.get("chain_sha256"), str)
+                    or not isinstance(ref.get("committed"), bool)
+                    or not isinstance(ref.get("home_first_revoked"), bool)
+                ):
+                    errors.append(dict(code="MalformedReferenceSeed", page_size=page_size, seed=seed))
+                    continue
+                if rec["steps"] != ref["steps"]:
+                    errors.append(
+                        dict(
+                            code="SeedFieldMismatch",
+                            page_size=page_size,
+                            seed=seed,
+                            field="steps",
+                            expected=ref["steps"],
+                            observed=rec["steps"],
+                        )
                     )
-                )
-            if rec["chain_sha256"] != ref["chain_sha256"]:
-                errors.append(
-                    dict(
-                        code="SeedHistoryMismatch",
-                        page_size=page_size,
-                        seed=seed,
-                        field="chain_sha256",
-                        expected_chain=ref["chain_sha256"],
-                        observed_chain=rec["chain_sha256"],
+                if rec["chain_sha256"] != ref["chain_sha256"]:
+                    errors.append(
+                        dict(
+                            code="SeedHistoryMismatch",
+                            page_size=page_size,
+                            seed=seed,
+                            field="chain_sha256",
+                            expected_chain=ref["chain_sha256"],
+                            observed_chain=rec["chain_sha256"],
+                        )
                     )
-                )
-            if rec["committed"] != ref["committed"]:
-                errors.append(
-                    dict(
-                        code="SeedOutcomeMismatch",
-                        page_size=page_size,
-                        seed=seed,
-                        field="committed",
-                        expected=ref["committed"],
-                        observed=rec["committed"],
+                if rec["committed"] != ref["committed"]:
+                    errors.append(
+                        dict(
+                            code="SeedOutcomeMismatch",
+                            page_size=page_size,
+                            seed=seed,
+                            field="committed",
+                            expected=ref["committed"],
+                            observed=rec["committed"],
+                        )
                     )
-                )
-            if rec["home_first_revoked"] != ref["home_first_revoked"]:
-                errors.append(
-                    dict(
-                        code="SeedOutcomeMismatch",
-                        page_size=page_size,
-                        seed=seed,
-                        field="home_first_revoked",
-                        expected=ref["home_first_revoked"],
-                        observed=rec["home_first_revoked"],
+                if rec["home_first_revoked"] != ref["home_first_revoked"]:
+                    errors.append(
+                        dict(
+                            code="SeedOutcomeMismatch",
+                            page_size=page_size,
+                            seed=seed,
+                            field="home_first_revoked",
+                            expected=ref["home_first_revoked"],
+                            observed=rec["home_first_revoked"],
+                        )
                     )
-                )
 
     obs_commits = sum(1 for r in sorted_recs if r["committed"])
     obs_aborts = len(sorted_recs) - obs_commits
@@ -282,17 +293,20 @@ def verify_seed_records(
     obs_steps = sum(r["steps"] for r in sorted_recs)
 
     if claimed_counts is not None:
-        want = dict(
-            seeds=expected_seeds,
-            total_steps=obs_steps,
-            commits=obs_commits,
-            aborts=obs_aborts,
-            home_first_revoked=obs_revoked,
-            receiver_first_stale=obs_stale,
-        )
-        for k, v in want.items():
-            if k in claimed_counts and (type(claimed_counts[k]) is not int or claimed_counts[k] != v):
-                errors.append(dict(code="FalseCallerCount", page_size=page_size, field=k, expected=v, observed=claimed_counts[k]))
+        if not isinstance(claimed_counts, dict):
+            errors.append(dict(code="FalseCallerCount", page_size=page_size, field="*", expected="dict", observed=type(claimed_counts).__name__))
+        else:
+            want = dict(
+                seeds=expected_seeds,
+                total_steps=obs_steps,
+                commits=obs_commits,
+                aborts=obs_aborts,
+                home_first_revoked=obs_revoked,
+                receiver_first_stale=obs_stale,
+            )
+            for k, v in want.items():
+                if k in claimed_counts and (type(claimed_counts[k]) is not int or claimed_counts[k] != v):
+                    errors.append(dict(code="FalseCallerCount", page_size=page_size, field=k, expected=v, observed=claimed_counts[k]))
 
     computed_cov = compute_coverage_sha256(page_size, expected_seeds, sorted_recs)
     if expected_coverage_sha256 is not None and computed_cov != expected_coverage_sha256:
@@ -325,6 +339,13 @@ def verify_bounded_seed_records_e2e(refine_bin: Path, seeds: int = 4) -> dict[st
     """Bounded diagnostic control: invoke `fos-refine seed-records` twice independently at both
     page sizes and compare every reported per-seed outcome against independently replayed records.
     Explicitly non-promoting (`promotion_eligible=False`) and never substitutes for 16,384-seed G0."""
+    if type(seeds) is not int or seeds < 1:
+        return dict(
+            status="did-not-run",
+            promotion_eligible=False,
+            evidence_scope="bounded_seed_records_control_not_full_campaign",
+            reason=f"invalid seeds {seeds!r}",
+        )
     if not refine_bin.is_file():
         return dict(
             status="did-not-run",
@@ -334,34 +355,76 @@ def verify_bounded_seed_records_e2e(refine_bin: Path, seeds: int = 4) -> dict[st
         )
     per_size: dict[int, dict[str, object]] = {}
     all_ok = True
+    any_unrun = False
     for ps in PAGE_SIZES:
-        p1 = subprocess.run(
-            [str(refine_bin), "seed-records", str(seeds), str(ps)],
-            capture_output=True, text=True, timeout=60, check=False,
-        )
-        p2 = subprocess.run(
-            [str(refine_bin), "seed-records", str(seeds), str(ps)],
-            capture_output=True, text=True, timeout=60, check=False,
-        )
+        try:
+            p1 = subprocess.run(
+                [str(refine_bin), "seed-records", str(seeds), str(ps)],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+            p2 = subprocess.run(
+                [str(refine_bin), "seed-records", str(seeds), str(ps)],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            all_ok = False
+            per_size[ps] = dict(status="failed", reason="timeout")
+            continue
+        except OSError as exc:
+            any_unrun = True
+            per_size[ps] = dict(status="did-not-run", reason=f"unavailable: {type(exc).__name__}")
+            continue
         if p1.returncode != 0 or p2.returncode != 0:
             all_ok = False
             per_size[ps] = dict(status="failed", rc1=p1.returncode, rc2=p2.returncode)
             continue
-        d1 = json.loads(p1.stdout)
-        d2 = json.loads(p2.stdout)
+        try:
+            d1 = base._strict_json_loads(p1.stdout)
+            d2 = base._strict_json_loads(p2.stdout)
+        except (ValueError, RecursionError):
+            all_ok = False
+            per_size[ps] = dict(status="failed", reason="invalid JSON")
+            continue
+        if (
+            not isinstance(d1, dict)
+            or not isinstance(d2, dict)
+            or d1.get("check") != "objects-v1-seed-records"
+            or d2.get("check") != "objects-v1-seed-records"
+            or d1.get("status") != "passed"
+            or d2.get("status") != "passed"
+            or type(d1.get("page_size")) is not int
+            or d1.get("page_size") != ps
+            or type(d2.get("page_size")) is not int
+            or d2.get("page_size") != ps
+        ):
+            all_ok = False
+            per_size[ps] = dict(status="failed", reason="malformed seed-records envelope")
+            continue
+        cov1 = d1.get("coverage_sha256")
+        cov2 = d2.get("coverage_sha256")
+        if (
+            not isinstance(cov1, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", cov1)
+            or cov1 == "0" * 64
+            or cov1 != cov2
+        ):
+            all_ok = False
+            per_size[ps] = dict(status="failed", reason="invalid or mismatched coverage_sha256")
+            continue
         ver = verify_seed_records(
-            d1.get("records", []),
+            d1.get("seed_records"),
             page_size=ps,
             expected_seeds=seeds,
-            expected_coverage_sha256=d2.get("coverage_sha256"),
-            reference_records=d2.get("records", []),
+            expected_coverage_sha256=cov2,
+            reference_records=d2.get("seed_records"),
             claimed_counts=d1,
         )
         per_size[ps] = ver
         if ver["status"] != "passed":
             all_ok = False
+    status = "failed" if not all_ok else ("did-not-run" if any_unrun else "passed")
     return dict(
-        status="passed" if all_ok else "failed",
+        status=status,
         promotion_eligible=False,
         evidence_scope="bounded_seed_records_control_not_full_campaign",
         seeds=seeds,
@@ -405,8 +468,10 @@ def cell_problem(identity: tuple[str, str], cell: dict, seeds: int) -> str | Non
     observed = observed or {}
     if scope == "product":
         passed, total = cell.get("cases_passed"), cell.get("cases_total")
-        if type(passed) is not int or type(total) is not int or passed < 1 or passed != total or cell.get("gaps"):
-            return f"{passed}/{total} gaps={cell.get('gaps')}"
+        gaps = cell.get("gaps")
+        if (type(passed) is not int or type(total) is not int or passed < 1
+                or passed != total or gaps not in (None, [])):
+            return f"{passed}/{total} gaps={gaps}"
     elif name == "hand-worked":
         raw_ps = observed.get("page_sizes")
         ps_ok = (
@@ -415,7 +480,11 @@ def cell_problem(identity: tuple[str, str], cell: dict, seeds: int) -> str | Non
             and all(type(x) is int and x == y for x, y in zip(raw_ps, PAGE_SIZES))
         )
         raw_caught = observed.get("seeded_faults_caught")
-        caught = set(raw_caught) if isinstance(raw_caught, list) else set()
+        caught = (
+            set(raw_caught)
+            if isinstance(raw_caught, list) and all(isinstance(x, str) for x in raw_caught)
+            else set()
+        )
         if not ps_ok or not set(SEEDED) <= caught:
             return f"page_sizes={raw_ps} missing={sorted(set(SEEDED) - caught)}"
     elif name.startswith("objects-v1/"):
@@ -493,8 +562,9 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str], seeds: i
             code = "ReadinessSubstituted" if cell.get("producer") == READINESS else "WrongProducer"
             bad(code, cell, producer, cell.get("producer"))
             continue
-        if cell.get("run") not in runs:
-            bad("StaleResult", cell, "a run launched by this integration", cell.get("run"))
+        run_val = cell.get("run")
+        if not isinstance(run_val, str) or not run_val or run_val not in runs:
+            bad("StaleResult", cell, "a run launched by this integration", run_val)
             continue
         if cell.get("tree") not in valid_trees:
             bad("StaleResult", cell, "this checkout's tree", cell.get("tree"))
@@ -526,12 +596,13 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str], seeds: i
             empty = identity[0] == "product" and (type(passed) is not int or passed <= 0)
             bad("EmptyResult" if empty else "FailedResult", cell, "passed", problem)
     # Keep 4 KiB and 16 KiB coverage commitments distinct even when summary counts match.
+    valid_granule_names = {f"objects-v1/{s}" for s in PAGE_SIZES}
     covs_seen: dict[int, str] = {}
     for cell in cells:
         if not isinstance(cell, dict) or cell.get("scope") != "nucleus":
             continue
         cname = cell.get("name")
-        if isinstance(cname, str) and cname.startswith("objects-v1/"):
+        if isinstance(cname, str) and cname in valid_granule_names:
             obs = cell.get("observed")
             if isinstance(obs, dict) and isinstance(obs.get("coverage_sha256"), str):
                 sz = int(cname.split("/")[1])
@@ -554,8 +625,8 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str], seeds: i
 def run_cli(cmd: list[str], timeout: int = 1800) -> tuple[int | None, dict | None, bytes, int]:
     started = time.monotonic()
     try:
-        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
+        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=timeout, check=False)
+    except (subprocess.TimeoutExpired, OSError):
         return None, None, b"", int((time.monotonic() - started) * 1000)
     try:
         report = base._strict_json_loads(proc.stdout)
@@ -572,8 +643,8 @@ def divergence_test_log(test_bin: Path, out: Path) -> tuple[int | None, Path]:
     so a renamed or foreign binary leaves the registered tests unexecuted."""
     try:
         proc = subprocess.run([str(test_bin), "--test-threads=1"], cwd=ROOT, capture_output=True,
-                              text=True, timeout=900)
-    except subprocess.TimeoutExpired:
+                              text=True, timeout=900, check=False)
+    except (subprocess.TimeoutExpired, OSError):
         return None, out
     out.write_text(f"     Running tests/divergences.rs ({test_bin})\n{proc.stdout}", encoding="utf-8")
     return proc.returncode, out
@@ -658,7 +729,9 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if summary is None:
             continue
-        runs.add(str(summary.get("run")))
+        run_val = summary.get("run")
+        if isinstance(run_val, str) and run_val:
+            runs.add(run_val)
         total = summary.get("cases_expected", summary.get("cases_total", summary.get("cells_expected")))
         passed = summary.get("cases_passed", summary.get("cells_matched"))
         cells.append(dict(scope="product", name=subject, producer=PRODUCTS[subject], run=summary.get("run"),
@@ -677,7 +750,9 @@ def main(argv: list[str] | None = None) -> int:
     if rc == 2 or rc is None:
         unrun.append("LAB.11 readiness")
     elif summary is not None:
-        runs.add(str(summary.get("run")))
+        run_val = summary.get("run")
+        if isinstance(run_val, str) and run_val:
+            runs.add(run_val)
         cells.append(dict(scope="readiness", name="LAB.11", producer=READINESS, run=summary.get("run"),
                           tree=summary.get("tree"), status=summary.get("status"),
                           binaries={"oracle": records["oracle"]}, replay=" ".join(ready_cmd)))
@@ -760,10 +835,19 @@ def main(argv: list[str] | None = None) -> int:
     # Replay in fresh processes; one perturbed campaign event must be named with what differs.
     replays = []
     for cmd in (hand_cmd, [str(bins["refine"]), "objects-v1", "64", "4096"]):
-        outs = [subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=900) for _ in range(2)]
-        replays.append(dict(command=cmd, identical=outs[0].stdout == outs[1].stdout
-                            and outs[0].returncode == outs[1].returncode == 0,
-                            sha256=base.sha256_bytes(outs[0].stdout)))
+        try:
+            outs = [subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=900, check=False) for _ in range(2)]
+            replays.append(dict(
+                command=cmd,
+                identical=(
+                    outs[0].stdout == outs[1].stdout
+                    and outs[0].returncode == outs[1].returncode == 0
+                    and len(outs[0].stdout) > 0
+                ),
+                sha256=base.sha256_bytes(outs[0].stdout),
+            ))
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            replays.append(dict(command=cmd, identical=False, error=type(exc).__name__, sha256=base.sha256_bytes(b"")))
     trial = [dict(c, observed=dict(c.get("observed") or {}, divergences=1))
              if (c["scope"], c["name"]) == ("nucleus", "objects-v1/4096") else c for c in cells]
     first = next(iter(match_inventory(trial, trees, runs, args.seeds)), None)
@@ -1158,6 +1242,100 @@ class Lab11IntegrationUnitTests(unittest.TestCase):
                     claimed_counts=dict(fixed_totals, commits=3),
                 )
                 self.assertEqual(c_res["first_mismatch"]["code"], "FalseCallerCount")
+
+    def test_verify_bounded_seed_records_e2e_uses_seed_records_key_and_fails_closed(self) -> None:
+        from unittest import mock
+
+        def make_payload(ps: int, *, key: str = "seed_records", bad_cov: bool = False) -> str:
+            recs = [
+                dict(
+                    seed=i,
+                    steps=64,
+                    chain_sha256=hashlib.sha256(f"s-{i}-{ps}".encode()).hexdigest(),
+                    committed=(i % 2 == 0),
+                    home_first_revoked=(i % 2 == 1),
+                )
+                for i in range(2)
+            ]
+            cov = "0" * 64 if bad_cov else compute_coverage_sha256(ps, 2, recs)
+            return json.dumps({
+                "check": "objects-v1-seed-records",
+                "status": "passed",
+                "page_size": ps,
+                "seed_start": 0,
+                "seeds": 2,
+                "steps_per_seed": 64,
+                "total_steps": 128,
+                "commits": 1,
+                "aborts": 1,
+                "home_first_revoked": 1,
+                "receiver_first_stale": 1,
+                "target": TARGET_IDENTITY,
+                "permitted_divergences": [],
+                "coverage_sha256": cov,
+                key: recs,
+            })
+
+        def fake_ok(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            ps = int(cmd[-1])
+            return subprocess.CompletedProcess(cmd, 0, make_payload(ps), "")
+
+        fake_bin = Path(__file__).resolve()
+        with mock.patch.object(subprocess, "run", side_effect=fake_ok):
+            res = verify_bounded_seed_records_e2e(fake_bin, seeds=2)
+        self.assertEqual(res["status"], "passed", res)
+        self.assertIs(res["promotion_eligible"], False)
+
+        # Wrong legacy key ("records" instead of "seed_records") must fail.
+        with mock.patch.object(
+            subprocess, "run",
+            side_effect=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, make_payload(int(cmd[-1]), key="records"), ""),
+        ):
+            self.assertEqual(verify_bounded_seed_records_e2e(fake_bin, seeds=2)["status"], "failed")
+
+        # Duplicate JSON key or timeout must fail; OSError must report did-not-run.
+        with mock.patch.object(
+            subprocess, "run",
+            side_effect=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, '{"status":"passed","status":"failed"}', ""),
+        ):
+            self.assertEqual(verify_bounded_seed_records_e2e(fake_bin, seeds=2)["status"], "failed")
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["x"], 60)):
+            self.assertEqual(verify_bounded_seed_records_e2e(fake_bin, seeds=2)["status"], "failed")
+        with mock.patch.object(subprocess, "run", side_effect=OSError("enoent")):
+            self.assertEqual(verify_bounded_seed_records_e2e(fake_bin, seeds=2)["status"], "did-not-run")
+
+    def test_malformed_foreign_granule_unhashable_faults_and_bad_reference_records_fail_closed(self) -> None:
+        # Foreign nucleus cell `objects-v1/bad` must not crash int() in match_inventory.
+        cells, trees, runs = _inventory()
+        cells.append(dict(
+            scope="nucleus", name="objects-v1/bad", producer=OBJECTS_V1,
+            run="r1", tree="t" * 12, status="passed",
+            observed=dict(coverage_sha256="e" * 64),
+        ))
+        self.assertEqual(self.codes(cells, trees, runs), [("ForeignCell", "nucleus", "objects-v1/bad")])
+
+        # Unhashable dict inside hand-worked seeded_faults_caught must not raise TypeError.
+        cells2, trees2, runs2 = _inventory()
+        cells2[_find(cells2, "nucleus", "hand-worked")]["observed"] = dict(
+            page_sizes=list(PAGE_SIZES), seeded_faults_caught=[{"bad": 1}]
+        )
+        self.assertEqual(self.codes(cells2, trees2, runs2), [("FailedResult", "nucleus", "hand-worked")])
+
+        # Malformed reference_records (missing fields or non-bool flag) must return structured error.
+        rec = dict(seed=0, steps=64, chain_sha256="a" * 64, committed=True, home_first_revoked=False)
+        res = verify_seed_records([rec], page_size=4096, expected_seeds=1, reference_records=[dict(seed=0)])
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(res["first_mismatch"]["code"], "MalformedReferenceSeed")
+
+    def test_non_string_run_malformed_gaps_and_missing_cli_fail_closed(self) -> None:
+        cells, trees, runs = _inventory()
+        cells[_find(cells, "product", "NUC.01")]["run"] = ""
+        cells[_find(cells, "product", "NUC.02")]["gaps"] = False
+        self.assertEqual(
+            self.codes(cells, trees, runs | {""}),
+            [("StaleResult", "product", "NUC.01"), ("FailedResult", "product", "NUC.02")],
+        )
+        self.assertEqual(run_cli(["/nonexistent/fos-missing-bin-xyz"], timeout=5)[:3], (None, None, b""))
 
 
 if __name__ == "__main__":

@@ -15,9 +15,11 @@ Exercises `fos-fuzz` across:
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import struct
 import sys
+import unittest
 from pathlib import Path
 from typing import Any
 
@@ -175,6 +177,28 @@ def corpus_result(omit_handle: bool) -> dict[str, Any]:
     }
 
 
+def validate_campaign(payload: dict[str, Any], state: dict[str, str]) -> str | None:
+    digest = payload.get("campaign_digest")
+    if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest) or digest == "0" * 64:
+        return "missing campaign digest"
+    for target, count in (("boot_info", 130), ("handle_ops", 129)):
+        row = payload.get(target)
+        if (not isinstance(row, dict) or type(row.get("inputs")) is not int
+                or row["inputs"] != count or type(row.get("branches_hit")) is not int
+                or type(row.get("branches_total")) is not int or row["branches_total"] != 12
+                or not 0 < row["branches_hit"] <= 12):
+            return f"invalid {target} coverage"
+    try:
+        rendered = json.dumps(payload, sort_keys=True, allow_nan=False)
+    except ValueError:
+        return "non-finite campaign payload"
+    if "first" not in state:
+        state["first"] = rendered
+    elif state["first"] != rendered:
+        return "seeded campaign changed on repeat"
+    return None
+
+
 def run_suite(run: Cases) -> None:
     scratch = run.scratch
     exec_case = run.case
@@ -242,25 +266,10 @@ def run_suite(run: Cases) -> None:
     minimize("boot_info", "boot_overflow_padded.bin", "boot-overflow")
     minimize("handle_ops", "handle_stale_gen_padded.bin", "stale-generation")
 
-    first_campaign = None
+    campaign_state: dict[str, str] = {}
 
     def campaign(payload):
-        nonlocal first_campaign
-        digest = payload.get("campaign_digest")
-        if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
-            return "missing campaign digest"
-        for target, count in (("boot_info", 130), ("handle_ops", 129)):
-            row = payload.get(target)
-            if (not isinstance(row, dict) or type(row.get("inputs")) is not int
-                    or row["inputs"] != count or type(row.get("branches_hit")) is not int
-                    or type(row.get("branches_total")) is not int or row["branches_total"] != 12
-                    or not 0 < row["branches_hit"] <= 12):
-                return f"invalid {target} coverage"
-        if first_campaign is None:
-            first_campaign = payload
-        elif first_campaign != payload:
-            return "seeded campaign changed on repeat"
-        return None
+        return validate_campaign(payload, campaign_state)
 
     for attempt, case in enumerate(("seeded-fuzz-campaign-run-a", "seeded-fuzz-campaign-determinism-b"), 1):
         exec_case(case, ["fuzz-campaign", "--seed", "133742", "--iterations", "128"],
@@ -297,5 +306,31 @@ def run_suite(run: Cases) -> None:
     replay_loader(run)
 
 
+class Lab09UnitTests(unittest.TestCase):
+    def test_validate_campaign_rejects_all_zero_digest_and_bool_int_repeat_drift(self) -> None:
+        good = {
+            "status": "passed",
+            "seed": 133742,
+            "iterations": 128,
+            "campaign_digest": "a" * 64,
+            "boot_info": {"inputs": 130, "branches_hit": 8, "branches_total": 12},
+            "handle_ops": {"inputs": 129, "branches_hit": 9, "branches_total": 12},
+            "extra": 1,
+        }
+        state: dict[str, str] = {}
+        self.assertIsNone(validate_campaign(good, state))
+        self.assertIsNone(validate_campaign(dict(good), state))
+        # Repeat payload flipping int 1 to bool True must fail strict JSON parity.
+        self.assertIsNotNone(validate_campaign(dict(good, extra=True), state))
+        # All-zero placeholder digest must be rejected.
+        self.assertIsNotNone(validate_campaign(dict(good, campaign_digest="0" * 64), {}))
+        # Non-finite float must be rejected.
+        self.assertIsNotNone(validate_campaign(dict(good, extra=float("nan")), {}))
+
+
 if __name__ == "__main__":
+    if "--unit" in sys.argv[1:]:
+        verbose = "-v" in sys.argv[1:] or "--verbose" in sys.argv[1:]
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Lab09UnitTests)
+        sys.exit(0 if unittest.TextTestRunner(verbosity=2 if verbose else 1).run(suite).wasSuccessful() else 1)
     sys.exit(main("lab09", __file__, "fos-fuzz", CASES, run_suite))

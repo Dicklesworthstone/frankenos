@@ -6,6 +6,7 @@ import platform
 import re
 import subprocess
 import time
+import unittest
 import uuid
 from collections import Counter
 from hashlib import sha256
@@ -763,7 +764,7 @@ def reconcile(terminals):
     invalid = 0
     for case, attempt, status in terminals:
         key = (case, attempt)
-        if key not in remaining or status not in ("passed", "failed", "unrun"):
+        if type(attempt) is not int or key not in remaining or status not in ("passed", "failed", "unrun"):
             invalid += 1
             if case in CASES:
                 failed.add(case)
@@ -804,6 +805,7 @@ def fresh_objects(tree, target, run, subjects):
             test = Attempt(run, attempt, "objects-v1", tree)
             key = {"attempt": attempt, "slot": slot, "seed": seed}
             args = ("objects", str(seed))
+            phase = "capture"
             try:
                 record = test.invoke("fos-lab", *args)
                 trace = record.stdout
@@ -820,12 +822,18 @@ def fresh_objects(tree, target, run, subjects):
                          first_divergence=first_difference(expected, trace),
                          expected=digest(expected), observed=digest(trace))
                     return 1
+                phase = "clean replay"
                 clean = test.invoke("spark-replay", *args, data=trace)
                 changed = trace.replace(b"Ok(Child(1))", b"Err(Exhausted)", 1)
+                phase = "altered"
                 altered = test.invoke("spark-replay", *args, data=changed)
                 other = seeds[(slot + 1) % len(seeds)]
+                phase = "foreign"
                 foreign = test.invoke("spark-replay", "objects", str(other), data=trace)
             except StopCase:
+                if test.status == "failed":
+                    emit(**key, status="failed", reason=phase)
+                    return 1
                 emit(**key, status="unrun", reason="process unavailable")
                 return 2
             if (clean.returncode or clean.stderr
@@ -844,12 +852,75 @@ def fresh_objects(tree, target, run, subjects):
     return 0
 
 
-def main():
+class Lab02UnitTests(unittest.TestCase):
+    def test_reconcile_rejects_bool_attempt_duplicates_and_foreign_cases(self):
+        good = [(c, a, "passed") for a in (1, 2) for c in CASES]
+        code, summary = reconcile(good)
+        self.assertEqual((code, summary["passed"], summary["invalid_terminals"]), (0, len(CASES), 0))
+
+        bool_attempt = [(CASES[0], True, "passed"), *good[1:]]
+        code_b, sum_b = reconcile(bool_attempt)
+        self.assertEqual(code_b, 1)
+        self.assertEqual(sum_b["invalid_terminals"], 1)
+        self.assertIn(CASES[0], sum_b["failures"])
+
+        missing = good[:-1]
+        code_m, sum_m = reconcile(missing)
+        self.assertEqual(code_m, 2)
+        self.assertEqual(sum_m["unrun"], 1)
+
+    def test_fresh_objects_timeout_fails_closed_while_oserror_reports_unrun(self):
+        from unittest import mock
+
+        def parse_row(line):
+            try:
+                return json.loads(line.removeprefix(FRESH_PREFIX))
+            except json.JSONDecodeError as exc:
+                self.fail(f"invalid emitted JSON: {exc}")
+
+        tree = "a" * 40
+        target = "aarch64-apple-darwin"
+        run = str(uuid.uuid4())
+        subjects = {"fos-lab": "1" * 64, "spark-replay": "2" * 64}
+
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["./fos-lab"], 30)):
+            with mock.patch("builtins.print") as mock_print:
+                rc = fresh_objects(tree, target, run, subjects)
+        self.assertEqual(rc, 1)
+        emitted = parse_row(mock_print.call_args_list[-1].args[0])
+        self.assertEqual((emitted["status"], emitted["reason"]), ("failed", "capture"))
+
+        with mock.patch.object(subprocess, "run", side_effect=OSError("missing")):
+            with mock.patch("builtins.print") as mock_print:
+                rc2 = fresh_objects(tree, target, run, subjects)
+        self.assertEqual(rc2, 2)
+        emitted2 = parse_row(mock_print.call_args_list[-1].args[0])
+        self.assertEqual((emitted2["status"], emitted2["reason"]), ("unrun", "process unavailable"))
+
+    def test_first_difference_and_object_trace_deterministic(self):
+        self.assertEqual(first_difference(b"a\nb\n", b"a\nc\n"), 2)
+        self.assertIsNone(first_difference(b"a\nb\n", b"a\nb\n"))
+        seed = object_seed("a" * 40, str(uuid.uuid4()), 0)
+        inputs = object_inputs(seed)
+        t1, acc1 = object_trace("a" * 40, seed, inputs)
+        t2, acc2 = object_trace("a" * 40, seed, inputs)
+        self.assertEqual((t1, acc1), (t2, acc2))
+        self.assertGreater(acc1, 0)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tree", required=True)
-    parser.add_argument("--target", required=True)
+    parser.add_argument("--unit", action="store_true", help="run focused LAB.02 harness unit tests")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument("--tree")
+    parser.add_argument("--target")
     parser.add_argument("--fresh-run", help="sample objects-v1 with a new UUID or replay an existing one")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Lab02UnitTests)
+        return 0 if unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite).wasSuccessful() else 1
+    if not args.tree or not args.target:
+        parser.error("the following arguments are required: --tree, --target")
     if not re.fullmatch("[0-9a-f]{40}", args.tree) or not re.fullmatch(
         r"(x86_64|aarch64)-(unknown-linux-(gnu|musl)|apple-darwin)", args.target
     ):

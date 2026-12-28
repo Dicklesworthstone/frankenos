@@ -24,11 +24,69 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tempfile
+import unittest
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lab_cases import Cases, main
+from oracle_readiness import Invalid, Unavailable, decode
+
+
+CRASHPACK_FILES = ("manifest.txt", "config.txt", "schedule.txt", "fault_plan.txt", "trace.txt")
+
+
+def copy_crashpack_files(src: Path, dest: Path) -> bool:
+    """Copy a complete crashpack directory only if every provenance file exists."""
+    dest.mkdir(parents=True, exist_ok=True)
+    if not src.is_dir() or not all((src / name).is_file() for name in CRASHPACK_FILES):
+        return False
+    for name in CRASHPACK_FILES:
+        (dest / name).write_bytes((src / name).read_bytes())
+    return True
+
+
+def validate_non_replayable_refusal(rc: int, stdout: bytes) -> str | None:
+    if rc != 1:
+        return f"non-replayable fixture expected exit 1, got {rc}"
+    try:
+        payload = decode(stdout)
+    except (Invalid, Unavailable) as exc:
+        return f"non-replayable replay emitted invalid JSON: {exc}"
+    if not isinstance(payload, dict):
+        return "non-replayable replay did not emit a JSON object"
+    if (
+        payload.get("status") != "faulted"
+        or payload.get("evidence_class") != "Simulated"
+        or type(payload.get("executed_steps")) is not int
+        or payload.get("executed_steps") != 0
+        or payload.get("code") != "NON_REPLAYABLE_FIXTURE_NOT_REPLAYABLE"
+    ):
+        return f"unexpected non-replayable refusal payload: {payload!r}"
+    return None
+
+
+def validate_clean_repeat_emit(rc: int, stdout: bytes, cp_dir: Path) -> str | None:
+    if rc != 0:
+        return f"clean repeat emit failed (rc={rc})"
+    if not all((cp_dir / name).is_file() for name in CRASHPACK_FILES):
+        return "clean repeat crashpack missing required provenance files"
+    try:
+        payload = decode(stdout)
+    except (Invalid, Unavailable) as exc:
+        return f"clean repeat emit produced invalid JSON: {exc}"
+    if not isinstance(payload, dict):
+        return "clean repeat emit did not produce a JSON object"
+    if (
+        payload.get("status") != "passed"
+        or payload.get("evidence_class") != "Simulated"
+        or payload.get("replayable") is not True
+        or type(payload.get("schedule_len")) is not int
+        or payload.get("schedule_len") != 23
+    ):
+        return f"unexpected clean repeat emit payload: {payload!r}"
+    return None
 
 
 CASES = (
@@ -148,10 +206,7 @@ def run_suite(run: Cases) -> None:
     )
 
     # 6. `fos-4yc`: replace schedule.txt WITHOUT changing manifest.txt -> rejected BEFORE execution!
-    cp_tamper_sched.mkdir(parents=True, exist_ok=True)
-    if cp_min.is_dir():
-        for name in ("manifest.txt", "config.txt", "schedule.txt", "fault_plan.txt", "trace.txt"):
-            (cp_tamper_sched / name).write_bytes((cp_min / name).read_bytes())
+    if copy_crashpack_files(cp_min, cp_tamper_sched):
         (cp_tamper_sched / "schedule.txt").write_text("0:noop:999\n", encoding="utf-8")
 
     run.case(
@@ -168,10 +223,7 @@ def run_suite(run: Cases) -> None:
     )
 
     # 7. `fos-4yc`: replace fault_plan.txt WITHOUT changing manifest.txt -> rejected BEFORE execution!
-    cp_tamper_fault.mkdir(parents=True, exist_ok=True)
-    if cp_min.is_dir():
-        for name in ("manifest.txt", "config.txt", "schedule.txt", "fault_plan.txt", "trace.txt"):
-            (cp_tamper_fault / name).write_bytes((cp_min / name).read_bytes())
+    if copy_crashpack_files(cp_min, cp_tamper_fault):
         (cp_tamper_fault / "fault_plan.txt").write_text("fault=tampered\n", encoding="utf-8")
 
     run.case(
@@ -189,6 +241,17 @@ def run_suite(run: Cases) -> None:
 
     # 8. `fos-4yc` + `fos-bh532`: `--native` emits typed SimulatedNegativeFixture (NEVER Native!)
     #    and refuses schedule replay before execution; forged `embedding=Native` is also refused!
+    def check_native_fixture(_payload: dict[str, Any]) -> str | None:
+        if not all((cp_native / name).is_file() for name in CRASHPACK_FILES):
+            return "native fixture crashpack missing required files"
+        proc = subprocess.run(
+            [str(run.binary), "replay-crashpack", str(cp_native)],
+            check=False,
+            capture_output=True,
+            timeout=30,
+        )
+        return validate_non_replayable_refusal(proc.returncode, proc.stdout)
+
     run.case(
         "fos-4yc-native-fixture-non-replayable-and-not-native",
         ["crashpack-emit", str(cp_native), "--padding", "4", "--native"],
@@ -201,29 +264,17 @@ def run_suite(run: Cases) -> None:
             "qualifies_native_provenance": False,
             "replayable": False,
         },
-        lambda _p: (
-            None
-            if subprocess.run(
-                [str(run.binary), "replay-crashpack", str(cp_native)],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            ).returncode
-            == 1
-            else "non-replayable fixture unexpectedly replayed"
-        ),
+        check_native_fixture,
     )
 
     cp_forged = scratch / "cp_forged_native"
-    cp_forged.mkdir(parents=True, exist_ok=True)
-    if cp_native.is_dir():
-        for name in ("manifest.txt", "config.txt", "schedule.txt", "fault_plan.txt", "trace.txt"):
-            (cp_forged / name).write_bytes((cp_native / name).read_bytes())
-        forged_txt = (cp_forged / "manifest.txt").read_text(encoding="utf-8").replace(
-            "embedding=SimulatedNegativeFixture", "embedding=Native"
+    if copy_crashpack_files(cp_native, cp_forged):
+        orig_txt = (cp_forged / "manifest.txt").read_text(encoding="utf-8")
+        forged_txt = orig_txt.replace(
+            "embedding=SimulatedNegativeFixture", "embedding=Native", 1
         )
-        (cp_forged / "manifest.txt").write_text(forged_txt, encoding="utf-8")
+        if forged_txt != orig_txt:
+            (cp_forged / "manifest.txt").write_text(forged_txt, encoding="utf-8")
 
     run.case(
         "fos-4yc-forged-native-manifest-rejected-before-exec",
@@ -286,23 +337,62 @@ def run_suite(run: Cases) -> None:
     )
 
     # 12. `fos-abb`: C5 exit-2 unavailable check on missing crashpack + clean repeat from fresh dir.
-    emit_proc = subprocess.run(
-        [str(run.binary), "crashpack-emit", str(cp_repeat), "--padding", "20"],
-        check=False,
-        capture_output=True,
-        timeout=30,
-    )
+    def check_clean_repeat(_payload: dict[str, Any]) -> str | None:
+        emit_proc = subprocess.run(
+            [str(run.binary), "crashpack-emit", str(cp_repeat), "--padding", "20"],
+            check=False,
+            capture_output=True,
+            timeout=30,
+        )
+        return validate_clean_repeat_emit(emit_proc.returncode, emit_proc.stdout, cp_repeat)
+
     run.case(
         "fos-abb-missing-crashpack-exit-2-and-clean-repeat",
         ["replay-crashpack", str(scratch / "nonexistent_crashpack")],
         b"missing-crashpack-exit-2",
         2,
         {"status": "unavailable", "code": "IO_ERROR"},
-        lambda _p, rc=emit_proc.returncode: None
-        if rc == 0 and (cp_repeat / "manifest.txt").is_file()
-        else f"clean repeat emit failed (rc={rc})",
+        check_clean_repeat,
     )
 
 
+class Lab05UnitTests(unittest.TestCase):
+    def test_non_replayable_refusal_requires_exact_code_and_zero_steps(self) -> None:
+        good = (
+            b'{"status":"faulted","evidence_class":"Simulated","executed_steps":0,'
+            b'"code":"NON_REPLAYABLE_FIXTURE_NOT_REPLAYABLE","detail":"refused"}'
+        )
+        self.assertIsNone(validate_non_replayable_refusal(1, good))
+        self.assertIsNotNone(validate_non_replayable_refusal(0, good))
+        self.assertIsNotNone(validate_non_replayable_refusal(1, b"not json"))
+        wrong_code = good.replace(b"NON_REPLAYABLE_FIXTURE_NOT_REPLAYABLE", b"IO_ERROR")
+        self.assertIsNotNone(validate_non_replayable_refusal(1, wrong_code))
+        bool_steps = good.replace(b'"executed_steps":0', b'"executed_steps":false')
+        self.assertIsNotNone(validate_non_replayable_refusal(1, bool_steps))
+
+    def test_clean_repeat_emit_and_partial_crashpack_copy_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "partial"
+            dst = Path(tmp) / "dst"
+            src.mkdir()
+            (src / "manifest.txt").write_text("m", encoding="utf-8")
+            self.assertFalse(copy_crashpack_files(src, dst))
+
+            full = Path(tmp) / "full"
+            full.mkdir()
+            for name in CRASHPACK_FILES:
+                (full / name).write_text("ok", encoding="utf-8")
+            self.assertTrue(copy_crashpack_files(full, dst))
+            good = b'{"status":"passed","evidence_class":"Simulated","replayable":true,"schedule_len":23}'
+            self.assertIsNone(validate_clean_repeat_emit(0, good, full))
+            self.assertIsNotNone(validate_clean_repeat_emit(0, good, src))
+            self.assertIsNotNone(validate_clean_repeat_emit(1, good, full))
+            self.assertIsNotNone(validate_clean_repeat_emit(0, good.replace(b"23", b"24"), full))
+
+
 if __name__ == "__main__":
+    if "--unit" in sys.argv[1:]:
+        verbose = "-v" in sys.argv[1:] or "--verbose" in sys.argv[1:]
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Lab05UnitTests)
+        sys.exit(0 if unittest.TextTestRunner(verbosity=2 if verbose else 1).run(suite).wasSuccessful() else 1)
     sys.exit(main("lab05", __file__, "fos-lab", CASES, run_suite))

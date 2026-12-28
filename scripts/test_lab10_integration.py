@@ -82,7 +82,10 @@ def _strict_json_loads(raw: str | bytes) -> object:
             out[k] = v
         return out
 
-    return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
+    try:
+        return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
 
 
 def digest(obj: object) -> str:
@@ -90,7 +93,16 @@ def digest(obj: object) -> str:
 
 
 def git(*args: str) -> str:
-    proc = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, timeout=30)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), *args],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
@@ -110,15 +122,23 @@ def manifest_mismatches(text: str) -> list[dict[str, object]]:
     except tomllib.TOMLDecodeError as exc:
         return [dict(code="ManifestUnreadable", subject="*", kind="manifest", expected="TOML", observed=str(exc))]
     out = []
-    listed = set()
+    listed: set[str] = set()
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, dict) or row.get("due_gate") != "G0":
             continue
         task, model = row.get("task"), row.get("id")
-        listed.add(model)
-        spec = SUBJECTS.get(str(task))
-        if spec is None or spec["model"] != model:
+        if not isinstance(task, str) or not isinstance(model, str):
             out.append(dict(code="UnreconciledSubject", subject=str(task), kind="manifest",
+                            expected="string task and model id", observed=f"{task!r} {model!r}"))
+            continue
+        if model in listed:
+            out.append(dict(code="DuplicateManifestModel", subject=task, kind="manifest",
+                            expected=f"unique G0 model {model}", observed=model))
+            continue
+        listed.add(model)
+        spec = SUBJECTS.get(task)
+        if spec is None or spec["model"] != model:
+            out.append(dict(code="UnreconciledSubject", subject=task, kind="manifest",
                             expected=f"a subject with a result for {model}", observed="no subject"))
     for name, spec in SUBJECTS.items():
         if str(spec["model"]).startswith("M") and spec["model"] not in listed:
@@ -197,8 +217,9 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[
             bad("WrongReadinessCase", cell, f"{READINESS_PRODUCER} {spec['readiness_case']}",
                 f"{producer} {cell.get('case')}")
             continue
-        if cell.get("run") not in runs:
-            bad("StaleResult", cell, "a run launched by this integration", cell.get("run"))
+        run_val = cell.get("run")
+        if not isinstance(run_val, str) or not run_val or run_val not in runs:
+            bad("StaleResult", cell, "a run launched by this integration", run_val)
             continue
         if cell.get("tree") not in valid_trees:
             bad("StaleResult", cell, "this checkout's tree", cell.get("tree"))
@@ -219,10 +240,12 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[
             continue
         if kind == "product":
             passed, total = cell.get("cases_passed"), cell.get("cases_total")
-            if type(passed) is not int or type(total) is not int or passed < 1 or passed != total or cell.get("gaps"):
+            gaps = cell.get("gaps")
+            if (type(passed) is not int or type(total) is not int or passed < 1
+                    or passed != total or gaps not in (None, [])):
                 empty = type(passed) is not int or passed <= 0
                 bad("EmptyResult" if empty else "FailedResult", cell,
-                    "every case passed, at least one, no gaps", f"{passed}/{total} gaps={cell.get('gaps')}")
+                    "every case passed, at least one, no gaps", f"{passed}/{total} gaps={gaps}")
     for subject in SUBJECTS:
         for kind in KINDS:
             n = counts[(subject, kind)]
@@ -246,9 +269,9 @@ def first_step_difference(first: list, second: list) -> str | None:
 
 def perturb(steps: list) -> list:
     """Turn the first refusal into a success: the smallest change a broken replay could make."""
-    out = [list(step) for step in steps]
+    out = [list(step) if isinstance(step, (list, tuple)) else step for step in steps]
     for step in out:
-        if isinstance(step[1], str) and step[1].startswith("Err("):
+        if isinstance(step, list) and len(step) >= 2 and isinstance(step[1], str) and step[1].startswith("Err("):
             step[1] = "Ok(Done)"
             break
     return out
@@ -256,10 +279,14 @@ def perturb(steps: list) -> list:
 
 def run_json(cmd: list[str], timeout: int) -> tuple[int | None, dict | None, str, int]:
     started = time.monotonic()
+    if not cmd or not all(isinstance(part, str) and "\x00" not in part for part in cmd):
+        return None, None, "invalid command vector", int((time.monotonic() - started) * 1000)
     try:
-        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout, check=False, shell=False)  # ubs:ignore — shell=False; argv[0] is fixed python3/CLI, --events is validated scratch_dir outside ROOT
     except subprocess.TimeoutExpired:
         return None, None, f"did not finish within {timeout}s", int((time.monotonic() - started) * 1000)
+    except OSError as exc:
+        return None, None, f"failed to invoke command: {exc}", int((time.monotonic() - started) * 1000)
     return proc.returncode, last_json(proc.stdout), proc.stderr[-2000:], int((time.monotonic() - started) * 1000)
 
 
@@ -273,13 +300,24 @@ def product_cell(subject: str, summary: dict, binaries: dict[str, dict], command
 
 def readiness_cells(summary: dict, events: list[dict]) -> list[dict[str, object]]:
     cells = []
-    by_case = {ev.get("case"): ev for ev in events}
+    if not isinstance(summary, dict):
+        return cells
+    by_case = {ev.get("case"): ev for ev in events if isinstance(ev, dict)}
     for subject, spec in SUBJECTS.items():
         ev = by_case.get(spec["readiness_case"])
         if ev is None:
             continue
-        ok = (ev.get("first_divergence") is None and not ev.get("leaked_canary")
-              and (ev.get("observed") or {}).get("status") == "passed" and summary.get("status") == "passed")
+        obs = ev.get("observed")
+        ok = (
+            ev.get("unavailable") is not True
+            and ev.get("first_divergence") is None
+            and ev.get("leaked_canary") is False
+            and isinstance(obs, dict)
+            and obs.get("status") == "passed"
+            and summary.get("status") == "passed"
+            and isinstance(ev.get("run"), str)
+            and ev.get("run") == summary.get("run")
+        )
         cells.append(dict(subject=subject, kind="readiness", producer=READINESS_PRODUCER,
                           case=ev.get("case"), run=ev.get("run"), tree=ev.get("tree"),
                           status="passed" if ok else "failed", replay=ev.get("replay_cmd"),
@@ -289,7 +327,19 @@ def readiness_cells(summary: dict, events: list[dict]) -> list[dict[str, object]
 
 def replay(binary: Path, args: list[str]) -> dict[str, object]:
     cmd = [str(binary), *args]
-    outs = [subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=120) for _ in range(2)]
+    outs: list[subprocess.CompletedProcess[bytes]] = []
+    for _ in range(2):
+        try:
+            outs.append(subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=120, check=False))
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return dict(
+                command=cmd,
+                identical=False,
+                steps=0,
+                sha256=sha256_bytes(b""),
+                replay_difference=f"replay unavailable: {type(exc).__name__}",
+                perturbed_first_difference=None,
+            )
     first, second = outs[0].stdout, outs[1].stdout
     def _steps(raw: bytes, rc: int) -> list | None:
         if rc != 0 or not raw.strip():
@@ -311,9 +361,18 @@ def replay(binary: Path, args: list[str]) -> dict[str, object]:
 
 
 def scratch_dir(run_id: str, prefix: str = "lab10-integration") -> Path:
-    base = Path(os.environ.get("BIG_SCRATCH") or "/Volumes/SANDISK_SSD/scratch")
-    if not base.is_dir() or base.resolve() == ROOT or ROOT in base.resolve().parents:
-        base = Path(tempfile.gettempdir())
+    raw = os.environ.get("BIG_SCRATCH", "").strip()
+    candidates = ([Path(raw)] if raw else []) + [Path("/Volumes/SANDISK_SSD/scratch"), Path(tempfile.gettempdir())]
+    base = Path(tempfile.gettempdir()).resolve()
+    root_res = ROOT.resolve()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved.is_dir() and resolved != root_res and root_res not in resolved.parents:
+            base = resolved
+            break
     out = base / f"{prefix}-{sha256_bytes(run_id.encode())[:10]}"
     out.mkdir(parents=True, exist_ok=True)
     return out
@@ -339,8 +398,9 @@ def main(argv: list[str] | None = None) -> int:
     bins = {"frame-sync": args.frame_sync_bin, "object": args.object_bin,
             "region": args.region_bin, "refine": args.refine_bin}
     missing = sorted(str(p) for p in bins.values() if not p.is_file())
-    if missing:
-        print(json.dumps(dict(status="did-not-run", run=run_id, error=f"binary not found: {missing}"), indent=2))
+    if missing or args.seeds < 1:
+        err_msg = f"binary not found: {missing}" if missing else "seeds must be positive"
+        print(json.dumps(dict(status="did-not-run", run=run_id, error=err_msg), indent=2))
         return 2
     out_dir = scratch_dir(run_id)
     trees = tree_identities()
@@ -372,7 +432,9 @@ def main(argv: list[str] | None = None) -> int:
         elif summary is None:
             event["result"] = "failed"
         else:
-            runs.add(str(summary.get("run")))
+            run_val = summary.get("run")
+            if isinstance(run_val, str) and run_val:
+                runs.add(run_val)
             cells.append(product_cell(subject, summary, {name: records[name] for name in used}, cmd))
             event["result"] = summary.get("status")
         events.append(event)
@@ -385,11 +447,15 @@ def main(argv: list[str] | None = None) -> int:
     ready_events_corrupt = False
     if ready_events_path.is_file():
         try:
-            ready_events = [_strict_json_loads(line) for line in ready_events_path.read_text().splitlines() if line.strip()]
+            ready_events = [
+                _strict_json_loads(line)
+                for line in ready_events_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
             if not all(isinstance(ev, dict) for ev in ready_events):
                 ready_events_corrupt = True
                 ready_events = []
-        except (ValueError, RecursionError):
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
             ready_events_corrupt = True
             ready_events = []
     ready_result = "did-not-run" if (rc == 2 or rc is None) else ("failed" if (summary is None or ready_events_corrupt) else summary.get("status", "failed"))
@@ -399,10 +465,18 @@ def main(argv: list[str] | None = None) -> int:
     if rc == 2 or rc is None:
         unrun.append("LAB.10 readiness")
     elif summary is not None and not ready_events_corrupt:
-        runs.add(str(summary.get("run")))
+        run_val = summary.get("run")
+        if isinstance(run_val, str) and run_val:
+            runs.add(run_val)
         cells.extend(readiness_cells(summary, ready_events))
 
-    mismatches = manifest_mismatches(MANIFEST.read_text(encoding="utf-8")) + match_inventory(cells, trees, runs)
+    try:
+        manifest_text = MANIFEST.read_text(encoding="utf-8")
+        manifest_errs = manifest_mismatches(manifest_text)
+    except OSError as exc:
+        manifest_errs = [dict(code="ManifestUnreadable", subject="*", kind="manifest",
+                              expected="readable TOML", observed=str(exc))]
+    mismatches = manifest_errs + match_inventory(cells, trees, runs)
     events.append(dict(cell="inventory", observed=dict(cells=cells), result="matched" if not mismatches else "mismatch",
                        first_mismatch=mismatches[0] if mismatches else None, mismatches=mismatches))
 
@@ -570,6 +644,72 @@ class Lab10IntegrationUnitTests(unittest.TestCase):
         self.assertIsNone(last_json('{\n  "status": '))
         self.assertIsNone(last_json('{"status": "passed", "status": "failed"}'))
         self.assertIsNone(last_json('{"status": "passed", "v": NaN}'))
+
+    def test_readiness_cells_reject_canary_leak_unavailable_malformed_and_run_mismatch(self) -> None:
+        summary = {"status": "passed", "run": "r1"}
+        good_events = [
+            {
+                "case": spec["readiness_case"],
+                "run": "r1",
+                "tree": "a" * 12,
+                "unavailable": False,
+                "first_divergence": None,
+                "leaked_canary": False,
+                "observed": {"status": "passed"},
+                "replay_cmd": "cmd",
+            }
+            for spec in SUBJECTS.values()
+        ]
+        good = readiness_cells(summary, good_events)
+        self.assertEqual([c["status"] for c in good], ["passed", "passed", "passed"])
+
+        bad_cases = [
+            dict(good_events[0], leaked_canary=True),
+            dict(good_events[0], leaked_canary=None),
+            dict(good_events[0], unavailable=True),
+            dict(good_events[0], observed="not-a-dict"),
+            dict(good_events[0], run="r-other"),
+        ]
+        for bad in bad_cases:
+            got = readiness_cells(summary, [bad, *good_events[1:]])
+            self.assertEqual(got[0]["status"], "failed", bad)
+
+    def test_non_string_run_and_malformed_gaps_fail_closed(self) -> None:
+        cells, trees, runs = _cells()
+        cells[0] = dict(cells[0], run="")
+        cells[2] = dict(cells[2], gaps=False)
+        self.assertEqual(
+            self.codes(cells, trees, runs | {""}),
+            [("StaleResult", "FRM.18", "product"), ("FailedResult", "NUC.01", "product")],
+        )
+
+    def test_duplicate_g0_manifest_model_is_named(self) -> None:
+        dup = MANIFEST.read_text(encoding="utf-8") + (
+            '\n[[models]]\nid = "M1"\ntask = "NUC.02"\ndue_gate = "G0"\n'
+        )
+        self.assertEqual(
+            [(m["code"], m["subject"]) for m in manifest_mismatches(dup)],
+            [("DuplicateManifestModel", "NUC.02")],
+        )
+
+    def test_run_json_and_replay_handle_oserror_and_malformed_steps(self) -> None:
+        rc, parsed, stderr, _ = run_json(["/nonexistent/fos-missing-binary-xyz"], timeout=5)
+        self.assertIsNone(rc)
+        self.assertIsNone(parsed)
+        self.assertIn("failed to invoke command", stderr)
+        rep = replay(Path("/nonexistent/fos-missing-binary-xyz"), [])
+        self.assertFalse(rep["identical"])
+        self.assertIn("replay unavailable", str(rep["replay_difference"]))
+        self.assertEqual(perturb(["not-a-pair", ["only-one"], ["op", "Err(Denied)"]]),
+                         ["not-a-pair", ["only-one"], ["op", "Ok(Done)"]])
+
+    def test_strict_json_loads_normalizes_invalid_bytes_and_types_to_value_error(self) -> None:
+        with self.assertRaises(ValueError):
+            _strict_json_loads(b"\xff\xfe")
+        with self.assertRaises(ValueError):
+            _strict_json_loads('{"x": Infinity}')
+        with self.assertRaises(ValueError):
+            _strict_json_loads('{"x": 1, "x": 2}')
 
 
 if __name__ == "__main__":
