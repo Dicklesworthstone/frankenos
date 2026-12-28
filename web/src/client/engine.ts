@@ -26,6 +26,14 @@ export interface Step {
 }
 export type KernelOp = [verb: string, ...operands: number[]];
 
+/** Fetches a file of this version of the site. If it's gone, home.ts hears of it and looks for a newer version. */
+export async function get(url: string) {
+  const r = await fetch(url);
+  if (r.status === 404) dispatchEvent(new Event("gone"));
+  if (!r.ok) throw Error(`${url} answered ${r.status}`);
+  return r;
+}
+
 let module: Promise<WebAssembly.Module> | undefined;
 const url = () => document.querySelector<HTMLMetaElement>('meta[name="fos-engine"]')!.content;
 
@@ -36,7 +44,7 @@ export function load() {
       return await WebAssembly.compileStreaming(fetch(url()));
     } catch {
       // A server that sends the wrong type: compile from the bytes instead.
-      return WebAssembly.compile(await (await fetch(url())).arrayBuffer());
+      return WebAssembly.compile(await (await get(url())).arrayBuffer());
     }
   })();
   module.catch(() => (module = undefined));

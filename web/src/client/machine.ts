@@ -1,4 +1,5 @@
 /** Boots virtual machines for the figures, and keeps what the last one wrote to its audit log. */
+import { get } from "./engine";
 import type { Disk, Report, Setup, Trace } from "./guest";
 import type { News, Order } from "./guest-worker";
 
@@ -26,11 +27,6 @@ function once<K, T>(load: (key: K) => Promise<T>) {
     return made;
   };
 }
-async function get(url: string) {
-  const r = await fetch(url);
-  if (!r.ok) throw Error(`${url} answered ${r.status}`);
-  return r;
-}
 const kernel = once(async (url: string) => WebAssembly.compile(await (await get(url)).arrayBuffer()));
 const image = once(async (name: Program) => {
   const packed = (await get(about().disks[name].url)).body!;
@@ -38,8 +34,10 @@ const image = once(async (name: Program) => {
 });
 const quakes = once(async (url: string) => new Uint8Array(await (await get(url)).arrayBuffer()));
 export const earthquakes = () => quakes(about().quakes);
+/** A worker doesn't say why its script is missing. So the script is fetched here first, and the browser keeps it. */
+const script = once(async (url: string) => void (await (await get(url)).arrayBuffer()));
 /** Fetches what a boot needs, so that the first one starts at once. */
-export const prepare = (name: Program) => Promise.all([kernel(about().wasm), image(name)]);
+export const prepare = (name: Program) => Promise.all([kernel(about().wasm), image(name), script(about().worker)]);
 
 export interface Listener {
   report(r: Report): void;
@@ -120,7 +118,8 @@ export async function boot(name: Program, setup: Setup, on: Listener, once = fal
     };
     w.onerror = (e) => {
       w.terminate();
-      if (!stopped) on.failed?.(e.message);
+      // There is no message if the script itself didn't load.
+      if (!stopped) on.failed?.(e.message || "The machine didn’t load. Boot it again to retry.");
     };
     const { url: _, ...facts } = about().disks[name];
     w.postMessage({ module, disk: facts, image: disk, setup, input: new TextEncoder().encode(history), shared } satisfies Order);

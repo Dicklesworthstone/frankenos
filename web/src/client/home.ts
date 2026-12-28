@@ -18,14 +18,21 @@ async function outdated() {
   }
 }
 let renewal: Promise<boolean> | undefined;
+/** Loads the page again if a new version is out. All parts that miss something at the same time ask once. */
+async function renew() {
+  const newer = await (renewal ??= outdated());
+  if (newer) location.reload();
+  else renewal = undefined;
+  return newer;
+}
+addEventListener("gone", () => void renew());
 
 async function mount(el: HTMLElement) {
   const load = figures[el.dataset.fig!];
   if (!load) return;
   try {
     const part = await load().catch(async (error) => {
-      if (!(await (renewal ??= outdated()))) throw error;
-      location.reload();
+      if (!(await renew())) throw error;
     });
     if (!part) return;
     await part.default(el);

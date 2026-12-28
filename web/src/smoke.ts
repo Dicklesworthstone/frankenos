@@ -389,12 +389,30 @@ const checks: Record<string, () => Promise<void>> = {
     await Promise.all([page.waitForEvent("load"), page.locator('[data-fig="proof"]').scrollIntoViewIfNeeded()]);
     await figure(page, "proof");
     assert.equal(await page.locator(".failed").count(), 0);
+    // The same goes for what the figures fetch themselves: a disk, the kernel, the script that runs it.
+    for (const file of ["sqlite-*.bin", "fos-guest-*.wasm", "guest-worker-*.js"]) {
+      const old = await visit("/plan/");
+      await old.route(`**/assets/${file}`, (r) => r.fulfill({ status: 404 }), { times: 1 });
+      await old.route(`${base}/`, (r) => (r.request().resourceType() === "fetch" ? r.fulfill({ body: "another version" }) : r.continue()));
+      await old.goto(`${base}/#run`, { waitUntil: "commit" });
+      await old
+        .waitForFunction(() => (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type === "reload")
+        .catch(() => assert.fail(`The page stays without its ${file}.`));
+      await figure(old, "rig");
+      await until(old, '[data-fig="rig"] [data-screen]', /Great Chilean Earthquake/);
+      await old.context().close();
+    }
     // With no new version, the figure says that it didn't load, and the page stays.
     const other = await visit("/");
     await other.route("**/assets/proof-*.js", (r) => r.fulfill({ status: 404 }));
     await other.locator('[data-fig="proof"]').scrollIntoViewIfNeeded();
     await other.waitForSelector('[data-fig="proof"] .failed');
-    problems.splice(0, problems.length, ...problems.filter((p) => !/Figure proof did not start/.test(p)));
+    // Nor does the machine keep quiet about a script that is lost after it was there.
+    await other.route("**/assets/guest-worker-*.js", (r) => (r.request().resourceType() === "fetch" ? r.continue() : r.fulfill({ status: 404 })));
+    await other.goto(`${base}/plan/`);
+    await other.goto(`${base}/#run`);
+    await until(other, '[data-fig="rig"] [data-screen]', /The machine didn’t load/);
+    problems.splice(0, problems.length, ...problems.filter((p) => !/Figure proof did not start|The machine didn’t load/.test(p)));
   },
   async pages() {
     const missing = await (await browser.newPage()).goto(`${base}/no-such-page/`);
