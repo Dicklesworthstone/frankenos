@@ -86,7 +86,13 @@ fn is_target_test_or_check_script(rel: &str) -> bool {
 /// Parse `"YYYY-MM-DD"` into days since 1970-01-01 (Howard Hinnant algorithm).
 pub fn parse_iso_date_days(date: &str) -> Option<i64> {
     let bytes = date.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
         return None;
     }
     let y: i64 = date[0..4].parse().ok()?;
@@ -205,7 +211,13 @@ pub fn scan_shell_script_refs(source: &str, known_scripts: &BTreeSet<String>) ->
                 in_sq = true;
             } else if b == b'"' {
                 in_dq = true;
-            } else if b == b'#' {
+            } else if b == b'#'
+                && (i == 0
+                    || matches!(
+                        bytes[i - 1],
+                        b' ' | b'\t' | b'\r' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+                    ))
+            {
                 code_end = i;
                 break;
             }
@@ -249,8 +261,11 @@ pub fn scan_rust_script_refs(source: &str, known_scripts: &BTreeSet<String>) -> 
             i += 2;
             continue;
         }
+        let at_ident_boundary = i == 0 || !is_script_ident_byte(bytes[i - 1]);
         // Raw string literal r#"..."#, br#"..."#, cr#"..."#
-        if b == b'r' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r') {
+        if at_ident_boundary
+            && (b == b'r' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r'))
+        {
             let mut j = i;
             if matches!(bytes[j], b'b' | b'c') {
                 j += 1;
@@ -291,7 +306,12 @@ pub fn scan_rust_script_refs(source: &str, known_scripts: &BTreeSet<String>) -> 
             }
         }
         // Regular string literal
-        if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
+        if b == b'"'
+            || (at_ident_boundary
+                && (b == b'b' || b == b'c')
+                && i + 1 < len
+                && bytes[i + 1] == b'"')
+        {
             let start = i + if b == b'"' { 1 } else { 2 };
             let mut j = start;
             while j < len {
@@ -332,6 +352,78 @@ pub fn scan_rust_script_refs(source: &str, known_scripts: &BTreeSet<String>) -> 
     out
 }
 
+fn python_string_prefix_len(bytes: &[u8], i: usize) -> Option<usize> {
+    let len = bytes.len();
+    if i >= len {
+        return None;
+    }
+    if matches!(bytes[i], b'"' | b'\'') {
+        return Some(0);
+    }
+    if i > 0 && is_script_ident_byte(bytes[i - 1]) {
+        return None;
+    }
+    let b0 = bytes[i].to_ascii_lowercase();
+    if i + 2 < len && matches!(bytes[i + 2], b'"' | b'\'') {
+        let b1 = bytes[i + 1].to_ascii_lowercase();
+        if matches!(
+            (b0, b1),
+            (b'r', b'f') | (b'f', b'r') | (b'r', b'b') | (b'b', b'r')
+        ) {
+            return Some(2);
+        }
+    }
+    if i + 1 < len
+        && matches!(bytes[i + 1], b'"' | b'\'')
+        && matches!(b0, b'r' | b'f' | b'b' | b'u')
+    {
+        return Some(1);
+    }
+    None
+}
+
+fn strip_leading_keyword<'a>(stmt: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = stmt.strip_prefix(kw)?;
+    let first = rest.as_bytes().first().copied()?;
+    if first == b' ' || first == b'\t' {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn split_from_import(rest: &str) -> Option<(&str, &str)> {
+    let bytes = rest.as_bytes();
+    let needle = b"import";
+    for i in 0..bytes.len() {
+        if bytes[i..].starts_with(needle) {
+            let before_ok = i > 0 && matches!(bytes[i - 1], b' ' | b'\t');
+            let after_idx = i + needle.len();
+            let after_ok =
+                after_idx < bytes.len() && matches!(bytes[after_idx], b' ' | b'\t' | b'(');
+            if before_ok && after_ok {
+                return Some((rest[..i].trim(), rest[after_idx..].trim()));
+            }
+        }
+    }
+    None
+}
+
+fn record_script_module(
+    module_name: &str,
+    known_scripts: &BTreeSet<String>,
+    import_refs: &mut BTreeSet<String>,
+) {
+    let stripped = module_name.strip_prefix("scripts.").unwrap_or(module_name);
+    let root_mod = stripped.split('.').next().unwrap_or("");
+    if !root_mod.is_empty() {
+        let cand = format!("scripts/{root_mod}.py");
+        if known_scripts.contains(&cand) {
+            import_refs.insert(cand);
+        }
+    }
+}
+
 /// Extract `(exec_refs, import_refs)` from Python source, skipping `#` comments and standalone
 /// string-literal statements (module/class/function docstrings).
 pub fn scan_python_script_refs(
@@ -354,8 +446,12 @@ pub fn scan_python_script_refs(
     while i < len {
         let b = bytes[i];
         if b == b'\n' {
-            code_buf.push('\n');
-            line_start = true;
+            if paren_depth > 0 {
+                code_buf.push(' ');
+            } else {
+                code_buf.push('\n');
+                line_start = true;
+            }
             i += 1;
             continue;
         }
@@ -370,18 +466,15 @@ pub fn scan_python_script_refs(
             }
             continue;
         }
-        // Check optional string prefix (r, f, b, u, rf, fr, br, rb) followed by ' or "
-        let mut p = i;
-        while p < len
-            && p < i + 2
-            && matches!(
-                bytes[p],
-                b'r' | b'R' | b'f' | b'F' | b'b' | b'B' | b'u' | b'U'
-            )
-        {
-            p += 1;
+        if b == b';' && paren_depth == 0 {
+            code_buf.push(';');
+            line_start = true;
+            i += 1;
+            continue;
         }
-        if p < len && (bytes[p] == b'"' || bytes[p] == b'\'') {
+        // Check optional string prefix (r, f, b, u, rf, fr, br, rb) followed by ' or "
+        if let Some(prefix_len) = python_string_prefix_len(bytes, i) {
+            let p = i + prefix_len;
             let quote = bytes[p];
             let triple = p + 2 < len && bytes[p + 1] == quote && bytes[p + 2] == quote;
             let content_start = p + if triple { 3 } else { 1 };
@@ -427,13 +520,13 @@ pub fn scan_python_script_refs(
                 }
             }
             // Standalone docstring check: at start of statement outside parens/brackets,
-            // followed only by spaces/tabs/comment before newline or EOF.
+            // followed only by spaces/tabs/comment/semicolon before newline or EOF.
             let mut k = j;
             while k < len && matches!(bytes[k], b' ' | b'\t' | b'\r') {
                 k += 1;
             }
-            let at_eol = k >= len || bytes[k] == b'\n' || bytes[k] == b'#';
-            let is_docstring = line_start && paren_depth == 0 && at_eol;
+            let at_stmt_end = k >= len || matches!(bytes[k], b'\n' | b'#' | b';');
+            let is_docstring = line_start && paren_depth == 0 && at_stmt_end;
             if !is_docstring && let Ok(s) = std::str::from_utf8(&bytes[content_start..content_end])
             {
                 extract_script_paths_from_str(s, known_scripts, &mut exec_refs);
@@ -456,28 +549,28 @@ pub fn scan_python_script_refs(
 
     // Pass 2: Parse non-comment, non-string Python `import X` / `from X import ...` lines.
     for raw_line in code_buf.lines() {
-        let trimmed = raw_line.trim();
-        if let Some(rest) = trimmed.strip_prefix("from ")
-            && let Some((mod_part, _)) = rest.split_once(" import")
-        {
-            let mod_name = mod_part.trim().trim_start_matches('.');
-            let root_mod = mod_name.split('.').next().unwrap_or("");
-            if !root_mod.is_empty() {
-                let cand = format!("scripts/{root_mod}.py");
-                if known_scripts.contains(&cand) {
-                    import_refs.insert(cand);
-                }
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("import ") {
-            for item in rest.split(',') {
-                let item = item.trim();
-                let mod_part = item.split_whitespace().next().unwrap_or("");
-                let root_mod = mod_part.split('.').next().unwrap_or("");
-                if !root_mod.is_empty() {
-                    let cand = format!("scripts/{root_mod}.py");
-                    if known_scripts.contains(&cand) {
-                        import_refs.insert(cand);
+        for raw_stmt in raw_line.split(';') {
+            let trimmed = raw_stmt.trim();
+            if let Some(rest) = strip_leading_keyword(trimmed, "from")
+                && let Some((mod_part, names_part)) = split_from_import(rest)
+            {
+                let mod_clean = mod_part.trim_start_matches('.');
+                if mod_clean.is_empty() || mod_clean == "scripts" {
+                    let cleaned = names_part
+                        .trim()
+                        .trim_start_matches('(')
+                        .trim_end_matches(')');
+                    for item in cleaned.split(',') {
+                        let name = item.split_whitespace().next().unwrap_or("");
+                        record_script_module(name, known_scripts, &mut import_refs);
                     }
+                } else {
+                    record_script_module(mod_clean, known_scripts, &mut import_refs);
+                }
+            } else if let Some(rest) = strip_leading_keyword(trimmed, "import") {
+                for item in rest.split(',') {
+                    let mod_part = item.split_whitespace().next().unwrap_or("");
+                    record_script_module(mod_part, known_scripts, &mut import_refs);
                 }
             }
         }
@@ -547,6 +640,10 @@ pub fn compute_script_reachability(
     reached
 }
 
+fn has_only_keys(table: &toml::Table, allowed: &[&str]) -> bool {
+    table.fields.keys().all(|k| allowed.contains(&k.as_str()))
+}
+
 /// Validate `registries/script_dispositions.toml` against the computed reachability and file sets.
 pub fn check_script_dispositions(
     dispositions_toml: &str,
@@ -594,6 +691,8 @@ pub fn check_script_dispositions(
         .collect();
 
     let mut seen = BTreeSet::new();
+    let mut dispositions: BTreeMap<String, &str> = BTreeMap::new();
+    let mut superseded_refs: Vec<(usize, String, String)> = Vec::new();
     let mut gated = 0usize;
     let mut scheduled = 0usize;
     let mut superseded = 0usize;
@@ -625,6 +724,9 @@ pub fn check_script_dispositions(
         };
         match disp {
             "gated" => {
+                if !has_only_keys(table, &["path", "disposition", "owner", "entry"]) {
+                    return Err(finding(row, path, RegistryReason::InvalidScriptDisposition));
+                }
                 if table
                     .get_str("entry")
                     .filter(|s| !s.trim().is_empty())
@@ -635,10 +737,36 @@ pub fn check_script_dispositions(
                 if !reached.contains_key(path) {
                     return Err(finding(row, path, RegistryReason::UnreachableGatedScript));
                 }
+                dispositions.insert(path.to_owned(), "gated");
                 gated += 1;
             }
             "scheduled" => {
+                if !has_only_keys(
+                    table,
+                    &[
+                        "path",
+                        "disposition",
+                        "owner",
+                        "cadence_days",
+                        "last_pass_commit",
+                        "last_pass_date",
+                        "reason",
+                        "runs",
+                    ],
+                ) {
+                    return Err(finding(row, path, RegistryReason::InvalidScriptDisposition));
+                }
+                if table.fields.contains_key("runs")
+                    && table
+                        .get_array("runs")
+                        .is_none_or(|arr| arr.is_empty() || arr.iter().any(|s| s.trim().is_empty()))
+                {
+                    return Err(finding(row, path, RegistryReason::InvalidScriptDisposition));
+                }
                 let Some(cadence_days) = table.get_int("cadence_days").filter(|&d| d >= 1) else {
+                    return Err(finding(row, path, RegistryReason::InvalidScriptDisposition));
+                };
+                let Ok(cadence_i64) = i64::try_from(cadence_days) else {
                     return Err(finding(row, path, RegistryReason::InvalidScriptDisposition));
                 };
                 let Some(commit) = table.get_str("last_pass_commit").filter(|s| is_hex40(s)) else {
@@ -657,8 +785,10 @@ pub fn check_script_dispositions(
                 {
                     return Err(finding(row, path, RegistryReason::InvalidScriptDisposition));
                 }
-                let age = as_of_days - pass_days;
-                if age > (cadence_days as i64) {
+                let Some(age) = as_of_days.checked_sub(pass_days) else {
+                    return Err(finding(row, path, RegistryReason::InvalidScriptDisposition));
+                };
+                if age > cadence_i64 {
                     overdue_scheduled.push(OverdueScript {
                         path: path.to_owned(),
                         owner: owner.to_owned(),
@@ -668,9 +798,16 @@ pub fn check_script_dispositions(
                         age_days: age,
                     });
                 }
+                dispositions.insert(path.to_owned(), "scheduled");
                 scheduled += 1;
             }
             "superseded" => {
+                if !has_only_keys(
+                    table,
+                    &["path", "disposition", "owner", "replaced_by", "reason"],
+                ) {
+                    return Err(finding(row, path, RegistryReason::InvalidScriptDisposition));
+                }
                 let Some(replaced_by) = table
                     .get_str("replaced_by")
                     .filter(|s| !s.trim().is_empty())
@@ -693,11 +830,19 @@ pub fn check_script_dispositions(
                 if !replacement_ok {
                     return Err(finding(row, path, RegistryReason::InvalidScriptDisposition));
                 }
+                dispositions.insert(path.to_owned(), "superseded");
+                superseded_refs.push((row, path.to_owned(), replaced_by.to_owned()));
                 superseded += 1;
             }
             _ => {
                 return Err(finding(row, path, RegistryReason::InvalidScriptDisposition));
             }
+        }
+    }
+
+    for (row, path, replaced_by) in superseded_refs {
+        if dispositions.get(&replaced_by).copied() == Some("superseded") {
+            return Err(finding(row, path, RegistryReason::InvalidScriptDisposition));
         }
     }
 

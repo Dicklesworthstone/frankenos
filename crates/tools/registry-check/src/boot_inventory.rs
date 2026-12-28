@@ -150,10 +150,33 @@ impl BootItemInventory {
     pub fn parse_toml(text: &str) -> Result<Self, String> {
         let doc = toml::parse(text)
             .map_err(|e| format!("invalid boot item inventory TOML at line {}", e.line))?;
+        if !doc.root.fields.is_empty() {
+            return Err("unexpected root keys in fos_boot_item_inventory.toml".to_owned());
+        }
+        if let Some(extra) = doc.tables.keys().find(|k| k.as_str() != "meta") {
+            return Err(format!(
+                "unexpected table [{extra}] in fos_boot_item_inventory.toml"
+            ));
+        }
+        if let Some(extra) = doc.arrays.keys().find(|k| k.as_str() != "item") {
+            return Err(format!(
+                "unexpected array [[{extra}]] in fos_boot_item_inventory.toml"
+            ));
+        }
         let meta = doc
             .tables
             .get("meta")
             .ok_or_else(|| "missing [meta] table in fos_boot_item_inventory.toml".to_owned())?;
+        if let Some(extra) = meta
+            .fields
+            .keys()
+            .find(|k| !matches!(k.as_str(), "schema" | "package"))
+        {
+            return Err(format!(
+                "unexpected [meta] key '{extra}' at line {}",
+                meta.line
+            ));
+        }
         let schema = meta
             .get_str("schema")
             .filter(|s| *s == "fos.boot.item_inventory.v1")
@@ -178,8 +201,28 @@ impl BootItemInventory {
             return Err("empty [[item]] table in fos_boot_item_inventory.toml".to_owned());
         }
 
+        const ALLOWED_ROW_KEYS: &[&str] = &[
+            "file",
+            "module",
+            "kind",
+            "name",
+            "class",
+            "owner",
+            "status",
+            "removal_bead",
+        ];
         let mut entries = BTreeMap::new();
         for row in rows {
+            if let Some(extra) = row
+                .fields
+                .keys()
+                .find(|k| !ALLOWED_ROW_KEYS.contains(&k.as_str()))
+            {
+                return Err(format!(
+                    "unexpected [[item]] key '{extra}' at line {}",
+                    row.line
+                ));
+            }
             let file = row
                 .get_str("file")
                 .map(str::trim)
@@ -218,11 +261,16 @@ impl BootItemInventory {
                 .get_str("status")
                 .and_then(BootItemStatus::parse)
                 .ok_or_else(|| format!("invalid item.status at line {}", row.line))?;
-            let removal_bead = row
-                .get_str("removal_bead")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+            let removal_bead = if row.fields.contains_key("removal_bead") {
+                let bead = row
+                    .get_str("removal_bead")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("invalid item.removal_bead at line {}", row.line))?;
+                Some(bead.to_owned())
+            } else {
+                None
+            };
 
             let key = BootItemKey {
                 file,
@@ -781,18 +829,25 @@ fn scan_item_body_idents(tokens: &[Token], start: usize) -> Vec<String> {
 
 fn macro_body_synthesizes_metavar_item(body: &[Token]) -> bool {
     for idx in 0..body.len() {
-        if matches!(
-            &body[idx].kind,
-            TokKind::Ident(kw)
-                if matches!(
-                    kw.as_str(),
-                    "fn" | "struct" | "enum" | "union" | "trait" | "const" | "static" | "type"
-                )
-        ) && matches!(
-            body.get(idx + 1).map(|t| &t.kind),
-            Some(TokKind::Other('$'))
-        ) {
-            return true;
+        if let TokKind::Ident(kw) = &body[idx].kind {
+            let next_is_dollar = matches!(
+                body.get(idx + 1).map(|t| &t.kind),
+                Some(TokKind::Other('$'))
+            );
+            let static_mut_dollar = kw == "static"
+                && is_ident(body.get(idx + 1), "mut")
+                && matches!(
+                    body.get(idx + 2).map(|t| &t.kind),
+                    Some(TokKind::Other('$'))
+                );
+            if (matches!(
+                kw.as_str(),
+                "fn" | "struct" | "enum" | "union" | "trait" | "const" | "static" | "type"
+            ) && next_is_dollar)
+                || static_mut_dollar
+            {
+                return true;
+            }
         }
     }
     false
@@ -822,6 +877,7 @@ fn extract_items_from_tokens(
     let mut pending_cfgs: Vec<PendingAttrCfg> = Vec::new();
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
+    let mut in_item_rhs = false;
 
     let pop_local_cfg =
         |pending_cfgs: &mut Vec<PendingAttrCfg>, b: usize, p: usize, k: usize| -> Option<String> {
@@ -920,6 +976,9 @@ fn extract_items_from_tokens(
         }
 
         if matches!(tokens[i].kind, TokKind::LBrace) {
+            if !scopes.iter().any(|s| s.is_block) {
+                in_item_rhs = false;
+            }
             let consumed =
                 pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
             let is_test = consumed.as_deref().is_some_and(is_cfg_test_expr);
@@ -936,6 +995,9 @@ fn extract_items_from_tokens(
         if matches!(tokens[i].kind, TokKind::RBrace) {
             let popped_depth = scopes.len();
             let _ = scopes.pop();
+            if !scopes.iter().any(|s| s.is_block) {
+                in_item_rhs = false;
+            }
             while pending_cfgs.last().is_some_and(|c| {
                 c.brace_depth >= popped_depth
                     || (c.brace_depth == scopes.len()
@@ -1011,6 +1073,7 @@ fn extract_items_from_tokens(
                     mod_name: Some(mname),
                     is_block: false,
                 });
+                in_item_rhs = false;
                 i += 3;
             } else {
                 i += 2;
@@ -1019,6 +1082,37 @@ fn extract_items_from_tokens(
                 }
             }
             continue;
+        }
+
+        // Module-level `extern { ... }` or `extern "C" { ... }` foreign item block
+        // (including `unsafe extern "C" { ... }`, where `unsafe` is skipped before `extern`).
+        if !in_block && paren_depth == 0 && bracket_depth == 0 && is_ident(tokens.get(i), "extern")
+        {
+            let brace_offset =
+                if matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokKind::LBrace)) {
+                    Some(1)
+                } else if matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokKind::StrLit(_)))
+                    && matches!(tokens.get(i + 2).map(|t| &t.kind), Some(TokKind::LBrace))
+                {
+                    Some(2)
+                } else {
+                    None
+                };
+            if let Some(off) = brace_offset {
+                let consumed =
+                    pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
+                let is_test = consumed.as_deref().is_some_and(is_cfg_test_expr);
+                let gate = consumed.filter(|c| !is_cfg_test_expr(c));
+                scopes.push(ItemScope {
+                    cfg_gate: gate,
+                    in_cfg_test: is_test,
+                    mod_name: None,
+                    is_block: false,
+                });
+                in_item_rhs = false;
+                i += off + 1;
+                continue;
+            }
         }
 
         // `macro_rules! name { ... }` at module scope
@@ -1166,16 +1260,22 @@ fn extract_items_from_tokens(
                         out,
                     );
                     // If this macro synthesizes an item from a metavar identifier
-                    // (e.g. `define_policy!(sneaky_http)`), record the invocation too!
-                    if out.len() == before && item_macros.contains(&mname) {
+                    // (e.g. `define_policy!(sneaky_http)`) or is an opaque/external
+                    // module-level item macro (e.g. `include!(...)`, `ext::emit!(...)`),
+                    // record the invocation fail-closed!
+                    if out.len() == before && (item_macros.contains(&mname) || !in_item_rhs) {
                         let arg_idents: Vec<&str> = inner
                             .iter()
                             .filter_map(|t| match &t.kind {
-                                TokKind::Ident(s) => Some(s.as_str()),
+                                TokKind::Ident(s) | TokKind::StrLit(s) => Some(s.as_str()),
                                 _ => None,
                             })
                             .collect();
-                        let synth_name = if let Some(first) = arg_idents.first() {
+                        let first_ident = inner.iter().find_map(|t| match &t.kind {
+                            TokKind::Ident(s) => Some(s.as_str()),
+                            _ => None,
+                        });
+                        let synth_name = if let Some(first) = first_ident {
                             format!("{mname}!{first}")
                         } else {
                             format!("{mname}!L{line}")
@@ -1242,7 +1342,16 @@ fn extract_items_from_tokens(
         }
 
         if matches!(tokens[i].kind, TokKind::Semi) {
+            if !in_block && paren_depth == 0 && bracket_depth == 0 {
+                in_item_rhs = false;
+            }
             let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
+        } else if matches!(tokens[i].kind, TokKind::Eq)
+            && !in_block
+            && paren_depth == 0
+            && bracket_depth == 0
+        {
+            in_item_rhs = true;
         } else if matches!(tokens[i].kind, TokKind::Ident(ref s) if s == "impl")
             && let Some(last) = pending_cfgs.last_mut().filter(|c| {
                 c.brace_depth == scopes.len()

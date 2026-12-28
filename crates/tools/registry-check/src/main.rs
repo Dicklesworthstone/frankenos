@@ -40,6 +40,9 @@ fn current_utc_iso_date() -> String {
 
 fn load_scripts_dir(root: &Path) -> Result<BTreeMap<String, String>, String> {
     let scripts_dir = root.join("scripts");
+    if scripts_dir.is_symlink() {
+        return Err("symlink scripts dir".to_owned());
+    }
     let entries = fs::read_dir(&scripts_dir).map_err(|_| "cannot read scripts dir".to_owned())?;
     let mut out = BTreeMap::new();
     for entry in entries {
@@ -106,10 +109,22 @@ fn collect_rust_files_recursive(
     Ok(())
 }
 
-fn load_crates_rust_files(crates_root: &Path) -> Result<BTreeMap<String, String>, String> {
+fn load_crates_rust_files(
+    crates_root: &Path,
+    must_exist: bool,
+) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
+    if crates_root.is_symlink() {
+        return Err("symlink crates dir".to_owned());
+    }
     if !crates_root.exists() {
+        if must_exist {
+            return Err("missing crates dir".to_owned());
+        }
         return Ok(out);
+    }
+    if !crates_root.is_dir() {
+        return Err("crates root is not a directory".to_owned());
     }
     let parent = crates_root
         .parent()
@@ -162,7 +177,14 @@ fn format_missing_by_owner(report: &GateInvariantReport) -> (usize, String) {
 }
 
 fn read_registry(root: &Path, file: &str, group: RegistryGroup) -> Result<String, ExitCode> {
-    let path = root.join("registries").join(file);
+    let reg_dir = root.join("registries");
+    let path = reg_dir.join(file);
+    if reg_dir.is_symlink() || path.is_symlink() {
+        eprintln!(
+            "registry-check status=unavailable group={group} row=0 key={file} reason=MissingFile"
+        );
+        return Err(ExitCode::from(2));
+    }
     fs::read_to_string(&path).map_err(|_| {
         eprintln!(
             "registry-check status=unavailable group={group} row=0 key={file} reason=MissingFile"
@@ -283,11 +305,13 @@ fn collect_module_files(
 
 fn has_symlink_component_under(root_canon: &Path, rel: &Path) -> bool {
     let mut cur = root_canon.to_path_buf();
+    let mut depth = 0usize;
     for comp in rel.components() {
         match comp {
             std::path::Component::CurDir => {}
             std::path::Component::Normal(seg) => {
                 cur.push(seg);
+                depth += 1;
                 if fs::symlink_metadata(&cur)
                     .map(|m| m.file_type().is_symlink())
                     .unwrap_or(false)
@@ -296,7 +320,11 @@ fn has_symlink_component_under(root_canon: &Path, rel: &Path) -> bool {
                 }
             }
             std::path::Component::ParentDir => {
+                if depth == 0 {
+                    return true;
+                }
                 cur.pop();
+                depth -= 1;
             }
             std::path::Component::RootDir | std::path::Component::Prefix(_) => {
                 return true;
@@ -687,6 +715,152 @@ fn load_placement_units(
     Ok(grouped.into_values().collect())
 }
 
+fn run_scripts_check(
+    root: &Path,
+    crates_root: Option<&Path>,
+    as_of_date: Option<&str>,
+    emit_passed: bool,
+) -> Result<(), ExitCode> {
+    let disp_text = read_registry(
+        root,
+        "script_dispositions.toml",
+        RegistryGroup::ScriptDispositions,
+    )?;
+    let scripts_map = load_scripts_dir(root).map_err(|_| {
+        eprintln!(
+            "registry-check status=unavailable group=ScriptDispositions row=0 key=scripts reason=ScanError"
+        );
+        ExitCode::from(2)
+    })?;
+    let crates_dir = crates_root.map_or_else(|| root.join("crates"), Path::to_path_buf);
+    let rust_map = load_crates_rust_files(&crates_dir, crates_root.is_some()).map_err(|_| {
+        eprintln!(
+            "registry-check status=unavailable group=ScriptDispositions row=0 key=crates reason=ScanError"
+        );
+        ExitCode::from(2)
+    })?;
+    let today = as_of_date.map_or_else(current_utc_iso_date, str::to_owned);
+    match check_script_dispositions(&disp_text, &scripts_map, &rust_map, &today) {
+        Ok(rep) => {
+            if !rep.overdue_scheduled.is_empty() {
+                eprintln!(
+                    "registry-check status=did-not-run group=ScriptDispositions total={} gated={} scheduled={} superseded={} overdue={} overdue_scripts={}",
+                    rep.total,
+                    rep.gated,
+                    rep.scheduled,
+                    rep.superseded,
+                    rep.overdue_scheduled.len(),
+                    format_overdue_scripts(&rep)
+                );
+                return Err(ExitCode::from(2));
+            }
+            if emit_passed {
+                println!(
+                    "registry-check status=passed group=ScriptDispositions total={} gated={} scheduled={} superseded={} overdue=0",
+                    rep.total, rep.gated, rep.scheduled, rep.superseded
+                );
+            }
+            Ok(())
+        }
+        Err(finding) => {
+            eprintln!("registry-check status=failed {finding}");
+            Err(ExitCode::from(1))
+        }
+    }
+}
+
+fn run_standalone_boot_inventory(
+    root: &Path,
+    inv_path: &Path,
+    boot_inventory_json_path: Option<&Path>,
+    allow_open_boot_items: bool,
+    emit_passed: bool,
+) -> Result<(), ExitCode> {
+    let raw = fs::read_to_string(inv_path).map_err(|_| {
+        eprintln!(
+            "registry-check status=unavailable group=BootItemInventory reason=MissingInventory"
+        );
+        ExitCode::from(2)
+    })?;
+    let inv = BootItemInventory::parse_toml(&raw).map_err(|_| {
+        eprintln!(
+            "registry-check status=unavailable group=BootItemInventory reason=InvalidInventory"
+        );
+        ExitCode::from(2)
+    })?;
+    let boot_src = root.join("crates/frame/fos-boot/src");
+    if boot_src.is_symlink() || !boot_src.is_dir() {
+        eprintln!(
+            "registry-check status=unavailable group=BootItemInventory reason=MissingFosBootSrc"
+        );
+        return Err(ExitCode::from(2));
+    }
+    let mut files = Vec::new();
+    let mut rs_paths = BTreeMap::new();
+    if collect_rust_files_recursive(root, &boot_src, &mut rs_paths).is_err() {
+        eprintln!("registry-check status=unavailable group=BootItemInventory reason=ScanError");
+        return Err(ExitCode::from(2));
+    }
+    for (rel_path, source) in rs_paths {
+        let full = root.join(&rel_path);
+        let module_path = module_path_for_file(&boot_src, &full);
+        files.push(SourceFileUnit {
+            rel_path,
+            module_path,
+            source,
+        });
+    }
+    let br = check_fos_boot_items(
+        &files,
+        &inv,
+        &[
+            "x86_64-unknown-uefi".to_owned(),
+            "aarch64-unknown-uefi".to_owned(),
+        ],
+    );
+    if let Some(bjson) = boot_inventory_json_path {
+        let payload = br.to_json();
+        if bjson.as_os_str() == "-" {
+            print!("{payload}");
+        } else if fs::write(bjson, payload).is_err() {
+            eprintln!(
+                "registry-check status=unavailable group=BootItemInventory reason=WriteError"
+            );
+            return Err(ExitCode::from(2));
+        }
+    }
+    if br.blocking_violations() > 0 {
+        if let Some(first) = br.first_blocking() {
+            eprintln!("registry-check status=failed {first}");
+        }
+        return Err(ExitCode::from(1));
+    }
+    if br.open_misplaced_items > 0 && !allow_open_boot_items {
+        if let Some(first) = br.first_finding() {
+            eprintln!("registry-check status=failed {first}");
+        }
+        return Err(ExitCode::from(1));
+    }
+    if emit_passed {
+        println!(
+            "registry-check status={} group=BootItemInventory tree_clean={} files={} items={} entries={} permitted_mech={} permitted_test={} open_misplaced={} unclassified=0 stale=0 invalid=0",
+            if br.tree_is_clean() {
+                "passed"
+            } else {
+                "open_findings"
+            },
+            br.tree_is_clean(),
+            br.files_scanned,
+            br.items_observed,
+            br.inventory_entries,
+            br.permitted_mechanism_items,
+            br.permitted_boot_test_items,
+            br.open_misplaced_items
+        );
+    }
+    Ok(())
+}
+
 fn run() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let mut root: Option<PathBuf> = None;
@@ -1017,78 +1191,39 @@ fn run() -> ExitCode {
         Ok((report, boot_report))
     };
 
-    // Standalone script reachability & disposition check mode (`fos-gmu0o.6`: `--check-scripts`).
-    if check_scripts
-        && target_gate.is_none()
-        && placement_targets_path.is_none()
-        && perf_ledger_path.is_none()
-        && edges_path.is_none()
-        && sites_path.is_none()
-        && targets_path.is_none()
+    let has_g0_inputs =
+        edges_path.is_some() || sites_path.is_some() || targets_path.is_some() || list_sites;
+    let has_claims_inputs = gate_lanes_path.is_some() || expected_commit.is_some();
+    let has_deps_inputs = check_deps || require_decided_tools;
+    // Count distinct standalone check modes (`--placement-targets-tsv` + `--boot-item-inventory`
+    // is one paired mode). Fail closed if unrelated modes are combined without G0 inputs so no
+    // requested check can ever be silently dropped.
+    let standalone_modes = usize::from(check_scripts)
+        + usize::from(target_gate.is_some())
+        + usize::from(perf_ledger_path.is_some())
+        + usize::from(check_page_size_literals_flag)
+        + usize::from(placement_targets_path.is_some())
+        + usize::from(boot_item_inventory_path.is_some() && placement_targets_path.is_none());
+    if (!has_g0_inputs
+        && standalone_modes > 0
+        && (standalone_modes > 1 || has_claims_inputs || has_deps_inputs))
+        || (list_sites && (standalone_modes > 0 || has_claims_inputs || has_deps_inputs))
     {
-        let disp_text = match read_registry(
-            &root,
-            "script_dispositions.toml",
-            RegistryGroup::ScriptDispositions,
-        ) {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        let scripts_map = match load_scripts_dir(&root) {
-            Ok(m) => m,
-            Err(_) => {
-                eprintln!(
-                    "registry-check status=unavailable group=ScriptDispositions row=0 key=scripts reason=ScanError"
-                );
-                return ExitCode::from(2);
-            }
-        };
-        let crates_dir = crates_root.clone().unwrap_or_else(|| root.join("crates"));
-        let rust_map = match load_crates_rust_files(&crates_dir) {
-            Ok(m) => m,
-            Err(_) => {
-                eprintln!(
-                    "registry-check status=unavailable group=ScriptDispositions row=0 key=crates reason=ScanError"
-                );
-                return ExitCode::from(2);
-            }
-        };
-        let today = as_of_date.clone().unwrap_or_else(current_utc_iso_date);
-        return match check_script_dispositions(&disp_text, &scripts_map, &rust_map, &today) {
-            Ok(rep) => {
-                if !rep.overdue_scheduled.is_empty() {
-                    eprintln!(
-                        "registry-check status=did-not-run group=ScriptDispositions total={} gated={} scheduled={} superseded={} overdue={} overdue_scripts={}",
-                        rep.total,
-                        rep.gated,
-                        rep.scheduled,
-                        rep.superseded,
-                        rep.overdue_scheduled.len(),
-                        format_overdue_scripts(&rep)
-                    );
-                    ExitCode::from(2)
-                } else {
-                    println!(
-                        "registry-check status=passed group=ScriptDispositions total={} gated={} scheduled={} superseded={} overdue=0",
-                        rep.total, rep.gated, rep.scheduled, rep.superseded
-                    );
-                    ExitCode::SUCCESS
-                }
-            }
-            Err(finding) => {
-                eprintln!("registry-check status=failed {finding}");
-                ExitCode::from(1)
-            }
+        eprintln!("registry-check status=unavailable reason=ConflictingStandaloneModes");
+        return ExitCode::from(2);
+    }
+
+    // Standalone script reachability & disposition check mode (`fos-gmu0o.6`: `--check-scripts`).
+    if check_scripts && !has_g0_inputs {
+        return match run_scripts_check(&root, crates_root.as_deref(), as_of_date.as_deref(), true) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => code,
         };
     }
 
     // Standalone target-gate invariant check mode (`fos-gmu0o.4`: `--gate G0|G1|...`).
     if let Some(ref gate) = target_gate
-        && placement_targets_path.is_none()
-        && perf_ledger_path.is_none()
-        && edges_path.is_none()
-        && sites_path.is_none()
-        && targets_path.is_none()
+        && !has_g0_inputs
     {
         let invariants = match read_registry(&root, "invariants.toml", RegistryGroup::Invariants) {
             Ok(s) => s,
@@ -1140,10 +1275,7 @@ fn run() -> ExitCode {
 
     // Standalone perf-ledger check mode when no G0 edges/sites or placement args are supplied.
     if let Some(ref pl_path) = perf_ledger_path
-        && placement_targets_path.is_none()
-        && edges_path.is_none()
-        && sites_path.is_none()
-        && targets_path.is_none()
+        && !has_g0_inputs
     {
         let raw = match fs::read_to_string(pl_path) {
             Ok(s) => s,
@@ -1170,21 +1302,15 @@ fn run() -> ExitCode {
     }
 
     // Standalone Plan §6.9 page-size literal lint above Frame (`fos-gmu0o.13`).
-    if check_page_size_literals_flag
-        && boot_item_inventory_path.is_none()
-        && placement_targets_path.is_none()
-        && edges_path.is_none()
-        && sites_path.is_none()
-        && targets_path.is_none()
-    {
+    if check_page_size_literals_flag && !has_g0_inputs {
         let scan_crates_root = crates_root.clone().unwrap_or_else(|| root.join("crates"));
-        if !scan_crates_root.is_dir() {
+        if scan_crates_root.is_symlink() || !scan_crates_root.is_dir() {
             eprintln!(
                 "registry-check status=unavailable group=PageSizeLint reason=MissingCratesDir"
             );
             return ExitCode::from(2);
         }
-        let Ok(rs_files) = load_crates_rust_files(&scan_crates_root) else {
+        let Ok(rs_files) = load_crates_rust_files(&scan_crates_root, true) else {
             eprintln!("registry-check status=unavailable group=PageSizeLint reason=ScanError");
             return ExitCode::from(2);
         };
@@ -1225,104 +1351,23 @@ fn run() -> ExitCode {
     // Standalone `fos-boot` item-level inventory check mode (`fos-gmu0o.3.1`).
     if let Some(ref inv_path) = boot_item_inventory_path
         && placement_targets_path.is_none()
-        && edges_path.is_none()
-        && sites_path.is_none()
-        && targets_path.is_none()
+        && !has_g0_inputs
     {
-        let raw = match fs::read_to_string(inv_path) {
-            Ok(s) => s,
-            Err(_) => {
-                eprintln!(
-                    "registry-check status=unavailable group=BootItemInventory reason=MissingInventory"
-                );
-                return ExitCode::from(2);
-            }
+        return match run_standalone_boot_inventory(
+            &root,
+            inv_path,
+            boot_inventory_json_path.as_deref(),
+            allow_open_boot_items,
+            true,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => code,
         };
-        let inv = match BootItemInventory::parse_toml(&raw) {
-            Ok(i) => i,
-            Err(_) => {
-                eprintln!(
-                    "registry-check status=unavailable group=BootItemInventory reason=InvalidInventory"
-                );
-                return ExitCode::from(2);
-            }
-        };
-        let boot_src = root.join("crates/frame/fos-boot/src");
-        if !boot_src.is_dir() {
-            eprintln!(
-                "registry-check status=unavailable group=BootItemInventory reason=MissingFosBootSrc"
-            );
-            return ExitCode::from(2);
-        }
-        let mut files = Vec::new();
-        let mut rs_paths = BTreeMap::new();
-        if collect_rust_files_recursive(&root, &boot_src, &mut rs_paths).is_err() {
-            eprintln!("registry-check status=unavailable group=BootItemInventory reason=ScanError");
-            return ExitCode::from(2);
-        }
-        for (rel_path, source) in rs_paths {
-            let full = root.join(&rel_path);
-            let module_path = module_path_for_file(&boot_src, &full);
-            files.push(SourceFileUnit {
-                rel_path,
-                module_path,
-                source,
-            });
-        }
-        let br = check_fos_boot_items(
-            &files,
-            &inv,
-            &[
-                "x86_64-unknown-uefi".to_owned(),
-                "aarch64-unknown-uefi".to_owned(),
-            ],
-        );
-        if let Some(ref bjson) = boot_inventory_json_path {
-            let payload = br.to_json();
-            if bjson.as_os_str() == "-" {
-                print!("{payload}");
-            } else if fs::write(bjson, payload).is_err() {
-                eprintln!(
-                    "registry-check status=unavailable group=BootItemInventory reason=WriteError"
-                );
-                return ExitCode::from(2);
-            }
-        }
-        if br.blocking_violations() > 0 {
-            if let Some(first) = br.first_blocking() {
-                eprintln!("registry-check status=failed {first}");
-            }
-            return ExitCode::from(1);
-        }
-        if br.open_misplaced_items > 0 && !allow_open_boot_items {
-            if let Some(first) = br.first_finding() {
-                eprintln!("registry-check status=failed {first}");
-            }
-            return ExitCode::from(1);
-        }
-        println!(
-            "registry-check status={} group=BootItemInventory tree_clean={} files={} items={} entries={} permitted_mech={} permitted_test={} open_misplaced={} unclassified=0 stale=0 invalid=0",
-            if br.tree_is_clean() {
-                "passed"
-            } else {
-                "open_findings"
-            },
-            br.tree_is_clean(),
-            br.files_scanned,
-            br.items_observed,
-            br.inventory_entries,
-            br.permitted_mechanism_items,
-            br.permitted_boot_test_items,
-            br.open_misplaced_items
-        );
-        return ExitCode::SUCCESS;
     }
 
     // Standalone GOV.02 G1 placement & expanded-code check mode when no G0 edges/sites args are supplied.
     if let Some(ref p_path) = placement_targets_path
-        && edges_path.is_none()
-        && sites_path.is_none()
-        && targets_path.is_none()
+        && !has_g0_inputs
     {
         let (report, boot_report) = match evaluate_placement(p_path) {
             Ok(r) => r,
@@ -1430,10 +1475,16 @@ fn run() -> ExitCode {
         Err(code) => return code,
     };
 
-    let edges = edges_path
-        .as_deref()
-        .and_then(|p| parse_edges_tsv(p).ok())
-        .unwrap_or_default();
+    let edges = match edges_path.as_deref() {
+        Some(p) => match parse_edges_tsv(p) {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("registry-check status=unavailable group=Edges reason=MissingInventory");
+                return ExitCode::from(2);
+            }
+        },
+        None => Vec::new(),
+    };
     if edges.is_empty() && !list_sites {
         eprintln!("registry-check status=unavailable group=Edges reason=MissingInventory");
         return ExitCode::from(2);
@@ -1578,13 +1629,13 @@ fn run() -> ExitCode {
         Ok(report) => {
             if check_page_size_literals_flag {
                 let scan_crates_root = crates_root.clone().unwrap_or_else(|| root.join("crates"));
-                if !scan_crates_root.is_dir() {
+                if scan_crates_root.is_symlink() || !scan_crates_root.is_dir() {
                     eprintln!(
                         "registry-check status=unavailable group=PageSizeLint reason=MissingCratesDir"
                     );
                     return ExitCode::from(2);
                 }
-                let Ok(rs_files) = load_crates_rust_files(&scan_crates_root) else {
+                let Ok(rs_files) = load_crates_rust_files(&scan_crates_root, true) else {
                     eprintln!(
                         "registry-check status=unavailable group=PageSizeLint reason=ScanError"
                     );
@@ -1618,6 +1669,12 @@ fn run() -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
+            if check_scripts
+                && let Err(code) =
+                    run_scripts_check(&root, crates_root.as_deref(), as_of_date.as_deref(), false)
+            {
+                return code;
+            }
             if let Some(ref p_path) = placement_targets_path {
                 let (p_report, boot_report) = match evaluate_placement(p_path) {
                     Ok(r) => r,
@@ -1644,6 +1701,16 @@ fn run() -> ExitCode {
                     eprintln!("registry-check status=failed {first}");
                     return ExitCode::from(1);
                 }
+            } else if let Some(ref inv_path) = boot_item_inventory_path
+                && let Err(code) = run_standalone_boot_inventory(
+                    &root,
+                    inv_path,
+                    boot_inventory_json_path.as_deref(),
+                    allow_open_boot_items,
+                    false,
+                )
+            {
+                return code;
             }
             if let Some((text, commit, lanes)) = &claims
                 && let Err(finding) = check_claims_text(text, commit, lanes)

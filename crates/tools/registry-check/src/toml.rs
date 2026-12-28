@@ -241,6 +241,34 @@ fn parse_value(raw: &str, line: usize) -> Result<Value, ParseError> {
     })
 }
 
+fn is_same_or_descendant(candidate: &str, ancestor: &str) -> bool {
+    candidate == ancestor
+        || candidate
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+fn header_conflicts_with_scalar(doc: &Document, name: &str) -> bool {
+    let first = name.split('.').next().unwrap_or("");
+    if doc.root.fields.contains_key(first) {
+        return true;
+    }
+    for (idx, byte) in name.bytes().enumerate() {
+        if byte == b'.' {
+            let parent = &name[..idx];
+            let child = name[idx + 1..].split('.').next().unwrap_or("");
+            if doc
+                .tables
+                .get(parent)
+                .is_some_and(|table| table.fields.contains_key(child))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn parse(input: &str) -> Result<Document, ParseError> {
     let mut doc = Document {
         root: Table::new(1),
@@ -266,7 +294,17 @@ pub fn parse(input: &str) -> Result<Document, ParseError> {
                     kind: ParseErrorKind::InvalidHeader,
                 });
             }
-            if doc.tables.contains_key(name) {
+            if header_conflicts_with_scalar(&doc, name) {
+                return Err(ParseError {
+                    line,
+                    kind: ParseErrorKind::DuplicateKey,
+                });
+            }
+            if doc.tables.keys().any(|t| is_same_or_descendant(t, name))
+                || doc.arrays.keys().any(|a| {
+                    a != name && (is_same_or_descendant(a, name) || is_same_or_descendant(name, a))
+                })
+            {
                 return Err(ParseError {
                     line,
                     kind: ParseErrorKind::TableArrayConflict,
@@ -286,7 +324,13 @@ pub fn parse(input: &str) -> Result<Document, ParseError> {
                     kind: ParseErrorKind::InvalidHeader,
                 });
             }
-            if doc.arrays.contains_key(name) {
+            if header_conflicts_with_scalar(&doc, name) {
+                return Err(ParseError {
+                    line,
+                    kind: ParseErrorKind::DuplicateKey,
+                });
+            }
+            if doc.arrays.keys().any(|a| is_same_or_descendant(name, a)) {
                 return Err(ParseError {
                     line,
                     kind: ParseErrorKind::TableArrayConflict,
@@ -316,6 +360,17 @@ pub fn parse(input: &str) -> Result<Document, ParseError> {
             });
         }
         let value = parse_value(val_raw, line)?;
+        if let Section::Table(table_name) = &current {
+            let full = format!("{table_name}.{key}");
+            if doc.tables.keys().any(|t| is_same_or_descendant(t, &full))
+                || doc.arrays.keys().any(|a| is_same_or_descendant(a, &full))
+            {
+                return Err(ParseError {
+                    line,
+                    kind: ParseErrorKind::DuplicateKey,
+                });
+            }
+        }
         let target = match &current {
             Section::Root => &mut doc.root,
             Section::Table(name) => doc.tables.get_mut(name).ok_or(ParseError {
