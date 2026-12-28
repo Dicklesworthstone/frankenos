@@ -2611,7 +2611,7 @@ impl Calls {
             ([O_RDONLY, 0o600, 0], I),
             ([O_RDWR | O_EXCL, 0o600, 0], I),
             ([O_CREAT, 0o7777, 0], NEXT),
-            ([O_CREAT, 0o10000, 0], I),
+            ([O_CREAT, S_IFIFO, 0], I),
             ([O_CREAT, HIGH, 0], I),
             ([O_RDONLY, 0, 64], I),
             ([O_RDONLY, 0, HIGH], I),
@@ -10666,6 +10666,7 @@ impl Calls {
         const SEALED: u64 = 6;
         const RW: u64 = PROT_READ | PROT_WRITE;
         const ANON: u64 = MAP_PRIVATE | MAP_ANONYMOUS;
+        const SIXTEEN_MIB: u64 = 16 << 20;
         let is = Arg::Is;
         let mut calls = Self::new(Left::Bytes(Vec::new()));
         let path = calls.put(format!("{file}\0").as_bytes());
@@ -10689,7 +10690,7 @@ impl Calls {
                 calls.refuses(Syscall::Mprotect, &own, -EACCES);
             }
         }
-        let much = [0, 4096 * PAGE, RW, ANON, u64::MAX, 0].map(Arg::Is);
+        let much = [0, SIXTEEN_MIB, RW, ANON, u64::MAX, 0].map(Arg::Is);
         calls.ask(Syscall::Mmap, &much, -ENOMEM);
         calls.shows(page, b"my bytes");
         calls.takes(page, data);

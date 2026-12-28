@@ -4308,5 +4308,45 @@ mod tests {
                 && f.line == 5
                 && f.spelling == LiteralSpelling::Decimal4096
         }));
+
+        // 4. A test-only attribute hides what it marks and nothing behind it. The first six lines have a number in code
+        //    that ships. In the others only the marked parts have one.
+        let marked = concat!(
+            "fn polls(#[cfg(test)] lines: &Lines, most: usize) -> [u8; 8] { read(most, 4096) }\n",
+            "fn last(most: usize, #[cfg(test)] lines: &Lines) { read(most, 4096) }\n",
+            "struct Held { #[cfg(test)] pub(crate) polls: u8 } fn held() -> usize { 4096 }\n",
+            "fn closes() { let read = |most, #[cfg(test)] rounds| { most + 4096 }; }\n",
+            "fn passes() { read(#[cfg(test)] rounds, 4096); }\n",
+            "fn picks(x: Op) -> u8 { match x { #[cfg(test)] Op::A => 1, Op::B => size(4096) } }\n",
+            "struct Kept { #[cfg(test)] pub seen: [u8; 4096], #[cfg(test)] last: [u8; 4096] }\n",
+            "fn takes(#[cfg(test)] early: [u8; 4096], #[cfg(test)] late: [u8; 4096]) {\n",
+            "    #[cfg(test)] note(early, 4096);\n",
+            "    #[cfg(test)] if late.len() == 4096 { note(late, 4096); }\n",
+            "    #[cfg(test)] { note(late, 4096) }\n",
+            "    #[cfg(test)] let sum: Pair<A, B> = pair(4096);\n",
+            "}\n",
+            "#[cfg(test)] pub(crate) fn helps<A, B>(a: A, b: B) -> usize { 4096 }\n"
+        );
+        let name = "crates/services/hosted-plane/src/bus/mcp.rs".to_owned();
+        let marked_rep = check_page_size_literals(&BTreeMap::from([(name, marked.to_owned())]));
+        let lines: Vec<usize> = marked_rep.findings.iter().map(|f| f.line).collect();
+        assert_eq!(lines, [1, 2, 3, 4, 5, 6], "{:?}", marked_rep.findings);
+
+        // 5. Only a declaration names its number, and only its own. The first four lines are refused: a generic
+        //    parameter, alone, behind another and with a default, and a page's number in the type.
+        let named = concat!(
+            "fn copies<const N: usize>(from: &[u8; N]) { read(from, 4096) } const LATER: usize = 1;\n",
+            "impl<A, const N: usize> Held<A, N> { fn most() -> usize { 4096 } } type Later = u8;\n",
+            "struct Room<const N: usize = 4096>([u8; N]);\n",
+            "const PAGE_OF_ZEROS: [u8; 4096] = ZEROS;\n",
+            "pub(crate) const SECTOR: [u8; 4096] = ZEROS;\n",
+            "#[allow(dead_code)] const MOST: usize = 4096;\n",
+            "impl Held { const MOST: usize = 4096; pub const LEAST: usize = 0x1000; }\n"
+        );
+        let name = "crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_calls.rs".to_owned();
+        let named_rep = check_page_size_literals(&BTreeMap::from([(name, named.to_owned())]));
+        let lines: Vec<usize> = named_rep.findings.iter().map(|f| f.line).collect();
+        assert_eq!(lines, [1, 2, 3, 4], "{:?}", named_rep.findings);
+        assert_eq!(named_rep.named_non_page_consts_accepted, 4);
     }
 }

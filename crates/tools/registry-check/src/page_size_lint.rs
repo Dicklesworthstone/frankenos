@@ -666,18 +666,63 @@ fn is_cfg_test_conjunction(body: &[Token]) -> bool {
     false
 }
 
-/// Skip one Rust item (e.g., `mod tests { ... }`, `fn test_x() { ... }`, `const X: ... = ...;`)
-/// starting at `start` (past attributes). Returns the index immediately after the item.
-fn skip_item(tokens: &[Token], mut i: usize) -> usize {
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
+/// The words with which an item or a statement begins that can have a body in braces.
+const BEFORE_A_BODY: [&str; 20] = [
+    "async",
+    "const",
+    "enum",
+    "extern",
+    "fn",
+    "for",
+    "if",
+    "impl",
+    "let",
+    "loop",
+    "macro_rules",
+    "match",
+    "mod",
+    "static",
+    "struct",
+    "trait",
+    "type",
+    "unsafe",
+    "use",
+    "while",
+];
+
+/// Skip what a test-only attribute marks, from `start` (past the attributes) on. Returns the index after it.
+///
+/// An item or a statement ends with its `;` or its closing brace. Anything else, such as a parameter, an argument, a
+/// field or a match arm, ends at its comma or where the list around it ends. It also ends before a `{`: in
+/// `|#[cfg(test)] rounds| { ... }` the braces belong to code that ships. To end too early only refuses too much.
+fn skip_marked(tokens: &[Token], start: usize) -> usize {
+    let is = |at: usize, wanted: char| matches!(tokens.get(at), Some(Token { kind: TokKind::Punct(c), .. }) if *c == wanted);
+    let mut first = start;
+    // `pub` and `pub(crate)` stand before items and before fields.
+    if matches!(tokens.get(first), Some(Token { kind: TokKind::Ident(word), .. }) if word == "pub")
+    {
+        first += 1;
+        if is(first, '(') {
+            while first < tokens.len() && !is(first, ')') {
+                first += 1;
+            }
+            first += 1;
+        }
+    }
+    let has_body = is(first, '{')
+        || matches!(tokens.get(first), Some(Token { kind: TokKind::Ident(word), .. }) if BEFORE_A_BODY.contains(&word.as_str()));
+
+    let mut depth = 0usize;
+    let mut i = first;
     while i < tokens.len() {
         match tokens[i].kind {
-            TokKind::Punct('(') => paren_depth += 1,
-            TokKind::Punct(')') => paren_depth = paren_depth.saturating_sub(1),
-            TokKind::Punct('[') => bracket_depth += 1,
-            TokKind::Punct(']') => bracket_depth = bracket_depth.saturating_sub(1),
-            TokKind::Punct('{') if paren_depth == 0 && bracket_depth == 0 => {
+            TokKind::Punct('(' | '[') => depth += 1,
+            TokKind::Punct(')' | ']') if depth > 0 => depth -= 1,
+            // The list or the block around it ends here.
+            TokKind::Punct(')' | ']' | '}') if depth == 0 => return i,
+            TokKind::Punct(',') if depth == 0 && !has_body => return i + 1,
+            TokKind::Punct('{') if depth == 0 && !has_body => return i,
+            TokKind::Punct('{') if depth == 0 => {
                 let mut brace_depth = 1usize;
                 i += 1;
                 while i < tokens.len() && brace_depth > 0 {
@@ -690,9 +735,7 @@ fn skip_item(tokens: &[Token], mut i: usize) -> usize {
                 }
                 return i;
             }
-            TokKind::Punct(';') if paren_depth == 0 && bracket_depth == 0 => {
-                return i + 1;
-            }
+            TokKind::Punct(';') if depth == 0 => return i + 1,
             _ => {}
         }
         i += 1;
@@ -842,15 +885,24 @@ fn scan_audited_file(
                 }
             }
             if skip_next_item {
-                i = skip_item(&tokens, cursor);
+                i = skip_marked(&tokens, cursor);
                 continue;
             }
             i = cursor;
             continue;
         }
 
-        // Detect a named `const NAME: Type = <rhs>;` declaration (NOT `const fn`, NOT `const _:`).
-        if matches!(&tokens[i].kind, TokKind::Ident(k) if k == "const")
+        // Detect a named `const NAME: Type = <rhs>;` declaration (NOT `const fn`, NOT `const _:`). A generic parameter
+        // `<const N: usize>` reads alike, but no declaration comes after a `<` or a comma.
+        let may_declare = i
+            .checked_sub(1)
+            .is_none_or(|before| match &tokens[before].kind {
+                TokKind::Punct(c) => matches!(c, ';' | '{' | '}' | ']' | ')'),
+                TokKind::Ident(word) => word == "pub",
+                _ => false,
+            });
+        if may_declare
+            && matches!(&tokens[i].kind, TokKind::Ident(k) if k == "const")
             && let Some(TokKind::Ident(name)) = tokens.get(i + 1).map(|t| &t.kind)
             && name != "fn"
             && name != "unsafe"
@@ -894,11 +946,12 @@ fn scan_audited_file(
                 let has_block = tokens[eq + 1..semi]
                     .iter()
                     .any(|t| matches!(t.kind, TokKind::Punct('{')));
-                let mut rhs_had_4k = false;
-                let mut k = eq + 1;
+                let mut had_4k = false;
+                // From the type on: `const PAGE_BUF: [u8; 4096] = ZEROS;` has its number there.
+                let mut k = i + 3;
                 while k < semi {
                     if let Some((next_k, spelling, snippet)) = match_4k_literal_at(&tokens, k) {
-                        rhs_had_4k = true;
+                        had_4k = true;
                         if page_const || has_block {
                             findings.push(PageSizeLintFinding {
                                 layer,
@@ -920,7 +973,7 @@ fn scan_audited_file(
                         k += 1;
                     }
                 }
-                if rhs_had_4k && !page_const && !has_block {
+                if had_4k && !page_const && !has_block {
                     accepted_non_page_consts += 1;
                 }
                 i = semi + 1;
