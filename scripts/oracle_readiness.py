@@ -153,6 +153,8 @@ def validate_controls(report, unit, page):
     if unit == "fos-vfw-pos":
         check_fields(report, dict(base, unit="fos-vfw", control="foreign-reference-survival"))
         return
+    if unit not in CONTROLS:
+        raise Invalid("unknown control unit")
     specs = CONTROLS[unit]
     rows = [report]
     if len(specs) > 1:
@@ -174,7 +176,17 @@ def validate_controls(report, unit, page):
                                missing_owner=2 if owner else None, trace_sha256=digest(trace.encode())), step)
 
 
-def inspect_output(rc, stdout, stderr, canary, unit, page, replays):
+def _contains_canary_obj(obj, needles):
+    if isinstance(obj, str):
+        return any(n in obj for n in needles)
+    if isinstance(obj, dict):
+        return any(_contains_canary_obj(k, needles) or _contains_canary_obj(v, needles) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_canary_obj(item, needles) for item in obj)
+    return False
+
+
+def inspect_output(rc, stdout, stderr, canary, unit, page, replays, extra_canaries=()):
     if canary in stdout or canary in stderr:
         raise Invalid("canary leaked")
     expected_exit = 2 if page == 8192 else 0
@@ -189,6 +201,9 @@ def inspect_output(rc, stdout, stderr, canary, unit, page, replays):
                     raise Invalid("reporter rejected transition", int(step[1]))
         raise Invalid("unexpected exit")
     report = decode(stdout)
+    str_needles = [canary.decode("utf-8", errors="replace"), *extra_canaries]
+    if _contains_canary_obj(report, str_needles):
+        raise Invalid("canary leaked")
     if page == 8192:
         check_fields(report, dict(status="unavailable", code="INVALID_ARG",
                                   message="unsupported --page-size `8192` (expected 4096 or 16384)"))
@@ -231,14 +246,15 @@ def execute_case(binary, unit, page, replays, event, gate_canary=None):
     event["fixture"] = digest(json.dumps(event["expected"], sort_keys=True).encode())
     start = time.monotonic()
     try:
-        result = subprocess.run(command, capture_output=True, timeout=30, env=child_env)
+        result = subprocess.run(command, capture_output=True, timeout=30, env=child_env, check=False)
         leaked = any(_raw_contains(s, n) for s in (result.stdout, result.stderr) for n in needles)
         event["leaked_canary"] = leaked
         event["observed"].update(exit=result.returncode, stdout_sha256=digest(result.stdout))
         if leaked:
             raise Invalid("canary leaked")
+        extra_str = (gate_canary,) if gate_canary else ()
         report = inspect_output(result.returncode, result.stdout, result.stderr, canary.encode(),
-                                unit, page, replays)
+                                unit, page, replays, extra_canaries=extra_str)
         # Only a report checked against the closed vocabulary may reach the log.
         event["observed"].update(report)
         event["status"] = "passed"
@@ -306,7 +322,7 @@ def run_suite(lab, cases, args):
     events_path = args.events
     try:
         if events_path is None:
-            scratch = tempfile.mkdtemp(prefix=f"{lab}-e2e-", dir=os.environ.get("BIG_SCRATCH"))
+            scratch = tempfile.mkdtemp(prefix=f"{lab}-e2e-", dir=os.environ.get("BIG_SCRATCH") or None)
             events_path = Path(scratch) / "events.jsonl"
         events_path.parent.mkdir(parents=True, exist_ok=True)
         with events_path.open("x", encoding="utf-8") as out:

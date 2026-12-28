@@ -83,6 +83,24 @@ def _is_nonneg_int(val: object) -> bool:
     return type(val) is int and val >= 0
 
 
+def _contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    if isinstance(obj, str):
+        return canary in obj
+    if isinstance(obj, dict):
+        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_canary(item, canary) for item in obj)
+    return False
+
+
+def _exact_equal(actual: object, expected: object) -> bool:
+    if isinstance(actual, bool) != isinstance(expected, bool):
+        return False
+    return isinstance(actual, type(expected)) and actual == expected
+
+
 def complete(log: str, manifest: dict, decode, interrupted: bool) -> bool:
     """Return True only when all 23 AGT.01 cases and all 3 surfaces (IPC, MCP, CLI) passed.
 
@@ -92,7 +110,8 @@ def complete(log: str, manifest: dict, decode, interrupted: bool) -> bool:
     canary, forged summary, or unexpected observation.
     """
     run, base = manifest["run"], manifest["base"]
-    if hashlib.sha256(run.encode()).hexdigest() in log:
+    canary = hashlib.sha256(run.encode()).hexdigest()
+    if canary in log:
         raise ValueError("unredacted AGT.01 evidence")
     overlay = manifest["mode"] == "staged" and "--overlay-path" in manifest["commands"][LANE]
     source = re.escape(base) + (r"-overlay-[a-f0-9]{64}" if overlay else "")
@@ -103,6 +122,8 @@ def complete(log: str, manifest: dict, decode, interrupted: bool) -> bool:
     summary = None
     if lines and lines[-1].startswith("row=agt01-summary "):
         summary = decode(lines.pop().partition(" ")[2])
+        if _contains_canary(summary, canary):
+            raise ValueError("unredacted AGT.01 canary in summary")
     count = len(CASES)
     if not lines or not count:
         if summary is not None:
@@ -140,6 +161,8 @@ def complete(log: str, manifest: dict, decode, interrupted: bool) -> bool:
         if not line.startswith("row=agt01 "):
             raise ValueError("unexpected AGT.01 row")
         row = decode(line.partition(" ")[2])
+        if _contains_canary(row, canary):
+            raise ValueError("unredacted AGT.01 canary in row")
         if not isinstance(row, dict) or set(row.keys()) != EXPECTED_KEYS:
             raise ValueError("malformed AGT.01 row keys")
         step = row["step"]
@@ -212,10 +235,7 @@ def complete(log: str, manifest: dict, decode, interrupted: bool) -> bool:
             replay_cmd=REPLAY,
             source_sha256_unchanged=True,
         )
-        if any(
-            type(summary[k]) is not type(v) or summary[k] != v
-            for k, v in expected_summary.items()
-        ):
+        if any(not _exact_equal(summary[k], v) for k, v in expected_summary.items()):
             raise ValueError("invalid AGT.01 summary")
         if missing_cases or not all_surfaces_executed:
             return False

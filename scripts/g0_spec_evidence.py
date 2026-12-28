@@ -515,7 +515,22 @@ def _decode_unique(text: str) -> dict:
             raise ValueError("duplicate JSON key")
         return dict(pairs)
 
-    return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    try:
+        return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+
+
+def _contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    if isinstance(obj, str):
+        return canary in obj
+    if isinstance(obj, dict):
+        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_canary(item, canary) for item in obj)
+    return False
 
 
 def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool = False) -> bool:
@@ -541,6 +556,8 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
     summary = None
     if lines and lines[-1].startswith(SUMMARY_PREFIX):
         summary = decode(lines.pop()[len(SUMMARY_PREFIX):])
+        if _contains_canary(summary, canary):
+            raise ValueError("unredacted g0-specs canary in summary")
 
     count = len(CASES)
     if not lines:
@@ -564,8 +581,7 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
                 or summary["failed"] != []
                 or summary["duplicates"] != []
                 or summary["foreign"] != []
-                or not isinstance(summary["unrun"], list)
-                or any(not isinstance(x, str) for x in summary["unrun"])
+                or summary["unrun"] != [case for case, _, _ in CASES]
                 or not isinstance(bundle, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", bundle)
             ):
@@ -579,6 +595,8 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         if not line.startswith(ROW_PREFIX):
             raise ValueError("unexpected g0-specs row prefix")
         row = decode(line[len(ROW_PREFIX):])
+        if _contains_canary(row, canary):
+            raise ValueError("unredacted g0-specs canary in row")
         if not isinstance(row, dict) or set(row.keys()) != ROW_KEYS:
             raise ValueError("malformed g0-specs row keys")
         step = row["step"]
@@ -642,7 +660,9 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             spec_bundle_sha256=bundle,
         )
         if any(
-            type(summary[k]) is not type(v) or summary[k] != v
+            (isinstance(summary[k], bool) != isinstance(v, bool))
+            or not isinstance(summary[k], type(v))
+            or summary[k] != v
             for k, v in want_summary.items()
         ):
             raise ValueError("invalid g0-specs summary")
@@ -653,6 +673,8 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
 def judge(log: str, rc: int | None, expected: dict, lane_row: dict) -> str:
     """Three-state landing-gate verifier callable for `GOV.04 G0 specifications`."""
     if lane_row.get("embedding") != EMBEDDING or lane_row.get("target") != TARGET:
+        return "failed"
+    if isinstance(rc, bool) or (rc is not None and not isinstance(rc, int)):
         return "failed"
     interrupted = rc is None or rc in (2, 102, 103, 120, 124) or rc < 0
     if rc != 0 and not interrupted:
@@ -683,7 +705,7 @@ def run_cli(root: Path, tree: str, run_id: str) -> int:
     passed = 0
     failed: list[str] = []
     unrun: list[str] = []
-    scratch_base = os.environ.get("BIG_SCRATCH")
+    scratch_base = os.environ.get("BIG_SCRATCH") or None
     with tempfile.TemporaryDirectory(prefix="fos-g0-specs-", dir=scratch_base) as tmp:
         scratch = Path(tmp).resolve()
         for step, (case_id, expected_rc, expected_diag) in enumerate(CASES, 1):
@@ -781,6 +803,7 @@ class G0SpecEvidenceTests(unittest.TestCase):
             cwd=ROOT,
             capture_output=True,
             text=True,
+            check=False,
             timeout=120,
         )
         manifest = dict(
@@ -864,11 +887,39 @@ class G0SpecEvidenceTests(unittest.TestCase):
         with mock.patch(f"{__name__}.run_case", side_effect=_leaky_step1), contextlib.redirect_stdout(buf):
             leak_rc = run_cli(ROOT, tree, run_id)
         self.assertEqual(leak_rc, 1)
-        leak_summary = json.loads(
+        leak_summary = _decode_unique(
             next(ln for ln in buf.getvalue().splitlines() if ln.startswith(SUMMARY_PREFIX))[len(SUMMARY_PREFIX):]
         )
         self.assertIn(CASES[0][0], leak_summary["failed"])
         self.assertNotIn(CASES[0][0], leak_summary["unrun"])
+
+        # 8. Bool rc (False == 0, True == 1) and JSON-escaped canary MUST fail closed!
+        self.assertEqual(judge(log, False, manifest, lane_row), "failed")
+        self.assertEqual(judge(log, True, manifest, lane_row), "failed")
+        esc_canary = "\\u%04x" % ord(canary[0]) + canary[1:]
+        esc_row = lines[0].replace(CASES[0][2], esc_canary)
+        self.assertEqual(judge("\n".join([esc_row] + lines[1:]), 0, manifest, lane_row), "failed")
+
+        # 9. Zero-row summary claiming empty unrun list is forged -> failed.
+        zero_forged = SUMMARY_PREFIX + json.dumps(
+            dict(
+                run=run_id,
+                attempt="fos-g0-specs-1234567890ab",
+                tree=tree,
+                embedding=EMBEDDING,
+                target=TARGET,
+                fixture=lane_row["fixture"],
+                expected=len(CASES),
+                passed=0,
+                failed=[],
+                unrun=[],
+                duplicates=[],
+                foreign=[],
+                replay_cmd=REPLAY_CMD,
+                spec_bundle_sha256="a" * 64,
+            )
+        )
+        self.assertEqual(judge(zero_forged, 2, manifest, lane_row), "failed")
 
     def test_notes_control_missing_failures_names_exact_incomplete_contract(self):
         with tempfile.TemporaryDirectory(prefix="fos-z8knu-notes-") as tmp:
