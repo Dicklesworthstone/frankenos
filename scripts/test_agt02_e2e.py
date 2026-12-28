@@ -1071,7 +1071,9 @@ def run_suite(run: Cases) -> None:
         counter14 = scratch / "g4bbx_14_counter.json"
 
         # Transport loss BEFORE admission across all 3 surfaces -> exit 7, wrote=none, retryable=true!
-        absent_sock = str(scratch / "absent_before_admission.sock")
+        # A short path: below a worker's scratch folder it would be longer than a Unix socket allows, and then `fos`
+        # refuses it as a wrong argument before anything can be lost.
+        absent_sock = f"/tmp/fos-agt02-a-{uuid.uuid4().hex[:10]}.sock"
         rc_mcp_abs, env_mcp_abs = _mcp_call(
             run.binary, gen_dir, absent_sock, "fos_lease_acquire",
             {"dir": "workspace", "rel_path": "src/a", "reason": "abs", "idempotency_key": "k-abs"},
