@@ -35,6 +35,10 @@ import tomllib
 
 PASS, FAIL, MISSING = "passed", "failed", "did not run"
 EXIT = {PASS: 0, FAIL: 1, MISSING: 2}
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import advisory_audit  # noqa: E402
 # A tree without a verdict is tried so often. A failure is final, because a test that fails sometimes is a defect.
 TRIES = 3
 # What a run that is stopped may take to cancel what it started.
@@ -180,35 +184,62 @@ class Job:
         write(place / f"run-{number}.json", run)
         self.runs[commit].append(run)
 
-    def nightly(self, lock, today, limit_s, min_free_gib):
-        """Run the scheduled scripts that are due, on a copy of the newest commit, and list the last pass of each run."""
+    def nightly(self, lock, today, limit_s, min_free_gib, advisory_db=None, advisory_db_url=None,
+                advisory_fetch=True, cargo_audit=None):
+        """Run the scheduled scripts that are due, audit tracked Cargo.lock files, and list the last pass of each."""
         commit = self.history[-1]
         base = os.getenv("BIG_SCRATCH") or tempfile.gettempdir()
         free = shutil.disk_usage(base).free >> 30
         if free < min_free_gib:
             print(f"did not start: {free} GiB free, and a run needs {min_free_gib}", file=sys.stderr)
             return EXIT[MISSING]
+        place = self.state / "nightly" / f"{today}-{commit[:12]}"
+        db_dir = advisory_db if advisory_db is not None else self.state / "advisory-db"
+        stamp_path = self.state / "advisory-db-fetched.json"
         with tempfile.TemporaryDirectory(prefix=f"frankenos-{self.tree[commit]}.", dir=base) as export:
-            rows = self.scheduled(Path(export), commit, lock, today, limit_s)
+            export_path = Path(export)
+            rows = self.scheduled(export_path, commit, lock, today, limit_s, place)
+            advisories = advisory_audit.audit_repository(
+                export_path,
+                db_dir,
+                today,
+                fetch=advisory_fetch,
+                db_url=advisory_db_url or advisory_audit.DEFAULT_ADVISORY_DB_URL,
+                stamp_path=stamp_path,
+                cargo_audit=cargo_audit,
+                timeout_s=min(limit_s, 300),
+            )
+        write(
+            place.with_suffix(".json"),
+            dict(commit=commit, tree=self.tree[commit], date=str(today), scripts=rows, advisories=advisories),
+        )
         for row in rows:
             last = row["last_pass"]
             print(*filter(None, [
                 " ".join([row["script"], *shlex.split(row["run"])]), row["ran"], row["why"],
                 f"last pass {last['commit'][:12]} {last['date']}" if last else "never passed here",
                 "overdue" if row["overdue"] else ""]), sep="  ")
-        if any(row["ran"] == FAIL for row in rows):
+        for line in advisory_audit.format_report_lines(advisories):
+            print(line)
+        if any(row["ran"] == FAIL for row in rows) or advisories["verdict"] == FAIL:
             return EXIT[FAIL]
-        lost = not rows or any(row["ran"] == MISSING or row["overdue"] for row in rows)
+        lost = (
+            not rows
+            or any(row["ran"] == MISSING or row["overdue"] for row in rows)
+            or advisories["verdict"] == MISSING
+        )
         return EXIT[MISSING if lost else PASS]
 
-    def scheduled(self, export, commit, lock, today, limit_s):
+    def scheduled(self, export, commit, lock, today, limit_s, place=None):
         # A repository of its own, because some scripts ask git for the commit they run on. It borrows the objects, and
         # nothing that a script does there reaches the checkout.
         for words in (["clone", "--quiet", "--shared", "--no-checkout", str(self.repo), str(export)],
                       ["-C", str(export), "checkout", "--quiet", "--detach", commit]):
             subprocess.run(["git", *words], check=True, stdin=subprocess.DEVNULL, timeout=600)
         table = tomllib.loads((export / "registries/script_dispositions.toml").read_text())["scripts"]
-        place, rows = self.state / "nightly" / f"{today}-{commit[:12]}", []
+        if place is None:
+            place = self.state / "nightly" / f"{today}-{commit[:12]}"
+        rows = []
         place.mkdir(parents=True, exist_ok=True)
         for row in (row for row in table if row["disposition"] == "scheduled"):
             name = Path(row["path"]).stem
@@ -247,7 +278,6 @@ class Job:
             user = next((each for each in rows if each["script"] == test), None)
             if row["ran"] == "not due" and user:
                 row.update(ran=f"with {test}", last_pass=user["last_pass"], overdue=user["overdue"])
-        write(place.with_suffix(".json"), dict(commit=commit, tree=self.tree[commit], date=str(today), scripts=rows))
         return rows
 
     def build(self, export, commit, names, place, lock, limit_s):
@@ -433,6 +463,12 @@ def main(argv=None):
     parser.add_argument("--today", type=datetime.date.fromisoformat, help="nightly: the date in UTC")
     parser.add_argument("--min-free-gib", type=int, default=30)
     parser.add_argument("--gate-arg", action="append", default=[], help="passed on to check.sh")
+    parser.add_argument("--advisory-db", type=Path, default=None, help="nightly: local RustSec advisory-db checkout")
+    parser.add_argument("--advisory-db-url", default=advisory_audit.DEFAULT_ADVISORY_DB_URL,
+                        help="nightly: git URL for the RustSec advisory database")
+    parser.add_argument("--no-advisory-fetch", action="store_true",
+                        help="nightly: inspect --advisory-db without fetching")
+    parser.add_argument("--cargo-audit", default=None, help="nightly: explicit cargo-audit executable")
     args = parser.parse_args(argv)
     args.state.mkdir(parents=True, exist_ok=True)
     # So that a pass that is stopped ends its gate too.
@@ -462,8 +498,16 @@ def main(argv=None):
             return 2
         job = Job(args)
         if args.what == "nightly":
-            return job.nightly(lock, args.today or datetime.datetime.now(datetime.UTC).date(), args.limit_s,
-                               args.min_free_gib)
+            return job.nightly(
+                lock,
+                args.today or datetime.datetime.now(datetime.UTC).date(),
+                args.limit_s,
+                args.min_free_gib,
+                advisory_db=args.advisory_db,
+                advisory_db_url=args.advisory_db_url,
+                advisory_fetch=not args.no_advisory_fetch,
+                cargo_audit=args.cargo_audit,
+            )
         commit = next_commit(job.history, job.runs)
         if commit:
             print(f"judging {commit}", flush=True)

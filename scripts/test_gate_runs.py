@@ -19,10 +19,13 @@ import time
 import tomllib
 import unittest
 
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import advisory_audit
 import gate_runs as job
 import landing_gate as gate
 
-HERE = Path(__file__).resolve().parent
 P, F, M = job.PASS, job.FAIL, job.MISSING
 
 SMALL_GATE = f'''import json, os, pathlib, sys, time
@@ -264,6 +267,11 @@ class GateRunsOnARepository(unittest.TestCase):
         self.assertEqual(Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "index")).resolve(),
                          self.at / "repo/.git/index")
         (self.at / "repo/scripts/landing_gate.py").write_text(SMALL_GATE)
+        (self.at / "repo/Cargo.lock").write_text(advisory_audit.CLEAN_LOCK)
+        self.advisory_origin = self.at / "advisory-db-origin"
+        self.advisory_commit = advisory_audit.make_fixture_advisory_db(
+            self.advisory_origin, "2026-12-20T12:00:00Z"
+        )
         subprocess.run(["br", "init", "--prefix", "t"], cwd=self.at / "tracker", env=self.env, check=True,
                        capture_output=True, timeout=60)
         self.commits = [self.commit(sum=4)]
@@ -279,8 +287,11 @@ class GateRunsOnARepository(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def command(self, what, *words):
+        extra = list(words)
+        if what == "nightly" and "--advisory-db-url" not in extra and "--no-advisory-fetch" not in extra:
+            extra.extend(["--advisory-db-url", str(self.advisory_origin)])
         return [sys.executable, "-IB", str(HERE / "gate_runs.py"), what, "--repo", str(self.at / "repo"), "--state",
-                str(self.at / "state"), "--since", self.commits[0], *words]
+                str(self.at / "state"), "--since", self.commits[0], *extra]
 
     def once(self, code, *words):
         ran = subprocess.run(self.command("once", "--tracker", str(self.at / "tracker"), "--min-free-gib", "0", *words),
@@ -575,6 +586,95 @@ class GateRunsOnARepository(unittest.TestCase):
         order.unlink()
         self.once(2)
         self.assertEqual(self.show(self.commits[0], 2)["runs"][-1]["lanes"]["unit"], P)
+
+    def test_nightly_advisory_audit_enforces_findings_exceptions_stale_and_db_health(self):
+        """`fos-accut`: nightly job audits every tracked Cargo.lock against RustSec advisory-db."""
+        if not shutil.which("cargo-audit"):
+            self.skipTest("did not run: cargo-audit not installed")
+        (self.at / "repo/scripts/test_ok.py").write_text("raise SystemExit(0)\n")
+        (self.at / "repo/registries").mkdir(exist_ok=True)
+        (self.at / "repo/registries/script_dispositions.toml").write_text(
+            '[[scripts]]\npath = "scripts/test_ok.py"\ndisposition = "scheduled"\n'
+            f'cadence_days = 7\nlast_pass_commit = "{"a" * 40}"\nlast_pass_date = "2026-12-14"\n'
+        )
+        # 1. Planted lock with curve25519-dalek 4.1.3 + unmaintained chrono -> fails with RUSTSEC-2026-0620.
+        (self.at / "repo/Cargo.lock").write_text(advisory_audit.VULNERABLE_CURVE_LOCK)
+        self.commits.append(self.commit(sum=4))
+
+        def run_nightly(today, expected_code, *extra):
+            ran = subprocess.run(
+                self.command("nightly", "--min-free-gib", "0", "--today", today, *extra),
+                env=self.env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(ran.returncode, expected_code, ran.stdout + ran.stderr)
+            kept = json.loads((self.at / f"state/nightly/{today}-{self.commits[-1][:12]}.json").read_text())
+            return kept["advisories"], ran.stdout
+
+        adv, out = run_nightly("2026-12-22", 1)
+        self.assertEqual(adv["verdict"], F)
+        self.assertEqual(adv["db_commit"], self.advisory_commit)
+        self.assertTrue(adv["db_fetched"])
+        self.assertEqual([f["id"] for f in adv["unexcused_findings"]], ["RUSTSEC-2026-0620"])
+        self.assertIn("WARN[unmaintained]", out)
+        self.assertIn("chrono", out)
+
+        # 2. Same lock with a valid deps.toml exception -> passes (and reuses today's DB fetch).
+        (self.at / "repo/registries/deps.toml").write_text(
+            'schema = 1\n\n[[advisory_exceptions]]\n'
+            'id = "RUSTSEC-2026-0620"\n'
+            'crate = "curve25519-dalek"\n'
+            'reason = "ed25519 scalar multiplication is never called by this service"\n'
+            'bead = "fos-h114l"\n'
+        )
+        self.commits.append(self.commit(sum=4))
+        adv, out = run_nightly("2026-12-22", 0)
+        self.assertEqual(adv["verdict"], P)
+        self.assertTrue(adv["db_reused_today"])
+        self.assertEqual([f["id"] for f in adv["excused_findings"]], ["RUSTSEC-2026-0620"])
+        self.assertIn("WARN[unmaintained]", out)
+
+        # 3. Same lock excused via suite project row in constellation.lock -> passes.
+        (self.at / "repo/registries/deps.toml").write_text("schema = 1\n")
+        (self.at / "repo/constellation.lock").write_text(
+            '[[project]]\nid = "asupersync"\n'
+            'advisory_exceptions = [{ id = "RUSTSEC-2026-0620", crate = "curve25519-dalek", '
+            'reason = "signing path is unused in service runtime", bead = "fos-h114l" }]\n'
+        )
+        self.commits.append(self.commit(sum=4))
+        adv, _ = run_nightly("2026-12-22", 0)
+        self.assertEqual(adv["verdict"], P)
+
+        # 4. Removing the vulnerable crate while leaving the exception behind -> stale exception FAILS.
+        (self.at / "repo/Cargo.lock").write_text(advisory_audit.CLEAN_LOCK)
+        self.commits.append(self.commit(sum=4))
+        adv, _ = run_nightly("2026-12-22", 1)
+        self.assertEqual(adv["verdict"], F)
+        self.assertEqual([s["id"] for s in adv["stale_exceptions"]], ["RUSTSEC-2026-0620"])
+
+        # 5. Clean lock with exception removed -> passes; missing DB and >7-day-old DB -> did not run (exit 2).
+        (self.at / "repo/constellation.lock").write_text('[[project]]\nid = "asupersync"\n')
+        self.commits.append(self.commit(sum=4))
+        adv, _ = run_nightly("2026-12-22", 0)
+        self.assertEqual(adv["verdict"], P)
+
+        adv, _ = run_nightly("2026-12-22", 2, "--no-advisory-fetch", "--advisory-db", str(self.at / "missing-db"))
+        self.assertEqual(adv["verdict"], M)
+
+        # Advisory DB committed on 2026-12-20 is 8 days old on 2026-12-28 -> did not run.
+        adv, _ = run_nightly("2026-12-28", 2, "--no-advisory-fetch", "--advisory-db", str(self.advisory_origin))
+        self.assertEqual(adv["verdict"], M)
+        self.assertIn("8 days old", adv["why"])
+
+        # Missing cargo-audit tool -> did not run.
+        adv, _ = run_nightly("2026-12-22", 2, "--cargo-audit", "/nonexistent/cargo-audit")
+        self.assertEqual(adv["verdict"], M)
+
+        # Zero tracked Cargo.lock files -> did not run.
+        self.git("rm", "-q", "Cargo.lock")
+        self.commits.append(self.commit(sum=4))
+        adv, _ = run_nightly("2026-12-22", 2)
+        self.assertEqual(adv["verdict"], M)
+        self.assertIn("zero tracked Cargo.lock", adv["why"])
 
 
 if __name__ == "__main__":
