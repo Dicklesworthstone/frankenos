@@ -2972,8 +2972,8 @@ mod tests {
     fn min_anchor_accepts_plane_meta_anchor_and_rejects_malformed() {
         use hosted_plane::bus::{FosUnixClient, HostedServer};
 
-        let dir =
-            std::env::temp_dir().join(format!("atlasd-min-anchor-live-{}", std::process::id()));
+        // Not the temporary folder: the path of a Unix socket has at most 107 bytes.
+        let dir = Path::new("/tmp").join(format!("fos-atlasd-anchor-live-{}", std::process::id()));
         drop(fs::remove_dir_all(&dir));
         let jail = ProfileJail::open(&dir).unwrap();
         let server = HostedServer::start(jail).unwrap();
@@ -3121,8 +3121,8 @@ mod tests {
             )
         };
 
-        let dir =
-            std::env::temp_dir().join(format!("atlasd-min-anchor-key-{}", std::process::id()));
+        // Short, because of the socket in it.
+        let dir = Path::new("/tmp").join(format!("fos-atlasd-anchor-key-{}", std::process::id()));
         drop(fs::remove_dir_all(&dir));
         let server = HostedServer::start(ProfileJail::open(&dir).unwrap()).unwrap();
         let mut client = FosUnixClient::new(server.nerve_socket().to_path_buf());
