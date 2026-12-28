@@ -13,6 +13,7 @@ import platform
 import re
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 import unittest
@@ -94,6 +95,8 @@ OFFLOAD_QUEUE = 4 * 3600
 # Lanes that this machine sends out at the same time. The workers are shared, and they run one build of a project at a time
 # each, so more lanes would only stand in the queue.
 OFFLOAD_AT_ONCE = 12
+# How often a lane that `pace` holds back asks again, in seconds.
+PACE_PAUSE = 15
 # Python suites that this machine runs at the same time. Each has folders of its own, and none starts a guest.
 SUITES_AT_ONCE = 4
 # A guest suite may take so many times the limit of a lane. It gives each guest a limit of its own and stretches that on
@@ -6150,6 +6153,21 @@ def this_host():
     return arch + ("-apple-darwin" if sys.platform == "darwin" else "-unknown-linux-gnu")
 
 
+def pace(file):
+    """How many lanes may be with the build workers now, and whether a guest suite may start.
+
+    That is OFFLOAD_AT_ONCE and yes. The workers and this machine are shared, so FOS_GATE_PACE can name a file with less,
+    such as `builds=6 guests=0`. It is read again before each such lane, so it can change while the gate runs. It has to
+    say both: whoever changes it empties it first, and an empty file must not mean yes."""
+    if not file:
+        return OFFLOAD_AT_ONCE, True
+    text = Path(file).read_text()
+    told = {name: int(value) for name, value in (word.split("=", 1) for word in text.split())}
+    require(told.keys() == {"builds", "guests"} and 0 <= told["builds"] <= OFFLOAD_AT_ONCE and told["guests"] in (0, 1),
+            f"FOS_GATE_PACE wants `builds=0..{OFFLOAD_AT_ONCE} guests=0|1`, not {text!r}")
+    return told["builds"], bool(told["guests"])
+
+
 def offload(name, command, manifest, paths, timeout, since=None, into=None):
     """Run one lane on the build workers. A refusal has started nothing, so it is asked again, up to OFFLOAD_TRIES.
 
@@ -6213,6 +6231,36 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
             return "not executed in --static-only mode"
         return None
 
+    # Nothing that this run starts may see the file. The gate's own tests start such runs too.
+    paced = os.environ.pop("FOS_GATE_PACE", None)
+    pace(paced)  # A file that says nothing usable ends the run here. Later it holds the lanes back until it does.
+    out, turn = set(), threading.Lock()
+
+    def hold(name):
+        """Wait until the pace has room for this lane."""
+        told = False
+        while True:
+            with turn:
+                try:
+                    builds, may_boot = pace(paced)
+                except (OSError, ValueError):
+                    builds, may_boot = 0, False
+                if may_boot if name in guests else len(out) < builds:
+                    out.update({name} - guests.keys())
+                    return
+            if name in guests and not told:
+                told = True
+                print(f"waiting {name}: FOS_GATE_PACE holds the guests back", flush=True)
+            time.sleep(PACE_PAUSE)
+
+    def run_there(name, command):
+        hold(name)
+        try:
+            return offload(name, command, manifest, paths, timeout, since)
+        finally:
+            with turn:
+                out.discard(name)
+
     def run_here(name, command, cwd=ROOT, env=None):
         print(f"running {name}", flush=True)
         # unittest owns stderr. Diagnostic stdout, including a partial
@@ -6230,8 +6278,7 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
     since = time.monotonic()
     pool, here = ThreadPoolExecutor(OFFLOAD_AT_ONCE), ThreadPoolExecutor(SUITES_AT_ONCE)
     asked = [(name, command) for name, command in manifest["commands"].items() if not skipped(name)]
-    offloaded = {name: pool.submit(offload, name, command, manifest, paths, timeout, since)
-                 for name, command in asked if not is_local(name)}
+    offloaded = {name: pool.submit(run_there, name, command) for name, command in asked if not is_local(name)}
     suites = {name: here.submit(run_here, name, command) for name, command in asked if name in PYTHON_SUITES}
     for name, command in manifest["commands"].items():
         if reason := skipped(name):
@@ -6243,6 +6290,8 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
             arch = frame.BUILDS.get(name) or frame.PROGRAMS.get(name)
             if name in guests:
                 arch = guests[name]
+                if arch in verified_efi:
+                    hold(name)
                 if arch not in verified_efi or efi_product(arch) != verified_efi[arch]:
                     raise OSError("EFI unavailable or changed")
                 env = {**os.environ, "FOS_FRAME_RUN": manifest["run"], "FOS_SOURCE_TREE": manifest["tree"]}

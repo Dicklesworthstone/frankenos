@@ -4149,6 +4149,89 @@ class Landing(unittest.TestCase):
         want[2] = (names[2], 101, names[2], done)
         self.assertEqual(receipts, want)
 
+    def test_the_pace_of_a_run_can_change_while_it_runs(self):
+        # fos-z4qz1: the workers and this machine are shared. A whole run has to make room for others without a new start.
+        guest, lanes = "FRM.03 QEMU aarch64", [f"lane-{at}" for at in range(4)]
+        manifest = dict(self.expected, run=str(uuid.uuid4()), commands={
+            "efi-aarch64": ["rch", "exec", "build"], guest: ["python3", "guest"],
+            **{name: ["rch", "exec", name] for name in lanes}, next(iter(gate.PYTHON_SUITES)): ["python3", "suite"]})
+        lock, running, begun, crowds, wrong = threading.Lock(), set(), [], [], []
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "pace"
+            # The first two builds meet, and nobody comes to them. They leave after the pace has gone down to one.
+            meet = threading.Barrier(2, timeout=30)
+            leave = threading.Barrier(2, action=lambda: file.write_text("builds=1 guests=0"), timeout=30)
+            # What the file says while the guest waits. Two of them are half written.
+            later = iter(("", "builds=1 guests=0", "builds=1 guests=", "builds=1 guests=1"))
+            pauses = itertools.count()
+
+            def invoke(command, **options):
+                if "FOS_GATE_PACE" in (os.environ if options["env"] is None else options["env"]):
+                    wrong.append(f"{command[-1]} sees the file")
+                if command[-1] == "suite":
+                    return subprocess.CompletedProcess(command, 0, b"", b"")
+                if command[-1] == "guest":
+                    wrong.extend([] if "guests=1" in file.read_text() else ["a guest came too early"])
+                    return subprocess.CompletedProcess(command, 0, b"", b"")
+                with lock:
+                    begun.append(command[-1])
+                    first = len(begun) <= 2
+                    running.add(command[-1])
+                if first:
+                    meet.wait()
+                threading.Event().wait(0.05)  # Time for one that comes too early.
+                with lock:
+                    crowds.append(len(running))
+                if first:
+                    leave.wait()
+                with lock:
+                    running.discard(command[-1])
+                return subprocess.CompletedProcess(command, builds_end, receipt("completed", builds_end), b"")
+
+            def pause(seconds):
+                self.assertEqual(seconds, gate.PACE_PAUSE)
+                if threading.current_thread() is threading.main_thread():
+                    file.write_text(next(later))
+                else:
+                    self.assertLess(next(pauses), 2000, "a build waits for ever")
+                    threading.Event().wait(0.01)
+
+            def run():
+                with mock.patch.dict(os.environ, FOS_GATE_PACE=str(file)), \
+                        mock.patch.object(gate.subprocess, "run", side_effect=invoke), \
+                        mock.patch.object(gate.time, "sleep", side_effect=pause), \
+                        mock.patch.object(gate, "matching_overlay", return_value=True), \
+                        mock.patch.object(gate, "efi_product", return_value="c" * 64), \
+                        mock.patch.object(gate, "verify_source", return_value=True), \
+                        mock.patch.object(gate, "record", side_effect=lambda manifest, *receipt: receipt), \
+                        mock.patch("builtins.print"), mock.patch.object(gate.sys, "stderr", io.StringIO()):
+                    return [(name, rc) for name, rc, *_ in gate.execute(manifest, [])["receipts"]]
+
+            builds_end = 0
+            file.write_text("builds=2 guests=0\n")
+            self.assertEqual(run(), [(name, 0) for name in manifest["commands"]])
+            self.assertEqual((crowds, wrong, list(later)), ([2, 2, 1, 1, 1], [], []))
+            # A guest whose image was not built has nothing to wait for.
+            builds_end = 101
+            begun.clear()
+            file.write_text("builds=2 guests=0\n")
+            self.assertEqual(dict(run())[guest], None)
+            # A file that says nothing usable ends the run before anything starts.
+            begun.clear()
+            for text in ("", "builds=6", "guests=1", "builds=6 guests", "builds=6 guests=no", "builds=6 guests=2",
+                         "builds=13 guests=1", "builds=-1 guests=1", "builds=6 guests=1 speed=1"):
+                file.write_text(text)
+                with self.subTest(text=text), self.assertRaises(ValueError):
+                    run()
+            self.assertEqual(begun, [])
+            for text, answer in (("builds=12 guests=0", (12, False)), ("guests=1\nbuilds=0\n", (0, True))):
+                file.write_text(text)
+                with self.subTest(text=text):
+                    self.assertEqual(gate.pace(file), answer)
+            with self.assertRaises(OSError):
+                gate.pace(tmp + "/nothing")
+            self.assertEqual(gate.pace(None), (gate.OFFLOAD_AT_ONCE, True))
+
     def test_python_suites_run_side_by_side_and_before_the_other_lanes_of_this_machine(self):
         suites = list(gate.PYTHON_SUITES)[:gate.SUITES_AT_ONCE + 1]
         manifest = dict(self.expected, commands={name: ["python3", name] for name in ["fmt", *suites]})
