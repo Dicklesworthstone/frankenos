@@ -40,6 +40,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -164,6 +165,60 @@ INDEPENDENT_WORKSPACE_DUE: tuple[tuple[str, str, str, str, bool, bool, bool, boo
 )
 
 
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _decode_stream(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _decode_unique(raw: str) -> dict[str, Any]:
+    def no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            out[key] = value
+        return out
+
+    def reject_const(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant {token!r}")
+
+    try:
+        parsed = json.loads(raw, object_pairs_hook=no_dups, parse_constant=reject_const)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"expected JSON object, got {type(parsed).__name__}")
+    return parsed
+
+
+def _make_scratch_dir() -> Path:
+    base = os.getenv("BIG_SCRATCH") or None
+    try:
+        return Path(tempfile.mkdtemp(prefix="agt03-", dir=base))
+    except OSError:
+        return Path(tempfile.mkdtemp(prefix="agt03-"))
+
+
+def _run_compiled_ipc_driver(driver_path: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    resolved = driver_path.resolve()
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        raise ValueError(f"compiled IPC driver not executable: {resolved}")
+    return subprocess.run(
+        [str(resolved), *args],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+
 def evaluate_due_path_coverage(
     due_spec: tuple[tuple[str, str, str, str, bool, bool, bool, bool], ...],
     observed_methods: list[dict[str, Any]],
@@ -202,7 +257,7 @@ def evaluate_due_path_coverage(
         for cli, iface, method, eff, vis_f, held_f, vis_n, held_n in due_spec
     }
     first_div: str | None = None
-    if type(noun_catalog_count) is not int or noun_catalog_count != expected_noun_catalog_count:
+    if not _is_int(noun_catalog_count) or noun_catalog_count != expected_noun_catalog_count:
         first_div = f"noun_catalog_count_drift:{noun_catalog_count}!={expected_noun_catalog_count}"
 
     seen_obs: dict[str, dict[str, Any]] = {}
@@ -259,7 +314,7 @@ def evaluate_due_path_coverage(
             first_div = first_div or "step_failed:<non-dict>"
             continue
         path = str(step.get("path", "<unknown>"))
-        if step.get("requires_receiver") and not step.get("receiver_observed"):
+        if step.get("requires_receiver") is True and step.get("receiver_observed") is not True:
             first_div = first_div or f"missing_expected_receiver:{path}"
             continue
         if step.get("observed_method") != step.get("expected_method"):
@@ -267,8 +322,8 @@ def evaluate_due_path_coverage(
             first_div = first_div or f"{tag}:{path}"
             continue
         if (
-            type(step.get("observed_effects")) is not int
-            or type(step.get("expected_effects")) is not int
+            not _is_int(step.get("observed_effects"))
+            or not _is_int(step.get("expected_effects"))
             or step["observed_effects"] != step["expected_effects"]
         ):
             first_div = first_div or f"effect_count_mismatch:{path}"
@@ -412,6 +467,69 @@ def run_qrl56_seeded_defect_matrix() -> tuple[bool, list[dict[str, Any]]]:
         False,
         "zero_paths_exercised",
     )
+    # 8. Bool-as-int and truthy-string controls must never bypass coverage checks
+    check(
+        "seeded_bool_noun_count",
+        evaluate_due_path_coverage(INDEPENDENT_LEASE_DUE, base_methods, base_steps, audience="full", noun_catalog_count=True, deferred_count=42),  # type: ignore[arg-type]
+        False,
+        "noun_catalog_count_drift:True!=47",
+    )
+    truthy_recv = [base_steps[0], dict(base_steps[1], receiver_observed="false")]
+    check(
+        "seeded_truthy_string_receiver",
+        evaluate_due_path_coverage(INDEPENDENT_LEASE_DUE, base_methods, truthy_recv, audience="full", noun_catalog_count=47, deferred_count=42),
+        False,
+        "missing_expected_receiver:fos lease show",
+    )
+    bool_eff = [dict(base_steps[0], observed_effects=False), base_steps[1]]
+    check(
+        "seeded_bool_observed_effects",
+        evaluate_due_path_coverage(INDEPENDENT_LEASE_DUE, base_methods, bool_eff, audience="full", noun_catalog_count=47, deferred_count=42),
+        False,
+        "effect_count_mismatch:fos robot-docs",
+    )
+    # 9. Strict JSON decoder & run_bin OSError / canary redaction controls
+    dup_rejected = False
+    try:
+        _decode_unique('{"ok":false,"ok":true}')
+    except ValueError:
+        dup_rejected = True
+    checks.append({
+        "case": "strict_json_duplicate_key_rejected",
+        "status": "passed" if dup_rejected else "failed",
+        "expected": {"rejected": True},
+        "observed": {"rejected": dup_rejected},
+        "noun_catalog_count": 47,
+    })
+    with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
+        tmp = Path(td)
+        leak_bin = tmp / "leak.py"
+        leak_bin.write_text(
+            f"#!{sys.executable}\nimport os\nprint(os.environ['FOS_AGT03_CANARY'])\n",
+            encoding="utf-8",
+        )
+        leak_bin.chmod(leak_bin.stat().st_mode | stat.S_IXUSR)
+        _, l_out, l_err, _, l_leaked = run_bin(leak_bin, [], canary="CANARY_AGT03_UNIT_SECRET")
+        leak_ok = l_leaked and l_out == "" and l_err == ""
+        checks.append({
+            "case": "run_bin_canary_redaction",
+            "status": "passed" if leak_ok else "failed",
+            "expected": {"leaked": True, "redacted": True},
+            "observed": {"leaked": l_leaked, "redacted": l_out == "" and l_err == ""},
+            "noun_catalog_count": 47,
+        })
+        no_exec = tmp / "no_exec"
+        no_exec.write_text("x", encoding="utf-8")
+        no_exec.chmod(0o600)
+        e_rc, _, e_err, _, e_lk = run_bin(no_exec, [], canary="CANARY_AGT03_UNIT_SECRET")
+        oserr_ok = e_rc == -1 and not e_lk and "os error:" in e_err
+        checks.append({
+            "case": "run_bin_oserror_handled",
+            "status": "passed" if oserr_ok else "failed",
+            "expected": {"rc": -1},
+            "observed": {"rc": e_rc},
+            "noun_catalog_count": 47,
+        })
     return all(c["status"] == "passed" for c in checks), checks
 
 
@@ -426,20 +544,35 @@ def run_bin(
     if canary:
         env["FOS_AGT03_CANARY"] = canary
     t0 = time.monotonic()
-    proc = subprocess.run(
-        [str(bin_path), *args],
-        cwd=str(ROOT),
-        input=stdin_bytes,
-        capture_output=True,
-        env=env,
-        check=False,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            [str(bin_path), *args],
+            cwd=str(ROOT),
+            input=stdin_bytes,
+            capture_output=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        out = _decode_stream(exc.stdout)
+        err = _decode_stream(exc.stderr)
+        leaked = bool(canary) and (canary in out or canary in err)
+        if leaked:
+            return -1, "", "timed out after 30s (canary redacted)", elapsed_ms, True
+        return -1, "", "timed out after 30s", elapsed_ms, False
+    except OSError as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return -1, "", f"os error: {exc}", elapsed_ms, False
+
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     out = proc.stdout.decode("utf-8", errors="replace")
     err = proc.stderr.decode("utf-8", errors="replace")
     leaked = bool(canary) and (canary in out or canary in err)
-    return proc.returncode, out, err, elapsed_ms, leaked
+    if leaked:
+        return proc.returncode, "", "", elapsed_ms, True
+    return proc.returncode, out, err, elapsed_ms, False
 
 
 def main() -> int:
@@ -476,13 +609,7 @@ def main() -> int:
 
     run_id = f"agt03-{uuid.uuid4().hex[:10]}"
     canary = f"CANARY_AGT03_{uuid.uuid4().hex[:10]}"
-    scratch_base = Path(os.environ.get("BIG_SCRATCH") or tempfile.gettempdir())
-    scratch = scratch_base / f"agt03-{uuid.uuid4().hex[:8]}"
-    try:
-        scratch.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        scratch = Path(tempfile.gettempdir()) / f"agt03-{uuid.uuid4().hex[:8]}"
-        scratch.mkdir(parents=True, exist_ok=True)
+    scratch = _make_scratch_dir()
     events: list[dict[str, Any]] = []
 
     def record(
@@ -1106,7 +1233,7 @@ def main() -> int:
                 service.settimeout(5)
                 with peer.makefile("rb") as reader:
                     raw = reader.readline(1 << 20)
-                if json.loads(raw) != frame:
+                if _decode_unique(raw.decode("utf-8", errors="replace")) != frame:
                     raise ValueError(f"unexpected request for {method}")
                 if other_key is not None:
                     frame["args"] = dict(fields, idempotency_key=other_key)
@@ -1119,7 +1246,7 @@ def main() -> int:
                     raise ValueError(f"unexpected delivery for {method}")
                 if response:
                     if partial:
-                        bad = json.loads(response)
+                        bad = _decode_unique(response.decode("utf-8", errors="replace"))
                         bad["error"]["wrote"] = "partial"
                         response = (json.dumps(bad) + "\n").encode()
                     peer.sendall(response)
@@ -1378,12 +1505,13 @@ def main() -> int:
                     {"principal": principal, "grants": ["lease(revoke)"], "session": "ses-agt03", "epoch": "1", "session_mac": s28_mac},
                 )
                 s28_counts["mcp"] += 1
-                p_ipc_st = subprocess.run([
-                    str(ipc_bin28), sock2, "status", principal, "ses-agt03", "1", s28_mac, "Hosted", "revoke", win_k28, "lease(revoke)", "0",
-                ], capture_output=True, text=True, timeout=20, check=False)
+                p_ipc_st = _run_compiled_ipc_driver(
+                    ipc_bin28,
+                    [sock2, "status", principal, "ses-agt03", "1", s28_mac, "Hosted", "revoke", win_k28, "lease(revoke)", "0"],
+                )
                 s28_counts["ipc"] += 1
-                env_cli_st = json.loads(out_cli_st)
-                env_ipc_st = json.loads(p_ipc_st.stdout)
+                env_cli_st = _decode_unique(out_cli_st)
+                env_ipc_st = _decode_unique(p_ipc_st.stdout)
 
                 # Narrow clearance CLI status on original acquire key -> Withheld & zero canary leak!
                 rc_nr, out_nr, _, _, _ = run_bin(bin_path, [
@@ -1896,7 +2024,7 @@ def main() -> int:
                 caps_c["methods"],
                 aud_steps,
                 audience=aud,
-                noun_catalog_count=int(caps_c["noun_catalog_count"]),
+                noun_catalog_count=caps_c.get("noun_catalog_count"),
                 deferred_count=42,
                 unsupported_count=0,
             )
@@ -1996,7 +2124,7 @@ def main() -> int:
                 caps_w["methods"],
                 ws_steps,
                 audience=aud,
-                noun_catalog_count=int(caps_w["noun_catalog_count"]),
+                noun_catalog_count=caps_w.get("noun_catalog_count"),
                 deferred_count=44,
                 unsupported_count=0,
             )
@@ -2178,7 +2306,7 @@ service Probe {
                     rc_tp, o_tp, _, _, _ = run_bin(bin_path, ["fos", "--nerve", str(p_v2), "--narrow-clearance", "probe", "purg", "--format", "json"], stdin_bytes=b"")
                     if rc_tp != 2 or "probe purge" in o_tp or len(p_seen) != before_p:
                         f33.append(("v2-narrow-typo-disclosure", rc_tp, o_tp))
-                cov2 = evaluate_due_path_coverage(due_v2, caps2["methods"], steps2, audience=aud, noun_catalog_count=int(caps2["noun_catalog_count"]))
+                cov2 = evaluate_due_path_coverage(due_v2, caps2["methods"], steps2, audience=aud, noun_catalog_count=caps2.get("noun_catalog_count"))
                 coverage_by_version_audience[f"fos.probe@2/{aud}"] = cov2
                 if not cov2["ok"]:
                     f33.append((f"v2-cov-{aud}", cov2["first_divergence"]))
@@ -2219,7 +2347,7 @@ service Probe {
                 rc_old, o_old, _, _, _ = run_bin(bin_path, ["fos", "--nerve", str(p_v3), *flg, "probe", "ping", "--target", "node-a", "--socket", p_sock, "--format", "json"], stdin_bytes=b"")
                 if rc_old != 2 or len(p_seen) != before_old or json.loads(o_old)["error"]["wrote"] != "none":
                     f33.append((f"v3-old-ping-accepted-{aud}", rc_old, len(p_seen) - before_old))
-                cov3 = evaluate_due_path_coverage(due_v3, caps3["methods"], steps3, audience=aud, noun_catalog_count=int(caps3["noun_catalog_count"]))
+                cov3 = evaluate_due_path_coverage(due_v3, caps3["methods"], steps3, audience=aud, noun_catalog_count=caps3.get("noun_catalog_count"))
                 coverage_by_version_audience[f"fos.probe@3/{aud}"] = cov3
                 if not cov3["ok"]:
                     f33.append((f"v3-cov-{aud}", cov3["first_divergence"]))

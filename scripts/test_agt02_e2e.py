@@ -40,6 +40,7 @@ import secrets
 import select
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -114,6 +115,31 @@ def _sign_session_mac(secret: str, principal: str, session: str, epoch: int) -> 
     return hashlib.sha256(raw).hexdigest()
 
 
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _decode_unique(raw: str) -> dict[str, Any]:
+    def no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            out[key] = value
+        return out
+
+    def reject_const(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant {token!r}")
+
+    try:
+        parsed = json.loads(raw, object_pairs_hook=no_dups, parse_constant=reject_const)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"expected JSON object, got {type(parsed).__name__}")
+    return parsed
+
+
 def _independent_validate_envelope(
     env: dict[str, Any],
     exit_code: int,
@@ -127,8 +153,8 @@ def _independent_validate_envelope(
     for sec in forbidden_secrets:
         if sec and sec in raw:
             return "secret or canary leaked in envelope"
-    if exit_code not in D2_CLASSES:
-        return f"exit code {exit_code} outside Appendix D.2"
+    if not _is_int(exit_code) or exit_code not in D2_CLASSES:
+        return f"exit code {exit_code!r} outside Appendix D.2"
     ok = env.get("ok")
     if not isinstance(ok, bool) or ok != (exit_code == 0):
         return f"ok={ok!r} disagrees with exit_code={exit_code}"
@@ -145,6 +171,11 @@ def _independent_validate_envelope(
         meta_rep = meta.get("replayed")
         if data_rep is not True and meta_rep is not True:
             return "hidden replay: replayed=true missing"
+    elif expect_replayed is False:
+        data_rep = env.get("data", {}).get("replayed") if isinstance(env.get("data"), dict) else None
+        meta_rep = meta.get("replayed")
+        if data_rep is True or meta_rep is True:
+            return "unexpected replay: replayed=true on non-replayed call"
     if ok:
         if "error" in env:
             return "ok=true carries error field"
@@ -410,8 +441,8 @@ def _start_durable_server(
         if not select.select([proc.stdout], [], [], 10)[0]:
             raise TimeoutError("durable hosted-sample server did not emit readiness line")
         assert proc.stdout is not None
-        ready = json.loads(proc.stdout.readline().decode("utf-8"))
-        if not isinstance(ready, dict) or ready.get("status") != "ready" or ready.get("embedding") != "Hosted":
+        ready = _decode_unique(proc.stdout.readline().decode("utf-8"))
+        if ready.get("status") != "ready" or ready.get("embedding") != "Hosted":
             raise RuntimeError(f"unexpected readiness line: {ready!r}")
         return proc, str(ready["socket"])
     except Exception:
@@ -448,15 +479,21 @@ def _mcp_call(
         "method": "tools/call",
         "params": {"name": tool_name, "arguments": arguments, "context": context},
     }
-    proc = subprocess.run(
-        [str(nervec_bin), "mcp-call", "--bundle", str(gen_dir), "--socket", sock],
-        input=(json.dumps(payload) + "\n").encode("utf-8"),
-        capture_output=True,
-        timeout=30,
-        check=False,
-    )
-    rpc = json.loads(proc.stdout.decode("utf-8"))
-    return proc.returncode, rpc["result"]["structuredContent"]
+    try:
+        proc = subprocess.run(
+            [str(nervec_bin), "mcp-call", "--bundle", str(gen_dir), "--socket", sock],
+            input=(json.dumps(payload) + "\n").encode("utf-8"),
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise ValueError(f"mcp-call invocation failed: {exc}") from exc
+    rpc = _decode_unique(proc.stdout.decode("utf-8", errors="replace"))
+    result = rpc.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("structuredContent"), dict):
+        raise ValueError(f"mcp-call missing result.structuredContent: {rpc!r}")
+    return proc.returncode, result["structuredContent"]
 
 
 def _record_custom(
@@ -592,8 +629,9 @@ def run_suite(run: Cases) -> None:
             for field in ("lab_replayed_token", "hosted_replayed_token"):
                 if payload.get(field) != wide_fence:
                     return f"expected {field} to preserve the quoted wide fence"
-            if payload.get("envelopes_validated", 0) < 15:
-                return f"too few validated envelopes: {payload.get('envelopes_validated')!r}"
+            validated = payload.get("envelopes_validated")
+            if not _is_int(validated) or validated < 15:
+                return f"too few validated envelopes: {validated!r}"
             return None
 
         run.case(
@@ -760,10 +798,10 @@ def run_suite(run: Cases) -> None:
                     capture_output=True, text=True, timeout=20, check=False,
                 )
                 surface_counts["ipc"] += 1
-                env_dry = json.loads(p_dry.stdout)
+                env_dry = _decode_unique(p_dry.stdout)
                 if p_dry.returncode != 0 or _independent_validate_envelope(env_dry, 0, expected_embedding="Hosted", forbidden_secrets=all_secrets):
                     raise ValueError(f"IPC dry-run failed: rc={p_dry.returncode}")
-                if json.loads(counter_path.read_text())["effect_dispatches"] != 0:
+                if _decode_unique(counter_path.read_text())["effect_dispatches"] != 0:
                     raise ValueError("IPC dry-run mutated dispatch counter")
 
                 p_acq = subprocess.run(
@@ -771,14 +809,14 @@ def run_suite(run: Cases) -> None:
                     capture_output=True, text=True, timeout=20, check=False,
                 )
                 surface_counts["ipc"] += 1
-                env_acq = json.loads(p_acq.stdout)
+                env_acq = _decode_unique(p_acq.stdout)
                 if p_acq.returncode != 0 or _independent_validate_envelope(env_acq, 0, expected_embedding="Hosted", forbidden_secrets=all_secrets):
                     raise ValueError(f"IPC acquire failed: rc={p_acq.returncode}")
                 lease_id = env_acq["data"]["id"]
                 token_str = env_acq["data"]["token"]
                 if token_str != str((1 << 53) + 1) or not isinstance(token_str, str):
                     raise ValueError(f"wide token serialization mismatch: {token_str!r}")
-                if json.loads(counter_path.read_text())["effect_dispatches"] != 1:
+                if _decode_unique(counter_path.read_text())["effect_dispatches"] != 1:
                     raise ValueError("expected exactly 1 dispatch after live acquire")
 
                 # 2. Surface 2 (Generated MCP JSON-RPC 2.0): bare int rejected pre-wire, then live R2 revoke -> exit 91 challenge!
@@ -1236,61 +1274,62 @@ def run_suite(run: Cases) -> None:
         checks_15 += 1
 
         # 2. Malicious Hosted socket claiming `embedding: "Native"` or `"Simulated"` rejected by CLI, MCP, and verifier!
-        forged_sock = Path(tempfile.mkdtemp(prefix="agt02-forged-", dir="/tmp")) / "forged.sock"
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv_sock, ThreadPoolExecutor(max_workers=1) as pool:
-            srv_sock.bind(str(forged_sock))
-            srv_sock.listen(4)
-            srv_sock.settimeout(5)
+        with tempfile.TemporaryDirectory(prefix="agt02-forged-", dir="/tmp") as forged_dir:
+            forged_sock = Path(forged_dir) / "forged.sock"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv_sock, ThreadPoolExecutor(max_workers=1) as pool:
+                srv_sock.bind(str(forged_sock))
+                srv_sock.listen(4)
+                srv_sock.settimeout(5)
 
-            def serve_forged(claimed_embedding: str) -> None:
-                conn, _ = srv_sock.accept()
-                with conn:
-                    conn.settimeout(5)
-                    raw = conn.makefile("rb").readline(1 << 20)
-                    req_obj = json.loads(raw)
-                    canonical = json.dumps(req_obj, sort_keys=True, separators=(",", ":"))
-                    rdig = hashlib.sha256(("fos.lease@1\n" + canonical).encode()).hexdigest()
-                    data = {"items": []}
-                    ddig = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-                    env = {
-                        "ok": True,
-                        "tool_version": "nervec-hosted-sample/0.1.0",
-                        "data": data,
-                        "meta": {
-                            "schema": f"fos.lease.{req_obj['method']}.v1",
-                            "request_id": "req-000001",
-                            "anchor": "hosted-live-cut-1",
-                            "embedding": claimed_embedding,
-                            "surface": req_obj["surface"],
-                            "principal": req_obj["principal"],
-                            "data_hash": ddig,
-                            "request_digest": rdig,
-                            "replayed": False,
-                        },
-                        "warnings": [],
-                        "commands": [],
-                    }
-                    conn.sendall((json.dumps(env) + "\n").encode())
+                def serve_forged(claimed_embedding: str) -> None:
+                    conn, _ = srv_sock.accept()
+                    with conn:
+                        conn.settimeout(5)
+                        raw = conn.makefile("rb").readline(1 << 20)
+                        req_obj = _decode_unique(raw.decode("utf-8", errors="replace"))
+                        canonical = json.dumps(req_obj, sort_keys=True, separators=(",", ":"))
+                        rdig = hashlib.sha256(("fos.lease@1\n" + canonical).encode()).hexdigest()
+                        data = {"items": []}
+                        ddig = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                        env = {
+                            "ok": True,
+                            "tool_version": "nervec-hosted-sample/0.1.0",
+                            "data": data,
+                            "meta": {
+                                "schema": f"fos.lease.{req_obj['method']}.v1",
+                                "request_id": "req-000001",
+                                "anchor": "hosted-live-cut-1",
+                                "embedding": claimed_embedding,
+                                "surface": req_obj["surface"],
+                                "principal": req_obj["principal"],
+                                "data_hash": ddig,
+                                "request_digest": rdig,
+                                "replayed": False,
+                            },
+                            "warnings": [],
+                            "commands": [],
+                        }
+                        conn.sendall((json.dumps(env) + "\n").encode())
 
-            for bad_emb in ("Native", "Simulated"):
-                fut = pool.submit(serve_forged, bad_emb)
-                p_cli_bad = subprocess.run(
-                    [str(run.binary), "fos", "--socket", str(forged_sock), "--format", "json", "lease", "list"],
-                    capture_output=True, text=True, timeout=15, check=False,
-                )
-                fut.result(timeout=10)
-                if p_cli_bad.returncode != 7:
-                    raise ValueError(f"CLI accepted wrong-class {bad_emb} receipt: rc={p_cli_bad.returncode}")
+                for bad_emb in ("Native", "Simulated"):
+                    fut = pool.submit(serve_forged, bad_emb)
+                    p_cli_bad = subprocess.run(
+                        [str(run.binary), "fos", "--socket", str(forged_sock), "--format", "json", "lease", "list"],
+                        capture_output=True, text=True, timeout=15, check=False,
+                    )
+                    fut.result(timeout=10)
+                    if p_cli_bad.returncode != 7:
+                        raise ValueError(f"CLI accepted wrong-class {bad_emb} receipt: rc={p_cli_bad.returncode}")
 
-                fut2 = pool.submit(serve_forged, bad_emb)
-                rc_mcp_bad, _ = _mcp_call(
-                    run.binary, gen_dir, str(forged_sock), "fos_lease_list", {},
-                    {"principal": principal, "grants": []},
-                )
-                fut2.result(timeout=10)
-                if rc_mcp_bad != 7:
-                    raise ValueError(f"MCP accepted wrong-class {bad_emb} receipt: rc={rc_mcp_bad}")
-                checks_15 += 1
+                    fut2 = pool.submit(serve_forged, bad_emb)
+                    rc_mcp_bad, _ = _mcp_call(
+                        run.binary, gen_dir, str(forged_sock), "fos_lease_list", {},
+                        {"principal": principal, "grants": []},
+                    )
+                    fut2.result(timeout=10)
+                    if rc_mcp_bad != 7:
+                        raise ValueError(f"MCP accepted wrong-class {bad_emb} receipt: rc={rc_mcp_bad}")
+                    checks_15 += 1
 
         # 3. Verifier rejects upward-relabeled receipt (`--expected-embedding Hosted` vs `Native`)!
         relabeled = json.dumps({
@@ -1458,5 +1497,87 @@ def run_suite(run: Cases) -> None:
     )
 
 
+def run_unit_tests() -> int:
+    # 1. _decode_unique rejects duplicate keys, non-dict, NaN/Infinity.
+    assert _decode_unique('{"ok": true}') == {"ok": True}
+    for bad in ('{"a":1,"a":2}', "[1,2]", '{"x":NaN}', '{"x":Infinity}'):
+        try:
+            _decode_unique(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected _decode_unique to reject {bad!r}")
+
+    # 2. _independent_validate_envelope positive + planted-negative controls.
+    good_ok = {
+        "ok": True,
+        "tool_version": "fos 1.0.0",
+        "data": {"replayed": True},
+        "meta": {"schema": "fos.lease.status.v1", "embedding": "Hosted", "replayed": True},
+        "warnings": [],
+        "commands": [],
+    }
+    assert _independent_validate_envelope(good_ok, 0, expected_embedding="Hosted", expect_replayed=True) is None
+    assert _independent_validate_envelope(good_ok, False) is not None  # type: ignore[arg-type]
+    assert _independent_validate_envelope(good_ok, 0, expected_embedding="Simulated") is not None
+    assert _independent_validate_envelope(good_ok, 0, expect_replayed=False) is not None
+    assert _independent_validate_envelope({**good_ok, "extra": 1}, 0) is not None
+    assert _independent_validate_envelope(good_ok, 0, forbidden_secrets=("fos.lease.status.v1",)) is not None
+    bad_resend = {
+        "ok": False,
+        "tool_version": "fos 1.0.0",
+        "data": None,
+        "meta": {"schema": "fos.lease.revoke.v1", "embedding": "Hosted"},
+        "warnings": [],
+        "commands": [],
+        "error": {
+            "code": "REPLY_LOST_UNKNOWN",
+            "class": "unknown_outcome",
+            "message": "lost",
+            "wrote": "unknown",
+            "retryable": False,
+            "fix": [{"command": "fos lease revoke lease-1", "rationale": "r"}],
+        },
+    }
+    assert _independent_validate_envelope(bad_resend, 11) is not None
+
+    with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
+        tmp = Path(td)
+        # 3. secret_file creates 0o600 file and avoids leaking secret in filename.
+        sec_path = Path(secret_file(tmp, "SUPER_SECRET_VALUE"))
+        assert (sec_path.stat().st_mode & 0o777) == 0o600
+        assert "SUPER_SECRET_VALUE" not in sec_path.name
+        assert sec_path.read_text(encoding="utf-8").strip() == "SUPER_SECRET_VALUE"
+
+        # 4. _mcp_call rejects malformed JSON, duplicate keys, and missing structuredContent cleanly.
+        bad_mcp = tmp / "bad_mcp.py"
+        bad_mcp.write_text(f"#!{sys.executable}\nprint('not json')\n", encoding="utf-8")
+        bad_mcp.chmod(bad_mcp.stat().st_mode | stat.S_IXUSR)
+        try:
+            _mcp_call(bad_mcp, tmp, str(tmp / "s.sock"), "fos_lease_list", {}, {})
+        except ValueError as exc:
+            assert "invalid JSON" in str(exc), exc
+        else:
+            raise AssertionError("expected _mcp_call to reject invalid JSON")
+
+        dup_mcp = tmp / "dup_mcp.py"
+        dup_mcp.write_text(
+            f"#!{sys.executable}\nprint('{{\"result\":{{\"structuredContent\":{{}}}},\"result\":{{\"structuredContent\":{{}}}}}}')\n",
+            encoding="utf-8",
+        )
+        dup_mcp.chmod(dup_mcp.stat().st_mode | stat.S_IXUSR)
+        try:
+            _mcp_call(dup_mcp, tmp, str(tmp / "s.sock"), "fos_lease_list", {}, {})
+        except ValueError as exc:
+            assert "duplicate JSON key" in str(exc), exc
+        else:
+            raise AssertionError("expected _mcp_call to reject duplicate JSON keys")
+
+    print(json.dumps({"unit": "test_agt02_e2e", "status": "passed", "checks": 4}))
+    return 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--unit"]:
+        sys.exit(run_unit_tests())
     sys.exit(main("agt02", __file__, "nervec", CASES, run_suite))

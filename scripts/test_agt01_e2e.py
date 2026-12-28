@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -258,7 +259,7 @@ def reconcile_events(
             duplicates.append(cid)
             continue
         seen.add(cid)
-        if ev.get("first_divergence") is not None or ev.get("leaked_canary"):
+        if ev.get("first_divergence") is not None or ev.get("leaked_canary") or ev.get("matched") is False:
             failed.append(f"{cid}: {ev.get('first_divergence') or 'canary leaked'}")
         else:
             passed.append(cid)
@@ -290,14 +291,46 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _decode_stream(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _decode_unique(raw: str) -> dict[str, Any]:
+    def no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            out[key] = value
+        return out
+
+    def reject_const(token: str) -> Any:
+        raise ValueError(f"non-standard JSON constant {token!r}")
+
+    try:
+        parsed = json.loads(raw, object_pairs_hook=no_dups, parse_constant=reject_const)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"expected JSON object, got {type(parsed).__name__}")
+    return parsed
+
+
 def current_git_head() -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
     return proc.stdout.strip() if proc.returncode == 0 else "unknown"
 
 
@@ -309,26 +342,40 @@ def make_scratch_dir() -> Path:
 
 def run_nervec(
     bin_path: Path, args: list[str], canary: str, scratch: Path
-) -> tuple[int, str, str, dict[str, Any] | None]:
+) -> tuple[int, str, str, dict[str, Any] | None, bool]:
     env = os.environ.copy()
     env["FOS_AGT01_CANARY_TOKEN"] = canary
     # Keep the Unix socket names relative to this run's private directory. Both
     # BIG_SCRATCH and TMPDIR can already exceed sun_path on a build worker.
-    proc = subprocess.run(
-        [str(bin_path.absolute()), *args],
-        cwd=scratch,
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            [str(bin_path.absolute()), *args],
+            cwd=scratch,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        out = _decode_stream(exc.stdout)
+        err = _decode_stream(exc.stderr)
+        leaked = bool(canary) and (canary in out or canary in err)
+        if leaked:
+            return -1, "", "timed out after 30s (canary redacted)", None, True
+        return -1, "", "timed out after 30s", None, False
+    except OSError as exc:
+        return -1, "", f"os error: {exc}", None, False
+
+    leaked = bool(canary) and (canary in proc.stdout or canary in proc.stderr)
+    if leaked:
+        return proc.returncode, "", "", None, True
     parsed: dict[str, Any] | None = None
     try:
-        parsed = json.loads(proc.stdout)
-    except json.JSONDecodeError:
+        parsed = _decode_unique(proc.stdout)
+    except ValueError:
         parsed = None
-    return proc.returncode, proc.stdout, proc.stderr, parsed
+    return proc.returncode, proc.stdout, proc.stderr, parsed, False
 
 
 def run_suite(bin_path: Path, events_path: Path | None, emit_rows: bool = False) -> int:
@@ -365,14 +412,15 @@ def run_suite(bin_path: Path, events_path: Path | None, emit_rows: bool = False)
         validator: Any,
     ) -> dict[str, Any] | None:
         t0 = time.monotonic()
-        rc, stdout, stderr, payload = run_nervec(bin_path, args, canary, scratch)
+        rc, stdout, stderr, payload, leaked = run_nervec(bin_path, args, canary, scratch)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = (canary in stdout) or (canary in stderr)
         divergence: str | None = None
-        if rc != expected_exit:
-            divergence = f"exit expected {expected_exit}, observed {rc} (stdout={stdout[:200]!r})"
+        if leaked:
+            divergence = "canary leaked"
+        elif rc != expected_exit:
+            divergence = f"exit expected {expected_exit}, observed {rc} (stdout={stdout[:200]!r} stderr={stderr[:200]!r})"
         elif payload is None:
-            divergence = f"non-JSON stdout: {stdout[:200]!r}"
+            divergence = f"non-JSON or duplicate-key stdout: {stdout[:200]!r}"
         else:
             divergence = validator(payload)
 
@@ -930,6 +978,42 @@ class Agt01ReconciliationUnitTests(unittest.TestCase):
         rc_for, rec_for = reconcile_events(ev_for, FROZEN_CASES)
         self.assertEqual(rc_for, 1)
         self.assertEqual(rec_for["foreign"], ["foreign-case-id"])
+
+    def test_decode_unique_and_matched_false_rejected(self) -> None:
+        self.assertEqual(_decode_unique('{"status":"passed"}'), {"status": "passed"})
+        for bad in ('{"a":1,"a":2}', "[1,2]", '{"x":NaN}'):
+            with self.assertRaises(ValueError):
+                _decode_unique(bad)
+        ev = self._clean_events()
+        ev[0]["matched"] = False
+        rc, rec = reconcile_events(ev, FROZEN_CASES)
+        self.assertEqual(rc, 1)
+        self.assertEqual(rec["cases_failed"], 1)
+
+    def test_run_nervec_redacts_canary_and_handles_oserror(self) -> None:
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
+            tmp = Path(td)
+            leak_bin = tmp / "leak.py"
+            leak_bin.write_text(
+                f"#!{sys.executable}\nimport json, os\nprint(json.dumps({{'leak': os.environ['FOS_AGT01_CANARY_TOKEN']}}))\n",
+                encoding="utf-8",
+            )
+            leak_bin.chmod(leak_bin.stat().st_mode | stat.S_IXUSR)
+            rc, out, err, parsed, leaked = run_nervec(leak_bin, [], "SECRET_CANARY_AGT01", tmp)
+            self.assertEqual(rc, 0)
+            self.assertTrue(leaked)
+            self.assertEqual(out, "")
+            self.assertEqual(err, "")
+            self.assertIsNone(parsed)
+
+            no_exec = tmp / "no_exec"
+            no_exec.write_text("x", encoding="utf-8")
+            no_exec.chmod(0o600)
+            rc, out, err, parsed, leaked = run_nervec(no_exec, [], "SECRET_CANARY_AGT01", tmp)
+            self.assertEqual(rc, -1)
+            self.assertFalse(leaked)
+            self.assertIn("os error:", err)
+            self.assertIsNone(parsed)
 
 
 def main(argv: list[str] | None = None) -> int:

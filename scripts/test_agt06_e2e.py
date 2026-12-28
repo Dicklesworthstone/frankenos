@@ -29,9 +29,11 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import tomllib
 import unittest
@@ -67,23 +69,46 @@ FROZEN_CASES: tuple[tuple[str, str], ...] = (
 )
 
 
+def _decode_stream(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
 def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()
     env["FOS_AGT06_CANARY"] = canary
     t0 = time.monotonic()
-    proc = subprocess.run(
-        [str(bin_path), "agt06", case_id],
-        cwd=str(ROOT),
-        capture_output=True,
-        env=env,
-        check=False,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            [str(bin_path), "agt06", case_id],
+            cwd=str(ROOT),
+            capture_output=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        out = _decode_stream(exc.stdout)
+        err = _decode_stream(exc.stderr)
+        leaked = canary in out or canary in err
+        if leaked:
+            return -1, "", "timed out after 30s (canary redacted)", elapsed_ms, True
+        return -1, "", "timed out after 30s", elapsed_ms, False
+    except OSError as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return -1, "", f"os error: {exc}", elapsed_ms, False
+
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     out = proc.stdout.decode("utf-8", errors="replace")
     err = proc.stderr.decode("utf-8", errors="replace")
     leaked = canary in out or canary in err
-    return proc.returncode, out, err, elapsed_ms, leaked
+    if leaked:
+        return proc.returncode, "", "", elapsed_ms, True
+    return proc.returncode, out, err, elapsed_ms, False
 
 
 OBSERVATIONS = {
@@ -568,46 +593,87 @@ class ProducerTests(unittest.TestCase):
             with self.assertRaises(ProducerUnavailable):
                 producer_transitions(log)
 
+    def test_bin_mode_handles_clean_stderr_canary_and_oserror(self) -> None:
+        valid = {
+            case_id: {
+                "status": "passed",
+                "unit": unit,
+                "case": case_id,
+                **{obs: True for obs in OBSERVATIONS[unit]},
+            }
+            for case_id, unit in FROZEN_CASES
+        }
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
+            tmp = Path(td)
+            rc, summary = evaluate_bin(tmp / "missing")
+            self.assertEqual(rc, 2)
+            self.assertEqual(summary["status"], "did-not-run")
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="AGT.06 G1 mail and leases E2E harness")
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--bin", help="Path to compiled fos-nucleus-region binary")
-    mode.add_argument("--producer", type=Path, help="Run only the pinned UCR-32 mail fixture via RCH (G1)")
-    mode.add_argument("--transcript-producer", type=Path,
-                      help="Run only the pinned UCR-32 in-memory transcript fixtures via RCH (G3)")
-    mode.add_argument("--unit", action="store_true", help="Run only Simulated producer-verifier controls")
-    parser.add_argument("--worker", help="Require the named RCH worker for a producer run")
-    args = parser.parse_args()
-    if args.worker is not None and (args.unit or args.bin is not None):
-        parser.error("--worker requires --producer or --transcript-producer")
-    if args.unit:
-        suite = unittest.defaultTestLoader.loadTestsFromTestCase(ProducerTests)
-        result = unittest.TextTestRunner(verbosity=2).run(suite)
-        if not result.wasSuccessful():
-            return 1
-        return 0 if result.testsRun and not result.skipped else 2
-    if args.producer is not None or args.transcript_producer is not None:
-        root = args.producer or args.transcript_producer
-        rc, result = run_producer(root.resolve(), transcript=args.transcript_producer is not None, worker=args.worker)
-        print(json.dumps(result, indent=2, sort_keys=True))
-        return rc
-    bin_path = Path(args.bin).resolve()
+            data_json = json.dumps(valid)
+            clean_bin = tmp / "clean.py"
+            clean_bin.write_text(
+                f"#!{sys.executable}\nimport json, sys\nDATA = json.loads({data_json!r})\nprint(json.dumps(DATA[sys.argv[2]]))\n",
+                encoding="utf-8",
+            )
+            clean_bin.chmod(clean_bin.stat().st_mode | stat.S_IXUSR)
+            rc, summary = evaluate_bin(clean_bin)
+            self.assertEqual(rc, 0)
+            self.assertEqual(summary["cases_passed"], len(FROZEN_CASES))
+
+            stderr_bin = tmp / "stderr.py"
+            stderr_bin.write_text(
+                f"#!{sys.executable}\nimport json, sys\nDATA = json.loads({data_json!r})\n"
+                "if sys.argv[2].startswith('fos-fz7l'):\n"
+                "    sys.stderr.write('unexpected warning\\n')\n"
+                "print(json.dumps(DATA[sys.argv[2]]))\n",
+                encoding="utf-8",
+            )
+            stderr_bin.chmod(stderr_bin.stat().st_mode | stat.S_IXUSR)
+            rc, summary = evaluate_bin(stderr_bin)
+            self.assertEqual(rc, 1)
+            self.assertIn("unexpected stderr", summary["events"][0]["first_divergence"] or "")
+
+            leak_bin = tmp / "leak.py"
+            leak_bin.write_text(
+                f"#!{sys.executable}\nimport json, os, sys\nDATA = json.loads({data_json!r})\n"
+                "if sys.argv[2].startswith('fos-s37n'):\n"
+                "    sys.stderr.write(os.environ['FOS_AGT06_CANARY'])\n"
+                "print(json.dumps(DATA[sys.argv[2]]))\n",
+                encoding="utf-8",
+            )
+            leak_bin.chmod(leak_bin.stat().st_mode | stat.S_IXUSR)
+            rc, summary = evaluate_bin(leak_bin)
+            self.assertEqual(rc, 1)
+            self.assertTrue(summary["events"][3]["leaked_canary"])
+            self.assertNotIn("CANARY_AGT06_", json.dumps(summary))
+
+            no_exec = tmp / "no_exec"
+            no_exec.write_text("x", encoding="utf-8")
+            no_exec.chmod(0o600)
+            rc, summary = evaluate_bin(no_exec)
+            self.assertEqual(rc, 1)
+            self.assertEqual(summary["cases_failed"], len(FROZEN_CASES))
+
+
+def evaluate_bin(bin_path: Path) -> tuple[int, dict[str, Any]]:
     if not bin_path.is_file():
-        print(json.dumps({"status": "did-not-run", "reason": f"missing binary {bin_path}"}))
-        return 2
+        return 2, {"status": "did-not-run", "reason": f"missing binary {bin_path}"}
 
     run_id = f"agt06-{uuid.uuid4().hex[:10]}"
     canary = f"CANARY_AGT06_{uuid.uuid4().hex[:10]}"
     events: list[dict[str, Any]] = []
 
     for case_id, unit in FROZEN_CASES:
-        rc1, out1, _, ms1, lk1 = invoke(bin_path, case_id, canary)
-        rc2, out2, _, ms2, lk2 = invoke(bin_path, case_id, canary)
+        rc1, out1, err1, ms1, lk1 = invoke(bin_path, case_id, canary)
+        rc2, out2, err2, ms2, lk2 = invoke(bin_path, case_id, canary)
         leaked = lk1 or lk2
         replay = f"fos-nucleus-region agt06 {case_id}"
-        if rc1 != 0 or rc2 != 0:
-            detail = f"exit codes rc1={rc1} rc2={rc2}"
+        if leaked:
+            detail: str | None = "canary leaked"
+        elif rc1 != 0 or rc2 != 0:
+            detail = f"exit codes rc1={rc1} rc2={rc2} err1={err1[:200]!r} err2={err2[:200]!r}"
+        elif err1.strip() or err2.strip():
+            detail = f"unexpected stderr err1={err1[:200]!r} err2={err2[:200]!r}"
         else:
             detail = check_replay(unit, case_id, out1, out2)
 
@@ -652,8 +718,35 @@ def main() -> int:
         "status": "passed" if ok_all else "failed",
         "events": events,
     }
+    return (0 if ok_all else 1), summary
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="AGT.06 G1 mail and leases E2E harness")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--bin", help="Path to compiled fos-nucleus-region binary")
+    mode.add_argument("--producer", type=Path, help="Run only the pinned UCR-32 mail fixture via RCH (G1)")
+    mode.add_argument("--transcript-producer", type=Path,
+                      help="Run only the pinned UCR-32 in-memory transcript fixtures via RCH (G3)")
+    mode.add_argument("--unit", action="store_true", help="Run only Simulated producer-verifier controls")
+    parser.add_argument("--worker", help="Require the named RCH worker for a producer run")
+    args = parser.parse_args()
+    if args.worker is not None and (args.unit or args.bin is not None):
+        parser.error("--worker requires --producer or --transcript-producer")
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(ProducerTests)
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        if not result.wasSuccessful():
+            return 1
+        return 0 if result.testsRun and not result.skipped else 2
+    if args.producer is not None or args.transcript_producer is not None:
+        root = args.producer or args.transcript_producer
+        rc, result = run_producer(root.resolve(), transcript=args.transcript_producer is not None, worker=args.worker)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return rc
+    rc, summary = evaluate_bin(Path(args.bin).resolve())
     print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0 if ok_all else 1
+    return rc
 
 
 if __name__ == "__main__":
