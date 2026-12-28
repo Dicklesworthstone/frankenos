@@ -1475,4 +1475,83 @@ fn fos_gmu0o_9_reference_eleven_kinds_severity_commutativity_and_grace() {
     let s = CancelRequest::new(CancelKind::Shutdown, Some(CancelSubReason::OutOfMemory));
     assert_eq!(u.strengthen(s), s.strengthen(u));
     assert_ne!(grace_cap(16, u), grace_cap(16, s));
+
+    consumer_device_resumes_oob_returns_stale_and_installed_requires_installing_stage();
+}
+
+fn consumer_device_resumes_oob_returns_stale_and_installed_requires_installing_stage() {
+    use fos_reference::several::Member;
+    use fos_reference::several::consumers::Stage;
+    use fos_reference::several::objects::{Condition, Kind, Marks, Thing};
+
+    let grant = Budget {
+        cpu: 32,
+        memory_guarantee: 16,
+        memory_limit: 16,
+        ..Budget::cost(16)
+    };
+    let mut m = Model::with_funded_close(grant).expect("funded root");
+    let who = Member::first(ROOT);
+    let table = m.make_table(ROOT, 8, 8).expect("table");
+    let dma_rights = Rights::READ.with(Rights::DMA).with(Rights::REVOKE);
+    let mem_thing = Thing {
+        kind: Kind::Memory,
+        home: ROOT,
+        label: 0,
+        value: 0,
+        pages: 1,
+        pinned: false,
+        custody: false,
+        condition: Condition::Live,
+        behind: None,
+        region: None,
+    };
+    let (_, h1) = m
+        .make(who, table, mem_thing, dma_rights, Marks::default())
+        .expect("make obj1");
+    let (_, h2) = m
+        .make(who, table, mem_thing, dma_rights, Marks::default())
+        .expect("make obj2");
+
+    // Planted negative 1: out-of-bounds consumer id returns Err(Stale) instead of panicking.
+    assert_eq!(m.device_resumes((who, table, h1), 0), Err(Refusal::Stale));
+    assert_eq!(m.device_resumes((who, table, h1), 99), Err(Refusal::Stale));
+
+    // Positive control: Installing -> Installed -> device_resumes -> device_done -> Claimed -> Ended.
+    let cid = m
+        .register((who, table, h1), Rights::DMA, ROOT, false)
+        .expect("register consumer");
+    assert_eq!(m.consumers()[cid].stage, Stage::Installing);
+    assert_eq!(m.installed(cid), Ok(false));
+    assert_eq!(m.consumers()[cid].stage, Stage::Installed);
+
+    // Planted negative 2: repeat installed() on Installed must fail with WrongPhase.
+    assert_eq!(m.installed(cid), Err(Refusal::WrongPhase));
+    assert_eq!(m.consumers()[cid].stage, Stage::Installed);
+
+    // Wrong-object handle still returns Denied before Stale.
+    assert_eq!(
+        m.device_resumes((who, table, h2), cid),
+        Err(Refusal::Denied)
+    );
+    assert_eq!(m.device_resumes((who, table, h1), cid), Ok(()));
+    assert!(m.consumers()[cid].device);
+    assert_eq!(m.device_done(cid), Ok(()));
+    assert!(!m.consumers()[cid].device);
+
+    // Planted negative 3: once Claimed, calling installed() again must fail with WrongPhase
+    // and must NOT revert Stage::Claimed back to Stage::Installed (preserving single-claim teardown).
+    assert_eq!(m.claim(cid), Ok(()));
+    assert_eq!(m.consumers()[cid].stage, Stage::Claimed);
+    assert_eq!(m.installed(cid), Err(Refusal::WrongPhase));
+    assert_eq!(m.consumers()[cid].stage, Stage::Claimed);
+    assert_eq!(m.claim(cid), Err(Refusal::Busy));
+
+    assert_eq!(m.end_use(cid), Ok(()));
+    assert_eq!(m.consumers()[cid].stage, Stage::Ended);
+    assert_eq!(
+        m.device_resumes((who, table, h2), cid),
+        Err(Refusal::Denied)
+    );
+    assert_eq!(m.device_resumes((who, table, h1), cid), Err(Refusal::Stale));
 }

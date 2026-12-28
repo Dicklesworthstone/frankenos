@@ -192,6 +192,9 @@ impl Model {
     /// The work for it is done. The answer is whether it has to be taken back at once.
     pub fn installed(&mut self, id: usize) -> Result<bool, Refusal> {
         let one = *self.consumer(id)?;
+        if one.stage != Stage::Installing {
+            return Err(Refusal::WrongPhase);
+        }
         let void = self.is_void((one.object, one.cell));
         self.consumer(id)?.stage = if void {
             Stage::Claimed
@@ -208,7 +211,10 @@ impl Model {
 
     pub fn device_resumes(&mut self, by: By, id: usize) -> Result<(), Refusal> {
         let (name, _) = self.allowed(by, None, Rights::DMA)?;
-        if self.consumers()[id].object != name.object {
+        let Some(entry) = self.consumers().get(id).copied() else {
+            return Err(Refusal::Stale);
+        };
+        if entry.object != name.object {
             return Err(Refusal::Denied);
         }
         let one = *self.consumer(id)?;
