@@ -499,6 +499,29 @@ fn run_scenario(name: &str, hosted_dir: Option<&PathBuf>) -> Result<String, Stri
     }
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "fmt::Write for String is infallible"
+                )]
+                let _ = write!(&mut out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -515,9 +538,18 @@ fn main() -> ExitCode {
     while i < args.len() {
         if args[i] == "--hosted-dir" {
             i += 1;
-            if let Some(p) = args.get(i) {
-                hosted_dir = Some(PathBuf::from(p));
+            let Some(p) = args.get(i).filter(|p| !p.is_empty()) else {
+                eprintln!("error: --hosted-dir requires a non-empty path");
+                return ExitCode::from(2);
+            };
+            if hosted_dir.is_some() {
+                eprintln!("error: duplicate --hosted-dir argument");
+                return ExitCode::from(2);
             }
+            hosted_dir = Some(PathBuf::from(p));
+        } else {
+            eprintln!("error: unknown argument `{}`", args[i]);
+            return ExitCode::from(2);
         }
         i += 1;
     }
@@ -529,7 +561,7 @@ fn main() -> ExitCode {
         Err(msg) => {
             println!(
                 "{{\"status\":\"failed\",\"message\":\"{}\"}}",
-                msg.replace('"', "'")
+                json_escape(&msg)
             );
             ExitCode::from(1)
         }

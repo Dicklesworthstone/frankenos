@@ -19,9 +19,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const DEFAULT_STORE_LOCK_WAIT: Duration = Duration::from_secs(5);
-const STORE_LOCK_POLL: Duration = Duration::from_millis(10);
+const STORE_LOCK_POLL_MIN: Duration = Duration::from_millis(1);
+const STORE_LOCK_POLL_MAX: Duration = Duration::from_millis(16);
 
 static NEXT_DEPOT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static STORE_LOCK_JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Fixed content-addressed BLAKE3 sealing chunk size (4 KiB, independent of host CPU page granule).
 pub const DEPOT_SEAL_BLOCK_BYTES: usize = 4096;
@@ -364,20 +366,56 @@ impl StoreLock {
         #[cfg(not(unix))]
         let _ = path_meta;
         let deadline = Instant::now().checked_add(limit);
+        let mut backoff = STORE_LOCK_POLL_MIN;
         loop {
             match dir.try_lock() {
-                Ok(()) => return Ok(Self(dir)),
-                Err(std::fs::TryLockError::WouldBlock)
-                    if deadline.is_none_or(|end| Instant::now() < end) =>
-                {
-                    thread::sleep(STORE_LOCK_POLL);
+                Ok(()) => {
+                    // Re-verify directory identity after acquiring the flock so a peer
+                    // replacing `root_dir` while we waited cannot leave us holding a
+                    // lock on an unlinked/moved inode while operating on the new path.
+                    let post_meta = Backing::check_store_dir(root_dir, "depot root")?;
+                    #[cfg(unix)]
+                    if fd_meta.dev() != post_meta.dev() || fd_meta.ino() != post_meta.ino() {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "closing the stale directory descriptor frees the flock too"
+                        )]
+                        let _ = dir.unlock();
+                        return Err(DepotError::IoError(format!(
+                            "depot root changed while waiting for store lock: {}",
+                            root_dir.display()
+                        )));
+                    }
+                    #[cfg(not(unix))]
+                    let _ = post_meta;
+                    return Ok(Self(dir));
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(DepotError::StoreBusy(format!(
-                        "depot store lock busy after {}ms: {}",
-                        limit.as_millis(),
-                        root_dir.display()
-                    )));
+                    let now = Instant::now();
+                    let remaining = match deadline {
+                        Some(end) => match end.checked_duration_since(now) {
+                            Some(rem) if !rem.is_zero() => Some(rem),
+                            _ => {
+                                return Err(DepotError::StoreBusy(format!(
+                                    "depot store lock busy after {}ms: {}",
+                                    limit.as_millis(),
+                                    root_dir.display()
+                                )));
+                            }
+                        },
+                        None => None,
+                    };
+                    // Bounded exponential backoff with deterministic per-waiter jitter
+                    // to avoid lockstep polling convoys, clamped to the remaining wait.
+                    let mix = STORE_LOCK_JITTER_SEQ
+                        .fetch_add(1, Ordering::Relaxed)
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ u64::from(std::process::id());
+                    let jitter_us = mix % 500;
+                    let step = backoff.saturating_add(Duration::from_micros(jitter_us));
+                    let sleep_for = remaining.map_or(step, |rem| step.min(rem));
+                    thread::sleep(sleep_for);
+                    backoff = backoff.saturating_mul(2).min(STORE_LOCK_POLL_MAX);
                 }
                 Err(std::fs::TryLockError::Error(e)) => {
                     return Err(DepotError::IoError(e.to_string()));
@@ -769,6 +807,80 @@ impl Backing {
         }
     }
 
+    /// Remove orphaned `*.tmp.*` staging files left behind by a hard crash mid-`write_object`.
+    /// Must only be called while holding [`StoreLock`] so no concurrent `write_object` is active.
+    fn clean_stray_temp_files(&self) -> Result<(), DepotError> {
+        let Self::Hosted { root_dir, .. } = self else {
+            return Ok(());
+        };
+        let domains = root_dir.join("domains");
+        match fs::symlink_metadata(&domains) {
+            Ok(meta) => Self::require_dir_meta(&domains, &meta, "depot ancestor")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(DepotError::IoError(e.to_string())),
+        }
+        let dom_entries = fs::read_dir(&domains).map_err(|e| DepotError::IoError(e.to_string()))?;
+        for dom_entry in dom_entries {
+            let dom_path = dom_entry
+                .map_err(|e| DepotError::IoError(e.to_string()))?
+                .path();
+            let dom_meta =
+                fs::symlink_metadata(&dom_path).map_err(|e| DepotError::IoError(e.to_string()))?;
+            if !dom_meta.file_type().is_dir() || dom_meta.file_type().is_symlink() {
+                continue;
+            }
+            let objects = dom_path.join("objects");
+            match fs::symlink_metadata(&objects) {
+                Ok(meta) => Self::require_dir_meta(&objects, &meta, "depot ancestor")?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(DepotError::IoError(e.to_string())),
+            }
+            let fan_entries =
+                fs::read_dir(&objects).map_err(|e| DepotError::IoError(e.to_string()))?;
+            for fan_entry in fan_entries {
+                let fan_path = fan_entry
+                    .map_err(|e| DepotError::IoError(e.to_string()))?
+                    .path();
+                let fan_meta = fs::symlink_metadata(&fan_path)
+                    .map_err(|e| DepotError::IoError(e.to_string()))?;
+                if !fan_meta.file_type().is_dir() || fan_meta.file_type().is_symlink() {
+                    continue;
+                }
+                let mut removed_any = false;
+                let file_entries =
+                    fs::read_dir(&fan_path).map_err(|e| DepotError::IoError(e.to_string()))?;
+                for file_entry in file_entries {
+                    let file_path = file_entry
+                        .map_err(|e| DepotError::IoError(e.to_string()))?
+                        .path();
+                    let Some(name) = file_path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if !name.contains(".tmp.") {
+                        continue;
+                    }
+                    let meta = fs::symlink_metadata(&file_path)
+                        .map_err(|e| DepotError::IoError(e.to_string()))?;
+                    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                        return Err(DepotError::IoError(format!(
+                            "refusing non-regular temp file in depot fan dir: {}",
+                            file_path.display()
+                        )));
+                    }
+                    match fs::remove_file(&file_path) {
+                        Ok(()) => removed_any = true,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(DepotError::IoError(e.to_string())),
+                    }
+                }
+                if removed_any {
+                    Self::sync_directory(&fan_path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn sync_directory(dir: &Path) -> Result<(), DepotError> {
         File::open(dir)
             .and_then(|file| file.sync_all())
@@ -843,7 +955,11 @@ impl Backing {
                 opened
             }
         };
-        writeln!(file, "{frame}").map_err(|e| DepotError::IoError(e.to_string()))?;
+        let mut buf = String::with_capacity(frame.len() + 1);
+        buf.push_str(frame);
+        buf.push('\n');
+        file.write_all(buf.as_bytes())
+            .map_err(|e| DepotError::IoError(e.to_string()))?;
         file.sync_all()
             .map_err(|e| DepotError::IoError(e.to_string()))?;
         // A first append must persist the directory entry as well as the data.
@@ -1205,6 +1321,7 @@ impl Depot {
         let mut transfers = BTreeSet::new();
         let mut last_collector = 1;
         let mut last_seq = 0;
+        let mut last_gc_epoch = 1u64;
         let wal = self.backing.read_wal()?;
         for rec in wal {
             let parts: Vec<&str> = rec.split('\t').collect();
@@ -1243,6 +1360,10 @@ impl Depot {
                         parts[7].parse().map_err(|_| DepotError::InvalidManifest)?;
                     let gc_epoch: u64 =
                         parts[8].parse().map_err(|_| DepotError::InvalidManifest)?;
+                    if gc_epoch <= last_gc_epoch {
+                        return Err(DepotError::InvalidManifest);
+                    }
+                    last_gc_epoch = gc_epoch;
                     let children: Vec<String> = if parts[9].is_empty() {
                         vec![]
                     } else {
@@ -1712,6 +1833,9 @@ impl Depot {
             .get(&(domain.clone(), root_digest.clone()))
             .filter(|m| m.kind == ObjectKind::Manifest)
             .ok_or(DepotError::InvalidManifest)?;
+        if manifest.quarantined {
+            return Err(DepotError::ManifestUnreachable(root_digest));
+        }
         let [child] = manifest.children.as_slice() else {
             return Err(DepotError::InvalidManifest);
         };
@@ -1727,12 +1851,17 @@ impl Depot {
         if manifest.byte_len != expected_env_len {
             return Err(DepotError::InvalidManifest);
         }
-        if !self
-            .objects
-            .get(&(domain.clone(), digest.clone()))
-            .is_some_and(|m| m.kind == scope.kind && m.children.is_empty())
-        {
+        let Some(child_meta) = self.objects.get(&(domain.clone(), digest.clone())) else {
             return Err(DepotError::InvalidManifest);
+        };
+        if child_meta.kind != scope.kind || !child_meta.children.is_empty() {
+            return Err(DepotError::InvalidManifest);
+        }
+        if child_meta.quarantined {
+            if let Some(m) = self.objects.get_mut(&(domain, root_digest)) {
+                m.quarantined = true;
+            }
+            return Err(DepotError::ManifestUnreachable(digest));
         }
         let (_, envelope) = self.verify_one(scope.domain, &root_digest)?;
         let signature = envelope
@@ -2195,6 +2324,7 @@ impl Depot {
                 "collection fenced until WAL replay and ReopenDepotPins complete".into(),
             ));
         }
+        let _lock = self.backing.lock_store()?;
         if self.behind_journals()? {
             return Err(DepotError::SweepFenced(
                 "Depot journals advanced on disk; reopen before marking".into(),
@@ -2265,6 +2395,8 @@ impl Depot {
             self.objects.remove(&key);
             reclaimed.push((domain.clone(), digest.clone()));
         }
+
+        self.backing.clean_stray_temp_files()?;
 
         Ok(SweepReport {
             collector_gen: self.collector_gen,

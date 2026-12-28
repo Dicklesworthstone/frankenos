@@ -313,6 +313,9 @@ impl Depot {
             .get(&(domain.to_string(), id.clone()))
             .filter(|m| m.kind == ObjectKind::OciImage)
             .ok_or(DepotError::InvalidManifest)?;
+        if meta.quarantined {
+            return Err(DepotError::ManifestUnreachable(id));
+        }
         let mut import = Import::new(meta.children.len())?;
         let expected_index_len = INDEX
             .len()
@@ -333,6 +336,12 @@ impl Depot {
                 .get(&(domain.to_string(), child.clone()))
                 .filter(|m| m.kind == ObjectKind::Blob && m.children.is_empty())
                 .ok_or(DepotError::InvalidManifest)?;
+            if meta.quarantined {
+                if let Some(parent_meta) = self.objects.get_mut(&(domain.to_string(), id)) {
+                    parent_meta.quarantined = true;
+                }
+                return Err(DepotError::ManifestUnreachable(child));
+            }
             if meta.byte_len > import.bytes {
                 return Err(InvalidLayer("archive limit"));
             }

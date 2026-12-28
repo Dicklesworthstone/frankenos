@@ -99,6 +99,30 @@ fn fos_247_writable_alias_cannot_change_a_sealed_source() -> Result<(), Box<dyn 
         assert_eq!(source.as_bytes(), [b'X'; 8193]);
         assert_eq!(blake3_hex(source.as_bytes()), DIGEST);
     }
+    // Truncating a signed manifest file itself on disk and restarting must still return
+    // ManifestUnreachable (never InvalidManifest from the byte_len pre-check).
+    let trunc_path = hosted_dir("247_trunc_manifest");
+    let mut td = Depot::open_hosted(&trunc_path).expect("hosted trunc depot");
+    let bytes = vec![b'X'; 8193];
+    let offer = td
+        .promote_signed(&SCOPE, DIGEST, &SIG, &bytes, "tx-t", "alice")
+        .expect("signed import");
+    td.publish_root("app", &offer.pub_id, &offer.digest, offer.generation, false)
+        .expect("publish root");
+    let mhex = offer.digest.strip_prefix("blake3:").expect("blake3 prefix");
+    let mpath = trunc_path
+        .join("domains/dom-a/objects")
+        .join(&mhex[..2])
+        .join(mhex);
+    fs::write(&mpath, b"short")?;
+    let mut td2 = td.restart().expect("restart after manifest truncate");
+    assert!(
+        matches!(
+            td2.open_signed(&SCOPE, "app"),
+            Err(DepotError::ManifestUnreachable(_))
+        ),
+        "truncated signed manifest after restart must return ManifestUnreachable"
+    );
     Ok(())
 }
 
@@ -260,6 +284,62 @@ fn fos_3dj_layers_mask_only_inherited_paths_and_reject_bad_archives() -> Result<
         "first layer hold must be cancelled when second layer put fails"
     );
     assert!(clean.has_object("dom-a", &conflict.digest));
+
+    // Regression: truncated OciImage index on disk after restart returns ManifestUnreachable,
+    // and tampered + overgrown child layer quarantines the parent OciImage with ManifestUnreachable.
+    let oci_dir = hosted_dir("3dj_trunc_oci");
+    let mut od = Depot::open_hosted(&oci_dir)?;
+    let offer_oci = od.import_oci_layers("dom-a", &layers, "tx-oci-1", "user")?;
+    od.publish_root(
+        "img-trunc",
+        &offer_oci.pub_id,
+        &offer_oci.digest,
+        offer_oci.generation,
+        false,
+    )?;
+    let idx_hex = offer_oci
+        .digest
+        .strip_prefix("blake3:")
+        .expect("blake3 prefix");
+    let idx_path = oci_dir
+        .join("domains/dom-a/objects")
+        .join(&idx_hex[..2])
+        .join(idx_hex);
+    fs::write(&idx_path, b"cut").expect("truncate oci index");
+    let mut od2 = od.restart()?;
+    assert!(matches!(
+        od2.open_oci("dom-a", "img-trunc"),
+        Err(DepotError::ManifestUnreachable(_))
+    ));
+
+    let oci_dir2 = hosted_dir("3dj_overgrown_child");
+    let mut od3 = Depot::open_hosted(&oci_dir2)?;
+    let offer_oci2 = od3.import_oci_layers("dom-a", &layers, "tx-oci-2", "user")?;
+    od3.publish_root(
+        "img-over",
+        &offer_oci2.pub_id,
+        &offer_oci2.digest,
+        offer_oci2.generation,
+        false,
+    )?;
+    let lower_digest = blake3_hex(&lower);
+    let child_hex = lower_digest.strip_prefix("blake3:").expect("blake3 prefix");
+    let child_path = oci_dir2
+        .join("domains/dom-a/objects")
+        .join(&child_hex[..2])
+        .join(child_hex);
+    let mut tampered_child = lower.clone();
+    tampered_child.extend_from_slice(&[0xABu8; 64]);
+    fs::write(&child_path, &tampered_child).expect("tamper child layer");
+    let mut od4 = od3.restart()?;
+    assert!(matches!(
+        od4.open_oci("dom-a", "img-over"),
+        Err(DepotError::ManifestUnreachable(_))
+    ));
+    assert!(
+        !od4.has_object("dom-a", &offer_oci2.digest),
+        "parent OciImage must be quarantined when child was already quarantined on restart"
+    );
     Ok(())
 }
 
@@ -1179,6 +1259,10 @@ fn check_log_recovery() -> Result<(), std::io::Error> {
     let self_cycle_put =
         format!("PUT\tpub_2\ttx2\talice\tdom-a\t{digest}\tManifest\t2\t3\t{digest}");
     let conflicting_kind_put = format!("PUT\tpub_2\ttx2\talice\tdom-a\t{digest}\tManifest\t2\t3\t");
+    let stale_gc_epoch_put = format!(
+        "PUT\tpub_2\ttx2\talice\tdom-a\t{}\tBlob\t1\t2\t",
+        blake3_hex(b"second-stale-epoch")
+    );
     for (file, body, terminator) in [
         ("pin_wal.log", "TRANSFER\tpub_1", "\n"),
         ("pin_wal.log", "TRANSFER\tpub_2", "\n"),
@@ -1188,6 +1272,7 @@ fn check_log_recovery() -> Result<(), std::io::Error> {
         ("pin_wal.log", "COLLECTOR_GEN\t18446744073709551615", "\n"),
         ("pin_wal.log", self_cycle_put.as_str(), "\n"),
         ("pin_wal.log", conflicting_kind_put.as_str(), "\n"),
+        ("pin_wal.log", stale_gc_epoch_put.as_str(), "\n"),
         ("roots.log", "UNKNOWN", "\n"),
         ("roots.log", "ADD_ROOT\tdom-a\tname", "\n"),
         ("roots.log", wrong_owner.as_str(), "\n"),
@@ -1511,6 +1596,85 @@ fn hosted_store_lock_bounds_wait_and_returns_store_busy() {
             "alice",
         )
         .expect("put after brief wait");
+
+    // Zero timeout returns StoreBusy immediately when contended.
+    let zero_hold = fs::File::open(&dir).expect("open dir for zero hold");
+    zero_hold.lock().expect("hold zero lock");
+    assert!(matches!(
+        Depot::open_hosted_with_timeout(&dir, Duration::ZERO),
+        Err(DepotError::StoreBusy(_))
+    ));
+    zero_hold.unlock().expect("unlock zero hold");
+    drop(zero_hold);
+
+    // Multi-thread contention stress test: 6 concurrent threads reopening and writing
+    // through store.lock must never corrupt journals or livelock.
+    let stress_dir = hosted_dir("store_lock_stress");
+    let _ = Depot::open_hosted(&stress_dir).expect("seed stress dir");
+    let mut handles = Vec::new();
+    for worker in 0..6u32 {
+        let dpath = stress_dir.clone();
+        handles.push(thread::spawn(move || {
+            for step in 0..4u32 {
+                let mut d = Depot::open_hosted_with_timeout(&dpath, Duration::from_secs(5))
+                    .expect("open under contention");
+                let payload = format!("worker-{worker}-step-{step}");
+                match d.put(
+                    "dom-a",
+                    ObjectKind::Blob,
+                    payload.as_bytes(),
+                    &[],
+                    &format!("tx-{worker}-{step}"),
+                    "stress",
+                ) {
+                    Ok(_) => {}
+                    Err(DepotError::IoError(msg)) if msg.contains("journals advanced on disk") => {}
+                    Err(other) => panic!("unexpected contention error: {other:?}"),
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("join stress worker");
+    }
+    let verify = Depot::open_hosted(&stress_dir).expect("reopen clean after contention stress");
+    assert_eq!(verify.behind_journals(), Ok(false));
+    assert!(verify.live_object_count("dom-a") >= 1);
+
+    // TOCTOU regression (Class 6/7): replacing root_dir while a waiter is blocked on
+    // the old inode's flock must fail closed instead of locking an unlinked/moved inode.
+    #[cfg(unix)]
+    {
+        use std::sync::{Arc, Barrier};
+
+        let swap_dir = hosted_dir("store_lock_swap");
+        let moved_dir = hosted_dir("store_lock_moved");
+        let replacement_dir = hosted_dir("store_lock_replacement");
+        fs::create_dir_all(&replacement_dir).expect("create replacement");
+        let _ = Depot::open_hosted(&swap_dir).expect("seed swap dir");
+        let holder = fs::File::open(&swap_dir).expect("open swap dir");
+        holder.lock().expect("lock swap dir");
+
+        let ready = Arc::new(Barrier::new(2));
+        let ready_waiter = Arc::clone(&ready);
+        let swap_clone = swap_dir.clone();
+        let waiter = thread::spawn(move || {
+            ready_waiter.wait();
+            Depot::open_hosted_with_timeout(&swap_clone, Duration::from_secs(2))
+        });
+        ready.wait();
+        thread::sleep(Duration::from_millis(50));
+        fs::rename(&swap_dir, &moved_dir).expect("move old store dir");
+        fs::rename(&replacement_dir, &swap_dir).expect("swap replacement store dir");
+        holder.unlock().expect("release old inode lock");
+        drop(holder);
+
+        let res = waiter.join().expect("join swap waiter");
+        assert!(
+            matches!(res, Err(DepotError::IoError(_))),
+            "waiter that acquired flock on swapped-out inode must fail closed, got {res:?}"
+        );
+    }
 }
 
 #[test]
@@ -1847,6 +2011,32 @@ fn hosted_sweep_refuses_non_regular_object_and_keeps_missing_object_ok() {
     fs::remove_file(&obj_path).expect("remove test fifo");
     let sw = d.sweep().expect("sweep already-missing object");
     assert!(sw.reclaimed.iter().any(|(_, h)| h == &put.digest));
+
+    // 4. Stray crashed-write `*.tmp.*` regular files are cleaned up on sweep under StoreLock,
+    // while symlinked `*.tmp.*` files are refused and left untouched.
+    let fan_dir = obj_path.parent().expect("fan dir");
+    let stray_tmp = fan_dir.join("abcdef.tmp.99999.1");
+    fs::write(&stray_tmp, b"partial-crashed-write").expect("plant stray tmp");
+    assert!(stray_tmp.exists());
+    let _ = d.sweep().expect("sweep cleans stray regular tmp");
+    assert!(
+        !stray_tmp.exists(),
+        "stray regular tmp file must be cleaned"
+    );
+
+    let sym_tmp = fan_dir.join("abcdef.tmp.99999.2");
+    symlink(&target, &sym_tmp).expect("plant symlink tmp");
+    assert!(
+        matches!(d.sweep(), Err(DepotError::IoError(_))),
+        "symlinked tmp file in fan dir must be refused"
+    );
+    assert!(
+        fs::symlink_metadata(&sym_tmp)
+            .expect("symlink tmp intact")
+            .file_type()
+            .is_symlink()
+    );
+    assert!(target.exists());
 }
 
 #[cfg(unix)]
