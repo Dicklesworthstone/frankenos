@@ -17,7 +17,7 @@ Honest C5 three-state verdicts:
     `external_tlc_lane: "did-not-run"`, `external_genmc_lane: "did-not-run"`, and
     `qualifies_external_tlc_genmc: false`.
   - `--lane full-external` also runs the TLC trace controls and both standalone
-    searches with FOS_TLC_JAR and the RC11 publication pair with FOS_GENMC.
+    searches with FOS_TLC_JAR and the RC11 publication pair with the GOV.09 kit or FOS_GENMC.
 """
 
 from __future__ import annotations
@@ -814,10 +814,10 @@ class Lab10UnitTests(unittest.TestCase):
                             dict(w, sw=[["W_r", "R_r"]]), dict(w, schedule=w["schedule"][:-1])):
                     self.assertIsNotNone(validate_case(case, dict(p, stale_witness=bad)))
 
-    @unittest.skipUnless(os.environ.get("FOS_GENMC"), "set FOS_GENMC for the live RC11 controls")
+    @unittest.skipUnless(genmc.find(), "install the GOV.09 kit or set FOS_GENMC for the live RC11 controls")
     def test_genmc_checks_real_graphs_loaded_ir_and_fresh_writer(self) -> None:
         with self.assertRaises(oracle.Invalid):
-            genmc.invoke(Path(os.environ["FOS_GENMC"]).resolve(), "0" * 64, ["--version"], self._scratch())
+            genmc.invoke(genmc.find(), "0" * 64, ["--version"], self._scratch())
         traces = {order: lab10.check_weak_memory("release-" + order) for order in WM_CASES.values()}
         result = genmc.run_pair(self._scratch(), traces)
         self.assertEqual((result["status"], result["matched"]), ("passed", 2), result)

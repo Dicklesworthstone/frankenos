@@ -107,6 +107,17 @@ is GenMC v0.20.0 (`fab5bba`) built with Homebrew LLVM 21.1.8 and Rust 1.93.0
    `rustc --edition 2021 --crate-type lib --crate-name genmc_std -C opt-level=0
    -C debuginfo=2 --emit=llvm-bc=<std>/target/debug/deps/genmc_std.bc,link=<std>/target/debug/libgenmc_std.rlib
    <std>/src/lib.rs`, where `<std>` is `lli/runtime-include/rust/rust/genmc-std`.
+4. Copy the program to `~/.local/share/frankenos/genmc/<sha256>/genmc` and
+   install the toolchains `1.93.0` and `nightly-2026-08-22` with rustup. The
+   landing gate then finds the kit without any variable (fos-x2wmj). The digests
+   of the program and of the two files of step 3 stand in
+   `scripts/genmc_publication.py`. The folder of the library is compiled into
+   the program, so the clone stays where it was built.
+
+The lane checks the kit before its first case. A kit that does not fit is did
+not run, and each row names the reason after `missing=kit:`: `absent`,
+`other-digest`, `no-answer`, `other-version`, `library`, `no-proof-rustc`,
+`other-llvm` or `other-proof-rustc`.
 
 The live lane is `tests/gov09_g2_genmc.rs` (ignored by default; its header
 lists the variables and the replay command). Runs that share a kit must not

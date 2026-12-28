@@ -25,8 +25,10 @@ import uuid
 
 import cargo_inventory as cargo
 import g1_invariants_evidence as g1
+import genmc_publication as publication
 import landing_gate as gate
 import lab_cases
+import test_gov09_g2_e2e as g2_lane
 import test_lab03_e2e as simdev
 import test_lab09_e2e as fuzz
 import test_nuc02_e2e as nuc02
@@ -3053,7 +3055,7 @@ class Landing(unittest.TestCase):
                         tree=tree, target="fos-mir-gate", embedding="Static",
                         expected=code, reason=",".join(tokens), units=[], replay_cmd=replay,
                         status="did-not-run", observed=None, matched=False, fixture=None,
-                        diagnostic="missing=kit", leaked_canary=False, elapsed_ms=0,
+                        diagnostic="missing=kit:absent", leaked_canary=False, elapsed_ms=0,
                         first_divergence=None,
                     )
                 else:
@@ -3105,6 +3107,90 @@ class Landing(unittest.TestCase):
         rec = gate.record(manifest, gate.mir.G2_LANE, 0, "row=gov09-g2 " + secret)
         self.assertNotIn(secret, rec["log"])
         self.assertEqual(gate.gov09_g2_verdict(rec["log"], 0, manifest), gate.FAIL)
+
+    def test_fos_x2wmj_the_genmc_kit_is_found_by_its_digest_and_each_fault_has_its_own_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            started, library = root / "started", root / "source/lli/runtime-include/rust"
+            built = library / "genmc-std/target/debug"
+            (built / "deps").mkdir(parents=True)
+            parts = {"deps/genmc_std.bc": b"bitcode", "libgenmc_std.rlib": b"archive"}
+            for name, data in parts.items():
+                (built / name).write_bytes(data)
+
+            def program(folder, version="GenMC v0.20.0 (commit #fab5bba)", rust=library):
+                text = f"GenMC (https://plv.mpi-sws.org/genmc):\n  {version}\n  Built with LLVM 21.1.8 (Release)"
+                path = folder / "genmc"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(f"#!/bin/sh\n: >> '{started}'\nprintf '%s\\n' '{text}'\nexit 0\n".encode()
+                                 + os.fsencode(rust) + b"\0")
+                path.chmod(0o700)
+                return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+            def rustc(toolchain, release="1.93.0 (254b59607 2026-01-19)", llvm="21.1.8"):
+                path = root / "rustup/toolchains" / toolchain / "bin/rustc"
+                path.parent.mkdir(parents=True)
+                path.write_text(f"#!/bin/sh\nprintf '%s\\n' 'rustc {release}' 'LLVM version: {llvm}'\n")
+                path.chmod(0o700)
+                return path
+
+            good, sha = program(root / "new")
+            home = root / "home"
+            kept = home / sha / "genmc"
+            proof = rustc("1.93.0-host")
+            env = dict(PATH=str(root / "empty"), RUSTUP_HOME=str(root / "rustup"))
+            digests = {name: hashlib.sha256(data).hexdigest() for name, data in parts.items()}
+            with (mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.multiple(publication, DEV_SHA256=sha, DEV_LIBRARY=digests, INSTALLED=home)):
+                # Nothing is named and nothing is installed.
+                self.assertIsNone(publication.find())
+                self.assertEqual(publication.kit_fault(None, proof), "absent")
+                # The installed kit needs no variable, and a variable still names another one.
+                kept.parent.mkdir(parents=True)
+                kept.write_bytes(good.read_bytes())
+                self.assertEqual(publication.kit_fault(kept, proof), "absent")  # not executable
+                kept.chmod(0o700)
+                self.assertEqual(publication.find(), kept)
+                self.assertEqual(publication.toolchain("1.93.0"), proof)
+                self.assertIsNone(publication.toolchain("nightly-2026-08-22"))
+                self.assertFalse(started.exists())
+                self.assertIsNone(publication.kit_fault(kept, proof))
+                self.assertTrue(started.exists())
+                with mock.patch.dict(os.environ, FOS_GENMC=str(good)):
+                    self.assertEqual(publication.find(), good)
+                # Another program is not even started.
+                other, _ = program(root / "other", rust=root)
+                started.unlink()
+                self.assertEqual(publication.kit_fault(other, proof), "other-digest")
+                self.assertFalse(started.exists())
+                self.assertEqual(publication.kit_fault(kept, None), "no-proof-rustc")
+                self.assertEqual(publication.kit_fault(kept, rustc("a", llvm="23.1.0")), "other-llvm")
+                self.assertEqual(publication.kit_fault(kept, rustc("b", llvm="2.1")), "other-llvm")
+                self.assertEqual(publication.kit_fault(kept, rustc("c", "1.93.1 (0123abcd 2026-02-11)")),
+                                 "other-proof-rustc")
+                for name in parts:
+                    for harm in ((built / name).unlink, lambda name=name: (built / name).write_bytes(b"changed")):
+                        harm()
+                        self.assertEqual(publication.kit_fault(kept, proof), "library", name)
+                        (built / name).write_bytes(parts[name])
+                for change, fault in ((dict(version="GenMC v0.21.0 (commit #fab5bba)"), "other-version"),
+                                      (dict(rust=root), "library")):
+                    path, digest = program(root / fault, **change)
+                    with mock.patch.object(publication, "DEV_SHA256", digest):
+                        self.assertEqual(publication.kit_fault(path, proof), fault)
+
+                # The lane says the reason in each row that needed the kit, and that is never a pass.
+                args = argparse.Namespace(pinned_rustc=None, genmc=None, proof_rustc=None, other_rustc=None)
+                whole = g2_lane.Kit(args)
+                self.assertIsNone(whole.lacks(g2_lane.KIT))
+                self.assertEqual(whole.lacks(g2_lane.OTHER), "other-rustc")
+                self.assertIn("v0.20.0 (commit #fab5bba)", whole.version_text)
+                self.assertEqual(whole.args()[4:], ["--genmc-pin", "v0.20.0 fab5bba",
+                                                    "--proof-rustc-pin", "1.93.0 (254b59607 2026-01-19)"])
+                (built / "libgenmc_std.rlib").unlink()
+                self.assertEqual(g2_lane.Kit(args).lacks(g2_lane.KIT), "kit:library")
+                rustc("1.93.0-otherhost")
+                self.assertIsNone(publication.toolchain("1.93.0"))  # two hosts: nobody says which one
 
     def test_g2_lane_counts_only_with_a_verified_build_of_these_bytes(self):
         remote = ["rch", "exec", "--require-remote", "--base", "b" * 40, "--clean-overlay",

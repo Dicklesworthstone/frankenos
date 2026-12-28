@@ -18,6 +18,14 @@ from oracle_readiness import Invalid, digest
 # Development kit, arm64 macOS. Other builds also need the same
 # version, commit, LLVM and ledger checks after binary verification.
 DEV_SHA256 = "f89035bd12d600e7b6e108bd00c320d36a9fb57dfc321d811ad083f2c5061cc0"
+# What this program reads when its input is Rust, below `genmc-std/target/debug`
+# in the folder that was compiled into it (`RUST_DIR` of its build).
+DEV_LIBRARY = {
+    "deps/genmc_std.bc": "0cce32c68c3e50f98e5d4c899b4da6f27775f7dac17a473603cfeb74613a6a89",
+    "libgenmc_std.rlib": "c472a3a1d7141f5d537e939723582169f360968cb413f767905e6c2821b5d4ff",
+}
+# Where a lane finds the kit when no variable names one (fos-x2wmj): INSTALLED/<digest>/genmc.
+INSTALLED = Path.home() / ".local/share/frankenos/genmc"
 
 
 def check_version(ledger, version):
@@ -35,6 +43,71 @@ def check_version(ledger, version):
                 "  Built with LLVM 21.1.8 (Release)"]):
         raise Invalid("unrecognized GenMC tool or ledger entry")
     return rows[0]["status"]
+
+
+def find() -> Path | None:
+    """The GenMC to use: `FOS_GENMC`, else the installed kit, else one on PATH. The caller checks its digest."""
+    kept = INSTALLED / DEV_SHA256 / "genmc"
+    selected = os.environ.get("FOS_GENMC") or (str(kept) if kept.is_file() else shutil.which("genmc"))
+    return Path(selected).resolve() if selected else None
+
+
+def toolchain(name: str) -> Path | None:
+    """The `rustc` of an installed rustup toolchain, by its name without the host."""
+    home = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
+    found = list(home.glob(f"toolchains/{name}-*/bin/rustc"))
+    return found[0] if len(found) == 1 else None
+
+
+def runnable(path: Path | None) -> bool:
+    return path is not None and path.is_file() and os.access(path, os.X_OK)
+
+
+def pins(ledger: str) -> tuple[str, str]:
+    """What `deps.toml` admits for GOV.09: GenMC's version and commit, and the release line of the proof rustc."""
+    rows = {r.get("id"): r for r in tomllib.loads(ledger)["decisions"]}
+    return rows["DEP-TOOL-GENMC"]["pin"], rows["DEP-TOOL-PROOF-RUSTC"]["pin"]
+
+
+def kit_fault(tool: Path | None, proof: Path | None) -> str | None:
+    """Why the GOV.09 lane cannot use this GenMC and this proof rustc, or None if it can.
+
+    Every answer means did not run. GenMC is not started before its digest is right."""
+    if not runnable(tool):
+        return "absent"
+    program = tool.read_bytes()
+    if tool.name != "genmc" or not hmac.compare_digest(digest(program), DEV_SHA256):
+        return "other-digest"
+    ledger = (lab.ROOT / "registries/deps.toml").read_text()
+    try:
+        version = invoke(tool, DEV_SHA256, ["--version"], tool.parent)
+        check_version(ledger, version.stdout.decode())
+    except (OSError, subprocess.TimeoutExpired):
+        return "no-answer"
+    except (Invalid, ValueError):
+        return "other-version"
+    folders = set(re.findall(rb"/[\x20-\x7e]*/lli/runtime-include/rust(?=\0)", program))
+    if len(folders) != 1:
+        return "library"
+    library = Path(os.fsdecode(folders.pop())) / "genmc-std/target/debug"
+    for name, expected in DEV_LIBRARY.items():
+        try:
+            if not hmac.compare_digest(lab.sha256_file(library / name), expected):
+                return "library"
+        except OSError:
+            return "library"
+    if not runnable(proof):
+        return "no-proof-rustc"
+    try:
+        told = subprocess.run([str(proof), "-vV"], capture_output=True, text=True, timeout=60, check=True).stdout
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "no-proof-rustc"
+    llvm = re.search(r"^LLVM version: (\d+)\.", told, re.M)
+    if not llvm or llvm[1] != re.search(r"LLVM (\d+)\.", version.stdout.decode())[1]:
+        return "other-llvm"
+    if told.partition("\n")[0] != "rustc " + pins(ledger)[1]:
+        return "other-proof-rustc"
+    return None
 
 
 def render(program: lab.Publication, writer: str) -> str:
@@ -129,12 +202,11 @@ def run_pair(scratch: Path, traces: dict) -> dict:
                   matched=0, cases=[], directory=str(scratch))
     if not {"acquire", "relaxed"}.issubset(traces):
         return dict(result, reason="both local publication results required")
-    selected = os.environ.get("FOS_GENMC") or shutil.which("genmc")
-    if not selected:
-        return dict(result, reason="provide FOS_GENMC")
+    tool = find()
+    if tool is None:
+        return dict(result, reason="provide FOS_GENMC or install the GOV.09 kit")
     try:
-        tool = Path(selected).resolve()
-        if not tool.is_file() or not os.access(tool, os.X_OK):
+        if not runnable(tool):
             return dict(result, reason="GenMC executable unavailable")
         tool_digest = os.environ.get("FOS_GENMC_SHA256", DEV_SHA256)
         ledger = (lab.ROOT / "registries/deps.toml").read_text()

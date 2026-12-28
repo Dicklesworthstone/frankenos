@@ -9,12 +9,15 @@ Prerequisites:
     (`missing=current-binary`), never passed or failed (fos-goupx).
   - The pinned nightly `rustc` (`--pinned-rustc`, default `$FOS_PINNED_RUSTC`,
     else `rustc` resolved through `rust-toolchain.toml`).
-  - The G2 GenMC kit from `crates/lab/fos-mir-gate/CONTRACT.md` ("G2 GenMC kit"):
-    `--genmc` and `--proof-rustc` (default `$FOS_GENMC`, `$FOS_PROOF_RUSTC`),
-    optional pins `$FOS_GENMC_PIN` and `$FOS_PROOF_RUSTC_PIN`, and a second
-    nightly `rustc` for the compiler-change case (`--other-rustc`, default
-    `$FOS_OTHER_RUSTC`). Cases whose kit is absent are reported as did-not-run,
-    never as passed or failed, and the run exits 2.
+  - The G2 GenMC kit from `crates/lab/fos-mir-gate/CONTRACT.md` ("G2 GenMC kit").
+    It needs no variable (fos-x2wmj): GenMC is found by its digest in
+    `~/.local/share/frankenos/genmc`, the proof `rustc` and a second nightly for
+    the compiler-change case among rustup's toolchains. `--genmc`,
+    `--proof-rustc` and `--other-rustc` (`$FOS_GENMC`, `$FOS_PROOF_RUSTC`,
+    `$FOS_OTHER_RUSTC`) name others. The digests stand in `genmc_publication.py`,
+    the versions in `registries/deps.toml`. Cases whose kit does not fit are
+    reported as did-not-run with the reason (`missing=kit:<fault>`), never as
+    passed or failed, and the run exits 2.
 
 Invocation:
   python3 -IB scripts/test_gov09_g2_e2e.py --bin PATH [--events-out PATH]
@@ -44,10 +47,15 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import genmc_publication as publication
+
 CASE_TIMEOUT_S = 900
 
 KIT = "kit"  # GenMC and the proof rustc
 OTHER = "other-rustc"  # a second nightly for the compiler change
+PROOF_TOOLCHAIN = "1.93.0"
+OTHER_TOOLCHAIN = "nightly-2026-08-22"
 CURRENT = "current-binary"  # --bin was built from this tree's crate bytes
 CRATE = ROOT / "crates/lab/fos-mir-gate"
 
@@ -318,33 +326,30 @@ def forged_genmc(path: Path, version_text: str, plant: Path | None) -> Path:
 class Kit:
     def __init__(self, args: argparse.Namespace):
         self.pinned = args.pinned_rustc or "rustc"
-        self.genmc = Path(args.genmc) if args.genmc else None
-        self.proof = Path(args.proof_rustc) if args.proof_rustc else None
-        self.other = Path(args.other_rustc) if args.other_rustc else None
-        self.genmc_pin = os.getenv("FOS_GENMC_PIN")
-        self.proof_pin = os.getenv("FOS_PROOF_RUSTC_PIN")
+        self.genmc = Path(args.genmc).resolve() if args.genmc else publication.find()
+        self.proof = Path(args.proof_rustc) if args.proof_rustc else publication.toolchain(PROOF_TOOLCHAIN)
+        self.other = Path(args.other_rustc) if args.other_rustc else publication.toolchain(OTHER_TOOLCHAIN)
+        self.fault = publication.kit_fault(self.genmc, self.proof)
+        self.genmc_pin, self.proof_pin = publication.pins((ROOT / "registries/deps.toml").read_text())
         self.version_text = ""
-        if self.has(KIT):
+        if not self.fault:
             proc = subprocess.run([str(self.genmc), "--version"], capture_output=True, text=True,
                                   check=False, timeout=60)
             self.version_text = (proc.stdout + proc.stderr).strip()
 
-    def has(self, need: str) -> bool:
-        def runnable(p: Path | None) -> bool:
-            return p is not None and p.is_file() and os.access(p, os.X_OK)
+    def lacks(self, need: str) -> str | None:
+        """What stands between a case and this need, as its row says it, or None."""
         if need == KIT:
-            return runnable(self.genmc) and runnable(self.proof)
-        if need == OTHER:
-            return runnable(self.other)
-        return False
+            return f"{KIT}:{self.fault}" if self.fault else None
+        return None if need == OTHER and publication.runnable(self.other) else need
 
     def args(self, genmc: Path | None = None, proof: str | None = None,
              pins: bool = True) -> list[str]:
         out = ["--genmc", str(genmc or self.genmc or "/nonexistent/genmc"),
                "--proof-rustc", proof or str(self.proof or "/nonexistent/proof-rustc")]
-        if pins and self.genmc_pin:
+        if pins:
             out += ["--genmc-pin", self.genmc_pin]
-        if pins and self.proof_pin and proof is None:
+        if pins and proof is None:
             out += ["--proof-rustc-pin", self.proof_pin]
         return out
 
@@ -411,7 +416,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="GOV.09 G2 GenMC end-to-end verifier (fos-6yi)")
     parser.add_argument("--bin", dest="binary", type=Path, required=True,
                         help="fos-mir-gate binary for this host")
-    parser.add_argument("--genmc", default=os.getenv("FOS_GENMC"))
+    parser.add_argument("--genmc", help="default: $FOS_GENMC, else the installed kit")
     parser.add_argument("--proof-rustc", default=os.getenv("FOS_PROOF_RUSTC"))
     parser.add_argument("--pinned-rustc", default=os.getenv("FOS_PINNED_RUSTC"))
     parser.add_argument("--other-rustc", default=os.getenv("FOS_OTHER_RUSTC"))
@@ -434,8 +439,8 @@ def main() -> int:
     events_path = work_dir / "events.jsonl"
     replay_cmd = f"FOS_GENMC_RUN={run_id} python3 -IB scripts/test_gov09_g2_e2e.py --bin {args.binary}"
     print(f"run={run_id} tree={tree} embedding=Static events={events_path.name} "
-          f"kit={'present' if kit.has(KIT) else 'absent'} "
-          f"other_rustc={'present' if kit.has(OTHER) else 'absent'} binary={provenance}", flush=True)
+          f"kit={kit.fault or publication.DEV_SHA256} "
+          f"other_rustc={'absent' if kit.lacks(OTHER) else 'present'} binary={provenance}", flush=True)
 
     failed: list[str] = []
     unrun: list[str] = []
@@ -447,7 +452,7 @@ def main() -> int:
                 case_dir = work_dir / case
                 case_dir.mkdir()
                 # Without the current binary no case, kit-free or not, can run.
-                missing = sorted([*(n for n in needs if not kit.has(n)),
+                missing = sorted([*(fault for n in needs if (fault := kit.lacks(n))),
                                   *([] if provenance == "current" else [CURRENT])])
                 event = {
                     "run": run_id, "attempt": work_dir.name, "case": case, "step": step,
