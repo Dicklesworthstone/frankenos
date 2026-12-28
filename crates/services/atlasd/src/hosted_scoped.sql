@@ -66,7 +66,8 @@ CREATE TABLE mail_admissions (
     recipient TEXT NOT NULL,
     content_digest TEXT,
     message_id TEXT,
-    UNIQUE (principal, has_session, sender_session, idempotency_key)
+    method TEXT NOT NULL,
+    UNIQUE (principal, has_session, sender_session, idempotency_key, method)
 );
 CREATE UNIQUE INDEX one_allocated_mail ON mail_admissions (message_id) WHERE message_id IS NOT NULL;
 CREATE TABLE depot_roots (

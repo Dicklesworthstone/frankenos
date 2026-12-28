@@ -9693,11 +9693,12 @@ impl ShellState {
             Ok(_) => {
                 if buf.len() as u64 > MAX_STDIN_MAIL_BYTES {
                     let excess = buf.len().saturating_sub(MAX_FRAME_BYTES);
-                    return Err(emit_fos_usage_error(
+                    return Err(emit_shell_refusal(
+                        "REQUEST_TOO_LARGE",
+                        "usage",
                         &format!(
                             "{command}: stdin body exceeds the {MAX_FRAME_BYTES}-byte frame limit by at least {excess} bytes; nothing was sent"
                         ),
-                        None,
                         want_json,
                         stdout,
                         stderr,
@@ -9823,14 +9824,15 @@ impl ShellState {
                     },
                 };
                 let idem = idem_opt.unwrap_or_else(new_mail_idem_key);
-                let retry = build_mail_retry_note(
-                    "fos mail send",
-                    &[recipient.as_str(), subject.as_str()],
-                    &[],
-                    Some((body.as_str(), body_from_stdin)),
-                    idem.as_str(),
-                    explicit_actor.then_some(actor.as_str()),
-                );
+                let retry = build_mail_retry_note(&MailRetry {
+                    head: "fos mail send",
+                    positionals: &[recipient.as_str(), subject.as_str()],
+                    extra_opts: &[],
+                    body: Some((body.as_str(), body_from_stdin)),
+                    idem: idem.as_str(),
+                    actor: explicit_actor.then_some(actor.as_str()),
+                    want_json,
+                });
                 self.mail_retry_cmd = Some(retry);
                 self.call_hosted_plane_checked(
                     "fos mail send",
@@ -10022,7 +10024,7 @@ impl ShellState {
                             visible(mid),
                             visible(sender),
                             visible(recip),
-                            visible(&subj),
+                            visible_quoted_attr(&subj),
                         ));
                         match body_state {
                             Some(EpistemicText::Known(body_text)) => {
@@ -10036,7 +10038,7 @@ impl ShellState {
                             Some(EpistemicText::Unknown(reason)) => {
                                 out.push_str(&format!(
                                     "  body=unknown reason=\"{}\"\n",
-                                    visible(&reason)
+                                    visible_quoted_attr(&reason)
                                 ));
                                 unknown_reasons.push(format!(
                                     "{}: {}",
@@ -10291,7 +10293,7 @@ impl ShellState {
                             visible(kind),
                             visible(mid),
                             visible(sender),
-                            visible(&subj),
+                            visible_quoted_attr(&subj),
                         ));
                     }
                     let next_cmd = if truncated {
@@ -10439,14 +10441,15 @@ impl ShellState {
                 if let Some(ref s) = subject_opt {
                     extra_opts.push(("--subject", s.as_str()));
                 }
-                let retry = build_mail_retry_note(
-                    "fos mail reply",
-                    &[message_id.as_str()],
-                    &extra_opts,
-                    Some((body.as_str(), body_from_stdin)),
-                    idem.as_str(),
-                    explicit_actor.then_some(actor.as_str()),
-                );
+                let retry = build_mail_retry_note(&MailRetry {
+                    head: "fos mail reply",
+                    positionals: &[message_id.as_str()],
+                    extra_opts: &extra_opts,
+                    body: Some((body.as_str(), body_from_stdin)),
+                    idem: idem.as_str(),
+                    actor: explicit_actor.then_some(actor.as_str()),
+                    want_json,
+                });
                 self.mail_retry_cmd = Some(retry);
                 let mut fields = vec![
                     ("message_id", JsonVal::s(message_id)),
@@ -10560,14 +10563,15 @@ impl ShellState {
                     i += 1;
                 }
                 let idem = idem_opt.unwrap_or_else(new_mail_idem_key);
-                let retry = build_mail_retry_note(
-                    cmd_label,
-                    &[message_id.as_str()],
-                    &[],
-                    None,
-                    idem.as_str(),
-                    explicit_actor.then_some(actor.as_str()),
-                );
+                let retry = build_mail_retry_note(&MailRetry {
+                    head: cmd_label,
+                    positionals: &[message_id.as_str()],
+                    extra_opts: &[],
+                    body: None,
+                    idem: idem.as_str(),
+                    actor: explicit_actor.then_some(actor.as_str()),
+                    want_json,
+                });
                 self.mail_retry_cmd = Some(retry);
                 let fields = vec![
                     ("message_id", JsonVal::s(message_id)),
@@ -12140,37 +12144,61 @@ fn visible_unchanged(text: &str) -> bool {
     visible(text) == text
 }
 
-fn build_mail_retry_note(
-    head: &str,
-    positionals: &[&str],
-    extra_opts: &[(&str, &str)],
-    body: Option<(&str, bool)>,
-    idem: &str,
-    actor: Option<&str>,
-) -> String {
-    if !visible_unchanged(idem) {
+fn visible_quoted_attr(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => escaped.push_str(r"\\"),
+            '"' => escaped.push_str(r#"\""#),
+            c => escaped.push(c),
+        }
+    }
+    visible(&escaped)
+}
+
+struct MailRetry<'a> {
+    head: &'a str,
+    positionals: &'a [&'a str],
+    extra_opts: &'a [(&'a str, &'a str)],
+    body: Option<(&'a str, bool)>,
+    idem: &'a str,
+    actor: Option<&'a str>,
+    want_json: bool,
+}
+
+fn build_mail_retry_note(spec: &MailRetry<'_>) -> String {
+    if !visible_unchanged(spec.idem) {
         // Another spelling is another key, and the letter would go out a second time.
         return "Repeat exactly the call that you made, with its own key. The key has characters \
                 that cannot be shown here."
             .to_string();
     }
-    let meta_clean = positionals.iter().all(|p| visible_unchanged(p))
-        && extra_opts.iter().all(|(_, v)| visible_unchanged(v))
-        && actor.is_none_or(visible_unchanged);
+    let meta_clean = spec.positionals.iter().all(|p| visible_unchanged(p))
+        && spec.extra_opts.iter().all(|(_, v)| visible_unchanged(v))
+        && spec.actor.is_none_or(visible_unchanged);
     if !meta_clean {
-        return format!("Repeat the same call with --idem {}", shell_quote_arg(idem));
+        return format!(
+            "Repeat the same call with --idem {}",
+            shell_quote_arg(spec.idem)
+        );
     }
-    let mut opts: Vec<(&str, &str)> = extra_opts.to_vec();
+    let mut opts: Vec<(&str, &str)> = spec.extra_opts.to_vec();
     let mut need_stdin = false;
-    if let Some((body_text, from_stdin)) = body {
+    if let Some((body_text, from_stdin)) = spec.body {
         if !from_stdin && visible_unchanged(body_text) {
             opts.push(("--body", body_text));
         } else {
             need_stdin = true;
         }
     }
-    opts.push(("--idem", idem));
-    let cmd = format_mail_retry_cmd(head, positionals, &opts, actor);
+    opts.push(("--idem", spec.idem));
+    let cmd = format_mail_retry_cmd(
+        spec.head,
+        spec.positionals,
+        &opts,
+        spec.actor,
+        spec.want_json,
+    );
     if need_stdin {
         format!("Feed the same body on standard input. Repeat with the same key: {cmd}")
     } else {
@@ -12183,6 +12211,7 @@ fn format_mail_retry_cmd(
     positionals: &[&str],
     opts: &[(&str, &str)],
     actor: Option<&str>,
+    want_json: bool,
 ) -> String {
     let needs_dd = positionals.iter().any(|p| p.starts_with('-'));
     let mut out = String::from(head);
@@ -12201,6 +12230,9 @@ fn format_mail_retry_cmd(
     if let Some(a) = actor {
         out.push_str(" --actor ");
         out.push_str(&shell_quote_arg(a));
+    }
+    if want_json {
+        out.push_str(" --json");
     }
     if needs_dd {
         out.push_str(" --");

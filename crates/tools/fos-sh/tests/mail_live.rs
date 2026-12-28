@@ -423,9 +423,58 @@ fn fos_lvb12_1_live_exchange_fos_and_mcp_survives_restart() {
             "mcp body text"
         );
 
-        let replied = mcp_call_ok(
+        let evs = mcp_call_ok(
             &mut mcp_bob,
             3,
+            "fos_mail_events",
+            JsonVal::obj(vec![("after_cursor", JsonVal::wide(0))]),
+            "mcp_bob fos_mail_events",
+        );
+        assert_eq!(req_i64(&evs, "count", "mcp events"), 3);
+        assert_eq!(req_i64(&evs, "latest_cursor", "mcp events"), 3);
+        assert_eq!(req_i64(&evs, "acked_cursor", "mcp events"), 1);
+        let ev_rows = evs
+            .get("events")
+            .and_then(JsonVal::as_array)
+            .expect("mcp events array");
+        assert!(
+            ev_rows
+                .iter()
+                .any(|e| e.get("message_id").and_then(JsonVal::as_str) == Some(mcp_msg_id.as_str())),
+            "fos_mail_events missing `{mcp_msg_id}`: {}",
+            evs.to_json_string()
+        );
+
+        let mr1 = mcp_call_ok(
+            &mut mcp_bob,
+            4,
+            "fos_mail_mark_read",
+            JsonVal::obj(vec![
+                ("message_id", JsonVal::s(&mcp_msg_id)),
+                ("idempotency_key", JsonVal::s("k-mcp-bob-mr-1")),
+            ]),
+            "mcp_bob fos_mail_mark_read first",
+        );
+        assert_eq!(req_str(&mr1, "message_id", "mcp mark_read 1"), mcp_msg_id);
+        assert_eq!(mr1.get("read"), Some(&JsonVal::Bool(true)));
+        assert_eq!(mr1.get("already_read"), Some(&JsonVal::Bool(false)));
+
+        let mr2 = mcp_call_ok(
+            &mut mcp_bob,
+            5,
+            "fos_mail_mark_read",
+            JsonVal::obj(vec![
+                ("message_id", JsonVal::s(&mcp_msg_id)),
+                ("idempotency_key", JsonVal::s("k-mcp-bob-mr-2")),
+            ]),
+            "mcp_bob fos_mail_mark_read second",
+        );
+        assert_eq!(mr2.get("read"), Some(&JsonVal::Bool(true)));
+        assert_eq!(mr2.get("already_read"), Some(&JsonVal::Bool(true)));
+
+        let replied = mcp_call_ok(
+            &mut mcp_bob,
+            6,
             "fos_mail_reply",
             JsonVal::obj(vec![
                 ("message_id", JsonVal::s(&mcp_msg_id)),
@@ -440,7 +489,7 @@ fn fos_lvb12_1_live_exchange_fos_and_mcp_survives_restart() {
         // Ack `mcp_msg_id` (seq 3) while `m2` (seq 2) stays unacked -> out-of-order ack!
         let acked = mcp_call_ok(
             &mut mcp_bob,
-            4,
+            7,
             "fos_mail_ack",
             JsonVal::obj(vec![
                 ("message_id", JsonVal::s(&mcp_msg_id)),
@@ -1289,4 +1338,55 @@ fn fos_lvb12_1_live_pagination_with_mid_walk_arrival() {
     assert_eq!(ev_pages, 5);
     assert_eq!(ev_ids, expected_ev_ids);
     assert_eq!(ev_ids.iter().collect::<BTreeSet<_>>().len(), 5);
+}
+
+/// Without an RAII guard around `workspace-serve` startup, a panic while parsing or
+/// validating the `ready` line leaks the running server child process.
+#[test]
+fn live_plane_kills_child_on_unparseable_ready_line() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let scratch = live::temp_root("bad-ready");
+    fs::create_dir_all(&scratch).expect("mkdir scratch");
+    let pid_file = scratch.join("child.pid");
+    let fake_bin = scratch.join("fake-hosted-plane.sh");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"workspace-init\" ]; then\n  exit 0\nfi\necho $$ > \"{}\"\nprintf 'not-valid-json\\n'\nexec sleep 30\n",
+        pid_file.display()
+    );
+    fs::write(&fake_bin, script).expect("write fake script");
+    let mut perms = fs::metadata(&fake_bin).expect("stat script").permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(&fake_bin, perms).expect("chmod script");
+
+    let (fos_sh_bin, _) = find_programs();
+    let res = std::panic::catch_unwind(move || {
+        drop(LivePlane::start("bad-rdy-c", fos_sh_bin, fake_bin));
+    });
+    assert!(
+        res.is_err(),
+        "LivePlane::start must panic when ready line is invalid JSON"
+    );
+
+    let pid_text = fs::read_to_string(&pid_file).expect("fake script wrote pid");
+    let pid = pid_text.trim();
+    assert!(!pid.is_empty(), "empty pid file");
+    let still_alive = Command::new("/bin/sh")
+        .args(["-c", "kill -0 \"$1\" 2>/dev/null", "--", pid])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if still_alive {
+        // Clean up any leaked child before failing the assertion.
+        drop(
+            Command::new("/bin/sh")
+                .args(["-c", "kill -9 \"$1\" 2>/dev/null", "--", pid])
+                .status(),
+        );
+    }
+    drop(fs::remove_dir_all(&scratch));
+    assert!(
+        !still_alive,
+        "LivePlane::start left child pid {pid} running after invalid ready line"
+    );
 }

@@ -326,7 +326,7 @@ pub struct ImportedMailOrigin {
 }
 
 impl ImportedMailOrigin {
-    fn from_json(v: &JsonValue) -> Result<Self, PlaneError> {
+    pub fn from_json(v: &JsonValue) -> Result<Self, PlaneError> {
         let Some(obj) = v.as_object() else {
             return Err(PlaneError::ChainTampered(
                 "imported mail origin must be an object".into(),
@@ -414,7 +414,7 @@ impl ImportedMailOrigin {
         })
     }
 
-    fn to_json(&self) -> JsonValue {
+    pub fn to_json(&self) -> JsonValue {
         JsonValue::obj(vec![
             ("archive_kind", JsonValue::str_val(&self.archive_kind)),
             ("project_slug", JsonValue::str_val(&self.project_slug)),
@@ -527,6 +527,97 @@ pub(crate) fn mail_reply_content_digest(
     blake3_hex(fields.to_canonical_string().as_bytes())
 }
 
+/// Canonical content commitment for a live mail delivery: hashes
+/// `[reply_to, subject, body_digest]` when `reply_to` is non-empty (`mail.reply`)
+/// and `[subject, body_digest]` otherwise (`mail.send`). Shared by `hosted-plane`
+/// and `atlasd` so both verify identical content bindings.
+pub fn mail_delivery_content_digest(
+    reply_to: Option<&str>,
+    subject: &str,
+    body_digest: &str,
+) -> String {
+    match reply_to {
+        Some(parent) if !parent.is_empty() => {
+            mail_reply_content_digest(parent, subject, body_digest)
+        }
+        _ => mail_content_digest(subject, body_digest),
+    }
+}
+
+/// Syntactic shape of an archive-imported `MailDeliver` record (new 32-hex
+/// `imp_mail_` with `imported` origin by `system/archive-importer`, or legacy
+/// 16-hex `imp_mail_` without `imported`), matching `idempotency_key` and `op_id`.
+/// Shared by `HostedAtlas` and `atlasd::hosted`.
+pub fn is_import_delivery_shape(
+    rec: &WitnessRecord,
+    message_id: &str,
+    idempotency_key: &str,
+    has_origin: bool,
+) -> bool {
+    let Some(suffix) = message_id.strip_prefix("imp_mail_") else {
+        return false;
+    };
+    let valid_len = if has_origin {
+        suffix.len() == 32 && rec.principal == crate::migration::ARCHIVE_IMPORTER_PRINCIPAL
+    } else {
+        // Legacy `imp_mail_<16hex>` records from before real-archive import.
+        suffix.len() == 16
+    };
+    valid_len
+        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        && idempotency_key == message_id
+        && rec.op_id == format!("op-{message_id}")
+}
+
+/// Validate and parse the optional `imported` origin on a `MailDeliver` record,
+/// enforcing the exact 6-field payload allowlist, NUL-free recipient/subject,
+/// canonical 64-hex `body_digest`, and canonical `imported_mail_stable_id`.
+/// Shared by `HostedAtlas::deliver_mail` and `atlasd::hosted`.
+pub fn validate_imported_mail_delivery(
+    rec: &WitnessRecord,
+    message_id: &str,
+    recipient: &str,
+    subject: &str,
+    body_digest: &str,
+) -> Result<Option<ImportedMailOrigin>, PlaneError> {
+    let imported = rec
+        .payload
+        .get("imported")
+        .map(ImportedMailOrigin::from_json)
+        .transpose()?;
+    if let Some(origin) = &imported {
+        let Some(obj) = rec.payload.as_object() else {
+            return Err(mail_fault(rec, "imported mail payload must be an object"));
+        };
+        if obj.len() != 6 {
+            return Err(mail_fault(
+                rec,
+                "imported mail payload must have exact 6 fields",
+            ));
+        }
+        if recipient.contains('\0') || subject.contains('\0') {
+            return Err(mail_fault(
+                rec,
+                "imported mail recipient or subject contains NUL",
+            ));
+        }
+        let _ = parse_blake3_hex(body_digest)?;
+        let expected_id = crate::migration::imported_mail_stable_id(
+            &origin.archive_kind,
+            &origin.project_slug,
+            origin.archive_message_id,
+            recipient,
+        );
+        if message_id != expected_id.as_str() {
+            return Err(mail_fault(
+                rec,
+                "imported message_id does not match canonical stable id",
+            ));
+        }
+    }
+    Ok(imported)
+}
+
 fn mail_fault(rec: &WitnessRecord, what: &str) -> PlaneError {
     PlaneError::ChainTampered(format!("mail at seq {}: {what}", rec.seq))
 }
@@ -611,19 +702,7 @@ impl MailIndex {
         idempotency_key: &str,
         has_origin: bool,
     ) -> bool {
-        let Some(suffix) = message_id.strip_prefix("imp_mail_") else {
-            return false;
-        };
-        let valid_len = if has_origin {
-            suffix.len() == 32 && rec.principal == crate::migration::ARCHIVE_IMPORTER_PRINCIPAL
-        } else {
-            // Legacy `imp_mail_<16hex>` records from before real-archive import.
-            suffix.len() == 16
-        };
-        valid_len
-            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-            && idempotency_key == message_id
-            && rec.op_id == format!("op-{message_id}")
+        is_import_delivery_shape(rec, message_id, idempotency_key, has_origin)
             && !self.by_operation.contains_key(&rec.op_id)
     }
 
@@ -648,12 +727,11 @@ impl MailIndex {
             .get(&rec.op_id)
             .filter(|a| a.binds(rec) && a.message_id.as_ref() == Some(&mail.message_id))
             .ok_or_else(|| mail_fault(rec, "delivery does not match its allocated message"))?;
-        let expected_digest = match rec.payload.get("reply_to").and_then(JsonValue::as_str) {
-            Some(parent) if !parent.is_empty() => {
-                mail_reply_content_digest(parent, &mail.subject, &mail.body_digest)
-            }
-            _ => mail_content_digest(&mail.subject, &mail.body_digest),
-        };
+        let expected_digest = mail_delivery_content_digest(
+            rec.payload.get("reply_to").and_then(JsonValue::as_str),
+            &mail.subject,
+            &mail.body_digest,
+        );
         if let Some(digest) = &admission.content_digest
             && *digest != expected_digest
         {
@@ -753,8 +831,19 @@ pub enum VisibilityPolicy {
     OperatorOnly,
     /// Visible to operators and the owning principal (`rec.principal` / `op.principal`).
     PrincipalOnly,
-    /// Visible to operators and the session owning the admitting `mail.send` operation.
+    /// Visible to operators and the session owning the admitting `mail.send` / `mail.reply` operation.
     MailSession,
+}
+
+/// True for mail methods whose `OpIntent` opens a sender-owned mail admission
+/// (`mail.send`, `mail.reply`) and whose `OpCommit`/`request.done` receipts are
+/// checked against their delivery. Derived from `method_visibility_policy` so
+/// `hosted-plane` and `atlasd` share one source of truth.
+pub fn is_admitted_mail_method(method: &str) -> bool {
+    matches!(
+        method_visibility_policy(method),
+        VisibilityPolicy::MailSession
+    )
 }
 
 /// Shared method visibility table for `OpIntent`, `OpCommit`,
@@ -916,7 +1005,7 @@ enum RecordVisibility {
     OperatorOnly,
     /// Visible to operators and the owning principal.
     PrincipalOnly(String),
-    /// Visible to operators and the session owning the admitting `mail.send` op_id.
+    /// Visible to operators and the session owning the admitting `mail.send` / `mail.reply` op_id.
     MailOp(String),
 }
 /// Strictly derived read catalogue rebuilt from `witness.log`.
@@ -1282,41 +1371,8 @@ impl HostedAtlas {
         let idempotency_key = req_str(&rec.payload, "idempotency_key")?;
         let subject = req_str(&rec.payload, "subject")?;
         let body_digest = req_str(&rec.payload, "body_digest")?;
-        let imported = rec
-            .payload
-            .get("imported")
-            .map(ImportedMailOrigin::from_json)
-            .transpose()?;
-        if let Some(origin) = &imported {
-            let Some(obj) = rec.payload.as_object() else {
-                return Err(mail_fault(rec, "imported mail payload must be an object"));
-            };
-            if obj.len() != 6 {
-                return Err(mail_fault(
-                    rec,
-                    "imported mail payload must have exact 6 fields",
-                ));
-            }
-            if recipient.contains('\0') || subject.contains('\0') {
-                return Err(mail_fault(
-                    rec,
-                    "imported mail recipient or subject contains NUL",
-                ));
-            }
-            let _ = parse_blake3_hex(&body_digest)?;
-            let expected_id = crate::migration::imported_mail_stable_id(
-                &origin.archive_kind,
-                &origin.project_slug,
-                origin.archive_message_id,
-                &recipient,
-            );
-            if message_id != expected_id {
-                return Err(mail_fault(
-                    rec,
-                    "imported message_id does not match canonical stable id",
-                ));
-            }
-        }
+        let imported =
+            validate_imported_mail_delivery(rec, &message_id, &recipient, &subject, &body_digest)?;
         let is_import = self.mail_index.is_import_delivery(
             rec,
             &message_id,
@@ -1362,7 +1418,12 @@ impl HostedAtlas {
         Ok(())
     }
 
-    fn check_mail_receipt(&self, rec: &WitnessRecord, replay: bool) -> Result<(), PlaneError> {
+    fn check_mail_receipt(
+        &self,
+        rec: &WitnessRecord,
+        method: &str,
+        replay: bool,
+    ) -> Result<(), PlaneError> {
         let receipt = rec
             .payload
             .get("receipt")
@@ -1386,6 +1447,7 @@ impl HostedAtlas {
         };
         if !valid_operation
             || original.principal != rec.principal
+            || original.method != method
             || mail.sender != rec.principal
             || field("sender") != Some(mail.sender.as_str())
             || field("recipient") != Some(mail.recipient.as_str())
@@ -1659,8 +1721,8 @@ impl HostedAtlas {
                 self.leases.apply(rec)?;
                 if is_request_done(rec.kind, &rec.payload) {
                     let method = req_str(&rec.payload, "method")?;
-                    if matches!(method.as_str(), "mail.send" | "mail.reply") {
-                        self.check_mail_receipt(rec, true)?;
+                    if is_admitted_mail_method(&method) {
+                        self.check_mail_receipt(rec, &method, true)?;
                     }
                     let op = self.request(&rec.op_id, &rec.principal, method, rec.seq)?;
                     op.state = OpLifecycle::Committed;
@@ -1690,7 +1752,7 @@ impl HostedAtlas {
             }
             WitnessKind::OpIntent => {
                 let method = req_str(&rec.payload, "method")?;
-                let mail = matches!(method.as_str(), "mail.send" | "mail.reply")
+                let mail = is_admitted_mail_method(&method)
                     .then(|| self.check_mail_intent(rec))
                     .transpose()?;
                 self.begin_request(rec)?;
@@ -1722,8 +1784,8 @@ impl HostedAtlas {
             }
             WitnessKind::OpCommit => {
                 let method = req_str(&rec.payload, "method")?;
-                if matches!(method.as_str(), "mail.send" | "mail.reply") {
-                    self.check_mail_receipt(rec, false)?;
+                if is_admitted_mail_method(&method) {
+                    self.check_mail_receipt(rec, &method, false)?;
                 }
                 self.begin_request(rec)?;
                 let receipt = rec.payload.get("receipt").cloned();
@@ -1954,8 +2016,8 @@ impl HostedAtlas {
         JsonValue::Object(state)
     }
 
-    /// Scoped Atlas projection for `caller`: keeps only mail and `mail.send` operations
-    /// admitted under `caller`'s session, densely renumbers all visible sequence fields
+    /// Scoped Atlas projection for `caller`: keeps only mail and `mail.send` / `mail.reply`
+    /// operations admitted under `caller`'s session, densely renumbers all visible sequence fields
     /// `1..=N`, computes `cut_digest` strictly from the visible state, and omits
     /// `witness_head_hash` for non-operator views (`FOS-INV-32`). Operators
     /// (`oper.sock` and in-process `Caller::local`) retain the whole view with

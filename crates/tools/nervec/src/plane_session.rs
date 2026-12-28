@@ -129,6 +129,8 @@ impl PlaneSession {
 
     /// The same with the secrets in this directory.
     pub fn kept_in(store: Option<PathBuf>, socket: &Path, principal: &str) -> io::Result<Self> {
+        check_unix_socket_path(socket)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         if socket.file_name().is_some_and(|name| name == OPERATOR_SOCK) {
             return Err(io::Error::other(
                 "a person approves with `fos approval vote` at a terminal",
@@ -310,5 +312,30 @@ mod tests {
             "{msg}"
         );
         assert!(msg.contains("shorter"), "{msg}");
+    }
+
+    /// Without calling `check_unix_socket_path` inside `PlaneSession::kept_in`,
+    /// direct callers get `NotFound` when `store` is `Some` and `Ok` when `store` is `None`.
+    #[test]
+    fn plane_session_kept_in_refuses_oversized_socket_path() {
+        let exact = format!("/{}", "a".repeat(UNIX_SOCKET_PATH_MAX_BYTES - 1));
+        assert_eq!(exact.len(), UNIX_SOCKET_PATH_MAX_BYTES);
+        PlaneSession::kept_in(None, Path::new(&exact), "ann")
+            .expect("exact-fit socket path must be accepted when store is None");
+
+        let over = format!("/{}", "a".repeat(UNIX_SOCKET_PATH_MAX_BYTES));
+        assert_eq!(over.len(), UNIX_SOCKET_PATH_MAX_BYTES + 1);
+        for store in [Some(PathBuf::from("/tmp")), None] {
+            let err = PlaneSession::kept_in(store, Path::new(&over), "ann")
+                .expect_err("1-byte-over socket path must be refused");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err:?}");
+            let too_long = err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<SocketPathTooLong>())
+                .unwrap_or_else(|| panic!("expected SocketPathTooLong source, got {err:?}"));
+            assert_eq!(too_long.path, over);
+            assert_eq!(too_long.len, UNIX_SOCKET_PATH_MAX_BYTES + 1);
+            assert_eq!(too_long.limit, UNIX_SOCKET_PATH_MAX_BYTES);
+        }
     }
 }

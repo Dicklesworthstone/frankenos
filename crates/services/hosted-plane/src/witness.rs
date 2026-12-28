@@ -26,7 +26,10 @@ pub const UNIX_SOCKET_PATH_MAX_BYTES: usize = 103;
 
 /// Longest fixed Unix-domain socket name placed directly in a hosted profile directory
 /// (`broker.sock` is 11 bytes, longer than `nerve.sock` (10), `oper.sock` (9), `mcp.sock` (8),
-/// and the `.s/s` / `.s/b` staging paths (4)).
+/// and the `.s/s` / `.s/b` staging paths (4)). Budgeting 11 bytes at profile open guarantees
+/// any opened profile can later attach `EgressBroker` (`broker.sock`); dynamic per-service
+/// worker sockets (`s{region_id}.sock`) exceed 11 bytes once `region_id >= 100_000` and are
+/// checked individually with [`check_unix_socket_path`] before spawn.
 pub const PROFILE_LONGEST_SOCKET_NAME: &str = "broker.sock";
 
 static NEXT_SHORT_TEST_DIR: AtomicU64 = AtomicU64::new(1);
@@ -3694,6 +3697,15 @@ pub(crate) mod settle_tests {
         assert!(msg.contains("shorter"), "{msg}");
         assert!(!exact_dir.exists(), "check must not create exact_dir");
         assert!(!over_dir.exists(), "check must not create over_dir");
+        // Dynamic per-service worker sockets (`s{region_id}.sock`) still fit through region
+        // 99_999 (11 bytes == `broker.sock`) and are rejected individually from 100_000 onward.
+        check_unix_socket_path(&exact_dir.join("s99999.sock"))
+            .expect("s99999.sock fits exact broker.sock profile");
+        assert!(matches!(
+            check_unix_socket_path(&exact_dir.join("s100000.sock")),
+            Err(PlaneError::SocketPathTooLong { len, limit, .. })
+                if len == UNIX_SOCKET_PATH_MAX_BYTES + 1 && limit == UNIX_SOCKET_PATH_MAX_BYTES
+        ));
         fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -6,6 +6,7 @@
 use crate::atlas::{HostedAtlas, TranscriptPrevious};
 use crate::bus::host_os_name;
 use crate::json::JsonValue;
+use crate::methods::Method;
 use crate::shadow::{DAYS, Day, Verdict, judge, micros, shadow_record};
 use crate::witness::{
     HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord, format_blake3_hex,
@@ -71,6 +72,714 @@ pub fn resolve_compat_alias(legacy_tool: &str) -> Option<&'static str> {
     COMPAT_ALIASES
         .iter()
         .find_map(|&(legacy, target)| (legacy == legacy_tool).then_some(target))
+}
+
+/// Legacy `file_reservation_paths` default TTL in seconds (`reservations.rs:2331, 2372`).
+const DEFAULT_COMPAT_LEASE_TTL_SECONDS: u64 = 3_600;
+
+/// Failure when translating legacy Agent Mail arguments for a live §23.7 compatibility alias.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompatArgError {
+    pub(crate) argument: Option<String>,
+    pub(crate) message: String,
+}
+
+fn safe_compat_arg_name(key: &str) -> (Option<String>, String) {
+    if crate::reply::is_name(key) {
+        (Some(key.to_owned()), format!("`{key}`"))
+    } else {
+        (None, "that argument".to_owned())
+    }
+}
+
+fn refuse_compat_arg(alias: &str, target: &str, key: &str, why: String) -> CompatArgError {
+    let (argument, _) = safe_compat_arg_name(key);
+    CompatArgError {
+        argument,
+        message: format!("`{alias}` (target `{target}`): {why}"),
+    }
+}
+
+fn refuse_unhonourable_compat_key(alias: &str, target: &str, key: &str) -> CompatArgError {
+    let (argument, shown) = safe_compat_arg_name(key);
+    let message = match key {
+        "sender_name" => "`sender_name` does not match this channel's principal: the sender of every message comes from the channel session and cannot be chosen (plan §23.7)".to_owned(),
+        "agent_name" => "`agent_name` does not match this channel's principal: caller identity comes from the channel session and cannot be chosen (plan §23.7)".to_owned(),
+        "project_key" => "`project_key` does not match the workspace served by this plane".to_owned(),
+        "cc" | "bcc" => format!(
+            "`{key}` with recipients is not supported on `{alias}`: `{target}` delivers to one recipient per call; send a separate message per recipient"
+        ),
+        "attachments" | "attachment_paths" => format!(
+            "`{key}` with entries is not supported by `{target}` and cannot be honoured on `{alias}`"
+        ),
+        "importance" => format!(
+            "`importance` other than `\"normal\"` is not supported by `{target}` and cannot be honoured on `{alias}`"
+        ),
+        "ack_required"
+        | "convert_images"
+        | "auto_contact_if_blocked"
+        | "broadcast"
+        | "urgent_only"
+        | "unread_only"
+        | "ack_overdue_only"
+        | "position_now" => format!(
+            "`{key}` other than `false` is not supported by `{target}` and cannot be honoured on `{alias}`"
+        ),
+        "mark_read" => format!(
+            "`mark_read` other than `false` is not supported on `{alias}`: `mail.inbox` is read-only (use `mark_message_read` or `fos_mail_mark_read`)"
+        ),
+        "thread_id" | "topic" | "sender_token" => {
+            format!("`{key}` is not supported by `{target}` and cannot be honoured on `{alias}`")
+        }
+        "to" if target == "mail.reply" => format!(
+            "`to` is not accepted on `{alias}`: `mail.reply` always replies to the original message's sender"
+        ),
+        "subject_prefix" => format!(
+            "`subject_prefix` other than `\"Re:\"` is not supported on `{alias}`: `mail.reply` uses `Re:` automatically (use `fos_mail_reply` to pass an explicit `subject`)"
+        ),
+        "since_ts" => format!(
+            "`since_ts` is not supported on `{alias}`: `{target}` uses the durable cursor `after_cursor` rather than wall-clock timestamps (plan §23.7)"
+        ),
+        "include_bodies" if target == "mail.events" => format!(
+            "`include_bodies` other than `false` is not supported on `{alias}`: `mail.events` returns header-only delivery events (use `fetch_inbox` or `fos_mail_inbox` for bodies)"
+        ),
+        "reason" if target == "lease.acquire" => format!(
+            "`reason` is not supported by `lease.acquire` on `{alias}` (use `fos_workspace_lease_acquire` for a workspace lease with a reason)"
+        ),
+        _ => format!(
+            "{shown} is not supported on `{alias}` (target `{target}`); check the native tool schema"
+        ),
+    };
+    CompatArgError { argument, message }
+}
+
+fn check_compat_identity(
+    alias: &str,
+    target: &str,
+    key: &str,
+    val: Option<&JsonValue>,
+    caller_principal: &str,
+) -> Result<(), CompatArgError> {
+    match val {
+        None | Some(JsonValue::Null) => Ok(()),
+        Some(JsonValue::Str(name)) if name == caller_principal => Ok(()),
+        Some(_) => Err(refuse_unhonourable_compat_key(alias, target, key)),
+    }
+}
+
+fn check_compat_project_key(
+    alias: &str,
+    target: &str,
+    val: Option<&JsonValue>,
+    workspace_root: Option<&Path>,
+) -> Result<(), CompatArgError> {
+    let Some(val) = val.filter(|v| **v != JsonValue::Null) else {
+        return Ok(());
+    };
+    let matches = val
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .zip(workspace_root)
+        .is_some_and(|(given, bound)| {
+            let given_path = Path::new(given);
+            given_path.is_absolute()
+                && fs::canonicalize(given_path)
+                    .ok()
+                    .zip(fs::canonicalize(bound).ok())
+                    .is_some_and(|(a, b)| a == b)
+        });
+    if matches {
+        Ok(())
+    } else {
+        Err(refuse_unhonourable_compat_key(alias, target, "project_key"))
+    }
+}
+
+fn check_compat_empty_list(
+    alias: &str,
+    target: &str,
+    key: &str,
+    val: Option<&JsonValue>,
+) -> Result<(), CompatArgError> {
+    match val {
+        None | Some(JsonValue::Null) => Ok(()),
+        Some(JsonValue::Array(items)) if items.is_empty() => Ok(()),
+        Some(_) => Err(refuse_unhonourable_compat_key(alias, target, key)),
+    }
+}
+
+fn check_compat_importance_normal(
+    alias: &str,
+    target: &str,
+    val: Option<&JsonValue>,
+) -> Result<(), CompatArgError> {
+    match val {
+        None | Some(JsonValue::Null) => Ok(()),
+        Some(JsonValue::Str(s)) if s == "normal" => Ok(()),
+        Some(_) => Err(refuse_unhonourable_compat_key(alias, target, "importance")),
+    }
+}
+
+fn check_compat_false_flag(
+    alias: &str,
+    target: &str,
+    key: &str,
+    val: Option<&JsonValue>,
+) -> Result<(), CompatArgError> {
+    match val {
+        None | Some(JsonValue::Null | JsonValue::Bool(false)) => Ok(()),
+        Some(_) => Err(refuse_unhonourable_compat_key(alias, target, key)),
+    }
+}
+
+fn check_compat_null_only(
+    alias: &str,
+    target: &str,
+    key: &str,
+    val: Option<&JsonValue>,
+) -> Result<(), CompatArgError> {
+    match val {
+        None | Some(JsonValue::Null) => Ok(()),
+        Some(_) => Err(refuse_unhonourable_compat_key(alias, target, key)),
+    }
+}
+
+fn check_compat_reply_subject_prefix(
+    alias: &str,
+    target: &str,
+    val: Option<&JsonValue>,
+) -> Result<(), CompatArgError> {
+    match val {
+        None | Some(JsonValue::Null) => Ok(()),
+        Some(JsonValue::Str(s)) if s == "Re:" => Ok(()),
+        Some(_) => Err(refuse_unhonourable_compat_key(
+            alias,
+            target,
+            "subject_prefix",
+        )),
+    }
+}
+
+/// Translate legacy Agent Mail arguments for one live §23.7 compatibility alias into
+/// canonical Nerve arguments for `target` (wire encoding, wide integers as decimal text).
+///
+/// Arguments that only repeat what already holds on this channel and workspace are
+/// accepted; any argument that would change behaviour is refused by name so nothing
+/// is silently dropped. Universal native arguments (`claim_posture`, `dry_run`) pass
+/// through unchanged for `host.answer`.
+pub(crate) fn translate_compat_args(
+    alias: &str,
+    target: Method,
+    given: &JsonValue,
+    caller_principal: &str,
+    workspace_root: Option<&Path>,
+    op_id: &str,
+) -> Result<JsonValue, CompatArgError> {
+    let target_name = target.contract().name;
+    let Some(obj) = given.as_object() else {
+        return Err(CompatArgError {
+            argument: None,
+            message: format!("the arguments of `{alias}` must be an object"),
+        });
+    };
+    let check_allowed = |allowed: &[&str]| -> Result<(), CompatArgError> {
+        if let Some(bad) = obj.keys().find(|k| {
+            !matches!(k.as_str(), "claim_posture" | "dry_run") && !allowed.contains(&k.as_str())
+        }) {
+            return Err(refuse_unhonourable_compat_key(alias, target_name, bad));
+        }
+        Ok(())
+    };
+    let mut out = BTreeMap::new();
+    for universal in ["claim_posture", "dry_run"] {
+        if let Some(val) = obj.get(universal) {
+            out.insert(universal.into(), val.clone());
+        }
+    }
+    match target {
+        Method::MailSend => {
+            check_allowed(&[
+                "project_key",
+                "sender_name",
+                "to",
+                "subject",
+                "body_md",
+                "cc",
+                "bcc",
+                "attachments",
+                "attachment_paths",
+                "importance",
+                "ack_required",
+                "convert_images",
+                "auto_contact_if_blocked",
+                "broadcast",
+                "thread_id",
+                "topic",
+                "sender_token",
+                "idempotency_key",
+            ])?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            check_compat_identity(
+                alias,
+                target_name,
+                "sender_name",
+                obj.get("sender_name"),
+                caller_principal,
+            )?;
+            for key in ["cc", "bcc", "attachments", "attachment_paths"] {
+                check_compat_empty_list(alias, target_name, key, obj.get(key))?;
+            }
+            check_compat_importance_normal(alias, target_name, obj.get("importance"))?;
+            for key in [
+                "ack_required",
+                "convert_images",
+                "auto_contact_if_blocked",
+                "broadcast",
+            ] {
+                check_compat_false_flag(alias, target_name, key, obj.get(key))?;
+            }
+            for key in ["thread_id", "topic", "sender_token"] {
+                check_compat_null_only(alias, target_name, key, obj.get(key))?;
+            }
+            match obj.get("to") {
+                None | Some(JsonValue::Null) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "to",
+                        "missing `to` (must be a single-recipient list `[recipient]`)".into(),
+                    ));
+                }
+                Some(JsonValue::Array(items)) if items.len() == 1 => match &items[0] {
+                    JsonValue::Str(recipient)
+                        if !recipient.is_empty() && crate::reply::is_name(recipient) =>
+                    {
+                        out.insert("recipient".into(), JsonValue::str_val(recipient));
+                    }
+                    JsonValue::Str(_) => {
+                        return Err(refuse_compat_arg(
+                            alias,
+                            target_name,
+                            "to",
+                            "`to` entry must be a valid principal name (1..=256 visible ASCII characters, no spaces)".into(),
+                        ));
+                    }
+                    _ => {
+                        return Err(refuse_compat_arg(
+                            alias,
+                            target_name,
+                            "to",
+                            "`to` entries must be strings naming a recipient".into(),
+                        ));
+                    }
+                },
+                Some(JsonValue::Array(items)) if items.is_empty() => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "to",
+                        "`to` must name one recipient (got an empty list)".into(),
+                    ));
+                }
+                Some(JsonValue::Array(items)) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "to",
+                        format!(
+                            "`to` named {} recipients, but `mail.send` delivers to one recipient per call; send one message per recipient",
+                            items.len()
+                        ),
+                    ));
+                }
+                Some(_) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "to",
+                        "`to` must be a single-recipient list `[recipient]`".into(),
+                    ));
+                }
+            }
+            if let Some(subject) = obj.get("subject").filter(|v| **v != JsonValue::Null) {
+                out.insert("subject".into(), subject.clone());
+            }
+            match obj.get("body_md") {
+                None | Some(JsonValue::Null) => {}
+                Some(JsonValue::Str(body)) => {
+                    out.insert("body".into(), JsonValue::str_val(body));
+                }
+                Some(_) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "body_md",
+                        "`body_md` must be a text".into(),
+                    ));
+                }
+            }
+            match obj
+                .get("idempotency_key")
+                .filter(|v| **v != JsonValue::Null)
+            {
+                Some(idem) => {
+                    out.insert("idempotency_key".into(), idem.clone());
+                }
+                None => {
+                    out.insert("idempotency_key".into(), JsonValue::str_val(op_id));
+                }
+            }
+        }
+        Method::MailReply => {
+            check_allowed(&[
+                "project_key",
+                "sender_name",
+                "message_id",
+                "body_md",
+                "to",
+                "cc",
+                "bcc",
+                "attachments",
+                "attachment_paths",
+                "subject_prefix",
+                "importance",
+                "ack_required",
+                "convert_images",
+                "sender_token",
+                "idempotency_key",
+            ])?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            check_compat_identity(
+                alias,
+                target_name,
+                "sender_name",
+                obj.get("sender_name"),
+                caller_principal,
+            )?;
+            for key in ["cc", "bcc", "attachments", "attachment_paths"] {
+                check_compat_empty_list(alias, target_name, key, obj.get(key))?;
+            }
+            check_compat_reply_subject_prefix(alias, target_name, obj.get("subject_prefix"))?;
+            check_compat_importance_normal(alias, target_name, obj.get("importance"))?;
+            for key in ["ack_required", "convert_images"] {
+                check_compat_false_flag(alias, target_name, key, obj.get(key))?;
+            }
+            for key in ["to", "sender_token"] {
+                check_compat_null_only(alias, target_name, key, obj.get(key))?;
+            }
+            if let Some(mid) = obj.get("message_id").filter(|v| **v != JsonValue::Null) {
+                out.insert("message_id".into(), mid.clone());
+            }
+            match obj.get("body_md") {
+                None | Some(JsonValue::Null) => {}
+                Some(JsonValue::Str(body)) => {
+                    out.insert("body".into(), JsonValue::str_val(body));
+                }
+                Some(_) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "body_md",
+                        "`body_md` must be a text".into(),
+                    ));
+                }
+            }
+            if let Some(idem) = obj
+                .get("idempotency_key")
+                .filter(|v| **v != JsonValue::Null)
+            {
+                out.insert("idempotency_key".into(), idem.clone());
+            }
+        }
+        Method::MailInbox => {
+            check_allowed(&[
+                "project_key",
+                "agent_name",
+                "after_cursor",
+                "limit",
+                "include_bodies",
+                "urgent_only",
+                "unread_only",
+                "ack_overdue_only",
+                "mark_read",
+                "since_ts",
+                "topic",
+                "sender_token",
+            ])?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            check_compat_identity(
+                alias,
+                target_name,
+                "agent_name",
+                obj.get("agent_name"),
+                caller_principal,
+            )?;
+            for key in [
+                "urgent_only",
+                "unread_only",
+                "ack_overdue_only",
+                "mark_read",
+            ] {
+                check_compat_false_flag(alias, target_name, key, obj.get(key))?;
+            }
+            for key in ["since_ts", "topic", "sender_token"] {
+                check_compat_null_only(alias, target_name, key, obj.get(key))?;
+            }
+            for key in ["after_cursor", "limit", "include_bodies"] {
+                if let Some(val) = obj.get(key).filter(|v| **v != JsonValue::Null) {
+                    out.insert(key.into(), val.clone());
+                }
+            }
+        }
+        Method::MailEvents => {
+            check_allowed(&[
+                "project_key",
+                "agent_name",
+                "after_cursor",
+                "after",
+                "limit",
+                "include_bodies",
+                "position_now",
+                "since_ts",
+                "sender_token",
+            ])?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            check_compat_identity(
+                alias,
+                target_name,
+                "agent_name",
+                obj.get("agent_name"),
+                caller_principal,
+            )?;
+            for key in ["include_bodies", "position_now"] {
+                check_compat_false_flag(alias, target_name, key, obj.get(key))?;
+            }
+            for key in ["since_ts", "sender_token"] {
+                check_compat_null_only(alias, target_name, key, obj.get(key))?;
+            }
+            for key in ["after_cursor", "limit"] {
+                if let Some(val) = obj.get(key).filter(|v| **v != JsonValue::Null) {
+                    out.insert(key.into(), val.clone());
+                }
+            }
+            match obj.get("after") {
+                None | Some(JsonValue::Null) => {}
+                Some(_) if out.contains_key("after_cursor") => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "after",
+                        "cannot pass both `after` and `after_cursor`".into(),
+                    ));
+                }
+                Some(JsonValue::Int(n)) if *n >= 0 => {
+                    out.insert("after_cursor".into(), JsonValue::str_val(n.to_string()));
+                }
+                Some(JsonValue::Wide(n)) => {
+                    out.insert("after_cursor".into(), JsonValue::str_val(n.to_string()));
+                }
+                Some(_) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "after",
+                        "`after` must be a non-negative integer cursor".into(),
+                    ));
+                }
+            }
+        }
+        Method::MailAck | Method::MailMarkRead => {
+            check_allowed(&[
+                "project_key",
+                "agent_name",
+                "message_id",
+                "idempotency_key",
+                "sender_token",
+            ])?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            check_compat_identity(
+                alias,
+                target_name,
+                "agent_name",
+                obj.get("agent_name"),
+                caller_principal,
+            )?;
+            check_compat_null_only(alias, target_name, "sender_token", obj.get("sender_token"))?;
+            for key in ["message_id", "idempotency_key"] {
+                if let Some(val) = obj.get(key).filter(|v| **v != JsonValue::Null) {
+                    out.insert(key.into(), val.clone());
+                }
+            }
+        }
+        Method::LeaseAcquire => {
+            const SUBTREE_TAILS: [&str; 2] = ["/**/*", "/**"];
+            const GLOB_CHARS: [char; 4] = ['*', '?', '[', '{'];
+            check_allowed(&[
+                "project_key",
+                "agent_name",
+                "paths",
+                "ttl_seconds",
+                "exclusive",
+                "reason",
+                "idempotency_key",
+                "sender_token",
+            ])?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            check_compat_identity(
+                alias,
+                target_name,
+                "agent_name",
+                obj.get("agent_name"),
+                caller_principal,
+            )?;
+            for key in ["reason", "sender_token"] {
+                check_compat_null_only(alias, target_name, key, obj.get(key))?;
+            }
+            match obj.get("exclusive") {
+                None | Some(JsonValue::Null | JsonValue::Bool(true)) => {}
+                Some(JsonValue::Bool(false)) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "exclusive",
+                        "`exclusive: false` (shared reservation) is not supported: `lease.acquire` grants exclusive leases only".into(),
+                    ));
+                }
+                Some(_) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "exclusive",
+                        "`exclusive` must be `true` (shared leases are not supported)".into(),
+                    ));
+                }
+            }
+            match obj.get("paths") {
+                None | Some(JsonValue::Null) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "paths",
+                        "missing `paths` (must be a single-path list `[path]`)".into(),
+                    ));
+                }
+                Some(JsonValue::Array(items)) if items.len() == 1 => match &items[0] {
+                    JsonValue::Str(pattern) => {
+                        let body = SUBTREE_TAILS
+                            .iter()
+                            .find_map(|tail| pattern.strip_suffix(tail))
+                            .unwrap_or(pattern.as_str());
+                        if body.contains(GLOB_CHARS) {
+                            return Err(refuse_compat_arg(
+                                alias,
+                                target_name,
+                                "paths",
+                                "`paths` glob patterns (including `dir/*`, which matches only direct children) are not supported; `lease.acquire` leases one path or subtree (`dir`, `dir/**`, `dir/**/*`), so use `dir/**` to lease a subtree".into(),
+                            ));
+                        }
+                        let normalized = crate::atlas::workspace_path(body).map_err(|why| {
+                            refuse_compat_arg(
+                                alias,
+                                target_name,
+                                "paths",
+                                format!(
+                                    "`paths`: {why}. Name a path below the workspace root, such as `src/a` or `src/a/**`"
+                                ),
+                            )
+                        })?;
+                        out.insert("path".into(), JsonValue::str_val(normalized));
+                    }
+                    _ => {
+                        return Err(refuse_compat_arg(
+                            alias,
+                            target_name,
+                            "paths",
+                            "`paths` entries must be non-empty relative path strings".into(),
+                        ));
+                    }
+                },
+                Some(JsonValue::Array(items)) if items.is_empty() => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "paths",
+                        "`paths` must name one path (got an empty list)".into(),
+                    ));
+                }
+                Some(JsonValue::Array(items)) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "paths",
+                        format!(
+                            "`paths` named {} paths, but `lease.acquire` leases one path per call; acquire one path at a time",
+                            items.len()
+                        ),
+                    ));
+                }
+                Some(_) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "paths",
+                        "`paths` must be a single-path list `[path]`".into(),
+                    ));
+                }
+            }
+            match obj.get("ttl_seconds") {
+                None | Some(JsonValue::Null) => {
+                    let default_ms = DEFAULT_COMPAT_LEASE_TTL_SECONDS * 1_000;
+                    out.insert("ttl_ms".into(), JsonValue::str_val(default_ms.to_string()));
+                }
+                Some(JsonValue::Int(secs)) if *secs >= 0 => {
+                    let Some(ms) = u64::try_from(*secs).ok().and_then(|s| s.checked_mul(1_000))
+                    else {
+                        return Err(refuse_compat_arg(
+                            alias,
+                            target_name,
+                            "ttl_seconds",
+                            "`ttl_seconds` overflows milliseconds".into(),
+                        ));
+                    };
+                    out.insert("ttl_ms".into(), JsonValue::str_val(ms.to_string()));
+                }
+                Some(JsonValue::Wide(secs)) => {
+                    let Some(ms) = secs.checked_mul(1_000) else {
+                        return Err(refuse_compat_arg(
+                            alias,
+                            target_name,
+                            "ttl_seconds",
+                            "`ttl_seconds` overflows milliseconds".into(),
+                        ));
+                    };
+                    out.insert("ttl_ms".into(), JsonValue::str_val(ms.to_string()));
+                }
+                Some(_) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "ttl_seconds",
+                        "`ttl_seconds` must be a non-negative integer number of seconds".into(),
+                    ));
+                }
+            }
+            if let Some(idem) = obj
+                .get("idempotency_key")
+                .filter(|v| **v != JsonValue::Null)
+            {
+                out.insert("idempotency_key".into(), idem.clone());
+            }
+        }
+        _ => {
+            return Err(CompatArgError {
+                argument: None,
+                message: format!(
+                    "compatibility alias `{alias}` target `{target_name}` has no argument translator"
+                ),
+            });
+        }
+    }
+    Ok(JsonValue::Object(out))
 }
 
 /// Options for `hosted-plane import-archive` and `hosted-plane import-transcripts`.
@@ -7925,55 +8634,78 @@ mod tests {
 
     #[test]
     fn fos_u8ad_compat_alias_targets_checked_against_live_method_table() {
-        let live_methods: BTreeSet<&str> = crate::methods::CONTRACTS
+        const HANDWRITTEN_COMPAT_ALIASES: [(&str, &str, bool); 23] = [
+            ("macro_start_session", "session.start", false),
+            ("register_agent", "session.start", false),
+            ("ensure_project", "session.start", false),
+            ("send_message", "mail.send", true),
+            ("reply_message", "mail.reply", true),
+            ("fetch_inbox", "mail.inbox", true),
+            ("fetch_inbox_events", "mail.events", true),
+            ("acknowledge_message", "mail.ack", true),
+            ("mark_message_read", "mail.mark_read", true),
+            ("file_reservation_paths", "lease.acquire", true),
+            ("renew_file_reservations", "lease.renew", false),
+            ("release_file_reservations", "lease.release", false),
+            ("force_release_file_reservation", "lease.revoke", false),
+            ("check_file_reservation_conflicts", "lease.check", false),
+            ("acquire_build_slot", "slot.acquire", false),
+            ("renew_build_slot", "slot.renew", false),
+            ("release_build_slot", "slot.release", false),
+            ("request_contact", "mail.contact.request", false),
+            ("respond_contact", "mail.contact.respond", false),
+            ("set_contact_policy", "mail.contact.policy", false),
+            ("list_contacts", "mail.contact.list", false),
+            ("search_messages", "mail.search", false),
+            ("whois", "agent.show", false),
+        ];
+
+        let expected_pairs: Vec<(&str, &str)> = HANDWRITTEN_COMPAT_ALIASES
             .iter()
-            .map(|c| c.name)
+            .map(|&(legacy, target, _)| (legacy, target))
             .collect();
-        let mut live_targets = BTreeSet::new();
-        let mut missing_targets = BTreeSet::new();
-        for &(legacy, target) in COMPAT_ALIASES {
-            assert_eq!(resolve_compat_alias(legacy), Some(target));
-            if live_methods.contains(target) {
-                live_targets.insert(target);
+        assert_eq!(
+            COMPAT_ALIASES,
+            expected_pairs.as_slice(),
+            "COMPAT_ALIASES drifted from hand-written table"
+        );
+
+        let live_methods: BTreeSet<&str> =
+            crate::methods::CONTRACTS.iter().map(|c| c.name).collect();
+        for (legacy, expected_target, expected_live) in HANDWRITTEN_COMPAT_ALIASES {
+            assert_eq!(
+                resolve_compat_alias(legacy),
+                Some(expected_target),
+                "resolve_compat_alias(`{legacy}`) drifted"
+            );
+            assert_eq!(
+                live_methods.contains(expected_target),
+                expected_live,
+                "liveness of `{legacy}` -> `{expected_target}` changed"
+            );
+            if expected_live {
+                let method =
+                    Method::named(expected_target).expect("live target must resolve to Method");
+                if let Err(err) = translate_compat_args(
+                    legacy,
+                    method,
+                    &JsonValue::obj(vec![]),
+                    "ann",
+                    None,
+                    "op-check",
+                ) {
+                    assert!(
+                        !err.message.contains("has no argument translator"),
+                        "live compat alias `{legacy}` -> `{expected_target}` lacks translator: {err:?}"
+                    );
+                }
             } else {
-                missing_targets.insert(target);
+                assert!(
+                    Method::named(expected_target).is_none(),
+                    "non-live alias `{legacy}` -> `{expected_target}` is now in CONTRACTS; update table"
+                );
             }
         }
-        assert_eq!(
-            live_targets,
-            BTreeSet::from([
-                "lease.acquire",
-                "mail.ack",
-                "mail.events",
-                "mail.inbox",
-                "mail.mark_read",
-                "mail.reply",
-                "mail.send",
-            ]),
-            "live alias targets changed"
-        );
-        // Every remaining target in `resolve_compat_alias` is explicitly tracked here until
-        // its live Nerve method lands; adding a typo or landing a new method trips this check.
-        let expected_missing = BTreeSet::from([
-            "agent.show",
-            "lease.check",
-            "lease.release",
-            "lease.renew",
-            "lease.revoke",
-            "mail.contact.list",
-            "mail.contact.policy",
-            "mail.contact.request",
-            "mail.contact.respond",
-            "mail.search",
-            "session.start",
-            "slot.acquire",
-            "slot.release",
-            "slot.renew",
-        ]);
-        assert_eq!(
-            missing_targets, expected_missing,
-            "alias targets missing from live method table changed"
-        );
     }
 
     // -----------------------------------------------------------------------

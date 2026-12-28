@@ -704,11 +704,23 @@ pub fn recovery_plan(
         "anchor.capture" | "approval.challenge" | "atlas.rebuild" | "audit.record"
         | "config.commit" | "config.rollback" | "config.trial.eval" | "config.views"
         | "depot.publish" | "exposure.cancel" | "exposure.grant" | "exposure.reconcile"
-        | "exposure.reserve" | "lease.acquire" | "mail.ack" | "mail.mark_read" | "mail.reply"
-        | "mail.send" | "oci.import" | "oci.materialize" | "secret.revoke" | "service.fault"
-        | "service.restart" | "service.start" | "service.stop" => {
-            RecoveryPlan::Queries(op_status().into_iter().collect())
-        }
+        | "exposure.reserve" | "lease.acquire" | "oci.import" | "oci.materialize"
+        | "secret.revoke" | "service.fault" | "service.restart" | "service.start"
+        | "service.stop" => RecoveryPlan::Queries(op_status().into_iter().collect()),
+
+        // Keyed idempotent mail mutations: `op.reconcile` settles the call, and repeating
+        // with its own key is also safe (never tell the caller "Do not send it again").
+        "mail.ack" | "mail.mark_read" | "mail.reply" | "mail.send" => RecoveryPlan::Queries(
+            (is_plain_word(principal) && is_plain_word(op_id))
+                .then(|| {
+                    recovery_cmd(
+                        format!("fos op status {principal} {op_id} --json"),
+                        "Ask what became of this operation, or repeat it with the key that it had",
+                    )
+                })
+                .into_iter()
+                .collect(),
+        ),
 
         // The record of a vote is for operators only, so `op.reconcile` would tell the voter
         // that nothing happened. `approval.status` reports `admitted_count`, `consumed`, and
@@ -1329,6 +1341,28 @@ impl PlaneClient {
                 PlaneSession::of(&self.sock_path, principal).map_err(|e| unsent("connect", &e))?
             }
         };
+        if session.secret().is_none() {
+            // A caller without a saved session will resend with a 76-byte session secret
+            // (`fos-session-` + 64 hex chars) after `session.register`; refuse before opening
+            // any socket or registering a session if that authenticated frame will not fit.
+            const SESSION_SECRET_PLACEHOLDER: &str =
+                "fos-session-0000000000000000000000000000000000000000000000000000000000000000";
+            let projected_seq = self.next_req.load(Ordering::Relaxed).saturating_add(2);
+            let (_, _, projected_wire) = self.encode_request(
+                projected_seq,
+                principal,
+                Some(SESSION_SECRET_PLACEHOLDER),
+                &op_id,
+                method,
+                args.clone(),
+            );
+            if projected_wire.len() > MAX_FRAME_BYTES {
+                return Err(PlaneError::RequestTooLarge {
+                    encoded_bytes: projected_wire.len(),
+                    limit: MAX_FRAME_BYTES,
+                });
+            }
+        }
         loop {
             let secret = session.secret();
             let reply = self.exchange(principal, secret, &op_id, method, args.clone());
@@ -1352,16 +1386,15 @@ impl PlaneClient {
         }
     }
 
-    fn exchange(
+    fn encode_request(
         &self,
+        req_seq: u64,
         principal: &str,
         secret: Option<&str>,
         op_id: &str,
         method: &str,
         args: JsonVal,
-    ) -> Result<PlaneReply, PlaneError> {
-        check_unix_socket_path(&self.sock_path).map_err(PlaneError::SocketPathTooLong)?;
-        let req_seq = self.next_req.fetch_add(1, Ordering::Relaxed);
+    ) -> (String, JsonVal, String) {
         let pid = std::process::id();
         let req_id = format!("fos-sh-req-{pid}-{}-{req_seq}", self.client_tag);
         let mut req = vec![
@@ -1376,9 +1409,23 @@ impl PlaneClient {
         ];
         req.extend(secret.map(|secret| ("session", JsonVal::s(secret))));
         let req = JsonVal::obj(req);
-
         let mut wire = req.to_json_string();
         wire.push('\n');
+        (req_id, req, wire)
+    }
+
+    fn exchange(
+        &self,
+        principal: &str,
+        secret: Option<&str>,
+        op_id: &str,
+        method: &str,
+        args: JsonVal,
+    ) -> Result<PlaneReply, PlaneError> {
+        check_unix_socket_path(&self.sock_path).map_err(PlaneError::SocketPathTooLong)?;
+        let req_seq = self.next_req.fetch_add(1, Ordering::Relaxed);
+        let (req_id, req, wire) =
+            self.encode_request(req_seq, principal, secret, op_id, method, args);
         if wire.len() > MAX_FRAME_BYTES {
             return Err(PlaneError::RequestTooLarge {
                 encoded_bytes: wire.len(),
@@ -2154,5 +2201,119 @@ mod tests {
             }
             other => panic!("expected approval Queries when `approved` omitted, got {other:?}"),
         }
+    }
+
+    /// Without splitting keyed mail methods in `recovery_plan`, lost-reply output contradicts
+    /// its own `--idem` retry command with "Do not send it again"; without pre-checking the
+    /// authenticated frame size when no session is saved, a caller opens the socket and registers
+    /// a session before failing on the oversized resend.
+    #[test]
+    fn mail_recovery_plan_matches_idem_and_refuses_oversized_unsaved_session_frame() {
+        // 1. Keyed mail methods never say "Do not send it again" beside `fos op status`.
+        for method in ["mail.send", "mail.reply", "mail.ack", "mail.mark_read"] {
+            match recovery_plan("ann", method, &RecoveryContext::default(), "op-1") {
+                RecoveryPlan::Queries(cmds) => {
+                    assert_eq!(cmds.len(), 1, "{method}");
+                    assert_eq!(cmds[0].command, "fos op status ann op-1 --json");
+                    assert!(
+                        !cmds[0].rationale.contains("Do not send it again")
+                            && cmds[0].rationale.contains("with the key that it had"),
+                        "{method}: contradictory rationale: {}",
+                        cmds[0].rationale
+                    );
+                }
+                other => panic!("{method}: expected Queries, got {other:?}"),
+            }
+        }
+
+        // 2. Caller without a saved session: a frame that fits WITHOUT `"session"` (<= 65,536)
+        //    but exceeds 65,536 once the 76-byte session secret is added MUST fail closed with
+        //    RequestTooLarge BEFORE connecting or running `session.register` (0 accepts).
+        let dir = Path::new("/tmp").join(format!(
+            "fos-unsaved-frame-{}-{}",
+            std::process::id(),
+            unique()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let sock = dir.join("nerve.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let accepts = Arc::new(AtomicU64::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            for conn in listener.incoming() {
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = conn else { break };
+                accepts_bg.fetch_add(1, Ordering::SeqCst);
+                let mut line = String::new();
+                drop(BufReader::new(stream.try_clone().unwrap()).read_line(&mut line));
+                drop(stream.write_all(
+                    b"{\"ok\":false,\"meta\":{\"request_id\":\"x\"},\"error\":{\"code\":\"SESSION_REQUIRED\",\"class\":\"denied\",\"message\":\"need session\"}}\n",
+                ));
+            }
+        });
+
+        let mut client = PlaneClient::new(sock.clone());
+        let empty_args = JsonVal::obj(vec![
+            ("recipient", JsonVal::s("bob")),
+            ("idempotency_key", JsonVal::s("k-fit")),
+            ("subject", JsonVal::s("s")),
+            ("body", JsonVal::s("")),
+        ]);
+        let op_sample = format!("fos-sh-op-{}-{}-1", std::process::id(), client.client_tag);
+        let (_, _, base_wire) = client.encode_request(
+            1,
+            "fresh-unsaved-agent",
+            None,
+            &op_sample,
+            "mail.send",
+            empty_args,
+        );
+        // Pick body length so unauthenticated wire is `MAX_FRAME_BYTES - 20` (<= 65,536),
+        // while authenticated wire (+89 bytes for `"session"`) is `MAX_FRAME_BYTES + 69` (> 65,536).
+        let body_len = MAX_FRAME_BYTES - base_wire.len() - 20;
+        let args = JsonVal::obj(vec![
+            ("recipient", JsonVal::s("bob")),
+            ("idempotency_key", JsonVal::s("k-fit")),
+            ("subject", JsonVal::s("s")),
+            ("body", JsonVal::s(&"a".repeat(body_len))),
+        ]);
+        let (_, _, unauth_wire) = client.encode_request(
+            1,
+            "fresh-unsaved-agent",
+            None,
+            &op_sample,
+            "mail.send",
+            args.clone(),
+        );
+        assert!(
+            unauth_wire.len() <= MAX_FRAME_BYTES && unauth_wire.len() + 89 > MAX_FRAME_BYTES,
+            "test setup out of [65448, 65536] window: unauth_len={}",
+            unauth_wire.len()
+        );
+        let err = client
+            .call("fresh-unsaved-agent", "mail.send", args)
+            .expect_err("unsaved-session caller must refuse before connecting");
+        assert!(
+            matches!(
+                err,
+                PlaneError::RequestTooLarge { encoded_bytes, limit }
+                    if encoded_bytes > MAX_FRAME_BYTES && limit == MAX_FRAME_BYTES
+            ),
+            "expected RequestTooLarge, got {err:?}"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            0,
+            "must NOT connect or register a session before refusing oversized frame"
+        );
+
+        stop.store(true, Ordering::Release);
+        drop(UnixStream::connect(&sock));
+        srv.join().unwrap();
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

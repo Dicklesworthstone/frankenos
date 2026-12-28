@@ -103,18 +103,24 @@ Protocol differences across `2024-11-05`, `2025-06-18`, `2025-11-25`, and `2026-
   not advertised in `capabilities`.
 * **Unknown tools and invalid input errors:** In all versions, calling a tool
   name that does not exist (neither `fos_catalogue_search` /
-  `fos_catalogue_invoke` nor a method defined in `nerve/`) returns JSON-RPC
-  protocol error `-32602`; calling a defined tool that the channel or caller
-  may not use (such as a mutator on an observer channel or `fos_approval_vote`
-  on an agent channel) returns a flagged tool execution error (`isError: true`
-  carrying the native refusal envelope), since `nerve/` names are public.
+  `fos_catalogue_invoke`, a method defined in `nerve/`, nor a §23.7
+  compatibility alias in `COMPAT_ALIASES`) returns JSON-RPC protocol error
+  `-32602`; calling a defined tool or compatibility alias that the channel or
+  caller may not use (such as a mutator or compatibility alias on an observer
+  channel, or `fos_approval_vote` on an agent channel) returns a flagged tool
+  execution error (`isError: true` carrying the native refusal envelope), since
+  `nerve/` and compatibility names are public. Calling a compatibility alias
+  whose target Nerve method does not exist yet on the hosted plane returns a
+  flagged tool execution error (`isError: true`, `COMPAT_ALIAS_UNSUPPORTED`,
+  exit class `unsupported` / 15) naming both the alias and the target method.
   Malformed JSON-RPC or `CallToolRequest` frames return `-32602`. Argument
   validation failures on authenticated session tool calls (including an unknown
-  method name passed inside `fos_catalogue_invoke`) return a flagged tool
-  execution error (`isError: true`, `INVALID_ARGUMENT` or `UNKNOWN_METHOD`
-  envelope) for model self-correction (`2025-11-25` SEP-1303); structural
-  parameter errors on `fos_catalogue_search` and the observer
-  `fos_workspace_situation` path stay `-32602`.
+  method name passed inside `fos_catalogue_invoke` or an unhonourable legacy
+  argument on a live compatibility alias) return a flagged tool execution error
+  (`isError: true`, `INVALID_ARGUMENT` or `UNKNOWN_METHOD` envelope) for model
+  self-correction (`2025-11-25` SEP-1303); structural parameter errors on
+  `fos_catalogue_search` and the observer `fos_workspace_situation` path stay
+  `-32602`.
 * **Stdio bridge:** `serve_stdio` stores the `protocolVersion` returned by the
   server in legacy `initialize` and replays `[initialize,
   notifications/initialized]` on each new per-request channel. It does **not**
@@ -142,7 +148,63 @@ arguments, effect class, approvals, operation log and envelope.
   harness shows every listed tool to its model. The tool
   `fos_catalogue_search` finds all methods by words, 20 at a time, and
   `fos_catalogue_invoke` calls one by its name. Neither shows a method that
-  only a person may call (`approval.vote`) or that is always refused.
+  only a person may call (`approval.vote`) or that is always refused, and
+  neither lists `CompatAlias` names (which stay out of `tools/list` and
+  `fos_catalogue_search` to preserve model context).
+* **Compatibility aliases (`CompatAlias`, plan §23.7, `fos-lvb12.1`):** Every
+  row in `migration::COMPAT_ALIASES` is recognized on `tools/call` (directly or
+  via `fos_catalogue_invoke`) over both legacy MCP and `2026-07-28`. On an
+  observer channel (no session), every compatibility alias receives the exact
+  same `PERMISSION_DENIED` (`isError: true`) refusal as the native tool. On an
+  authenticated session:
+  * Aliases whose target Nerve method is live (`send_message` -> `mail.send`,
+    `reply_message` -> `mail.reply`, `fetch_inbox` -> `mail.inbox`,
+    `fetch_inbox_events` -> `mail.events`, `acknowledge_message` -> `mail.ack`,
+    `mark_message_read` -> `mail.mark_read`, `file_reservation_paths` ->
+    `lease.acquire`) translate arguments with identical meaning (`to`
+    single-recipient valid principal list -> `recipient`, `body_md` -> `body`,
+    `paths` single relative path or subtree `dir` / `dir/**` / `dir/**/*` ->
+    `path`, `ttl_seconds` defaulting to `3600` s -> explicit `ttl_ms` with no
+    silent clamp against native 1 s–86,400 s bounds, `exclusive: true` accepted,
+    `after` non-negative integer cursor -> `after_cursor` on
+    `fetch_inbox_events`, cursor/idempotency fields passed through, with
+    `send_message` defaulting omitted `idempotency_key` to the call's `op_id`),
+    pass universal native arguments (`claim_posture`, `dry_run`) through
+    unchanged, and dispatch through the single native `host.answer` path so
+    results, refusals, approvals, and stranger visibility match native calls
+    bit-for-bit.
+  * Legacy arguments that only repeat what already holds on the channel and
+    bound workspace are accepted (`sender_name`/`agent_name` equal to the
+    channel principal, `project_key` resolving to the served workspace, empty
+    lists for `cc`/`bcc`/`attachments`/`attachment_paths`,
+    `importance: "normal"`, `false` for `ack_required`/`urgent_only`/
+    `unread_only`/`ack_overdue_only`/`mark_read`/`convert_images`/
+    `auto_contact_if_blocked`/`broadcast`/`position_now` and `include_bodies` on
+    `fetch_inbox_events`, `subject_prefix: "Re:"` on `reply_message`, and `null`
+    for `thread_id`/`topic`/`since_ts`/`sender_token`/`reason` and `to` on
+    `reply_message`). Any value that would change behaviour — as well as
+    `dir/*` (which in Agent Mail matches direct children only; callers must use
+    `dir/**` to lease a subtree), empty rests (`/**`, `./**`, `/**/*`, `""`,
+    `"."`), non-string entries in `paths`/`to`, multi-recipient/multi-path
+    arrays, `exclusive: false`, and arbitrary globs — is refused under the
+    argument name the caller sent (`INVALID_ARGUMENT`, `isError: true`,
+    `wrote: "none"`), never dropped silently. Identity refusals explain that
+    identity comes from the channel session without disclosing whether the named
+    principal exists, and `project_key` refusals disclose neither the served
+    workspace path nor whether the supplied path exists (plan §23.7).
+  * `fos_catalogue_invoke` treats `arguments: null` as `{}` for both native
+    methods and compatibility aliases, and returns `INVALID_ARGUMENT` for any
+    other non-object `arguments` (including for non-live aliases). An invalid
+    `op_id` (`""` or failing `reply::is_name`) returns `INVALID_ARGUMENT` and is
+    never echoed in `_meta["fos/op_id"]`.
+  * Aliases whose target Nerve method does not exist yet on the hosted plane
+    (`session.start`, `lease.renew`, `lease.release`, `lease.revoke`,
+    `lease.check`, `slot.*`, `mail.contact.*`, `mail.search`, `agent.show`)
+    judge invalid `op_id`, non-object `arguments`, and illegal `claim_posture`
+    through the native checks first, and otherwise refuse with `isError: true`,
+    `COMPAT_ALIAS_UNSUPPORTED` (`class: "unsupported"`, exit code `15`), naming
+    both the legacy alias and the target method. Unknown tool names outside
+    every table remain JSON-RPC `-32602`.
 * A tool has the wire name of its method with `fos_` before it and `_` for
   `.` and `-`. `_meta["fos/method"]` has the wire name itself.
 * A tool that takes a secret marks that field `writeOnly`, and its description

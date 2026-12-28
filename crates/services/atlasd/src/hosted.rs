@@ -4,25 +4,27 @@
 //! copy answers for every earlier prefix too. `hosted_plane::atlas` reads the same log without SQL,
 //! and the tests compare the two after every record.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use fsqlite::SqliteValue;
 use hosted_plane::approvals::{receipt_of_request, receipt_of_vote};
 use hosted_plane::atlas::{
-    HOSTED_SCHEMA_VER, OpLifecycle, VisibilityPolicy, event_visibility_policy, is_authority_kind,
-    method_visibility_policy, workspace_path,
+    HOSTED_SCHEMA_VER, OpLifecycle, VisibilityPolicy, event_visibility_policy,
+    is_admitted_mail_method, is_authority_kind, is_import_delivery_shape,
+    mail_delivery_content_digest, method_visibility_policy, validate_imported_mail_delivery,
+    workspace_path,
 };
 use hosted_plane::json::{JsonValue, parse_json};
-use hosted_plane::witness::{GENESIS_HASH, WitnessKind, WitnessRecord};
+pub use hosted_plane::migration::ARCHIVE_IMPORTER_PRINCIPAL;
+use hosted_plane::migration::imported_transcript_record_id;
+use hosted_plane::witness::{GENESIS_HASH, WitnessKind, WitnessRecord, parse_blake3_hex};
 
 use crate::project::ProjectError;
 use crate::store::{Change, Cut, Row, Schema, Step, Store, StoreError};
 
-pub const ARCHIVE_IMPORTER_PRINCIPAL: &str = "system/archive-importer";
-
 pub const SCHEMA: Schema = Schema {
     sql: include_str!("hosted.sql"),
-    version: 1,
+    version: 2,
     tables: &[
         ("witness_meta", "singleton"),
         ("events", "seq"),
@@ -32,13 +34,17 @@ pub const SCHEMA: Schema = Schema {
         ("mail_admissions", "op_id"),
         ("depot_roots", "domain, root_name, valid_from_seq"),
         ("operations", "op_id, valid_from_seq"),
+        (
+            "imported_transcripts",
+            "program, session_id, valid_from_seq",
+        ),
     ],
     genesis: GENESIS_HASH,
 };
 
 pub const SCOPED_SCHEMA: Schema = Schema {
     sql: include_str!("hosted_scoped.sql"),
-    version: 1,
+    version: 2,
     tables: &[
         ("witness_meta", "singleton"),
         ("events", "seq"),
@@ -137,8 +143,8 @@ const CONTESTED_LEASE: &str = "INSERT INTO leases \
 /// `hosted_plane::atlas::HostedAtlas` so SQL and in-memory projections admit the exact same logs.
 const MAIL_ADMIT: &str = "INSERT INTO mail_admissions \
      (op_id, principal, has_session, sender_session, idempotency_key, recipient, content_digest, \
-      message_id) \
-     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL \
+      message_id, method) \
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8 \
      WHERE NOT EXISTS (SELECT 1 FROM operations WHERE op_id = ?1) \
        AND (?3 = 0 OR EXISTS ( \
            SELECT 1 FROM sessions \
@@ -168,7 +174,7 @@ const MAIL_DELIVER_IMPORT: &str = "INSERT INTO mail \
        AND NOT EXISTS (SELECT 1 FROM mail_admissions WHERE op_id = ?8)";
 const CHECK_MAIL_COMMIT: &str = "UPDATE mail_admissions \
      SET message_id = message_id \
-     WHERE message_id = ?1 AND op_id = ?2 AND principal = ?3 \
+     WHERE message_id = ?1 AND op_id = ?2 AND principal = ?3 AND method = ?8 \
        AND EXISTS ( \
            SELECT 1 FROM mail \
            WHERE message_id = ?1 AND sender = ?3 AND recipient = ?4 \
@@ -176,11 +182,12 @@ const CHECK_MAIL_COMMIT: &str = "UPDATE mail_admissions \
        ) \
        AND EXISTS ( \
            SELECT 1 FROM operations \
-           WHERE op_id = ?2 AND principal = ?3 AND state = ?7 AND valid_to_seq IS NULL \
+           WHERE op_id = ?2 AND principal = ?3 AND method = ?8 \
+             AND state = ?7 AND valid_to_seq IS NULL \
        )";
 const CHECK_MAIL_REPLAY: &str = "UPDATE mail_admissions \
      SET message_id = message_id \
-     WHERE message_id = ?1 AND op_id <> ?2 AND principal = ?3 \
+     WHERE message_id = ?1 AND op_id <> ?2 AND principal = ?3 AND method = ?8 \
        AND EXISTS ( \
            SELECT 1 FROM mail \
            WHERE message_id = ?1 AND sender = ?3 AND recipient = ?4 \
@@ -189,7 +196,7 @@ const CHECK_MAIL_REPLAY: &str = "UPDATE mail_admissions \
        AND EXISTS ( \
            SELECT 1 FROM operations \
            WHERE op_id = mail_admissions.op_id AND principal = ?3 \
-             AND state = ?7 AND valid_to_seq IS NULL \
+             AND method = ?8 AND state = ?7 AND valid_to_seq IS NULL \
        )";
 const CHECK_MAIL_ACK: &str = "UPDATE mail_admissions \
      SET message_id = message_id \
@@ -342,53 +349,6 @@ fn require_one(sql: &'static str, params: Vec<SqliteValue>) -> Change {
     }
 }
 
-fn parse_rfc3339_utc_micros(text: &str) -> Option<u64> {
-    let numbers = |text: &str, by: char| -> Option<[i64; 3]> {
-        let parts = text.split(by).map(|part| part.parse().ok());
-        parts.collect::<Option<Vec<i64>>>()?.try_into().ok()
-    };
-    let (date, time) = text.split_once('T')?;
-    let time = time.strip_suffix('Z').or(time.strip_suffix("+00:00"))?;
-    let (clock, part) = time.split_once('.').unwrap_or((time, "0"));
-    let [year, month, day] = numbers(date, '-')?;
-    let [hour, minute, second] = numbers(clock, ':')?;
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    let in_range = (1970..10_000).contains(&year)
-        && (1..=max_day).contains(&day)
-        && (0..24).contains(&hour)
-        && (0..60).contains(&minute)
-        && (0..=60).contains(&second);
-    if !in_range || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let (year, month) = if month > 2 {
-        (year, month - 3)
-    } else {
-        (year - 1, month + 9)
-    };
-    let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day;
-    let seconds = ((days - 719_469) * 24 + hour) * 3600 + minute * 60 + second;
-    let part = part.bytes().chain(std::iter::repeat(b'0')).take(6);
-    let part = part.fold(0_i64, |sum, digit| sum * 10 + i64::from(digit - b'0'));
-    u64::try_from(seconds.checked_mul(1_000_000)?.checked_add(part)?).ok()
-}
-
-fn is_valid_blake3_digest(s: &str) -> bool {
-    s.strip_prefix("blake3:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
-}
-
 fn is_valid_transcript_session_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 160
@@ -402,21 +362,6 @@ fn is_valid_line_type(s: &str) -> bool {
         && s.as_bytes()[0].is_ascii_alphabetic()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-fn imported_transcript_record_id(
-    program: &str,
-    session_id: &str,
-    bytes: u64,
-    file_digest: &str,
-) -> String {
-    let framed = format!(
-        "FOS-IMP-TRANSCRIPT-V1\0{}\0{program}\0{}\0{session_id}\0{bytes}\0{file_digest}",
-        program.len(),
-        session_id.len(),
-    );
-    let hex = blake3::hash(framed.as_bytes()).to_hex();
-    format!("imp_tr_{}", &hex.as_str()[..32])
 }
 
 /// Validate a `transcript.import` `SessionEvent` identically to
@@ -465,7 +410,7 @@ fn project_transcript_import(
         .filter(|&n| n >= 1)
         .ok_or_else(|| bad("bytes"))?;
     let file_digest = req("file_digest")?;
-    if !is_valid_blake3_digest(file_digest) {
+    if parse_blake3_hex(file_digest).is_err() {
         return Err(bad("file_digest"));
     }
     let record_id = req("record_id")?;
@@ -477,7 +422,7 @@ fn project_transcript_import(
         match record.payload.get(key) {
             Some(JsonValue::Null) => Ok(None),
             Some(JsonValue::Str(s)) => {
-                let us = parse_rfc3339_utc_micros(s).ok_or_else(|| bad(key))?;
+                let us = hosted_plane::shadow::micros(s).ok_or_else(|| bad(key))?;
                 Ok(Some((us, s.as_str())))
             }
             _ => Err(bad(key)),
@@ -533,7 +478,7 @@ fn project_transcript_import(
                 .get("file_digest")
                 .and_then(JsonValue::as_str)
                 .ok_or_else(|| bad("previous"))?;
-            if !is_valid_blake3_digest(prev_digest) {
+            if parse_blake3_hex(prev_digest).is_err() {
                 return Err(bad("previous"));
             }
             let prev_json = JsonValue::obj(vec![
@@ -599,77 +544,10 @@ fn project_transcript_import(
     }
 }
 
-fn parse_imported_origin(seq: i64, value: &JsonValue) -> Result<JsonValue, ProjectError> {
-    let invalid = || ProjectError::Field {
-        seq,
-        name: "imported",
-    };
-    let Some(obj) = value.as_object() else {
-        return Err(invalid());
-    };
-    if obj.len() != 12 {
-        return Err(invalid());
-    }
-    let req_str = |key: &str| {
-        value
-            .get(key)
-            .and_then(JsonValue::as_str)
-            .ok_or_else(invalid)
-    };
-    let opt_str = |key: &str| match value.get(key) {
-        Some(JsonValue::Null) => Ok(JsonValue::Null),
-        Some(JsonValue::Str(s)) => Ok(JsonValue::str_val(s)),
-        _ => Err(invalid()),
-    };
-    let archive_message_id = value
-        .get("archive_message_id")
-        .and_then(JsonValue::as_i64)
-        .filter(|&n| n >= 0)
-        .ok_or_else(invalid)?;
-    let created = req_str("created")?;
-    if parse_rfc3339_utc_micros(created).is_none() {
-        return Err(invalid());
-    }
-    let ack_required = value
-        .get("ack_required")
-        .and_then(JsonValue::as_bool)
-        .ok_or_else(invalid)?;
-    Ok(JsonValue::obj(vec![
-        ("archive_kind", JsonValue::str_val(req_str("archive_kind")?)),
-        ("project_slug", JsonValue::str_val(req_str("project_slug")?)),
-        ("archive_message_id", JsonValue::Int(archive_message_id)),
-        ("created", JsonValue::str_val(created)),
-        ("path", JsonValue::str_val(req_str("path")?)),
-        ("file_digest", JsonValue::str_val(req_str("file_digest")?)),
-        (
-            "claimed_sender",
-            JsonValue::str_val(req_str("claimed_sender")?),
-        ),
-        (
-            "recipient_kind",
-            JsonValue::str_val(req_str("recipient_kind")?),
-        ),
-        ("thread_id", opt_str("thread_id")?),
-        ("topic", opt_str("topic")?),
-        ("importance", JsonValue::str_val(req_str("importance")?)),
-        ("ack_required", JsonValue::Bool(ack_required)),
-    ]))
-}
-
-fn mail_content_digest(subject: &str, body_digest: &str) -> String {
-    let fields = JsonValue::Array(vec![
-        JsonValue::str_val(subject),
-        JsonValue::str_val(body_digest),
-    ]);
-    format!(
-        "blake3:{}",
-        blake3::hash(fields.to_canonical_string().as_bytes()).to_hex()
-    )
-}
-
 fn check_mail_receipt_change(
     seq: i64,
     record: &WitnessRecord,
+    method: &str,
     replay: bool,
 ) -> Result<Change, ProjectError> {
     let receipt = record.payload.get("receipt").ok_or(ProjectError::Field {
@@ -711,6 +589,7 @@ fn check_mail_receipt_change(
             idempotency_key.into(),
             body_digest.into(),
             state.into(),
+            method.into(),
         ],
     ))
 }
@@ -805,7 +684,10 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
             record.record_hash.as_str().into(),
         ],
     )];
-    if record.kind == WitnessKind::OpIntent && optional("method") == Some("mail.send") {
+    if record.kind == WitnessKind::OpIntent
+        && let Some(method) = optional("method")
+        && is_admitted_mail_method(method)
+    {
         let key = fields.text_str("idempotency_key")?;
         let recipient = fields.text_str("recipient")?;
         if key.is_empty() {
@@ -834,11 +716,15 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
                 key.into(),
                 recipient.into(),
                 digest_val,
+                method.into(),
             ],
         ));
     }
-    if record.kind == WitnessKind::OpCommit && optional("method") == Some("mail.send") {
-        changes.push(check_mail_receipt_change(seq, record, false)?);
+    if record.kind == WitnessKind::OpCommit
+        && let Some(method) = optional("method")
+        && is_admitted_mail_method(method)
+    {
+        changes.push(check_mail_receipt_change(seq, record, method, false)?);
     }
     if matches!(record.kind, WitnessKind::OpIntent | WitnessKind::OpCommit)
         && let Some([op_id, principal, method]) = request_of(record)
@@ -897,8 +783,8 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
             }
             Some("request.done") => {
                 let method = fields.text_str("method")?;
-                if method == "mail.send" {
-                    changes.push(check_mail_receipt_change(seq, record, true)?);
+                if is_admitted_mail_method(method) {
+                    changes.push(check_mail_receipt_change(seq, record, method, true)?);
                 }
                 let this = vec![at, op_id, principal, method.into()];
                 changes.extend(end(ANSWER, this, payload.get("receipt").cloned()));
@@ -957,21 +843,17 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
             let key = fields.text_str("idempotency_key")?;
             let subject = fields.text_str("subject")?;
             let body_digest = fields.text_str("body_digest")?;
-            let imported = payload
-                .get("imported")
-                .map(|v| parse_imported_origin(seq, v))
-                .transpose()?;
+            let imported = validate_imported_mail_delivery(
+                record,
+                message_id,
+                recipient,
+                subject,
+                body_digest,
+            )
+            .map_err(|_| fields.lacks("imported"))?
+            .map(|origin| origin.to_json());
             let has_origin = imported.is_some();
-            let is_import = message_id.strip_prefix("imp_mail_").is_some_and(|suffix| {
-                let valid = if has_origin {
-                    suffix.len() == 32 && record.principal == ARCHIVE_IMPORTER_PRINCIPAL
-                } else {
-                    suffix.len() == 16
-                };
-                valid && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-            }) && key == message_id
-                && record.op_id == format!("op-{message_id}");
-            if is_import {
+            if is_import_delivery_shape(record, message_id, key, has_origin) {
                 changes.push(require_one(
                     MAIL_DELIVER_IMPORT,
                     vec![
@@ -990,7 +872,8 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
                 if has_origin {
                     return Err(fields.lacks("imported"));
                 }
-                let digest = mail_content_digest(subject, body_digest);
+                let digest =
+                    mail_delivery_content_digest(optional("reply_to"), subject, body_digest);
                 changes.push(require_one(
                     MAIL_DELIVER_ADMITTED,
                     vec![
@@ -1062,8 +945,8 @@ const INSERT_SCOPED_MAIL: &str = "INSERT INTO mail \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
 const INSERT_SCOPED_ADMISSION: &str = "INSERT INTO mail_admissions \
      (op_id, principal, has_session, sender_session, idempotency_key, recipient, \
-      content_digest, message_id) \
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+      content_digest, message_id, method) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
 const INSERT_SCOPED_ROOT: &str = "INSERT INTO depot_roots \
      (domain, root_name, digest, generation, owner, valid_from_seq, valid_to_seq) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
@@ -1094,6 +977,15 @@ fn json_str_field(raw: &str, field: &str) -> Option<String> {
     parse_json(raw)
         .ok()?
         .get(field)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn json_receipt_message_id(raw: &str) -> Option<String> {
+    parse_json(raw)
+        .ok()?
+        .get("receipt")?
+        .get("message_id")?
         .as_str()
         .map(str::to_owned)
 }
@@ -1175,7 +1067,7 @@ pub fn assemble_scoped_with_cut(
     min_anchor_seq: Option<usize>,
 ) -> Result<(Store, usize), AssembleError> {
     // 1. Caller's visible `mail_admissions` via indexed lookup on
-    //    `UNIQUE (principal, has_session, sender_session, idempotency_key)`.
+    //    `UNIQUE (principal, has_session, sender_session, idempotency_key, method)`.
     //    Without `--session`, no mail admission is visible (fail closed).
     //    Records written by `system/archive-importer` are operator-only.
     let mut visible_admissions: Vec<Row> = Vec::new();
@@ -1186,7 +1078,7 @@ pub fn assemble_scoped_with_cut(
     {
         visible_admissions = full.query_params(
             "SELECT op_id, principal, has_session, sender_session, idempotency_key, \
-                    recipient, content_digest, message_id \
+                    recipient, content_digest, message_id, method \
              FROM mail_admissions \
              WHERE principal = ?1 AND has_session = 1 AND sender_session = ?2 \
              ORDER BY op_id",
@@ -1204,7 +1096,6 @@ pub fn assemble_scoped_with_cut(
     //    (excluding operator-only `system/archive-importer`, `OperatorOnly`, foreign
     //    `PrincipalOnly`, and foreign `MailSession` rows) without buffering hidden rows.
     let mut visible_ops: Vec<Row> = Vec::new();
-    let mut visible_mail_send_ops: HashSet<String> = HashSet::new();
     full.stream(
         "SELECT op_id, principal, method, state, intent_seq, commit_seq, executions, receipt, \
                 valid_from_seq, valid_to_seq \
@@ -1229,16 +1120,15 @@ pub fn assemble_scoped_with_cut(
                         return Ok(());
                     }
                     let op_id = col_str(&row[0], "operations.op_id")?;
-                    let owns = visible_mail_ops.contains(op_id)
-                        || match &row[7] {
-                            SqliteValue::Text(receipt) => json_str_field(receipt, "message_id")
-                                .is_some_and(|mid| visible_mail_ids.contains(&mid)),
-                            _ => false,
-                        };
+                    let owns = match &row[7] {
+                        SqliteValue::Text(receipt) => json_str_field(receipt, "message_id")
+                            .is_some_and(|mid| visible_mail_ids.contains(&mid)),
+                        SqliteValue::Null => visible_mail_ops.contains(op_id),
+                        _ => false,
+                    };
                     if !owns {
                         return Ok(());
                     }
-                    visible_mail_send_ops.insert(op_id.to_owned());
                 }
             }
             visible_ops.push(row.to_vec());
@@ -1306,7 +1196,13 @@ pub fn assemble_scoped_with_cut(
                             && json_str_field(payload, "message_id")
                                 .is_some_and(|mid| visible_mail_ids.contains(&mid))
                     }
-                    _ => visible_mail_send_ops.contains(op_id),
+                    WitnessKind::SessionEvent => {
+                        !visible_mail_ids.is_empty()
+                            && principal == scope.principal
+                            && json_receipt_message_id(payload)
+                                .is_some_and(|mid| visible_mail_ids.contains(&mid))
+                    }
+                    _ => visible_mail_ops.contains(op_id),
                 },
             };
             if !visible {
@@ -1582,6 +1478,10 @@ pub(crate) mod tests {
     fn object(fields: &[(&str, &str)]) -> JsonValue {
         let text = |(name, value): &(_, &str)| (*name, JsonValue::str_val(*value));
         JsonValue::obj(fields.iter().map(text).collect())
+    }
+
+    fn mail_content_digest(subject: &str, body_digest: &str) -> String {
+        mail_delivery_content_digest(None, subject, body_digest)
     }
 
     fn with(mut of: JsonValue, name: &str, value: JsonValue) -> JsonValue {
@@ -3092,13 +2992,23 @@ pub(crate) mod tests {
     }
 
     fn sample_imported_origin(archive_message_id: i64, with_optionals: bool) -> JsonValue {
+        let file_digest = format!(
+            "blake3:{}",
+            blake3::hash(format!("archive-file-{archive_message_id}").as_bytes()).to_hex()
+        );
         JsonValue::obj(vec![
-            ("archive_kind", JsonValue::str_val("agent-mail")),
+            (
+                "archive_kind",
+                JsonValue::str_val(hosted_plane::migration::MAIL_ARCHIVE_KIND),
+            ),
             ("project_slug", JsonValue::str_val("frankenos")),
             ("archive_message_id", JsonValue::Int(archive_message_id)),
             ("created", JsonValue::str_val("2026-12-26T12:00:00Z")),
-            ("path", JsonValue::str_val("messages/2026/12/42.md")),
-            ("file_digest", JsonValue::str_val("blake3:deadbeef")),
+            (
+                "path",
+                JsonValue::str_val(format!("messages/2026/12/{archive_message_id}.md")),
+            ),
+            ("file_digest", JsonValue::str_val(file_digest)),
             ("claimed_sender", JsonValue::str_val("AmberGlen")),
             ("recipient_kind", JsonValue::str_val("to")),
             (
@@ -3124,6 +3034,8 @@ pub(crate) mod tests {
 
     #[test]
     fn imported_mail_origin_and_null_inbox_number() {
+        use hosted_plane::migration::{MAIL_ARCHIVE_KIND, imported_mail_stable_id};
+
         let mut log = Log::new();
         register_session(&mut log, "agent:ada", "s-1");
         register_session(&mut log, "agent:bob", "s-2");
@@ -3167,17 +3079,17 @@ pub(crate) mod tests {
             oracle(&log.records)
         );
 
-        // 3. New import (`imp_mail_` + 32 hex WITH `imported` origin) to agent:bob.
-        //    Constructed directly via `Log::next`.
-        let new_id = "imp_mail_0123456789abcdef0123456789abcdef";
+        // 3. New import (`imp_mail_` + canonical 32 hex WITH true `imported` origin) to agent:bob.
+        let new_id = imported_mail_stable_id(MAIL_ARCHIVE_KIND, "frankenos", 42, "agent:bob");
+        let new_body_digest = format!("blake3:{}", blake3::hash(b"archive-body-42").to_hex());
         let origin = sample_imported_origin(42, true);
         let new_import_payload = with(
             object(&[
-                ("message_id", new_id),
-                ("idempotency_key", new_id),
+                ("message_id", &new_id),
+                ("idempotency_key", &new_id),
                 ("recipient", "agent:bob"),
                 ("subject", "archive import"),
-                ("body_digest", "blake3:33"),
+                ("body_digest", &new_body_digest),
             ]),
             "imported",
             origin.clone(),
@@ -3334,47 +3246,50 @@ pub(crate) mod tests {
         ));
 
         let mut store = copy(&records, 4);
+        assert_eq!(state(&store, records.len() as u64), oracle(&records));
         let rows = store
             .query(
                 "SELECT message_id, event_seq, imported, acked \
                  FROM mail WHERE valid_to_seq IS NULL ORDER BY message_id",
             )
             .unwrap();
-        assert_eq!(
-            rows,
+        let mut expected_rows = vec![
             vec![
-                vec![
-                    SqliteValue::from(old_id),
-                    SqliteValue::Null,
-                    SqliteValue::Null,
-                    SqliteValue::Integer(0),
-                ],
-                vec![
-                    SqliteValue::from(new_id),
-                    SqliteValue::Null,
-                    SqliteValue::from(origin.to_canonical_string().as_str()),
-                    SqliteValue::Integer(0),
-                ],
-                vec![
-                    SqliteValue::from("msg_1"),
-                    SqliteValue::Integer(1),
-                    SqliteValue::Null,
-                    SqliteValue::Integer(1),
-                ],
-                vec![
-                    SqliteValue::from("msg_2"),
-                    SqliteValue::Integer(2),
-                    SqliteValue::Null,
-                    SqliteValue::Integer(0),
-                ],
-                vec![
-                    SqliteValue::from("msg_3"),
-                    SqliteValue::Integer(3),
-                    SqliteValue::Null,
-                    SqliteValue::Integer(0),
-                ],
-            ]
-        );
+                SqliteValue::from(old_id),
+                SqliteValue::Null,
+                SqliteValue::Null,
+                SqliteValue::Integer(0),
+            ],
+            vec![
+                SqliteValue::from(new_id.as_str()),
+                SqliteValue::Null,
+                SqliteValue::from(origin.to_canonical_string().as_str()),
+                SqliteValue::Integer(0),
+            ],
+            vec![
+                SqliteValue::from("msg_1"),
+                SqliteValue::Integer(1),
+                SqliteValue::Null,
+                SqliteValue::Integer(1),
+            ],
+            vec![
+                SqliteValue::from("msg_2"),
+                SqliteValue::Integer(2),
+                SqliteValue::Null,
+                SqliteValue::Integer(0),
+            ],
+            vec![
+                SqliteValue::from("msg_3"),
+                SqliteValue::Integer(3),
+                SqliteValue::Null,
+                SqliteValue::Integer(0),
+            ],
+        ];
+        expected_rows.sort_by_key(|row| match &row[0] {
+            SqliteValue::Text(id) => id.to_string(),
+            other => panic!("a message id that is no text: {other:?}"),
+        });
+        assert_eq!(rows, expected_rows);
         // Both version rows of acked `msg_1` keep `event_seq = 1`.
         let msg1_versions = store
             .query("SELECT event_seq, acked FROM mail WHERE message_id = 'msg_1' ORDER BY valid_from_seq")
@@ -3398,7 +3313,7 @@ pub(crate) mod tests {
         };
         assert_eq!(by_id(old_id).get("imported"), None);
         assert_eq!(by_id("msg_1").get("imported"), None);
-        assert_eq!(by_id(new_id).get("imported"), Some(&origin));
+        assert_eq!(by_id(&new_id).get("imported"), Some(&origin));
 
         // Scoped copy for `(agent:bob, s-2)` hides both imports and `agent:ada`'s mails,
         // and renumbers `msg_3`'s visible `event_seq` densely to `1` (never leaking `3`).
@@ -3424,12 +3339,14 @@ pub(crate) mod tests {
             ]]
         );
 
-        // Every invalid mix must be refused without moving the store digest.
+        // Every invalid mix must be refused by both plane and SQL without moving the store digest.
         let before = store.digest().unwrap();
         let from = store.cut().unwrap();
-        let id32_b = "imp_mail_fedcba9876543210fedcba9876543210";
+        let id32_b = imported_mail_stable_id(MAIL_ARCHIVE_KIND, "frankenos", 43, "agent:bob");
+        let origin_b = sample_imported_origin(43, false);
+        let body_b = format!("blake3:{}", blake3::hash(b"archive-body-43").to_hex());
         let id16_b = "imp_mail_fedcba9876543210";
-        let mut missing_field_origin = sample_imported_origin(43, false);
+        let mut missing_field_origin = origin_b.clone();
         if let JsonValue::Object(ref mut m) = missing_field_origin {
             m.remove("file_digest");
         }
@@ -3443,14 +3360,14 @@ pub(crate) mod tests {
                     WitnessKind::MailDeliver,
                     with(
                         object(&[
-                            ("message_id", id32_b),
-                            ("idempotency_key", id32_b),
+                            ("message_id", &id32_b),
+                            ("idempotency_key", &id32_b),
                             ("recipient", "agent:bob"),
                             ("subject", "forged"),
-                            ("body_digest", "blake3:aa"),
+                            ("body_digest", &body_b),
                         ]),
                         "imported",
-                        origin.clone(),
+                        origin_b.clone(),
                     ),
                 ),
             ),
@@ -3458,15 +3375,15 @@ pub(crate) mod tests {
                 "32hex_without_imported",
                 next_record(
                     &records,
-                    "agent:ada",
+                    ARCHIVE_IMPORTER_PRINCIPAL,
                     &format!("op-{id32_b}"),
                     WitnessKind::MailDeliver,
                     object(&[
-                        ("message_id", id32_b),
-                        ("idempotency_key", id32_b),
+                        ("message_id", &id32_b),
+                        ("idempotency_key", &id32_b),
                         ("recipient", "agent:bob"),
                         ("subject", "bad"),
-                        ("body_digest", "blake3:aa"),
+                        ("body_digest", &body_b),
                     ]),
                 ),
             ),
@@ -3474,7 +3391,7 @@ pub(crate) mod tests {
                 "16hex_with_imported",
                 next_record(
                     &records,
-                    "agent:ada",
+                    ARCHIVE_IMPORTER_PRINCIPAL,
                     &format!("op-{id16_b}"),
                     WitnessKind::MailDeliver,
                     with(
@@ -3483,10 +3400,10 @@ pub(crate) mod tests {
                             ("idempotency_key", id16_b),
                             ("recipient", "agent:bob"),
                             ("subject", "bad"),
-                            ("body_digest", "blake3:aa"),
+                            ("body_digest", &body_b),
                         ]),
                         "imported",
-                        origin.clone(),
+                        origin_b.clone(),
                     ),
                 ),
             ),
@@ -3494,16 +3411,16 @@ pub(crate) mod tests {
                 "32hex_with_null_imported",
                 next_record(
                     &records,
-                    "agent:ada",
+                    ARCHIVE_IMPORTER_PRINCIPAL,
                     &format!("op-{id32_b}"),
                     WitnessKind::MailDeliver,
                     with(
                         object(&[
-                            ("message_id", id32_b),
-                            ("idempotency_key", id32_b),
+                            ("message_id", &id32_b),
+                            ("idempotency_key", &id32_b),
                             ("recipient", "agent:bob"),
                             ("subject", "bad"),
-                            ("body_digest", "blake3:aa"),
+                            ("body_digest", &body_b),
                         ]),
                         "imported",
                         JsonValue::Null,
@@ -3514,16 +3431,16 @@ pub(crate) mod tests {
                 "32hex_with_incomplete_imported",
                 next_record(
                     &records,
-                    "agent:ada",
+                    ARCHIVE_IMPORTER_PRINCIPAL,
                     &format!("op-{id32_b}"),
                     WitnessKind::MailDeliver,
                     with(
                         object(&[
-                            ("message_id", id32_b),
-                            ("idempotency_key", id32_b),
+                            ("message_id", &id32_b),
+                            ("idempotency_key", &id32_b),
                             ("recipient", "agent:bob"),
                             ("subject", "bad"),
-                            ("body_digest", "blake3:aa"),
+                            ("body_digest", &body_b),
                         ]),
                         "imported",
                         missing_field_origin,
@@ -3534,24 +3451,29 @@ pub(crate) mod tests {
                 "32hex_with_wrong_op_id",
                 next_record(
                     &records,
-                    "agent:ada",
+                    ARCHIVE_IMPORTER_PRINCIPAL,
                     "op-wrong",
                     WitnessKind::MailDeliver,
                     with(
                         object(&[
-                            ("message_id", id32_b),
-                            ("idempotency_key", id32_b),
+                            ("message_id", &id32_b),
+                            ("idempotency_key", &id32_b),
                             ("recipient", "agent:bob"),
                             ("subject", "bad"),
-                            ("body_digest", "blake3:aa"),
+                            ("body_digest", &body_b),
                         ]),
                         "imported",
-                        origin.clone(),
+                        origin_b,
                     ),
                 ),
             ),
         ];
+        let base_plane = HostedAtlas::rebuild_from_records(&records).unwrap();
         for (label, rec) in invalid_cases {
+            assert!(
+                base_plane.clone().apply(&rec).is_err(),
+                "HostedAtlas accepted invalid import mix: {label}"
+            );
             let ok = match project(&from, &[rec]) {
                 Ok(steps) => store.apply(&from, &steps, |_, _| {}).is_ok(),
                 Err(_) => false,
@@ -3647,6 +3569,1512 @@ pub(crate) mod tests {
         assert!(
             matches!(err, AssembleError::Store(StoreError::Unusable(ref msg)) if msg.contains("references hidden record")),
             "expected StoreError::Unusable referencing hidden record, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn fos_lvb12_1_mail_reply_receipt_and_digest_refusals_match_plane() {
+        let mut log = Log::new();
+        register_session(&mut log, "agent:ada", "s-1");
+        register_session(&mut log, "agent:bob", "s-2");
+
+        // 1. Send `msg_1` via `mail.send` under key `k-shared`, then ack it.
+        add_committed_mail(
+            &mut log,
+            "agent:ada",
+            Some("s-1"),
+            "send-1",
+            "msg_1",
+            "k-shared",
+            ("agent:bob", "hello", "blake3:11"),
+        );
+        log.add(
+            "agent:ada",
+            "send-1",
+            WitnessKind::MailAck,
+            object(&[("message_id", "msg_1")]),
+        );
+
+        // 2. Reply `msg_2` via `mail.reply` by the SAME `(agent:ada, s-1)` reusing the
+        //    exact same idempotency key `k-shared`. Plane keys admissions by
+        //    `(method, principal, session, key)`, so SQL must accept this and match every prefix.
+        let reply_digest_1 = mail_delivery_content_digest(Some("msg_1"), "Re: hello", "blake3:22");
+        log.add(
+            "agent:ada",
+            "reply-1",
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", "mail.reply"),
+                ("idempotency_key", "k-shared"),
+                ("recipient", "agent:bob"),
+                ("reply_to", "msg_1"),
+                ("sender_session", "s-1"),
+                ("mail_content_digest", &reply_digest_1),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "reply-1",
+            WitnessKind::MailIntent,
+            object(&[
+                ("message_id", "msg_2"),
+                ("idempotency_key", "k-shared"),
+                ("recipient", "agent:bob"),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "reply-1",
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", "msg_2"),
+                ("idempotency_key", "k-shared"),
+                ("recipient", "agent:bob"),
+                ("reply_to", "msg_1"),
+                ("subject", "Re: hello"),
+                ("body_digest", "blake3:22"),
+            ]),
+        );
+        let reply_receipt_1 = with(
+            mail_send_receipt(
+                "msg_2",
+                "agent:ada",
+                "agent:bob",
+                "k-shared",
+                "blake3:22",
+                false,
+            ),
+            "reply_to",
+            JsonValue::str_val("msg_1"),
+        );
+        log.add(
+            "agent:ada",
+            "reply-1",
+            WitnessKind::OpCommit,
+            with(
+                object(&[("method", "mail.reply")]),
+                "receipt",
+                reply_receipt_1,
+            ),
+        );
+        log.add(
+            "agent:ada",
+            "reply-1",
+            WitnessKind::MailAck,
+            object(&[("message_id", "msg_2")]),
+        );
+        let reply_replay_1 = with(
+            mail_send_receipt(
+                "msg_2",
+                "agent:ada",
+                "agent:bob",
+                "k-shared",
+                "blake3:22",
+                true,
+            ),
+            "reply_to",
+            JsonValue::str_val("msg_1"),
+        );
+        log.add(
+            "agent:ada",
+            "reply-1-replay",
+            WitnessKind::SessionEvent,
+            with(
+                object(&[("event", "request.done"), ("method", "mail.reply")]),
+                "receipt",
+                reply_replay_1,
+            ),
+        );
+
+        let full_prefix_store = copy(&log.records, 4);
+        for n in 0..=log.records.len() {
+            assert_eq!(
+                state(&full_prefix_store, n as u64),
+                oracle(&log.records[..n]),
+                "mail.send + mail.reply parity failed at prefix {n}"
+            );
+        }
+
+        // 3. Open and allocate a second reply `msg_3` to test delivery digest refusals.
+        let reply_digest_2 = mail_delivery_content_digest(Some("msg_1"), "Re: check", "blake3:33");
+        log.add(
+            "agent:ada",
+            "reply-2",
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", "mail.reply"),
+                ("idempotency_key", "k-reply-2"),
+                ("recipient", "agent:bob"),
+                ("reply_to", "msg_1"),
+                ("sender_session", "s-1"),
+                ("mail_content_digest", &reply_digest_2),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "reply-2",
+            WitnessKind::MailIntent,
+            object(&[
+                ("message_id", "msg_3"),
+                ("idempotency_key", "k-reply-2"),
+                ("recipient", "agent:bob"),
+            ]),
+        );
+        let mut store = copy(&log.records, 4);
+        assert_all_refused_without_change(
+            &log,
+            &mut store,
+            &[
+                (
+                    "reply_deliver_without_reply_to",
+                    "agent:ada",
+                    "reply-2",
+                    WitnessKind::MailDeliver,
+                    object(&[
+                        ("message_id", "msg_3"),
+                        ("idempotency_key", "k-reply-2"),
+                        ("recipient", "agent:bob"),
+                        ("subject", "Re: check"),
+                        ("body_digest", "blake3:33"),
+                    ]),
+                ),
+                (
+                    "reply_deliver_wrong_reply_to",
+                    "agent:ada",
+                    "reply-2",
+                    WitnessKind::MailDeliver,
+                    object(&[
+                        ("message_id", "msg_3"),
+                        ("idempotency_key", "k-reply-2"),
+                        ("recipient", "agent:bob"),
+                        ("reply_to", "msg_999"),
+                        ("subject", "Re: check"),
+                        ("body_digest", "blake3:33"),
+                    ]),
+                ),
+                (
+                    "reply_deliver_wrong_subject",
+                    "agent:ada",
+                    "reply-2",
+                    WitnessKind::MailDeliver,
+                    object(&[
+                        ("message_id", "msg_3"),
+                        ("idempotency_key", "k-reply-2"),
+                        ("recipient", "agent:bob"),
+                        ("reply_to", "msg_1"),
+                        ("subject", "tampered"),
+                        ("body_digest", "blake3:33"),
+                    ]),
+                ),
+                (
+                    "reply_deliver_wrong_body_digest",
+                    "agent:ada",
+                    "reply-2",
+                    WitnessKind::MailDeliver,
+                    object(&[
+                        ("message_id", "msg_3"),
+                        ("idempotency_key", "k-reply-2"),
+                        ("recipient", "agent:bob"),
+                        ("reply_to", "msg_1"),
+                        ("subject", "Re: check"),
+                        ("body_digest", "blake3:99"),
+                    ]),
+                ),
+                (
+                    "duplicate_reply_session_key",
+                    "agent:ada",
+                    "reply-2-dup",
+                    WitnessKind::OpIntent,
+                    object(&[
+                        ("method", "mail.reply"),
+                        ("idempotency_key", "k-reply-2"),
+                        ("recipient", "agent:bob"),
+                        ("reply_to", "msg_1"),
+                        ("sender_session", "s-1"),
+                        ("mail_content_digest", &reply_digest_2),
+                    ]),
+                ),
+            ],
+        );
+
+        // 4. Deliver `msg_3` cleanly, then test `OpCommit` receipt refusals for `mail.reply`.
+        log.add(
+            "agent:ada",
+            "reply-2",
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", "msg_3"),
+                ("idempotency_key", "k-reply-2"),
+                ("recipient", "agent:bob"),
+                ("reply_to", "msg_1"),
+                ("subject", "Re: check"),
+                ("body_digest", "blake3:33"),
+            ]),
+        );
+        let mut store = copy(&log.records, 4);
+        let wrong_recipient = mail_send_receipt(
+            "msg_3",
+            "agent:ada",
+            "agent:cy",
+            "k-reply-2",
+            "blake3:33",
+            false,
+        );
+        let wrong_digest = mail_send_receipt(
+            "msg_3",
+            "agent:ada",
+            "agent:bob",
+            "k-reply-2",
+            "blake3:ff",
+            false,
+        );
+        let wrong_replayed = mail_send_receipt(
+            "msg_3",
+            "agent:ada",
+            "agent:bob",
+            "k-reply-2",
+            "blake3:33",
+            true,
+        );
+        let wrong_count = with(
+            mail_send_receipt(
+                "msg_3",
+                "agent:ada",
+                "agent:bob",
+                "k-reply-2",
+                "blake3:33",
+                false,
+            ),
+            "delivered_count",
+            JsonValue::Int(2),
+        );
+        let valid_commit_rcpt = with(
+            mail_send_receipt(
+                "msg_3",
+                "agent:ada",
+                "agent:bob",
+                "k-reply-2",
+                "blake3:33",
+                false,
+            ),
+            "reply_to",
+            JsonValue::str_val("msg_1"),
+        );
+        assert_all_refused_without_change(
+            &log,
+            &mut store,
+            &[
+                (
+                    "reply_commit_missing_receipt",
+                    "agent:ada",
+                    "reply-2",
+                    WitnessKind::OpCommit,
+                    object(&[("method", "mail.reply")]),
+                ),
+                (
+                    "reply_commit_wrong_recipient",
+                    "agent:ada",
+                    "reply-2",
+                    WitnessKind::OpCommit,
+                    with(
+                        object(&[("method", "mail.reply")]),
+                        "receipt",
+                        wrong_recipient,
+                    ),
+                ),
+                (
+                    "reply_commit_wrong_body_digest",
+                    "agent:ada",
+                    "reply-2",
+                    WitnessKind::OpCommit,
+                    with(object(&[("method", "mail.reply")]), "receipt", wrong_digest),
+                ),
+                (
+                    "reply_commit_replayed_true",
+                    "agent:ada",
+                    "reply-2",
+                    WitnessKind::OpCommit,
+                    with(
+                        object(&[("method", "mail.reply")]),
+                        "receipt",
+                        wrong_replayed,
+                    ),
+                ),
+                (
+                    "reply_commit_wrong_delivered_count",
+                    "agent:ada",
+                    "reply-2",
+                    WitnessKind::OpCommit,
+                    with(object(&[("method", "mail.reply")]), "receipt", wrong_count),
+                ),
+                (
+                    "reply_commit_cross_method_as_send",
+                    "agent:ada",
+                    "reply-2",
+                    WitnessKind::OpCommit,
+                    with(
+                        object(&[("method", "mail.send")]),
+                        "receipt",
+                        valid_commit_rcpt.clone(),
+                    ),
+                ),
+            ],
+        );
+
+        // 5. Commit `msg_3` (before ack), verify `request.done` before ack is refused.
+        log.add(
+            "agent:ada",
+            "reply-2",
+            WitnessKind::OpCommit,
+            with(
+                object(&[("method", "mail.reply")]),
+                "receipt",
+                valid_commit_rcpt,
+            ),
+        );
+        let mut store = copy(&log.records, 4);
+        let valid_replay_rcpt = with(
+            mail_send_receipt(
+                "msg_3",
+                "agent:ada",
+                "agent:bob",
+                "k-reply-2",
+                "blake3:33",
+                true,
+            ),
+            "reply_to",
+            JsonValue::str_val("msg_1"),
+        );
+        assert_all_refused_without_change(
+            &log,
+            &mut store,
+            &[(
+                "reply_replay_before_ack",
+                "agent:ada",
+                "reply-2-early-replay",
+                WitnessKind::SessionEvent,
+                with(
+                    object(&[("event", "request.done"), ("method", "mail.reply")]),
+                    "receipt",
+                    valid_replay_rcpt.clone(),
+                ),
+            )],
+        );
+
+        // 6. Ack `msg_3`, then verify malformed and cross-method `request.done` replays fail.
+        log.add(
+            "agent:ada",
+            "reply-2",
+            WitnessKind::MailAck,
+            object(&[("message_id", "msg_3")]),
+        );
+        let mut store = copy(&log.records, 4);
+        let replay_wrong_digest = mail_send_receipt(
+            "msg_3",
+            "agent:ada",
+            "agent:bob",
+            "k-reply-2",
+            "blake3:00",
+            true,
+        );
+        let replay_wrong_flag = mail_send_receipt(
+            "msg_3",
+            "agent:ada",
+            "agent:bob",
+            "k-reply-2",
+            "blake3:33",
+            false,
+        );
+        let replay_wrong_recipient = mail_send_receipt(
+            "msg_3",
+            "agent:ada",
+            "agent:cy",
+            "k-reply-2",
+            "blake3:33",
+            true,
+        );
+        let send_msg1_replay = mail_send_receipt(
+            "msg_1",
+            "agent:ada",
+            "agent:bob",
+            "k-shared",
+            "blake3:11",
+            true,
+        );
+        assert_all_refused_without_change(
+            &log,
+            &mut store,
+            &[
+                (
+                    "reply_replay_wrong_body_digest",
+                    "agent:ada",
+                    "reply-2-bad-1",
+                    WitnessKind::SessionEvent,
+                    with(
+                        object(&[("event", "request.done"), ("method", "mail.reply")]),
+                        "receipt",
+                        replay_wrong_digest,
+                    ),
+                ),
+                (
+                    "reply_replay_replayed_false",
+                    "agent:ada",
+                    "reply-2-bad-2",
+                    WitnessKind::SessionEvent,
+                    with(
+                        object(&[("event", "request.done"), ("method", "mail.reply")]),
+                        "receipt",
+                        replay_wrong_flag,
+                    ),
+                ),
+                (
+                    "reply_replay_wrong_recipient",
+                    "agent:ada",
+                    "reply-2-bad-3",
+                    WitnessKind::SessionEvent,
+                    with(
+                        object(&[("event", "request.done"), ("method", "mail.reply")]),
+                        "receipt",
+                        replay_wrong_recipient,
+                    ),
+                ),
+                (
+                    "reply_replay_reusing_original_op_id",
+                    "agent:ada",
+                    "reply-2",
+                    WitnessKind::SessionEvent,
+                    with(
+                        object(&[("event", "request.done"), ("method", "mail.reply")]),
+                        "receipt",
+                        valid_replay_rcpt.clone(),
+                    ),
+                ),
+                (
+                    "reply_replay_cross_method_as_send",
+                    "agent:ada",
+                    "reply-2-cross-send",
+                    WitnessKind::SessionEvent,
+                    with(
+                        object(&[("event", "request.done"), ("method", "mail.send")]),
+                        "receipt",
+                        valid_replay_rcpt.clone(),
+                    ),
+                ),
+                (
+                    "send_replay_cross_method_as_reply",
+                    "agent:ada",
+                    "send-1-cross-reply",
+                    WitnessKind::SessionEvent,
+                    with(
+                        object(&[("event", "request.done"), ("method", "mail.reply")]),
+                        "receipt",
+                        send_msg1_replay,
+                    ),
+                ),
+            ],
+        );
+
+        // 7. Valid `mail.reply` replay succeeds and matches the plane.
+        log.add(
+            "agent:ada",
+            "reply-2-replay",
+            WitnessKind::SessionEvent,
+            with(
+                object(&[("event", "request.done"), ("method", "mail.reply")]),
+                "receipt",
+                valid_replay_rcpt,
+            ),
+        );
+        let final_store = copy(&log.records, 4);
+        assert_eq!(
+            state(&final_store, log.records.len() as u64),
+            oracle(&log.records)
+        );
+    }
+
+    #[test]
+    fn v1_file_opened_as_v2_is_refused_before_reading() {
+        use crate::simdisk::SimDisk;
+
+        const V1_HOSTED_SQL: &str = "CREATE TABLE witness_meta (\
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\
+            applied_seq INTEGER NOT NULL,\
+            chain_hash TEXT NOT NULL,\
+            schema_version INTEGER NOT NULL\
+        );\
+        CREATE TABLE mail_admissions (\
+            op_id TEXT PRIMARY KEY,\
+            principal TEXT NOT NULL,\
+            has_session INTEGER NOT NULL CHECK (has_session IN (0, 1)),\
+            sender_session TEXT NOT NULL,\
+            idempotency_key TEXT NOT NULL,\
+            recipient TEXT NOT NULL,\
+            content_digest TEXT,\
+            message_id TEXT,\
+            UNIQUE (principal, has_session, sender_session, idempotency_key)\
+        );";
+        static V1_HOSTED_SCHEMA: Schema = Schema {
+            sql: V1_HOSTED_SQL,
+            version: 1,
+            tables: &[("witness_meta", "singleton"), ("mail_admissions", "op_id")],
+            genesis: GENESIS_HASH,
+        };
+
+        assert_eq!(SCHEMA.version, 2);
+        assert_eq!(SCOPED_SCHEMA.version, 2);
+
+        // Write a real version-1 file on `SimDisk` with a v1 `mail_admissions` row (no `method`).
+        let disk = SimDisk::default();
+        {
+            let v1_store = Store::open_on(&V1_HOSTED_SCHEMA, disk.clone(), "hosted-v1.db").unwrap();
+            assert_eq!(v1_store.cut().unwrap().seq, 0);
+            assert!(
+                v1_store
+                    .query(
+                        "INSERT INTO mail_admissions \
+                         (op_id, principal, has_session, sender_session, idempotency_key, recipient, content_digest, message_id) \
+                         VALUES ('op-v1', 'agent:ada', 1, 's-1', 'k-1', 'agent:bob', NULL, 'msg_1')",
+                    )
+                    .unwrap()
+                    .is_empty()
+            );
+            v1_store.checkpoint().unwrap();
+        }
+
+        // Opening that v1 file under current `SCHEMA` (version 2) MUST refuse immediately inside
+        // `Store::open_on` with "has to be rebuilt" before returning a handle or reading any table.
+        let err = Store::open_on(&SCHEMA, disk, "hosted-v1.db")
+            .err()
+            .expect("v1 file must be refused when opened under v2 SCHEMA");
+        assert!(
+            matches!(err, StoreError::Unusable(_)),
+            "expected StoreError::Unusable for v1 file, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("has to be rebuilt"),
+            "refusal message must say \"has to be rebuilt\", got: {msg}"
+        );
+
+        // Scoped copies likewise refuse version 1 with "has to be rebuilt".
+        let scoped = Store::new_scoped(&SCOPED_SCHEMA).unwrap();
+        assert!(
+            scoped
+                .query("UPDATE witness_meta SET schema_version = 1")
+                .unwrap()
+                .is_empty()
+        );
+        let serr = scoped
+            .scoped_position()
+            .expect_err("scoped copy with schema_version 1 must be refused");
+        assert!(matches!(serr, StoreError::Unusable(_)), "{serr:?}");
+        assert!(
+            serr.to_string().contains("has to be rebuilt"),
+            "scoped refusal must say \"has to be rebuilt\", got: {serr}"
+        );
+    }
+
+    #[test]
+    fn scoped_request_done_of_other_session_under_same_op_id_never_leaks() {
+        use hosted_plane::session::Caller;
+
+        // Hand-crafted log: today's server cannot write two `request.done` records under one
+        // `op_id` (one id belongs to one request, `docs/spec/hosted-plane.md:57`). Even on a
+        // hand-crafted log, `atlasd` must decide visibility from each `request.done` record's own
+        // `receipt.message_id`, matching `HostedAtlas`, and never leak another session's receipt.
+        let mut log = Log::new();
+        register_session(&mut log, "agent:ada", "s-1");
+        register_session(&mut log, "agent:ada", "s-2");
+        add_committed_mail(
+            &mut log,
+            "agent:ada",
+            Some("s-1"),
+            "send-s1",
+            "msg_1",
+            "k-s1-secret",
+            ("agent:bob", "subj-s1", "blake3:11"),
+        );
+        log.add(
+            "agent:ada",
+            "send-s1",
+            WitnessKind::MailAck,
+            object(&[("message_id", "msg_1")]),
+        );
+        add_committed_mail(
+            &mut log,
+            "agent:ada",
+            Some("s-2"),
+            "send-s2",
+            "msg_2",
+            "k-s2-secret",
+            ("agent:cy", "subj-s2", "blake3:22"),
+        );
+        log.add(
+            "agent:ada",
+            "send-s2",
+            WitnessKind::MailAck,
+            object(&[("message_id", "msg_2")]),
+        );
+
+        let r1 = mail_send_receipt(
+            "msg_1",
+            "agent:ada",
+            "agent:bob",
+            "k-s1-secret",
+            "blake3:11",
+            true,
+        );
+        let r2 = mail_send_receipt(
+            "msg_2",
+            "agent:ada",
+            "agent:cy",
+            "k-s2-secret",
+            "blake3:22",
+            true,
+        );
+        // Two `request.done` records sharing one `op_id`: seq 13 for `s-1` (`msg_1`),
+        // seq 14 for `s-2` (`msg_2`).
+        log.add(
+            "agent:ada",
+            "op-shared-replay",
+            WitnessKind::SessionEvent,
+            with(
+                object(&[("event", "request.done"), ("method", "mail.send")]),
+                "receipt",
+                r1,
+            ),
+        );
+        log.add(
+            "agent:ada",
+            "op-shared-replay",
+            WitnessKind::SessionEvent,
+            with(
+                object(&[("event", "request.done"), ("method", "mail.send")]),
+                "receipt",
+                r2,
+            ),
+        );
+
+        let full = copy(&log.records, 4);
+        let plane = HostedAtlas::rebuild_from_records(&log.records).unwrap();
+        let mut caller_s1 = Caller::local("agent:ada");
+        caller_s1.operator = false;
+        caller_s1.session = Some("s-1".to_owned());
+        let plane_s1 = plane.query_for(&caller_s1);
+        let scope_s1 = Scope {
+            principal: "agent:ada".to_owned(),
+            session: Some("s-1".to_owned()),
+        };
+        let scope_s2 = Scope {
+            principal: "agent:ada".to_owned(),
+            session: Some("s-2".to_owned()),
+        };
+
+        // `s-1` sees its own `request.done` (seq 13, `msg_1`) and NEVER sees `s-2`'s (seq 14, `msg_2`).
+        let scoped_s1 = assemble_scoped(&full, &scope_s1, None).unwrap();
+        assert_eq!(
+            scoped_s1.scoped_position().unwrap(),
+            plane_s1
+                .get("applied_seq")
+                .and_then(JsonValue::as_i64)
+                .unwrap(),
+            "s-1 visible count must match HostedAtlas (exclude s-2's request.done)"
+        );
+        let done_events_s1 = scoped_s1
+            .query("SELECT op_id, payload FROM events WHERE event = 'request.done' ORDER BY seq")
+            .unwrap();
+        assert_eq!(
+            done_events_s1.len(),
+            1,
+            "s-1 must see only its own request.done event, got {done_events_s1:?}"
+        );
+        let s1_payload = format!("{done_events_s1:?}");
+        assert!(s1_payload.contains("msg_1") && s1_payload.contains("k-s1-secret"));
+        assert!(
+            !s1_payload.contains("msg_2") && !s1_payload.contains("k-s2-secret"),
+            "s-1 events leaked s-2's request.done receipt: {s1_payload}"
+        );
+        let ops_s1 = scoped_s1
+            .query("SELECT op_id, receipt FROM operations WHERE op_id = 'op-shared-replay'")
+            .unwrap();
+        let ops_s1_text = format!("{ops_s1:?}");
+        assert!(
+            !ops_s1_text.contains("msg_2") && !ops_s1_text.contains("k-s2-secret"),
+            "s-1 operations leaked s-2's receipt: {ops_s1_text}"
+        );
+
+        // `s-2` cannot see seq 13 (`msg_1`), and because its `op-shared-replay` operation row's
+        // `intent_seq` points to hidden seq 13, assembly fails closed rather than leaking `msg_1`.
+        let err_s2 = assemble_scoped(&full, &scope_s2, None)
+            .err()
+            .expect("s-2 must fail closed when op-shared-replay references hidden seq 13");
+        assert!(
+            matches!(err_s2, AssembleError::Store(StoreError::Unusable(ref msg)) if msg.contains("references hidden record")),
+            "expected fail-closed hidden-record error for s-2, got {err_s2:?}"
+        );
+
+        // Once a later visible record appears after seq 14, `s-1`'s `op-shared-replay` row has
+        // `valid_to_seq = 14` (hidden), so `s-1` likewise fails closed rather than leaking seq 14.
+        register_session(&mut log, "agent:bob", "s-3");
+        let full_after = copy(&log.records, 4);
+        let err_s1_after = assemble_scoped(&full_after, &scope_s1, None)
+            .err()
+            .expect("s-1 must fail closed when valid_to_seq points to hidden seq 14");
+        assert!(
+            matches!(err_s1_after, AssembleError::Store(StoreError::Unusable(ref msg)) if msg.contains("references hidden record")),
+            "expected fail-closed hidden-record error for s-1 after seq 15, got {err_s1_after:?}"
+        );
+
+        // Same cross-session `request.done` check for `mail.reply` under one shared `op_id`.
+        let mut rlog = Log::new();
+        register_session(&mut rlog, "agent:ada", "s-1");
+        register_session(&mut rlog, "agent:ada", "s-2");
+        let rd1 = mail_delivery_content_digest(Some("msg_0"), "Re: s1", "blake3:a1");
+        rlog.add(
+            "agent:ada",
+            "reply-s1",
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", "mail.reply"),
+                ("idempotency_key", "rk-s1"),
+                ("recipient", "agent:bob"),
+                ("reply_to", "msg_0"),
+                ("sender_session", "s-1"),
+                ("mail_content_digest", &rd1),
+            ]),
+        );
+        rlog.add(
+            "agent:ada",
+            "reply-s1",
+            WitnessKind::MailIntent,
+            object(&[
+                ("message_id", "msg_1"),
+                ("idempotency_key", "rk-s1"),
+                ("recipient", "agent:bob"),
+            ]),
+        );
+        rlog.add(
+            "agent:ada",
+            "reply-s1",
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", "msg_1"),
+                ("idempotency_key", "rk-s1"),
+                ("recipient", "agent:bob"),
+                ("reply_to", "msg_0"),
+                ("subject", "Re: s1"),
+                ("body_digest", "blake3:a1"),
+            ]),
+        );
+        rlog.add(
+            "agent:ada",
+            "reply-s1",
+            WitnessKind::OpCommit,
+            with(
+                object(&[("method", "mail.reply")]),
+                "receipt",
+                with(
+                    mail_send_receipt(
+                        "msg_1",
+                        "agent:ada",
+                        "agent:bob",
+                        "rk-s1",
+                        "blake3:a1",
+                        false,
+                    ),
+                    "reply_to",
+                    JsonValue::str_val("msg_0"),
+                ),
+            ),
+        );
+        rlog.add(
+            "agent:ada",
+            "reply-s1",
+            WitnessKind::MailAck,
+            object(&[("message_id", "msg_1")]),
+        );
+        let rd2 = mail_delivery_content_digest(Some("msg_0"), "Re: s2", "blake3:a2");
+        rlog.add(
+            "agent:ada",
+            "reply-s2",
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", "mail.reply"),
+                ("idempotency_key", "rk-s2"),
+                ("recipient", "agent:cy"),
+                ("reply_to", "msg_0"),
+                ("sender_session", "s-2"),
+                ("mail_content_digest", &rd2),
+            ]),
+        );
+        rlog.add(
+            "agent:ada",
+            "reply-s2",
+            WitnessKind::MailIntent,
+            object(&[
+                ("message_id", "msg_2"),
+                ("idempotency_key", "rk-s2"),
+                ("recipient", "agent:cy"),
+            ]),
+        );
+        rlog.add(
+            "agent:ada",
+            "reply-s2",
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", "msg_2"),
+                ("idempotency_key", "rk-s2"),
+                ("recipient", "agent:cy"),
+                ("reply_to", "msg_0"),
+                ("subject", "Re: s2"),
+                ("body_digest", "blake3:a2"),
+            ]),
+        );
+        rlog.add(
+            "agent:ada",
+            "reply-s2",
+            WitnessKind::OpCommit,
+            with(
+                object(&[("method", "mail.reply")]),
+                "receipt",
+                with(
+                    mail_send_receipt(
+                        "msg_2",
+                        "agent:ada",
+                        "agent:cy",
+                        "rk-s2",
+                        "blake3:a2",
+                        false,
+                    ),
+                    "reply_to",
+                    JsonValue::str_val("msg_0"),
+                ),
+            ),
+        );
+        rlog.add(
+            "agent:ada",
+            "reply-s2",
+            WitnessKind::MailAck,
+            object(&[("message_id", "msg_2")]),
+        );
+        rlog.add(
+            "agent:ada",
+            "op-shared-reply-replay",
+            WitnessKind::SessionEvent,
+            with(
+                object(&[("event", "request.done"), ("method", "mail.reply")]),
+                "receipt",
+                with(
+                    mail_send_receipt(
+                        "msg_1",
+                        "agent:ada",
+                        "agent:bob",
+                        "rk-s1",
+                        "blake3:a1",
+                        true,
+                    ),
+                    "reply_to",
+                    JsonValue::str_val("msg_0"),
+                ),
+            ),
+        );
+        rlog.add(
+            "agent:ada",
+            "op-shared-reply-replay",
+            WitnessKind::SessionEvent,
+            with(
+                object(&[("event", "request.done"), ("method", "mail.reply")]),
+                "receipt",
+                with(
+                    mail_send_receipt("msg_2", "agent:ada", "agent:cy", "rk-s2", "blake3:a2", true),
+                    "reply_to",
+                    JsonValue::str_val("msg_0"),
+                ),
+            ),
+        );
+        let rfull = copy(&rlog.records, 4);
+        let rscoped_s1 = assemble_scoped(&rfull, &scope_s1, None).unwrap();
+        let rdone_s1 = rscoped_s1
+            .query("SELECT op_id, payload FROM events WHERE event = 'request.done' ORDER BY seq")
+            .unwrap();
+        assert_eq!(rdone_s1.len(), 1, "mail.reply s-1 leaked s-2: {rdone_s1:?}");
+        assert!(!format!("{rdone_s1:?}").contains("msg_2"));
+    }
+
+    #[test]
+    fn imported_mail_and_transcript_validation_table_matches_plane() {
+        use hosted_plane::migration::{MAIL_ARCHIVE_KIND, imported_mail_stable_id};
+
+        let b3 = |tag: &str| format!("blake3:{}", blake3::hash(tag.as_bytes()).to_hex());
+        let valid_file_digest = b3("table-file-77");
+        let valid_body_digest = b3("table-body-77");
+        let base_origin = || {
+            JsonValue::obj(vec![
+                ("archive_kind", JsonValue::str_val(MAIL_ARCHIVE_KIND)),
+                ("project_slug", JsonValue::str_val("frankenos")),
+                ("archive_message_id", JsonValue::Int(77)),
+                ("created", JsonValue::str_val("2026-12-26T12:00:00Z")),
+                ("path", JsonValue::str_val("messages/2026/12/77.md")),
+                (
+                    "file_digest",
+                    JsonValue::str_val(valid_file_digest.as_str()),
+                ),
+                ("claimed_sender", JsonValue::str_val("agent:ada")),
+                ("recipient_kind", JsonValue::str_val("to")),
+                ("thread_id", JsonValue::str_val("fos-lvb12.1")),
+                ("topic", JsonValue::str_val("atlas")),
+                ("importance", JsonValue::str_val("normal")),
+                ("ack_required", JsonValue::Bool(false)),
+            ])
+        };
+
+        struct MailSpec<'a> {
+            archive_kind: &'a str,
+            project_slug: &'a str,
+            recipient: &'a str,
+            subject: &'a str,
+            body_digest: &'a str,
+            override_id: Option<&'a str>,
+        }
+        let default_spec = || MailSpec {
+            archive_kind: MAIL_ARCHIVE_KIND,
+            project_slug: "frankenos",
+            recipient: "agent:bob",
+            subject: "subj",
+            body_digest: valid_body_digest.as_str(),
+            override_id: None,
+        };
+        let build_mail = |spec: MailSpec<'_>,
+                          origin_edit: &dyn Fn(&mut BTreeMap<String, JsonValue>),
+                          outer_edit: &dyn Fn(&mut BTreeMap<String, JsonValue>)|
+         -> WitnessRecord {
+            let mut origin = base_origin();
+            if let JsonValue::Object(ref mut m) = origin {
+                m.insert("archive_kind".into(), JsonValue::str_val(spec.archive_kind));
+                m.insert("project_slug".into(), JsonValue::str_val(spec.project_slug));
+                origin_edit(m);
+            }
+            let msg_id = match spec.override_id {
+                Some(id) => id.to_owned(),
+                None => imported_mail_stable_id(
+                    spec.archive_kind,
+                    spec.project_slug,
+                    77,
+                    spec.recipient,
+                ),
+            };
+            let mut payload = with(
+                object(&[
+                    ("message_id", &msg_id),
+                    ("idempotency_key", &msg_id),
+                    ("recipient", spec.recipient),
+                    ("subject", spec.subject),
+                    ("body_digest", spec.body_digest),
+                ]),
+                "imported",
+                origin,
+            );
+            if let JsonValue::Object(ref mut m) = payload {
+                outer_edit(m);
+            }
+            Log::new().next(
+                ARCHIVE_IMPORTER_PRINCIPAL,
+                &format!("op-{msg_id}"),
+                WitnessKind::MailDeliver,
+                payload,
+            )
+        };
+
+        let build_transcript = |first_time: &str, last_time: &str| -> WitnessRecord {
+            let fd = b3("table-tr-file");
+            let rec_id = imported_transcript_record_id("claude-code", "sess-1", 128, &fd);
+            let payload = JsonValue::obj(vec![
+                ("event", JsonValue::str_val("transcript.import")),
+                ("record_id", JsonValue::str_val(rec_id.as_str())),
+                ("program", JsonValue::str_val("claude-code")),
+                ("session_id", JsonValue::str_val("sess-1")),
+                ("first_time", JsonValue::str_val(first_time)),
+                ("last_time", JsonValue::str_val(last_time)),
+                (
+                    "line_counts",
+                    JsonValue::obj(vec![("user", JsonValue::Int(1))]),
+                ),
+                ("bytes", JsonValue::Int(128)),
+                ("file_digest", JsonValue::str_val(fd.as_str())),
+                ("posture", JsonValue::str_val("OBSERVE_ONLY")),
+                ("previous", JsonValue::Null),
+            ]);
+            Log::new().next(
+                ARCHIVE_IMPORTER_PRINCIPAL,
+                &format!("op-{rec_id}"),
+                WitnessKind::SessionEvent,
+                payload,
+            )
+        };
+
+        let noop = |_: &mut BTreeMap<String, JsonValue>| {};
+        let canonical_id = imported_mail_stable_id(MAIL_ARCHIVE_KIND, "frankenos", 77, "agent:bob");
+        let upper_id = format!(
+            "imp_mail_{}",
+            canonical_id
+                .strip_prefix("imp_mail_")
+                .unwrap()
+                .to_ascii_uppercase()
+        );
+        assert_ne!(upper_id, canonical_id);
+        let upper_file_digest = format!("blake3:{}", "A".repeat(64));
+        let upper_body_digest = format!("blake3:{}", "B".repeat(64));
+
+        // One row per previously missing check (plus valid baselines): both plane and atlasd must
+        // produce the exact same verdict on every row.
+        let cases: Vec<(&str, bool, WitnessRecord)> = vec![
+            (
+                "valid_imported_mail",
+                true,
+                build_mail(
+                    MailSpec {
+                        subject: "valid subject",
+                        ..default_spec()
+                    },
+                    &noop,
+                    &noop,
+                ),
+            ),
+            (
+                "wrong_archive_kind",
+                false,
+                build_mail(
+                    MailSpec {
+                        archive_kind: "agent-mail",
+                        ..default_spec()
+                    },
+                    &noop,
+                    &noop,
+                ),
+            ),
+            (
+                "empty_archive_kind",
+                false,
+                build_mail(
+                    MailSpec {
+                        archive_kind: "",
+                        ..default_spec()
+                    },
+                    &noop,
+                    &noop,
+                ),
+            ),
+            (
+                "empty_project_slug",
+                false,
+                build_mail(
+                    MailSpec {
+                        project_slug: "",
+                        ..default_spec()
+                    },
+                    &noop,
+                    &noop,
+                ),
+            ),
+            (
+                "dot_project_slug",
+                false,
+                build_mail(
+                    MailSpec {
+                        project_slug: ".",
+                        ..default_spec()
+                    },
+                    &noop,
+                    &noop,
+                ),
+            ),
+            (
+                "dotdot_project_slug",
+                false,
+                build_mail(
+                    MailSpec {
+                        project_slug: "..",
+                        ..default_spec()
+                    },
+                    &noop,
+                    &noop,
+                ),
+            ),
+            (
+                "slash_project_slug",
+                false,
+                build_mail(
+                    MailSpec {
+                        project_slug: "a/b",
+                        ..default_spec()
+                    },
+                    &noop,
+                    &noop,
+                ),
+            ),
+            (
+                "backslash_project_slug",
+                false,
+                build_mail(
+                    MailSpec {
+                        project_slug: "a\\b",
+                        ..default_spec()
+                    },
+                    &noop,
+                    &noop,
+                ),
+            ),
+            (
+                "non_padded_created_timestamp",
+                false,
+                build_mail(
+                    default_spec(),
+                    &|m| {
+                        m.insert("created".into(), JsonValue::str_val("2026-1-2T3:4:5Z"));
+                    },
+                    &noop,
+                ),
+            ),
+            (
+                "signed_year_created_timestamp",
+                false,
+                build_mail(
+                    default_spec(),
+                    &|m| {
+                        m.insert(
+                            "created".into(),
+                            JsonValue::str_val("+2026-01-02T03:04:05Z"),
+                        );
+                    },
+                    &noop,
+                ),
+            ),
+            (
+                "empty_path",
+                false,
+                build_mail(
+                    default_spec(),
+                    &|m| {
+                        m.insert("path".into(), JsonValue::str_val(""));
+                    },
+                    &noop,
+                ),
+            ),
+            (
+                "nul_in_path",
+                false,
+                build_mail(
+                    default_spec(),
+                    &|m| {
+                        m.insert("path".into(), JsonValue::str_val("messages/\0a.md"));
+                    },
+                    &noop,
+                ),
+            ),
+            (
+                "short_file_digest",
+                false,
+                build_mail(
+                    default_spec(),
+                    &|m| {
+                        m.insert("file_digest".into(), JsonValue::str_val("blake3:deadbeef"));
+                    },
+                    &noop,
+                ),
+            ),
+            (
+                "uppercase_file_digest",
+                false,
+                build_mail(
+                    default_spec(),
+                    &|m| {
+                        m.insert(
+                            "file_digest".into(),
+                            JsonValue::str_val(upper_file_digest.as_str()),
+                        );
+                    },
+                    &noop,
+                ),
+            ),
+            (
+                "empty_claimed_sender",
+                false,
+                build_mail(
+                    default_spec(),
+                    &|m| {
+                        m.insert("claimed_sender".into(), JsonValue::str_val(""));
+                    },
+                    &noop,
+                ),
+            ),
+            (
+                "nul_in_claimed_sender",
+                false,
+                build_mail(
+                    default_spec(),
+                    &|m| {
+                        m.insert("claimed_sender".into(), JsonValue::str_val("a\0b"));
+                    },
+                    &noop,
+                ),
+            ),
+            (
+                "invalid_recipient_kind",
+                false,
+                build_mail(
+                    default_spec(),
+                    &|m| {
+                        m.insert("recipient_kind".into(), JsonValue::str_val("forward"));
+                    },
+                    &noop,
+                ),
+            ),
+            (
+                "nul_in_thread_id",
+                false,
+                build_mail(
+                    default_spec(),
+                    &|m| {
+                        m.insert("thread_id".into(), JsonValue::str_val("th\0id"));
+                    },
+                    &noop,
+                ),
+            ),
+            (
+                "nul_in_topic",
+                false,
+                build_mail(
+                    default_spec(),
+                    &|m| {
+                        m.insert("topic".into(), JsonValue::str_val("top\0ic"));
+                    },
+                    &noop,
+                ),
+            ),
+            (
+                "empty_importance",
+                false,
+                build_mail(
+                    default_spec(),
+                    &|m| {
+                        m.insert("importance".into(), JsonValue::str_val(""));
+                    },
+                    &noop,
+                ),
+            ),
+            (
+                "extra_outer_payload_field",
+                false,
+                build_mail(default_spec(), &noop, &|m| {
+                    m.insert("body".into(), JsonValue::str_val("smuggled"));
+                }),
+            ),
+            (
+                "nul_in_recipient",
+                false,
+                build_mail(
+                    MailSpec {
+                        recipient: "agent:b\0ob",
+                        ..default_spec()
+                    },
+                    &noop,
+                    &noop,
+                ),
+            ),
+            (
+                "nul_in_subject",
+                false,
+                build_mail(
+                    MailSpec {
+                        subject: "sub\0ject",
+                        ..default_spec()
+                    },
+                    &noop,
+                    &noop,
+                ),
+            ),
+            (
+                "short_body_digest",
+                false,
+                build_mail(
+                    MailSpec {
+                        body_digest: "blake3:33",
+                        ..default_spec()
+                    },
+                    &noop,
+                    &noop,
+                ),
+            ),
+            (
+                "uppercase_body_digest",
+                false,
+                build_mail(
+                    MailSpec {
+                        body_digest: upper_body_digest.as_str(),
+                        ..default_spec()
+                    },
+                    &noop,
+                    &noop,
+                ),
+            ),
+            (
+                "non_canonical_stable_message_id",
+                false,
+                build_mail(
+                    MailSpec {
+                        override_id: Some("imp_mail_0123456789abcdef0123456789abcdef"),
+                        ..default_spec()
+                    },
+                    &noop,
+                    &noop,
+                ),
+            ),
+            (
+                "uppercase_stable_message_id",
+                false,
+                build_mail(
+                    MailSpec {
+                        override_id: Some(upper_id.as_str()),
+                        ..default_spec()
+                    },
+                    &noop,
+                    &noop,
+                ),
+            ),
+            (
+                "valid_transcript_import",
+                true,
+                build_transcript("2026-12-26T10:00:00Z", "2026-12-26T10:05:00Z"),
+            ),
+            (
+                "transcript_non_padded_first_time",
+                false,
+                build_transcript("2026-1-2T3:4:5Z", "2026-12-26T10:05:00Z"),
+            ),
+            (
+                "transcript_signed_year_last_time",
+                false,
+                build_transcript("2026-12-26T10:00:00Z", "+2026-12-26T10:05:00Z"),
+            ),
+        ];
+
+        let empty_digest = Store::new(&SCHEMA).unwrap().digest().unwrap();
+        let start = SCHEMA.start();
+        let mut mismatches = Vec::new();
+        for (label, want_ok, rec) in cases {
+            let plane_ok = HostedAtlas::rebuild_from_records(std::slice::from_ref(&rec)).is_ok();
+            let mut store = Store::new(&SCHEMA).unwrap();
+            let sql_ok = match project(&start, std::slice::from_ref(&rec)) {
+                Ok(steps) => store.apply(&start, &steps, |_, _| {}).is_ok(),
+                Err(_) => false,
+            };
+            if !sql_ok {
+                assert_eq!(
+                    store.digest().unwrap(),
+                    empty_digest,
+                    "store digest moved on refused case `{label}`"
+                );
+            }
+            if plane_ok != want_ok || sql_ok != want_ok || plane_ok != sql_ok {
+                mismatches.push(format!(
+                    "{label}: want={want_ok} plane={plane_ok} sql={sql_ok}"
+                ));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "imported validation table mismatches between HostedAtlas and atlasd: {mismatches:?}"
+        );
+    }
+
+    #[test]
+    fn schema_tables_match_sqlite_schema_and_digest_covers_imported_transcripts() {
+        let schemas: [(&str, &Schema, Store); 3] = [
+            ("hosted::SCHEMA", &SCHEMA, Store::new(&SCHEMA).unwrap()),
+            (
+                "hosted::SCOPED_SCHEMA",
+                &SCOPED_SCHEMA,
+                Store::new_scoped(&SCOPED_SCHEMA).unwrap(),
+            ),
+            (
+                "project::FIXTURE",
+                &crate::project::FIXTURE,
+                Store::new(&crate::project::FIXTURE).unwrap(),
+            ),
+        ];
+        for (label, schema, store) in schemas {
+            let mut actual: Vec<String> = store
+                .query(
+                    "SELECT name FROM sqlite_schema \
+                     WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                )
+                .unwrap()
+                .into_iter()
+                .map(|row| match row.first() {
+                    Some(SqliteValue::Text(name)) => name.to_string(),
+                    other => panic!("{label}: unexpected sqlite_schema row {other:?}"),
+                })
+                .collect();
+            actual.sort();
+
+            let mut listed: Vec<String> = schema
+                .tables
+                .iter()
+                .map(|(table, _)| (*table).to_owned())
+                .collect();
+            let unique: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
+            assert_eq!(
+                unique.len(),
+                listed.len(),
+                "{label}: duplicate table in Schema.tables: {listed:?}"
+            );
+            listed.sort();
+            assert_eq!(
+                listed, actual,
+                "{label}: Schema.tables must match sqlite_schema tables"
+            );
+            let _digest = store.digest().expect("Store::digest must read every table");
+        }
+
+        // Prove `Store::digest()` actually detects a change in `imported_transcripts`.
+        let file_digest = format!("blake3:{}", blake3::hash(b"tr-digest-check").to_hex());
+        let rec_id = imported_transcript_record_id("claude-code", "sess-digest", 512, &file_digest);
+        let mut log = Log::new();
+        log.add(
+            ARCHIVE_IMPORTER_PRINCIPAL,
+            &format!("op-{rec_id}"),
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("transcript.import")),
+                ("record_id", JsonValue::str_val(rec_id.as_str())),
+                ("program", JsonValue::str_val("claude-code")),
+                ("session_id", JsonValue::str_val("sess-digest")),
+                ("first_time", JsonValue::str_val("2026-12-26T10:00:00Z")),
+                ("last_time", JsonValue::str_val("2026-12-26T10:05:00Z")),
+                (
+                    "line_counts",
+                    JsonValue::obj(vec![("user", JsonValue::Int(1))]),
+                ),
+                ("bytes", JsonValue::Int(512)),
+                ("file_digest", JsonValue::str_val(file_digest.as_str())),
+                ("posture", JsonValue::str_val("OBSERVE_ONLY")),
+                ("previous", JsonValue::Null),
+            ]),
+        );
+        let store = copy(&log.records, 4);
+        let before = store.digest().unwrap();
+        assert!(
+            store
+                .query(
+                    "UPDATE imported_transcripts SET bytes = bytes + 1 WHERE valid_to_seq IS NULL"
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert_ne!(
+            store.digest().unwrap(),
+            before,
+            "Store::digest() must change when a row in imported_transcripts changes"
         );
     }
 }

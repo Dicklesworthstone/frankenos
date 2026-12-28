@@ -115,6 +115,10 @@ fn string<'a>(value: &'a J, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
 }
 
+fn is_valid_op_id(op_id: &str) -> bool {
+    !op_id.is_empty() && crate::reply::is_name(op_id)
+}
+
 fn negotiate_version(offered: Option<&J>) -> Option<&'static str> {
     let text = offered?.as_str()?;
     if text.is_empty() || !crate::reply::is_name(text) {
@@ -764,8 +768,12 @@ fn serve(
                                                 &empty,
                                             )
                                         })
-                                        .is_some_and(|(_, a)| {
-                                            a.get("dry_run") == Some(&J::Bool(true))
+                                        .is_some_and(|target| match target {
+                                            CalledTarget::Native { args, .. }
+                                            | CalledTarget::CompatLive { args, .. } => {
+                                                args.get("dry_run") == Some(&J::Bool(true))
+                                            }
+                                            CalledTarget::CompatUnsupported { .. } => false,
                                         });
                                     oversized_tool = Some((
                                         who.map(|w| w.principal.clone()),
@@ -876,12 +884,16 @@ fn serve(
                             let (principal, call_op, dry_run) =
                                 oversized_tool.unwrap_or((None, None, false));
                             let method = call_op.as_ref().and_then(|c| Method::named(&c.method));
-                            let op_id = call_op.as_ref().map(|c| c.op_id.as_str()).or_else(|| {
-                                reply
-                                    .get("result")
-                                    .and_then(|r| r.get("_meta"))
-                                    .and_then(|m| string(m, OP_ID_KEY))
-                            });
+                            let op_id = call_op
+                                .as_ref()
+                                .map(|c| c.op_id.as_str())
+                                .or_else(|| {
+                                    reply
+                                        .get("result")
+                                        .and_then(|r| r.get("_meta"))
+                                        .and_then(|m| string(m, OP_ID_KEY))
+                                })
+                                .filter(|oid| is_valid_op_id(oid));
                             let fallback = super::oversized_reply_fallback(
                                 env,
                                 principal.as_deref(),
@@ -1022,10 +1034,14 @@ fn choose_op(session: &Session, request: &J) -> Result<Option<CallOp>, DispatchO
             if !only(params, &["name", "arguments", "_meta"]) || args.as_object().is_none() {
                 return Ok(None);
             }
-            let Some((method, args)) = called(name, args, &empty) else {
+            let Some(target) = called(name, args, &empty) else {
                 return Ok(None);
             };
-            (method, args)
+            match target {
+                CalledTarget::Native { method, args } => (method, args),
+                CalledTarget::CompatLive { target, args, .. } => (target.contract().name, args),
+                CalledTarget::CompatUnsupported { target, args, .. } => (target, args),
+            }
         }
         Some("resources/read") => {
             if !only(params, &["uri", "_meta"]) {
@@ -1099,11 +1115,15 @@ fn refused_early(
     }
     if let Some(chosen) = call_op {
         fields.push(("method", J::str_val(&chosen.method)));
-        fields.push(("op_id", J::str_val(&chosen.op_id)));
+        if is_valid_op_id(&chosen.op_id) {
+            fields.push(("op_id", J::str_val(&chosen.op_id)));
+        }
     }
     let frame = J::obj(fields);
     let env = HostedState::refused_early("mcp", &frame, e);
-    let more = call_op.map(|chosen| J::obj(vec![(OP_ID_KEY, J::str_val(&chosen.op_id))]));
+    let more = call_op
+        .filter(|chosen| is_valid_op_id(&chosen.op_id))
+        .map(|chosen| J::obj(vec![(OP_ID_KEY, J::str_val(&chosen.op_id))]));
     Some(success(id, modern, result_of(env, more)))
 }
 
@@ -1472,23 +1492,109 @@ fn dispatch(
             let env = HostedState::ok_envelope(&key, posture, "mcp", found);
             return Some(success(reply_id, modern, result_of(env, None)));
         }
-        let Some((method, args)) = called(name, args, &empty) else {
+        let Some(target) = called(name, args, &empty) else {
             return Some(bad());
         };
         let Some(op_id) = call_op.map(|chosen| chosen.op_id.as_str()) else {
             return Some(bad());
         };
-        let request = J::obj(vec![
-            ("request_id", J::str_val(&key)),
-            ("principal", J::str_val(&who.principal)),
-            ("session", J::str_val(&who.secret)),
-            ("tool_participating", J::Bool(who.participating)),
-            ("op_id", J::str_val(op_id)),
-            ("method", J::str_val(method)),
-            ("args", args.clone()),
-        ]);
-        more = Some(J::obj(vec![(OP_ID_KEY, J::str_val(op_id))]));
-        host.answer("mcp", &request, false, from)
+        let valid_op = is_valid_op_id(op_id);
+        more = valid_op.then(|| J::obj(vec![(OP_ID_KEY, J::str_val(op_id))]));
+        let posture = MediationPosture::from_participating(who.participating);
+        let forward = |host: &mut HostedState, method: &str, args: J| {
+            let request = J::obj(vec![
+                ("request_id", J::str_val(&key)),
+                ("principal", J::str_val(&who.principal)),
+                ("session", J::str_val(&who.secret)),
+                ("tool_participating", J::Bool(who.participating)),
+                ("op_id", J::str_val(op_id)),
+                ("method", J::str_val(method)),
+                ("args", args),
+            ]);
+            host.answer("mcp", &request, false, from)
+        };
+        match target {
+            CalledTarget::Native { method, args } => forward(host, method, args.clone()),
+            CalledTarget::CompatLive {
+                alias,
+                target,
+                args,
+            } => {
+                let contract = target.contract();
+                let previews =
+                    contract.previews_itself() || (contract.dry_run && contract.authority.asks());
+                let dry_run_early = match args.get("dry_run") {
+                    None | Some(J::Bool(false)) => false,
+                    Some(J::Bool(true)) => !previews,
+                    Some(_) => true,
+                };
+                if !valid_op
+                    || args.as_object().is_none()
+                    || HostedState::validate_posture_claim(args).is_err()
+                    || dry_run_early
+                {
+                    forward(host, contract.name, args.clone())
+                } else {
+                    match crate::migration::translate_compat_args(
+                        alias,
+                        target,
+                        args,
+                        &who.principal,
+                        host.workspace_root.as_deref(),
+                        op_id,
+                    ) {
+                        Ok(native_args) => forward(host, contract.name, native_args),
+                        Err(err) => {
+                            let mut ev = vec![
+                                ("alias", J::str_val(alias)),
+                                ("target_method", J::str_val(contract.name)),
+                            ];
+                            if let Some(arg) = err.argument {
+                                ev.push(("argument", J::str_val(arg)));
+                            }
+                            let env = HostedState::err_envelope(
+                                &key,
+                                posture,
+                                "mcp",
+                                "INVALID_ARGUMENT",
+                                &err.message,
+                                J::obj(ev),
+                            );
+                            DispatchOutcome::Reply(Way::Out.reply(env, None))
+                        }
+                    }
+                }
+            }
+            CalledTarget::CompatUnsupported {
+                alias,
+                target,
+                args,
+            } => {
+                if !valid_op
+                    || args.as_object().is_none()
+                    || HostedState::validate_posture_claim(args).is_err()
+                {
+                    forward(host, target, args.clone())
+                } else {
+                    let msg = format!(
+                        "compatibility alias `{alias}` targets `{target}`, which is not yet supported on the hosted plane"
+                    );
+                    let evidence = J::obj(vec![
+                        ("alias", J::str_val(alias)),
+                        ("target_method", J::str_val(target)),
+                    ]);
+                    let env = HostedState::err_envelope(
+                        &key,
+                        posture,
+                        "mcp",
+                        "COMPAT_ALIAS_UNSUPPORTED",
+                        &msg,
+                        evidence,
+                    );
+                    DispatchOutcome::Reply(Way::Out.reply(env, None))
+                }
+            }
+        }
     } else if can_read && name == SITUATION {
         if string(args, "workspace") != Some("bound")
             || !only(args, &["workspace", "fields"])
@@ -1507,27 +1613,71 @@ fn dispatch(
     Some(success(reply_id, modern, result_of(env, more)))
 }
 
-/// Whether `name` names a tool or Nerve method defined by the gateway.
-/// Unknown tool names return protocol error `-32602`; defined names that this
-/// channel or caller may not use remain tool results with `isError: true`.
+/// Whether `name` names a tool, Nerve method, or §23.7 compatibility alias
+/// defined by the gateway. Unknown tool names return protocol error `-32602`;
+/// defined names that this channel or caller may not use (or unsupported
+/// compatibility aliases) remain tool results with `isError: true`.
 fn known_tool(name: &str) -> bool {
     matches!(name, SEARCH | INVOKE)
         || Method::of_tool(name).is_some()
         || Method::named(name).is_some()
+        || crate::migration::resolve_compat_alias(name).is_some()
+}
+
+/// Resolution of a `tools/call` target name (direct or via `fos_catalogue_invoke`).
+enum CalledTarget<'a> {
+    Native {
+        method: &'a str,
+        args: &'a J,
+    },
+    CompatLive {
+        alias: &'a str,
+        target: Method,
+        args: &'a J,
+    },
+    CompatUnsupported {
+        alias: &'a str,
+        target: &'static str,
+        args: &'a J,
+    },
 }
 
 /// The method and the arguments of a call. The tool `INVOKE` has both in its own
-/// arguments.
-fn called<'a>(name: &'a str, args: &'a J, none: &'a J) -> Option<(&'a str, &'a J)> {
+/// arguments. §23.7 compatibility aliases resolve to either their live Nerve
+/// target or an explicit unsupported marker naming both alias and target.
+fn called<'a>(name: &'a str, args: &'a J, none: &'a J) -> Option<CalledTarget<'a>> {
     let (name, args) = match name {
         INVOKE if only(args, &["name", "arguments"]) => {
-            (string(args, "name")?, args.get("arguments").unwrap_or(none))
+            let inner = match args.get("arguments") {
+                None | Some(J::Null) => none,
+                Some(inner) => inner,
+            };
+            (string(args, "name")?, inner)
         }
         INVOKE => return None,
         name => (name, args),
     };
-    let method = Method::of_tool(name).map(|method| method.contract().name);
-    Some((method.unwrap_or(name), args))
+    if let Some(method) = Method::of_tool(name) {
+        return Some(CalledTarget::Native {
+            method: method.contract().name,
+            args,
+        });
+    }
+    if let Some(target) = crate::migration::resolve_compat_alias(name) {
+        return Some(match Method::named(target) {
+            Some(method) => CalledTarget::CompatLive {
+                alias: name,
+                target: method,
+                args,
+            },
+            None => CalledTarget::CompatUnsupported {
+                alias: name,
+                target,
+                args,
+            },
+        });
+    }
+    Some(CalledTarget::Native { method: name, args })
 }
 
 /// An envelope as the result of a tool: for a program, and for a model that only
@@ -2806,8 +2956,19 @@ fn name_operation(who: &Who, request: &mut J) -> Option<NamedOp> {
         return None;
     }
     let args = params.get("arguments").unwrap_or(&empty);
-    let (method, args) = called(name, args, &empty)?;
-    let mutates = Method::named(method).is_some_and(|m| m.contract().effect != Effect::R0);
+    let (method, args, mutates) = match called(name, args, &empty)? {
+        CalledTarget::Native { method, args } => (
+            method,
+            args,
+            Method::named(method).is_some_and(|m| m.contract().effect != Effect::R0),
+        ),
+        CalledTarget::CompatLive { target, args, .. } => (
+            target.contract().name,
+            args,
+            target.contract().effect != Effect::R0,
+        ),
+        CalledTarget::CompatUnsupported { target, args, .. } => (target, args, false),
+    };
     if let Some(named) = params.get("_meta").and_then(|meta| meta.get(OP_ID_KEY)) {
         return named.as_str().map(|op_id| NamedOp {
             op_id: op_id.to_owned(),
@@ -9504,5 +9665,2495 @@ mod tests {
         let rep = parse_json(line.trim_end()).unwrap();
         assert_eq!(rep.get("id"), Some(&J::Int(11)), "{rep:?}");
         assert_eq!(jsonrpc_error_code(&rep), Some(-32601), "{rep:?}");
+    }
+
+    /// Hand-written §23.7 compatibility alias table `(legacy_name, target_method, is_live)`.
+    /// Kept separate from `crate::migration::COMPAT_ALIASES` so swapping or mistargeting rows
+    /// in production code turns the table and live-socket tests red.
+    const HANDWRITTEN_COMPAT_ALIASES: [(&str, &str, bool); 23] = [
+        ("macro_start_session", "session.start", false),
+        ("register_agent", "session.start", false),
+        ("ensure_project", "session.start", false),
+        ("send_message", "mail.send", true),
+        ("reply_message", "mail.reply", true),
+        ("fetch_inbox", "mail.inbox", true),
+        ("fetch_inbox_events", "mail.events", true),
+        ("acknowledge_message", "mail.ack", true),
+        ("mark_message_read", "mail.mark_read", true),
+        ("file_reservation_paths", "lease.acquire", true),
+        ("renew_file_reservations", "lease.renew", false),
+        ("release_file_reservations", "lease.release", false),
+        ("force_release_file_reservation", "lease.revoke", false),
+        ("check_file_reservation_conflicts", "lease.check", false),
+        ("acquire_build_slot", "slot.acquire", false),
+        ("renew_build_slot", "slot.renew", false),
+        ("release_build_slot", "slot.release", false),
+        ("request_contact", "mail.contact.request", false),
+        ("respond_contact", "mail.contact.respond", false),
+        ("set_contact_policy", "mail.contact.policy", false),
+        ("list_contacts", "mail.contact.list", false),
+        ("search_messages", "mail.search", false),
+        ("whois", "agent.show", false),
+    ];
+
+    /// `fos-lvb12.1` / `fos-u8ad`: walk all 23 hand-written §23.7 rows over the real
+    /// `mcp.sock` without reading expected targets from `COMPAT_ALIASES`. Each live alias
+    /// must match its hand-named native `fos_*` call bit-for-bit and produce its real
+    /// effect; each unimplemented alias must refuse as `isError: true` with
+    /// `COMPAT_ALIAS_UNSUPPORTED` (`class: "unsupported"`, exit code 15) naming both the
+    /// alias and target; unknown names stay `-32602`; `tools/list` omits aliases; and
+    /// observers without a session receive `PERMISSION_DENIED`.
+    #[test]
+    fn fos_lvb12_1_every_compat_alias_runs_native_or_refuses_unsupported_over_mcp_sock() {
+        const EXPECTED_ALIAS_ROWS: usize = 23;
+        const EXPECTED_LIVE_ROWS: usize = 7;
+        const EXPECTED_UNSUPPORTED_ROWS: usize = 16;
+
+        let expected_pairs: Vec<(&str, &str)> = HANDWRITTEN_COMPAT_ALIASES
+            .iter()
+            .map(|&(legacy, target, _)| (legacy, target))
+            .collect();
+        assert_eq!(
+            crate::migration::COMPAT_ALIASES,
+            expected_pairs.as_slice(),
+            "COMPAT_ALIASES drifted from hand-written 23-row table"
+        );
+
+        let (root_a, ws_a, srv_a, ann_secret_a) = start_workspace_plane("lvb12-alias");
+        let bob_secret_a = FosUnixClient::new(srv_a.nerve_socket().to_owned())
+            .secret_of("bob")
+            .unwrap();
+        srv_a.state().lock().unwrap().faults_mut().lease_clock_ms = Some(1_700_000_000_000);
+        let sock_a = srv_a.mcp_socket().to_path_buf();
+        let mut guard_a = PlaneGuard {
+            root: root_a,
+            ws: ws_a,
+            server: Some(srv_a),
+        };
+
+        let (root_n, ws_n, srv_n, ann_secret_n) = start_workspace_plane("lvb12-native");
+        let bob_secret_n = FosUnixClient::new(srv_n.nerve_socket().to_owned())
+            .secret_of("bob")
+            .unwrap();
+        srv_n.state().lock().unwrap().faults_mut().lease_clock_ms = Some(1_700_000_000_000);
+        let sock_n = srv_n.mcp_socket().to_path_buf();
+        let mut guard_n = PlaneGuard {
+            root: root_n,
+            ws: ws_n,
+            server: Some(srv_n),
+        };
+
+        let tool_req = |id: i64, op_id: &str, name: &str, arguments: J| {
+            J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(id)),
+                ("method", text("tools/call")),
+                (
+                    "params",
+                    J::obj(vec![
+                        ("name", text(name)),
+                        ("arguments", arguments),
+                        ("_meta", J::obj(vec![(OP_ID_KEY, text(op_id))])),
+                    ]),
+                ),
+            ])
+        };
+
+        // `tools/list` on an authenticated session omits all compat aliases.
+        let list_req = J::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", J::Int(1)),
+            ("method", text("tools/list")),
+        ]);
+        let session_list = request_as(&sock_a, ("ann", &ann_secret_a, true), &list_req).unwrap();
+        let listed_names: Vec<&str> = session_list
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(J::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|t| string(t, "name"))
+            .collect();
+        for (legacy, _, _) in HANDWRITTEN_COMPAT_ALIASES {
+            assert!(
+                !listed_names.contains(&legacy),
+                "compat alias `{legacy}` must not be listed in tools/list: {listed_names:?}"
+            );
+        }
+
+        let mut sent_msg_id = String::new();
+        let mut reply_msg_id = String::new();
+        let mut live_count = 0usize;
+        let mut unsupported_count = 0usize;
+
+        for (idx, (legacy, expected_target, expected_live)) in
+            HANDWRITTEN_COMPAT_ALIASES.into_iter().enumerate()
+        {
+            let rpc_id = (idx + 10) as i64;
+            let op_id = format!("op-alias-row-{idx}");
+            assert_eq!(
+                Method::named(expected_target).is_some(),
+                expected_live,
+                "liveness of `{legacy}` -> `{expected_target}` drifted"
+            );
+
+            if expected_live {
+                live_count += 1;
+                let live_method = Method::named(expected_target)
+                    .expect("live target from hand-written table must exist");
+                let native_tool = live_method.contract().tool_name();
+                let (who_a, who_n, alias_args, native_args) = match legacy {
+                    "send_message" => (
+                        ("ann", ann_secret_a.as_str(), true),
+                        ("ann", ann_secret_n.as_str(), true),
+                        J::obj(vec![
+                            ("to", J::Array(vec![text("bob")])),
+                            ("subject", text("alias-subj")),
+                            ("body_md", text("alias-body")),
+                            ("idempotency_key", text("k-row-send")),
+                        ]),
+                        J::obj(vec![
+                            ("recipient", text("bob")),
+                            ("subject", text("alias-subj")),
+                            ("body", text("alias-body")),
+                            ("idempotency_key", text("k-row-send")),
+                        ]),
+                    ),
+                    "reply_message" => (
+                        ("bob", bob_secret_a.as_str(), true),
+                        ("bob", bob_secret_n.as_str(), true),
+                        J::obj(vec![
+                            ("message_id", text(&sent_msg_id)),
+                            ("body_md", text("alias-reply")),
+                            ("idempotency_key", text("k-row-reply")),
+                        ]),
+                        J::obj(vec![
+                            ("message_id", text(&sent_msg_id)),
+                            ("body", text("alias-reply")),
+                            ("idempotency_key", text("k-row-reply")),
+                        ]),
+                    ),
+                    "fetch_inbox" => (
+                        ("bob", bob_secret_a.as_str(), true),
+                        ("bob", bob_secret_n.as_str(), true),
+                        J::obj(vec![
+                            ("after_cursor", text("0")),
+                            ("limit", J::Int(10)),
+                            ("include_bodies", J::Bool(true)),
+                        ]),
+                        J::obj(vec![
+                            ("after_cursor", text("0")),
+                            ("limit", J::Int(10)),
+                            ("include_bodies", J::Bool(true)),
+                        ]),
+                    ),
+                    "fetch_inbox_events" => (
+                        ("bob", bob_secret_a.as_str(), true),
+                        ("bob", bob_secret_n.as_str(), true),
+                        J::obj(vec![("after_cursor", text("0")), ("limit", J::Int(10))]),
+                        J::obj(vec![("after_cursor", text("0")), ("limit", J::Int(10))]),
+                    ),
+                    "acknowledge_message" => (
+                        ("bob", bob_secret_a.as_str(), true),
+                        ("bob", bob_secret_n.as_str(), true),
+                        J::obj(vec![
+                            ("message_id", text(&sent_msg_id)),
+                            ("idempotency_key", text("k-row-ack")),
+                        ]),
+                        J::obj(vec![
+                            ("message_id", text(&sent_msg_id)),
+                            ("idempotency_key", text("k-row-ack")),
+                        ]),
+                    ),
+                    "mark_message_read" => (
+                        ("ann", ann_secret_a.as_str(), true),
+                        ("ann", ann_secret_n.as_str(), true),
+                        J::obj(vec![
+                            ("message_id", text(&reply_msg_id)),
+                            ("idempotency_key", text("k-row-read")),
+                        ]),
+                        J::obj(vec![
+                            ("message_id", text(&reply_msg_id)),
+                            ("idempotency_key", text("k-row-read")),
+                        ]),
+                    ),
+                    "file_reservation_paths" => (
+                        ("ann", ann_secret_a.as_str(), true),
+                        ("ann", ann_secret_n.as_str(), true),
+                        J::obj(vec![
+                            ("paths", J::Array(vec![text("src/net/**")])),
+                            ("ttl_seconds", J::Int(120)),
+                            ("exclusive", J::Bool(true)),
+                            ("idempotency_key", text("k-row-lease")),
+                        ]),
+                        J::obj(vec![
+                            ("path", text("src/net")),
+                            ("ttl_ms", text("120000")),
+                            ("idempotency_key", text("k-row-lease")),
+                        ]),
+                    ),
+                    other => {
+                        panic!("unexpected live compat alias `{other}` -> `{expected_target}`")
+                    }
+                };
+
+                let alias_rep = request_as(
+                    &sock_a,
+                    who_a,
+                    &tool_req(rpc_id, &op_id, legacy, alias_args),
+                )
+                .unwrap();
+                let native_rep = request_as(
+                    &sock_n,
+                    who_n,
+                    &tool_req(rpc_id, &op_id, &native_tool, native_args),
+                )
+                .unwrap();
+                assert_eq!(
+                    alias_rep
+                        .get("result")
+                        .and_then(|r| r.get("isError"))
+                        .and_then(J::as_bool),
+                    Some(false),
+                    "live alias `{legacy}` -> `{expected_target}` failed: {alias_rep:?}"
+                );
+                assert_eq!(
+                    alias_rep, native_rep,
+                    "live alias `{legacy}` did not match native `{native_tool}` bit-for-bit"
+                );
+
+                let data = alias_rep
+                    .get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|e| e.get("data"))
+                    .expect("data");
+                if legacy == "send_message" {
+                    sent_msg_id = string(data, "message_id").unwrap().to_owned();
+                } else if legacy == "reply_message" {
+                    reply_msg_id = string(data, "message_id").unwrap().to_owned();
+                } else if legacy == "acknowledge_message" {
+                    assert_eq!(string(data, "acked_cursor"), Some("1"), "{alias_rep:?}");
+                    let bob_after_ack = request_as(
+                        &sock_a,
+                        ("bob", &bob_secret_a, true),
+                        &tool_req(150, "op-check-after-ack", "fetch_inbox", J::obj(vec![])),
+                    )
+                    .unwrap();
+                    let bob_data = bob_after_ack
+                        .get("result")
+                        .and_then(|r| r.get("structuredContent"))
+                        .and_then(|e| e.get("data"))
+                        .unwrap();
+                    assert_eq!(
+                        string(bob_data, "pending_count"),
+                        Some("0"),
+                        "{bob_after_ack:?}"
+                    );
+                    assert_eq!(
+                        string(bob_data, "acked_cursor"),
+                        Some("1"),
+                        "{bob_after_ack:?}"
+                    );
+                    assert!(
+                        bob_data
+                            .get("messages")
+                            .and_then(J::as_array)
+                            .unwrap()
+                            .is_empty(),
+                        "{bob_after_ack:?}"
+                    );
+                } else if legacy == "mark_message_read" {
+                    assert_eq!(data.get("read"), Some(&J::Bool(true)), "{alias_rep:?}");
+                    assert_eq!(string(data, "acked_cursor"), Some("0"), "{alias_rep:?}");
+                    let ann_after_read = request_as(
+                        &sock_a,
+                        ("ann", &ann_secret_a, true),
+                        &tool_req(151, "op-check-after-read", "fetch_inbox", J::obj(vec![])),
+                    )
+                    .unwrap();
+                    let ann_data = ann_after_read
+                        .get("result")
+                        .and_then(|r| r.get("structuredContent"))
+                        .and_then(|e| e.get("data"))
+                        .unwrap();
+                    assert_eq!(
+                        string(ann_data, "pending_count"),
+                        Some("1"),
+                        "{ann_after_read:?}"
+                    );
+                    assert_eq!(
+                        string(ann_data, "acked_cursor"),
+                        Some("0"),
+                        "{ann_after_read:?}"
+                    );
+                    let msgs = ann_data.get("messages").and_then(J::as_array).unwrap();
+                    assert_eq!(msgs.len(), 1, "{ann_after_read:?}");
+                    assert_eq!(
+                        msgs[0].get("read"),
+                        Some(&J::Bool(true)),
+                        "{ann_after_read:?}"
+                    );
+                }
+            } else {
+                unsupported_count += 1;
+                let rep = request_as(
+                    &sock_a,
+                    ("ann", &ann_secret_a, true),
+                    &tool_req(rpc_id, &op_id, legacy, J::obj(vec![])),
+                )
+                .unwrap();
+                assert!(
+                    rep.get("error").is_none(),
+                    "unsupported alias `{legacy}` must be tool result, not protocol error: {rep:?}"
+                );
+                let res = rep.get("result").expect("result");
+                assert_eq!(
+                    res.get("isError"),
+                    Some(&J::Bool(true)),
+                    "unsupported alias `{legacy}` must set isError=true: {rep:?}"
+                );
+                let env = res.get("structuredContent").expect("structuredContent");
+                assert_eq!(env.get("ok"), Some(&J::Bool(false)), "{rep:?}");
+                assert_eq!(
+                    crate::reply::exit_code(env),
+                    crate::reply::Class::Unsupported.exit_code(),
+                    "unsupported alias `{legacy}` must have exit class unsupported (15): {rep:?}"
+                );
+                let err = env.get("error").expect("error");
+                assert_eq!(
+                    string(err, "code"),
+                    Some("COMPAT_ALIAS_UNSUPPORTED"),
+                    "{rep:?}"
+                );
+                assert_eq!(string(err, "class"), Some("unsupported"), "{rep:?}");
+                assert_eq!(string(err, "wrote"), Some("none"), "{rep:?}");
+                let msg = string(err, "message").unwrap();
+                assert!(
+                    msg.contains(legacy) && msg.contains(expected_target),
+                    "unsupported refusal for `{legacy}` must name both `{legacy}` and `{expected_target}`: {msg}"
+                );
+                let ev = err.get("evidence").expect("evidence");
+                assert_eq!(string(ev, "alias"), Some(legacy), "{rep:?}");
+                assert_eq!(
+                    string(ev, "target_method"),
+                    Some(expected_target),
+                    "{rep:?}"
+                );
+            }
+        }
+
+        assert_eq!(live_count, EXPECTED_LIVE_ROWS);
+        assert_eq!(unsupported_count, EXPECTED_UNSUPPORTED_ROWS);
+        assert_eq!(live_count + unsupported_count, EXPECTED_ALIAS_ROWS);
+
+        // Native refusal parity: `bob` attempting to lease `ann`'s path via alias matches native
+        // `fos_lease_acquire` `LEASE_CONFLICT` bit-for-bit (while both planes have identical state).
+        let alias_conflict = request_as(
+            &sock_a,
+            ("bob", &bob_secret_a, true),
+            &tool_req(
+                201,
+                "op-lease-conflict",
+                "file_reservation_paths",
+                J::obj(vec![("paths", J::Array(vec![text("src/net/a.rs")]))]),
+            ),
+        )
+        .unwrap();
+        let native_conflict = request_as(
+            &sock_n,
+            ("bob", &bob_secret_n, true),
+            &tool_req(
+                201,
+                "op-lease-conflict",
+                "fos_lease_acquire",
+                J::obj(vec![("path", text("src/net/a.rs"))]),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            alias_conflict
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(true),
+            "{alias_conflict:?}"
+        );
+        assert_eq!(
+            alias_conflict
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("error"))
+                .and_then(|e| string(e, "code")),
+            Some("LEASE_CONFLICT"),
+            "{alias_conflict:?}"
+        );
+        assert_eq!(
+            alias_conflict, native_conflict,
+            "alias refusal must match native refusal bit-for-bit"
+        );
+
+        // Pure legacy `send_message` without `idempotency_key` succeeds using `op_id`.
+        let pure_send = request_as(
+            &sock_a,
+            ("ann", &ann_secret_a, true),
+            &tool_req(
+                200,
+                "op-pure-legacy-send",
+                "send_message",
+                J::obj(vec![
+                    ("to", J::Array(vec![text("bob")])),
+                    ("subject", text("pure")),
+                    ("body_md", text("no-idem-key")),
+                ]),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            pure_send
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{pure_send:?}"
+        );
+        assert_eq!(
+            pure_send
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("data"))
+                .and_then(|d| string(d, "idempotency_key")),
+            Some("op-pure-legacy-send"),
+            "{pure_send:?}"
+        );
+
+        // `fos_catalogue_invoke` routes compat aliases identically (live and unsupported).
+        let invoke_live = request_as(
+            &sock_a,
+            ("bob", &bob_secret_a, true),
+            &tool_req(
+                202,
+                "op-invoke-inbox",
+                INVOKE,
+                J::obj(vec![
+                    ("name", text("fetch_inbox")),
+                    ("arguments", J::obj(vec![("limit", J::Int(5))])),
+                ]),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            invoke_live
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{invoke_live:?}"
+        );
+        let invoke_unsup = request_as(
+            &sock_a,
+            ("ann", &ann_secret_a, true),
+            &tool_req(
+                203,
+                "op-invoke-whois",
+                INVOKE,
+                J::obj(vec![("name", text("whois"))]),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            invoke_unsup
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("error"))
+                .and_then(|e| string(e, "code")),
+            Some("COMPAT_ALIAS_UNSUPPORTED"),
+            "{invoke_unsup:?}"
+        );
+
+        // A tool name in no table stays JSON-RPC protocol error -32602.
+        let unknown = request_as(
+            &sock_a,
+            ("ann", &ann_secret_a, true),
+            &tool_req(204, "op-unknown", "not_in_any_table", J::obj(vec![])),
+        )
+        .unwrap();
+        assert_eq!(jsonrpc_error_code(&unknown), Some(-32602), "{unknown:?}");
+
+        // Observer without a session gets `PERMISSION_DENIED` on aliases (identical to native)
+        // and `-32602` on unknown tools.
+        let mut obs = opened(
+            &sock_a,
+            &[
+                J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(0)),
+                    ("method", text("initialize")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("protocolVersion", text(LEGACY)),
+                            ("capabilities", J::obj(vec![])),
+                            (
+                                "clientInfo",
+                                J::obj(vec![("name", text("obs")), ("version", text("1"))]),
+                            ),
+                        ]),
+                    ),
+                ]),
+                J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("method", text("notifications/initialized")),
+                ]),
+            ],
+        )
+        .unwrap();
+        let obs_list = mcp_rpc(&mut obs, &list_req);
+        let obs_listed: Vec<&str> = obs_list
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(J::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|t| string(t, "name"))
+            .collect();
+        assert_eq!(obs_listed, vec![SITUATION], "{obs_list:?}");
+
+        let obs_native = mcp_rpc(
+            &mut obs,
+            &tool_req(300, "op-obs-n", "fos_mail_send", J::obj(vec![])),
+        );
+        for (i, alias) in [
+            "send_message",
+            "fetch_inbox",
+            "file_reservation_paths",
+            "whois",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let obs_alias = mcp_rpc(
+                &mut obs,
+                &tool_req(300, &format!("op-obs-a-{i}"), alias, J::obj(vec![])),
+            );
+            assert_eq!(
+                obs_alias, obs_native,
+                "observer calling `{alias}` must match native PERMISSION_DENIED bit-for-bit"
+            );
+        }
+        let obs_unknown = mcp_rpc(
+            &mut obs,
+            &tool_req(305, "op-obs-u", "not_in_any_table", J::obj(vec![])),
+        );
+        assert_eq!(jsonrpc_error_code(&obs_unknown), Some(-32602));
+
+        assert!(guard_a.server.take().unwrap().shutdown().unwrap());
+        assert!(guard_n.server.take().unwrap().shutdown().unwrap());
+    }
+
+    /// `fos-lvb12.1`: swapping `acknowledge_message` and `mark_message_read` in
+    /// `COMPAT_ALIASES` must turn this test red: after `mark_message_read` the letter stays
+    /// in `bob`'s pending list and `acked_cursor` stays `"0"` while `read` flips to `true`;
+    /// after `acknowledge_message` the letter leaves `bob`'s pending list and `acked_cursor`
+    /// advances to `"1"`.
+    #[test]
+    fn fos_lvb12_1_ack_and_mark_read_have_distinct_real_effects_on_bob() {
+        let (root, ws, server, ann_secret) = start_workspace_plane("lvb12-ack-vs-read");
+        let bob_secret = FosUnixClient::new(server.nerve_socket().to_owned())
+            .secret_of("bob")
+            .unwrap();
+        let sock = server.mcp_socket().to_path_buf();
+        let mut guard = PlaneGuard {
+            root,
+            ws,
+            server: Some(server),
+        };
+        let call = |who: (&str, &str), id: i64, op_id: &str, name: &str, args: J| {
+            request_as(
+                &sock,
+                (who.0, who.1, true),
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(id)),
+                    ("method", text("tools/call")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("name", text(name)),
+                            ("arguments", args),
+                            ("_meta", J::obj(vec![(OP_ID_KEY, text(op_id))])),
+                        ]),
+                    ),
+                ]),
+            )
+            .unwrap()
+        };
+
+        let sent = call(
+            ("ann", &ann_secret),
+            1,
+            "op-ar-send",
+            "send_message",
+            J::obj(vec![
+                ("to", J::Array(vec![text("bob")])),
+                ("subject", text("check-effects")),
+                ("body_md", text("distinct-effects")),
+                ("idempotency_key", text("k-ar-send")),
+            ]),
+        );
+        let msg_id = sent
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|e| e.get("data"))
+            .and_then(|d| string(d, "message_id"))
+            .unwrap()
+            .to_owned();
+
+        let before = call(
+            ("bob", &bob_secret),
+            2,
+            "op-ar-in0",
+            "fetch_inbox",
+            J::obj(vec![]),
+        );
+        let d0 = before
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|e| e.get("data"))
+            .unwrap();
+        assert_eq!(string(d0, "pending_count"), Some("1"), "{before:?}");
+        assert_eq!(string(d0, "acked_cursor"), Some("0"), "{before:?}");
+        let m0 = d0.get("messages").and_then(J::as_array).unwrap();
+        assert_eq!(m0.len(), 1, "{before:?}");
+        assert_eq!(string(&m0[0], "message_id"), Some(msg_id.as_str()));
+        assert_eq!(m0[0].get("read"), Some(&J::Bool(false)), "{before:?}");
+
+        // `mark_message_read` marks the letter read without removing it from pending or moving acked_cursor.
+        let read_rep = call(
+            ("bob", &bob_secret),
+            3,
+            "op-ar-read",
+            "mark_message_read",
+            J::obj(vec![
+                ("message_id", text(&msg_id)),
+                ("idempotency_key", text("k-ar-read")),
+            ]),
+        );
+        let rd = read_rep
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|e| e.get("data"))
+            .unwrap();
+        assert_eq!(rd.get("read"), Some(&J::Bool(true)), "{read_rep:?}");
+        assert_eq!(string(rd, "acked_cursor"), Some("0"), "{read_rep:?}");
+
+        let after_read = call(
+            ("bob", &bob_secret),
+            4,
+            "op-ar-in1",
+            "fetch_inbox",
+            J::obj(vec![]),
+        );
+        let d1 = after_read
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|e| e.get("data"))
+            .unwrap();
+        assert_eq!(string(d1, "pending_count"), Some("1"), "{after_read:?}");
+        assert_eq!(string(d1, "acked_cursor"), Some("0"), "{after_read:?}");
+        let m1 = d1.get("messages").and_then(J::as_array).unwrap();
+        assert_eq!(m1.len(), 1, "{after_read:?}");
+        assert_eq!(string(&m1[0], "message_id"), Some(msg_id.as_str()));
+        assert_eq!(m1[0].get("read"), Some(&J::Bool(true)), "{after_read:?}");
+
+        // `acknowledge_message` removes the letter from pending and advances acked_cursor.
+        let ack_rep = call(
+            ("bob", &bob_secret),
+            5,
+            "op-ar-ack",
+            "acknowledge_message",
+            J::obj(vec![
+                ("message_id", text(&msg_id)),
+                ("idempotency_key", text("k-ar-ack")),
+            ]),
+        );
+        let ad = ack_rep
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|e| e.get("data"))
+            .unwrap();
+        assert_eq!(string(ad, "acked_cursor"), Some("1"), "{ack_rep:?}");
+        assert_eq!(
+            ad.get("already_acked"),
+            Some(&J::Bool(false)),
+            "{ack_rep:?}"
+        );
+
+        let after_ack = call(
+            ("bob", &bob_secret),
+            6,
+            "op-ar-in2",
+            "fetch_inbox",
+            J::obj(vec![]),
+        );
+        let d2 = after_ack
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|e| e.get("data"))
+            .unwrap();
+        assert_eq!(string(d2, "pending_count"), Some("0"), "{after_ack:?}");
+        assert_eq!(string(d2, "acked_cursor"), Some("1"), "{after_ack:?}");
+        assert!(
+            d2.get("messages").and_then(J::as_array).unwrap().is_empty(),
+            "{after_ack:?}"
+        );
+
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+    }
+
+    /// `fos-lvb12.1`: legacy arguments that would change behaviour (mismatched `sender_name`
+    /// or `agent_name`, wrong `project_key`, non-empty `cc`/`bcc`/`attachments`/
+    /// `attachment_paths`, non-normal `importance`, `true` flags, non-null `thread_id`/
+    /// `topic`/`since_ts`/`sender_token`/`reason`, custom `subject_prefix`, `exclusive: false`,
+    /// multi-recipient/multi-path, arbitrary globs, non-string `body_md`, invalid `after`)
+    /// are never silently dropped: each is refused by name with zero Witness writes, and
+    /// identity refusals explain channel-derived identity (§23.7).
+    #[test]
+    fn fos_lvb12_1_compat_alias_refuses_unhonourable_arguments_by_name() {
+        let (root, ws, server, ann_secret) = start_workspace_plane("lvb12-badargs");
+        let sock = server.mcp_socket().to_path_buf();
+        let mut guard = PlaneGuard {
+            root: root.clone(),
+            ws,
+            server: Some(server),
+        };
+        let log_len_before = read_log(&root).len();
+
+        let cases: Vec<(&str, &str, J, bool)> = vec![
+            (
+                "send_message",
+                "sender_name",
+                J::obj(vec![
+                    ("sender_name", text("bob")),
+                    ("to", J::Array(vec![text("carol")])),
+                    ("body_md", text("forged")),
+                ]),
+                true,
+            ),
+            (
+                "send_message",
+                "project_key",
+                J::obj(vec![
+                    ("project_key", text("/tmp/proj")),
+                    ("to", J::Array(vec![text("bob")])),
+                    ("body_md", text("hi")),
+                ]),
+                false,
+            ),
+            (
+                "send_message",
+                "cc",
+                J::obj(vec![
+                    ("to", J::Array(vec![text("bob")])),
+                    ("cc", J::Array(vec![text("carol")])),
+                    ("body_md", text("hi")),
+                ]),
+                false,
+            ),
+            (
+                "send_message",
+                "bcc",
+                J::obj(vec![
+                    ("to", J::Array(vec![text("bob")])),
+                    ("bcc", J::Array(vec![text("carol")])),
+                    ("body_md", text("hi")),
+                ]),
+                false,
+            ),
+            (
+                "send_message",
+                "attachments",
+                J::obj(vec![
+                    ("to", J::Array(vec![text("bob")])),
+                    ("attachments", J::Array(vec![text("a.png")])),
+                    ("body_md", text("hi")),
+                ]),
+                false,
+            ),
+            (
+                "send_message",
+                "attachment_paths",
+                J::obj(vec![
+                    ("to", J::Array(vec![text("bob")])),
+                    ("attachment_paths", J::Array(vec![text("a.png")])),
+                    ("body_md", text("hi")),
+                ]),
+                false,
+            ),
+            (
+                "send_message",
+                "importance",
+                J::obj(vec![
+                    ("to", J::Array(vec![text("bob")])),
+                    ("importance", text("urgent")),
+                    ("body_md", text("hi")),
+                ]),
+                false,
+            ),
+            (
+                "send_message",
+                "thread_id",
+                J::obj(vec![
+                    ("to", J::Array(vec![text("bob")])),
+                    ("thread_id", text("bd-1")),
+                    ("body_md", text("hi")),
+                ]),
+                false,
+            ),
+            (
+                "send_message",
+                "topic",
+                J::obj(vec![
+                    ("to", J::Array(vec![text("bob")])),
+                    ("topic", text("ops")),
+                    ("body_md", text("hi")),
+                ]),
+                false,
+            ),
+            (
+                "send_message",
+                "sender_token",
+                J::obj(vec![
+                    ("to", J::Array(vec![text("bob")])),
+                    ("sender_token", text("tok")),
+                    ("body_md", text("hi")),
+                ]),
+                false,
+            ),
+            (
+                "send_message",
+                "ack_required",
+                J::obj(vec![
+                    ("to", J::Array(vec![text("bob")])),
+                    ("ack_required", J::Bool(true)),
+                    ("body_md", text("hi")),
+                ]),
+                false,
+            ),
+            (
+                "send_message",
+                "convert_images",
+                J::obj(vec![
+                    ("to", J::Array(vec![text("bob")])),
+                    ("convert_images", J::Bool(true)),
+                    ("body_md", text("hi")),
+                ]),
+                false,
+            ),
+            (
+                "send_message",
+                "auto_contact_if_blocked",
+                J::obj(vec![
+                    ("to", J::Array(vec![text("bob")])),
+                    ("auto_contact_if_blocked", J::Bool(true)),
+                    ("body_md", text("hi")),
+                ]),
+                false,
+            ),
+            (
+                "send_message",
+                "broadcast",
+                J::obj(vec![
+                    ("to", J::Array(vec![text("bob")])),
+                    ("broadcast", J::Bool(true)),
+                    ("body_md", text("hi")),
+                ]),
+                false,
+            ),
+            (
+                "send_message",
+                "body_md",
+                J::obj(vec![
+                    ("to", J::Array(vec![text("bob")])),
+                    ("body_md", J::Int(42)),
+                ]),
+                false,
+            ),
+            (
+                "send_message",
+                "to",
+                J::obj(vec![
+                    ("to", J::Array(vec![text("bob"), text("carol")])),
+                    ("body_md", text("hi")),
+                ]),
+                false,
+            ),
+            (
+                "reply_message",
+                "sender_name",
+                J::obj(vec![
+                    ("sender_name", text("bob")),
+                    ("message_id", text("msg_1")),
+                    ("body_md", text("r")),
+                ]),
+                true,
+            ),
+            (
+                "reply_message",
+                "subject_prefix",
+                J::obj(vec![
+                    ("message_id", text("msg_1")),
+                    ("body_md", text("r")),
+                    ("subject_prefix", text("Fwd:")),
+                ]),
+                false,
+            ),
+            (
+                "reply_message",
+                "subject_prefix",
+                J::obj(vec![
+                    ("message_id", text("msg_1")),
+                    ("body_md", text("r")),
+                    ("subject_prefix", text("Re: ")),
+                ]),
+                false,
+            ),
+            (
+                "reply_message",
+                "to",
+                J::obj(vec![
+                    ("message_id", text("msg_1")),
+                    ("to", J::Array(vec![text("carol")])),
+                    ("body_md", text("r")),
+                ]),
+                false,
+            ),
+            (
+                "fetch_inbox",
+                "agent_name",
+                J::obj(vec![("agent_name", text("bob"))]),
+                true,
+            ),
+            (
+                "fetch_inbox",
+                "since_ts",
+                J::obj(vec![("since_ts", text("2026-01-01T00:00:00Z"))]),
+                false,
+            ),
+            (
+                "fetch_inbox",
+                "urgent_only",
+                J::obj(vec![("urgent_only", J::Bool(true))]),
+                false,
+            ),
+            (
+                "fetch_inbox",
+                "unread_only",
+                J::obj(vec![("unread_only", J::Bool(true))]),
+                false,
+            ),
+            (
+                "fetch_inbox",
+                "ack_overdue_only",
+                J::obj(vec![("ack_overdue_only", J::Bool(true))]),
+                false,
+            ),
+            (
+                "fetch_inbox",
+                "mark_read",
+                J::obj(vec![("mark_read", J::Bool(true))]),
+                false,
+            ),
+            (
+                "fetch_inbox_events",
+                "include_bodies",
+                J::obj(vec![("include_bodies", J::Bool(true))]),
+                false,
+            ),
+            (
+                "fetch_inbox_events",
+                "position_now",
+                J::obj(vec![("position_now", J::Bool(true))]),
+                false,
+            ),
+            (
+                "fetch_inbox_events",
+                "after",
+                J::obj(vec![("after", J::Int(-1))]),
+                false,
+            ),
+            (
+                "fetch_inbox_events",
+                "after",
+                J::obj(vec![("after_cursor", text("0")), ("after", J::Int(0))]),
+                false,
+            ),
+            (
+                "acknowledge_message",
+                "agent_name",
+                J::obj(vec![
+                    ("agent_name", text("bob")),
+                    ("message_id", text("msg_1")),
+                ]),
+                true,
+            ),
+            (
+                "mark_message_read",
+                "project_key",
+                J::obj(vec![
+                    ("project_key", text("/tmp/proj")),
+                    ("message_id", text("msg_1")),
+                ]),
+                false,
+            ),
+            (
+                "file_reservation_paths",
+                "agent_name",
+                J::obj(vec![
+                    ("agent_name", text("bob")),
+                    ("paths", J::Array(vec![text("src/a")])),
+                ]),
+                true,
+            ),
+            (
+                "file_reservation_paths",
+                "exclusive",
+                J::obj(vec![
+                    ("paths", J::Array(vec![text("src/a")])),
+                    ("exclusive", J::Bool(false)),
+                ]),
+                false,
+            ),
+            (
+                "file_reservation_paths",
+                "reason",
+                J::obj(vec![
+                    ("paths", J::Array(vec![text("src/a")])),
+                    ("reason", text("bd-1")),
+                ]),
+                false,
+            ),
+            (
+                "file_reservation_paths",
+                "paths",
+                J::obj(vec![(
+                    "paths",
+                    J::Array(vec![text("src/a"), text("src/b")]),
+                )]),
+                false,
+            ),
+            (
+                "file_reservation_paths",
+                "paths",
+                J::obj(vec![("paths", J::Array(vec![text("src/**/*.rs")]))]),
+                false,
+            ),
+            (
+                "file_reservation_paths",
+                "ttl_seconds",
+                J::obj(vec![
+                    ("paths", J::Array(vec![text("src/a")])),
+                    ("ttl_seconds", J::Int(-5)),
+                ]),
+                false,
+            ),
+        ];
+
+        for (idx, (alias, expected_arg, args, is_identity)) in cases.into_iter().enumerate() {
+            let req = J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int((idx + 1) as i64)),
+                ("method", text("tools/call")),
+                (
+                    "params",
+                    J::obj(vec![
+                        ("name", text(alias)),
+                        ("arguments", args),
+                        (
+                            "_meta",
+                            J::obj(vec![(OP_ID_KEY, text(&format!("op-bad-{idx}")))]),
+                        ),
+                    ]),
+                ),
+            ]);
+            let rep = request_as(&sock, ("ann", &ann_secret, true), &req).unwrap();
+            let res = rep.get("result").expect("tool result");
+            assert_eq!(
+                res.get("isError"),
+                Some(&J::Bool(true)),
+                "alias `{alias}` with `{expected_arg}` must fail: {rep:?}"
+            );
+            let err = res
+                .get("structuredContent")
+                .and_then(|e| e.get("error"))
+                .expect("error");
+            assert_eq!(string(err, "code"), Some("INVALID_ARGUMENT"), "{rep:?}");
+            assert_eq!(string(err, "wrote"), Some("none"), "{rep:?}");
+            let msg = string(err, "message").unwrap();
+            assert!(
+                msg.contains(expected_arg),
+                "refusal for `{alias}` must name `{expected_arg}`: {msg}"
+            );
+            if is_identity {
+                assert!(
+                    msg.contains("channel") && msg.contains("cannot be chosen"),
+                    "identity refusal for `{alias}`/`{expected_arg}` must explain channel identity: {msg}"
+                );
+            }
+            assert_eq!(
+                err.get("evidence").and_then(|e| string(e, "argument")),
+                Some(expected_arg),
+                "{rep:?}"
+            );
+        }
+
+        assert_eq!(
+            read_log(&root).len(),
+            log_len_before,
+            "refused compat alias calls must append zero Witness records"
+        );
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+    }
+
+    /// `fos-lvb12.1`: calling compatibility aliases over the live MCP socket (both legacy
+    /// and `2026-07-28`) shows a stranger (`bob`) nothing that the native tools hide:
+    /// `bob`'s replies are bit-for-bit identical to native calls AND bit-for-bit identical
+    /// between a world where `ann` never wrote and a world with `ann` <-> `carol` private mail.
+    #[test]
+    fn fos_lvb12_1_compat_alias_hides_from_stranger_everything_native_hides() {
+        let run_world = |tag: &str, with_hidden_mail: bool| -> Vec<J> {
+            let (root, ws, server, ann_secret) = start_workspace_plane(tag);
+            let fos = FosUnixClient::new(server.nerve_socket().to_owned());
+            fos.introduce("carol").unwrap();
+            let bob_secret = fos.secret_of("bob").unwrap();
+            let carol_secret = fos.secret_of("carol").unwrap();
+            let sock = server.mcp_socket().to_path_buf();
+            let mut guard = PlaneGuard {
+                root,
+                ws,
+                server: Some(server),
+            };
+
+            let call = |who: (&str, &str), id: i64, op_id: &str, name: &str, args: J| {
+                request_as(
+                    &sock,
+                    (who.0, who.1, true),
+                    &J::obj(vec![
+                        ("jsonrpc", text("2.0")),
+                        ("id", J::Int(id)),
+                        ("method", text("tools/call")),
+                        (
+                            "params",
+                            J::obj(vec![
+                                ("name", text(name)),
+                                ("arguments", args),
+                                ("_meta", J::obj(vec![(OP_ID_KEY, text(op_id))])),
+                            ]),
+                        ),
+                    ]),
+                )
+                .unwrap()
+            };
+
+            let mut target_msg_id = "msg_1".to_owned();
+            if with_hidden_mail {
+                let s1 = call(
+                    ("ann", &ann_secret),
+                    1,
+                    "op-h-s1",
+                    "send_message",
+                    J::obj(vec![
+                        ("to", J::Array(vec![text("carol")])),
+                        ("subject", text("secret-subject-xyz")),
+                        ("body_md", text("secret-body-xyz")),
+                        ("idempotency_key", text("k-h-1")),
+                    ]),
+                );
+                assert_eq!(
+                    s1.get("result")
+                        .and_then(|r| r.get("isError"))
+                        .and_then(J::as_bool),
+                    Some(false),
+                    "{s1:?}"
+                );
+                target_msg_id = s1
+                    .get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|e| e.get("data"))
+                    .and_then(|d| string(d, "message_id"))
+                    .unwrap()
+                    .to_owned();
+                let r1 = call(
+                    ("carol", &carol_secret),
+                    2,
+                    "op-h-r1",
+                    "reply_message",
+                    J::obj(vec![
+                        ("message_id", text(&target_msg_id)),
+                        ("body_md", text("secret-reply-xyz")),
+                        ("idempotency_key", text("k-h-2")),
+                    ]),
+                );
+                assert_eq!(
+                    r1.get("result")
+                        .and_then(|r| r.get("isError"))
+                        .and_then(J::as_bool),
+                    Some(false),
+                    "{r1:?}"
+                );
+            }
+
+            let pairs: Vec<(&str, &str, &str, J, J)> = vec![
+                (
+                    "op-str-inbox",
+                    "fetch_inbox",
+                    "fos_mail_inbox",
+                    J::obj(vec![]),
+                    J::obj(vec![]),
+                ),
+                (
+                    "op-str-events",
+                    "fetch_inbox_events",
+                    "fos_mail_events",
+                    J::obj(vec![]),
+                    J::obj(vec![]),
+                ),
+                (
+                    "op-str-reply",
+                    "reply_message",
+                    "fos_mail_reply",
+                    J::obj(vec![
+                        ("message_id", text(&target_msg_id)),
+                        ("body_md", text("probe")),
+                    ]),
+                    J::obj(vec![
+                        ("message_id", text(&target_msg_id)),
+                        ("body", text("probe")),
+                    ]),
+                ),
+                (
+                    "op-str-ack",
+                    "acknowledge_message",
+                    "fos_mail_ack",
+                    J::obj(vec![("message_id", text(&target_msg_id))]),
+                    J::obj(vec![("message_id", text(&target_msg_id))]),
+                ),
+                (
+                    "op-str-read",
+                    "mark_message_read",
+                    "fos_mail_mark_read",
+                    J::obj(vec![("message_id", text(&target_msg_id))]),
+                    J::obj(vec![("message_id", text(&target_msg_id))]),
+                ),
+            ];
+
+            let mut bob_answers = Vec::new();
+            for (idx, (op_id, alias, native, alias_args, native_args)) in
+                pairs.into_iter().enumerate()
+            {
+                let rpc_id = (10 + idx) as i64;
+                let a = call(("bob", &bob_secret), rpc_id, op_id, alias, alias_args);
+                let n = call(("bob", &bob_secret), rpc_id, op_id, native, native_args);
+                assert_eq!(
+                    a, n,
+                    "stranger bob got different reply on `{alias}` vs `{native}` (hidden={with_hidden_mail})"
+                );
+                let wire = a.to_canonical_string();
+                assert!(!wire.contains("secret-subject-xyz"), "{wire}");
+                assert!(!wire.contains("secret-body-xyz"), "{wire}");
+                assert!(!wire.contains("secret-reply-xyz"), "{wire}");
+                bob_answers.push(a);
+            }
+
+            // Also check stateless 2026-07-28 MCP for stranger bob on `fetch_inbox`.
+            let mut peer = opened(&sock, &[]).unwrap();
+            let modern_meta = J::obj(vec![
+                (VERSION_KEY, text(MODERN)),
+                (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                (SESSION_KEY, session_of("bob", &bob_secret, true)),
+                (OP_ID_KEY, text("op-str-modern-inbox")),
+            ]);
+            let modern_alias = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(99)),
+                    ("method", text("tools/call")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("name", text("fetch_inbox")),
+                            ("arguments", J::obj(vec![])),
+                            ("_meta", modern_meta.clone()),
+                        ]),
+                    ),
+                ]),
+            );
+            let modern_native = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(99)),
+                    ("method", text("tools/call")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("name", text("fos_mail_inbox")),
+                            ("arguments", J::obj(vec![])),
+                            ("_meta", modern_meta),
+                        ]),
+                    ),
+                ]),
+            );
+            assert_eq!(modern_alias, modern_native);
+            bob_answers.push(modern_alias);
+
+            // Forged identity probes via legacy aliases must also return identical refusals.
+            bob_answers.push(call(
+                ("bob", &bob_secret),
+                100,
+                "op-str-forge-inbox",
+                "fetch_inbox",
+                J::obj(vec![("agent_name", text("ann"))]),
+            ));
+            bob_answers.push(call(
+                ("bob", &bob_secret),
+                101,
+                "op-str-forge-send",
+                "send_message",
+                J::obj(vec![
+                    ("sender_name", text("ann")),
+                    ("to", J::Array(vec![text("carol")])),
+                    ("body_md", text("forged")),
+                ]),
+            ));
+
+            assert!(guard.server.take().unwrap().shutdown().unwrap());
+            bob_answers
+        };
+
+        let world_empty = run_world("lvb12-str-empty", false);
+        let world_hidden = run_world("lvb12-str-hidden", true);
+        assert_eq!(
+            world_empty, world_hidden,
+            "stranger bob's compatibility-alias replies diverged when ann exchanged private mail with carol"
+        );
+    }
+
+    /// `fos-lvb12.1` (`#59859`): each of the 7 live tools called with its required legacy
+    /// arguments (`project_key` resolving to the served workspace, including via symlink and
+    /// non-canonical spelling, and `sender_name`/`agent_name` matching the channel principal,
+    /// plus repeat-what-holds defaults) matches the native tool bit-for-bit; each of the 7
+    /// called with another principal or another project is refused by name, writes nothing,
+    /// and discloses neither the served workspace path nor whether the named principal or
+    /// path exists.
+    #[test]
+    fn fos_lvb12_1_legacy_required_args_accepted_and_mismatches_refused_blindly() {
+        struct AuxDir(PathBuf);
+        impl Drop for AuxDir {
+            fn drop(&mut self) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort test cleanup on drop"
+                )]
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let (root_a, ws_a, srv_a, ann_secret_a) = start_workspace_plane("lvb12-req-alias");
+        let bob_secret_a = FosUnixClient::new(srv_a.nerve_socket().to_owned())
+            .secret_of("bob")
+            .unwrap();
+        srv_a.state().lock().unwrap().faults_mut().lease_clock_ms = Some(1_700_000_000_000);
+        let sock_a = srv_a.mcp_socket().to_path_buf();
+
+        let aux = root_a.with_extension("aux");
+        fs::create_dir(&aux).unwrap();
+        let _aux_guard = AuxDir(aux.clone());
+        let ws_link = aux.join("ws-link");
+        std::os::unix::fs::symlink(&ws_a, &ws_link).unwrap();
+        let other_dir = aux.join("other-ws");
+        fs::create_dir(&other_dir).unwrap();
+        let missing_dir = aux.join("no-such-ws");
+
+        let ws_a_str = ws_a.to_str().unwrap().to_owned();
+        let ws_link_str = ws_link.to_str().unwrap().to_owned();
+        let ws_dot_str = ws_a.join(".").to_str().unwrap().to_owned();
+        let other_dir_str = other_dir.to_str().unwrap().to_owned();
+        let missing_dir_str = missing_dir.to_str().unwrap().to_owned();
+
+        let mut guard_a = PlaneGuard {
+            root: root_a.clone(),
+            ws: ws_a,
+            server: Some(srv_a),
+        };
+
+        let (root_n, ws_n, srv_n, ann_secret_n) = start_workspace_plane("lvb12-req-native");
+        let bob_secret_n = FosUnixClient::new(srv_n.nerve_socket().to_owned())
+            .secret_of("bob")
+            .unwrap();
+        srv_n.state().lock().unwrap().faults_mut().lease_clock_ms = Some(1_700_000_000_000);
+        let sock_n = srv_n.mcp_socket().to_path_buf();
+        let mut guard_n = PlaneGuard {
+            root: root_n,
+            ws: ws_n,
+            server: Some(srv_n),
+        };
+
+        let tool_req = |id: i64, op_id: &str, name: &str, arguments: J| {
+            J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(id)),
+                ("method", text("tools/call")),
+                (
+                    "params",
+                    J::obj(vec![
+                        ("name", text(name)),
+                        ("arguments", arguments),
+                        ("_meta", J::obj(vec![(OP_ID_KEY, text(op_id))])),
+                    ]),
+                ),
+            ])
+        };
+
+        let assert_ok = |rep: &J, label: &str| {
+            assert_eq!(
+                rep.get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(J::as_bool),
+                Some(false),
+                "{label} must succeed: {rep:?}"
+            );
+        };
+
+        // Part A: all 7 live tools with their required legacy arguments + no-op defaults.
+        let send_alias = request_as(
+            &sock_a,
+            ("ann", &ann_secret_a, true),
+            &tool_req(
+                1,
+                "op-req-1",
+                "send_message",
+                J::obj(vec![
+                    ("project_key", text(&ws_a_str)),
+                    ("sender_name", text("ann")),
+                    ("to", J::Array(vec![text("bob")])),
+                    ("subject", text("req-subj")),
+                    ("body_md", text("req-body")),
+                    ("cc", J::Array(vec![])),
+                    ("bcc", J::Array(vec![])),
+                    ("attachments", J::Array(vec![])),
+                    ("attachment_paths", J::Array(vec![])),
+                    ("importance", text("normal")),
+                    ("ack_required", J::Bool(false)),
+                    ("convert_images", J::Bool(false)),
+                    ("auto_contact_if_blocked", J::Bool(false)),
+                    ("broadcast", J::Bool(false)),
+                    ("thread_id", J::Null),
+                    ("topic", J::Null),
+                    ("sender_token", J::Null),
+                    ("idempotency_key", text("k-req-send")),
+                ]),
+            ),
+        )
+        .unwrap();
+        let send_native = request_as(
+            &sock_n,
+            ("ann", &ann_secret_n, true),
+            &tool_req(
+                1,
+                "op-req-1",
+                "fos_mail_send",
+                J::obj(vec![
+                    ("recipient", text("bob")),
+                    ("subject", text("req-subj")),
+                    ("body", text("req-body")),
+                    ("idempotency_key", text("k-req-send")),
+                ]),
+            ),
+        )
+        .unwrap();
+        assert_ok(&send_alias, "send_message");
+        assert_eq!(
+            send_alias, send_native,
+            "send_message with required legacy args"
+        );
+        let msg_id = send_alias
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|e| e.get("data"))
+            .and_then(|d| string(d, "message_id"))
+            .unwrap()
+            .to_owned();
+
+        let reply_alias = request_as(
+            &sock_a,
+            ("bob", &bob_secret_a, true),
+            &tool_req(
+                2,
+                "op-req-2",
+                "reply_message",
+                J::obj(vec![
+                    ("project_key", text(&ws_link_str)),
+                    ("sender_name", text("bob")),
+                    ("message_id", text(&msg_id)),
+                    ("body_md", text("req-reply")),
+                    ("to", J::Null),
+                    ("cc", J::Array(vec![])),
+                    ("bcc", J::Array(vec![])),
+                    ("attachments", J::Array(vec![])),
+                    ("attachment_paths", J::Array(vec![])),
+                    ("subject_prefix", text("Re:")),
+                    ("importance", text("normal")),
+                    ("ack_required", J::Bool(false)),
+                    ("convert_images", J::Bool(false)),
+                    ("sender_token", J::Null),
+                    ("idempotency_key", text("k-req-reply")),
+                ]),
+            ),
+        )
+        .unwrap();
+        let reply_native = request_as(
+            &sock_n,
+            ("bob", &bob_secret_n, true),
+            &tool_req(
+                2,
+                "op-req-2",
+                "fos_mail_reply",
+                J::obj(vec![
+                    ("message_id", text(&msg_id)),
+                    ("body", text("req-reply")),
+                    ("idempotency_key", text("k-req-reply")),
+                ]),
+            ),
+        )
+        .unwrap();
+        assert_ok(&reply_alias, "reply_message");
+        assert_eq!(
+            reply_alias, reply_native,
+            "reply_message with required legacy args"
+        );
+
+        let inbox_alias = request_as(
+            &sock_a,
+            ("bob", &bob_secret_a, true),
+            &tool_req(
+                3,
+                "op-req-3",
+                "fetch_inbox",
+                J::obj(vec![
+                    ("project_key", text(&ws_dot_str)),
+                    ("agent_name", text("bob")),
+                    ("limit", J::Int(10)),
+                    ("include_bodies", J::Bool(true)),
+                    ("urgent_only", J::Bool(false)),
+                    ("unread_only", J::Bool(false)),
+                    ("ack_overdue_only", J::Bool(false)),
+                    ("mark_read", J::Bool(false)),
+                    ("since_ts", J::Null),
+                    ("topic", J::Null),
+                    ("sender_token", J::Null),
+                ]),
+            ),
+        )
+        .unwrap();
+        let inbox_native = request_as(
+            &sock_n,
+            ("bob", &bob_secret_n, true),
+            &tool_req(
+                3,
+                "op-req-3",
+                "fos_mail_inbox",
+                J::obj(vec![
+                    ("limit", J::Int(10)),
+                    ("include_bodies", J::Bool(true)),
+                ]),
+            ),
+        )
+        .unwrap();
+        assert_ok(&inbox_alias, "fetch_inbox");
+        assert_eq!(
+            inbox_alias, inbox_native,
+            "fetch_inbox with required legacy args"
+        );
+
+        let events_alias = request_as(
+            &sock_a,
+            ("bob", &bob_secret_a, true),
+            &tool_req(
+                4,
+                "op-req-4",
+                "fetch_inbox_events",
+                J::obj(vec![
+                    ("project_key", text(&ws_a_str)),
+                    ("agent_name", text("bob")),
+                    ("after", J::Int(0)),
+                    ("limit", J::Int(10)),
+                    ("include_bodies", J::Bool(false)),
+                    ("position_now", J::Bool(false)),
+                    ("since_ts", J::Null),
+                    ("sender_token", J::Null),
+                ]),
+            ),
+        )
+        .unwrap();
+        let events_native = request_as(
+            &sock_n,
+            ("bob", &bob_secret_n, true),
+            &tool_req(
+                4,
+                "op-req-4",
+                "fos_mail_events",
+                J::obj(vec![("after_cursor", text("0")), ("limit", J::Int(10))]),
+            ),
+        )
+        .unwrap();
+        assert_ok(&events_alias, "fetch_inbox_events");
+        assert_eq!(
+            events_alias, events_native,
+            "fetch_inbox_events with required legacy args and `after: 0`"
+        );
+
+        let read_alias = request_as(
+            &sock_a,
+            ("bob", &bob_secret_a, true),
+            &tool_req(
+                5,
+                "op-req-5",
+                "mark_message_read",
+                J::obj(vec![
+                    ("project_key", text(&ws_link_str)),
+                    ("agent_name", text("bob")),
+                    ("message_id", text(&msg_id)),
+                    ("sender_token", J::Null),
+                    ("idempotency_key", text("k-req-read")),
+                ]),
+            ),
+        )
+        .unwrap();
+        let read_native = request_as(
+            &sock_n,
+            ("bob", &bob_secret_n, true),
+            &tool_req(
+                5,
+                "op-req-5",
+                "fos_mail_mark_read",
+                J::obj(vec![
+                    ("message_id", text(&msg_id)),
+                    ("idempotency_key", text("k-req-read")),
+                ]),
+            ),
+        )
+        .unwrap();
+        assert_ok(&read_alias, "mark_message_read");
+        assert_eq!(
+            read_alias, read_native,
+            "mark_message_read with required legacy args"
+        );
+
+        let ack_alias = request_as(
+            &sock_a,
+            ("bob", &bob_secret_a, true),
+            &tool_req(
+                6,
+                "op-req-6",
+                "acknowledge_message",
+                J::obj(vec![
+                    ("project_key", text(&ws_a_str)),
+                    ("agent_name", text("bob")),
+                    ("message_id", text(&msg_id)),
+                    ("sender_token", J::Null),
+                    ("idempotency_key", text("k-req-ack")),
+                ]),
+            ),
+        )
+        .unwrap();
+        let ack_native = request_as(
+            &sock_n,
+            ("bob", &bob_secret_n, true),
+            &tool_req(
+                6,
+                "op-req-6",
+                "fos_mail_ack",
+                J::obj(vec![
+                    ("message_id", text(&msg_id)),
+                    ("idempotency_key", text("k-req-ack")),
+                ]),
+            ),
+        )
+        .unwrap();
+        assert_ok(&ack_alias, "acknowledge_message");
+        assert_eq!(
+            ack_alias, ack_native,
+            "acknowledge_message with required legacy args"
+        );
+
+        let lease_alias = request_as(
+            &sock_a,
+            ("ann", &ann_secret_a, true),
+            &tool_req(
+                7,
+                "op-req-7",
+                "file_reservation_paths",
+                J::obj(vec![
+                    ("project_key", text(&ws_link_str)),
+                    ("agent_name", text("ann")),
+                    ("paths", J::Array(vec![text("src/req/**")])),
+                    ("ttl_seconds", J::Int(600)),
+                    ("exclusive", J::Bool(true)),
+                    ("reason", J::Null),
+                    ("sender_token", J::Null),
+                    ("idempotency_key", text("k-req-lease")),
+                ]),
+            ),
+        )
+        .unwrap();
+        let lease_native = request_as(
+            &sock_n,
+            ("ann", &ann_secret_n, true),
+            &tool_req(
+                7,
+                "op-req-7",
+                "fos_lease_acquire",
+                J::obj(vec![
+                    ("path", text("src/req")),
+                    ("ttl_ms", text("600000")),
+                    ("idempotency_key", text("k-req-lease")),
+                ]),
+            ),
+        )
+        .unwrap();
+        assert_ok(&lease_alias, "file_reservation_paths");
+        assert_eq!(
+            lease_alias, lease_native,
+            "file_reservation_paths with required legacy args"
+        );
+
+        // Part B: wrong principal and wrong project_key on ALL 7 live tools refuse blindly
+        // with zero Witness writes and zero disclosure of served path or principal existence.
+        let log_before = read_log(&root_a).len();
+        type LiveSpec = (&'static str, &'static str, Vec<(&'static str, J)>);
+        let live_specs: [LiveSpec; 7] = [
+            (
+                "send_message",
+                "sender_name",
+                vec![
+                    ("to", J::Array(vec![text("bob")])),
+                    ("subject", text("s")),
+                    ("body_md", text("b")),
+                ],
+            ),
+            (
+                "reply_message",
+                "sender_name",
+                vec![("message_id", text(&msg_id)), ("body_md", text("r"))],
+            ),
+            ("fetch_inbox", "agent_name", vec![]),
+            ("fetch_inbox_events", "agent_name", vec![]),
+            (
+                "mark_message_read",
+                "agent_name",
+                vec![("message_id", text(&msg_id))],
+            ),
+            (
+                "acknowledge_message",
+                "agent_name",
+                vec![("message_id", text(&msg_id))],
+            ),
+            (
+                "file_reservation_paths",
+                "agent_name",
+                vec![("paths", J::Array(vec![text("src/other")]))],
+            ),
+        ];
+
+        let with_kv =
+            |base: &[(&'static str, J)], k1: &'static str, v1: &str, k2: &'static str, v2: &str| {
+                let mut pairs = base.to_vec();
+                pairs.push((k1, text(v1)));
+                pairs.push((k2, text(v2)));
+                J::obj(pairs)
+            };
+
+        for (idx, (alias, id_key, base)) in live_specs.into_iter().enumerate() {
+            let id_existing = request_as(
+                &sock_a,
+                ("ann", &ann_secret_a, true),
+                &tool_req(
+                    (100 + idx) as i64,
+                    &format!("op-bad-id-{idx}"),
+                    alias,
+                    with_kv(&base, "project_key", &ws_a_str, id_key, "bob"),
+                ),
+            )
+            .unwrap();
+            let id_missing = request_as(
+                &sock_a,
+                ("ann", &ann_secret_a, true),
+                &tool_req(
+                    (100 + idx) as i64,
+                    &format!("op-bad-id-{idx}"),
+                    alias,
+                    with_kv(
+                        &base,
+                        "project_key",
+                        &ws_a_str,
+                        id_key,
+                        "no_such_principal_xyz",
+                    ),
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                id_existing, id_missing,
+                "`{alias}` must not disclose whether named principal exists"
+            );
+            let id_err = id_existing
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("error"))
+                .expect("error");
+            assert_eq!(string(id_err, "code"), Some("INVALID_ARGUMENT"));
+            assert_eq!(string(id_err, "wrote"), Some("none"));
+            assert_eq!(
+                id_err.get("evidence").and_then(|e| string(e, "argument")),
+                Some(id_key)
+            );
+            let id_wire = id_existing.to_canonical_string();
+            assert!(!id_wire.contains("bob"), "{id_wire}");
+            assert!(!id_wire.contains("no_such_principal_xyz"), "{id_wire}");
+
+            let proj_existing = request_as(
+                &sock_a,
+                ("ann", &ann_secret_a, true),
+                &tool_req(
+                    (200 + idx) as i64,
+                    &format!("op-bad-pk-{idx}"),
+                    alias,
+                    with_kv(&base, id_key, "ann", "project_key", &other_dir_str),
+                ),
+            )
+            .unwrap();
+            let proj_missing = request_as(
+                &sock_a,
+                ("ann", &ann_secret_a, true),
+                &tool_req(
+                    (200 + idx) as i64,
+                    &format!("op-bad-pk-{idx}"),
+                    alias,
+                    with_kv(&base, id_key, "ann", "project_key", &missing_dir_str),
+                ),
+            )
+            .unwrap();
+            let proj_relative = request_as(
+                &sock_a,
+                ("ann", &ann_secret_a, true),
+                &tool_req(
+                    (200 + idx) as i64,
+                    &format!("op-bad-pk-{idx}"),
+                    alias,
+                    with_kv(&base, id_key, "ann", "project_key", "relative/workspace"),
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                proj_existing, proj_missing,
+                "`{alias}` must not disclose whether project_key path exists"
+            );
+            assert_eq!(
+                proj_existing, proj_relative,
+                "`{alias}` must return uniform refusal for all wrong project_key values"
+            );
+            let pk_err = proj_existing
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("error"))
+                .expect("error");
+            assert_eq!(string(pk_err, "code"), Some("INVALID_ARGUMENT"));
+            assert_eq!(string(pk_err, "wrote"), Some("none"));
+            assert_eq!(
+                pk_err.get("evidence").and_then(|e| string(e, "argument")),
+                Some("project_key")
+            );
+            let pk_wire = proj_existing.to_canonical_string();
+            assert!(
+                !pk_wire.contains(&ws_a_str),
+                "leaked served path: {pk_wire}"
+            );
+            assert!(!pk_wire.contains(&other_dir_str), "{pk_wire}");
+            assert!(!pk_wire.contains(&missing_dir_str), "{pk_wire}");
+        }
+
+        assert_eq!(
+            read_log(&root_a).len(),
+            log_before,
+            "mismatched principal or project_key calls must append zero Witness records"
+        );
+        assert!(guard_a.server.take().unwrap().shutdown().unwrap());
+        assert!(guard_n.server.take().unwrap().shutdown().unwrap());
+    }
+
+    /// `fos-lvb12.1` (`#59876` items 1–3):
+    /// 1. `dir/*` (and other globs) are refused under `paths` naming `dir/**`; `dir`,
+    ///    `dir/**`, and `dir/**/*` stay accepted.
+    /// 2. Empty rests (`/**`, `./**`, `/**/*`, `""`, `"."`) and non-string entries in
+    ///    `paths` are refused under `paths`, and non-string / invalid entries in `to` are
+    ///    refused under `to` (caller sees the argument name they sent).
+    /// 3. Omitting `ttl_seconds` (or passing `null`) defaults to Agent Mail's 3600 s
+    ///    (`3_600_000` ms) with explicit `ttl_ms`; explicit values are never silently
+    ///    clamped and stay within native 1 s–86,400 s bounds.
+    #[test]
+    fn fos_lvb12_1_paths_globs_empty_rest_non_strings_and_default_ttl() {
+        let (root, ws, server, ann_secret) = start_workspace_plane("lvb12-paths-ttl");
+        let now = 1_700_000_000_000_u64;
+        server.state().lock().unwrap().faults_mut().lease_clock_ms = Some(now);
+        let sock = server.mcp_socket().to_path_buf();
+        let mut guard = PlaneGuard {
+            root: root.clone(),
+            ws,
+            server: Some(server),
+        };
+        let call = |id: i64, op_id: &str, name: &str, args: J| {
+            request_as(
+                &sock,
+                ("ann", &ann_secret, true),
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(id)),
+                    ("method", text("tools/call")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("name", text(name)),
+                            ("arguments", args),
+                            ("_meta", J::obj(vec![(OP_ID_KEY, text(op_id))])),
+                        ]),
+                    ),
+                ]),
+            )
+            .unwrap()
+        };
+
+        let log_before = read_log(&root).len();
+
+        // Item 1: `dir/*` and globs refused under `paths`, telling caller `dir/**` leases a subtree.
+        for (idx, bad_glob) in [
+            "src/a/*",
+            "src/a/*/**",
+            "src/a/**/**",
+            "/*",
+            "*",
+            "**",
+            "src/a/*.rs",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rep = call(
+                (10 + idx) as i64,
+                &format!("op-glob-{idx}"),
+                "file_reservation_paths",
+                J::obj(vec![("paths", J::Array(vec![text(bad_glob)]))]),
+            );
+            let err = rep
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("error"))
+                .expect("glob refusal");
+            assert_eq!(string(err, "code"), Some("INVALID_ARGUMENT"), "{rep:?}");
+            assert_eq!(
+                err.get("evidence").and_then(|e| string(e, "argument")),
+                Some("paths"),
+                "{rep:?}"
+            );
+            let msg = string(err, "message").unwrap();
+            assert!(
+                msg.contains("paths") && msg.contains("dir/**"),
+                "glob refusal for `{bad_glob}` must name `paths` and `dir/**`: {msg}"
+            );
+        }
+
+        // Item 2: empty rests and non-string entries refused under `paths`.
+        for (idx, bad_entry) in [
+            text("/**"),
+            text("./**"),
+            text("/**/*"),
+            text(""),
+            text("."),
+            J::Int(42),
+            J::Null,
+            J::Bool(true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rep = call(
+                (30 + idx) as i64,
+                &format!("op-empty-path-{idx}"),
+                "file_reservation_paths",
+                J::obj(vec![("paths", J::Array(vec![bad_entry]))]),
+            );
+            let err = rep
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("error"))
+                .expect("paths refusal");
+            assert_eq!(string(err, "code"), Some("INVALID_ARGUMENT"), "{rep:?}");
+            assert_eq!(
+                err.get("evidence").and_then(|e| string(e, "argument")),
+                Some("paths"),
+                "{rep:?}"
+            );
+            let msg = string(err, "message").unwrap();
+            assert!(msg.contains("paths"), "must name `paths`: {msg}");
+        }
+
+        // Item 2: non-string and invalid entries in `to` refused under `to` (not `recipient`).
+        for (idx, bad_to) in [
+            J::Int(42),
+            J::Null,
+            J::Bool(true),
+            text(""),
+            text("bad name"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rep = call(
+                (50 + idx) as i64,
+                &format!("op-bad-to-{idx}"),
+                "send_message",
+                J::obj(vec![
+                    ("to", J::Array(vec![bad_to])),
+                    ("subject", text("s")),
+                    ("body_md", text("b")),
+                ]),
+            );
+            let err = rep
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("error"))
+                .expect("to refusal");
+            assert_eq!(string(err, "code"), Some("INVALID_ARGUMENT"), "{rep:?}");
+            assert_eq!(
+                err.get("evidence").and_then(|e| string(e, "argument")),
+                Some("to"),
+                "{rep:?}"
+            );
+            let msg = string(err, "message").unwrap();
+            assert!(msg.contains("`to`"), "must name `to`: {msg}");
+        }
+
+        // Item 3 (bounds, no silent clamp): 0 s and 86,401 s refused without writing.
+        for (idx, bad_ttl) in [0_i64, 86_401_i64].into_iter().enumerate() {
+            let rep = call(
+                (70 + idx) as i64,
+                &format!("op-bad-ttl-{idx}"),
+                "file_reservation_paths",
+                J::obj(vec![
+                    ("paths", J::Array(vec![text("src/bounds")])),
+                    ("ttl_seconds", J::Int(bad_ttl)),
+                ]),
+            );
+            let err = rep
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("error"))
+                .expect("ttl refusal");
+            assert_eq!(string(err, "code"), Some("INVALID_ARGUMENT"), "{rep:?}");
+            assert_eq!(string(err, "wrote"), Some("none"), "{rep:?}");
+        }
+
+        assert_eq!(
+            read_log(&root).len(),
+            log_before,
+            "all refused paths/to/ttl calls must append zero Witness records"
+        );
+
+        // Item 1 (accepted forms) + Item 3 (3600 s default and 30 s unclamped):
+        let ok_cases = [
+            (
+                "src/plain",
+                "src/plain",
+                None,
+                (now + 3_600_000).to_string(),
+            ),
+            (
+                "src/sub/**",
+                "src/sub",
+                Some(J::Null),
+                (now + 3_600_000).to_string(),
+            ),
+            (
+                "src/deep/**/*",
+                "src/deep",
+                Some(J::Int(30)),
+                (now + 30_000).to_string(),
+            ),
+        ];
+        for (idx, (pattern, expected_path, ttl_arg, expected_end)) in
+            ok_cases.into_iter().enumerate()
+        {
+            let mut pairs = vec![("paths", J::Array(vec![text(pattern)]))];
+            if let Some(ttl) = ttl_arg {
+                pairs.push(("ttl_seconds", ttl));
+            }
+            let rep = call(
+                (90 + idx) as i64,
+                &format!("op-ok-lease-{idx}"),
+                "file_reservation_paths",
+                J::obj(pairs),
+            );
+            assert_eq!(
+                rep.get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(J::as_bool),
+                Some(false),
+                "{pattern} failed: {rep:?}"
+            );
+            let data = rep
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("data"))
+                .unwrap();
+            assert_eq!(string(data, "path"), Some(expected_path), "{rep:?}");
+            assert_eq!(
+                string(data, "expires_at_ms"),
+                Some(expected_end.as_str()),
+                "{rep:?}"
+            );
+        }
+
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+    }
+
+    /// `fos-lvb12.1` (`#59876` items 4–6):
+    /// 4. `claim_posture` and `dry_run` pass through to `host.answer` unchanged; illegal
+    ///    `claim_posture` is judged before `COMPAT_ALIAS_UNSUPPORTED` on all 16 non-live rows.
+    /// 5. An `op_id` that is empty or fails `reply::is_name` returns `INVALID_ARGUMENT`
+    ///    without echoing `_meta["fos/op_id"]` on native, live-refused, and unsupported calls.
+    /// 6. `fos_catalogue_invoke` treats `arguments: null` as `{}` and returns `INVALID_ARGUMENT`
+    ///    for every other non-object `arguments`, including on non-live aliases.
+    #[test]
+    fn fos_lvb12_1_universal_args_invalid_op_id_and_catalogue_invoke_parity() {
+        let (root, ws, server, ann_secret) = start_workspace_plane("lvb12-univ-op-inv");
+        let sock = server.mcp_socket().to_path_buf();
+        let mut guard = PlaneGuard {
+            root: root.clone(),
+            ws,
+            server: Some(server),
+        };
+        let log_before = read_log(&root).len();
+
+        let call = |id: i64, op_id: &str, name: &str, args: J| {
+            request_as(
+                &sock,
+                ("ann", &ann_secret, true),
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(id)),
+                    ("method", text("tools/call")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("name", text(name)),
+                            ("arguments", args),
+                            ("_meta", J::obj(vec![(OP_ID_KEY, text(op_id))])),
+                        ]),
+                    ),
+                ]),
+            )
+            .unwrap()
+        };
+
+        // Item 4: legal posture claims succeed identically to native.
+        for (idx, posture) in ["COOPERATIVE_GATE", "OBSERVE_ONLY"].into_iter().enumerate() {
+            let a = call(
+                (1 + idx) as i64,
+                &format!("op-post-ok-{idx}"),
+                "fetch_inbox",
+                J::obj(vec![("claim_posture", text(posture))]),
+            );
+            let n = call(
+                (1 + idx) as i64,
+                &format!("op-post-ok-{idx}"),
+                "fos_mail_inbox",
+                J::obj(vec![("claim_posture", text(posture))]),
+            );
+            assert_eq!(a, n, "legal claim_posture `{posture}` parity");
+            assert_eq!(
+                a.get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(J::as_bool),
+                Some(false)
+            );
+        }
+
+        // Item 4: `KERNEL_FENCED` gives UNSUPPORTED_POSTURE_CLAIM (15) on live aliases
+        // AND on every one of the 16 non-live aliases BEFORE COMPAT_ALIAS_UNSUPPORTED.
+        let native_fenced = call(
+            20,
+            "op-fenced",
+            "fos_mail_inbox",
+            J::obj(vec![("claim_posture", text("KERNEL_FENCED"))]),
+        );
+        let fenced_env = native_fenced
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .unwrap();
+        assert_eq!(
+            crate::reply::exit_code(fenced_env),
+            crate::reply::Class::Unsupported.exit_code()
+        );
+        assert_eq!(
+            fenced_env.get("error").and_then(|e| string(e, "code")),
+            Some("UNSUPPORTED_POSTURE_CLAIM")
+        );
+
+        for (legacy, _, is_live) in HANDWRITTEN_COMPAT_ALIASES {
+            let rep = call(
+                20,
+                "op-fenced",
+                legacy,
+                J::obj(vec![("claim_posture", text("KERNEL_FENCED"))]),
+            );
+            assert_eq!(
+                rep, native_fenced,
+                "alias `{legacy}` (live={is_live}) must return UNSUPPORTED_POSTURE_CLAIM before alias checks"
+            );
+        }
+
+        // Item 4: `dry_run: true`, non-bool, and `false` pass through unchanged to native `host.answer`.
+        for (idx, (alias, native, extra)) in [
+            ("fetch_inbox", "fos_mail_inbox", vec![]),
+            (
+                "send_message",
+                "fos_mail_send",
+                vec![("to", J::Array(vec![text("bob")])), ("body_md", text("hi"))],
+            ),
+            ("send_message", "fos_mail_send", vec![]),
+            (
+                "file_reservation_paths",
+                "fos_lease_acquire",
+                vec![("paths", J::Array(vec![text("src/a")]))],
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut a_args = extra;
+            a_args.push(("dry_run", J::Bool(true)));
+            let a = call(
+                (40 + idx) as i64,
+                &format!("op-dry-{idx}"),
+                alias,
+                J::obj(a_args),
+            );
+            let n = call(
+                (40 + idx) as i64,
+                &format!("op-dry-{idx}"),
+                native,
+                J::obj(vec![("dry_run", J::Bool(true))]),
+            );
+            assert_eq!(a, n, "dry_run: true parity on `{alias}`");
+            let env = a
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .unwrap();
+            assert_eq!(
+                crate::reply::exit_code(env),
+                crate::reply::Class::Unsupported.exit_code()
+            );
+            assert_eq!(
+                env.get("error").and_then(|e| string(e, "code")),
+                Some("DRY_RUN_UNSUPPORTED")
+            );
+        }
+        for (idx, dry_val) in [text("yes"), J::Bool(false)].into_iter().enumerate() {
+            let a = call(
+                (50 + idx) as i64,
+                &format!("op-dry-other-{idx}"),
+                "fetch_inbox",
+                J::obj(vec![("dry_run", dry_val.clone())]),
+            );
+            let n = call(
+                (50 + idx) as i64,
+                &format!("op-dry-other-{idx}"),
+                "fos_mail_inbox",
+                J::obj(vec![("dry_run", dry_val)]),
+            );
+            assert_eq!(a, n, "dry_run non-true parity on fetch_inbox");
+        }
+
+        // Item 5: invalid `op_id` (`""`, `"bad op"`, >256 bytes) returns INVALID_ARGUMENT
+        // and never echoes `_meta["fos/op_id"]` on native, live-refused, and unsupported aliases.
+        let long_op = "x".repeat(257);
+        for (idx, bad_op) in ["", "bad op", long_op.as_str()].into_iter().enumerate() {
+            let native_bad = call((60 + idx) as i64, bad_op, "fos_mail_inbox", J::obj(vec![]));
+            assert_eq!(
+                native_bad
+                    .get("result")
+                    .and_then(|r| r.get("_meta"))
+                    .and_then(|m| m.get(OP_ID_KEY)),
+                None,
+                "invalid op_id `{bad_op}` must not be echoed on native call: {native_bad:?}"
+            );
+            assert_eq!(
+                native_bad
+                    .get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|e| e.get("error"))
+                    .and_then(|e| string(e, "code")),
+                Some("INVALID_ARGUMENT"),
+                "{native_bad:?}"
+            );
+
+            for (alias, args) in [
+                ("fetch_inbox", J::obj(vec![])),
+                (
+                    "send_message",
+                    J::obj(vec![
+                        ("sender_name", text("bob")),
+                        ("to", J::Array(vec![text("bob")])),
+                        ("body_md", text("x")),
+                    ]),
+                ),
+                ("whois", J::obj(vec![])),
+            ] {
+                let rep = call((60 + idx) as i64, bad_op, alias, args);
+                assert_eq!(
+                    rep, native_bad,
+                    "invalid op_id `{bad_op}` on `{alias}` must match native and never echo _meta"
+                );
+            }
+        }
+
+        // Item 5 also on stateless `2026-07-28`: `_meta` carries serverInfo without `fos/op_id`.
+        let mut peer = opened(&sock, &[]).unwrap();
+        for (idx, alias) in ["send_message", "whois"].into_iter().enumerate() {
+            let rep = mcp_rpc(
+                &mut peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int((70 + idx) as i64)),
+                    ("method", text("tools/call")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("name", text(alias)),
+                            ("arguments", J::obj(vec![])),
+                            (
+                                "_meta",
+                                J::obj(vec![
+                                    (VERSION_KEY, text(MODERN)),
+                                    (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                                    (SESSION_KEY, session_of("ann", &ann_secret, true)),
+                                    (OP_ID_KEY, text("bad op")),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            );
+            let meta = rep
+                .get("result")
+                .and_then(|r| r.get("_meta"))
+                .expect("2026-07-28 _meta");
+            assert!(meta.get(SERVER_INFO_KEY).is_some(), "{rep:?}");
+            assert!(
+                meta.get(OP_ID_KEY).is_none(),
+                "echoed invalid op_id: {rep:?}"
+            );
+            assert_eq!(
+                rep.get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|e| e.get("error"))
+                    .and_then(|e| string(e, "code")),
+                Some("INVALID_ARGUMENT"),
+                "{rep:?}"
+            );
+        }
+
+        // Item 6: `fos_catalogue_invoke` with `arguments: null` counts as `{}` for old names,
+        // and any other non-object `arguments` gives `INVALID_ARGUMENT` for both live and
+        // non-live aliases.
+        let inv_live_null = call(
+            80,
+            "op-inv-live-null",
+            INVOKE,
+            J::obj(vec![("name", text("fetch_inbox")), ("arguments", J::Null)]),
+        );
+        let inv_live_omitted = call(
+            80,
+            "op-inv-live-null",
+            INVOKE,
+            J::obj(vec![("name", text("fetch_inbox"))]),
+        );
+        assert_eq!(inv_live_null, inv_live_omitted);
+        assert_eq!(
+            inv_live_null
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false)
+        );
+
+        let inv_unsup_null = call(
+            81,
+            "op-inv-unsup-null",
+            INVOKE,
+            J::obj(vec![("name", text("whois")), ("arguments", J::Null)]),
+        );
+        assert_eq!(
+            inv_unsup_null
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("error"))
+                .and_then(|e| string(e, "code")),
+            Some("COMPAT_ALIAS_UNSUPPORTED"),
+            "{inv_unsup_null:?}"
+        );
+
+        for (idx, bad_args) in [J::Int(42), text("nope"), J::Array(vec![]), J::Bool(true)]
+            .into_iter()
+            .enumerate()
+        {
+            let native_bad = call(
+                (90 + idx) as i64,
+                &format!("op-inv-bad-{idx}"),
+                INVOKE,
+                J::obj(vec![
+                    ("name", text("fos_mail_inbox")),
+                    ("arguments", bad_args.clone()),
+                ]),
+            );
+            assert_eq!(
+                native_bad
+                    .get("result")
+                    .and_then(|r| r.get("structuredContent"))
+                    .and_then(|e| e.get("error"))
+                    .and_then(|e| string(e, "code")),
+                Some("INVALID_ARGUMENT"),
+                "{native_bad:?}"
+            );
+            for alias in ["fetch_inbox", "whois"] {
+                let rep = call(
+                    (90 + idx) as i64,
+                    &format!("op-inv-bad-{idx}"),
+                    INVOKE,
+                    J::obj(vec![("name", text(alias)), ("arguments", bad_args.clone())]),
+                );
+                assert_eq!(
+                    rep, native_bad,
+                    "fos_catalogue_invoke with non-object arguments on `{alias}` must match native INVALID_ARGUMENT"
+                );
+            }
+        }
+
+        assert_eq!(
+            read_log(&root).len(),
+            log_before,
+            "universal/op_id/invoke checks must append zero Witness records"
+        );
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
     }
 }

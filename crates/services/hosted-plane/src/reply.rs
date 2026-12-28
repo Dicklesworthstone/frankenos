@@ -313,6 +313,7 @@ const CODES: &[(Class, &[&str])] = &[
     (
         Class::Unsupported,
         &[
+            "COMPAT_ALIAS_UNSUPPORTED",
             "DRY_RUN_UNSUPPORTED",
             "REQUIRED_POSTURE_UNAVAILABLE",
             "UNSUPPORTED_POSTURE_CLAIM",

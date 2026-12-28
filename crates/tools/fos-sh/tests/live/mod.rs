@@ -192,32 +192,66 @@ fn spawn_workspace_serve(
         .spawn()
         .expect("spawn hosted-plane workspace-serve");
 
+    struct StartupGuard {
+        child: Option<Child>,
+        stdout_handle: Option<JoinHandle<()>>,
+        stderr_handle: Option<JoinHandle<()>>,
+    }
+
+    impl Drop for StartupGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                drop(child.kill());
+                drop(child.wait());
+            }
+            if let Some(h) = self.stdout_handle.take() {
+                drop(h.join());
+            }
+            if let Some(h) = self.stderr_handle.take() {
+                drop(h.join());
+            }
+        }
+    }
+
     let child_stdout = child.stdout.take().expect("workspace-serve stdout");
     let child_stderr = child.stderr.take().expect("workspace-serve stderr");
     let (rx, stdout_handle) = spawn_line_reader(child_stdout);
     let (stderr_buf, stderr_handle) = spawn_stderr_drain(child_stderr);
+    let mut guard = StartupGuard {
+        child: Some(child),
+        stdout_handle: Some(stdout_handle),
+        stderr_handle: Some(stderr_handle),
+    };
 
     let ready_line = match rx.recv_timeout(IO_TIMEOUT) {
         Ok(Ok(Some(line))) => line,
         other => {
-            drop(child.kill());
-            drop(child.wait());
-            drop(stdout_handle.join());
-            drop(stderr_handle.join());
+            drop(guard);
             let stderr_text = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
             panic!(
                 "workspace-serve did not emit ready line: {other:?}\nplane stderr:\n{stderr_text}"
             );
         }
     };
-    let ready = parse_json(ready_line.trim())
-        .unwrap_or_else(|e| panic!("invalid workspace-serve ready JSON `{ready_line}`: {e}"));
+    let ready = match parse_json(ready_line.trim()) {
+        Ok(ready) => ready,
+        Err(e) => {
+            drop(guard);
+            let stderr_text = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            panic!(
+                "invalid workspace-serve ready JSON `{ready_line}`: {e}\nplane stderr:\n{stderr_text}"
+            );
+        }
+    };
     assert_eq!(
         ready.get("event").and_then(JsonVal::as_str),
         Some("workspace.serve.ready"),
         "unexpected ready payload: {ready_line}"
     );
     drop(rx);
+    let child = guard.child.take().expect("child present");
+    let stdout_handle = guard.stdout_handle.take().expect("stdout handle present");
+    let stderr_handle = guard.stderr_handle.take().expect("stderr handle present");
     (child, stdout_handle, stderr_buf, stderr_handle)
 }
 
@@ -236,7 +270,17 @@ pub struct LivePlane {
 
 impl LivePlane {
     pub fn start(tag: &str, fos_sh_bin: PathBuf, hosted_bin: PathBuf) -> Self {
+        struct DirGuard(Option<PathBuf>);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    drop(fs::remove_dir_all(dir));
+                }
+            }
+        }
+
         let root = temp_root(tag);
+        let mut root_guard = DirGuard(Some(root.clone()));
         let profile = root.join("p");
         let workspace = root.join("w");
         let sessions = root.join("s");
@@ -272,6 +316,7 @@ impl LivePlane {
         let (child, stdout_drain, stderr_buf, stderr_drain) =
             spawn_workspace_serve(&hosted_bin, &profile, &workspace);
 
+        let root = root_guard.0.take().expect("root dir guard");
         Self {
             root,
             profile,

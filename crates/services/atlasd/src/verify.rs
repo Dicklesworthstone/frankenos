@@ -2559,7 +2559,7 @@ mod tests {
     fn digest_distinguishes_types_neg_zero_truncation_and_borders() {
         let header = ReceiptHeader {
             version: 1,
-            schema_version: 1,
+            schema_version: hosted::SCHEMA.version,
             anchor_seq: 5,
             anchor_hash: GENESIS_HASH.to_owned(),
             scope: None,
@@ -2955,7 +2955,7 @@ mod tests {
         // 4. Schema version mismatch -> `unknown` (`schema_version_mismatch`).
         let bad_schema = mutate_and_verify("bad_schema.json", &|v| {
             if let JsonValue::Object(m) = v {
-                m.insert("schema_version".into(), JsonValue::Int(2));
+                m.insert("schema_version".into(), JsonValue::Int(1));
             }
         });
         assert_eq!(verdict_of(&bad_schema), Some("unknown"), "{bad_schema:?}");
@@ -3069,7 +3069,7 @@ mod tests {
             // Even with a hand-crafted receipt matching statement_digest, verify returns `unknown`.
             let crafted = JsonValue::obj(vec![
                 ("version", JsonValue::Int(1)),
-                ("schema_version", JsonValue::Int(1)),
+                ("schema_version", JsonValue::Int(hosted::SCHEMA.version)),
                 (
                     "anchor",
                     JsonValue::obj(vec![
@@ -3123,7 +3123,7 @@ mod tests {
 
             let crafted = JsonValue::obj(vec![
                 ("version", JsonValue::Int(1)),
-                ("schema_version", JsonValue::Int(1)),
+                ("schema_version", JsonValue::Int(hosted::SCHEMA.version)),
                 (
                     "anchor",
                     JsonValue::obj(vec![
@@ -3476,6 +3476,270 @@ mod tests {
         ]);
         assert_eq!(verdict_of(&v_at), Some("matches"), "{v_at:?}");
         assert_eq!(exit_code(&v_at), 0);
+
+        drop(fs::remove_dir_all(&profile));
+        drop(fs::remove_dir_all(&work_dir));
+    }
+
+    #[test]
+    fn verifiable_v1_receipt_returns_unknown_schema_version_mismatch_never_differs() {
+        use crate::store::{Schema, Store};
+
+        // Schema v1 DDL had no `method` column on `mail_admissions` and a 4-column UNIQUE key.
+        const V1_SQL: &str = "CREATE TABLE witness_meta (\
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\
+            applied_seq INTEGER NOT NULL,\
+            chain_hash TEXT NOT NULL,\
+            schema_version INTEGER NOT NULL\
+        );\
+        CREATE TABLE mail_admissions (\
+            op_id TEXT PRIMARY KEY,\
+            principal TEXT NOT NULL,\
+            has_session INTEGER NOT NULL CHECK (has_session IN (0, 1)),\
+            sender_session TEXT NOT NULL,\
+            idempotency_key TEXT NOT NULL,\
+            recipient TEXT NOT NULL,\
+            content_digest TEXT,\
+            message_id TEXT,\
+            UNIQUE (principal, has_session, sender_session, idempotency_key)\
+        );";
+        const V1_SCOPED_SQL: &str = "CREATE TABLE witness_meta (\
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\
+            applied_seq INTEGER NOT NULL,\
+            schema_version INTEGER NOT NULL\
+        );\
+        CREATE TABLE mail_admissions (\
+            op_id TEXT PRIMARY KEY,\
+            principal TEXT NOT NULL,\
+            has_session INTEGER NOT NULL CHECK (has_session IN (0, 1)),\
+            sender_session TEXT NOT NULL,\
+            idempotency_key TEXT NOT NULL,\
+            recipient TEXT NOT NULL,\
+            content_digest TEXT,\
+            message_id TEXT,\
+            UNIQUE (principal, has_session, sender_session, idempotency_key)\
+        );";
+        static V1_SCHEMA: Schema = Schema {
+            sql: V1_SQL,
+            version: 1,
+            tables: &[("witness_meta", "singleton"), ("mail_admissions", "op_id")],
+            genesis: GENESIS_HASH,
+        };
+        static V1_SCOPED_SCHEMA: Schema = Schema {
+            sql: V1_SCOPED_SQL,
+            version: 1,
+            tables: &[("witness_meta", "singleton"), ("mail_admissions", "op_id")],
+            genesis: GENESIS_HASH,
+        };
+
+        let log = build_scoped_log();
+        let profile = write_profile("v1-rcpt", &log);
+        let p = profile.to_str().unwrap();
+        let work_dir = temp_dir("v1-rcpt-work");
+        let sql = "SELECT sql FROM sqlite_schema WHERE name = 'mail_admissions' ORDER BY sql";
+
+        // Confirm fresh v2 receipts emit schema_version = 2 and verify as `matches`.
+        let q_full = run_query(&["--profile", p, "--verifiable", sql]);
+        assert_eq!(q_full.get("ok"), Some(&JsonValue::Bool(true)), "{q_full:?}");
+        let r_full = q_full.get("meta").unwrap().get("receipt").unwrap();
+        assert_eq!(
+            r_full.get("schema_version").and_then(JsonValue::as_i64),
+            Some(2),
+            "unscoped verifiable receipt must carry schema_version 2: {r_full:?}"
+        );
+        let r_full_path = write_receipt_file(&work_dir, "v2_full.json", r_full);
+        let v_full_ok = run_verify(&[
+            "--profile",
+            p,
+            "--receipt",
+            r_full_path.to_str().unwrap(),
+            "--sql",
+            sql,
+        ]);
+        assert_eq!(verdict_of(&v_full_ok), Some("matches"), "{v_full_ok:?}");
+        assert_eq!(exit_code(&v_full_ok), 0);
+
+        let q_scoped = run_query(&[
+            "--profile",
+            p,
+            "--as",
+            "agent:ada",
+            "--session",
+            "s-1",
+            "--verifiable",
+            sql,
+        ]);
+        assert_eq!(
+            q_scoped.get("ok"),
+            Some(&JsonValue::Bool(true)),
+            "{q_scoped:?}"
+        );
+        let r_scoped = q_scoped.get("meta").unwrap().get("receipt").unwrap();
+        assert_eq!(
+            r_scoped.get("schema_version").and_then(JsonValue::as_i64),
+            Some(2),
+            "scoped verifiable receipt must carry schema_version 2: {r_scoped:?}"
+        );
+        let r_scoped_path = write_receipt_file(&work_dir, "v2_scoped.json", r_scoped);
+        let v_scoped_ok = run_verify(&[
+            "--profile",
+            p,
+            "--receipt",
+            r_scoped_path.to_str().unwrap(),
+            "--sql",
+            sql,
+            "--as",
+            "agent:ada",
+            "--session",
+            "s-1",
+        ]);
+        assert_eq!(verdict_of(&v_scoped_ok), Some("matches"), "{v_scoped_ok:?}");
+        assert_eq!(exit_code(&v_scoped_ok), 0);
+
+        // Compute genuine v1 query results on v1 DDL (proving the DDL rows really differ from v2,
+        // so keeping SCHEMA.version = 1 would have falsely called these honest receipts `differs`).
+        let mut v1_full_store = Store::new(&V1_SCHEMA).unwrap();
+        let mut v1_full_rows = Vec::new();
+        let v1_full_cols = v1_full_store
+            .select(sql, Duration::from_secs(5), |row| {
+                v1_full_rows.push(row);
+                true
+            })
+            .unwrap();
+        let mut v2_full_store = Store::new(&hosted::SCHEMA).unwrap();
+        let mut v2_full_rows = Vec::new();
+        let _v2_full_cols = v2_full_store
+            .select(sql, Duration::from_secs(5), |row| {
+                v2_full_rows.push(row);
+                true
+            })
+            .unwrap();
+        assert_ne!(
+            v1_full_rows, v2_full_rows,
+            "v1 and v2 mail_admissions DDL must differ"
+        );
+
+        let head = log.records.last().unwrap();
+        let v1_full_header = ReceiptHeader {
+            version: RECEIPT_VERSION,
+            schema_version: 1,
+            anchor_seq: head.seq as i64,
+            anchor_hash: head.record_hash.clone(),
+            scope: None,
+            statement_digest: statement_digest(sql, &[]),
+            limit_rows: Limits::default().rows,
+            limit_bytes: Limits::default().bytes,
+        };
+        let v1_full_rcpt = Receipt {
+            result_digest: result_digest(&v1_full_header, &v1_full_cols, &v1_full_rows, None),
+            header: v1_full_header,
+            truncated_by: None,
+        };
+        let v1_full_path = write_receipt_file(&work_dir, "v1_full.json", &v1_full_rcpt.to_json());
+        let v_full_old = run_verify(&[
+            "--profile",
+            p,
+            "--receipt",
+            v1_full_path.to_str().unwrap(),
+            "--sql",
+            sql,
+        ]);
+        assert_eq!(verdict_of(&v_full_old), Some("unknown"), "{v_full_old:?}");
+        assert_ne!(verdict_of(&v_full_old), Some("differs"));
+        assert_eq!(
+            reason_of(&v_full_old),
+            Some("schema_version_mismatch"),
+            "{v_full_old:?}"
+        );
+        assert_eq!(
+            v_full_old
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("SCHEMA_VIOLATION"),
+            "{v_full_old:?}"
+        );
+        assert_eq!(exit_code(&v_full_old), 2, "{v_full_old:?}");
+
+        // Same check for an honest scoped v1 receipt (checked by scoped owner and unscoped).
+        let mut v1_scoped_store = Store::new_scoped(&V1_SCOPED_SCHEMA).unwrap();
+        let mut v1_scoped_rows = Vec::new();
+        let v1_scoped_cols = v1_scoped_store
+            .select(sql, Duration::from_secs(5), |row| {
+                v1_scoped_rows.push(row);
+                true
+            })
+            .unwrap();
+        let scoped_anchor = r_scoped.get("anchor").unwrap();
+        let scoped_pos = scoped_anchor
+            .get("position")
+            .and_then(JsonValue::as_i64)
+            .unwrap();
+        let scoped_hash = scoped_anchor
+            .get("hash")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_owned();
+        let v1_scoped_header = ReceiptHeader {
+            version: RECEIPT_VERSION,
+            schema_version: 1,
+            anchor_seq: scoped_pos,
+            anchor_hash: scoped_hash,
+            scope: Some(Scope {
+                principal: "agent:ada".to_owned(),
+                session: Some("s-1".to_owned()),
+            }),
+            statement_digest: statement_digest(sql, &[]),
+            limit_rows: Limits::default().rows,
+            limit_bytes: Limits::default().bytes,
+        };
+        let v1_scoped_rcpt = Receipt {
+            result_digest: result_digest(&v1_scoped_header, &v1_scoped_cols, &v1_scoped_rows, None),
+            header: v1_scoped_header,
+            truncated_by: None,
+        };
+        let v1_scoped_path =
+            write_receipt_file(&work_dir, "v1_scoped.json", &v1_scoped_rcpt.to_json());
+        for extra in [
+            vec![
+                "--profile",
+                p,
+                "--receipt",
+                v1_scoped_path.to_str().unwrap(),
+                "--sql",
+                sql,
+                "--as",
+                "agent:ada",
+                "--session",
+                "s-1",
+            ],
+            vec![
+                "--profile",
+                p,
+                "--receipt",
+                v1_scoped_path.to_str().unwrap(),
+                "--sql",
+                sql,
+            ],
+        ] {
+            let v_old = run_verify(&extra);
+            assert_eq!(verdict_of(&v_old), Some("unknown"), "{extra:?}: {v_old:?}");
+            assert_ne!(verdict_of(&v_old), Some("differs"));
+            assert_eq!(
+                reason_of(&v_old),
+                Some("schema_version_mismatch"),
+                "{extra:?}: {v_old:?}"
+            );
+            assert_eq!(
+                v_old
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(JsonValue::as_str),
+                Some("SCHEMA_VIOLATION"),
+                "{extra:?}: {v_old:?}"
+            );
+            assert_eq!(exit_code(&v_old), 2, "{extra:?}: {v_old:?}");
+        }
 
         drop(fs::remove_dir_all(&profile));
         drop(fs::remove_dir_all(&work_dir));

@@ -4731,8 +4731,9 @@ impl HostedState {
             .or_else(|| std::env::var_os("FOS_HOSTED_PLANE_BIN").map(PathBuf::from))
             .or_else(|| std::env::current_exe().ok())
             .ok_or_else(|| "cannot resolve hosted-plane binary path".to_string())?;
-        // Keep socket filename shorter than `nerve.sock` (10 bytes) so if the
-        // profile bus bound cleanly, per-service sockets never exceed `SUN_LEN`.
+        // Per-service worker sockets use `s{region_id}.sock` (10 bytes up to region 9_999,
+        // 11 bytes up to 99_999, and longer thereafter), so check `SUN_LEN` individually
+        // before spawning rather than assuming the profile-open `broker.sock` check covers it.
         let svc_sock = jail
             .resolve_rel(&format!("s{region_id}.sock"))
             .map_err(|e| e.to_string())?;

@@ -410,7 +410,7 @@ impl Recording {
 // Reading what the service and its callers left behind.
 
 /// Microseconds since 1970 of a UTC time such as `2026-12-22T04:16:18.268327Z`.
-pub(crate) fn micros(text: &str) -> Option<u64> {
+pub fn micros(text: &str) -> Option<u64> {
     let parse_fixed = |part: &str, width: usize| -> Option<i64> {
         (part.len() == width && part.bytes().all(|b| b.is_ascii_digit()))
             .then(|| part.parse().ok())

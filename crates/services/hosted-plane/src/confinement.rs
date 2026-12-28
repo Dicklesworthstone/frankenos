@@ -844,6 +844,7 @@ fn probe_live_features(workers: &WorkerTargets<'_>) -> ConfinementFeatures {
 
 enum BrokerCallError {
     NotRunning(String),
+    SocketPathTooLong(PlaneError),
     Unknown(String),
 }
 
@@ -866,7 +867,7 @@ fn call_broker_unix_classified(
             "broker request exceeded MAX_FRAME_BYTES".into(),
         ));
     }
-    check_unix_socket_path(sock_path).map_err(|e| BrokerCallError::Unknown(e.to_string()))?;
+    check_unix_socket_path(sock_path).map_err(BrokerCallError::SocketPathTooLong)?;
     let slice = timeout.clamp(Duration::from_millis(1), SOCKET_POLL_SLICE);
     let mut stream = UnixStream::connect(sock_path).map_err(|e| {
         if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) {
@@ -928,6 +929,7 @@ fn call_broker_unix(
         BrokerCallError::NotRunning(m) | BrokerCallError::Unknown(m) => {
             PlaneError::TransportInterrupted(m)
         }
+        BrokerCallError::SocketPathTooLong(err) => err,
     })
 }
 
@@ -995,6 +997,9 @@ fn probe_broker_socket(sock_path: &Path, was_admitted: bool) -> BrokerObservatio
             reason: "peer on broker socket did not answer valid broker probe".into(),
         },
         Err(BrokerCallError::NotRunning(reason)) => down(reason),
+        Err(BrokerCallError::SocketPathTooLong(err)) => BrokerObservation::Unknown {
+            reason: err.to_string(),
+        },
         Err(BrokerCallError::Unknown(reason)) => BrokerObservation::Unknown { reason },
     }
 }
@@ -1389,7 +1394,7 @@ fn send_tcp_frame_on_stream(
     timeout: Duration,
     stop: Option<&AtomicBool>,
 ) -> Result<JsonValue, PlaneError> {
-    let slice = SOCKET_POLL_SLICE.min(timeout);
+    let slice = timeout.clamp(Duration::from_millis(1), SOCKET_POLL_SLICE);
     stream
         .set_read_timeout(Some(slice))
         .and_then(|()| stream.set_write_timeout(Some(slice)))
@@ -3862,5 +3867,61 @@ mod tests {
         assert_eq!(peer.received_count(), 1);
         assert!(broker.shutdown().expect("shutdown"));
         peer.shutdown();
+    }
+
+    /// Without a dedicated `BrokerCallError` variant, `call_broker_unix` flattens
+    /// `PlaneError::SocketPathTooLong` into a generic `PlaneError::TransportInterrupted`.
+    #[test]
+    fn call_broker_unix_preserves_socket_path_too_long() {
+        let over_s = format!(
+            "/{}",
+            "a".repeat(crate::witness::UNIX_SOCKET_PATH_MAX_BYTES)
+        );
+        assert_eq!(over_s.len(), crate::witness::UNIX_SOCKET_PATH_MAX_BYTES + 1);
+        let err = call_broker_unix(
+            Path::new(&over_s),
+            "req-over-limit",
+            "confinement.probe",
+            JsonValue::obj(vec![]),
+            Duration::from_secs(1),
+        )
+        .expect_err("1-byte-over broker path must be refused");
+        assert!(
+            matches!(
+                err,
+                PlaneError::SocketPathTooLong { ref path, len, limit }
+                    if path == &over_s
+                        && len == crate::witness::UNIX_SOCKET_PATH_MAX_BYTES + 1
+                        && limit == crate::witness::UNIX_SOCKET_PATH_MAX_BYTES
+            ),
+            "expected PlaneError::SocketPathTooLong, got {err:?}"
+        );
+    }
+
+    /// Without clamping the poll slice to at least 1 ms, `send_tcp_frame_on_stream`
+    /// passes `Some(Duration::ZERO)` to `set_read_timeout`, which fails with `InvalidInput`
+    /// ("time limits: cannot set a 0 duration timeout") instead of timing out cleanly.
+    #[test]
+    fn send_tcp_frame_zero_timeout_times_out_instead_of_invalid_time_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let mut stream = TcpStream::connect(addr).expect("connect loopback");
+        let _accepted = listener.accept().expect("accept loopback");
+        let err = send_tcp_frame_on_stream(
+            &mut stream,
+            &JsonValue::obj(vec![("ping", JsonValue::Bool(true))]),
+            Duration::ZERO,
+            None,
+        )
+        .expect_err("zero timeout must time out");
+        match err {
+            PlaneError::TransportInterrupted(msg) => {
+                assert!(
+                    msg.contains("timed out") && !msg.contains("time limits"),
+                    "expected frame timeout rather than set_timeout failure, got {msg:?}"
+                );
+            }
+            other => panic!("expected TransportInterrupted(timed out), got {other:?}"),
+        }
     }
 }

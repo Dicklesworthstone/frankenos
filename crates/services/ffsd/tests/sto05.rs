@@ -4365,3 +4365,64 @@ fn fos_59656_ffsd_serve_and_client_socket_path_limit_exact_and_one_over() {
 
     drop(fs::remove_dir_all(&base));
 }
+
+/// Without checking `--sock` before reading stdin, `ffsd client write --stdin`
+/// blocks waiting for stdin EOF instead of refusing an oversized path immediately
+/// with `SOCKET_PATH_TOO_LONG`.
+#[test]
+fn ffsd_client_write_stdin_refuses_oversized_sock_before_reading_stdin() {
+    use ffsd::server::UNIX_SOCKET_PATH_MAX_BYTES;
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let over_sock = format!("/{}", "a".repeat(UNIX_SOCKET_PATH_MAX_BYTES));
+    assert_eq!(over_sock.len(), UNIX_SOCKET_PATH_MAX_BYTES + 1);
+    let bin = env!("CARGO_BIN_EXE_ffsd");
+
+    let mut child = Command::new(bin)
+        .args(["client", "--sock", &over_sock, "write", "/a", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ffsd client write --stdin");
+    // Keep stdin open on purpose: `ffsd client` must refuse `--sock` before reading stdin.
+    let open_stdin = child.stdin.take().expect("piped stdin");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait ffsd client") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            drop(child.kill());
+            drop(child.wait());
+            drop(open_stdin);
+            panic!(
+                "ffsd client blocked waiting for open stdin instead of refusing oversized --sock immediately"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    drop(open_stdin);
+    let mut stderr = String::new();
+    if let Some(mut err_pipe) = child.stderr.take() {
+        drop(err_pipe.read_to_string(&mut stderr));
+    }
+    assert_eq!(
+        status.code(),
+        Some(2),
+        "ffsd client write --stdin must exit 2: stderr={stderr}"
+    );
+    assert!(stderr.contains("SOCKET_PATH_TOO_LONG"), "{stderr}");
+    assert!(stderr.contains(&over_sock), "{stderr}");
+    assert!(
+        stderr.contains(&(UNIX_SOCKET_PATH_MAX_BYTES + 1).to_string()),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&UNIX_SOCKET_PATH_MAX_BYTES.to_string()),
+        "{stderr}"
+    );
+    assert!(stderr.contains("shorter"), "{stderr}");
+}

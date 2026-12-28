@@ -7,8 +7,8 @@ use ffsd::ext4_fs::{DEFAULT_VOLUME_BLOCKS, EntryKind, Ext4Volume};
 use ffsd::formats::run_sto15_integrated;
 use ffsd::recovery_binding::PersistenceProfile;
 use ffsd::server::{
-    ServeOptions, SocketRequest, decode_hex, encode_hex, extract_json_string_field,
-    send_client_request, serve_unix_socket_with_options,
+    ServeOptions, SocketRequest, check_unix_socket_path, decode_hex, encode_hex,
+    extract_json_string_field, send_client_request, serve_unix_socket_with_options,
 };
 use ffsd::workspace::run_agt07_integrated;
 use ffsd::{
@@ -536,6 +536,10 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
         eprintln!("missing client operation");
         return ExitCode::from(2);
     };
+    if let Err(err) = check_unix_socket_path(&sock_path) {
+        eprintln!("ffsd client failed: SOCKET_PATH_TOO_LONG: {err}");
+        return ExitCode::from(2);
+    }
     let mut watch_id: Option<u64> = None;
     let mut lease_id: Option<u64> = None;
     let (op, path, dst, data_hex, target_client) = match op_raw.as_str() {

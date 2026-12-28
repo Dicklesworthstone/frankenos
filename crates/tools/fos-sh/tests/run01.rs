@@ -10713,7 +10713,6 @@ fn fos_lvb12_1_mail_fake_plane_contract_and_safety() {
                     let method = req.get("method").and_then(JsonVal::as_str).expect("method");
                     if let Some(reply) = responder(req_id, method, &req) {
                         let _ = stream.write_all(reply.as_bytes());
-                        let _ = stream.write_all(b"\n");
                         let _ = stream.flush();
                     }
                 }
@@ -10759,6 +10758,7 @@ fn fos_lvb12_1_mail_fake_plane_contract_and_safety() {
         Ok(JsonVal),
         OkEcho(JsonVal),
         OkWithWarnings(JsonVal, Vec<(String, String)>),
+        Raw(String),
         Err {
             code: String,
             class: String,
@@ -10784,7 +10784,7 @@ fn fos_lvb12_1_mail_fake_plane_contract_and_safety() {
             .unwrap()
             .push((principal.clone(), method.to_string(), args.clone()));
         match action_bg.lock().unwrap().clone() {
-            MockAction::Ok(data) => Some(mock_ok_envelope(req_id, data)),
+            MockAction::Ok(data) => Some(format!("{}\n", mock_ok_envelope(req_id, data))),
             MockAction::OkEcho(mut data) => {
                 if let JsonVal::Obj(ref mut fields) = data {
                     if let Some((_, v)) = fields.iter_mut().find(|(k, _)| k == "sender") {
@@ -10797,7 +10797,7 @@ fn fos_lvb12_1_mail_fake_plane_contract_and_safety() {
                         *v = JsonVal::s(idem);
                     }
                 }
-                Some(mock_ok_envelope(req_id, data))
+                Some(format!("{}\n", mock_ok_envelope(req_id, data)))
             }
             MockAction::OkWithWarnings(data, warnings) => {
                 let warn_arr = warnings
@@ -10824,13 +10824,17 @@ fn fos_lvb12_1_mail_fake_plane_contract_and_safety() {
                     ("warnings", JsonVal::Arr(warn_arr)),
                     ("commands", JsonVal::Arr(Vec::new())),
                 ]);
-                Some(env.to_json_string())
+                Some(format!("{}\n", env.to_json_string()))
             }
+            MockAction::Raw(raw) => Some(raw),
             MockAction::Err {
                 code,
                 class,
                 message,
-            } => Some(mock_err_envelope(req_id, &code, &class, &message)),
+            } => Some(format!(
+                "{}\n",
+                mock_err_envelope(req_id, &code, &class, &message)
+            )),
             MockAction::DropReply => None,
         }
     });
@@ -11474,6 +11478,82 @@ fn fos_lvb12_1_mail_fake_plane_contract_and_safety() {
         "oversized encoded requests must NEVER open a socket connection!"
     );
 
+    // Oversized body from process stdin (> 1 MiB) MUST exit 2 with `REQUEST_TOO_LARGE`
+    // (never `INVALID_ARGUMENT`), name the 65536-byte limit, and never touch the socket.
+    {
+        use std::process::{Command, Stdio};
+        let bin = env!("CARGO_BIN_EXE_fos-sh");
+        let huge = vec![b'x'; 1024 * 1024 + 32];
+        let accepts_before_huge = mock.accepts.load(Ordering::SeqCst);
+        for (label, cmd_str, is_json) in [
+            (
+                "huge-stdin-text",
+                "fos mail send bob big --actor ann",
+                false,
+            ),
+            (
+                "huge-stdin-json",
+                "fos mail send bob big --actor ann --json",
+                true,
+            ),
+        ] {
+            let mut child = Command::new(bin)
+                .arg("--nerve-sock")
+                .arg(&mock.sock)
+                .args(["-c", cmd_str])
+                .env_remove("FOS_NERVE_SOCK")
+                .env_remove("FOS_FFSD_SOCK")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn fos-sh huge stdin");
+            if let Some(mut stdin) = child.stdin.take() {
+                drop(stdin.write_all(&huge));
+            }
+            let out = child.wait_with_output().expect("wait huge stdin");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "[{label}] must exit 2: stdout={stdout} stderr={stderr}"
+            );
+            if is_json {
+                assert!(stderr.is_empty(), "[{label}] stderr={stderr}");
+                let env = parse_json(stdout.trim()).expect("parse huge stdin json");
+                assert_eq!(env.get("ok"), Some(&JsonVal::Bool(false)));
+                assert_eq!(
+                    env.get("error")
+                        .and_then(|e| e.get("code"))
+                        .and_then(JsonVal::as_str),
+                    Some("REQUEST_TOO_LARGE"),
+                    "[{label}] stdout={stdout}"
+                );
+                assert!(
+                    env.get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(JsonVal::as_str)
+                        .is_some_and(|m| m.contains("65536") && m.contains("nothing was sent")),
+                    "[{label}] stdout={stdout}"
+                );
+            } else {
+                assert!(stdout.is_empty(), "[{label}] stdout={stdout}");
+                assert!(
+                    stderr.contains("REQUEST_TOO_LARGE")
+                        && stderr.contains("65536")
+                        && stderr.contains("nothing was sent"),
+                    "[{label}] stderr={stderr}"
+                );
+            }
+        }
+        assert_eq!(
+            mock.accepts.load(Ordering::SeqCst),
+            accepts_before_huge,
+            "huge stdin must never touch the socket"
+        );
+    }
+
     // =========================================================================
     // C. Point 2: foreign text safety — zero control chars, body line prefix, untrusted label.
     // =========================================================================
@@ -11573,6 +11653,141 @@ fn fos_lvb12_1_mail_fake_plane_contract_and_safety() {
         "hostile control/bidi character reached events stdout:\n{:?}",
         r_hev.stdout
     );
+
+    // Quotes inside untrusted subject or unknown-body reason MUST be escaped so foreign text
+    // cannot close the quoted header attribute early.
+    let quote_subj = r#"hi" acked=true id=msg_999 subject(untrusted)=""#;
+    let quote_reason = r#"bad" next="fake"#;
+    let quote_inbox = JsonVal::obj(vec![
+        (
+            "messages",
+            JsonVal::Arr(vec![JsonVal::obj(vec![
+                ("message_id", JsonVal::s("msg_q")),
+                ("event_seq", JsonVal::wide(8)),
+                ("sender", JsonVal::s("ann")),
+                ("recipient", JsonVal::s("bob")),
+                ("subject", known_untrusted(quote_subj, "ann")),
+                (
+                    "body",
+                    JsonVal::obj(vec![
+                        ("state", JsonVal::s("Unknown")),
+                        ("reason", JsonVal::s(quote_reason)),
+                    ]),
+                ),
+                ("body_digest", JsonVal::s(&digest)),
+                ("reply_to", JsonVal::Null),
+                ("read", JsonVal::Bool(false)),
+                ("acked", JsonVal::Bool(false)),
+            ])]),
+        ),
+        ("count", JsonVal::wide(1)),
+        ("pending_count", JsonVal::wide(1)),
+        ("acked_cursor", JsonVal::wide(0)),
+        ("latest_cursor", JsonVal::wide(8)),
+        ("next_cursor", JsonVal::wide(8)),
+        ("truncated", JsonVal::Bool(false)),
+    ]);
+    *action.lock().unwrap() = MockAction::Ok(quote_inbox);
+    let r_qi = sh.eval_script("fos mail inbox").expect("quoted inbox");
+    assert_eq!(r_qi.exit_code, 10, "err={:?}", r_qi.stderr);
+    assert!(
+        r_qi.stdout
+            .contains(r#"subject(untrusted)="hi\" acked=true id=msg_999 subject(untrusted)=\"""#)
+            && r_qi.stdout.contains(r#"reason="bad\" next=\"fake""#),
+        "quotes in untrusted inbox subject/reason were not escaped:\n{}",
+        r_qi.stdout
+    );
+    let quote_events = JsonVal::obj(vec![
+        (
+            "events",
+            JsonVal::Arr(vec![JsonVal::obj(vec![
+                ("event_seq", JsonVal::wide(8)),
+                ("kind", JsonVal::s("delivered")),
+                ("message_id", JsonVal::s("msg_q")),
+                ("sender", JsonVal::s("ann")),
+                ("subject", known_untrusted(quote_subj, "ann")),
+                ("body_digest", JsonVal::s(&digest)),
+                ("reply_to", JsonVal::Null),
+                ("read", JsonVal::Bool(false)),
+                ("acked", JsonVal::Bool(false)),
+            ])]),
+        ),
+        ("count", JsonVal::wide(1)),
+        ("acked_cursor", JsonVal::wide(0)),
+        ("latest_cursor", JsonVal::wide(8)),
+        ("next_cursor", JsonVal::wide(8)),
+        ("truncated", JsonVal::Bool(false)),
+    ]);
+    *action.lock().unwrap() = MockAction::Ok(quote_events);
+    let r_qe = sh.eval_script("fos mail events").expect("quoted events");
+    assert_eq!(r_qe.exit_code, 0, "err={:?}", r_qe.stderr);
+    assert!(
+        r_qe.stdout
+            .contains(r#"subject(untrusted)="hi\" acked=true id=msg_999 subject(untrusted)=\"""#),
+        "quotes in untrusted events subject were not escaped:\n{}",
+        r_qe.stdout
+    );
+
+    // Real ESC (`\x1b`) and literal typed `\u{1b}` MUST render as two distinct lines
+    // (escape `\` and `"` first, then `visible()`, never the reverse).
+    let esc_vs_lit = JsonVal::obj(vec![
+        (
+            "events",
+            JsonVal::Arr(vec![
+                JsonVal::obj(vec![
+                    ("event_seq", JsonVal::wide(9)),
+                    ("kind", JsonVal::s("delivered")),
+                    ("message_id", JsonVal::s("msg_esc")),
+                    ("sender", JsonVal::s("ann")),
+                    ("subject", known_untrusted("\x1b", "ann")),
+                    ("body_digest", JsonVal::s(&digest)),
+                    ("reply_to", JsonVal::Null),
+                    ("read", JsonVal::Bool(false)),
+                    ("acked", JsonVal::Bool(false)),
+                ]),
+                JsonVal::obj(vec![
+                    ("event_seq", JsonVal::wide(10)),
+                    ("kind", JsonVal::s("delivered")),
+                    ("message_id", JsonVal::s("msg_lit")),
+                    ("sender", JsonVal::s("ann")),
+                    ("subject", known_untrusted(r"\u{1b}", "ann")),
+                    ("body_digest", JsonVal::s(&digest)),
+                    ("reply_to", JsonVal::Null),
+                    ("read", JsonVal::Bool(false)),
+                    ("acked", JsonVal::Bool(false)),
+                ]),
+            ]),
+        ),
+        ("count", JsonVal::wide(2)),
+        ("acked_cursor", JsonVal::wide(0)),
+        ("latest_cursor", JsonVal::wide(10)),
+        ("next_cursor", JsonVal::wide(10)),
+        ("truncated", JsonVal::Bool(false)),
+    ]);
+    *action.lock().unwrap() = MockAction::Ok(esc_vs_lit);
+    let r_ev_cmp = sh
+        .eval_script("fos mail events")
+        .expect("esc vs literal events");
+    assert_eq!(r_ev_cmp.exit_code, 0, "err={:?}", r_ev_cmp.stderr);
+    let esc_subj = r_ev_cmp
+        .stdout
+        .lines()
+        .find(|l| l.contains("id=msg_esc "))
+        .and_then(|l| l.split("subject(untrusted)=").nth(1))
+        .unwrap_or_else(|| panic!("missing msg_esc line:\n{}", r_ev_cmp.stdout));
+    let lit_subj = r_ev_cmp
+        .stdout
+        .lines()
+        .find(|l| l.contains("id=msg_lit "))
+        .and_then(|l| l.split("subject(untrusted)=").nth(1))
+        .unwrap_or_else(|| panic!("missing msg_lit line:\n{}", r_ev_cmp.stdout));
+    assert_ne!(
+        esc_subj, lit_subj,
+        "real ESC and literal \\u{{1b}} must not collapse to the same line:\n{}",
+        r_ev_cmp.stdout
+    );
+    assert_eq!(esc_subj, r#""\u{1b}""#);
+    assert_eq!(lit_subj, r#""\\u{1b}""#);
 
     // =========================================================================
     // D. Point 3: Unknown body -> shown as unknown with reason, exit 10, never empty letter.
@@ -12081,6 +12296,11 @@ fn fos_lvb12_1_mail_fake_plane_contract_and_safety() {
             && retry_line.contains("--actor ann"),
         "retry command missing key/options: `{retry_line}`"
     );
+    assert!(
+        !lost_send.stderr.contains("Do not send it again"),
+        "lost mail send must not contradict its retry command:\n{}",
+        lost_send.stderr
+    );
 
     *action.lock().unwrap() = MockAction::OkEcho(valid_send.clone());
     recorded.lock().unwrap().clear();
@@ -12196,8 +12416,9 @@ fn fos_lvb12_1_mail_fake_plane_contract_and_safety() {
             .and_then(JsonVal::as_str)
             .expect("js error.message");
         assert_eq!(
-            txt_line, js_msg,
-            "[{label}] text and --json lost-reply messages must match"
+            js_msg,
+            format!("{txt_line} --json"),
+            "[{label}] text and --json lost-reply messages must match (preserving --json)"
         );
 
         // Re-running the printed command with the same stdin reproduces body & key byte-for-byte.
@@ -12314,6 +12535,104 @@ fn fos_lvb12_1_mail_fake_plane_contract_and_safety() {
                     && !shown.contains("u{"),
                 "[{label}] the advice names a key that is not the caller's: `{shown}`"
             );
+        }
+    }
+
+    // `--json` with a leading-dash positional (requiring `--`): printed retry command MUST place
+    // `--json` BEFORE `--`, and re-running it verbatim succeeds with JSON output and exact subject.
+    for (label, subj) in [
+        ("dash-subject", "-urgent"),
+        ("literal-json-subject", "--json"),
+    ] {
+        *action.lock().unwrap() = MockAction::DropReply;
+        recorded.lock().unwrap().clear();
+        let cmd = format!("fos mail send --body hi --actor ann --json -- bob {subj}");
+        let lost_dd = sh.eval_script(&cmd).expect("lost dash subject");
+        assert_eq!(lost_dd.exit_code, 11, "[{label}] out={:?}", lost_dd.stdout);
+        let env = parse_json(lost_dd.stdout.trim()).expect("parse lost dash json");
+        let msg = env
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonVal::as_str)
+            .expect("lost dash error.message");
+        let retry_dd = msg
+            .split("Repeat with the same key: ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("[{label}] missing retry cmd in `{msg}`"))
+            .to_string();
+        assert!(
+            retry_dd.contains(&format!("--json -- bob {subj}")),
+            "[{label}] --json must appear before `--`: `{retry_dd}`"
+        );
+        let lost_k = recorded
+            .lock()
+            .unwrap()
+            .last()
+            .and_then(|(_, _, a)| a.get("idempotency_key"))
+            .and_then(JsonVal::as_str)
+            .expect("lost dash key")
+            .to_string();
+
+        *action.lock().unwrap() = MockAction::OkEcho(valid_send.clone());
+        recorded.lock().unwrap().clear();
+        let retried_dd = sh.eval_script(&retry_dd).expect("retry dash json cmd");
+        assert_eq!(
+            retried_dd.exit_code, 0,
+            "[{label}] retry `{retry_dd}` failed: err={:?}",
+            retried_dd.stderr
+        );
+        let ok_env = parse_json(retried_dd.stdout.trim()).expect("retry dash must return JSON");
+        assert_eq!(ok_env.get("ok"), Some(&JsonVal::Bool(true)));
+        let sent_dd = recorded.lock().unwrap().last().expect("sent dd").clone();
+        assert_eq!(sent_dd.2.get("subject"), Some(&JsonVal::s(subj)));
+        assert_eq!(sent_dd.2.get("idempotency_key"), Some(&JsonVal::s(&lost_k)));
+    }
+
+    // Mismatched `request_id` AND truncated (mid-frame EOF) replies across read-only & mutating
+    // `fos mail` commands MUST fail closed (exit 7 for reads, exit 11 for writes; never exit 0).
+    let bad_wire_cases = [
+        (
+            "mismatched-request-id",
+            r#"{"ok":true,"meta":{"request_id":"wrong-id","posture":"COOPERATIVE_GATE"},"data":{}}"#
+                .to_string() + "\n",
+        ),
+        (
+            "truncated-mid-frame",
+            r#"{"ok":true,"meta":{"request_id":"#.to_string(),
+        ),
+    ];
+    for (wire_label, raw_reply) in bad_wire_cases {
+        *action.lock().unwrap() = MockAction::Raw(raw_reply);
+        for (cmd, expected_exit) in [
+            ("fos mail inbox", 7),
+            ("fos mail events", 7),
+            ("fos mail send bob subj --body hi --actor ann", 11),
+            ("fos mail reply msg_1 --body hi --actor bob", 11),
+            ("fos mail ack msg_1 --actor bob", 11),
+            ("fos mail mark-read msg_1 --actor bob", 11),
+        ] {
+            let txt = sh.eval_script(cmd).expect("bad wire text");
+            assert_eq!(
+                txt.exit_code, expected_exit,
+                "[{wire_label}] `{cmd}` text expected exit {expected_exit}, got {} out={:?} err={:?}",
+                txt.exit_code, txt.stdout, txt.stderr
+            );
+            assert!(
+                txt.stdout.is_empty(),
+                "[{wire_label}] `{cmd}` text stdout must be empty: {:?}",
+                txt.stdout
+            );
+            let js = sh
+                .eval_script(&format!("{cmd} --json"))
+                .expect("bad wire json");
+            assert_eq!(
+                js.exit_code, expected_exit,
+                "[{wire_label}] `{cmd} --json` expected exit {expected_exit}, got {} out={:?} err={:?}",
+                js.exit_code, js.stdout, js.stderr
+            );
+            assert!(js.stderr.is_empty());
+            let env = parse_json(js.stdout.trim()).expect("parse bad wire json");
+            assert_eq!(env.get("ok"), Some(&JsonVal::Bool(false)));
         }
     }
 

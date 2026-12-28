@@ -2120,7 +2120,7 @@ mod tests {
             ),
             ("SELECT COUNT(*) FROM mail_admissions", true),
             (
-                "SELECT rowid, op_id, principal, has_session, sender_session, idempotency_key, recipient, content_digest, message_id FROM mail_admissions ORDER BY op_id",
+                "SELECT rowid, op_id, principal, has_session, sender_session, idempotency_key, recipient, content_digest, message_id, method FROM mail_admissions ORDER BY op_id",
                 true,
             ),
             ("SELECT COUNT(*) FROM operations", true),
@@ -2680,7 +2680,7 @@ mod tests {
 
             // 2. `mail_admissions` (1 row per hidden mail).
             sql_buf.push_str(
-                "INSERT INTO mail_admissions (op_id, principal, has_session, sender_session, idempotency_key, recipient, content_digest, message_id) VALUES ",
+                "INSERT INTO mail_admissions (op_id, principal, has_session, sender_session, idempotency_key, recipient, content_digest, message_id, method) VALUES ",
             );
             for (idx, m) in (chunk_start..chunk_end).enumerate() {
                 if idx > 0 {
@@ -2694,7 +2694,7 @@ mod tests {
                 use std::fmt::Write as _;
                 write!(
                     sql_buf,
-                    "('h-op-{m}','{who}',1,'{sess}','hk-{m}','agent:cy','blake3:0','msg_{mid}')",
+                    "('h-op-{m}','{who}',1,'{sess}','hk-{m}','agent:cy','blake3:0','msg_{mid}','mail.send')",
                     mid = m + 1
                 )
                 .unwrap();
@@ -2832,13 +2832,13 @@ mod tests {
             .unwrap();
         }
         for row in full_small
-            .query("SELECT op_id, principal, has_session, sender_session, idempotency_key, recipient, content_digest, message_id FROM mail_admissions ORDER BY op_id")
+            .query("SELECT op_id, principal, has_session, sender_session, idempotency_key, recipient, content_digest, message_id, method FROM mail_admissions ORDER BY op_id")
             .unwrap()
         {
             use std::fmt::Write as _;
             writeln!(
                 sql_buf,
-                "INSERT INTO mail_admissions VALUES ({},{},{},{},{},{},{},{});",
+                "INSERT INTO mail_admissions VALUES ({},{},{},{},{},{},{},{},{});",
                 sql_val(&row[0]),
                 sql_val(&row[1]),
                 sql_val(&row[2]),
@@ -2847,6 +2847,7 @@ mod tests {
                 sql_val(&row[5]),
                 sql_val(&row[6]),
                 sql_val(&row[7]),
+                sql_val(&row[8]),
             )
             .unwrap();
         }
@@ -2892,9 +2893,10 @@ mod tests {
         {
             use std::fmt::Write as _;
             let total_seq = shift + VISIBLE_RECORDS as i64;
+            let schema_ver = hosted::SCHEMA.version;
             writeln!(
                 sql_buf,
-                "INSERT OR REPLACE INTO witness_meta (singleton, applied_seq, chain_hash, schema_version) VALUES (1, {total_seq}, 'blake3:100k', 1);"
+                "INSERT OR REPLACE INTO witness_meta (singleton, applied_seq, chain_hash, schema_version) VALUES (1, {total_seq}, 'blake3:100k', {schema_ver});"
             )
             .unwrap();
         }
@@ -3855,5 +3857,996 @@ mod tests {
 
         drop(fs::remove_dir_all(&dir_without));
         drop(fs::remove_dir_all(&dir_with));
+    }
+
+    #[test]
+    fn fos_lvb12_1_mail_reply_ack_mark_read_and_import_visibility_matches_plane_and_spec() {
+        use crate::hosted::ARCHIVE_IMPORTER_PRINCIPAL;
+        use crate::hosted::tests::Log;
+        use hosted_plane::atlas::{HostedAtlas, mail_delivery_content_digest};
+        use hosted_plane::migration::{MAIL_ARCHIVE_KIND, imported_mail_stable_id};
+        use hosted_plane::session::Caller;
+        use hosted_plane::witness::WitnessKind;
+
+        const BODY_SEND: &str =
+            "blake3:1111111111111111111111111111111111111111111111111111111111111111";
+        const BODY_REPLY: &str =
+            "blake3:2222222222222222222222222222222222222222222222222222222222222222";
+        const BODY_UNRES: &str =
+            "blake3:3333333333333333333333333333333333333333333333333333333333333333";
+        const BODY_IMPORT: &str =
+            "blake3:4444444444444444444444444444444444444444444444444444444444444444";
+        const FILE_DIGEST: &str =
+            "blake3:5555555555555555555555555555555555555555555555555555555555555555";
+
+        let mut log = Log::new();
+        // Seqs 1..=5: Public session registrations.
+        for (who, op, sid, alias) in [
+            ("agent:alice", "op-reg-alice-1", "s-alice-1", "alice-one"),
+            ("agent:alice", "op-reg-alice-2", "s-alice-2", "alice-two"),
+            ("agent:bob", "op-reg-bob-1", "s-bob-1", "bob-one"),
+            ("agent:bob", "op-reg-bob-2", "s-bob-2", "bob-two"),
+            ("agent:carol", "op-reg-carol-1", "s-carol-1", "carol-one"),
+        ] {
+            log.add(
+                who,
+                op,
+                WitnessKind::SessionRegister,
+                JsonValue::obj(vec![
+                    ("session_id", JsonValue::str_val(sid)),
+                    ("alias", JsonValue::str_val(alias)),
+                    ("zone_id", JsonValue::str_val("zone:0")),
+                    ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
+                ]),
+            );
+        }
+        // Seq 6: Public DepotPublish before mail activity.
+        log.add(
+            "agent:carol",
+            "op-pub-before",
+            WitnessKind::DepotPublish,
+            JsonValue::obj(vec![
+                ("domain", JsonValue::str_val("workspace")),
+                ("root_name", JsonValue::str_val("r0")),
+                ("digest", JsonValue::str_val("blake3:a0")),
+                ("generation", JsonValue::Int(1)),
+            ]),
+        );
+
+        // Seqs 7..=12: `mail.send` (MailSession: agent:alice / s-alice-1) + `request.done`.
+        let send_digest = mail_delivery_content_digest(None, "hello-send", BODY_SEND);
+        log.add(
+            "agent:alice",
+            "op-send-1",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("mail.send")),
+                ("idempotency_key", JsonValue::str_val("k-shared")),
+                ("recipient", JsonValue::str_val("agent:bob")),
+                ("sender_session", JsonValue::str_val("s-alice-1")),
+                ("mail_content_digest", JsonValue::str_val(send_digest)),
+            ]),
+        );
+        log.add(
+            "agent:alice",
+            "op-send-1",
+            WitnessKind::MailIntent,
+            JsonValue::obj(vec![
+                ("message_id", JsonValue::str_val("msg_1")),
+                ("idempotency_key", JsonValue::str_val("k-shared")),
+                ("recipient", JsonValue::str_val("agent:bob")),
+            ]),
+        );
+        log.add(
+            "agent:alice",
+            "op-send-1",
+            WitnessKind::MailDeliver,
+            JsonValue::obj(vec![
+                ("message_id", JsonValue::str_val("msg_1")),
+                ("idempotency_key", JsonValue::str_val("k-shared")),
+                ("recipient", JsonValue::str_val("agent:bob")),
+                ("subject", JsonValue::str_val("hello-send")),
+                ("body_digest", JsonValue::str_val(BODY_SEND)),
+            ]),
+        );
+        let send_receipt = |replayed: bool| {
+            JsonValue::obj(vec![
+                ("message_id", JsonValue::str_val("msg_1")),
+                ("sender", JsonValue::str_val("agent:alice")),
+                ("recipient", JsonValue::str_val("agent:bob")),
+                ("idempotency_key", JsonValue::str_val("k-shared")),
+                ("body_digest", JsonValue::str_val(BODY_SEND)),
+                ("delivered_count", JsonValue::Int(1)),
+                ("replayed", JsonValue::Bool(replayed)),
+            ])
+        };
+        log.add(
+            "agent:alice",
+            "op-send-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("mail.send")),
+                ("receipt", send_receipt(false)),
+            ]),
+        );
+        log.add(
+            "agent:alice",
+            "op-send-1",
+            WitnessKind::MailAck,
+            JsonValue::obj(vec![("message_id", JsonValue::str_val("msg_1"))]),
+        );
+        log.add(
+            "agent:alice",
+            "op-send-1-done",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("request.done")),
+                ("method", JsonValue::str_val("mail.send")),
+                ("receipt", send_receipt(true)),
+            ]),
+        );
+
+        // Seqs 13..=14: `mail.mark_read` (PrincipalOnly: agent:bob) + `request.done`.
+        let mark_read_receipt = |already_read: bool| {
+            JsonValue::obj(vec![
+                ("message_id", JsonValue::str_val("msg_1")),
+                ("event_seq", JsonValue::Int(1)),
+                ("already_read", JsonValue::Bool(already_read)),
+                ("acked_cursor", JsonValue::Int(0)),
+            ])
+        };
+        log.add(
+            "agent:bob",
+            "op-read-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("mail.mark_read")),
+                ("receipt", mark_read_receipt(false)),
+            ]),
+        );
+        log.add(
+            "agent:bob",
+            "op-read-1-done",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("request.done")),
+                ("method", JsonValue::str_val("mail.mark_read")),
+                ("receipt", mark_read_receipt(true)),
+            ]),
+        );
+
+        // Seqs 15..=20: `mail.reply` (MailSession: agent:bob / s-bob-1) + `request.done`.
+        let reply_bob_digest =
+            mail_delivery_content_digest(Some("msg_1"), "Re: hello-send", BODY_REPLY);
+        log.add(
+            "agent:bob",
+            "op-reply-bob",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("mail.reply")),
+                ("idempotency_key", JsonValue::str_val("k-bob-rep")),
+                ("recipient", JsonValue::str_val("agent:alice")),
+                ("reply_to", JsonValue::str_val("msg_1")),
+                ("sender_session", JsonValue::str_val("s-bob-1")),
+                ("mail_content_digest", JsonValue::str_val(reply_bob_digest)),
+            ]),
+        );
+        log.add(
+            "agent:bob",
+            "op-reply-bob",
+            WitnessKind::MailIntent,
+            JsonValue::obj(vec![
+                ("message_id", JsonValue::str_val("msg_2")),
+                ("idempotency_key", JsonValue::str_val("k-bob-rep")),
+                ("recipient", JsonValue::str_val("agent:alice")),
+            ]),
+        );
+        log.add(
+            "agent:bob",
+            "op-reply-bob",
+            WitnessKind::MailDeliver,
+            JsonValue::obj(vec![
+                ("message_id", JsonValue::str_val("msg_2")),
+                ("idempotency_key", JsonValue::str_val("k-bob-rep")),
+                ("recipient", JsonValue::str_val("agent:alice")),
+                ("reply_to", JsonValue::str_val("msg_1")),
+                ("subject", JsonValue::str_val("Re: hello-send")),
+                ("body_digest", JsonValue::str_val(BODY_REPLY)),
+            ]),
+        );
+        let reply_receipt = |replayed: bool| {
+            JsonValue::obj(vec![
+                ("message_id", JsonValue::str_val("msg_2")),
+                ("reply_to", JsonValue::str_val("msg_1")),
+                ("sender", JsonValue::str_val("agent:bob")),
+                ("recipient", JsonValue::str_val("agent:alice")),
+                ("idempotency_key", JsonValue::str_val("k-bob-rep")),
+                ("body_digest", JsonValue::str_val(BODY_REPLY)),
+                ("delivered_count", JsonValue::Int(1)),
+                ("replayed", JsonValue::Bool(replayed)),
+            ])
+        };
+        log.add(
+            "agent:bob",
+            "op-reply-bob",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("mail.reply")),
+                ("receipt", reply_receipt(false)),
+            ]),
+        );
+        log.add(
+            "agent:bob",
+            "op-reply-bob",
+            WitnessKind::MailAck,
+            JsonValue::obj(vec![("message_id", JsonValue::str_val("msg_2"))]),
+        );
+        log.add(
+            "agent:bob",
+            "op-reply-bob-done",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("request.done")),
+                ("method", JsonValue::str_val("mail.reply")),
+                ("receipt", reply_receipt(true)),
+            ]),
+        );
+
+        // Seq 21: Unresolved `mail.reply` OpIntent (MailSession: agent:alice / s-alice-1),
+        // reusing idempotency key `k-shared` across `mail.send` and `mail.reply`.
+        let reply_alice_digest =
+            mail_delivery_content_digest(Some("msg_2"), "Re: Re: hello-send", BODY_UNRES);
+        log.add(
+            "agent:alice",
+            "op-reply-alice-unres",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("mail.reply")),
+                ("idempotency_key", JsonValue::str_val("k-shared")),
+                ("recipient", JsonValue::str_val("agent:bob")),
+                ("reply_to", JsonValue::str_val("msg_2")),
+                ("sender_session", JsonValue::str_val("s-alice-1")),
+                (
+                    "mail_content_digest",
+                    JsonValue::str_val(reply_alice_digest),
+                ),
+            ]),
+        );
+
+        // Seqs 22..=23: `mail.ack` (PrincipalOnly: agent:bob) + `request.done`.
+        let ack_receipt = |already_acked: bool| {
+            JsonValue::obj(vec![
+                ("message_id", JsonValue::str_val("msg_1")),
+                ("event_seq", JsonValue::Int(1)),
+                ("acked_cursor", JsonValue::Int(1)),
+                ("already_acked", JsonValue::Bool(already_acked)),
+            ])
+        };
+        log.add(
+            "agent:bob",
+            "op-ack-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("mail.ack")),
+                ("receipt", ack_receipt(false)),
+            ]),
+        );
+        log.add(
+            "agent:bob",
+            "op-ack-1-done",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("request.done")),
+                ("method", JsonValue::str_val("mail.ack")),
+                ("receipt", ack_receipt(true)),
+            ]),
+        );
+
+        // Seq 24: Archive-imported letter addressed to `agent:bob` (OperatorOnly).
+        let imp_id = imported_mail_stable_id(MAIL_ARCHIVE_KIND, "frankenos", 42, "agent:bob");
+        let imp_origin = JsonValue::obj(vec![
+            ("archive_kind", JsonValue::str_val(MAIL_ARCHIVE_KIND)),
+            ("project_slug", JsonValue::str_val("frankenos")),
+            ("archive_message_id", JsonValue::Int(42)),
+            ("created", JsonValue::str_val("2026-12-26T12:00:00Z")),
+            ("path", JsonValue::str_val("messages/2026/12/42.md")),
+            ("file_digest", JsonValue::str_val(FILE_DIGEST)),
+            ("claimed_sender", JsonValue::str_val("agent:alice")),
+            ("recipient_kind", JsonValue::str_val("to")),
+            ("thread_id", JsonValue::Null),
+            ("topic", JsonValue::Null),
+            ("importance", JsonValue::str_val("normal")),
+            ("ack_required", JsonValue::Bool(false)),
+        ]);
+        log.add(
+            ARCHIVE_IMPORTER_PRINCIPAL,
+            &format!("op-{imp_id}"),
+            WitnessKind::MailDeliver,
+            JsonValue::obj(vec![
+                ("message_id", JsonValue::str_val(imp_id.as_str())),
+                ("idempotency_key", JsonValue::str_val(imp_id.as_str())),
+                ("recipient", JsonValue::str_val("agent:bob")),
+                ("subject", JsonValue::str_val("ARCHIVE_SECRET_42")),
+                ("body_digest", JsonValue::str_val(BODY_IMPORT)),
+                ("imported", imp_origin.clone()),
+            ]),
+        );
+
+        // Seq 25: Public DepotPublish after all mail and import activity.
+        log.add(
+            "agent:carol",
+            "op-pub-after",
+            WitnessKind::DepotPublish,
+            JsonValue::obj(vec![
+                ("domain", JsonValue::str_val("workspace")),
+                ("root_name", JsonValue::str_val("r1")),
+                ("digest", JsonValue::str_val("blake3:a1")),
+                ("generation", JsonValue::Int(2)),
+            ]),
+        );
+        assert_eq!(log.records.len(), 25);
+
+        let dir = write_log_profile("mail-reply-visibility", &log.records);
+        let atlas = HostedAtlas::rebuild_from_records(&log.records).unwrap();
+
+        struct ExpectedOp<'a> {
+            op_id: &'a str,
+            principal: &'a str,
+            method: &'a str,
+            state: &'a str,
+            intent_seq: i64,
+            commit_seq: Option<i64>,
+            executions: i64,
+        }
+        struct ExpectedAdmission<'a> {
+            op_id: &'a str,
+            method: &'a str,
+            message_id: Option<&'a str>,
+        }
+        struct CallerCase<'a> {
+            label: &'a str,
+            principal: Option<&'a str>,
+            session: Option<&'a str>,
+            applied_seq: i64,
+            mail_ids: &'a [&'a str],
+            admissions: &'a [ExpectedAdmission<'a>],
+            ops: &'a [ExpectedOp<'a>],
+            forbidden: &'a [&'a str],
+        }
+
+        // Hand-derived expectations directly from `docs/spec/atlas.md` and
+        // `docs/spec/hosted-plane.md` (not computed from either program).
+        let imp_ref = imp_id.as_str();
+        let mail_ids_op = [imp_ref, "msg_1", "msg_2"];
+        let forb_alice_1 = [
+            "op-reply-bob",
+            "op-read-1",
+            "op-ack-1",
+            "ARCHIVE_SECRET_42",
+            imp_ref,
+        ];
+        let forb_stranger = [
+            "hello-send",
+            "Re: hello-send",
+            "op-send-1",
+            "op-reply-bob",
+            "op-reply-alice-unres",
+            "op-read-1",
+            "op-ack-1",
+            "ARCHIVE_SECRET_42",
+            imp_ref,
+        ];
+        let forb_bob_1 = [
+            "op-send-1",
+            "op-reply-alice-unres",
+            "ARCHIVE_SECRET_42",
+            imp_ref,
+        ];
+        let forb_bob_2 = [
+            "op-send-1",
+            "op-reply-bob",
+            "op-reply-alice-unres",
+            "Re: hello-send",
+            "ARCHIVE_SECRET_42",
+            imp_ref,
+        ];
+        let bob_principal_only_ops = [
+            ExpectedOp {
+                op_id: "op-ack-1",
+                principal: "agent:bob",
+                method: "mail.ack",
+                state: "Committed",
+                intent_seq: 9,
+                commit_seq: Some(9),
+                executions: 1,
+            },
+            ExpectedOp {
+                op_id: "op-ack-1-done",
+                principal: "agent:bob",
+                method: "mail.ack",
+                state: "Committed",
+                intent_seq: 10,
+                commit_seq: Some(10),
+                executions: 1,
+            },
+            ExpectedOp {
+                op_id: "op-read-1",
+                principal: "agent:bob",
+                method: "mail.mark_read",
+                state: "Committed",
+                intent_seq: 7,
+                commit_seq: Some(7),
+                executions: 1,
+            },
+            ExpectedOp {
+                op_id: "op-read-1-done",
+                principal: "agent:bob",
+                method: "mail.mark_read",
+                state: "Committed",
+                intent_seq: 8,
+                commit_seq: Some(8),
+                executions: 1,
+            },
+        ];
+        let cases = [
+            CallerCase {
+                label: "sender (alice, s-alice-1)",
+                principal: Some("agent:alice"),
+                session: Some("s-alice-1"),
+                applied_seq: 14,
+                mail_ids: &["msg_1"],
+                admissions: &[
+                    ExpectedAdmission {
+                        op_id: "op-reply-alice-unres",
+                        method: "mail.reply",
+                        message_id: None,
+                    },
+                    ExpectedAdmission {
+                        op_id: "op-send-1",
+                        method: "mail.send",
+                        message_id: Some("msg_1"),
+                    },
+                ],
+                ops: &[
+                    ExpectedOp {
+                        op_id: "op-reply-alice-unres",
+                        principal: "agent:alice",
+                        method: "mail.reply",
+                        state: "UnresolvedAfterDurableIntent",
+                        intent_seq: 13,
+                        commit_seq: None,
+                        executions: 0,
+                    },
+                    ExpectedOp {
+                        op_id: "op-send-1",
+                        principal: "agent:alice",
+                        method: "mail.send",
+                        state: "Committed",
+                        intent_seq: 7,
+                        commit_seq: Some(10),
+                        executions: 1,
+                    },
+                    ExpectedOp {
+                        op_id: "op-send-1-done",
+                        principal: "agent:alice",
+                        method: "mail.send",
+                        state: "Committed",
+                        intent_seq: 12,
+                        commit_seq: Some(12),
+                        executions: 1,
+                    },
+                ],
+                forbidden: &forb_alice_1,
+            },
+            CallerCase {
+                label: "sender other session (alice, s-alice-2)",
+                principal: Some("agent:alice"),
+                session: Some("s-alice-2"),
+                applied_seq: 7,
+                mail_ids: &[],
+                admissions: &[],
+                ops: &[],
+                forbidden: &forb_stranger,
+            },
+            CallerCase {
+                label: "sender sessionless (alice, None)",
+                principal: Some("agent:alice"),
+                session: None,
+                applied_seq: 7,
+                mail_ids: &[],
+                admissions: &[],
+                ops: &[],
+                forbidden: &forb_stranger,
+            },
+            CallerCase {
+                label: "recipient + reply sender (bob, s-bob-1)",
+                principal: Some("agent:bob"),
+                session: Some("s-bob-1"),
+                applied_seq: 17,
+                mail_ids: &["msg_2"],
+                admissions: &[ExpectedAdmission {
+                    op_id: "op-reply-bob",
+                    method: "mail.reply",
+                    message_id: Some("msg_2"),
+                }],
+                ops: &[
+                    ExpectedOp {
+                        op_id: "op-ack-1",
+                        principal: "agent:bob",
+                        method: "mail.ack",
+                        state: "Committed",
+                        intent_seq: 15,
+                        commit_seq: Some(15),
+                        executions: 1,
+                    },
+                    ExpectedOp {
+                        op_id: "op-ack-1-done",
+                        principal: "agent:bob",
+                        method: "mail.ack",
+                        state: "Committed",
+                        intent_seq: 16,
+                        commit_seq: Some(16),
+                        executions: 1,
+                    },
+                    ExpectedOp {
+                        op_id: "op-read-1",
+                        principal: "agent:bob",
+                        method: "mail.mark_read",
+                        state: "Committed",
+                        intent_seq: 7,
+                        commit_seq: Some(7),
+                        executions: 1,
+                    },
+                    ExpectedOp {
+                        op_id: "op-read-1-done",
+                        principal: "agent:bob",
+                        method: "mail.mark_read",
+                        state: "Committed",
+                        intent_seq: 8,
+                        commit_seq: Some(8),
+                        executions: 1,
+                    },
+                    ExpectedOp {
+                        op_id: "op-reply-bob",
+                        principal: "agent:bob",
+                        method: "mail.reply",
+                        state: "Committed",
+                        intent_seq: 9,
+                        commit_seq: Some(12),
+                        executions: 1,
+                    },
+                    ExpectedOp {
+                        op_id: "op-reply-bob-done",
+                        principal: "agent:bob",
+                        method: "mail.reply",
+                        state: "Committed",
+                        intent_seq: 14,
+                        commit_seq: Some(14),
+                        executions: 1,
+                    },
+                ],
+                forbidden: &forb_bob_1,
+            },
+            CallerCase {
+                label: "recipient other session (bob, s-bob-2)",
+                principal: Some("agent:bob"),
+                session: Some("s-bob-2"),
+                applied_seq: 11,
+                mail_ids: &[],
+                admissions: &[],
+                ops: &bob_principal_only_ops,
+                forbidden: &forb_bob_2,
+            },
+            CallerCase {
+                label: "recipient sessionless (bob, None)",
+                principal: Some("agent:bob"),
+                session: None,
+                applied_seq: 11,
+                mail_ids: &[],
+                admissions: &[],
+                ops: &bob_principal_only_ops,
+                forbidden: &forb_bob_2,
+            },
+            CallerCase {
+                label: "stranger (carol, s-carol-1)",
+                principal: Some("agent:carol"),
+                session: Some("s-carol-1"),
+                applied_seq: 7,
+                mail_ids: &[],
+                admissions: &[],
+                ops: &[],
+                forbidden: &forb_stranger,
+            },
+            CallerCase {
+                label: "operator (unscoped)",
+                principal: None,
+                session: None,
+                applied_seq: 25,
+                mail_ids: &mail_ids_op,
+                admissions: &[
+                    ExpectedAdmission {
+                        op_id: "op-reply-alice-unres",
+                        method: "mail.reply",
+                        message_id: None,
+                    },
+                    ExpectedAdmission {
+                        op_id: "op-reply-bob",
+                        method: "mail.reply",
+                        message_id: Some("msg_2"),
+                    },
+                    ExpectedAdmission {
+                        op_id: "op-send-1",
+                        method: "mail.send",
+                        message_id: Some("msg_1"),
+                    },
+                ],
+                ops: &[
+                    ExpectedOp {
+                        op_id: "op-ack-1",
+                        principal: "agent:bob",
+                        method: "mail.ack",
+                        state: "Committed",
+                        intent_seq: 22,
+                        commit_seq: Some(22),
+                        executions: 1,
+                    },
+                    ExpectedOp {
+                        op_id: "op-ack-1-done",
+                        principal: "agent:bob",
+                        method: "mail.ack",
+                        state: "Committed",
+                        intent_seq: 23,
+                        commit_seq: Some(23),
+                        executions: 1,
+                    },
+                    ExpectedOp {
+                        op_id: "op-read-1",
+                        principal: "agent:bob",
+                        method: "mail.mark_read",
+                        state: "Committed",
+                        intent_seq: 13,
+                        commit_seq: Some(13),
+                        executions: 1,
+                    },
+                    ExpectedOp {
+                        op_id: "op-read-1-done",
+                        principal: "agent:bob",
+                        method: "mail.mark_read",
+                        state: "Committed",
+                        intent_seq: 14,
+                        commit_seq: Some(14),
+                        executions: 1,
+                    },
+                    ExpectedOp {
+                        op_id: "op-reply-alice-unres",
+                        principal: "agent:alice",
+                        method: "mail.reply",
+                        state: "UnresolvedAfterDurableIntent",
+                        intent_seq: 21,
+                        commit_seq: None,
+                        executions: 0,
+                    },
+                    ExpectedOp {
+                        op_id: "op-reply-bob",
+                        principal: "agent:bob",
+                        method: "mail.reply",
+                        state: "Committed",
+                        intent_seq: 15,
+                        commit_seq: Some(18),
+                        executions: 1,
+                    },
+                    ExpectedOp {
+                        op_id: "op-reply-bob-done",
+                        principal: "agent:bob",
+                        method: "mail.reply",
+                        state: "Committed",
+                        intent_seq: 20,
+                        commit_seq: Some(20),
+                        executions: 1,
+                    },
+                    ExpectedOp {
+                        op_id: "op-send-1",
+                        principal: "agent:alice",
+                        method: "mail.send",
+                        state: "Committed",
+                        intent_seq: 7,
+                        commit_seq: Some(10),
+                        executions: 1,
+                    },
+                    ExpectedOp {
+                        op_id: "op-send-1-done",
+                        principal: "agent:alice",
+                        method: "mail.send",
+                        state: "Committed",
+                        intent_seq: 12,
+                        commit_seq: Some(12),
+                        executions: 1,
+                    },
+                ],
+                forbidden: &[],
+            },
+        ];
+
+        for case in &cases {
+            let caller = match case.principal {
+                Some(principal) => {
+                    let mut c = Caller::local(principal);
+                    c.operator = false;
+                    c.session = case.session.map(str::to_owned);
+                    c
+                }
+                None => Caller::local("operator"),
+            };
+            let plane = atlas.query_for(&caller);
+
+            let ask = |sql: &str| -> (Vec<Vec<JsonValue>>, String) {
+                let mut args = vec!["--profile".to_owned(), dir.to_str().unwrap().to_owned()];
+                if let Some(principal) = case.principal {
+                    args.push("--as".to_owned());
+                    args.push(principal.to_owned());
+                    if let Some(s) = case.session {
+                        args.push("--session".to_owned());
+                        args.push(s.to_owned());
+                    }
+                }
+                args.push(sql.to_owned());
+                let rep = command(&args);
+                let wire = reply::to_wire(&rep);
+                assert_eq!(exit_code(&rep), 0, "{}: {wire}", case.label);
+                let rows = rep
+                    .get("data")
+                    .and_then(|d| d.get("untrusted_rows"))
+                    .and_then(JsonValue::as_array)
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.as_array().unwrap().to_vec())
+                    .collect();
+                (rows, wire)
+            };
+
+            // 1. Dense visible positions (`1..=applied_seq`) match both spec and plane.
+            let (ev_rows, ev_wire) =
+                ask("SELECT seq, kind, principal, op_id, payload FROM events ORDER BY seq");
+            let plane_applied = plane
+                .get("applied_seq")
+                .and_then(JsonValue::as_i64)
+                .unwrap();
+            assert_eq!(
+                plane_applied, case.applied_seq,
+                "{}: plane applied_seq vs spec",
+                case.label
+            );
+            assert_eq!(
+                ev_rows.len() as i64,
+                case.applied_seq,
+                "{}: atlasd events count vs spec",
+                case.label
+            );
+            for (idx, row) in ev_rows.iter().enumerate() {
+                assert_eq!(
+                    row[0],
+                    JsonValue::Int((idx + 1) as i64),
+                    "{}: non-dense seq at index {idx}",
+                    case.label
+                );
+            }
+            let (meta_rows, _) = ask("SELECT applied_seq FROM witness_meta");
+            assert_eq!(
+                meta_rows,
+                vec![vec![JsonValue::Int(case.applied_seq)]],
+                "{}: witness_meta.applied_seq",
+                case.label
+            );
+            for secret in case.forbidden {
+                assert!(
+                    !ev_wire.contains(secret),
+                    "{}: events reply leaked `{secret}`: {ev_wire}",
+                    case.label
+                );
+            }
+
+            // 2. Sessions (including per-session dense `event_seqs`) match plane.
+            let (got_sessions, _) = ask(
+                "SELECT session_id, principal, alias, zone_id, posture, valid_from_seq \
+                 FROM sessions WHERE valid_to_seq IS NULL ORDER BY session_id",
+            );
+            let plane_sessions = plane.get("sessions").and_then(JsonValue::as_array).unwrap();
+            assert_eq!(
+                got_sessions.len(),
+                plane_sessions.len(),
+                "{}: session count",
+                case.label
+            );
+            for (got_s, want_s) in got_sessions.iter().zip(plane_sessions) {
+                assert_eq!(got_s[0], *want_s.get("session_id").unwrap());
+                assert_eq!(got_s[1], *want_s.get("principal").unwrap());
+                assert_eq!(got_s[2], *want_s.get("alias").unwrap());
+                assert_eq!(got_s[3], *want_s.get("zone_id").unwrap());
+                assert_eq!(got_s[4], *want_s.get("posture").unwrap());
+                let since = got_s[5].as_i64().unwrap();
+                let princ = got_s[1].as_str().unwrap();
+                let mut got_event_seqs = vec![JsonValue::Int(since)];
+                for ev in &ev_rows {
+                    let seq = ev[0].as_i64().unwrap();
+                    let kind = ev[1].as_str().unwrap();
+                    let ev_princ = ev[2].as_str().unwrap();
+                    if ev_princ == princ
+                        && seq > since
+                        && kind != "SessionRegister"
+                        && kind != "DepotPublish"
+                    {
+                        got_event_seqs.push(JsonValue::Int(seq));
+                    }
+                }
+                assert_eq!(
+                    JsonValue::Array(got_event_seqs),
+                    *want_s.get("event_seqs").unwrap(),
+                    "{}: session {} event_seqs mismatch",
+                    case.label,
+                    got_s[0].as_str().unwrap()
+                );
+            }
+
+            // 3. Mail rows match both hand-derived spec IDs and plane `query_for`.
+            let (got_mail, mail_wire) = ask(
+                "SELECT message_id, sender, recipient, idempotency_key, subject, body_digest, deliveries, acked \
+                 FROM mail WHERE valid_to_seq IS NULL ORDER BY message_id",
+            );
+            let plane_mail: Vec<Vec<JsonValue>> = plane
+                .get("mail")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .iter()
+                .map(|m| {
+                    vec![
+                        m.get("message_id").unwrap().clone(),
+                        m.get("sender").unwrap().clone(),
+                        m.get("recipient").unwrap().clone(),
+                        m.get("idempotency_key").unwrap().clone(),
+                        m.get("subject").unwrap().clone(),
+                        m.get("body_digest").unwrap().clone(),
+                        m.get("delivered_count").unwrap().clone(),
+                        JsonValue::Int(i64::from(
+                            m.get("acked").and_then(JsonValue::as_bool).unwrap(),
+                        )),
+                    ]
+                })
+                .collect();
+            assert_eq!(got_mail, plane_mail, "{}: mail vs plane", case.label);
+            let got_mail_ids: Vec<&str> = got_mail.iter().map(|r| r[0].as_str().unwrap()).collect();
+            assert_eq!(
+                got_mail_ids.as_slice(),
+                case.mail_ids,
+                "{}: mail IDs vs spec",
+                case.label
+            );
+            for secret in case.forbidden {
+                assert!(
+                    !mail_wire.contains(secret),
+                    "{}: mail reply leaked `{secret}`: {mail_wire}",
+                    case.label
+                );
+            }
+
+            // 4. `mail_admissions` rows (including `method`) match hand-derived spec.
+            let (got_admissions, _) =
+                ask("SELECT op_id, method, message_id FROM mail_admissions ORDER BY op_id");
+            let want_admissions: Vec<Vec<JsonValue>> = case
+                .admissions
+                .iter()
+                .map(|adm| {
+                    vec![
+                        JsonValue::str_val(adm.op_id),
+                        JsonValue::str_val(adm.method),
+                        adm.message_id.map_or(JsonValue::Null, JsonValue::str_val),
+                    ]
+                })
+                .collect();
+            assert_eq!(
+                got_admissions, want_admissions,
+                "{}: mail_admissions vs spec",
+                case.label
+            );
+
+            // 5. Depot roots match plane.
+            let (got_roots, _) = ask("SELECT domain, root_name, digest, generation, owner \
+                 FROM depot_roots WHERE valid_to_seq IS NULL ORDER BY domain, root_name");
+            let plane_roots: Vec<Vec<JsonValue>> = plane
+                .get("depot_roots")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    vec![
+                        r.get("domain").unwrap().clone(),
+                        r.get("root_name").unwrap().clone(),
+                        r.get("digest").unwrap().clone(),
+                        r.get("generation").unwrap().clone(),
+                        r.get("owner").unwrap().clone(),
+                    ]
+                })
+                .collect();
+            assert_eq!(
+                got_roots, plane_roots,
+                "{}: depot_roots vs plane",
+                case.label
+            );
+
+            // 6. Operations and dense `intent_seq`/`commit_seq` match BOTH spec AND plane.
+            let (got_ops, ops_wire) = ask(
+                "SELECT op_id, principal, method, state, intent_seq, commit_seq, executions \
+                 FROM operations WHERE valid_to_seq IS NULL ORDER BY op_id",
+            );
+            let plane_ops: Vec<Vec<JsonValue>> = plane
+                .get("operations")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .iter()
+                .map(|o| {
+                    vec![
+                        o.get("op_id").unwrap().clone(),
+                        o.get("principal").unwrap().clone(),
+                        o.get("method").unwrap().clone(),
+                        o.get("state").unwrap().clone(),
+                        o.get("intent_seq").unwrap().clone(),
+                        o.get("commit_seq").unwrap().clone(),
+                        o.get("execution_count").unwrap().clone(),
+                    ]
+                })
+                .collect();
+            let spec_ops: Vec<Vec<JsonValue>> = case
+                .ops
+                .iter()
+                .map(|op| {
+                    vec![
+                        JsonValue::str_val(op.op_id),
+                        JsonValue::str_val(op.principal),
+                        JsonValue::str_val(op.method),
+                        JsonValue::str_val(op.state),
+                        JsonValue::Int(op.intent_seq),
+                        op.commit_seq.map_or(JsonValue::Null, JsonValue::Int),
+                        JsonValue::Int(op.executions),
+                    ]
+                })
+                .collect();
+            assert_eq!(got_ops, plane_ops, "{}: operations vs plane", case.label);
+            assert_eq!(got_ops, spec_ops, "{}: operations vs spec", case.label);
+            for secret in case.forbidden {
+                assert!(
+                    !ops_wire.contains(secret),
+                    "{}: operations reply leaked `{secret}`: {ops_wire}",
+                    case.label
+                );
+            }
+
+            // 7. Operator additionally sees the imported letter's NULL `event_seq` and origin.
+            if case.principal.is_none() {
+                let (imp_rows, _) = ask("SELECT message_id, event_seq, imported FROM mail \
+                     WHERE valid_to_seq IS NULL ORDER BY message_id");
+                assert_eq!(
+                    imp_rows,
+                    vec![
+                        vec![
+                            JsonValue::str_val(imp_id.as_str()),
+                            JsonValue::Null,
+                            JsonValue::str_val(imp_origin.to_canonical_string()),
+                        ],
+                        vec![
+                            JsonValue::str_val("msg_1"),
+                            JsonValue::Int(1),
+                            JsonValue::Null,
+                        ],
+                        vec![
+                            JsonValue::str_val("msg_2"),
+                            JsonValue::Int(1),
+                            JsonValue::Null,
+                        ],
+                    ],
+                    "operator must see imported letter with NULL event_seq and origin"
+                );
+            }
+        }
+
+        drop(fs::remove_dir_all(&dir));
     }
 }
