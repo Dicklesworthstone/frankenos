@@ -8,6 +8,7 @@ or service is left running. A success here qualifies only the runner.
 Controls that need a positive receipt report unrun if the original verifier
 could not establish it. The original tree and every expected case stay fixed.
 """
+import argparse
 import copy
 import hashlib
 import json
@@ -17,9 +18,30 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 import uuid
 
 import landing_gate as gate
+
+
+def _decode_stream(data):
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _contains_canary(obj, canary):
+    if not canary:
+        return False
+    if isinstance(obj, str):
+        return canary in obj
+    if isinstance(obj, dict):
+        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_canary(item, canary) for item in obj)
+    return False
 
 
 CASES = {
@@ -175,7 +197,7 @@ time.sleep(30)
 
 def graft_interrupted_failure(manifest, canary):
     """Run landing_gate.run_python_suite with a failing documented subtest then timeout."""
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
         scripts_dir = Path(td) / "scripts"
         scripts_dir.mkdir(parents=True)
         long_desc = ("Long GraftSpec description " + canary + " ") * 20
@@ -210,7 +232,7 @@ def graft_interrupted_failure(manifest, canary):
                 ]
             },
         )
-        receipt, = gate.execute(control, [], timeout=3)["receipts"]
+        receipt, = gate.execute(control, [], timeout=3)["receipts"]  # ubs:ignore — landing_gate.execute() runs a subprocess manifest, not SQL
     gate.require(
         receipt["exit"] is None
         and "runner timeout" in receipt["log"]
@@ -572,27 +594,39 @@ def variant(name, original, failure, canary):
 
 
 def campaign(path):
-    report = gate.decode(path.read_text())
+    if not path.is_file():
+        print(json.dumps(dict(status="did-not-run", reason=f"missing report {path}",
+                              expected=len(CASES), passed=0, failed=[], unrun=sorted(CASES))))
+        return 2
+    try:
+        report = gate.decode(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(json.dumps(dict(status="did-not-run", reason=f"unreadable report: {type(exc).__name__}",
+                              expected=len(CASES), passed=0, failed=[], unrun=sorted(CASES))))
+        return 2
     manifest = report["manifest"]
     run = str(uuid.UUID(manifest["run"]))
     gate.require(path.stem == run, "wrong attempt")
-    directory = Path(tempfile.mkdtemp(prefix="fos-controls-", dir=os.getenv("BIG_SCRATCH")))
+    directory = Path(tempfile.mkdtemp(prefix="fos-controls-", dir=os.getenv("BIG_SCRATCH") or None))
     print(f"events={directory / 'events.jsonl'}", flush=True)
     command = ["bash", "scripts/check.sh"]
     if manifest["mode"] == "staged":
         command.append("--staged")
     canary = uuid.uuid4().hex
-    failure = subprocess.run([sys.executable, "-IB", "-c",
-                              "import sys; print(sys.stdin.readline()); assert False"],
-                             text=True, input=canary, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, timeout=30)
+    try:
+        failure = subprocess.run([sys.executable, "-IB", "-c",
+                                  "import sys; print(sys.stdin.readline()); raise AssertionError('control')"],
+                                 text=True, input=canary, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        gate.require(False, f"negative control failed to launch: {type(exc).__name__}")
     gate.require(failure.returncode == 1 and "AssertionError" in failure.stdout
                  and canary in failure.stdout, "negative control did not execute")
     gate.require(CASES and next(iter(CASES)) == "original", "missing original control")
     failed, passed, seen = [], set(), set()
     baseline = set()
     original_verdicts = []
-    with (directory / "events.jsonl").open("x") as events:
+    with (directory / "events.jsonl").open("x", encoding="utf-8") as events:
         for step, (name, (expected, diagnostic)) in enumerate(CASES.items(), 1):
             started = time.monotonic()
             gate.require(name in CASES and name not in seen, "duplicate or foreign event")
@@ -607,11 +641,41 @@ def campaign(path):
                 folder.mkdir()
                 data = variant(name, report, failure, canary)
                 gate.require(canary not in data, "unredacted fixture")
-                fixture = hashlib.sha256(data.encode()).hexdigest()
+                if name != "interrupted":
+                    gate.require(not _contains_canary(gate.decode(data), canary), "unredacted decoded fixture")
+                fixture = hashlib.sha256(data.encode("utf-8")).hexdigest()
                 candidate = folder / path.name
-                candidate.write_text(data)
-                result = subprocess.run([*command, "--verify", str(candidate)], cwd=gate.ROOT,
-                                        capture_output=True, text=True, timeout=180)
+                candidate.write_text(data, encoding="utf-8")
+                try:
+                    result = subprocess.run([*command, "--verify", str(candidate)], cwd=gate.ROOT,
+                                            capture_output=True, text=True, timeout=180, check=False)
+                except subprocess.TimeoutExpired as exc:
+                    leaked = (canary in _decode_stream(exc.stdout)) or (canary in _decode_stream(exc.stderr))
+                    gate.require(not leaked, "unredacted diagnostic on timeout")
+                    state, diagnostic = "diverged", "verify timed out"
+                    failed.append(name)
+                    event = dict(run=run, attempt=directory.name, case=name, step=step,
+                                 tree=manifest["tree"], fixture=fixture, state=state,
+                                 expected=expected_rc, observed=None, reason=diagnostic,
+                                 matched=False, elapsed_ms=round((time.monotonic() - started) * 1000),
+                                 first_divergence=failed[0])
+                    event_line = json.dumps(event, sort_keys=True, allow_nan=False)
+                    gate.require(canary not in event_line, "unredacted event")
+                    print(event_line, file=events, flush=True)
+                    print(name, None, state, flush=True)
+                    continue
+                except OSError as exc:
+                    state, diagnostic = "unrun", f"exec_error:{type(exc).__name__}"
+                    event = dict(run=run, attempt=directory.name, case=name, step=step,
+                                 tree=manifest["tree"], fixture=fixture, state=state,
+                                 expected=expected_rc, observed=None, reason=diagnostic,
+                                 matched=False, elapsed_ms=round((time.monotonic() - started) * 1000),
+                                 first_divergence=failed[0] if failed else None)
+                    event_line = json.dumps(event, sort_keys=True, allow_nan=False)
+                    gate.require(canary not in event_line, "unredacted event")
+                    print(event_line, file=events, flush=True)
+                    print(name, None, state, flush=True)
+                    continue
                 output = result.stdout + result.stderr
                 gate.require(canary not in output, "unredacted diagnostic")
                 observed = result.returncode
@@ -738,13 +802,57 @@ def campaign(path):
                          expected=expected_rc, observed=observed, reason=diagnostic,
                          matched=state == "matched", elapsed_ms=round((time.monotonic() - started) * 1000),
                          first_divergence=failed[0] if failed else None)
-            print(json.dumps(event), file=events, flush=True)
+            event_line = json.dumps(event, sort_keys=True, allow_nan=False)
+            gate.require(canary not in event_line, "unredacted event")
+            print(event_line, file=events, flush=True)
             print(name, observed, state, flush=True)
     missing = sorted(set(CASES) - passed - set(failed))
     print(json.dumps(dict(expected=len(CASES), passed=len(passed),
-                          failed=failed, unrun=missing)))
+                          failed=failed, unrun=missing), sort_keys=True, allow_nan=False))
     return 1 if failed else 2 if missing else 0
 
 
+class LandingE2eUnitTests(unittest.TestCase):
+    def test_cases_and_baselines_integrity(self):
+        self.assertGreater(len(CASES), 50)
+        self.assertEqual(next(iter(CASES)), "original")
+        for name, (rc, diag) in CASES.items():
+            self.assertIn(rc, (1, 2), name)
+            self.assertTrue(isinstance(diag, str) and diag, name)
+        self.assertTrue(set(BASELINES).issubset(set(CASES)))
+
+    def test_contains_canary_and_missing_report_exits_2(self):
+        self.assertTrue(_contains_canary({"a": ["preSECRETpost"]}, "SECRET"))
+        self.assertFalse(_contains_canary({"a": ["clean"]}, "SECRET"))
+        with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
+            missing = Path(td) / "missing-report.json"
+            proc = subprocess.run(
+                [sys.executable, "-B", str(Path(__file__).resolve()), str(missing)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2)
+            parsed = gate.decode(proc.stdout)
+            self.assertEqual(parsed["status"], "did-not-run")
+            self.assertEqual(parsed["passed"], 0)
+            self.assertEqual(parsed["expected"], len(CASES))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Landing gate E2E control campaign")
+    parser.add_argument("report", nargs="?", type=Path, help="Saved landing_gate report JSON")
+    parser.add_argument("--unit", action="store_true", help="Run offline unit tests for test_landing_e2e")
+    args = parser.parse_args(argv)
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(LandingE2eUnitTests)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
+    if args.report is None:
+        parser.error("REPORT is required unless --unit is specified")
+    return campaign(args.report)
+
+
 if __name__ == "__main__":
-    sys.exit(campaign(Path(sys.argv[1])))
+    sys.exit(main())

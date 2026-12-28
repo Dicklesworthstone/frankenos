@@ -462,18 +462,32 @@ def unique_object(pairs):
     return result
 
 
+def _reject_non_finite(token: str):
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _strict_json_loads(raw: bytes | str):
+    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    try:
+        return json.loads(text, object_pairs_hook=unique_object, parse_constant=_reject_non_finite)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid observation JSON: {exc}") from exc
+
+
 def reference_numbers(target: str) -> dict[str, int]:
     """Resolve a reviewed observation independently of the input TOML."""
     try:
-        observations = json.loads(OBSERVATIONS.read_bytes(), object_pairs_hook=unique_object)
+        observations = _strict_json_loads(OBSERVATIONS.read_bytes())
+        if not isinstance(observations, dict):
+            raise ValueError("wrong observation")
         row = observations[target]
-        if (set(observations) != set(ARCHES) or len(row) != 5
+        if (not isinstance(row, dict) or set(observations) != set(ARCHES) or len(row) != 5
                 or row["isa"] != target or row["embedding"] != "Hosted"
                 or row["source"] != f"probe:graft-v1-{target}"
                 or row["observer_sha256"] != hashlib.sha256(Path(probe.__file__).read_bytes()).hexdigest()):
             raise ValueError("wrong observation")
         return probe.numbers(row["events"])
-    except (ValueError, KeyError, TypeError) as error:
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
         raise ValidationError(target, "reference", "InvalidObservation") from error
 
 
@@ -534,15 +548,22 @@ def _validate_layout_record(
 def reference_layouts(target: str) -> tuple[dict[tuple[str, str], tuple[int, int, int]], dict[str, str]]:
     """Resolve the retained sentinel observation for this ISA, rechecking multi-libc/compiler agreement."""
     try:
-        observations = json.loads(LAYOUT_OBSERVATIONS.read_bytes(), object_pairs_hook=unique_object)
+        observations = _strict_json_loads(LAYOUT_OBSERVATIONS.read_bytes())
+        if not isinstance(observations, dict):
+            raise ValueError("wrong observation")
         row = observations[target]
-        if (set(observations) != set(ARCHES) or set(row) != LAYOUT_KEYS
+        if (not isinstance(row, dict) or set(observations) != set(ARCHES) or set(row) != LAYOUT_KEYS
                 or row["isa"] != target or row["embedding"] != "Hosted"
                 or row["source"] != f"probe:sentinel-v1-{target}"
                 or row["observer_sha256"] != hashlib.sha256(Path(layout_probe.__file__).read_bytes()).hexdigest()
                 or row["probe_c_sha256"] != hashlib.sha256(layout_probe.PROBE_C.read_bytes()).hexdigest()
+                or not isinstance(row["alignments"], list)
+                or any(type(v) is not int for v in row["alignments"])
                 or row["alignments"] != list(layout_probe.ALIGNMENTS)
+                or not isinstance(row["sentinels"], list)
+                or any(type(v) is not int for v in row["sentinels"])
                 or row["sentinels"] != list(layout_probe.SENTINELS)
+                or type(row["variants"]) is not int
                 or row["variants"] != len(layout_probe.VARIANTS)):
             raise ValueError("wrong observation")
         expected_layouts = {
@@ -623,16 +644,18 @@ def reference_layouts(target: str) -> tuple[dict[tuple[str, str], tuple[int, int
                         or any(type(n) is not int for values in comp["shared"].values() for n in values)):
                     raise ValueError(f"mismatched compiler layouts {libc_name}.{cname}")
         return result, initial
-    except (ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError) as error:
+    except (ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError, RecursionError) as error:
         raise ValidationError(target, "layout_reference", "InvalidObservation") from error
 
 
 def reference_constants(target: str) -> dict[tuple[str, str], int]:
     """Resolve the retained constants observation for this ISA, rechecking what the probe enforced."""
     try:
-        observations = json.loads(CONSTANT_OBSERVATIONS.read_bytes(), object_pairs_hook=unique_object)
+        observations = _strict_json_loads(CONSTANT_OBSERVATIONS.read_bytes())
+        if not isinstance(observations, dict):
+            raise ValueError("wrong observation")
         row = observations[target]
-        if (set(observations) != set(ARCHES) or set(row) != CONSTANT_KEYS
+        if (not isinstance(row, dict) or set(observations) != set(ARCHES) or set(row) != CONSTANT_KEYS
                 or row["isa"] != target or row["embedding"] != "Hosted"
                 or row["source"] != f"probe:constants-v1-{target}"
                 or row["scanner_sha256"] != hashlib.sha256(Path(census_probe.__file__).read_bytes()).hexdigest()
@@ -663,16 +686,18 @@ def reference_constants(target: str) -> dict[tuple[str, str], int]:
                 raise ValueError(f"not one bit in {group}")
             found.update({(group, name): value for name, value in values.items()})
         return found
-    except (ValueError, KeyError, TypeError, AttributeError) as error:
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
         raise ValidationError(target, "constant_reference", "InvalidObservation") from error
 
 
 def reference_census(target: str) -> dict[str, int]:
     """Resolve the retained full per-ISA Linux syscall census, rechecking bounds and uniqueness."""
     try:
-        observations = json.loads(CENSUS_OBSERVATIONS.read_bytes(), object_pairs_hook=unique_object)
+        observations = _strict_json_loads(CENSUS_OBSERVATIONS.read_bytes())
+        if not isinstance(observations, dict):
+            raise ValueError("wrong census observation")
         row = observations[target]
-        if (set(observations) != set(ARCHES) or set(row) != CENSUS_KEYS
+        if (not isinstance(row, dict) or set(observations) != set(ARCHES) or set(row) != CENSUS_KEYS
                 or row["isa"] != target or row["embedding"] != "Hosted"
                 or row["source"] != f"probe:census-v1-{target}"
                 or row["observer_sha256"] != hashlib.sha256(Path(census_probe.__file__).read_bytes()).hexdigest()
@@ -688,7 +713,7 @@ def reference_census(target: str) -> dict[str, int]:
                 raise ValueError(f"bad census entry {name}")
             seen_nrs.add(nr)
         return dict(syscalls)
-    except (ValueError, KeyError, TypeError, AttributeError) as error:
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
         raise ValidationError(target, "census_reference", "InvalidObservation") from error
 
 
@@ -1680,20 +1705,31 @@ def main() -> int:
                   file=sys.stderr)
             return 2
         consumer = render_consumer_module({t: extracted for t, _, extracted in rendered}, digest)
-        tmp = args.consumer.with_name(f".{args.consumer.name}.{os.getpid()}.tmp")
-        tmp.write_text(consumer, encoding="utf-8")
-        os.replace(tmp, args.consumer)
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            args.consumer.parent.mkdir(parents=True, exist_ok=True)
+            tmp = args.consumer.with_name(f".{args.consumer.name}.{os.getpid()}.tmp")
+            tmp.write_text(consumer, encoding="utf-8")
+            os.replace(tmp, args.consumer)
+        except OSError:
+            print("gen-linux-abi status=unavailable target=all row=consumer reason=OutputUnavailable",
+                  file=sys.stderr)
+            return 2
     counts = []
-    for target, code, extracted in rendered:
-        dest = args.out_dir / f"{target}.rs"
-        tmp = args.out_dir / f".{target}.rs.{os.getpid()}.tmp"
-        tmp.write_text(code, encoding="utf-8")
-        os.replace(tmp, dest)
-        counts.append(
-            f"{target}(paths={len(extracted['paths'])},syscalls={len(extracted['syscalls'])},"
-            f"flags={len(extracted['flags'])},layouts={len(extracted['layouts'])})"
-        )
+    try:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        for target, code, extracted in rendered:
+            dest = args.out_dir / f"{target}.rs"
+            tmp = args.out_dir / f".{target}.rs.{os.getpid()}.tmp"
+            tmp.write_text(code, encoding="utf-8")
+            os.replace(tmp, dest)
+            counts.append(
+                f"{target}(paths={len(extracted['paths'])},syscalls={len(extracted['syscalls'])},"
+                f"flags={len(extracted['flags'])},layouts={len(extracted['layouts'])})"
+            )
+    except OSError:
+        print("gen-linux-abi status=unavailable target=all row=out_dir reason=OutputUnavailable",
+              file=sys.stderr)
+        return 2
     print(f"gen-linux-abi status=passed registry_sha256={digest} targets={' '.join(counts)}")
     return 0
 
