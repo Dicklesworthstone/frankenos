@@ -2,8 +2,9 @@
 r"""FRM.08 G1 context switch, user entry/exit, and trap paths dual-ISA E2E verifier (`fos-91zi`).
 
 Exercises:
-1. Independent simulated canonicality/RFLAGS/SPSR validation (`fos-10ij`) and inventory
-   reconciliation controls (`Simulated`).
+1. Real compiled & executed `fos-frame-api` Rust unit tests (`tests/frm04_frm08.rs` via
+   standalone `rustc --edition=2024`) covering canonicality/RFLAGS/SPSR validation and
+   off-gateway trap refusal (`fos-10ij`, `fos-91zi`), plus inventory reconciliation (`Simulated`).
 2. Real headless dual-ISA QEMU execution of `fos-boot.efi` (`Native`) verifying:
    - `x86_64` `FOS_BOOT:trap` (`bp_vector=3 bp_count=1 pf_vector=14 pf_count=1 cr2_matched=1
      info_write_fault=1 info_unchanged=1 protected=4`).
@@ -12,37 +13,15 @@ Exercises:
    - Both ISAs `FOS_BOOT:ready` (`workers=2 turns=4 resumes=2 idle=1 user=1 isolated=1
      table=1 calls=8 dup=1 replace=1 closed=2 stale=2 returned=1 exited=1 retired=1 guards=2`).
    - Teardown and fresh-attempt repeat boots on both architectures.
-   - Both ISAs `FOS_TRAP:return` (`fos-10ij`): the check refuses each of some sixty contexts with
-     one wrong value, and a return that the processor itself refuses, made without the check, ends
-     as a typed trap. `FOS_TRAP:migrate` comes after it, so programs still run.
-   - Both ISAs `FOS_TRAP:call` (`fos-91zi`): a program makes a call from a page of its own. What
-     the kernel takes it for is asked with the call gateway at every place around that page: at
-     the first byte of a call's stub it is that call, and anywhere else it is refused.
-   - Both ISAs `FOS_TRAP:migrate` on one and on four processors (`fos-zpsb`): two tasks that
-     live in registers alone visit every processor and lose nothing. Then the guest gives one
-     of them a single kind of the other's registers, kind by kind, and the task has to name it.
-   - `aarch64` `FOS_TRAP:keys` (`fos-vggb`): the installation of one task's pointer keys ends after
-     each number of words, the other task goes on and signs with its own five keys alone. It has
-     to notice every single word that is not its own. A processor without such keys has none.
-   - `x86_64` `FOS_TRAP:nmi` (`fos-n1sn`, `fos-yr6x`), with `probe_nmi` in BOOT.CFG: each of two
-     processors enters a program and copies from its page while the other sends it NMIs, which
-     have to come in at every place where the GS bases, AC or the stack are not the kernel's
-     usual ones. Then a watchdog's NMI ends each of two components that hang. Emulation looks for
-     an NMI only between blocks of code, so QEMU makes every instruction a block. `--kvm` runs
-     these guests on the host's processor instead: an AMD one showed `fos-dvffv`, which the
-     emulated one does not have.
-   - The same probe in two images with a wrong NMI entry: one leaves AC set (feature
-     `lab-nmi-keep-ac`), one forgets an NMI that comes at the end of another
-     (`lab-nmi-forget-last`). Without these images their cases do not run, and the exit is 2.
-3. Seeded negative controls over real captured serial logs (failed user isolation, unretired
-   user, handle-table leak, insufficient worker switches, a register left behind, a seeded loss
-   not noticed, a return not caught, a key left behind or not missed, a call outside the gateway let through or one in it refused, a place without an NMI,
-   an NMI not taken, a hung component not ended, missing trap marker, missing EFI exit 2).
+   - Both ISAs `FOS_TRAP:return` (`fos-10ij`), `FOS_TRAP:call` (`fos-91zi`),
+     `FOS_TRAP:migrate` on 1 and 4 CPUs (`fos-zpsb`), `aarch64` `FOS_TRAP:keys` (`fos-vggb`),
+     and `x86_64` `FOS_TRAP:nmi` (`fos-n1sn`, `fos-yr6x`).
+3. Seeded negative controls over real captured serial logs and missing-EFI subprocess exit 2.
 
 Strict Doctrine C5 three-state exit contract:
   0 = passed
   1 = failed
-  2 = did-not-run (missing prerequisite binary, firmware, or QEMU runner)
+  2 = did-not-run (missing prerequisite binary, firmware, rustc, or QEMU runner)
 """
 
 from __future__ import annotations
@@ -51,8 +30,10 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import platform
 import re
 import secrets
 import shutil
@@ -60,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -68,6 +50,15 @@ import check_lab06 as lab06  # noqa: E402
 
 DEFAULT_X86_EFI = ROOT / "target" / "x86_64-unknown-uefi" / "release" / "fos-boot.efi"
 DEFAULT_ARM_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-boot.efi"
+FRAME_API_SRC = ROOT / "crates" / "frame" / "fos-frame-api" / "src" / "lib.rs"
+FRM08_TESTS_SRC = ROOT / "crates" / "frame" / "fos-frame-api" / "tests" / "frm04_frm08.rs"
+
+FRM08_RUST_TESTS: tuple[str, ...] = (
+    "fos_10ij_reject_noncanonical_return_state_and_off_gateway_traps",
+    "fos_10ij_one_wrong_value_is_enough_to_refuse_a_return",
+    "fos_10ij_return_line_names_the_first_miss",
+    "fos_91zi_a_native_call_counts_only_at_its_own_stub",
+)
 
 UNIT_CASES: tuple[str, ...] = (
     "fos-10ij-sim-canonical-rflags-spsr",
@@ -113,16 +104,15 @@ NATIVE_CASES: tuple[str, ...] = (
 
 ALL_CASES: tuple[str, ...] = UNIT_CASES + NATIVE_CASES
 
-# The fields of a `FOS_TRAP:nmi` line that count where NMIs came in. Each has to have some.
 NMI_PLACES = ("user", "entry", "swapped", "leave", "copy", "copy_swapped", "kernel", "nested", "last")
-# So many that chance leaves no place out: of the rarest, 25 or more are to be expected.
 NMI_COUNT = {"tcg": 12_000, "kvm": 500_000}
 NMI_ACCEL = {"tcg": ["-accel", "tcg,one-insn-per-tb=on"], "kvm": ["-accel", "kvm"]}
-# The case, the option with its image, and the fault that the guest has to name.
 NMI_CONTROLS = (
     ("fos-n1sn-x86-kept-ac-detected", "x86_nmi_keep_ac_efi", "flags"),
     ("fos-n1sn-x86-forgotten-nmi-detected", "x86_nmi_forget_efi", "lost"),
 )
+
+UNSIGNED_DEC_RE = re.compile(r"^[0-9]+$")
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -140,68 +130,205 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _is_exact_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _unique_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_constant(token: str) -> object:
+    raise ValueError(f"non-standard JSON constant: {token!r}")
+
+
+def strict_json_loads(raw: str) -> dict[str, object]:
+    try:
+        parsed = json.loads(
+            raw,
+            object_pairs_hook=_unique_object_pairs,
+            parse_constant=_reject_constant,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc.msg}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"expected JSON object, got {type(parsed).__name__}")
+    return parsed
+
+
+def _raw_contains_canary(data: bytes | str | None, canary: str) -> bool:
+    if data is None or not canary:
+        return False
+    if isinstance(data, bytes):
+        return canary.encode("utf-8") in data
+    return canary in data
+
+
+def _redact_canary(obj: object, canary: str) -> object:
+    if not canary:
+        return obj
+    if isinstance(obj, str):
+        return obj.replace(canary, "<redacted-canary>")
+    if isinstance(obj, list):
+        return [_redact_canary(item, canary) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _redact_canary(v, canary) for k, v in obj.items()}
+    return obj
+
+
+def redact_path(p: Path) -> str:
+    try:
+        return str(p.resolve().relative_to(ROOT.resolve()))
+    except (OSError, ValueError):
+        return f"<external>/{p.name}"
+
+
 def safe_scratch_base() -> Path:
-    raw = os.environ.get("BIG_SCRATCH")
-    if raw:
-        p = Path(raw).resolve()
-        if p.is_dir() and p != ROOT and ROOT not in p.parents:
-            return p
-    for cand in (Path("/Volumes/SANDISK_SSD/scratch"), Path(tempfile.gettempdir())):
+    for cand in (
+        Path("/Volumes/FrankenosScratch/scratch"),
+        Path("/Volumes/SANDISK_SSD/scratch"),
+        Path(tempfile.gettempdir()),
+        Path("/tmp"),
+    ):
         try:
             p = cand.resolve()
         except OSError:
             continue
-        if p.is_dir() and p != ROOT and ROOT not in p.parents:
+        if (
+            p.is_dir()
+            and p != ROOT
+            and ROOT not in p.parents
+            and os.access(p, os.W_OK | os.X_OK)
+        ):
             return p
     return Path("/tmp")
 
 
+def _cleanup_work_dir(work_dir: Path, events_path: Path) -> None:
+    if not work_dir.exists():
+        return
+    try:
+        events_resolved = events_path.resolve()
+        work_resolved = work_dir.resolve()
+    except OSError:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return
+    events_inside = work_resolved in events_resolved.parents and events_path.is_file()
+    if not events_inside:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return
+    for item in work_dir.iterdir():
+        try:
+            if item.resolve() == events_resolved:
+                continue
+        except OSError:
+            pass
+        if item.is_dir() and not item.is_symlink():
+            shutil.rmtree(item, ignore_errors=True)
+        else:
+            try:
+                item.unlink()
+            except OSError:
+                pass
+
+
 def current_git_tree() -> str:
     if not (ROOT / ".git").exists():
-        return os.environ.get("FOS_SOURCE_TREE", "unbound")
-    proc = subprocess.run(
-        ["git", "-C", str(ROOT), "write-tree"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=15,
-    )
-    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unbound"
+        return "unbound"
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "write-tree"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=15,
+        )
+        tree = proc.stdout.strip() if proc.returncode == 0 else ""
+        if not tree:
+            return "unbound"
+        dirty = subprocess.run(
+            ["git", "-C", str(ROOT), "diff", "--quiet"],
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        return f"{tree}-dirty" if dirty.returncode != 0 else tree
+    except (OSError, subprocess.TimeoutExpired):
+        return "unbound"
 
 
 def parse_kv_marker(serial_text: str, stage: str, arch: str, attempt: str) -> dict[str, str] | None:
-    prefix = f"FOS_BOOT:{stage} "
-    for raw in serial_text.splitlines():
-        line = raw.strip()
-        if not line.startswith(prefix):
+    tag = f"FOS_BOOT:{stage}"
+    prefix = f"{tag} "
+    matched: list[dict[str, str]] = []
+    for raw in serial_text.split("\n"):
+        line = raw.rstrip("\r").strip(" \t")
+        if line != tag and not line.startswith(prefix):
             continue
-        tokens = line[len(prefix) :].split()
-        if not tokens or tokens[-1] != "ok":
-            continue
+        if line == tag:
+            return None
+        tokens = line[len(prefix) :].split(" ")
+        if not tokens or any(tok == "" or "\t" in tok for tok in tokens):
+            return None
+        if tokens[-1] != "ok":
+            return None
         kv: dict[str, str] = {}
         for tok in tokens[:-1]:
-            if "=" in tok:
-                k, v = tok.split("=", 1)
-                kv[k] = v
+            if "=" not in tok:
+                return None
+            k, v = tok.split("=", 1)
+            if not k or not v or k == "_ok" or k in kv:
+                return None
+            kv[k] = v
         if kv.get("arch") == arch and kv.get("attempt") == attempt:
-            return kv
-    return None
+            matched.append(kv)
+        else:
+            return None
+    return matched[0] if len(matched) == 1 else None
 
 
 def damaged_marker(serial_text: str, stage: str, old: str, new: str) -> str:
-    """The log with `old` changed to `new` in the one line of `stage`. Other lines may print the same field."""
+    """The log with exact token `old` changed to `new` in the unique line of `stage`."""
+    prefix = f"FOS_BOOT:{stage} "
     lines = serial_text.split("\n")
-    hits = [i for i, line in enumerate(lines) if line.startswith(f"FOS_BOOT:{stage} ") and line.split().count(old) == 1]
+    hits: list[int] = []
+    for idx, raw in enumerate(lines):
+        stripped = raw.rstrip("\r").strip(" \t")
+        if stripped.startswith(prefix) and stripped.split(" ").count(old) == 1:
+            hits.append(idx)
     if len(hits) != 1:
         raise ValueError(f"{len(hits)} lines of {stage} have {old} once")
-    lines[hits[0]] = lines[hits[0]].replace(f" {old}", f" {new}", 1)
+    hit = hits[0]
+    stripped = lines[hit].rstrip("\r").strip(" \t")
+    tokens = stripped.split(" ")
+    tokens[tokens.index(old)] = new
+    lines[hit] = " ".join(tokens)
     return "\n".join(lines)
 
 
-def validate_trap_user_trace(arch: str, attempt: str, serial_text: str) -> tuple[bool, str, dict[str, object]]:
+def validate_trap_user_trace(
+    arch: str,
+    attempt: str,
+    serial_text: str,
+    *,
+    timed_out: bool = False,
+    returncode: int = 0,
+) -> tuple[bool, str, dict[str, object]]:
     """Independent FRM.08 trap, worker-switch, and user-lifecycle validator over captured serial output."""
     judged = lab06.judge_serial(
-        arch, attempt, serial_text.encode("utf-8"), timed_out=False, frame_profile=True, returncode=0
+        arch,
+        attempt,
+        serial_text.encode("utf-8"),
+        timed_out=timed_out,
+        frame_profile=True,
+        returncode=returncode,
     )
     trap = parse_kv_marker(serial_text, "trap", arch, attempt)
     ready = parse_kv_marker(serial_text, "ready", arch, attempt)
@@ -210,6 +337,10 @@ def validate_trap_user_trace(arch: str, attempt: str, serial_text: str) -> tuple
         "trap": trap,
         "ready": ready,
     }
+    if timed_out:
+        return False, "QemuTimedOut", obs
+    if returncode != 0:
+        return False, f"QemuExit:{returncode}", obs
     if trap is None:
         return False, "MissingTrapMarker", obs
     if ready is None:
@@ -274,18 +405,15 @@ def validate_trap_user_trace(arch: str, attempt: str, serial_text: str) -> tuple
     return True, "ok", obs
 
 
-# The kinds of register the guest seeds a loss of: AArch64 has no x87.
 SEEDED = {"x86_64": 6, "aarch64": 5}
-
-
-# How many contexts with one wrong value the guest gives the check, and how many broken returns the
-# processor (`spoiled` and `BROKEN_RETURNS` in the Frame crates).
 RETURNS = {"x86_64": (67, 10), "aarch64": (66, 12)}
 
 
 def first_difference(want: str, got: str) -> str | None:
-    """The first word of `got` that is not the one in `want`, or None."""
-    expected, seen = want.split(), got.split()
+    """The first single-space-delimited word of `got` that is not the one in `want`, or None."""
+    if "\t" in got:
+        return "tab in marker line"
+    expected, seen = want.split(" "), got.split(" ")
     for i, value in enumerate(expected):
         word = seen[i] if i < len(seen) else "nothing"
         if word != value:
@@ -293,12 +421,23 @@ def first_difference(want: str, got: str) -> str | None:
     return None if len(seen) == len(expected) else f"{seen[len(expected)]} after the end"
 
 
+def _trap_lines(serial_text: str, prefix: str) -> list[str]:
+    out: list[str] = []
+    for raw in serial_text.split("\n"):
+        line = raw.rstrip("\r").strip(" \t")
+        if line.startswith(prefix):
+            out.append(line)
+    return out
+
+
 def return_divergence(arch: str, attempt: str, serial_text: str) -> str | None:
-    """The first field of the guest's `FOS_TRAP:return` line that is not what it prints if
-    nothing got through, or None. The line comes before the two tasks run."""
-    lines = [ln.strip() for ln in serial_text.splitlines() if ln.strip().startswith("FOS_TRAP:")]
-    if [ln.split()[0] for ln in lines[:2]] != ["FOS_TRAP:return", "FOS_TRAP:migrate"]:
-        return f"the FOS_TRAP lines are {[ln.split()[0] for ln in lines]}"
+    """The first field of the guest's unique `FOS_TRAP:return` line before `FOS_TRAP:migrate`."""
+    lines = _trap_lines(serial_text, "FOS_TRAP:")
+    tags = [ln.split(" ", 1)[0] for ln in lines]
+    if tags[:2] != ["FOS_TRAP:return", "FOS_TRAP:migrate"]:
+        return f"the FOS_TRAP lines are {tags}"
+    if tags.count("FOS_TRAP:return") != 1:
+        return f"{tags.count('FOS_TRAP:return')} FOS_TRAP:return lines"
     checked, tried = RETURNS[arch]
     return first_difference(
         f"FOS_TRAP:return arch={arch} attempt={attempt} checked={checked} refused={checked} "
@@ -308,10 +447,7 @@ def return_divergence(arch: str, attempt: str, serial_text: str) -> str | None:
 
 
 def call_divergence(arch: str, attempt: str, serial_text: str) -> str | None:
-    """The first field of the guest's `FOS_TRAP:call` line that is not what it prints if a call is
-    one only at its own stub, or None. The gateway lies at 4098 places, 12 of them with a stub at
-    the call."""
-    lines = [ln.strip() for ln in serial_text.splitlines() if ln.strip().startswith("FOS_TRAP:call ")]
+    lines = _trap_lines(serial_text, "FOS_TRAP:call ")
     if len(lines) != 1:
         return f"{len(lines)} FOS_TRAP:call lines"
     return first_difference(
@@ -321,9 +457,7 @@ def call_divergence(arch: str, attempt: str, serial_text: str) -> str | None:
 
 
 def migrate_divergence(arch: str, attempt: str, serial_text: str, cpus: int) -> tuple[str | None, dict[str, object]]:
-    """The first field of the guest's `FOS_TRAP:migrate` line that is not what two tasks give
-    that lose nothing on `cpus` processors, or None, and what the line says was lost where."""
-    lines = [ln.strip() for ln in serial_text.splitlines() if ln.strip().startswith("FOS_TRAP:migrate ")]
+    lines = _trap_lines(serial_text, "FOS_TRAP:migrate ")
     if len(lines) != 1:
         return f"{len(lines)} FOS_TRAP:migrate lines", {}
     turns = 4 if cpus == 1 else 2 * cpus
@@ -331,7 +465,7 @@ def migrate_divergence(arch: str, attempt: str, serial_text: str, cpus: int) -> 
         f"FOS_TRAP:migrate arch={arch} attempt={attempt} tasks=2 cpus={cpus} turns={turns} "
         f"expected_turns={turns} lost=none seeded={SEEDED[arch]} caught={SEEDED[arch]} retired=1 ok"
     )
-    fields = dict(tok.split("=", 1) for tok in lines[0].split() if "=" in tok)
+    fields = dict(tok.split("=", 1) for tok in lines[0].split(" ") if "=" in tok)
     kind, _, place = fields.get("lost", "").partition(":")
     obs: dict[str, object] = {"line": lines[0], "first_differing_step": None, "register_class": None}
     if kind != "none":
@@ -340,10 +474,7 @@ def migrate_divergence(arch: str, attempt: str, serial_text: str, cpus: int) -> 
 
 
 def keys_divergence(attempt: str, serial_text: str, signs: bool) -> tuple[str | None, str | None]:
-    """The first field of the guest's `FOS_TRAP:keys` line that is not what two tasks give that
-    keep their ten key words after a cut at every place and miss each of them, or None, and the
-    line. A processor that does not sign has nothing to count."""
-    lines = [ln.strip() for ln in serial_text.splitlines() if ln.strip().startswith("FOS_TRAP:keys ")]
+    lines = _trap_lines(serial_text, "FOS_TRAP:keys ")
     if len(lines) != 1:
         return f"{len(lines)} FOS_TRAP:keys lines", None
     cuts, words = (22, 10) if signs else (0, 0)
@@ -355,16 +486,25 @@ def keys_divergence(attempt: str, serial_text: str, signs: bool) -> tuple[str | 
 
 
 def nmi_divergence(attempt: str, serial_text: str, count: int, fault: str = "none") -> tuple[str | None, list[str]]:
-    """The first thing in the guest's two `FOS_TRAP:nmi` lines that is not what `count` NMIs to
-    each processor and two watchdogs give, or None, and the lines. With a `fault`, the first
-    processor has to show it, and the second one gets no NMI."""
-    lines = [ln.strip() for ln in serial_text.splitlines() if ln.strip().startswith("FOS_TRAP:nmi ")]
+    lines = _trap_lines(serial_text, "FOS_TRAP:nmi ")
     if len(lines) != 2:
         return f"{len(lines)} FOS_TRAP:nmi lines", lines
     names = ["arch", "attempt", "ranges", "cpu", "sent", "taken", *NMI_PLACES, "abandoned", "fault"]
     for line, cpu in zip(lines, (1, 0)):
-        *tokens, verdict = line.split()[1:]
-        got = dict(tok.split("=", 1) for tok in tokens if "=" in tok)
+        if "\t" in line:
+            return f"cpu {cpu}: tab in FOS_TRAP:nmi line", lines
+        parts = line.split(" ")[1:]
+        if len(parts) < 2:
+            return f"cpu {cpu}: truncated FOS_TRAP:nmi line", lines
+        *tokens, verdict = parts
+        got: dict[str, str] = {}
+        for tok in tokens:
+            if "=" not in tok:
+                return f"cpu {cpu}: bare token {tok!r}", lines
+            k, v = tok.split("=", 1)
+            if k in got:
+                return f"cpu {cpu}: duplicate key {k!r}", lines
+            got[k] = v
         if len(tokens) != len(names) or list(got) != names:
             return f"cpu {cpu}: the fields are {list(got)}", lines
         want = {"arch": "x86_64", "attempt": attempt, "ranges": "ok", "cpu": str(cpu)}
@@ -377,8 +517,11 @@ def nmi_divergence(attempt: str, serial_text: str, count: int, fault: str = "non
         for name, value in want.items():
             if got[name] != value:
                 return f"cpu {cpu}: {name}={got[name]} instead of {value}", lines
+        if fault != "none" and cpu == 1:
+            if UNSIGNED_DEC_RE.fullmatch(got["sent"]) is None or int(got["sent"]) < 1:
+                return f"cpu {cpu}: sent={got['sent']} must be >= 1 on fault={fault}", lines
         for name in NMI_PLACES if fault == "none" else ():
-            if not got[name].isdigit() or int(got[name]) == 0:
+            if UNSIGNED_DEC_RE.fullmatch(got[name]) is None or int(got[name]) == 0:
                 return f"cpu {cpu}: {name}={got[name]}, so no NMI came there", lines
         if verdict != ("ok" if fault == "none" else "fail"):
             return f"cpu {cpu}: the line ends with {verdict}", lines
@@ -386,14 +529,25 @@ def nmi_divergence(attempt: str, serial_text: str, count: int, fault: str = "non
 
 
 def reconcile_events(expected: tuple[str, ...], rows: list[dict[str, object]]) -> dict[str, object]:
-    counts = Counter(str(r["case"]) for r in rows)
+    expected_unique = len(set(expected)) == len(expected)
+    expected_set = set(expected)
+    valid_rows = [r for r in rows if isinstance(r, dict)]
+    malformed = len(rows) - len(valid_rows)
+    counts = Counter(str(r.get("case", "")) for r in valid_rows)
     duplicates = sorted(name for name, c in counts.items() if c > 1)
-    foreign = sorted(name for name in counts if name not in expected)
-    unrun = [name for name in expected if name not in counts]
-    failed = [str(r["case"]) for r in rows if r.get("status") != "passed"]
-    passed = [str(r["case"]) for r in rows if r.get("status") == "passed" and r["case"] in expected]
+    foreign = sorted(name for name in counts if name not in expected_set)
+    unrun = [name for name in expected if name not in counts] + [
+        str(r["case"]) for r in valid_rows if r.get("status") == "did-not-run" and r.get("case") in expected_set
+    ]
+    failed = [str(r.get("case", "<malformed>")) for r in valid_rows if r.get("status") not in ("passed", "did-not-run")]
+    if malformed:
+        failed.append(f"<malformed-rows:{malformed}>")
+    if not expected_unique:
+        failed.append("<duplicate-expected-inventory>")
+    passed = [str(r["case"]) for r in valid_rows if r.get("status") == "passed" and r.get("case") in expected_set]
     ok = (
-        len(expected) > 0
+        expected_unique
+        and len(expected) > 0
         and not duplicates
         and not foreign
         and not unrun
@@ -422,10 +576,11 @@ def boot_qemu_capture_serial(
     nmis: int = 0,
     accel: str | None = None,
     cpu: str | None = None,
-) -> tuple[int, str, str, str]:
+) -> tuple[int | None, str, str, str]:
     qemu_bin = shutil.which(lab06.QEMU_BINARIES[arch])
     fw_path = lab06.find_edk2_firmware(arch)
-    assert qemu_bin is not None and fw_path is not None
+    if qemu_bin is None or fw_path is None:
+        raise RuntimeError(f"missing QEMU/firmware prerequisite for {arch}")
     efi_bytes = efi_path.read_bytes()
     efi_sha = sha256_bytes(efi_bytes)
     efi_name_83 = b"BOOTX64 EFI" if arch == "x86_64" else b"BOOTAA64EFI"
@@ -441,27 +596,126 @@ def boot_qemu_capture_serial(
     if accel is not None:
         argv += NMI_ACCEL[accel]
     rc, raw = lab06.capture_qemu_serial(argv, timeout_sec)
-    return rc if rc is not None else -1, lab06.serial_text(raw), img_sha, efi_sha
+    return rc, lab06.serial_text(raw), img_sha, efi_sha
 
 
-def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[list[dict[str, object]], int]:
+def run_rust_frm08_tests(work_dir: Path, rustc_bin: str, canary: str) -> tuple[bool, str, bool]:
+    """Compile `fos-frame-api` + `tests/frm04_frm08.rs` and run real FRM.08 canonical/trap Rust tests."""
+    sim_dir = work_dir / "sim_rust"
+    sim_dir.mkdir(parents=True, exist_ok=True)
+    rlib = sim_dir / "libfos_frame_api.rlib"
+    test_bin = sim_dir / "frm08_tests"
+    env = {**os.environ, "FOS_FRM08_CANARY": canary}
+    leaked = False
+
+    try:
+        lib_p = subprocess.run(
+            [
+                rustc_bin,
+                "--edition=2024",
+                "--crate-type=lib",
+                "--crate-name=fos_frame_api",
+                str(FRAME_API_SRC),
+                "-o",
+                str(rlib),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=90,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        leaked = _raw_contains_canary(exc.stdout, canary) or _raw_contains_canary(exc.stderr, canary)
+        return False, "rustc build of fos-frame-api timed out", leaked
+    except OSError as exc:
+        return False, f"rustc exec error: {exc.strerror or type(exc).__name__}", False
+
+    if _raw_contains_canary(lib_p.stdout, canary) or _raw_contains_canary(lib_p.stderr, canary):
+        leaked = True
+    if lib_p.returncode != 0 or not rlib.is_file():
+        return False, f"fos-frame-api build failed (rc={lib_p.returncode}): {lib_p.stderr.strip()[:200]}", leaked
+
+    try:
+        tst_p = subprocess.run(
+            [
+                rustc_bin,
+                "--edition=2024",
+                "--test",
+                str(FRM08_TESTS_SRC),
+                "--extern",
+                f"fos_frame_api={rlib}",
+                "-o",
+                str(test_bin),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=90,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        leaked = leaked or _raw_contains_canary(exc.stdout, canary) or _raw_contains_canary(exc.stderr, canary)
+        return False, "rustc build of frm04_frm08 tests timed out", leaked
+    except OSError as exc:
+        return False, f"rustc test-build exec error: {exc.strerror or type(exc).__name__}", leaked
+
+    if _raw_contains_canary(tst_p.stdout, canary) or _raw_contains_canary(tst_p.stderr, canary):
+        leaked = True
+    if tst_p.returncode != 0 or not test_bin.is_file() or test_bin.is_symlink():
+        return False, f"frm04_frm08 build failed (rc={tst_p.returncode}): {tst_p.stderr.strip()[:200]}", leaked
+
+    try:
+        proc = subprocess.run(
+            ["./frm08_tests", "--exact", *FRM08_RUST_TESTS, "--test-threads=1", "--color=never"],
+            cwd=sim_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        leaked = leaked or _raw_contains_canary(exc.stdout, canary) or _raw_contains_canary(exc.stderr, canary)
+        return False, "frm08_tests execution timed out", leaked
+    except OSError as exc:
+        return False, f"frm08_tests exec error: {exc.strerror or type(exc).__name__}", leaked
+
+    if _raw_contains_canary(proc.stdout, canary) or _raw_contains_canary(proc.stderr, canary):
+        leaked = True
+    lines = [ln.rstrip("\r") for ln in proc.stdout.split("\n")]
+    want_footer = re.compile(
+        rf"(?m)^test result: ok\. {len(FRM08_RUST_TESTS)} passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out;"
+    )
+    ok = (
+        not leaked
+        and proc.returncode == 0
+        and all(lines.count(f"test {fn} ... ok") == 1 for fn in FRM08_RUST_TESTS)
+        and len(want_footer.findall(proc.stdout)) == 1
+    )
+    msg = (
+        f"executed {len(FRM08_RUST_TESTS)} real fos-frame-api trap/return/call tests"
+        if ok
+        else f"rust tests failed (rc={proc.returncode}): {proc.stdout[-200:]}"
+    )
+    return ok, msg, leaked
+
+
+def run_simulated_controls(
+    work_dir: Path, rustc_bin: str, run_id: str, tree: str, replay_base: str, canary: str
+) -> tuple[list[dict[str, object]], int, bool]:
     rows: list[dict[str, object]] = []
     step = 1
 
-    # 1. fos-10ij canonicality + RFLAGS/SPSR reserved bit check
+    # 1. Real compiled fos-frame-api canonicality / RFLAGS / SPSR / gateway trap Rust unit tests
     t0 = time.monotonic()
-    la48_limit = 1 << 47
-    la57_limit = 1 << 56
-    noncanon_48 = 0x0000_8000_0000_0000
-    rflags_reserved = ((1 << 64) - 1) ^ ((1 << 22) - 1)
-    spsr_forbidden = (1 << 20) | (1 << 21) | (1 << 22)
-    sim1_ok = (
-        noncanon_48 >= la48_limit
-        and noncanon_48 < la57_limit
-        and ((1 << 32) & rflags_reserved) != 0
-        and ((1 << 20) & spsr_forbidden) != 0
-        and ((1 << 22) & spsr_forbidden) != 0
-    )
+    sim1_ok, sim1_msg, leaked = run_rust_frm08_tests(work_dir, rustc_bin, canary)
     rows.append(
         {
             "run": run_id,
@@ -470,14 +724,14 @@ def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[li
             "unit": "fos-10ij",
             "step": step,
             "embedding": "Simulated",
-            "isa": "x86_64+aarch64",
-            "cpu_feature_mask": "la48+la57+el0t",
+            "isa": "host-compiled-fos-frame-api",
+            "cpu_feature_mask": "la48+la57+el0t+gateway-stubs",
             "granule": 4096,
             "boot_id": "sim-10ij",
-            "fixture_digest": sha256_bytes(b"la48|la57|rflags_reserved|spsr_il_ss_pan"),
-            "expected": {"noncanon_48_rejected": True, "canon_57_allowed": True, "reserved_bits_rejected": True},
-            "observed": {"sim_ok": sim1_ok, "register_class": "UserContext(RFLAGS+SPSR_EL1)"},
-            "first_mismatch": None if sim1_ok else "canonical_or_flags_mismatch",
+            "fixture_digest": sha256_file(FRM08_TESTS_SRC),
+            "expected": {"rust_tests": list(FRM08_RUST_TESTS), "passed": len(FRM08_RUST_TESTS), "failed": 0},
+            "observed": {"detail": sim1_msg, "register_class": "UserContext(RFLAGS+SPSR_EL1)"},
+            "first_mismatch": None if sim1_ok else sim1_msg,
             "status": "passed" if sim1_ok else "failed",
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
             "replay_cmd": replay_base,
@@ -490,10 +744,15 @@ def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[li
     t0 = time.monotonic()
     frozen = ("x", "y")
     r_m = reconcile_events(frozen, [{"case": "x", "status": "passed"}])
-    r_d = reconcile_events(frozen, [{"case": "x", "status": "passed"}, {"case": "x", "status": "passed"}, {"case": "y", "status": "passed"}])
-    r_f = reconcile_events(frozen, [{"case": "x", "status": "passed"}, {"case": "y", "status": "passed"}, {"case": "w", "status": "passed"}])
+    r_d = reconcile_events(
+        frozen, [{"case": "x", "status": "passed"}, {"case": "x", "status": "passed"}, {"case": "y", "status": "passed"}]
+    )
+    r_f = reconcile_events(
+        frozen, [{"case": "x", "status": "passed"}, {"case": "y", "status": "passed"}, {"case": "w", "status": "passed"}]
+    )
     r_ok = reconcile_events(frozen, [{"case": "x", "status": "passed"}, {"case": "y", "status": "passed"}])
-    rec_ok = (not r_m["ok"]) and (not r_d["ok"]) and (not r_f["ok"]) and bool(r_ok["ok"])
+    r_dup_exp = reconcile_events(("x", "x"), [{"case": "x", "status": "passed"}])
+    rec_ok = (not r_m["ok"]) and (not r_d["ok"]) and (not r_f["ok"]) and (not r_dup_exp["ok"]) and bool(r_ok["ok"])
     rows.append(
         {
             "run": run_id,
@@ -506,9 +765,14 @@ def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[li
             "cpu_feature_mask": "inventory-reconciler",
             "granule": 0,
             "boot_id": "none",
-            "fixture_digest": sha256_bytes(b"fos-91zi-reconcile-v1"),
+            "fixture_digest": sha256_bytes(b"fos-91zi-reconcile-v2"),
             "expected": {"missing_rejected": True, "dup_rejected": True, "foreign_rejected": True},
-            "observed": {"missing_unrun": r_m["unrun"], "duplicates": r_d["duplicates"], "foreign": r_f["foreign"], "clean_ok": r_ok["ok"]},
+            "observed": {
+                "missing_unrun": r_m["unrun"],
+                "duplicates": r_d["duplicates"],
+                "foreign": r_f["foreign"],
+                "clean_ok": r_ok["ok"],
+            },
             "first_mismatch": None if rec_ok else "reconciler_accepted_invalid_inventory",
             "status": "passed" if rec_ok else "failed",
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
@@ -517,11 +781,80 @@ def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[li
         }
     )
     step += 1
-    return rows, step
+    return rows, step, leaked
+
+
+def _run_missing_efi_subprocess(work_dir: Path, canary: str) -> tuple[bool, int | None, dict[str, object], str, bool]:
+    bogus_x = work_dir / "nonexistent-x86-fos-boot.efi"
+    bogus_a = work_dir / "nonexistent-arm-fos-boot.efi"
+    env = {**os.environ, "FOS_FRM08_CANARY": canary}
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-IB",
+                str(Path(__file__).resolve()),
+                "--x86-efi",
+                str(bogus_x),
+                "--arm-efi",
+                str(bogus_a),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        leaked = _raw_contains_canary(exc.stdout, canary) or _raw_contains_canary(exc.stderr, canary)
+        return False, None, {}, "timeout", leaked
+    except OSError as exc:
+        return False, -1, {}, f"exec error: {exc.strerror or type(exc).__name__}", False
+
+    leaked = _raw_contains_canary(proc.stdout, canary) or _raw_contains_canary(proc.stderr, canary)
+    try:
+        payload = strict_json_loads(proc.stdout)
+    except ValueError as exc:
+        return False, proc.returncode, {}, str(exc), leaked
+
+    prereqs = payload.get("missing_prerequisites")
+    has_both = (
+        isinstance(prereqs, list)
+        and any(bogus_x.name in str(item) for item in prereqs)
+        and any(bogus_a.name in str(item) for item in prereqs)
+    )
+    ok = (
+        not leaked
+        and proc.returncode == 2
+        and payload.get("status") == "did-not-run"
+        and _is_exact_int(payload.get("exit_code"))
+        and payload.get("exit_code") == 2
+        and has_both
+    )
+    return ok, proc.returncode, payload, ("ok" if ok else f"rc={proc.returncode} stdout={proc.stdout[:160]}"), leaked
+
+
+def _replace_marker_token(serial: str, marker: str, old: str, new: str) -> str:
+    if not old:
+        return serial
+    lines = serial.split("\n")
+    for idx, raw in enumerate(lines):
+        stripped = raw.rstrip("\r").strip(" \t")
+        if stripped.startswith(marker):
+            tokens = stripped.split(" ")
+            if tokens.count(old) == 1:
+                tokens[tokens.index(old)] = new
+                lines[idx] = " ".join(tokens)
+                return "\n".join(lines)
+    return serial
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="FRM.08 G1 trap & user entry dual-ISA E2E verifier (`fos-91zi`)")
+    parser.add_argument("--unit", action="store_true", help="Run offline pure-Python parser/judge unit tests")
+    parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("--x86-efi", type=Path, default=DEFAULT_X86_EFI)
     parser.add_argument("--arm-efi", type=Path, default=DEFAULT_ARM_EFI)
     parser.add_argument("--x86-nmi-keep-ac-efi", type=Path, help="image built with --features lab-nmi-keep-ac")
@@ -532,16 +865,39 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--events-out", type=Path, default=None)
     args = parser.parse_args(argv)
 
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestFrm08Harness)
+        return 0 if unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite).wasSuccessful() else 1
+
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be a finite positive number")
+
     run_id = f"frm08-{uuid.uuid4().hex[:8]}"
+    canary = f"SECRET-CANARY-{secrets.token_hex(8)}"
     tree = current_git_tree()
     replay_base = (
         "python3 -IB scripts/test_frm08_e2e.py"
-        + (" --unit-only" if args.unit_only else f" --x86-efi {args.x86_efi} --arm-efi {args.arm_efi}")
-        + "".join(f" --{name.replace('_', '-')} {getattr(args, name)}" for _, name, _ in NMI_CONTROLS if getattr(args, name))
+        + (
+            " --unit-only"
+            if args.unit_only
+            else f" --x86-efi {redact_path(args.x86_efi)} --arm-efi {redact_path(args.arm_efi)}"
+        )
+        + "".join(
+            f" --{name.replace('_', '-')} {redact_path(getattr(args, name))}"
+            for _, name, _ in NMI_CONTROLS
+            if getattr(args, name)
+        )
         + (" --kvm" if args.kvm else "")
     )
 
     missing_prereqs: list[str] = []
+    rustc_bin = shutil.which("rustc")
+    if rustc_bin is None:
+        missing_prereqs.append("rustc")
+    if not FRAME_API_SRC.is_file():
+        missing_prereqs.append(redact_path(FRAME_API_SRC))
+    if not FRM08_TESTS_SRC.is_file():
+        missing_prereqs.append(redact_path(FRM08_TESTS_SRC))
     if not args.unit_only:
         for arch, efi_path in (("x86_64", args.x86_efi), ("aarch64", args.arm_efi)):
             if shutil.which(lab06.QEMU_BINARIES[arch]) is None:
@@ -549,13 +905,16 @@ def main(argv: list[str] | None = None) -> int:
             if lab06.find_edk2_firmware(arch) is None:
                 missing_prereqs.append(f"edk2-{arch}-code.fd")
             if not efi_path.is_file():
-                missing_prereqs.append(str(efi_path))
+                missing_prereqs.append(redact_path(efi_path))
         for _, name, _ in NMI_CONTROLS:
             control = getattr(args, name)
             if control is not None and not control.is_file():
-                missing_prereqs.append(str(control))
-        if args.kvm and not os.access("/dev/kvm", os.R_OK | os.W_OK):
-            missing_prereqs.append("/dev/kvm")
+                missing_prereqs.append(redact_path(control))
+        if args.kvm:
+            if platform.machine() != "x86_64":
+                missing_prereqs.append(f"x86_64 host (saw {platform.machine()})")
+            if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+                missing_prereqs.append("/dev/kvm")
     if missing_prereqs:
         print(
             json.dumps(
@@ -571,20 +930,27 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 indent=2,
                 sort_keys=True,
+                allow_nan=False,
             )
         )
         return 2
+
+    if rustc_bin is None:
+        raise RuntimeError("missing rustc escaped preflight")
 
     accel = "kvm" if args.kvm else "tcg"
     work_dir = Path(tempfile.mkdtemp(prefix=f"{run_id}-", dir=str(safe_scratch_base())))
     events_path = args.events_out or (work_dir / "events.jsonl")
     rows: list[dict[str, object]] = []
+    canary_leaked = False
     try:
-        s_rows, step = run_simulated_controls(run_id, tree, replay_base)
+        s_rows, step, sim_leaked = run_simulated_controls(work_dir, rustc_bin, run_id, tree, replay_base, canary)
+        canary_leaked = canary_leaked or sim_leaked
         rows.extend(s_rows)
 
         if not args.unit_only:
-            captures: dict[str, tuple[str, str]] = {}
+            # (att, serial, ok, rc, reason)
+            captures: dict[str, tuple[str, str, bool, int | None, str]] = {}
             for arch, efi_path, case_name, unit, reg_cls in (
                 ("x86_64", args.x86_efi, "fos-10ij-zpsb-x86-live-trap-and-user-lifecycle", "fos-10ij+fos-zpsb", "IDT+CR2+RING3-IRETQ"),
                 ("aarch64", args.arm_efi, "fos-10ij-vggb-aarch64-live-trap-and-user-lifecycle", "fos-10ij+fos-vggb", "VBAR_EL1+ESR_EL1+FAR_EL1+EL0t"),
@@ -594,9 +960,14 @@ def main(argv: list[str] | None = None) -> int:
                 rc, serial, img_sha, efi_sha = boot_qemu_capture_serial(
                     work_dir, arch, efi_path, att, timeout_sec=args.timeout
                 )
-                ok, reason, obs = validate_trap_user_trace(arch, att, serial)
-                ok = ok and rc == 0
-                captures[arch] = (att, serial)
+                ok, reason, obs = validate_trap_user_trace(
+                    arch,
+                    att,
+                    serial,
+                    timed_out=(rc is None),
+                    returncode=rc if rc is not None else -1,
+                )
+                captures[arch] = (att, serial, ok, rc, reason)
                 rows.append(
                     {
                         "run": run_id,
@@ -631,8 +1002,13 @@ def main(argv: list[str] | None = None) -> int:
                 rc, serial, img_sha, efi_sha = boot_qemu_capture_serial(
                     work_dir, arch, efi_path, att, timeout_sec=args.timeout
                 )
-                ok, reason, obs = validate_trap_user_trace(arch, att, serial)
-                ok = ok and rc == 0
+                ok, reason, obs = validate_trap_user_trace(
+                    arch,
+                    att,
+                    serial,
+                    timed_out=(rc is None),
+                    returncode=rc if rc is not None else -1,
+                )
                 rows.append(
                     {
                         "run": run_id,
@@ -658,8 +1034,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 step += 1
 
-            # Returns (`fos-10ij`) and calls (`fos-91zi`) that must not happen, in the runs above,
-            # and the same lines with one that did.
+            # Returns (`fos-10ij`) and calls (`fos-91zi`) in the runs above, and planted negatives.
             for case_name, arch, efi_path, old, new in (
                 ("fos-10ij-x86-refused-returns", "x86_64", args.x86_efi, "", ""),
                 ("fos-10ij-aarch64-refused-returns", "aarch64", args.arm_efi, "", ""),
@@ -675,13 +1050,18 @@ def main(argv: list[str] | None = None) -> int:
                     "fos-10ij": ("FOS_TRAP:return ", return_divergence),
                     "fos-91zi": ("FOS_TRAP:call ", call_divergence),
                 }[unit]
-                att, serial = captures[arch]
-                judged = "\n".join(
-                    ln.replace(f" {old} ", f" {new} ", 1) if old and ln.startswith(marker) else ln
-                    for ln in serial.split("\n")
-                )
-                found = judge(arch, att, judged)
+                att, serial, base_ok, base_rc, base_reason = captures[arch]
+                judged_text = _replace_marker_token(serial, marker, old, new)
                 want = f"{new} instead of {old}" if old else None
+                if not base_ok:
+                    found: str | None = f"BaselineBootFailed:rc={base_rc}:{base_reason}"
+                    passed_row = False
+                elif old and judged_text == serial:
+                    found = "MutationNoOp"
+                    passed_row = False
+                else:
+                    found = judge(arch, att, judged_text)
+                    passed_row = found == want
                 rows.append(
                     {
                         "run": run_id,
@@ -694,15 +1074,15 @@ def main(argv: list[str] | None = None) -> int:
                         "cpu_feature_mask": f"seeded-fault:{new}" if old else "default-qemu-profile",
                         "granule": 4096,
                         "boot_id": att,
-                        "fixture_digest": sha256_bytes(judged.encode("utf-8")),
+                        "fixture_digest": sha256_bytes(judged_text.encode("utf-8")),
                         "efi_sha256": sha256_file(efi_path),
                         "expected": {"divergence": want},
                         "observed": {
                             "divergence": found,
-                            "line": next((ln.strip() for ln in judged.splitlines() if marker in ln), None),
+                            "line": next((ln.strip() for ln in judged_text.splitlines() if marker in ln), None),
                         },
-                        "first_mismatch": None if found == want else f"{found}",
-                        "status": "passed" if found == want else "failed",
+                        "first_mismatch": None if passed_row else f"{found}",
+                        "status": "passed" if passed_row else "failed",
                         "elapsed_ms": 0,
                         "replay_cmd": replay_base,
                         "tree": tree,
@@ -710,24 +1090,29 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 step += 1
 
-            # The two tasks (`fos-zpsb`), on the one processor of the runs above and on four.
-            four: dict[str, tuple[str, str]] = {}
+            # The two tasks (`fos-zpsb`), on 1 CPU (reused) and on 4 CPUs.
+            four: dict[str, tuple[str, str, bool, int | None, str]] = {}
             for arch, efi_path, short in (("x86_64", args.x86_efi, "x86"), ("aarch64", args.arm_efi, "aarch64")):
                 for cpus, name in ((1, "one-processor"), (4, "four-processors")):
                     t0 = time.monotonic()
-                    att, serial = captures[arch]
-                    rc = 0
-                    if cpus > 1:
+                    if cpus == 1:
+                        att, serial, trace_ok, rc, trace_reason = captures[arch]
+                    else:
                         att = f"frm08-smp-{arch[:3]}-{secrets.token_hex(3)}"
                         rc, serial, _, _ = boot_qemu_capture_serial(
                             work_dir, arch, efi_path, att, timeout_sec=args.timeout, smp_cpus=cpus
                         )
-                        four[arch] = (att, serial)
+                        trace_ok, trace_reason, _ = validate_trap_user_trace(
+                            arch,
+                            att,
+                            serial,
+                            timed_out=(rc is None),
+                            returncode=rc if rc is not None else -1,
+                        )
+                        four[arch] = (att, serial, trace_ok, rc, trace_reason)
                     divergence, obs = migrate_divergence(arch, att, serial, cpus)
-                    if divergence is None and cpus > 1:
-                        # The other processors ran user code, and the boot goes on as ever.
-                        fine, why, _ = validate_trap_user_trace(arch, att, serial)
-                        divergence = None if fine and rc == 0 else f"rc={rc} {why}"
+                    if divergence is None and not trace_ok:
+                        divergence = f"rc={rc} {trace_reason}"
                     rows.append(
                         {
                             "run": run_id,
@@ -757,13 +1142,15 @@ def main(argv: list[str] | None = None) -> int:
                 ("fos-zpsb-neg-register-left-behind", "x86_64", "lost=none", "lost=vector:cpu2"),
                 ("fos-zpsb-neg-seeded-loss-not-noticed", "aarch64", "caught=5", "caught=4"),
             ):
-                att, serial = four[arch]
-                mutated = "\n".join(
-                    ln.replace(f" {old} ", f" {new} ", 1) if ln.startswith("FOS_TRAP:migrate ") else ln
-                    for ln in serial.split("\n")
-                )
-                found, obs = migrate_divergence(arch, att, mutated, 4)
-                matched = mutated != serial and found == f"{new} instead of {old}"
+                att, serial, four_ok, _four_rc, four_reason = four[arch]
+                mutated = _replace_marker_token(serial, "FOS_TRAP:migrate ", old, new)
+                if not four_ok:
+                    found, obs, matched = f"BaselineBootFailed:{four_reason}", {}, False
+                elif mutated == serial:
+                    found, obs, matched = "MutationNoOp", {}, False
+                else:
+                    found, obs = migrate_divergence(arch, att, mutated, 4)
+                    matched = found == f"{new} instead of {old}"
                 rows.append(
                     {
                         "run": run_id,
@@ -788,8 +1175,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 step += 1
 
-            # The keys that sign a program's pointers (`fos-vggb`): on four processors, on one
-            # that has none, and the first line again with a key that was not the task's.
+            # Pointer-authentication keys (`fos-vggb`)
             for case_name, cpu, old, new in (
                 ("fos-vggb-aarch64-keys-after-a-cut-installation", None, "", ""),
                 ("fos-vggb-aarch64-processor-without-keys", "max,pauth=off", "", ""),
@@ -797,25 +1183,35 @@ def main(argv: list[str] | None = None) -> int:
                 ("fos-vggb-neg-changed-key-not-noticed", None, "caught=10", "caught=9"),
             ):
                 t0 = time.monotonic()
-                att, serial = four["aarch64"]
-                cpus, trace = 4, "ok"
+                att, serial, base_ok, base_rc, base_reason = four["aarch64"]
+                cpus = 4
+                trace = "ok" if base_ok else f"rc={base_rc} {base_reason}"
                 if cpu is not None:
                     att, cpus = f"frm08-cpu-{secrets.token_hex(3)}", 1
                     rc, serial, _, _ = boot_qemu_capture_serial(
                         work_dir, "aarch64", args.arm_efi, att, timeout_sec=args.timeout, cpu=cpu
                     )
-                    # The tasks move and the boot goes on as ever.
                     lost, _ = migrate_divergence("aarch64", att, serial, cpus)
-                    fine, why, _ = validate_trap_user_trace("aarch64", att, serial)
-                    trace = "ok" if fine and rc == 0 and lost is None else f"rc={rc} {why} {lost}"
-                judged = "\n".join(
-                    ln.replace(f" {old} ", f" {new} ", 1) if old and ln.startswith("FOS_TRAP:keys ") else ln
-                    for ln in serial.split("\n")
-                )
-                found, line = keys_divergence(att, judged, signs=cpu is None)
-                if found is None and trace != "ok":
-                    found = trace
+                    fine, why, _ = validate_trap_user_trace(
+                        "aarch64",
+                        att,
+                        serial,
+                        timed_out=(rc is None),
+                        returncode=rc if rc is not None else -1,
+                    )
+                    base_ok = fine and lost is None
+                    trace = "ok" if base_ok else f"rc={rc} {why} {lost}"
+                judged_text = _replace_marker_token(serial, "FOS_TRAP:keys ", old, new)
                 want = f"{new} instead of {old}" if old else None
+                if old and not base_ok:
+                    found, line, passed_row = f"BaselineBootFailed:{trace}", None, False
+                elif old and judged_text == serial:
+                    found, line, passed_row = "MutationNoOp", None, False
+                else:
+                    found, line = keys_divergence(att, judged_text, signs=cpu is None)
+                    if not old and found is None and trace != "ok":
+                        found = trace
+                    passed_row = found == want
                 rows.append(
                     {
                         "run": run_id,
@@ -828,12 +1224,12 @@ def main(argv: list[str] | None = None) -> int:
                         "cpu_feature_mask": f"seeded-fault:{new}" if old else cpu or "default-qemu-profile",
                         "granule": 4096,
                         "boot_id": att,
-                        "fixture_digest": sha256_bytes(judged.encode("utf-8")),
+                        "fixture_digest": sha256_bytes(judged_text.encode("utf-8")),
                         "efi_sha256": sha256_file(args.arm_efi),
                         "expected": {"cpus": cpus, "divergence": want},
                         "observed": {"divergence": found, "line": line},
-                        "first_mismatch": None if found == want else f"{found}",
-                        "status": "passed" if found == want else "failed",
+                        "first_mismatch": None if passed_row else f"{found}",
+                        "status": "passed" if passed_row else "failed",
                         "elapsed_ms": int((time.monotonic() - t0) * 1000),
                         "replay_cmd": replay_base,
                         "tree": tree,
@@ -843,7 +1239,7 @@ def main(argv: list[str] | None = None) -> int:
 
             # NMIs at every place, and two watchdogs (`fos-n1sn`, `fos-yr6x`).
             count = NMI_COUNT[accel]
-            sound_att, sound = "", ""
+            sound_att, sound, sound_ok = "", "", False
             for case_name, efi_path, fault in (
                 ("fos-n1sn-x86-nmi-at-every-place", args.x86_efi, "none"),
                 *((name, getattr(args, option), fault) for name, option, fault in NMI_CONTROLS),
@@ -859,9 +1255,15 @@ def main(argv: list[str] | None = None) -> int:
                 if fault == "none":
                     sound_att, sound = att, serial
                     if divergence is None:
-                        # The boot goes on as ever.
-                        fine, why, _ = validate_trap_user_trace("x86_64", att, serial)
-                        divergence = None if fine and rc == 0 else f"rc={rc} {why}"
+                        fine, why, _ = validate_trap_user_trace(
+                            "x86_64",
+                            att,
+                            serial,
+                            timed_out=(rc is None),
+                            returncode=rc if rc is not None else -1,
+                        )
+                        divergence = None if fine else f"rc={rc} {why}"
+                    sound_ok = divergence is None
                 rows.append(
                     {
                         "run": run_id,
@@ -877,7 +1279,6 @@ def main(argv: list[str] | None = None) -> int:
                         "fixture_digest": img_sha,
                         "efi_sha256": efi_sha,
                         "expected": {"cpus": 2, "nmis_per_cpu": count, "fault": fault},
-                        # The end of the log tells a guest that hangs from one that was slow.
                         "observed": {"rc": rc, "lines": lines, "accelerator": accel}
                         | ({} if lines else {"last_output": serial.splitlines()[-3:]}),
                         "first_mismatch": divergence,
@@ -894,8 +1295,13 @@ def main(argv: list[str] | None = None) -> int:
                 ("fos-yr6x-neg-hung-component-not-ended", "abandoned", "1", "cpu 1: abandoned=1 instead of 2"),
             ):
                 mutated = re.sub(rf"(FOS_TRAP:nmi [^\n]*? {field}=)\d+", rf"\g<1>{value}", sound, count=1)
-                found, _ = nmi_divergence(sound_att, mutated, count)
-                matched = mutated != sound and found == reason
+                if not sound_ok:
+                    found, matched = "BaselineNmiBootFailed", False
+                elif mutated == sound:
+                    found, matched = "MutationNoOp", False
+                else:
+                    found, _ = nmi_divergence(sound_att, mutated, count)
+                    matched = found == reason
                 rows.append(
                     {
                         "run": run_id,
@@ -920,54 +1326,46 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 step += 1
 
-            att_x86, serial_x86 = captures["x86_64"]
-            att_arm, serial_arm = captures["aarch64"]
-            neg_specs: list[tuple[str, str, str, str, str, str]] = [
-                (
-                    "fos-10ij-neg-user-isolation-failed",
-                    "fos-10ij",
-                    "x86_64",
-                    att_x86,
-                    damaged_marker(serial_x86, "ready", "isolated=1", "isolated=0"),
-                    "UserIsolationFailed",
-                ),
-                (
-                    "fos-10ij-neg-unretired-user",
-                    "fos-10ij",
-                    "aarch64",
-                    att_arm,
-                    damaged_marker(serial_arm, "ready", "retired=1", "retired=0"),
-                    "UserNotRetired",
-                ),
-                (
-                    "fos-10ij-neg-handle-table-leak",
-                    "fos-10ij",
-                    "aarch64",
-                    att_arm,
-                    damaged_marker(serial_arm, "ready", "table=1", "table=0"),
-                    "HandleTableIsolationFailed",
-                ),
-                (
-                    "fos-zpsb-neg-insufficient-worker-switches",
-                    "fos-zpsb",
-                    "x86_64",
-                    att_x86,
-                    damaged_marker(serial_x86, "ready", "turns=4", "turns=2"),
-                    "InsufficientContextSwitches",
-                ),
-                (
-                    "fos-91zi-neg-missing-trap-marker",
-                    "fos-91zi",
-                    "x86_64",
-                    att_x86,
-                    "\n".join(ln for ln in serial_x86.splitlines() if not ln.startswith("FOS_BOOT:trap ")) + "\n",
-                    "MissingTrapMarker",
-                ),
+            att_x86, serial_x86, ok_x86, _rc_x, reason_x = captures["x86_64"]
+            att_arm, serial_arm, ok_arm, _rc_a, reason_a = captures["aarch64"]
+            neg_specs: list[tuple[str, str, str, str, bool, str, str, str | None, str | None, str]] = [
+                ("fos-10ij-neg-user-isolation-failed", "fos-10ij", "x86_64", att_x86, ok_x86, reason_x, serial_x86, "ready", "isolated=1", "isolated=0"),
+                ("fos-10ij-neg-unretired-user", "fos-10ij", "aarch64", att_arm, ok_arm, reason_a, serial_arm, "ready", "retired=1", "retired=0"),
+                ("fos-10ij-neg-handle-table-leak", "fos-10ij", "aarch64", att_arm, ok_arm, reason_a, serial_arm, "ready", "table=1", "table=0"),
+                ("fos-zpsb-neg-insufficient-worker-switches", "fos-zpsb", "x86_64", att_x86, ok_x86, reason_x, serial_x86, "ready", "turns=4", "turns=2"),
+                ("fos-91zi-neg-missing-trap-marker", "fos-91zi", "x86_64", att_x86, ok_x86, reason_x, serial_x86, None, None, "MissingTrapMarker"),
             ]
-            for case_name, unit, arch, att, mutated, exp_reason in neg_specs:
+            exp_reasons = {
+                "fos-10ij-neg-user-isolation-failed": "UserIsolationFailed",
+                "fos-10ij-neg-unretired-user": "UserNotRetired",
+                "fos-10ij-neg-handle-table-leak": "HandleTableIsolationFailed",
+                "fos-zpsb-neg-insufficient-worker-switches": "InsufficientContextSwitches",
+                "fos-91zi-neg-missing-trap-marker": "MissingTrapMarker",
+            }
+            for case_name, unit, arch, att, base_ok, base_why, base_serial, stage, old_tok, new_tok in neg_specs:
                 t0 = time.monotonic()
-                ok_t, reason, _ = validate_trap_user_trace(arch, att, mutated)
-                matched = (not ok_t) and (reason == exp_reason)
+                exp_reason = exp_reasons[case_name]
+                mutated = base_serial
+                if not base_ok:
+                    matched, ok_t, reason = False, False, f"BaselineBootFailed:{base_why}"
+                else:
+                    try:
+                        if stage is not None and old_tok is not None:
+                            mutated = damaged_marker(base_serial, stage, old_tok, new_tok)
+                        else:
+                            mutated = "\n".join(
+                                ln
+                                for ln in base_serial.split("\n")
+                                if not ln.rstrip("\r").strip(" \t").startswith("FOS_BOOT:trap ")
+                            )
+                    except ValueError as exc:
+                        matched, ok_t, reason = False, False, f"DamageMarkerError:{exc}"
+                    else:
+                        if mutated == base_serial:
+                            matched, ok_t, reason = False, False, "MutationNoOp"
+                        else:
+                            ok_t, reason, _ = validate_trap_user_trace(arch, att, mutated)
+                            matched = (not ok_t) and (reason == exp_reason)
                 rows.append(
                     {
                         "run": run_id,
@@ -992,11 +1390,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 step += 1
 
+            # Real subprocess missing-EFI exit-2 control
             t0 = time.monotonic()
-            dnr = lab06.run_qemu_boot_attempt(
-                "aarch64", "frm08-missing-img", image_path=str(work_dir / "missing.img"), timeout_sec=5.0, require_image=True
-            )
-            dnr_ok = dnr.get("verdict") == "did-not-run" and dnr.get("exit_code") == 2
+            dnr_ok, dnr_rc, dnr_payload, dnr_detail, dnr_leaked = _run_missing_efi_subprocess(work_dir, canary)
+            canary_leaked = canary_leaked or dnr_leaked
             rows.append(
                 {
                     "run": run_id,
@@ -1005,14 +1402,18 @@ def main(argv: list[str] | None = None) -> int:
                     "unit": "fos-91zi",
                     "step": step,
                     "embedding": "Static",
-                    "isa": "aarch64",
+                    "isa": "both",
                     "cpu_feature_mask": "missing-boot-image",
                     "granule": 4096,
                     "boot_id": "none",
                     "fixture_digest": sha256_bytes(b"missing-boot-image"),
-                    "expected": {"verdict": "did-not-run", "exit_code": 2},
-                    "observed": {"verdict": dnr.get("verdict"), "exit_code": dnr.get("exit_code"), "error_code": dnr.get("error_code")},
-                    "first_mismatch": None if dnr_ok else f"unexpected outcome: {dnr}",
+                    "expected": {"status": "did-not-run", "exit_code": 2},
+                    "observed": {
+                        "status": dnr_payload.get("status"),
+                        "exit_code": dnr_rc,
+                        "detail": dnr_detail,
+                    },
+                    "first_mismatch": None if dnr_ok else f"unexpected outcome: {dnr_detail}",
                     "status": "passed" if dnr_ok else "failed",
                     "elapsed_ms": int((time.monotonic() - t0) * 1000),
                     "replay_cmd": replay_base,
@@ -1022,15 +1423,21 @@ def main(argv: list[str] | None = None) -> int:
             step += 1
 
         events_path.parent.mkdir(parents=True, exist_ok=True)
+        serialized: list[str] = []
+        for row in rows:
+            line = json.dumps(row, sort_keys=True, allow_nan=False)
+            if canary in line:
+                canary_leaked = True
+                line = json.dumps(_redact_canary(row, canary), sort_keys=True, allow_nan=False)
+            serialized.append(line)
         with events_path.open("w", encoding="utf-8") as fh:
-            for row in rows:
-                fh.write(json.dumps(row, sort_keys=True) + "\n")
+            for line in serialized:
+                fh.write(f"{line}\n")
 
         expected_cases = UNIT_CASES if args.unit_only else ALL_CASES
         rec = reconcile_events(expected_cases, rows)
-        # 2: nothing went wrong, but a case did not run.
-        wrong = rec["failed"] or rec["duplicates"] or rec["foreign"] or not rec["unrun"]
-        code = 0 if rec["ok"] else 1 if wrong else 2
+        wrong = bool(rec["failed"] or rec["duplicates"] or rec["foreign"] or canary_leaked or not rec["unrun"])
+        code = 0 if (rec["ok"] and not canary_leaked) else (1 if wrong else 2)
         summary = {
             "status": ("passed", "failed", "did-not-run")[code],
             "exit_code": code,
@@ -1046,6 +1453,7 @@ def main(argv: list[str] | None = None) -> int:
             "unrun_cases": rec["unrun"],
             "duplicates": rec["duplicates"],
             "foreign": rec["foreign"],
+            "leaked_canary": canary_leaked,
             "events_jsonl": str(events_path),
             "qualifies_arbitrary_userspace_or_smp": False,
             "qualifies_live_nmi_injection": code == 0 and not args.unit_only,
@@ -1057,14 +1465,88 @@ def main(argv: list[str] | None = None) -> int:
             ),
             "replay_cmd": replay_base,
         }
-        print(json.dumps(summary, indent=2, sort_keys=True))
+        out_json = json.dumps(summary, indent=2, sort_keys=True, allow_nan=False)
+        if canary in out_json:
+            summary = _redact_canary(summary, canary)  # type: ignore[assignment]
+            summary["status"] = "failed"
+            summary["exit_code"] = 1
+            summary["leaked_canary"] = True
+            code = 1
+            out_json = json.dumps(summary, indent=2, sort_keys=True, allow_nan=False)
+        print(out_json)
         return code
     finally:
-        for item in work_dir.iterdir():
-            if item.resolve() == events_path.resolve():
-                continue
-            if item.is_file():
-                item.unlink(missing_ok=True)
+        _cleanup_work_dir(work_dir, events_path)
+
+
+class TestFrm08Harness(unittest.TestCase):
+    def _nmi_lines(self, attempt: str = "a1", count: int = 100, fault: str = "none") -> str:
+        places = " ".join(f"{p}=5" for p in NMI_PLACES)
+        if fault == "none":
+            return (
+                f"FOS_TRAP:nmi arch=x86_64 attempt={attempt} ranges=ok cpu=1 sent={count + 2} taken={count + 2} {places} abandoned=2 fault=none ok\n"
+                f"FOS_TRAP:nmi arch=x86_64 attempt={attempt} ranges=ok cpu=0 sent={count + 2} taken={count + 2} {places} abandoned=2 fault=none ok\n"
+            )
+        return (
+            f"FOS_TRAP:nmi arch=x86_64 attempt={attempt} ranges=ok cpu=1 sent=10 taken=10 {places} abandoned=0 fault={fault} fail\n"
+            f"FOS_TRAP:nmi arch=x86_64 attempt={attempt} ranges=ok cpu=0 sent=0 taken=0 {places} abandoned=0 fault=none fail\n"
+        )
+
+    def test_return_call_migrate_keys_and_duplicate_return_refusal(self) -> None:
+        ret = "FOS_TRAP:return arch=x86_64 attempt=a1 checked=67 refused=67 tried=10 caught=10 first=none ok"
+        mig = "FOS_TRAP:migrate arch=x86_64 attempt=a1 tasks=2 cpus=1 turns=4 expected_turns=4 lost=none seeded=6 caught=6 retired=1 ok"
+        self.assertIsNone(return_divergence("x86_64", "a1", f"{ret}\n{mig}\n"))
+
+        # Planted negative: extra failing FOS_TRAP:return after FOS_TRAP:migrate MUST be refused!
+        dup_ret = f"{ret}\n{mig}\n{ret.replace('refused=67', 'refused=0').replace(' ok', ' fail')}\n"
+        self.assertIsNotNone(return_divergence("x86_64", "a1", dup_ret))
+
+        call = "FOS_TRAP:call arch=x86_64 attempt=a1 strays=4086 refused=4086 stubs=12 called=12 first=none ok"
+        self.assertIsNone(call_divergence("x86_64", "a1", call))
+        self.assertIsNotNone(call_divergence("x86_64", "a1", call.replace(" ", "\t", 1)))
+
+        keys_ok = "FOS_TRAP:keys arch=aarch64 attempt=a1 signs=1 cuts=22 kept=22 changed=10 caught=10 first=none ok"
+        self.assertIsNone(keys_divergence("a1", keys_ok, signs=True)[0])
+        keys_none = "FOS_TRAP:keys arch=aarch64 attempt=a1 signs=0 cuts=0 kept=0 changed=0 caught=0 first=none ok"
+        self.assertIsNone(keys_divergence("a1", keys_none, signs=False)[0])
+
+    def test_nmi_divergence_rejects_unicode_digits_and_zero_sent_on_fault(self) -> None:
+        self.assertIsNone(nmi_divergence("a1", self._nmi_lines("a1", 100), 100)[0])
+        self.assertIsNone(nmi_divergence("a1", self._nmi_lines("a1", 100, "flags"), 100, "flags")[0])
+
+        # Unicode superscript '²' must NOT crash with ValueError; must return clean divergence string!
+        bad_uni = self._nmi_lines("a1", 100).replace("user=5", "user=\u00b2", 1)
+        div, _ = nmi_divergence("a1", bad_uni, 100)
+        self.assertIsNotNone(div)
+        self.assertIn("user=", div or "")
+
+        # Fault mode with sent=0 on CPU 1 must be refused!
+        bad_fault = self._nmi_lines("a1", 100, "flags").replace("sent=10", "sent=0", 1)
+        div_f, _ = nmi_divergence("a1", bad_fault, 100, "flags")
+        self.assertIsNotNone(div_f)
+        self.assertIn("sent=0", div_f or "")
+
+    def test_damaged_marker_exact_token_and_missing_stage(self) -> None:
+        # Prefix collision: `table=10` must NOT be corrupted when mutating `table=1`!
+        line = "  FOS_BOOT:ready arch=x86_64 attempt=a1 table=10 table=1 isolated=1 ok"
+        out = damaged_marker(line, "ready", "table=1", "table=0")
+        self.assertEqual(out, "FOS_BOOT:ready arch=x86_64 attempt=a1 table=10 table=0 isolated=1 ok")
+
+        with self.assertRaises(ValueError):
+            damaged_marker("no ready line here", "ready", "isolated=1", "isolated=0")
+
+    def test_timeout_validation_and_missing_efi_exit_2(self) -> None:
+        for bad_t in ("nan", "0", "-5"):
+            with self.assertRaises(SystemExit) as cm:
+                main(["--timeout", bad_t, "--unit-only"])
+            self.assertEqual(cm.exception.code, 2)
+
+        with tempfile.TemporaryDirectory(prefix="frm08-unit-", dir=safe_scratch_base()) as td:
+            ok, rc, payload, detail, leaked = _run_missing_efi_subprocess(Path(td), "UNIT-CANARY-FRM08")
+            self.assertTrue(ok, detail)
+            self.assertEqual(rc, 2)
+            self.assertFalse(leaked)
+            self.assertEqual(payload["status"], "did-not-run")
 
 
 if __name__ == "__main__":
