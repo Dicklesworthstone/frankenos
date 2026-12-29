@@ -687,13 +687,41 @@ fn verify_hostile_io_and_mid_probe_vanish() {
     assert_eq!(bus.funcs[&RNG].regs, before);
     assert!(bus.violations.is_empty());
 
-    // Planted-negative: 16-bit I/O BAR whose base exceeds 64 KiB must fail closed.
+    // Planted-negative: I/O BAR with hardwired non-zero upper bits (`0x0002_FFE0` size mask)
+    // is not a valid power-of-two decoder and must fail closed with `BarSize(0)`.
+    let mut io_bad_upper = rng();
+    io_bad_upper.regs[4] = 0x0002_C001;
+    io_bad_upper.bar_writable[0] = 0xFFE0;
+    let before = io_bad_upper.regs;
+    let mut bus = Bus::default();
+    bus.funcs.insert(RNG, io_bad_upper);
+    assert_eq!(size_bars(&mut bus, RNG), Err(PciError::BarSize(0)));
+    assert_eq!(bus.funcs[&RNG].regs, before);
+    assert!(bus.violations.is_empty());
+
+    // Planted-negative: 16-bit I/O decoder whose base exceeds 64 KiB (hostile probe returns
+    // 16-bit mask `0x0000_FFE1` despite upper-half base `0x0002_C001`) must fail closed.
     let mut io16_over = rng();
     io16_over.regs[4] = 0x0002_C001;
     io16_over.bar_writable[0] = 0xFFE0;
+    io16_over.lie = Some((0, 0xFFE1));
     let before = io16_over.regs;
     let mut bus = Bus::default();
     bus.funcs.insert(RNG, io16_over);
+    assert_eq!(size_bars(&mut bus, RNG), Err(PciError::BarWraps(0)));
+    assert_eq!(bus.funcs[&RNG].regs, before);
+    assert!(bus.violations.is_empty());
+
+    // Planted-negative: 16-bit I/O BAR whose `base + len` wraps past 64 KiB (hostile probe
+    // returns 64-byte mask `0x0000_FFC1` at `base = 0xFFE0`, so `0xFFE0 + 0x40 > 0x1_0000`)
+    // must fail closed with `BarWraps(0)` and restore cleanly.
+    let mut io16_wrap = rng();
+    io16_wrap.regs[4] = 0xFFE1;
+    io16_wrap.bar_writable[0] = 0xFFC0;
+    io16_wrap.lie = Some((0, 0xFFC1));
+    let before = io16_wrap.regs;
+    let mut bus = Bus::default();
+    bus.funcs.insert(RNG, io16_wrap);
     assert_eq!(size_bars(&mut bus, RNG), Err(PciError::BarWraps(0)));
     assert_eq!(bus.funcs[&RNG].regs, before);
     assert!(bus.violations.is_empty());
