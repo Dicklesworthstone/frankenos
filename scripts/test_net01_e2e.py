@@ -644,6 +644,38 @@ def main() -> int:
     })
 
     if peer_missing:
+        prior_events = events[:-1]
+        prior_failed = sum(
+            1 for e in prior_events if e["first_divergence"] is not None or e["leaked_canary"]
+        )
+        prior_passed = len(prior_events) - prior_failed
+        if prior_failed > 0:
+            first_prior_div = next(
+                (
+                    e["first_divergence"] or "canary leaked"
+                    for e in prior_events
+                    if e["first_divergence"] is not None or e["leaked_canary"]
+                ),
+                peer_detail,
+            )
+            summary = {
+                "run": run_id,
+                "source_tree": source_tree,
+                "target": target,
+                "embedding": "Simulated",
+                "inputs_or_seed": "seed=0xF0502026 scripts=9 parsers=8",
+                "expected": f"{len(FROZEN_CASES)}/{len(FROZEN_CASES)} cases passed",
+                "observed": f"{prior_failed} case(s) failed before missing Linux peer prerequisite",
+                "cases_total": len(FROZEN_CASES),
+                "cases_passed": prior_passed,
+                "cases_failed": prior_failed,
+                "first_divergence": first_prior_div,
+                "replay_cmd": "python3 -IB scripts/test_net01_e2e.py --bin <path-to-fos-nucleus-region>",
+                "status": "failed",
+                "events": events,
+            }
+            print(json.dumps(summary, indent=2, sort_keys=True))
+            return 1
         summary = {
             "run": run_id,
             "source_tree": source_tree,
@@ -653,7 +685,7 @@ def main() -> int:
             "expected": f"{len(FROZEN_CASES)}/{len(FROZEN_CASES)} cases passed",
             "observed": "missing Linux peer observation prerequisite",
             "cases_total": len(FROZEN_CASES),
-            "cases_passed": sum(1 for e in events if e["first_divergence"] is None and not e["leaked_canary"]),
+            "cases_passed": prior_passed,
             "cases_failed": 0,
             "first_divergence": peer_detail,
             "replay_cmd": "python3 -IB scripts/test_net01_e2e.py --bin <path-to-fos-nucleus-region>",

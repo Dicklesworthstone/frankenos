@@ -33,6 +33,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -337,12 +338,49 @@ def reconcile_events(
     }
 
 
+_RUNNING_RE = re.compile(r"^\s*Running\s+(.+?)\s+\(([^)]+)\)\s*$")
+_RESULT_OK_RE = re.compile(
+    r"^\s*test result: ok\.\s+(\d+)\s+passed;\s+0\s+failed;\s+0\s+ignored;"
+)
+
+
+def _check_chained_cargo_targets(
+    output: str, expected_targets: tuple[str, ...]
+) -> tuple[bool, str]:
+    """Require every expected Cargo test target in chained output to execute >= 1 passing test."""
+    if not expected_targets:
+        return True, ""
+    pending: list[str] = []
+    passed_counts: dict[str, int] = {}
+    for line in output.splitlines():
+        m_run = _RUNNING_RE.match(line)
+        if m_run:
+            label, bin_path = m_run.group(1), m_run.group(2)
+            base = Path(bin_path).name
+            stem = base.rsplit("-", 1)[0] if "-" in base else base
+            if label.startswith("tests/") and label.endswith(".rs"):
+                pending.append(Path(label).stem)
+            else:
+                pending.append(stem)
+            continue
+        m_res = _RESULT_OK_RE.match(line)
+        if m_res and pending:
+            target = pending.pop(0)
+            passed_counts[target] = passed_counts.get(target, 0) + int(m_res.group(1))
+    missing = [t for t in expected_targets if passed_counts.get(t, 0) < 1]
+    if missing:
+        return False, f"zero_or_missing_targets:{','.join(missing)}"
+    return True, ""
+
+
 def verify_receipt_file(
     receipt_path: Path,
     expected_tree: str,
     *,
     expect_rc: int,
     required_substrings: tuple[str, ...],
+    expected_command: str | None = None,
+    expected_targets: tuple[str, ...] = (),
 ) -> tuple[str, str, str]:
     """Verify a saved RCH execution receipt JSON bound to `expected_tree`."""
     if not expected_tree or expected_tree == "unbound" or expected_tree.endswith("+dirty"):
@@ -385,6 +423,14 @@ def verify_receipt_file(
         or not worker.strip()
     ):
         return "fail", "receipt missing RCH worker or job_id", "missing_rch_provenance"
+    if expected_command is not None:
+        rec_cmd = data.get("command")
+        if not isinstance(rec_cmd, str) or rec_cmd.strip() != expected_command.strip():
+            return (
+                "fail",
+                "receipt command mismatch",
+                "command_mismatch",
+            )
     if expect_rc == 0:
         if rc != 0:
             return "fail", f"expected rc=0, got rc={rc}", f"rc={rc}"
@@ -397,6 +443,14 @@ def verify_receipt_file(
                 "fail",
                 f"receipt missing required output marker `{needle}`",
                 f"missing_marker:{needle}",
+            )
+    if expect_rc == 0 and expected_targets:
+        targets_ok, target_err = _check_chained_cargo_targets(output, expected_targets)
+        if not targets_ok:
+            return (
+                "fail",
+                f"receipt missing passing execution for targets ({target_err})",
+                target_err,
             )
     return "pass", f"verified RCH receipt worker={worker} job_id={job_id} rc={rc}", ""
 
@@ -698,6 +752,15 @@ def run_e2e(args: argparse.Namespace) -> int:
                         "test fos_gmu0o_13_backend_page_size_4k_and_16k_memory_charging_and_aliases ... ok",
                     ),
                     (
+                        "fos_nucleus_collections",
+                        "nuc01",
+                        "nuc05",
+                        "nuc03",
+                        "nuc02_units",
+                        "nuc02",
+                        "nuc19_ring_io",
+                    ),
+                    (
                         "cargo test -j 1 --locked --offline --manifest-path crates/nucleus/fos-nucleus-collections/Cargo.toml && "
                         "cargo test -j 1 --locked --offline --manifest-path crates/nucleus/fos-nucleus-object/Cargo.toml --test nuc01 && "
                         "cargo test -j 1 --locked --offline --manifest-path crates/nucleus/fos-nucleus-vm/Cargo.toml --test nuc05 && "
@@ -715,6 +778,13 @@ def run_e2e(args: argparse.Namespace) -> int:
                         "test fos_gmu0o_13_backend_page_size_4k_and_16k_memory_charging_and_aliases ... ok",
                     ),
                     (
+                        "nuc05",
+                        "nuc03",
+                        "nuc02_units",
+                        "nuc02",
+                        "nuc19_ring_io",
+                    ),
+                    (
                         "cargo test -j 1 --locked --offline --manifest-path crates/nucleus/fos-nucleus-vm/Cargo.toml --features page-16k --test nuc05 && "
                         "cargo test -j 1 --locked --offline --manifest-path crates/nucleus/fos-nucleus-sched/Cargo.toml --features page-16k --test nuc03 && "
                         "cargo test -j 1 --locked --offline --manifest-path crates/nucleus/fos-nucleus-region/Cargo.toml --features page-16k --test nuc02_units --test nuc02 --test nuc19_ring_io"
@@ -726,6 +796,7 @@ def run_e2e(args: argparse.Namespace) -> int:
                     "nucleus_seeded_16k.json",
                     101,
                     ("ContainmentRuntime::new charged wrong bytes", "FAILED"),
+                    (),
                     (
                         "cargo test -j 1 --locked --offline --manifest-path crates/nucleus/fos-nucleus-region/Cargo.toml "
                         "--features page-16k,lab-seed-4096-charge --test nuc02_units "
@@ -735,12 +806,17 @@ def run_e2e(args: argparse.Namespace) -> int:
             ]
 
             all_nuc_ok = True
-            for case_id, pg, rec_name, expect_rc, markers, cmd_str in nuc_specs:
+            for case_id, pg, rec_name, expect_rc, markers, req_targets, cmd_str in nuc_specs:
                 step += 1
                 t0 = time.monotonic()
                 if receipt_dir is not None:
                     st, msg, fdiv = verify_receipt_file(
-                        receipt_dir / rec_name, tree, expect_rc=expect_rc, required_substrings=markers
+                        receipt_dir / rec_name,
+                        tree,
+                        expect_rc=expect_rc,
+                        required_substrings=markers,
+                        expected_command=cmd_str,
+                        expected_targets=req_targets,
                     )
                     elapsed_ms = int((time.monotonic() - t0) * 1000)
                     if st != "pass":
@@ -768,7 +844,12 @@ def run_e2e(args: argparse.Namespace) -> int:
                     elapsed_ms = int((time.monotonic() - t0) * 1000)
                     rc_ok = (rc == 0) if expect_rc == 0 else (rc not in (0, None))
                     markers_ok = all(m in out for m in markers)
-                    ok = rc_ok and markers_ok
+                    targets_ok, target_err = (
+                        _check_chained_cargo_targets(out, req_targets)
+                        if expect_rc == 0
+                        else (True, "")
+                    )
+                    ok = rc_ok and markers_ok and targets_ok
                     if not ok:
                         all_nuc_ok = False
                     emit_event(
@@ -787,7 +868,9 @@ def run_e2e(args: argparse.Namespace) -> int:
                         status="did-not-run" if rc is None else "pass" if ok else "fail",
                         reason=f"worker={worker} job_id={job_id} rc={rc}",
                         elapsed_ms=elapsed_ms,
-                        first_divergence=None if ok else f"rc={rc} markers_ok={markers_ok}",
+                        first_divergence=None
+                        if ok
+                        else (target_err or f"rc={rc} markers_ok={markers_ok}"),
                     )
                 else:
                     all_nuc_ok = False

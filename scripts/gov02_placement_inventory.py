@@ -415,8 +415,20 @@ def run_inventory_rows(
         effective_boot_inv: Path | None = boot_inventory_path
         if effective_boot_inv is None and has_fos_boot:
             cand = root / "registries" / "fos_boot_item_inventory.toml"
-            if cand.is_file():
-                effective_boot_inv = cand
+            if cand.is_symlink() or not cand.is_file():
+                return (
+                    2,
+                    {
+                        "status": "unavailable",
+                        "checker_verdict": "unavailable",
+                        "reason": "MissingBootItemInventory",
+                        "error": f"required boot item inventory missing or symlink: {cand}",
+                        "profile": profile,
+                        "closures": closures,
+                    },
+                    "registry-check status=unavailable reason=MissingBootItemInventory",
+                )
+            effective_boot_inv = cand
 
         cmd = [
             str(binary),

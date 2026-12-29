@@ -729,4 +729,9 @@ if __name__ == "__main__":
         print(json.dumps(dict(status="did-not-run", reason="unavailable reporter")))
         sys.exit(2)
     Readiness.binary = args.bin
-    unittest.main(argv=[sys.argv[0], *rest], defaultTest=["Trace", "Readiness"] if args.bin else ["Trace"])
+    default_tests = (
+        ["Trace", "Readiness", "StandaloneParser", "StandaloneTLC"]
+        if args.bin
+        else ["Trace", "StandaloneParser", "StandaloneTLC"]
+    )
+    unittest.main(argv=[sys.argv[0], *rest], defaultTest=default_tests)

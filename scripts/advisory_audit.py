@@ -1369,7 +1369,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.unit:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(AdvisoryAuditUnitTests)
         result = unittest.TextTestRunner(verbosity=2).run(suite)
-        return 0 if result.wasSuccessful() else 1
+        if not result.wasSuccessful():
+            return 1
+        if result.testsRun == 0 or result.skipped:
+            return 2
+        return 0
     if rest:
         parser.error(f"unrecognized arguments: {' '.join(rest)}")
     today = args.today or datetime.datetime.now(datetime.UTC).date()

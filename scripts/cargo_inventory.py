@@ -610,10 +610,10 @@ def diff_dual_arch_closures(expected, observed):
         )
 
     status = (
-        "unavailable"
-        if missing_targets
-        else "drift"
+        "drift"
         if changed_targets
+        else "unavailable"
+        if (missing_targets or not all_targets)
         else "matched"
     )
     return dict(
