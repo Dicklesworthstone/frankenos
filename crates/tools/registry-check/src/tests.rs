@@ -2454,7 +2454,19 @@ unsafe_digest = \"22222222222222222222222222222222222222222222222222222222222222
             check_deps_text(&placeholder_rev, &[]).unwrap_err().reason,
             RegistryReason::MissingReviewer
         );
-        for tokio_like in ["hyper_util", "axum-core", "tower_http"] {
+        for tokio_like in [
+            "hyper_util",
+            "hyper",
+            "hyper-tls",
+            "axum-core",
+            "tower_http",
+            "tower",
+            "tower-service",
+            "tonic",
+            "mio",
+            "reqwest",
+            "warp",
+        ] {
             let bad_tokio = reviewed_deps.replacen(
                 "transitive_closure = [\"fgit-ssh\", \"asupersync\"]",
                 &format!("transitive_closure = [\"fgit-ssh\", \"asupersync\", \"{tokio_like}\"]"),
@@ -3959,6 +3971,25 @@ notes = "Hosted Sync two-barrier witness append with MMR frontier and dual-slot 
             .expect_err("commented/docstring-only Python seeded target must fail");
         assert_eq!(err.key, "FOS-INV-19");
         assert_eq!(err.reason, RegistryReason::CheckerNotLive);
+
+        // Non-#[test] helper and #[ignore]d #[test] in .rs must not satisfy seeded_violation.
+        for bad_rs in [
+            "fn fos_gmu0o_5_refuses_swapped_leaf_wrong_height_truncated_frontier_and_other_stream_root() {}\n",
+            "#[test]\n#[ignore]\nfn fos_gmu0o_5_refuses_swapped_leaf_wrong_height_truncated_frontier_and_other_stream_root() {}\n",
+            "#[ignore = \"disabled\"]\n#[test]\nfn fos_gmu0o_5_refuses_swapped_leaf_wrong_height_truncated_frontier_and_other_stream_root() {}\n",
+        ] {
+            let bad_rs_reader = |rel: &str| {
+                if rel == "crates/nucleus/fos-nucleus-region/tests/sta01_mmr.rs" {
+                    Some(bad_rs.to_owned())
+                } else {
+                    reader(rel)
+                }
+            };
+            let err = check_invariants_for_gate(&inv_text, Some(&plan_text), "G1", bad_rs_reader)
+                .expect_err("untested or ignored Rust seeded violation must fail");
+            assert_eq!(err.key, "FOS-INV-14");
+            assert_eq!(err.reason, RegistryReason::CheckerNotLive);
+        }
     }
 
     #[test]

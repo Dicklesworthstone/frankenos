@@ -4134,10 +4134,17 @@ fn is_tokio_ecosystem_crate(name: &str) -> bool {
     let norm = name.to_ascii_lowercase().replace('-', "_");
     norm == "tokio"
         || norm.starts_with("tokio_")
-        || norm == "hyper_util"
-        || norm == "tower_http"
+        || norm == "hyper"
+        || norm.starts_with("hyper_")
+        || norm == "tower"
+        || norm.starts_with("tower_")
+        || norm == "tonic"
+        || norm.starts_with("tonic_")
         || norm == "axum"
         || norm.starts_with("axum_")
+        || norm == "mio"
+        || norm == "reqwest"
+        || norm == "warp"
 }
 
 fn is_valid_iso_date(date: &str) -> bool {
@@ -5703,12 +5710,86 @@ fn strip_python_comments_and_docstrings(source: &str) -> String {
     out
 }
 
+fn rs_fn_has_active_test_attr(tokens: &[RustToken<'_>], fn_idx: usize) -> bool {
+    let mut i = fn_idx;
+    // Skip item qualifiers between outer attributes and `fn` (e.g., `pub`, `pub(crate)`, `async`, `const`).
+    while i > 0 {
+        let prev = tokens[i - 1].text;
+        if matches!(prev, "pub" | "async" | "const" | "unsafe") {
+            i -= 1;
+            continue;
+        }
+        if prev == ")" {
+            let mut depth = 0usize;
+            let mut j = i;
+            let mut matched = false;
+            while j > 0 {
+                j -= 1;
+                if tokens[j].text == ")" {
+                    depth += 1;
+                } else if tokens[j].text == "(" {
+                    depth -= 1;
+                    if depth == 0 {
+                        matched = j > 0 && tokens[j - 1].text == "pub";
+                        break;
+                    }
+                }
+            }
+            if matched {
+                i = j - 1;
+                continue;
+            }
+        }
+        break;
+    }
+
+    let mut saw_test = false;
+    let mut saw_ignore = false;
+    while i > 0 && tokens[i - 1].text == "]" {
+        let mut depth = 0usize;
+        let mut j = i;
+        while j > 0 {
+            j -= 1;
+            if tokens[j].text == "]" {
+                depth += 1;
+            } else if tokens[j].text == "[" {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        if j == 0 || tokens[j - 1].text != "#" {
+            break;
+        }
+        let attr = &tokens[j + 1..i - 1];
+        if !attr.is_empty() {
+            let first = attr[0].text;
+            let is_test = (attr.len() == 1 && first == "test")
+                || (attr.len() >= 3
+                    && attr.last().is_some_and(|t| t.text == "test")
+                    && attr[attr.len() - 2].text == ":");
+            if is_test {
+                saw_test = true;
+            }
+            if first == "ignore" {
+                saw_ignore = true;
+            }
+        }
+        i = j - 1;
+    }
+    saw_test && !saw_ignore
+}
+
 fn source_contains_seeded_violation(source: &str, rel_path: &str, target: &str) -> bool {
     if rel_path.ends_with(".rs") {
         let tokens = rust_tokens(source);
-        return tokens
-            .windows(3)
-            .any(|w| w[0].text == "fn" && w[1].text == target && matches!(w[2].text, "(" | "<"));
+        return tokens.windows(3).enumerate().any(|(idx, w)| {
+            w[0].text == "fn"
+                && w[1].text == target
+                && matches!(w[2].text, "(" | "<")
+                && rs_fn_has_active_test_attr(&tokens, idx)
+        });
     }
     let code = strip_python_comments_and_docstrings(source);
     let dq = format!("\"{target}\"");
