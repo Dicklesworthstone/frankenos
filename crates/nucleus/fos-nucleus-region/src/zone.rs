@@ -1133,10 +1133,27 @@ impl ZoneManager {
         if !limits.is_attenuation_of(p.limits) {
             return Err(ZoneError::LimitWideningForbidden);
         }
-        // §22.4 Session pair & connector rule: `AgentExec` and `Connector` MUST NOT carry standing grants!
+        // §22.4 Session pair & connector rule: `AgentExec` and `Connector` MUST NOT carry standing grants,
+        // `AgentExec` requires full 8-domain isolation, and `NetFacing` forbids write rights!
         if spec.role.forbids_standing_grants() && spec.capabilities.iter().any(|c| c.standing_grant)
         {
             return Err(ZoneError::SessionSplitViolated);
+        }
+        if spec.role == ZoneRole::AgentExec
+            && !limits.domain_split.contains_all(DomainIsolationMask::ALL)
+        {
+            return Err(ZoneError::SessionSplitViolated);
+        }
+        let write_rights = Rights::WRITE
+            .union(Rights::MAP_WRITE)
+            .union(Rights::DMA_WRITE);
+        if spec.role == ZoneRole::NetFacing
+            && spec
+                .capabilities
+                .iter()
+                .any(|c| c.rights.intersect(write_rights) != Rights::NONE)
+        {
+            return Err(ZoneError::CapabilityExceedsParent);
         }
         // 1. Capability monotonicity: EVERY requested capability MUST be a subset of parent's!
         for req in spec.capabilities {
@@ -1838,6 +1855,26 @@ impl ZoneManager {
                     "AgentExec zone holds standing grant",
                 ));
             }
+            if z.role == ZoneRole::AgentExec
+                && !z.limits.domain_split.contains_all(DomainIsolationMask::ALL)
+            {
+                return Err(ZoneError::InvariantViolation(
+                    "AgentExec zone lacks full 8-domain isolation",
+                ));
+            }
+            let write_rights = Rights::WRITE
+                .union(Rights::MAP_WRITE)
+                .union(Rights::DMA_WRITE);
+            if z.role == ZoneRole::NetFacing
+                && z.capabilities
+                    .as_slice()
+                    .iter()
+                    .any(|c| c.rights.intersect(write_rights) != Rights::NONE)
+            {
+                return Err(ZoneError::InvariantViolation(
+                    "NetFacing zone holds write capability rights",
+                ));
+            }
             if z.phase != RegionPhase::Closed
                 && !z.allow_egress
                 && z.capabilities
@@ -2466,10 +2503,13 @@ impl NativeZonePlane {
             return Err(ZoneError::SessionSplitViolated);
         }
         // §22.4 `net-facing` holds listen rights only, never workspace write rights.
+        let write_rights = Rights::WRITE
+            .union(Rights::MAP_WRITE)
+            .union(Rights::DMA_WRITE);
         if template.role == ZoneRole::NetFacing
             && capabilities
                 .iter()
-                .any(|c| c.rights.contains(Rights::WRITE))
+                .any(|c| c.rights.intersect(write_rights) != Rights::NONE)
         {
             return Err(ZoneError::CapabilityExceedsParent);
         }
@@ -2645,6 +2685,15 @@ impl NativeZonePlane {
                 .try_push(*c, alloc)
                 .map_err(|_| ZoneError::OutOfMemory)?;
         }
+        // Validate region ID space BEFORE creating HandleTables so overflow leaks nothing.
+        let next_reg_after_h = self
+            .zones
+            .next_region_id
+            .checked_add(1)
+            .ok_or(ZoneError::BudgetExceedsParent)?;
+        let next_reg_after_e = next_reg_after_h
+            .checked_add(1)
+            .ok_or(ZoneError::BudgetExceedsParent)?;
         let harness_table = self
             .objects
             .create_table(
@@ -2665,14 +2714,6 @@ impl NativeZonePlane {
             .map_err(map_object_error)?;
 
         // Now push BOTH descriptors & Witness entries — 100% pre-reserved, zero partial state!
-        let next_reg_after_h = self
-            .zones
-            .next_region_id
-            .checked_add(1)
-            .ok_or(ZoneError::BudgetExceedsParent)?;
-        let next_reg_after_e = next_reg_after_h
-            .checked_add(1)
-            .ok_or(ZoneError::BudgetExceedsParent)?;
         let sup_epoch = self.zones.zone(supervisor_id)?.policy_epoch;
 
         let harness_id = ZoneId(self.zones.zones.len());

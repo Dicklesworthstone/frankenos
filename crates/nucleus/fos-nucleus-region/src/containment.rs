@@ -270,6 +270,9 @@ impl ContainmentRuntime {
         {
             return Err(ContainmentError::DuplicateProtectionKey);
         }
+        if arena_base == 0 || !arena_base.is_multiple_of(self.page_size) {
+            return Err(ContainmentError::CrossArenaAccessDenied);
+        }
         let Some(arena_bytes) = arena_pages.checked_mul(self.page_size) else {
             return Err(ContainmentError::CrossArenaAccessDenied);
         };

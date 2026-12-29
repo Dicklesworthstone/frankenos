@@ -705,6 +705,13 @@ impl MmrEngine {
     ) -> Result<MmrFrontier, WitnessError> {
         let idx = self.leaf_count;
         let next_count = idx.checked_add(1).ok_or(WitnessError::InvalidMmrProof)?;
+        if self.peak_count >= MMR_MAX_PEAKS {
+            return Err(WitnessError::InvalidMmrHeight);
+        }
+        let merges = idx.trailing_ones() as usize;
+        self.nodes
+            .try_reserve(1 + merges, budget)
+            .map_err(|_| WitnessError::OutOfMemory)?;
         let leaf_hash = mmr_hash_leaf(self.stream_id, idx, record_hash);
         self.nodes
             .try_push(
@@ -716,9 +723,6 @@ impl MmrEngine {
                 budget,
             )
             .map_err(|_| WitnessError::OutOfMemory)?;
-        if self.peak_count >= MMR_MAX_PEAKS {
-            return Err(WitnessError::InvalidMmrHeight);
-        }
         self.peaks[self.peak_count] = MmrPeak {
             height: 0,
             hash: leaf_hash,
@@ -2515,5 +2519,30 @@ impl WitnessStore {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn mmr_append_leaf_is_atomic_on_oom_during_merge() {
+        let mut budget = AllocBudget::unlimited();
+        let mut mmr = MmrEngine::new(1);
+        for i in 0..7u8 {
+            mmr.append_leaf(&[i; 32], &mut budget).unwrap();
+        }
+        mmr.truncate_prefix(6, &mut budget).unwrap();
+        let before = mmr.frontier();
+        let mut fail_first = AllocBudget::fail_on(1);
+        assert_eq!(
+            mmr.append_leaf(&[7u8; 32], &mut fail_first),
+            Err(WitnessError::OutOfMemory)
+        );
+        assert_eq!(mmr.frontier(), before);
+        // Subsequent append with funding must succeed cleanly without peak corruption.
+        let after = mmr.append_leaf(&[7u8; 32], &mut budget).unwrap();
+        assert_eq!(after.leaf_count, 8);
     }
 }

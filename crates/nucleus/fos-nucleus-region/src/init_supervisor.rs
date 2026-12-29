@@ -358,6 +358,13 @@ impl InitSupervisor {
         manifest: ServiceManifest,
         budget: &mut AllocBudget,
     ) -> Result<(), InitError> {
+        if manifest.service_id == 0
+            || manifest.requires_len > MAX_DEPS_PER_SERVICE
+            || manifest.after_len > MAX_DEPS_PER_SERVICE
+            || manifest.backoff_max_ticks < manifest.backoff_base_ticks
+        {
+            return Err(InitError::InvalidManifest);
+        }
         if self
             .services
             .as_slice()
@@ -655,6 +662,12 @@ impl InitSupervisor {
         if !self.graph_validated {
             return Err(InitError::DependencyCycleDetected);
         }
+        if matches!(
+            self.mode,
+            SupervisorMode::RecoveryMode | SupervisorMode::ShuttingDown
+        ) {
+            return Err(InitError::InvalidStateTransition);
+        }
         let pos = self
             .services
             .as_slice()
@@ -900,6 +913,15 @@ impl InitSupervisor {
         now_tick: u64,
         budget: &mut AllocBudget,
     ) -> Result<u64, InitError> {
+        if !self.graph_validated {
+            return Err(InitError::DependencyCycleDetected);
+        }
+        if matches!(
+            self.mode,
+            SupervisorMode::RecoveryMode | SupervisorMode::ShuttingDown
+        ) {
+            return Err(InitError::InvalidStateTransition);
+        }
         let pos = self
             .services
             .as_slice()
@@ -2094,18 +2116,30 @@ impl KernelServiceSupervisor {
         self.supervisor
             .ensure_audit_headroom(slot.manifest.pinned_boot_chain, 1)?;
 
-        let prev_closed_len = regions.closed_events().len();
-        if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Draining {
-            regions.step(RegionOp::Finalize(inst.kernel_region), budget)?;
-        }
-        regions.step(RegionOp::Close(inst.kernel_region), budget)?;
-        let closed_event = regions
-            .closed_events()
-            .get(prev_closed_len)
-            .copied()
-            .ok_or(KernelServiceError::InvariantViolation(
-                "missing RegionClosedEvent after service region closure",
-            ))?;
+        let closed_event = if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Closed
+        {
+            regions
+                .closed_events()
+                .iter()
+                .rfind(|ev| ev.region == inst.kernel_region)
+                .copied()
+                .ok_or(KernelServiceError::InvariantViolation(
+                    "missing RegionClosedEvent after service region closure",
+                ))?
+        } else {
+            let prev_closed_len = regions.closed_events().len();
+            if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Draining {
+                regions.step(RegionOp::Finalize(inst.kernel_region), budget)?;
+            }
+            regions.step(RegionOp::Close(inst.kernel_region), budget)?;
+            regions
+                .closed_events()
+                .get(prev_closed_len)
+                .copied()
+                .ok_or(KernelServiceError::InvariantViolation(
+                    "missing RegionClosedEvent after service region closure",
+                ))?
+        };
 
         let _ = processes.exit_process(inst.process_id, RegionOutcome::Faulted, -1)?;
         processes.revoke_grant(inst.grant_id)?;
@@ -2170,24 +2204,36 @@ impl KernelServiceSupervisor {
         self.supervisor
             .ensure_audit_headroom(slot.manifest.pinned_boot_chain, 1)?;
 
-        let prev_closed_len = regions.closed_events().len();
-        if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Open {
-            regions.step(RegionOp::Cancel(inst.kernel_region), budget)?;
-        }
-        if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Closing {
-            regions.step(RegionOp::Drain(inst.kernel_region), budget)?;
-        }
-        if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Draining {
-            regions.step(RegionOp::Finalize(inst.kernel_region), budget)?;
-        }
-        regions.step(RegionOp::Close(inst.kernel_region), budget)?;
-        let closed_event = regions
-            .closed_events()
-            .get(prev_closed_len)
-            .copied()
-            .ok_or(KernelServiceError::InvariantViolation(
-                "missing RegionClosedEvent after clean stop",
-            ))?;
+        let closed_event = if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Closed
+        {
+            regions
+                .closed_events()
+                .iter()
+                .rfind(|ev| ev.region == inst.kernel_region)
+                .copied()
+                .ok_or(KernelServiceError::InvariantViolation(
+                    "missing RegionClosedEvent after clean stop",
+                ))?
+        } else {
+            let prev_closed_len = regions.closed_events().len();
+            if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Open {
+                regions.step(RegionOp::Cancel(inst.kernel_region), budget)?;
+            }
+            if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Closing {
+                regions.step(RegionOp::Drain(inst.kernel_region), budget)?;
+            }
+            if regions.core.account(inst.kernel_region)?.phase == RegionPhase::Draining {
+                regions.step(RegionOp::Finalize(inst.kernel_region), budget)?;
+            }
+            regions.step(RegionOp::Close(inst.kernel_region), budget)?;
+            regions
+                .closed_events()
+                .get(prev_closed_len)
+                .copied()
+                .ok_or(KernelServiceError::InvariantViolation(
+                    "missing RegionClosedEvent after clean stop",
+                ))?
+        };
 
         let _ = processes.exit_process(inst.process_id, RegionOutcome::Ok, 0)?;
         processes.revoke_grant(inst.grant_id)?;

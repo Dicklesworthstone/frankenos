@@ -638,6 +638,15 @@ pub fn build_initial_stack<S: AsRef<[u8]>>(
     if sp < staged.page_size {
         return Err(ElfError::StackOverflow);
     }
+    let stack_lo = page_down(sp, staged.page_size);
+    if staged
+        .segments
+        .as_slice()
+        .iter()
+        .any(|seg| stack_lo < seg.va_end && seg.va_start < stack_top)
+    {
+        return Err(ElfError::OverlappingSegments);
+    }
     if !sp.is_multiple_of(16) {
         return Err(ElfError::InvariantViolation(
             "initial_sp not 16-byte aligned",
@@ -740,6 +749,8 @@ impl TlsThreadRuntime {
         if template.align == 0
             || !template.align.is_power_of_two()
             || template.file_size > template.mem_size
+            || self.page_size == 0
+            || !self.page_size.is_power_of_two()
             || self.next_tls_va < self.page_size
         {
             return Err(ElfError::InvalidTlsTemplate);
@@ -756,11 +767,17 @@ impl TlsThreadRuntime {
             .ok_or(ElfError::InvalidTlsTemplate)?
             & !(align - 1);
         let tcb_size = 64u64;
-        let next_va = base
-            .checked_add(aligned_data)
-            .and_then(|v| v.checked_add(tcb_size))
-            .and_then(|v| v.checked_add(64))
-            .ok_or(ElfError::InvalidTlsTemplate)?;
+        let next_va = match self.isa {
+            TargetIsa::X86_64 => base
+                .checked_add(aligned_data)
+                .and_then(|v| v.checked_add(tcb_size))
+                .and_then(|v| v.checked_add(64)),
+            TargetIsa::Aarch64 => base
+                .checked_add(tcb_size.max(align))
+                .and_then(|v| v.checked_add(aligned_data))
+                .and_then(|v| v.checked_add(64)),
+        }
+        .ok_or(ElfError::InvalidTlsTemplate)?;
         if next_va > USER_VA_LIMIT {
             return Err(ElfError::InvalidTlsTemplate);
         }
@@ -962,4 +979,79 @@ pub fn verify_vdso_elf64_image(isa: TargetIsa, budget: &mut AllocBudget) -> Resu
     let entry = staged.entry_va;
     release_staged_elf(staged, &mut ledger);
     Ok(entry)
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn tls_variant_i_high_align_and_zero_page_size_and_stack_overlap_guarded() {
+        let mut budget = AllocBudget::unlimited();
+        let mut bad_rt = TlsThreadRuntime::with_page_size(TargetIsa::Aarch64, 0, 0);
+        let tpl = TlsTemplate {
+            file_offset: 0,
+            file_size: 16,
+            mem_size: 256,
+            align: 256,
+        };
+        assert_eq!(
+            bad_rt.spawn_thread_tls(1, tpl, 0x11, &mut budget),
+            Err(ElfError::InvalidTlsTemplate)
+        );
+
+        let mut rt = TlsThreadRuntime::new(TargetIsa::Aarch64, 0x1000_0000);
+        let t1 = rt.spawn_thread_tls(1, tpl, 0x11, &mut budget).unwrap();
+        let t2 = rt.spawn_thread_tls(2, tpl, 0x22, &mut budget).unwrap();
+        // Variant I data starts at block_base + max(tcb=64, align=256) and spans 256 bytes.
+        assert!(t2.block_base >= t1.block_base + 256 + 256);
+
+        let page = fos_frame_sync::PAGE_SIZE;
+        let seg_va = 0x0000_4000_0000u64;
+        let img = build_minimal_elf64_image_with_align(
+            TargetIsa::X86_64,
+            ET_EXEC,
+            seg_va,
+            0,
+            b"\x90\x90",
+            PF_R | PF_X,
+            false,
+            false,
+            None,
+            page,
+            &mut budget,
+        )
+        .unwrap();
+        let mut ledger = LoaderResourceLedger::default();
+        let staged = load_static_elf64(
+            img.as_slice(),
+            TargetIsa::X86_64,
+            page,
+            0,
+            false,
+            &mut ledger,
+            &mut budget,
+        )
+        .unwrap();
+        let start = ProgramStart {
+            argv: &["prog"],
+            envp: &[],
+            name: b"prog",
+            uid: 0,
+            gid: 0,
+        };
+        assert_eq!(
+            build_initial_stack(
+                &staged,
+                seg_va + page,
+                start,
+                0x0000_3000_0000,
+                [0u8; 16],
+                &mut budget,
+            )
+            .err(),
+            Some(ElfError::OverlappingSegments)
+        );
+        release_staged_elf(staged, &mut ledger);
+    }
 }

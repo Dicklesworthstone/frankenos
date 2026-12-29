@@ -161,6 +161,7 @@ impl PtyCustody {
             });
         }
         self.termios = new_termios;
+        self.applied_watermark = self.applied_watermark.saturating_add(1);
         Ok(())
     }
 
@@ -262,7 +263,7 @@ impl PtyCustody {
             || self
                 .pending_mode_change_watermark
                 .is_some_and(|req| token.observed_watermark < req)
-            || token.observed_watermark < self.applied_watermark
+            || token.observed_watermark != self.applied_watermark
         {
             let req = self
                 .pending_mode_change_watermark
