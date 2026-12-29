@@ -276,9 +276,15 @@ fn decode_journal_block(
         return None;
     }
     let text = std::str::from_utf8(&blk[4..4 + len]).ok()?;
+    if text.contains('\r') {
+        return None;
+    }
     let mut lines = text.lines();
     let body = lines.next()?;
     let body_hash = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
     if blake3_hex(body.as_bytes()) != body_hash {
         return None;
     }
@@ -290,8 +296,10 @@ fn decode_journal_block(
     }
     let (lsn_s, rest2) = rest1.split_once('\t')?;
     let (op_id, op_enc) = rest2.split_once('\t')?;
+    validate_record_token("op_id", op_id).ok()?;
     let lsn = lsn_s.parse::<u64>().ok()?;
     let op = JournalOp::decode(op_enc).ok()?;
+    validate_journal_op(&op).ok()?;
     let expected_commit =
         blake3_hex(format!("COMMIT\t{rec_mount_gen}\t{lsn}\t{body_hash}").as_bytes());
     let tlen = expected_commit.len();
@@ -1261,5 +1269,50 @@ mod tests {
                 ..
             })
         ));
+
+        // Regression: decode_journal_block must reject trailing lines inside `len`,
+        // carriage returns, empty op_id, and empty file names even with valid hashes.
+        let good_blk = encode_journal_block(
+            1,
+            1,
+            "op1",
+            &JournalOp::CreateWrite {
+                name: "ok.txt".into(),
+                content: b"x".to_vec(),
+                synced: true,
+            },
+            true,
+        )
+        .expect("encode good block");
+        assert!(decode_journal_block(&good_blk, 1).is_some());
+
+        let mut trailing_blk = good_blk;
+        let orig_len = u32::from_le_bytes(trailing_blk[0..4].try_into().unwrap()) as usize;
+        trailing_blk[4 + orig_len..4 + orig_len + 6].copy_from_slice(b"extra\n");
+        trailing_blk[0..4].copy_from_slice(&((orig_len + 6) as u32).to_le_bytes());
+        assert!(
+            decode_journal_block(&trailing_blk, 1).is_none(),
+            "trailing line inside journal block len must be refused"
+        );
+
+        let craft_block = |body: &str| -> [u8; BLOCK_SIZE] {
+            let mut blk = [0u8; BLOCK_SIZE];
+            let body_hash = blake3_hex(body.as_bytes());
+            let commit_tag = blake3_hex(format!("COMMIT\t1\t1\t{body_hash}").as_bytes());
+            let head = format!("{body}\n{body_hash}\n");
+            blk[0..4].copy_from_slice(&(head.len() as u32).to_le_bytes());
+            blk[4..4 + head.len()].copy_from_slice(head.as_bytes());
+            let tb = commit_tag.as_bytes();
+            blk[COMMIT_TRAILER_OFFSET..COMMIT_TRAILER_OFFSET + tb.len()].copy_from_slice(tb);
+            blk
+        };
+        assert!(
+            decode_journal_block(&craft_block("JREC\t1\t1\t\tUL\ta.txt"), 1).is_none(),
+            "empty op_id must be refused on decode"
+        );
+        assert!(
+            decode_journal_block(&craft_block("JREC\t1\t1\top1\tCW\t\t1\t61"), 1).is_none(),
+            "empty filename must be refused on decode"
+        );
     }
 }

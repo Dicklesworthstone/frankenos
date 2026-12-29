@@ -467,6 +467,16 @@ impl Ext4Volume {
 
     /// Mount an existing ext4 image from raw bytes, validating superblock & geometry.
     pub fn open_bytes(raw: &[u8]) -> Result<Self, FfsdError> {
+        Self::open_bytes_inner(raw, false)
+    }
+
+    /// Run read-only structural `fsck_validate()` directly over raw ext4 image bytes,
+    /// including journaled images (without exposing a mutable `Ext4Volume` handle).
+    pub fn fsck_bytes(raw: &[u8]) -> Result<Ext4FsckReport, FfsdError> {
+        Self::open_bytes_inner(raw, true)?.fsck_validate()
+    }
+
+    fn open_bytes_inner(raw: &[u8], allow_journal: bool) -> Result<Self, FfsdError> {
         if raw.len() < (MIN_VOLUME_BLOCKS as usize) * BLOCK_SIZE
             || !raw.len().is_multiple_of(BLOCK_SIZE)
         {
@@ -514,7 +524,7 @@ impl Ext4Volume {
             || inode_size != EXT4_INODE_SIZE
             || feature_incompat != supported_incompat
             || (feature_ro_compat & !EXT4_FEATURE_RO_COMPAT_LARGE_FILE) != 0
-            || (feature_compat & EXT4_FEATURE_COMPAT_HAS_JOURNAL) != 0
+            || (!allow_journal && (feature_compat & EXT4_FEATURE_COMPAT_HAS_JOURNAL) != 0)
         {
             return Err(FfsdError::CorruptSuperblock(format!(
                 "unsupported ext4 geometry blocks={sb_blocks}/{block_count} inodes={sb_inodes} log_bs={log_block_size} isize={inode_size} compat={feature_compat:#x} incompat={feature_incompat:#x} ro_compat={feature_ro_compat:#x}"
@@ -1894,8 +1904,10 @@ impl Ext4Volume {
         let inode = self.read_inode(ino)?;
         let kind = if inode.is_dir() {
             EntryKind::Directory
-        } else {
+        } else if inode.is_reg() {
             EntryKind::File
+        } else {
+            EntryKind::Other
         };
         Ok(Ext4Stat {
             ino,
@@ -2261,12 +2273,28 @@ impl Ext4Volume {
                 )));
             }
             let jinode = self.read_inode(EXT4_JOURNAL_INO)?;
+            if !jinode.is_reg() {
+                return Err(FfsdError::OracleViolation(
+                    "journal inode is not a regular file".into(),
+                ));
+            }
             if jinode.dtime != 0 {
                 return Err(FfsdError::OracleViolation(
                     "journal inode has non-zero i_dtime".into(),
                 ));
             }
-            claimed_blocks.extend(jinode.phys_blocks());
+            for blk in jinode.phys_blocks() {
+                if blk < FIRST_DATA_BLOCK_NUM || blk >= self.block_count {
+                    return Err(FfsdError::OracleViolation(format!(
+                        "journal inode references out-of-range block {blk}"
+                    )));
+                }
+                if !claimed_blocks.insert(blk) {
+                    return Err(FfsdError::OracleViolation(format!(
+                        "double-allocated journal block {blk}"
+                    )));
+                }
+            }
         }
         let mut claimed_inodes: BTreeSet<u32> = (1..EXT4_GOOD_OLD_FIRST_INO).collect();
         let mut expected_links: BTreeMap<u32, u16> = BTreeMap::new();

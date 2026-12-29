@@ -180,19 +180,35 @@ fn be_u32(b: &[u8], off: usize) -> u32 {
     u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
+/// Decode ext4 `ext4_extent.ee_len`: values `<= 0x8000` (32,768) are initialized extents
+/// of length `raw_len`; values `> 0x8000` are unwritten extents of length `raw_len - 0x8000`.
+fn decode_ext4_extent_len(raw_len: u16) -> u64 {
+    if raw_len <= 0x8000 {
+        u64::from(raw_len)
+    } else {
+        u64::from(raw_len - 0x8000)
+    }
+}
+
 fn walk_extent_node(img: &[u8], node: &[u8], out: &mut BTreeSet<u64>) {
+    assert!(node.len() >= 12, "extent node shorter than 12-byte header");
     assert_eq!(
         le_u16(node, 0),
         EXT4_EXTENT_MAGIC,
         "bad extent header magic"
     );
     let entries = usize::from(le_u16(node, 2));
+    assert!(
+        12 + entries * 12 <= node.len(),
+        "extent entries ({entries}) exceed node length {}",
+        node.len()
+    );
     let depth = le_u16(node, 6);
     if depth == 0 {
         for i in 0..entries {
             let off = 12 + i * 12;
             let raw_len = le_u16(node, off + 4);
-            let len = u64::from(raw_len & 0x7FFF);
+            let len = decode_ext4_extent_len(raw_len);
             let start_hi = u64::from(le_u16(node, off + 6));
             let start_lo = u64::from(le_u32(node, off + 8));
             let phys = (start_hi << 32) | start_lo;
@@ -205,9 +221,20 @@ fn walk_extent_node(img: &[u8], node: &[u8], out: &mut BTreeSet<u64>) {
             let off = 12 + i * 12;
             let leaf_lo = u64::from(le_u32(node, off + 4));
             let leaf_hi = u64::from(le_u16(node, off + 8));
-            let child_blk = ((leaf_hi << 32) | leaf_lo) as usize;
-            let start = child_blk * BLOCK_SIZE;
-            walk_extent_node(img, &img[start..start + BLOCK_SIZE], out);
+            let child_blk = usize::try_from((leaf_hi << 32) | leaf_lo)
+                .expect("extent child block overflows usize");
+            let start = child_blk
+                .checked_mul(BLOCK_SIZE)
+                .expect("extent child block offset overflow");
+            let end = start
+                .checked_add(BLOCK_SIZE)
+                .expect("extent child block end overflow");
+            assert!(
+                end <= img.len(),
+                "extent child block {child_blk} out of bounds for image len {}",
+                img.len()
+            );
+            walk_extent_node(img, &img[start..end], out);
         }
     }
 }
@@ -217,12 +244,15 @@ fn locate_journal_blocks(img: &[u8]) -> BTreeSet<u64> {
     assert_eq!(le_u16(sb, 0x38), EXT4_MAGIC, "not an ext4 image");
     let log_bs = le_u32(sb, 0x18);
     assert_eq!(
-        1024usize << log_bs,
-        BLOCK_SIZE,
+        1024usize.checked_shl(log_bs),
+        Some(BLOCK_SIZE),
         "expected 4 KiB ext4 blocks"
     );
     let inode_size = usize::from(le_u16(sb, 0x58));
-    let journal_inum = le_u32(sb, 0xE0) as usize;
+    let inodes_per_group =
+        usize::try_from(le_u32(sb, 0x28)).expect("s_inodes_per_group overflows usize");
+    assert!(inodes_per_group >= 1, "missing s_inodes_per_group");
+    let journal_inum = usize::try_from(le_u32(sb, 0xE0)).expect("s_journal_inum overflows usize");
     assert!(journal_inum >= 1, "missing s_journal_inum in superblock");
     let incompat = le_u32(sb, 0x60);
     let desc_size = if (incompat & 0x80) != 0 {
@@ -230,15 +260,28 @@ fn locate_journal_blocks(img: &[u8]) -> BTreeSet<u64> {
     } else {
         32
     };
-    let bg = &img[BLOCK_SIZE..BLOCK_SIZE + desc_size];
+    let group = (journal_inum - 1) / inodes_per_group;
+    let idx_in_group = (journal_inum - 1) % inodes_per_group;
+    let bg_off = BLOCK_SIZE
+        .checked_add(
+            group
+                .checked_mul(desc_size)
+                .expect("block group descriptor offset overflow"),
+        )
+        .expect("block group descriptor offset overflow");
+    let bg = &img[bg_off..bg_off + desc_size];
     let itable_lo = u64::from(le_u32(bg, 0x08));
     let itable_hi = if desc_size >= 64 {
         u64::from(le_u32(bg, 0x28))
     } else {
         0
     };
-    let itable_blk = ((itable_hi << 32) | itable_lo) as usize;
-    let ino_off = itable_blk * BLOCK_SIZE + (journal_inum - 1) * inode_size;
+    let itable_blk =
+        usize::try_from((itable_hi << 32) | itable_lo).expect("itable_blk overflows usize");
+    let ino_off = itable_blk
+        .checked_mul(BLOCK_SIZE)
+        .and_then(|base| base.checked_add(idx_in_group.checked_mul(inode_size)?))
+        .expect("journal inode offset overflow");
     let ino = &img[ino_off..ino_off + inode_size];
     let flags = le_u32(ino, 0x20);
     let mut blocks = BTreeSet::new();
@@ -251,9 +294,15 @@ fn locate_journal_blocks(img: &[u8]) -> BTreeSet<u64> {
                 blocks.insert(b);
             }
         }
-        let ind = le_u32(ino, 0x28 + 12 * 4) as usize;
+        let ind = usize::try_from(le_u32(ino, 0x28 + 12 * 4)).expect("ind block overflows usize");
         if ind != 0 {
-            let start = ind * BLOCK_SIZE;
+            let start = ind.checked_mul(BLOCK_SIZE).expect("ind offset overflow");
+            assert!(
+                start
+                    .checked_add(BLOCK_SIZE)
+                    .is_some_and(|e| e <= img.len()),
+                "indirect block {ind} out of bounds"
+            );
             for off in (0..BLOCK_SIZE).step_by(4) {
                 let b = u64::from(le_u32(img, start + off));
                 if b != 0 {
@@ -261,13 +310,28 @@ fn locate_journal_blocks(img: &[u8]) -> BTreeSet<u64> {
                 }
             }
         }
-        let dind = le_u32(ino, 0x28 + 13 * 4) as usize;
+        let dind = usize::try_from(le_u32(ino, 0x28 + 13 * 4)).expect("dind block overflows usize");
         if dind != 0 {
-            let dstart = dind * BLOCK_SIZE;
+            let dstart = dind.checked_mul(BLOCK_SIZE).expect("dind offset overflow");
+            assert!(
+                dstart
+                    .checked_add(BLOCK_SIZE)
+                    .is_some_and(|e| e <= img.len()),
+                "double-indirect block {dind} out of bounds"
+            );
             for doff in (0..BLOCK_SIZE).step_by(4) {
-                let ind_blk = le_u32(img, dstart + doff) as usize;
+                let ind_blk =
+                    usize::try_from(le_u32(img, dstart + doff)).expect("ind_blk overflows usize");
                 if ind_blk != 0 {
-                    let start = ind_blk * BLOCK_SIZE;
+                    let start = ind_blk
+                        .checked_mul(BLOCK_SIZE)
+                        .expect("ind_blk offset overflow");
+                    assert!(
+                        start
+                            .checked_add(BLOCK_SIZE)
+                            .is_some_and(|e| e <= img.len()),
+                        "indirect child block {ind_blk} out of bounds"
+                    );
                     for off in (0..BLOCK_SIZE).step_by(4) {
                         let b = u64::from(le_u32(img, start + off));
                         if b != 0 {
@@ -591,13 +655,13 @@ impl ByteDevice for RecordingDisk {
     }
 
     fn read_exact_at(&self, _cx: &Cx, at: ByteOffset, buf: &mut [u8]) -> ffs_error::Result<()> {
-        let start = at.0 as usize;
+        let start = usize::try_from(at.0).map_err(|_| io_err())?;
         let st = self.0.lock().expect("disk");
         st.volatile.read_slice(start, buf)
     }
 
     fn write_all_at(&self, _cx: &Cx, at: ByteOffset, buf: &[u8]) -> ffs_error::Result<()> {
-        let start = at.0 as usize;
+        let start = usize::try_from(at.0).map_err(|_| io_err())?;
         let mut st = self.0.lock().expect("disk");
         if st.broken {
             return Err(io_err());
@@ -749,7 +813,9 @@ fn inspect_with_e2fsck_and_debugfs(
             }
             let parts: Vec<&str> = trimmed.split('/').collect();
             if parts.len() < 7 {
-                continue;
+                return Err(format!(
+                    "debugfs ls -p {target} emitted malformed entry line: `{trimmed}`"
+                ));
             }
             let ino_str = parts[1];
             let mode_str = parts[2];
@@ -905,7 +971,8 @@ impl CrashContractModel {
                     .files
                     .get_mut(path)
                     .expect("model truncate target must exist");
-                bytes.resize(*len as usize, 0);
+                let new_len = usize::try_from(*len).expect("model truncate len fits usize");
+                bytes.resize(new_len, 0);
             }
             WorkloadOp::Rename { from, to } => {
                 if let Some((src_id, src_bytes)) = next.files.remove(from) {
@@ -990,21 +1057,40 @@ impl CrashContractModel {
     ) -> Result<usize, String> {
         for r in &self.rename_overs {
             if r.op_idx > synced_op_idx && r.op_idx <= issued_op_idx {
+                let later_snaps = self
+                    .snapshots
+                    .get((r.op_idx + 1)..=issued_op_idx)
+                    .unwrap_or(&[]);
+                let later_removed = later_snaps
+                    .iter()
+                    .any(|s| !s.files.contains_key(&r.dst_path));
+                let mut later_allowed: Vec<&Vec<u8>> = Vec::new();
+                for s in later_snaps {
+                    if let Some((_, bytes)) = s.files.get(&r.dst_path)
+                        && !later_allowed.contains(&bytes)
+                    {
+                        later_allowed.push(bytes);
+                    }
+                }
                 match observed.files.get(&r.dst_path) {
-                    None => {
+                    None if !later_removed => {
                         return Err(format!(
                             "clause(d): rename over existing `{}` vanished (neither old nor new)",
                             r.dst_path
                         ));
                     }
-                    Some(got) if *got != r.old_bytes && *got != r.new_bytes => {
+                    Some(got)
+                        if *got != r.old_bytes
+                            && *got != r.new_bytes
+                            && !later_allowed.contains(&got) =>
+                    {
                         return Err(format!(
                             "clause(d/e): rename over existing `{}` exposed unwritten/mixed bytes (len={})",
                             r.dst_path,
                             got.len()
                         ));
                     }
-                    Some(_) => {}
+                    _ => {}
                 }
             }
         }
@@ -1371,7 +1457,7 @@ enum CutRecipe {
     },
     SampledSubset {
         group_idx: usize,
-        indices: Vec<u16>,
+        indices: Vec<usize>,
     },
     Torn {
         group_idx: usize,
@@ -1425,7 +1511,7 @@ impl CutJob {
                 let g = &groups[*group_idx];
                 let mut img = g.base_overlay.clone();
                 for &i in indices {
-                    apply_event_write(&mut img, &events[g.write_event_indices[usize::from(i)]]);
+                    apply_event_write(&mut img, &events[g.write_event_indices[i]]);
                 }
                 img
             }
@@ -1646,6 +1732,14 @@ fn plan_workload_budget(events: &[DiskEvent], spans: &[OpSpan]) -> WorkloadPlan 
                 pending = 0;
             }
         }
+    }
+    if pending > 0 {
+        if pending <= EXHAUSTIVE_WRITE_LIMIT {
+            planned_subset_cuts += 1usize << pending;
+        } else {
+            planned_subset_cuts += LARGE_GROUP_SAMPLE_SIZE;
+        }
+        planned_torn_cuts += pending * INNER_SECTOR_BOUNDARIES * 2;
     }
 
     let mut planned_isolated_kind_cuts = 0usize;
@@ -1959,6 +2053,132 @@ impl WorkerCtx<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct GroupJobSpec {
+    group_idx: usize,
+    synced_op_idx: usize,
+    issued_op_idx: usize,
+}
+
+struct GroupEmitOut<'a> {
+    jobs: &'a mut Vec<CutJob>,
+    kinds: &'a mut KindStats,
+    samples: &'a mut Vec<SampleRecord>,
+}
+
+fn emit_group_subset_and_torn_jobs(
+    spec: GroupJobSpec,
+    events: &[DiskEvent],
+    write_indices: &[usize],
+    out: &mut GroupEmitOut<'_>,
+) {
+    let gidx = spec.group_idx;
+    let m = write_indices.len();
+    if m <= EXHAUSTIVE_WRITE_LIMIT {
+        for mask in 0..(1u64 << m) {
+            let mut present_kinds = [false; 3];
+            let mut missing_kinds = [false; 3];
+            for (i, &ev_idx) in write_indices.iter().enumerate() {
+                let ki = match events[ev_idx] {
+                    DiskEvent::Write {
+                        kind: WriteKind::JournalData,
+                        ..
+                    } => 0,
+                    DiskEvent::Write {
+                        kind: WriteKind::CommitMarker,
+                        ..
+                    } => 1,
+                    DiskEvent::Write {
+                        kind: WriteKind::HomeSector,
+                        ..
+                    } => 2,
+                    DiskEvent::Sync { .. } => continue,
+                };
+                if ((mask >> i) & 1) != 0 {
+                    present_kinds[ki] = true;
+                } else {
+                    missing_kinds[ki] = true;
+                }
+            }
+            if missing_kinds[0] && !present_kinds[0] && present_kinds[1] && present_kinds[2] {
+                out.kinds.only_missing_journal_data_cuts += 1;
+            }
+            if missing_kinds[1] && !present_kinds[1] && present_kinds[0] && present_kinds[2] {
+                out.kinds.only_missing_commit_marker_cuts += 1;
+            }
+            if missing_kinds[2] && !present_kinds[2] && present_kinds[0] && present_kinds[1] {
+                out.kinds.only_missing_home_sector_cuts += 1;
+            }
+            out.jobs.push(CutJob {
+                tag: format!("grp{gidx}-sub{mask}"),
+                synced_op_idx: spec.synced_op_idx,
+                issued_op_idx: spec.issued_op_idx,
+                recipe: CutRecipe::SubsetMask {
+                    group_idx: gidx,
+                    mask,
+                },
+            });
+        }
+    } else {
+        let mut chosen: BTreeSet<Vec<usize>> = BTreeSet::new();
+        chosen.insert(Vec::new());
+        chosen.insert((0..m).collect());
+        let mut rng = LARGE_GROUP_SAMPLE_SEED ^ ((gidx as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
+        let mut attempts = 0usize;
+        while chosen.len() < LARGE_GROUP_SAMPLE_SIZE && attempts < LARGE_GROUP_SAMPLE_SIZE * 16 {
+            attempts += 1;
+            let mut picked = Vec::new();
+            let mut word = 0u64;
+            for i in 0..m {
+                if (i & 63) == 0 {
+                    word = splitmix64_next(&mut rng);
+                }
+                if ((word >> (i & 63)) & 1) != 0 {
+                    picked.push(i);
+                }
+            }
+            chosen.insert(picked);
+        }
+        out.samples.push(SampleRecord {
+            group_index: gidx,
+            pending_writes: m,
+            sampled: chosen.len(),
+            seed: LARGE_GROUP_SAMPLE_SEED,
+        });
+        for (sidx, indices) in chosen.into_iter().enumerate() {
+            out.jobs.push(CutJob {
+                tag: format!("grp{gidx}-sample{sidx}"),
+                synced_op_idx: spec.synced_op_idx,
+                issued_op_idx: spec.issued_op_idx,
+                recipe: CutRecipe::SampledSubset {
+                    group_idx: gidx,
+                    indices,
+                },
+            });
+        }
+    }
+
+    for (i, &ev_idx) in write_indices.iter().enumerate() {
+        let wseq = events[ev_idx].seq();
+        for others_present in [false, true] {
+            let mode = if others_present { "all" } else { "none" };
+            for sectors in 1..=INNER_SECTOR_BOUNDARIES {
+                out.jobs.push(CutJob {
+                    tag: format!("grp{gidx}-tear-w{wseq}-s{sectors}-{mode}"),
+                    synced_op_idx: spec.synced_op_idx,
+                    issued_op_idx: spec.issued_op_idx,
+                    recipe: CutRecipe::Torn {
+                        group_idx: gidx,
+                        write_pos: i,
+                        sectors_kept: sectors,
+                        others_present,
+                    },
+                });
+            }
+        }
+    }
+}
+
 fn run_workload_campaign(
     cfg: &CampaignCfg<'_>,
     workload: &JournalWorkload,
@@ -1989,6 +2209,15 @@ fn run_workload_campaign(
         return Err(format!(
             "refused workload `{}` before building images: planned {} cuts > safety limit {MAX_PLANNED_CUTS_PER_WORKLOAD}",
             workload.name, plan.total_planned_cuts
+        ));
+    }
+    if let Some(omit_seq) = cfg.omit_numbered_cut
+        && (omit_seq == 0 || omit_seq > events.len())
+    {
+        return Err(format!(
+            "OmittedCutPoint({omit_seq}): invalid omit_numbered_cut for workload `{}` ({} events)",
+            workload.name,
+            events.len()
         ));
     }
 
@@ -2053,128 +2282,24 @@ fn run_workload_campaign(
             }
             DiskEvent::Sync { .. } => {
                 let gidx = groups.len();
-                let m = cur_write_indices.len();
                 let synced_before = synced_frontier_at(&spans, group_start_seq - 1);
                 let issued_in_group = issued_frontier_at(&spans, seq, synced_before);
 
-                if m <= EXHAUSTIVE_WRITE_LIMIT {
-                    for mask in 0..(1u64 << m) {
-                        let mut present_kinds = [false; 3];
-                        let mut missing_kinds = [false; 3];
-                        for (i, &ev_idx) in cur_write_indices.iter().enumerate() {
-                            let ki = match events[ev_idx] {
-                                DiskEvent::Write {
-                                    kind: WriteKind::JournalData,
-                                    ..
-                                } => 0,
-                                DiskEvent::Write {
-                                    kind: WriteKind::CommitMarker,
-                                    ..
-                                } => 1,
-                                DiskEvent::Write {
-                                    kind: WriteKind::HomeSector,
-                                    ..
-                                } => 2,
-                                DiskEvent::Sync { .. } => continue,
-                            };
-                            if ((mask >> i) & 1) != 0 {
-                                present_kinds[ki] = true;
-                            } else {
-                                missing_kinds[ki] = true;
-                            }
-                        }
-                        if missing_kinds[0]
-                            && !present_kinds[0]
-                            && present_kinds[1]
-                            && present_kinds[2]
-                        {
-                            kinds.only_missing_journal_data_cuts += 1;
-                        }
-                        if missing_kinds[1]
-                            && !present_kinds[1]
-                            && present_kinds[0]
-                            && present_kinds[2]
-                        {
-                            kinds.only_missing_commit_marker_cuts += 1;
-                        }
-                        if missing_kinds[2]
-                            && !present_kinds[2]
-                            && present_kinds[0]
-                            && present_kinds[1]
-                        {
-                            kinds.only_missing_home_sector_cuts += 1;
-                        }
-                        jobs.push(CutJob {
-                            tag: format!("grp{gidx}-sub{mask}"),
-                            synced_op_idx: synced_before,
-                            issued_op_idx: issued_in_group,
-                            recipe: CutRecipe::SubsetMask {
-                                group_idx: gidx,
-                                mask,
-                            },
-                        });
-                    }
-                } else {
-                    let mut chosen: BTreeSet<Vec<u16>> = BTreeSet::new();
-                    chosen.insert(Vec::new());
-                    chosen.insert((0..m as u16).collect());
-                    let mut rng = LARGE_GROUP_SAMPLE_SEED
-                        ^ ((gidx as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
-                    let mut attempts = 0usize;
-                    while chosen.len() < LARGE_GROUP_SAMPLE_SIZE
-                        && attempts < LARGE_GROUP_SAMPLE_SIZE * 16
-                    {
-                        attempts += 1;
-                        let mut picked = Vec::new();
-                        let mut word = 0u64;
-                        for i in 0..m {
-                            if (i & 63) == 0 {
-                                word = splitmix64_next(&mut rng);
-                            }
-                            if ((word >> (i & 63)) & 1) != 0 {
-                                picked.push(i as u16);
-                            }
-                        }
-                        chosen.insert(picked);
-                    }
-                    samples.push(SampleRecord {
-                        group_index: gidx,
-                        pending_writes: m,
-                        sampled: chosen.len(),
-                        seed: LARGE_GROUP_SAMPLE_SEED,
-                    });
-                    for (sidx, indices) in chosen.into_iter().enumerate() {
-                        jobs.push(CutJob {
-                            tag: format!("grp{gidx}-sample{sidx}"),
-                            synced_op_idx: synced_before,
-                            issued_op_idx: issued_in_group,
-                            recipe: CutRecipe::SampledSubset {
-                                group_idx: gidx,
-                                indices,
-                            },
-                        });
-                    }
-                }
-
-                for (i, &ev_idx) in cur_write_indices.iter().enumerate() {
-                    let wseq = events[ev_idx].seq();
-                    for others_present in [false, true] {
-                        let mode = if others_present { "all" } else { "none" };
-                        for sectors in 1..=INNER_SECTOR_BOUNDARIES {
-                            jobs.push(CutJob {
-                                tag: format!("grp{gidx}-tear-w{wseq}-s{sectors}-{mode}"),
-                                synced_op_idx: synced_before,
-                                issued_op_idx: issued_in_group,
-                                recipe: CutRecipe::Torn {
-                                    group_idx: gidx,
-                                    write_pos: i,
-                                    sectors_kept: sectors,
-                                    others_present,
-                                },
-                            });
-                        }
-                    }
-                }
+                let mut emit_out = GroupEmitOut {
+                    jobs: &mut jobs,
+                    kinds: &mut kinds,
+                    samples: &mut samples,
+                };
+                emit_group_subset_and_torn_jobs(
+                    GroupJobSpec {
+                        group_idx: gidx,
+                        synced_op_idx: synced_before,
+                        issued_op_idx: issued_in_group,
+                    },
+                    &events,
+                    &cur_write_indices,
+                    &mut emit_out,
+                );
 
                 let synced_at_flush = synced_frontier_at(&spans, seq);
                 let issued_at_flush = issued_frontier_at(&spans, seq, synced_at_flush);
@@ -2199,6 +2324,24 @@ fn run_workload_campaign(
         }
     }
     if !cur_write_indices.is_empty() {
+        let gidx = groups.len();
+        let synced_before = synced_frontier_at(&spans, group_start_seq - 1);
+        let issued_in_group = issued_frontier_at(&spans, events.len(), synced_before);
+        let mut emit_out = GroupEmitOut {
+            jobs: &mut jobs,
+            kinds: &mut kinds,
+            samples: &mut samples,
+        };
+        emit_group_subset_and_torn_jobs(
+            GroupJobSpec {
+                group_idx: gidx,
+                synced_op_idx: synced_before,
+                issued_op_idx: issued_in_group,
+            },
+            &events,
+            &cur_write_indices,
+            &mut emit_out,
+        );
         groups.push(FlushGroup {
             base_overlay: durable_through_last_sync,
             write_event_indices: cur_write_indices,
@@ -2937,8 +3080,12 @@ fn fos_iyxc_seeded_mistakes_fail_for_their_own_reasons() {
     //    that stopping replay one committed record early leaves the pre-replay home state (valid
     //    ext4) and fails `verify_cut` with `clause(b)`.
     {
-        let (w2_base, w2_events, w2_spans, w2_model) =
-            record_workload(base, Arc::clone(&jblocks), &corpus.workloads[1], false);
+        let (w2_base, w2_events, w2_spans, w2_model) = record_workload(
+            Arc::clone(&base),
+            Arc::clone(&jblocks),
+            &corpus.workloads[1],
+            false,
+        );
         let sync_spans: Vec<&OpSpan> = w2_spans.iter().filter(|s| s.is_sync).collect();
         assert!(sync_spans.len() >= 3);
         let prev_sync = sync_spans[1];
@@ -3004,4 +3151,153 @@ fn fos_iyxc_seeded_mistakes_fail_for_their_own_reasons() {
             "expected clause(b) failure for early-stopped replay, got: {early_err}"
         );
     }
+
+    verify_sto10_journal_harness_hardening(
+        &e2fsck,
+        &debugfs,
+        &base,
+        &jblocks,
+        &corpus.workloads[0],
+    );
+}
+
+fn verify_sto10_journal_harness_hardening(
+    e2fsck: &str,
+    debugfs: &str,
+    base: &Arc<Vec<u8>>,
+    jblocks: &Arc<BTreeSet<u64>>,
+    workload0: &JournalWorkload,
+) {
+    // 1. Ext4 extent length decoding: raw_len == 0x8000 is 32,768 initialized blocks, NOT 0!
+    assert_eq!(decode_ext4_extent_len(0), 0);
+    assert_eq!(decode_ext4_extent_len(1), 1);
+    assert_eq!(decode_ext4_extent_len(0x8000), 32_768);
+    assert_eq!(decode_ext4_extent_len(0x8001), 1);
+    assert_eq!(decode_ext4_extent_len(0xFFFF), 32_767);
+
+    let mut leaf = [0u8; 24];
+    leaf[0..2].copy_from_slice(&EXT4_EXTENT_MAGIC.to_le_bytes());
+    leaf[2..4].copy_from_slice(&1u16.to_le_bytes());
+    leaf[4..6].copy_from_slice(&1u16.to_le_bytes());
+    leaf[6..8].copy_from_slice(&0u16.to_le_bytes());
+    leaf[12 + 4..12 + 6].copy_from_slice(&0x8000u16.to_le_bytes());
+    leaf[12 + 8..12 + 12].copy_from_slice(&100u32.to_le_bytes());
+    let mut extent_blocks = BTreeSet::new();
+    walk_extent_node(&[], &leaf, &mut extent_blocks);
+    assert_eq!(extent_blocks.len(), 32_768);
+    assert!(extent_blocks.contains(&100) && extent_blocks.contains(&32_867));
+
+    // 2. CrashContractModel::verify_cut handles rename-over followed by same-window unlink
+    //    without false-failing valid post-unlink states, while still rejecting genuine
+    //    clause(d) vanish and clause(d/e) corrupt-byte violations.
+    let mut m = CrashContractModel::new();
+    m.apply(&WorkloadOp::Write {
+        path: "/dst".into(),
+        data: b"OLD-DST".to_vec(),
+    });
+    let synced = m.apply(&WorkloadOp::Sync);
+    m.apply(&WorkloadOp::Write {
+        path: "/src".into(),
+        data: b"NEW-SRC".to_vec(),
+    });
+    let ren_idx = m.apply(&WorkloadOp::Rename {
+        from: "/src".into(),
+        to: "/dst".into(),
+    });
+    let unlink_idx = m.apply(&WorkloadOp::Unlink {
+        path: "/dst".into(),
+    });
+    // Without later unlink (issued = ren_idx): missing `/dst` MUST fail clause(d).
+    let vanished = ObservedTree::default();
+    let vanish_err = m
+        .verify_cut(synced, ren_idx, &vanished)
+        .expect_err("missing rename-over dst must fail clause(d)");
+    assert!(vanish_err.contains("clause(d)"), "{vanish_err}");
+    // With later unlink in the same window (issued = unlink_idx): empty tree is valid at unlink_idx.
+    assert_eq!(
+        m.verify_cut(synced, unlink_idx, &vanished).unwrap(),
+        unlink_idx
+    );
+    // Corrupt bytes at `/dst` MUST still fail clause(d/e) even when later unlink exists.
+    let mut corrupt = ObservedTree::default();
+    corrupt
+        .files
+        .insert("/dst".into(), b"CORRUPT-BYTES".to_vec());
+    let corrupt_err = m
+        .verify_cut(synced, unlink_idx, &corrupt)
+        .expect_err("corrupt rename-over bytes must fail clause(d/e)");
+    assert!(corrupt_err.contains("clause(d/e)"), "{corrupt_err}");
+
+    // 3. Trailing unflushed writes are included in both plan_workload_budget and job emission.
+    let trailing_events = vec![
+        DiskEvent::Write {
+            seq: 1,
+            at: 0,
+            payload: WritePayload::Raw(vec![0xAA; BLOCK_SIZE]),
+            kind: WriteKind::HomeSector,
+        },
+        DiskEvent::Write {
+            seq: 2,
+            at: BLOCK_SIZE,
+            payload: WritePayload::Raw(vec![0xBB; BLOCK_SIZE]),
+            kind: WriteKind::HomeSector,
+        },
+    ];
+    let plan = plan_workload_budget(&trailing_events, &[]);
+    assert_eq!(plan.planned_prefix_cuts, 2);
+    assert_eq!(plan.planned_subset_cuts, 4);
+    assert_eq!(plan.planned_torn_cuts, 2 * INNER_SECTOR_BOUNDARIES * 2);
+
+    let mut emitted_jobs = Vec::new();
+    let mut emitted_kinds = KindStats::default();
+    let mut emitted_samples = Vec::new();
+    let mut out = GroupEmitOut {
+        jobs: &mut emitted_jobs,
+        kinds: &mut emitted_kinds,
+        samples: &mut emitted_samples,
+    };
+    emit_group_subset_and_torn_jobs(
+        GroupJobSpec {
+            group_idx: 0,
+            synced_op_idx: 0,
+            issued_op_idx: 1,
+        },
+        &trailing_events,
+        &[0, 1],
+        &mut out,
+    );
+    assert_eq!(emitted_jobs.len(), 4 + 2 * INNER_SECTOR_BOUNDARIES * 2);
+    assert!(emitted_samples.is_empty());
+
+    // 4. Out-of-range omit_numbered_cut fails closed with OmittedCutPoint instead of passing!
+    for bad_omit in [0usize, 999_999usize] {
+        let cfg = CampaignCfg {
+            base_formatted: Arc::clone(base),
+            journal_blocks: Arc::clone(jblocks),
+            e2fsck,
+            debugfs,
+            omit_numbered_cut: Some(bad_omit),
+            replay_filter: None,
+            workers: 1,
+        };
+        let err = run_workload_campaign(&cfg, workload0)
+            .expect_err("out-of-range omit_numbered_cut must fail closed");
+        assert!(
+            err.contains(&format!("OmittedCutPoint({bad_omit})")),
+            "expected OmittedCutPoint({bad_omit}), got: {err}"
+        );
+    }
+
+    // 5. Out-of-range ByteOffset::MAX on RecordingDisk fails cleanly without wrapping.
+    let disk = RecordingDisk::new(Arc::clone(base), Arc::clone(jblocks));
+    let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("runtime");
+    let cx = rt.request_cx_with_budget(asupersync::Budget::INFINITE);
+    let mut buf = [0u8; 8];
+    assert!(
+        disk.read_exact_at(&cx, ByteOffset(u64::MAX), &mut buf)
+            .is_err()
+    );
+    assert!(disk.write_all_at(&cx, ByteOffset(u64::MAX), &buf).is_err());
 }

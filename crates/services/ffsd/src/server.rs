@@ -790,7 +790,40 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
             self.mount_gen,
         );
 
-        let response = match req.op.as_str() {
+        let response = self.dispatch_op(&req);
+
+        self.vol.clear_active_op();
+
+        if is_mutating
+            && response.starts_with("{\"ok\":true,")
+            && let Some(op_id) = req.op_id.as_deref()
+            && !op_id.is_empty()
+        {
+            let dedup_key = format!("{}:{}:{op_id}", req.client_id.len(), req.client_id);
+            let lease_id = if req.op == "lease_acquire" {
+                parse_flat_json_object(&response)
+                    .ok()
+                    .and_then(|m| match m.get("lease_id") {
+                        Some(FlatVal::U64(id)) => Some(*id),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            self.applied_ops.insert(
+                dedup_key,
+                AppliedOp {
+                    fingerprint: req_fp,
+                    response: response.clone(),
+                    lease_id,
+                },
+            );
+        }
+        response
+    }
+
+    fn dispatch_op(&mut self, req: &SocketRequest) -> String {
+        match req.op.as_str() {
             "ping" => format!(
                 "{{\"ok\":true,\"op\":\"ping\",\"mount_gen\":{},\"durable_seq\":{},\"blocks\":{}}}",
                 self.mount_gen,
@@ -1661,36 +1694,7 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
                 self.mount_gen,
                 self.durable_seq,
             ),
-        };
-
-        self.vol.clear_active_op();
-
-        if is_mutating
-            && response.starts_with("{\"ok\":true,")
-            && let Some(op_id) = req.op_id.as_deref()
-            && !op_id.is_empty()
-        {
-            let dedup_key = format!("{}:{}:{op_id}", req.client_id.len(), req.client_id);
-            let lease_id = if req.op == "lease_acquire" {
-                parse_flat_json_object(&response)
-                    .ok()
-                    .and_then(|m| match m.get("lease_id") {
-                        Some(FlatVal::U64(id)) => Some(*id),
-                        _ => None,
-                    })
-            } else {
-                None
-            };
-            self.applied_ops.insert(
-                dedup_key,
-                AppliedOp {
-                    fingerprint: req_fp,
-                    response: response.clone(),
-                    lease_id,
-                },
-            );
         }
-        response
     }
 }
 
@@ -4258,6 +4262,89 @@ mod tests {
             delivered_seqs, expected_seqs,
             "watch_poll dropped or reordered events across split replies"
         );
+
+        // Regression: early returns inside `handle_request` (e.g., missing path refusal
+        // or `watch_poll` rescan_required) MUST still call `clear_active_op()` so no stale
+        // op_id/client_id attribution leaks into subsequent volume operations.
+        struct TrackingVolume {
+            inner: Ext4Volume,
+            active: Option<(String, String, String, u64)>,
+            clear_calls: usize,
+        }
+        impl ServedVolume for TrackingVolume {
+            fn engine(&self) -> BackendEngine {
+                self.inner.engine()
+            }
+            fn block_count(&self) -> u32 {
+                self.inner.block_count()
+            }
+            fn stat(&self, path: &str) -> Result<Ext4Stat, FfsdError> {
+                self.inner.stat(path)
+            }
+            fn list_dir(&self, path: &str) -> Result<Vec<Ext4DirEntry>, FfsdError> {
+                self.inner.list_dir(path)
+            }
+            fn read_file(&self, path: &str) -> Result<Vec<u8>, FfsdError> {
+                self.inner.read_file(path)
+            }
+            fn mkdir(&mut self, path: &str) -> Result<u32, FfsdError> {
+                self.inner.mkdir(path)
+            }
+            fn mkdir_p(&mut self, path: &str) -> Result<u32, FfsdError> {
+                self.inner.mkdir_p(path)
+            }
+            fn write_file(&mut self, path: &str, data: &[u8]) -> Result<u32, FfsdError> {
+                self.inner.write_file(path, data)
+            }
+            fn append_file(&mut self, path: &str, suffix: &[u8]) -> Result<u32, FfsdError> {
+                self.inner.append_file(path, suffix)
+            }
+            fn unlink(&mut self, path: &str) -> Result<(), FfsdError> {
+                self.inner.unlink(path)
+            }
+            fn rmdir(&mut self, path: &str) -> Result<(), FfsdError> {
+                self.inner.rmdir(path)
+            }
+            fn rename(&mut self, src: &str, dst: &str) -> Result<(), FfsdError> {
+                self.inner.rename(src, dst)
+            }
+            fn sync(&mut self) -> Result<(), FfsdError> {
+                self.inner.sync()
+            }
+            fn fsck_validate(&self) -> Result<Ext4FsckReport, FfsdError> {
+                self.inner.fsck_validate()
+            }
+            fn set_active_op(&mut self, op: String, client: String, name: String, mount_gen: u64) {
+                self.active = Some((op, client, name, mount_gen));
+            }
+            fn clear_active_op(&mut self) {
+                self.active = None;
+                self.clear_calls += 1;
+            }
+        }
+        let tracked = TrackingVolume {
+            inner: Ext4Volume::format_memory(64, "TRACK").expect("format"),
+            active: None,
+            clear_calls: 0,
+        };
+        let mut tsrv = Ext4SocketServer::serving(tracked, 1).expect("serving");
+        let bad_mkdir = tsrv.handle_request(SocketRequest {
+            op: "mkdir".to_owned(),
+            client_id: "early-ret".to_owned(),
+            mount_gen: Some(1),
+            op_id: Some("leaked-op".to_owned()),
+            path: None,
+            ..SocketRequest::default()
+        });
+        assert!(
+            bad_mkdir.contains("\"code\":\"BAD_REQUEST\""),
+            "{bad_mkdir}"
+        );
+        assert!(
+            tsrv.volume().active.is_none(),
+            "early-return refused request leaked stale active_op"
+        );
+        assert_eq!(tsrv.volume().clear_calls, 1);
     }
 
     #[test]

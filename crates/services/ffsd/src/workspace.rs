@@ -43,10 +43,14 @@ impl CheckManifest {
 
     fn recompute_digest(&mut self) {
         let mut buf = format!(
-            "FOS-CHECKS-V1\0{}\0{}\0",
-            self.manifest_gen, self.owner_principal
+            "FOS-CHECKS-V1\0{}\0{}:{}\0",
+            self.manifest_gen,
+            self.owner_principal.len(),
+            self.owner_principal
         );
         for c in &self.required_checks {
+            buf.push_str(&c.len().to_string());
+            buf.push(':');
             buf.push_str(c);
             buf.push('\n');
         }
@@ -473,13 +477,14 @@ impl WorkspaceRegistry {
         proposal_id: &str,
         ws_id: &str,
     ) -> Result<MergeProposal, WorkspaceError> {
+        if proposal_id.is_empty() {
+            return Err(WorkspaceError::ProposalNotFound(String::new()));
+        }
         if self.proposals.contains_key(proposal_id) {
             return Err(WorkspaceError::DuplicatePromotionRefused(
                 proposal_id.to_string(),
             ));
         }
-        // Automatic checkpoint before promoting-family intent (skipped if branch unchanged!).
-        let _ = self.maybe_auto_checkpoint(ws_id, "propose_merge", false)?;
 
         let ws = self
             .workspaces
@@ -563,6 +568,10 @@ impl WorkspaceRegistry {
         if !conflicts.is_empty() {
             return Err(WorkspaceError::MergeConflictDetected(conflicts));
         }
+
+        // Automatic checkpoint only after conflict-free merge succeeds (skipped if branch unchanged),
+        // so conflicted proposals never leak spurious undo checkpoints.
+        let _ = self.maybe_auto_checkpoint(ws_id, "propose_merge", false)?;
 
         let merged_digest = files_digest(&merged);
         let prop = MergeProposal {
@@ -731,6 +740,9 @@ impl WorkspaceRegistry {
         seal_id: &str,
         funded_budget: u64,
     ) -> Result<CustodySeal, WorkspaceError> {
+        if seal_id.is_empty() {
+            return Err(WorkspaceError::SealNotFound(String::new()));
+        }
         const MIN_SEAL_BUDGET: u64 = 16;
         if funded_budget < MIN_SEAL_BUDGET {
             return Err(WorkspaceError::InsufficientSealBudget {

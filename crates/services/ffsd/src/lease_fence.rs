@@ -361,6 +361,11 @@ impl PathLeaseFencer {
     ) -> Result<(), LeaseError> {
         let a = normalize_rel_path(alias_prefix)?;
         let c = normalize_rel_path(canonical_prefix)?;
+        if a.contains(['*', '?']) || c.contains(['*', '?']) {
+            return Err(LeaseError::UnfenceablePath(
+                "bind alias paths cannot contain glob wildcards".into(),
+            ));
+        }
         self.bind_aliases.insert(a, c);
         Ok(())
     }
@@ -538,6 +543,15 @@ impl PathLeaseFencer {
         raw_glob: &str,
         ttl_ticks: u64,
     ) -> Result<LeaseAcquireOutcome, LeaseError> {
+        if session_id.is_empty()
+            || idempotency_key.is_empty()
+            || session_id.contains(['\0', '\t', '\n', '\r'])
+            || idempotency_key.contains(['\0', '\t', '\n', '\r'])
+        {
+            return Err(LeaseError::UnfenceablePath(
+                "lease requires non-empty session_id and idempotency_key without delimiters".into(),
+            ));
+        }
         if let Some(prev) = self
             .receipts
             .get(&(session_id.to_string(), idempotency_key.to_string()))
@@ -613,6 +627,10 @@ impl PathLeaseFencer {
             }
         }
 
+        let expiry_tick = self
+            .now_tick
+            .checked_add(ttl_ticks)
+            .ok_or_else(|| LeaseError::UnfenceablePath("lease expiry tick overflow".into()))?;
         let token = LeaseToken {
             boot_epoch: self.boot_epoch,
             mount_gen: self.mount_gen,
@@ -626,7 +644,7 @@ impl PathLeaseFencer {
                 holder_region_id,
                 holder_thread_id,
                 canonical_glob: canonical_glob.clone(),
-                expiry_tick: Some(self.now_tick.saturating_add(ttl_ticks)),
+                expiry_tick: Some(expiry_tick),
                 internal_base_lock: false,
                 state: LeaseState::Active,
                 terminal_target: LeaseState::Released,
@@ -927,6 +945,7 @@ impl PathLeaseFencer {
         let c_src = self.canonicalize(raw_src)?;
         let c_dst = self.canonicalize(raw_dst)?;
         let equivs_src = self.equivalent_paths_for_inode(&c_src);
+        let equivs_dst = self.equivalent_paths_for_inode(&c_dst);
 
         let presented_lease = if let Some(tok) = presented_token {
             Some((
@@ -944,7 +963,9 @@ impl PathLeaseFencer {
             let src_in = equivs_src
                 .iter()
                 .any(|p| glob_matches_path(&lease.canonical_glob, p));
-            let dst_in = glob_matches_path(&lease.canonical_glob, &c_dst);
+            let dst_in = equivs_dst
+                .iter()
+                .any(|p| glob_matches_path(&lease.canonical_glob, p));
             if !src_in && !dst_in {
                 continue;
             }
@@ -1057,6 +1078,9 @@ impl PathLeaseFencer {
         srv: &mut FfsdServer<D>,
         mount_gen: u64,
     ) -> Result<usize, LeaseError> {
+        if !self.leases.contains_key(&token) {
+            return Err(LeaseError::LeaseNotFound(token));
+        }
         let mut pending_indices = Vec::new();
         for (idx, w) in self.pending_writes.iter().enumerate() {
             if w.token != token || w.synced {
@@ -1168,6 +1192,7 @@ impl PathLeaseFencer {
             if equivs.iter().any(|p| {
                 glob_matches_path(&lease.canonical_glob, p)
                     || is_ancestor_of_glob(p, &lease.canonical_glob)
+                    || self.has_strict_descendant_inode_in_lease(p, &lease.canonical_glob)
             }) {
                 return Ok(LeaseWhyDiagnostic {
                     canonical_path: canonical,

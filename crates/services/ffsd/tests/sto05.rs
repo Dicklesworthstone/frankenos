@@ -3461,6 +3461,69 @@ fn ext4_corrupt_inode_extent_and_append_fail_closed() {
     assert!(v_spoof.write_file("/alpha", b"clobber").is_err());
     assert!(v_spoof.unlink("/alpha").is_err());
     assert!(v_spoof.rename("/alpha", "/gamma").is_err());
+
+    // (g) Pass-2 regressions: `stat` classifies non-dir/non-reg inodes as `EntryKind::Other`,
+    //     and `fsck_validate` refuses journal inodes with out-of-range, double-allocated, or
+    //     non-regular inode metadata.
+    let mut sym_bytes = dup_vol.to_bytes();
+    let alpha_ioff = (INODE_TABLE_START_BLOCK as usize) * BLOCK_SIZE
+        + ((alpha_ino as usize) - 1) * EXT4_INODE_SIZE;
+    sym_bytes[alpha_ioff..alpha_ioff + 2].copy_from_slice(&0xA1FFu16.to_le_bytes()); // S_IFLNK
+    let v_sym = Ext4Volume::open_bytes(&sym_bytes).expect("open symlink inode");
+    assert_eq!(
+        v_sym.stat("/alpha").expect("stat symlink").kind,
+        ffsd::ext4_fs::EntryKind::Other,
+        "non-regular non-dir inode must report EntryKind::Other"
+    );
+
+    let j_img = CleanupFile(temp_img("fsck-journal-bad"));
+    Ext4Volume::create_journaled_file(&j_img.0, 2048, 1024, "JCHECK").expect("journaled format");
+    let j_orig = std::fs::read(&j_img.0).expect("read journaled img");
+    // `open_bytes` still refuses journaled volumes (FrankenFS serves them), while read-only
+    // `fsck_bytes` validates journal inode metadata directly.
+    assert!(
+        Ext4Volume::open_bytes(&j_orig).is_err(),
+        "open_bytes must continue refusing journaled ext4 images"
+    );
+    assert!(
+        Ext4Volume::fsck_bytes(&j_orig)
+            .expect("clean journaled image passes fsck_bytes")
+            .valid
+    );
+    let j_ioff = (INODE_TABLE_START_BLOCK as usize) * BLOCK_SIZE + 7 * EXT4_INODE_SIZE; // ino 8
+    // 1. Out-of-range journal extent physical block (0 < FIRST_DATA_BLOCK_NUM).
+    let mut j_oob = j_orig.clone();
+    j_oob[j_ioff + 0x3C..j_ioff + 0x40].copy_from_slice(&0u32.to_le_bytes());
+    let err_joob = Ext4Volume::fsck_bytes(&j_oob)
+        .expect_err("fsck_bytes must reject journal inode claiming metadata block 0");
+    assert!(
+        err_joob.to_string().contains("out-of-range"),
+        "expected out-of-range journal block error, got: {err_joob}"
+    );
+    // 2. Duplicate/overlapping journal extents (two extents claiming the same block).
+    let mut j_dup = j_orig.clone();
+    let j_first_blk = u32::from_le_bytes(j_dup[j_ioff + 0x3C..j_ioff + 0x40].try_into().unwrap());
+    j_dup[j_ioff + 0x2A..j_ioff + 0x2C].copy_from_slice(&2u16.to_le_bytes());
+    j_dup[j_ioff + 0x38..j_ioff + 0x3A].copy_from_slice(&1u16.to_le_bytes());
+    j_dup[j_ioff + 0x40..j_ioff + 0x44].copy_from_slice(&1u32.to_le_bytes());
+    j_dup[j_ioff + 0x44..j_ioff + 0x46].copy_from_slice(&1u16.to_le_bytes());
+    j_dup[j_ioff + 0x46..j_ioff + 0x48].copy_from_slice(&0u16.to_le_bytes());
+    j_dup[j_ioff + 0x48..j_ioff + 0x4C].copy_from_slice(&j_first_blk.to_le_bytes());
+    let err_jdup = Ext4Volume::fsck_bytes(&j_dup)
+        .expect_err("fsck_bytes must reject double-allocated journal blocks");
+    assert!(
+        err_jdup.to_string().contains("double-allocated journal"),
+        "expected double-allocated journal block error, got: {err_jdup}"
+    );
+    // 3. Non-regular journal inode mode (directory mode).
+    let mut j_dir = j_orig;
+    j_dir[j_ioff..j_ioff + 2].copy_from_slice(&0x41EDu16.to_le_bytes());
+    let err_jdir = Ext4Volume::fsck_bytes(&j_dir)
+        .expect_err("fsck_bytes must reject non-regular journal inode");
+    assert!(
+        err_jdir.to_string().contains("not a regular file"),
+        "expected non-regular journal inode error, got: {err_jdir}"
+    );
 }
 
 #[test]
@@ -4449,4 +4512,52 @@ fn ffsd_client_write_stdin_refuses_oversized_sock_before_reading_stdin() {
         "{stderr}"
     );
     assert!(stderr.contains("shorter"), "{stderr}");
+
+    // Pass-2 CLI strictness regressions: duplicate flags, unknown flags, conflicting
+    // --data/--stdin, and non-UTF-8 args must all fail closed with exit 2 (never panic!).
+    let dup_img = Command::new(bin)
+        .args([
+            "ext4-check",
+            "--image",
+            "/tmp/a.img",
+            "--image",
+            "/tmp/b.img",
+        ])
+        .output()
+        .expect("run dup --image");
+    assert_eq!(dup_img.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dup_img.stderr).contains("duplicate --image"));
+
+    let bad_fmt = Command::new(bin)
+        .args(["ext4-format", "--image", "/tmp/a.img", "--bogus"])
+        .output()
+        .expect("run unknown ext4-format flag");
+    assert_eq!(bad_fmt.status.code(), Some(2));
+
+    let conflict = Command::new(bin)
+        .args([
+            "ext4-write",
+            "--image",
+            "/tmp/a.img",
+            "/x",
+            "--data",
+            "hi",
+            "--stdin",
+        ])
+        .output()
+        .expect("run conflicting --data --stdin");
+    assert_eq!(conflict.status.code(), Some(2));
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_utf8 = OsString::from_vec(vec![0xff, 0xfe]);
+        let non_utf8 = Command::new(bin)
+            .arg(bad_utf8)
+            .output()
+            .expect("run non-utf8 arg");
+        assert_eq!(non_utf8.status.code(), Some(2));
+    }
 }

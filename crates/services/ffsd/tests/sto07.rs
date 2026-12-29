@@ -72,6 +72,48 @@ fn fos_926s_fos_du26_publication_rename_overflow_rescan_and_pl_build() {
             dropped_count,
         } if current_head_seq == root_hub.head_seq() && dropped_count == root_hub.head_seq()
     ));
+
+    // Regression: invalid paths and no-op self-renames fail closed without advancing head_seq,
+    // while normalized watch prefixes ("///", "/work/") still deliver matching events cleanly.
+    let seq_before = root_hub.head_seq();
+    for bad in ["", "relative/file.txt", "/a/../b", "/a//b", "/a\0b", "/a/"] {
+        let tx_bad = root_hub.prepare(ffsd::change_notify::PendingOp::Create {
+            path: bad.into(),
+            mode: 0o644,
+            data: b"bad".to_vec(),
+        });
+        assert!(root_hub.commit(tx_bad).is_err(), "bad path `{bad:?}` must fail");
+        assert!(root_hub.emit_server_changed(bad, "test").is_err());
+    }
+    let tx_self = root_hub.prepare(ffsd::change_notify::PendingOp::Rename {
+        old_path: "/top.txt".into(),
+        new_path: "/top.txt".into(),
+    });
+    assert!(root_hub.commit(tx_self).is_err());
+    assert_eq!(root_hub.head_seq(), seq_before);
+
+    let w_norm_root = root_hub.add_watch("///", false, 8);
+    let w_norm_dir = root_hub.add_watch("/work/", false, 8);
+    let tx_n1 = root_hub.prepare(ffsd::change_notify::PendingOp::Create {
+        path: "/root_child.txt".into(),
+        mode: 0o644,
+        data: b"r".to_vec(),
+    });
+    root_hub.commit(tx_n1).expect("commit root child");
+    let tx_n2 = root_hub.prepare(ffsd::change_notify::PendingOp::Create {
+        path: "/work/item.txt".into(),
+        mode: 0o644,
+        data: b"w".to_vec(),
+    });
+    root_hub.commit(tx_n2).expect("commit work item");
+    assert!(matches!(
+        root_hub.poll_watch(w_norm_root).expect("poll ///"),
+        ffsd::change_notify::DeliveryResult::Events(ref evs) if evs.len() == 1
+    ));
+    assert!(matches!(
+        root_hub.poll_watch(w_norm_dir).expect("poll /work/"),
+        ffsd::change_notify::DeliveryResult::Events(ref evs) if evs.len() == 1
+    ));
 }
 
 #[test]

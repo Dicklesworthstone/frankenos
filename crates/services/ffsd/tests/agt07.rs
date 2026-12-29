@@ -92,6 +92,38 @@ fn fos_nyqv_sibling_fork_index_isolation_and_auto_checkpoint_policy() {
             .read_file("tmp/a.txt")
             .is_err()
     );
+
+    // Regression: a conflicted `propose_merge` must fail closed WITHOUT leaking a spurious
+    // automatic undo checkpoint into the workspace.
+    reg.fork_workspace("ws-conflict", 30, 303, 65_536).unwrap();
+    reg.workspace_mut("ws-conflict")
+        .unwrap()
+        .branch
+        .write_at("src/lib.rs", 0, b"pub fn conflict_b() {}\n")
+        .unwrap();
+    let l1 = reg
+        .fencer_mut()
+        .acquire_lease("s-nyqv", "k-nyqv", 10, 101, "repo/main/**", 100)
+        .unwrap();
+    reg.workspace_mut("ws-1")
+        .unwrap()
+        .branch
+        .write_at("src/lib.rs", 0, b"pub fn conflict_a() {}\n")
+        .unwrap();
+    reg.propose_merge("p-nyqv-a", "ws-1").unwrap();
+    reg.run_checks("p-nyqv-a", default_checks(), false).unwrap();
+    reg.promote_proposal("p-nyqv-a", l1.token, 10, 101, None)
+        .unwrap();
+    assert_eq!(reg.workspace("ws-conflict").unwrap().checkpoints.len(), 0);
+    assert!(matches!(
+        reg.propose_merge("p-nyqv-conflict", "ws-conflict"),
+        Err(WorkspaceError::MergeConflictDetected(_))
+    ));
+    assert_eq!(
+        reg.workspace("ws-conflict").unwrap().checkpoints.len(),
+        0,
+        "conflicted propose_merge must not create a spurious undo checkpoint"
+    );
 }
 
 #[test]
@@ -330,6 +362,15 @@ fn fos_q3mj_check_manifest_owner_revalidation_merge_drivers_and_switch_power_cut
         .unwrap();
     assert_eq!(reg.target_head_digest(), rec2.new_target_head);
     assert_eq!(reg.target_files()["audit.log"].1, b"seed\none\ntwo\n");
+
+    // Regression: CheckManifest digest uses length-prefixed framing so a check containing `\n`
+    // cannot collide with two distinct checks.
+    let m_single = ffsd::workspace::CheckManifest::new(
+        "owner:main",
+        BTreeSet::from(["unit\nclippy".to_string()]),
+    );
+    let m_pair = ffsd::workspace::CheckManifest::new("owner:main", default_checks());
+    assert_ne!(m_single.manifest_digest, m_pair.manifest_digest);
 }
 
 #[test]
@@ -342,6 +383,14 @@ fn fos_fytb_stalled_seal_custody_survival_and_e2e_harness() {
         .branch
         .write_at("src/lib.rs", 0, b"pub fn sealed() {}\n")
         .unwrap();
+
+    // Regression: empty seal_id must fail closed before closing or freezing the workspace.
+    assert!(matches!(
+        reg.close_workspace_with_stalled_seal("ws-seal", "", 64),
+        Err(WorkspaceError::SealNotFound(_))
+    ));
+    assert!(!reg.workspace("ws-seal").unwrap().closed);
+    assert!(!reg.workspace("ws-seal").unwrap().branch.is_frozen());
 
     let stalled = reg
         .close_workspace_with_stalled_seal("ws-seal", "seal-1", 64)

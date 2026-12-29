@@ -37,6 +37,39 @@ fn fos_zhab_corpus_alteration_or_removal_detected_before_credit() {
         ops_tampered.verify_integrity(&reference),
         Err(FfsdError::CorpusMismatch(_))
     ));
+
+    // Regression: empty corpus, forged self-referential corpus_digest, widened allowed_prefixes,
+    // and duplicate workload names MUST all fail closed even when verified against themselves.
+    let empty = FrozenCorpus {
+        expected_count: 0,
+        workloads: Vec::new(),
+        corpus_digest: depotd::blake3_hex(b""),
+    };
+    assert!(matches!(
+        empty.verify_integrity(&empty),
+        Err(FfsdError::CorpusMismatch(_))
+    ));
+
+    let mut forged_digest = reference.clone();
+    forged_digest.corpus_digest = "blake3:0000000000000000000000000000000000000000000000000000000000000000".into();
+    assert!(matches!(
+        forged_digest.verify_integrity(&forged_digest),
+        Err(FfsdError::CorpusMismatch(_))
+    ));
+
+    let mut forged_prefix = reference.clone();
+    forged_prefix.workloads[0].allowed_prefixes.push(std::collections::BTreeMap::new());
+    assert!(matches!(
+        forged_prefix.verify_integrity(&forged_prefix),
+        Err(FfsdError::CorpusMismatch(_))
+    ));
+
+    let mut dup_name = reference.clone();
+    dup_name.workloads[1].name = dup_name.workloads[0].name.clone();
+    assert!(matches!(
+        dup_name.verify_integrity(&dup_name),
+        Err(FfsdError::CorpusMismatch(_))
+    ));
 }
 
 #[test]
@@ -55,6 +88,68 @@ fn fos_iyxc_exhaustive_write_and_flush_cuts_pass_and_omitted_cut_fails() {
     assert!(matches!(
         run_exhaustive_crash_campaign(&corpus, &corpus, Some(3)),
         Err(FfsdError::OmittedCutPoint(3))
+    ));
+    // Out-of-range omit requests MUST also fail closed rather than silently granting credit!
+    assert!(matches!(
+        run_exhaustive_crash_campaign(&corpus, &corpus, Some(0)),
+        Err(FfsdError::OmittedCutPoint(0))
+    ));
+    assert!(matches!(
+        run_exhaustive_crash_campaign(&corpus, &corpus, Some(999_999)),
+        Err(FfsdError::OmittedCutPoint(999_999))
+    ));
+
+    verify_crash_contract_clause_c_and_f_hardening(&corpus);
+}
+
+fn verify_crash_contract_clause_c_and_f_hardening(corpus: &FrozenCorpus) {
+    use ffsd::campaign::verify_crash_contract;
+    use ffsd::ext4::RecoveredState;
+    use std::collections::BTreeSet;
+
+    let wl = &corpus.workloads[0];
+    let known_bytes: BTreeSet<Vec<u8>> = wl
+        .allowed_prefixes
+        .iter()
+        .flat_map(|p| p.values().cloned())
+        .collect();
+    let files_at_2 = wl.allowed_prefixes[2].clone();
+    let valid_digest = RecoveredState::compute_namespace_digest(&files_at_2);
+    let valid_state = RecoveredState {
+        superblock_magic_valid: true,
+        mount_gen: 1,
+        watermark_lsn: 2,
+        committed_ops: vec![
+            (1, wl.ops[0].0.clone(), wl.ops[0].1.clone()),
+            (2, wl.ops[1].0.clone(), wl.ops[1].1.clone()),
+        ],
+        files: files_at_2,
+        namespace_digest: valid_digest,
+    };
+    assert!(verify_crash_contract(wl, &valid_state, 2, &known_bytes).is_ok());
+
+    // Planted-negative: non-contiguous LSN gap `(1, 3)` with length 2 MUST fail clause (f)!
+    let mut gapped = valid_state.clone();
+    gapped.committed_ops[1].0 = 3;
+    assert!(matches!(
+        verify_crash_contract(wl, &gapped, 2, &known_bytes),
+        Err(FfsdError::OracleViolation(msg)) if msg.contains("clause(f)")
+    ));
+
+    // Planted-negative: mismatched committed op_id at LSN 2 MUST fail clause (f)!
+    let mut wrong_op = valid_state.clone();
+    wrong_op.committed_ops[1].1 = "forged-op".into();
+    assert!(matches!(
+        verify_crash_contract(wl, &wrong_op, 2, &known_bytes),
+        Err(FfsdError::OracleViolation(msg)) if msg.contains("clause(f)")
+    ));
+
+    // Planted-negative: stale/tampered namespace_digest MUST fail clause (c)!
+    let mut bad_digest = valid_state;
+    bad_digest.namespace_digest = "blake3:deadbeef".into();
+    assert!(matches!(
+        verify_crash_contract(wl, &bad_digest, 2, &known_bytes),
+        Err(FfsdError::OracleViolation(msg)) if msg.contains("clause(c)")
     ));
 }
 
@@ -582,6 +677,192 @@ fn fos_3uj6m_1_crash_state_builder_unit_cases_sampling_and_journaled_control() {
     assert!(
         ctrl_mut.failed_subset_states + ctrl_mut.failed_torn_states > 0,
         "removing commit flush MUST fail at least one crash state: {ctrl_mut:?}"
+    );
+
+    verify_crash_state_builder_and_tiny_journal_hardening();
+}
+
+fn verify_crash_state_builder_and_tiny_journal_hardening() {
+    use depotd::blake3_hex;
+    use ffsd::crash_states::{
+        CrashStateKind, DEFAULT_SAMPLE_SIZE, EXHAUSTIVE_WRITE_LIMIT,
+        build_crash_states_from_trace, recover_tiny_journaled_copy,
+    };
+    use ffsd::device::BLOCK_SIZE;
+    use ffsd::recovery_binding::{BlockTraceEvent, TraceEventKind};
+    use std::collections::BTreeSet;
+
+    let make_w = |seq: usize, lba: u64, blk: [u8; BLOCK_SIZE]| BlockTraceEvent {
+        seq,
+        kind: TraceEventKind::WriteBlock,
+        lba: Some(lba),
+        byte_len: BLOCK_SIZE,
+        pre_block_digest: None,
+        post_block_digest: Some(blake3_hex(&blk)),
+        post_block_bytes: Some(blk.to_vec()),
+        flushed_durably: false,
+        sync_debt: 1,
+        op_id: format!("op-{seq}"),
+        client_id: "c1".into(),
+        op_name: "write".into(),
+        mount_gen: 1,
+        owner_pid: 1,
+        block_owner_device_id: "unit-dev".into(),
+        durable_prefix_digest: String::new(),
+    };
+    let make_f = |seq: usize| BlockTraceEvent {
+        seq,
+        kind: TraceEventKind::Flush,
+        lba: None,
+        byte_len: 0,
+        pre_block_digest: None,
+        post_block_digest: None,
+        post_block_bytes: None,
+        flushed_durably: true,
+        sync_debt: 0,
+        op_id: format!("fl-{seq}"),
+        client_id: "c1".into(),
+        op_name: "fsync".into(),
+        mount_gen: 1,
+        owner_pid: 1,
+        block_owner_device_id: "unit-dev".into(),
+        durable_prefix_digest: String::new(),
+    };
+
+    let base = vec![0x00u8; 70 * BLOCK_SIZE];
+
+    // 1. Out-of-bounds u64::MAX LBA fails closed with OutOfBounds.
+    let oob_evs = vec![make_w(1, u64::MAX, [0x11; BLOCK_SIZE]), make_f(2)];
+    assert!(matches!(
+        build_crash_states_from_trace(&base, &oob_evs, 1, DEFAULT_SAMPLE_SIZE),
+        Err(FfsdError::OutOfBounds(u64::MAX))
+    ));
+
+    // 2. Tampered post_block_digest fails closed.
+    let mut bad_dig = make_w(1, 0, [0x22; BLOCK_SIZE]);
+    bad_dig.post_block_digest = Some(blake3_hex(&[0x33; BLOCK_SIZE]));
+    assert!(matches!(
+        build_crash_states_from_trace(&base, &[bad_dig, make_f(2)], 1, DEFAULT_SAMPLE_SIZE),
+        Err(FfsdError::Io(_))
+    ));
+
+    // 3. Mismatched byte_len fails closed.
+    let mut bad_len = make_w(1, 0, [0x22; BLOCK_SIZE]);
+    bad_len.byte_len = BLOCK_SIZE - 1;
+    assert!(matches!(
+        build_crash_states_from_trace(&base, &[bad_len, make_f(2)], 1, DEFAULT_SAMPLE_SIZE),
+        Err(FfsdError::Io(_))
+    ));
+
+    // 4. Non-monotonic trace sequence fails closed.
+    let non_mono = vec![
+        make_w(2, 0, [0x11; BLOCK_SIZE]),
+        make_w(2, 1, [0x22; BLOCK_SIZE]),
+    ];
+    assert!(matches!(
+        build_crash_states_from_trace(&base, &non_mono, 1, DEFAULT_SAMPLE_SIZE),
+        Err(FfsdError::Io(_))
+    ));
+
+    // 5. Sampled group with m > 64 writes sets mask == 0 on every subset (no bit truncation collision).
+    let mut wide_evs = Vec::new();
+    for i in 0..66usize {
+        wide_evs.push(make_w(i + 1, i as u64, [(0x40 + i) as u8; BLOCK_SIZE]));
+    }
+    wide_evs.push(make_f(67));
+    let wide = build_crash_states_from_trace(&base, &wide_evs, 0xBEEF, 16).unwrap();
+    assert!(wide.any_sampled);
+    assert_eq!(wide.groups[0].subset_states.len(), 16);
+    let mut seen_sets = BTreeSet::new();
+    for st in &wide.groups[0].subset_states {
+        assert!(matches!(st.kind, CrashStateKind::Subset { .. }));
+        if let CrashStateKind::Subset { mask, write_indices } = &st.kind {
+            assert_eq!(*mask, 0, "m > 64 sampled subset must report mask=0");
+            assert!(seen_sets.insert(write_indices.clone()));
+        }
+    }
+
+    // 6. Clamped sample_size == 0 reports effective sample_size == 2 consistently.
+    let mut clamp_evs = Vec::new();
+    for i in 0..(EXHAUSTIVE_WRITE_LIMIT + 1) {
+        clamp_evs.push(make_w(i + 1, i as u64, [(0x10 + i) as u8; BLOCK_SIZE]));
+    }
+    clamp_evs.push(make_f(EXHAUSTIVE_WRITE_LIMIT + 2));
+    let clamped = build_crash_states_from_trace(&base, &clamp_evs, 99, 0).unwrap();
+    assert_eq!(clamped.sample_size, 2);
+    assert_eq!(clamped.groups[0].sample_size, Some(2));
+    assert_eq!(clamped.groups[0].subset_states.len(), 2);
+
+    // 7. Tiny journal recovery hardening: no stale-journal rollback, mismatched-seq or zero-seq ignored,
+    //    while torn home still replays valid committed journal.
+    let enc_home = |seq: u64, val: &[u8]| -> [u8; BLOCK_SIZE] {
+        let mut blk = [0u8; BLOCK_SIZE];
+        blk[0..8].copy_from_slice(b"TINYHOME");
+        blk[8..16].copy_from_slice(&seq.to_le_bytes());
+        blk[16..20].copy_from_slice(&(val.len() as u32).to_le_bytes());
+        blk[20..20 + val.len()].copy_from_slice(val);
+        let d = blake3_hex(&blk[..BLOCK_SIZE - 64]);
+        let hex = d.strip_prefix("blake3:").unwrap_or(&d).as_bytes();
+        blk[BLOCK_SIZE - 64..BLOCK_SIZE].copy_from_slice(&hex[..64]);
+        blk
+    };
+    let enc_jdat = |seq: u64, val: &[u8]| -> [u8; BLOCK_SIZE] {
+        let mut blk = [0u8; BLOCK_SIZE];
+        blk[0..8].copy_from_slice(b"TINYJDAT");
+        blk[8..16].copy_from_slice(&seq.to_le_bytes());
+        blk[16..20].copy_from_slice(&(val.len() as u32).to_le_bytes());
+        blk[20..20 + val.len()].copy_from_slice(val);
+        blk
+    };
+    let enc_jcmt = |seq: u64, committed: bool, jdat: &[u8; BLOCK_SIZE]| -> [u8; BLOCK_SIZE] {
+        let mut blk = [0u8; BLOCK_SIZE];
+        blk[0..8].copy_from_slice(b"TINYJCMT");
+        blk[8..16].copy_from_slice(&seq.to_le_bytes());
+        blk[16] = u8::from(committed);
+        let dd = blake3_hex(jdat);
+        let dhex = dd.strip_prefix("blake3:").unwrap_or(&dd).as_bytes();
+        blk[24..88].copy_from_slice(&dhex[..64]);
+        let cd = blake3_hex(&blk[..BLOCK_SIZE - 64]);
+        let chex = cd.strip_prefix("blake3:").unwrap_or(&cd).as_bytes();
+        blk[BLOCK_SIZE - 64..BLOCK_SIZE].copy_from_slice(&chex[..64]);
+        blk
+    };
+    let pack = |home: [u8; BLOCK_SIZE], jdat: [u8; BLOCK_SIZE], jcmt: [u8; BLOCK_SIZE]| -> Vec<u8> {
+        let mut img = vec![0u8; 4 * BLOCK_SIZE];
+        img[0..BLOCK_SIZE].copy_from_slice(&home);
+        img[BLOCK_SIZE..2 * BLOCK_SIZE].copy_from_slice(&jdat);
+        img[2 * BLOCK_SIZE..3 * BLOCK_SIZE].copy_from_slice(&jcmt);
+        img
+    };
+
+    let home_v3 = enc_home(3, b"HOME-V3");
+    let jdat_v2 = enc_jdat(2, b"OLD-V2");
+    let jcmt_v2 = enc_jcmt(2, true, &jdat_v2);
+    // Stale journal seq=2 MUST NOT overwrite newer intact home seq=3!
+    assert_eq!(
+        recover_tiny_journaled_copy(&pack(home_v3, jdat_v2, jcmt_v2)).unwrap(),
+        (3, b"HOME-V3".to_vec())
+    );
+    // Torn/corrupt home DOES replay valid committed journal seq=2.
+    let mut torn_home = home_v3;
+    torn_home[0] ^= 0xFF;
+    assert_eq!(
+        recover_tiny_journaled_copy(&pack(torn_home, jdat_v2, jcmt_v2)).unwrap(),
+        (2, b"OLD-V2".to_vec())
+    );
+    // Mismatched jcmt_seq != jdat_seq MUST NOT be replayed over intact home.
+    let home_v1 = enc_home(1, b"HOME-V1");
+    let jcmt_mismatch = enc_jcmt(5, true, &jdat_v2);
+    assert_eq!(
+        recover_tiny_journaled_copy(&pack(home_v1, jdat_v2, jcmt_mismatch)).unwrap(),
+        (1, b"HOME-V1".to_vec())
+    );
+    // Zero-seq journal MUST NOT be replayed.
+    let jdat_zero = enc_jdat(0, b"ZERO");
+    let jcmt_zero = enc_jcmt(0, true, &jdat_zero);
+    assert_eq!(
+        recover_tiny_journaled_copy(&pack(home_v1, jdat_zero, jcmt_zero)).unwrap(),
+        (1, b"HOME-V1".to_vec())
     );
 }
 

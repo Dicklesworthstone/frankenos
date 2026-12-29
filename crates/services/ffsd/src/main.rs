@@ -36,24 +36,38 @@ fn run_json_cmd(label: &str, res: Result<String, ffsd::device::FfsdError>) -> Ex
     }
 }
 
-fn parse_image_flag(rest: &[String]) -> Option<(PathBuf, Vec<String>)> {
+fn parse_image_flag(rest: &[String]) -> Result<(PathBuf, Vec<String>), String> {
     let mut img: Option<PathBuf> = None;
     let mut positional = Vec::new();
     let mut i = 0;
     while i < rest.len() {
         if rest[i] == "--image" {
+            if img.is_some() {
+                return Err("duplicate --image flag".to_owned());
+            }
             i += 1;
-            img = rest.get(i).map(PathBuf::from);
+            let Some(p) = rest.get(i) else {
+                return Err("missing --image value".to_owned());
+            };
+            img = Some(PathBuf::from(p));
         } else {
             positional.push(rest[i].clone());
         }
         i += 1;
     }
-    img.map(|p| (p, positional))
+    img.ok_or_else(|| "missing --image <path>".to_owned())
+        .map(|p| (p, positional))
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = Vec::new();
+    for raw in env::args_os().skip(1) {
+        let Some(s) = raw.to_str() else {
+            eprintln!("invalid non-UTF-8 command-line argument");
+            return ExitCode::from(2);
+        };
+        args.push(s.to_owned());
+    }
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
             "usage: ffsd <sto05 --image <path>|sto07|sto10|sto14|sto08|sto15|agt07|serve|client|ext4-format|ext4-mkdir|ext4-write|ext4-cat|ext4-ls|ext4-stat|ext4-rm|ext4-rmdir|ext4-mv|ext4-check>"
@@ -62,34 +76,75 @@ fn main() -> ExitCode {
     };
     match cmd.as_str() {
         "sto05" => {
-            let Some((path, _)) = parse_image_flag(rest) else {
-                eprintln!("missing --image <path>");
-                return ExitCode::from(2);
+            let (path, pos) = match parse_image_flag(rest) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return ExitCode::from(2);
+                }
             };
+            if !pos.is_empty() {
+                eprintln!("unexpected sto05 arg `{}`", pos[0]);
+                return ExitCode::from(2);
+            }
             run_json_cmd("sto05", run_sto05_integrated(&path))
         }
-        "sto07" => run_json_cmd("sto07", run_sto07_integrated()),
-        "sto10" => run_json_cmd("sto10", run_sto10_integrated()),
-        "sto14" => run_json_cmd("sto14", run_sto14_integrated()),
-        "sto08" => run_json_cmd("sto08", run_sto08_integrated()),
-        "sto15" => run_json_cmd("sto15", run_sto15_integrated()),
-        "agt07" => run_json_cmd("agt07", run_agt07_integrated()),
+        "sto07" | "sto10" | "sto14" | "sto08" | "sto15" | "agt07" => {
+            if !rest.is_empty() {
+                eprintln!("unexpected {cmd} arg `{}`", rest[0]);
+                return ExitCode::from(2);
+            }
+            match cmd.as_str() {
+                "sto07" => run_json_cmd("sto07", run_sto07_integrated()),
+                "sto10" => run_json_cmd("sto10", run_sto10_integrated()),
+                "sto14" => run_json_cmd("sto14", run_sto14_integrated()),
+                "sto08" => run_json_cmd("sto08", run_sto08_integrated()),
+                "sto15" => run_json_cmd("sto15", run_sto15_integrated()),
+                "agt07" => run_json_cmd("agt07", run_agt07_integrated()),
+                _ => unreachable!(),
+            }
+        }
         "serve" => {
             let mut image: Option<PathBuf> = None;
             let mut sock: Option<PathBuf> = None;
             let mut opts = ServeOptions::default_for_mount(1);
+            let mut seen_mount_gen = false;
+            let mut seen_profile = false;
+            let mut seen_source_rev = false;
+            let mut seen_max_clients = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--image" => {
+                        if image.is_some() {
+                            eprintln!("duplicate --image flag");
+                            return ExitCode::from(2);
+                        }
                         i += 1;
-                        image = rest.get(i).map(PathBuf::from);
+                        let Some(p) = rest.get(i) else {
+                            eprintln!("missing --image value");
+                            return ExitCode::from(2);
+                        };
+                        image = Some(PathBuf::from(p));
                     }
                     "--sock" => {
+                        if sock.is_some() {
+                            eprintln!("duplicate --sock flag");
+                            return ExitCode::from(2);
+                        }
                         i += 1;
-                        sock = rest.get(i).map(PathBuf::from);
+                        let Some(p) = rest.get(i) else {
+                            eprintln!("missing --sock value");
+                            return ExitCode::from(2);
+                        };
+                        sock = Some(PathBuf::from(p));
                     }
                     "--mount-gen" => {
+                        if seen_mount_gen {
+                            eprintln!("duplicate --mount-gen flag");
+                            return ExitCode::from(2);
+                        }
+                        seen_mount_gen = true;
                         i += 1;
                         let Some(g) = rest.get(i).and_then(|s| s.parse::<u64>().ok()) else {
                             eprintln!("invalid --mount-gen value");
@@ -98,6 +153,10 @@ fn main() -> ExitCode {
                         opts.mount_gen = g;
                     }
                     "--trace" => {
+                        if opts.trace_path.is_some() {
+                            eprintln!("duplicate --trace flag");
+                            return ExitCode::from(2);
+                        }
                         i += 1;
                         let Some(p) = rest.get(i) else {
                             eprintln!("missing --trace value");
@@ -106,6 +165,11 @@ fn main() -> ExitCode {
                         opts.trace_path = Some(PathBuf::from(p));
                     }
                     "--persistence-profile" => {
+                        if seen_profile {
+                            eprintln!("duplicate --persistence-profile flag");
+                            return ExitCode::from(2);
+                        }
+                        seen_profile = true;
                         i += 1;
                         let Some(prof) = rest.get(i).and_then(|s| PersistenceProfile::parse(s))
                         else {
@@ -117,6 +181,10 @@ fn main() -> ExitCode {
                         opts.persistence_profile = prof;
                     }
                     "--device-id" => {
+                        if opts.device_id.is_some() {
+                            eprintln!("duplicate --device-id flag");
+                            return ExitCode::from(2);
+                        }
                         i += 1;
                         let Some(d) = rest.get(i) else {
                             eprintln!("missing --device-id value");
@@ -125,6 +193,11 @@ fn main() -> ExitCode {
                         opts.device_id = Some(d.clone());
                     }
                     "--source-revision" => {
+                        if seen_source_rev {
+                            eprintln!("duplicate --source-revision flag");
+                            return ExitCode::from(2);
+                        }
+                        seen_source_rev = true;
                         i += 1;
                         let Some(rev) = rest.get(i) else {
                             eprintln!("missing --source-revision value");
@@ -133,6 +206,11 @@ fn main() -> ExitCode {
                         opts.source_revision = rev.clone();
                     }
                     "--max-clients" => {
+                        if seen_max_clients {
+                            eprintln!("duplicate --max-clients flag");
+                            return ExitCode::from(2);
+                        }
+                        seen_max_clients = true;
                         i += 1;
                         let Some(n) = rest.get(i).and_then(|s| s.parse::<usize>().ok()) else {
                             eprintln!("invalid --max-clients value");
@@ -167,35 +245,64 @@ fn main() -> ExitCode {
         }
         "client" => run_client_cmd(rest),
         "ext4-format" => {
-            let Some((path, pos)) = parse_image_flag(rest) else {
-                eprintln!(
-                    "usage: ffsd ext4-format --image <path> [--blocks <N>] [--journal-blocks <N>] [--label <name>]"
-                );
-                return ExitCode::from(2);
+            let (path, pos) = match parse_image_flag(rest) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!(
+                        "{msg}; usage: ffsd ext4-format --image <path> [--blocks <N>] [--journal-blocks <N>] [--label <name>]"
+                    );
+                    return ExitCode::from(2);
+                }
             };
             let mut blocks = DEFAULT_VOLUME_BLOCKS;
+            let mut seen_blocks = false;
             let mut journal_blocks = None;
             let mut label = "FrankenOS".to_string();
+            let mut seen_label = false;
             let mut i = 0;
             while i < pos.len() {
-                if pos[i] == "--blocks" {
-                    i += 1;
-                    let Some(n) = pos.get(i).and_then(|s| s.parse::<u32>().ok()) else {
-                        eprintln!("invalid --blocks value");
-                        return ExitCode::from(2);
-                    };
-                    blocks = n;
-                } else if pos[i] == "--journal-blocks" {
-                    i += 1;
-                    let Some(n) = pos.get(i).and_then(|s| s.parse::<u32>().ok()) else {
-                        eprintln!("invalid --journal-blocks value");
-                        return ExitCode::from(2);
-                    };
-                    journal_blocks = Some(n);
-                } else if pos[i] == "--label" {
-                    i += 1;
-                    if let Some(l) = pos.get(i) {
+                match pos[i].as_str() {
+                    "--blocks" => {
+                        if seen_blocks {
+                            eprintln!("duplicate --blocks flag");
+                            return ExitCode::from(2);
+                        }
+                        seen_blocks = true;
+                        i += 1;
+                        let Some(n) = pos.get(i).and_then(|s| s.parse::<u32>().ok()) else {
+                            eprintln!("invalid --blocks value");
+                            return ExitCode::from(2);
+                        };
+                        blocks = n;
+                    }
+                    "--journal-blocks" => {
+                        if journal_blocks.is_some() {
+                            eprintln!("duplicate --journal-blocks flag");
+                            return ExitCode::from(2);
+                        }
+                        i += 1;
+                        let Some(n) = pos.get(i).and_then(|s| s.parse::<u32>().ok()) else {
+                            eprintln!("invalid --journal-blocks value");
+                            return ExitCode::from(2);
+                        };
+                        journal_blocks = Some(n);
+                    }
+                    "--label" => {
+                        if seen_label {
+                            eprintln!("duplicate --label flag");
+                            return ExitCode::from(2);
+                        }
+                        seen_label = true;
+                        i += 1;
+                        let Some(l) = pos.get(i) else {
+                            eprintln!("missing --label value");
+                            return ExitCode::from(2);
+                        };
                         label = l.clone();
+                    }
+                    other => {
+                        eprintln!("unknown ext4-format arg `{other}`");
+                        return ExitCode::from(2);
                     }
                 }
                 i += 1;
@@ -224,12 +331,29 @@ fn main() -> ExitCode {
             }
         }
         "ext4-mkdir" => {
-            let Some((path, pos)) = parse_image_flag(rest) else {
-                eprintln!("usage: ffsd ext4-mkdir --image <path> [-p] <dir>");
-                return ExitCode::from(2);
+            let (path, pos) = match parse_image_flag(rest) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("{msg}; usage: ffsd ext4-mkdir --image <path> [-p] <dir>");
+                    return ExitCode::from(2);
+                }
             };
-            let parents = pos.iter().any(|a| a == "-p");
-            let Some(dir) = pos.iter().find(|a| *a != "-p") else {
+            let mut parents = false;
+            let mut dir: Option<&str> = None;
+            for arg in &pos {
+                if arg == "-p" {
+                    parents = true;
+                } else if arg.starts_with('-') {
+                    eprintln!("unknown ext4-mkdir flag `{arg}`");
+                    return ExitCode::from(2);
+                } else if dir.is_none() {
+                    dir = Some(arg.as_str());
+                } else {
+                    eprintln!("unexpected extra ext4-mkdir arg `{arg}`");
+                    return ExitCode::from(2);
+                }
+            }
+            let Some(dir) = dir else {
                 eprintln!("missing directory path");
                 return ExitCode::from(2);
             };
@@ -249,9 +373,14 @@ fn main() -> ExitCode {
             }
         }
         "ext4-write" => {
-            let Some((path, pos)) = parse_image_flag(rest) else {
-                eprintln!("usage: ffsd ext4-write --image <path> <file> [--data <text>|--stdin]");
-                return ExitCode::from(2);
+            let (path, pos) = match parse_image_flag(rest) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!(
+                        "{msg}; usage: ffsd ext4-write --image <path> <file> [--data <text>|--stdin]"
+                    );
+                    return ExitCode::from(2);
+                }
             };
             let mut target: Option<String> = None;
             let mut data: Option<Vec<u8>> = None;
@@ -259,14 +388,32 @@ fn main() -> ExitCode {
             let mut i = 0;
             while i < pos.len() {
                 if pos[i] == "--data" {
+                    if data.is_some() {
+                        eprintln!("duplicate --data flag");
+                        return ExitCode::from(2);
+                    }
                     i += 1;
-                    data = pos.get(i).map(|s| s.as_bytes().to_vec());
+                    let Some(val) = pos.get(i) else {
+                        eprintln!("missing --data value");
+                        return ExitCode::from(2);
+                    };
+                    data = Some(val.as_bytes().to_vec());
                 } else if pos[i] == "--stdin" {
                     read_stdin = true;
+                } else if pos[i].starts_with('-') {
+                    eprintln!("unknown ext4-write flag `{}`", pos[i]);
+                    return ExitCode::from(2);
                 } else if target.is_none() {
                     target = Some(pos[i].clone());
+                } else {
+                    eprintln!("unexpected extra ext4-write arg `{}`", pos[i]);
+                    return ExitCode::from(2);
                 }
                 i += 1;
+            }
+            if read_stdin && data.is_some() {
+                eprintln!("--data and --stdin cannot be combined");
+                return ExitCode::from(2);
             }
             let Some(file_path) = target else {
                 eprintln!("missing target file path");
@@ -293,14 +440,18 @@ fn main() -> ExitCode {
             }
         }
         "ext4-cat" => {
-            let Some((path, pos)) = parse_image_flag(rest) else {
+            let (path, pos) = match parse_image_flag(rest) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("{msg}; usage: ffsd ext4-cat --image <path> <file>");
+                    return ExitCode::from(2);
+                }
+            };
+            if pos.len() != 1 {
                 eprintln!("usage: ffsd ext4-cat --image <path> <file>");
                 return ExitCode::from(2);
-            };
-            let Some(file_path) = pos.first() else {
-                eprintln!("missing file path");
-                return ExitCode::from(2);
-            };
+            }
+            let file_path = &pos[0];
             match Ext4Volume::open_file(&path).and_then(|vol| vol.read_file(file_path)) {
                 Ok(bytes) => {
                     use std::io::Write as _;
@@ -317,10 +468,17 @@ fn main() -> ExitCode {
             }
         }
         "ext4-ls" => {
-            let Some((path, pos)) = parse_image_flag(rest) else {
+            let (path, pos) = match parse_image_flag(rest) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("{msg}; usage: ffsd ext4-ls --image <path> [dir]");
+                    return ExitCode::from(2);
+                }
+            };
+            if pos.len() > 1 {
                 eprintln!("usage: ffsd ext4-ls --image <path> [dir]");
                 return ExitCode::from(2);
-            };
+            }
             let dir = pos.first().map(String::as_str).unwrap_or("/");
             match Ext4Volume::open_file(&path).and_then(|vol| vol.list_dir(dir)) {
                 Ok(entries) => {
@@ -341,14 +499,18 @@ fn main() -> ExitCode {
             }
         }
         "ext4-stat" => {
-            let Some((path, pos)) = parse_image_flag(rest) else {
+            let (path, pos) = match parse_image_flag(rest) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("{msg}; usage: ffsd ext4-stat --image <path> <path>");
+                    return ExitCode::from(2);
+                }
+            };
+            if pos.len() != 1 {
                 eprintln!("usage: ffsd ext4-stat --image <path> <path>");
                 return ExitCode::from(2);
-            };
-            let Some(target) = pos.first() else {
-                eprintln!("missing target path");
-                return ExitCode::from(2);
-            };
+            }
+            let target = &pos[0];
             match Ext4Volume::open_file(&path).and_then(|vol| vol.stat(target)) {
                 Ok(st) => {
                     let kind = st.kind.as_str();
@@ -365,14 +527,18 @@ fn main() -> ExitCode {
             }
         }
         "ext4-rm" => {
-            let Some((path, pos)) = parse_image_flag(rest) else {
+            let (path, pos) = match parse_image_flag(rest) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("{msg}; usage: ffsd ext4-rm --image <path> <file>");
+                    return ExitCode::from(2);
+                }
+            };
+            if pos.len() != 1 {
                 eprintln!("usage: ffsd ext4-rm --image <path> <file>");
                 return ExitCode::from(2);
-            };
-            let Some(target) = pos.first() else {
-                eprintln!("missing file path");
-                return ExitCode::from(2);
-            };
+            }
+            let target = &pos[0];
             match Ext4Volume::open_file_for_write(&path).and_then(|mut vol| vol.unlink(target)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
@@ -382,14 +548,18 @@ fn main() -> ExitCode {
             }
         }
         "ext4-rmdir" => {
-            let Some((path, pos)) = parse_image_flag(rest) else {
+            let (path, pos) = match parse_image_flag(rest) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("{msg}; usage: ffsd ext4-rmdir --image <path> <dir>");
+                    return ExitCode::from(2);
+                }
+            };
+            if pos.len() != 1 {
                 eprintln!("usage: ffsd ext4-rmdir --image <path> <dir>");
                 return ExitCode::from(2);
-            };
-            let Some(target) = pos.first() else {
-                eprintln!("missing dir path");
-                return ExitCode::from(2);
-            };
+            }
+            let target = &pos[0];
             match Ext4Volume::open_file_for_write(&path).and_then(|mut vol| vol.rmdir(target)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
@@ -399,11 +569,14 @@ fn main() -> ExitCode {
             }
         }
         "ext4-mv" => {
-            let Some((path, pos)) = parse_image_flag(rest) else {
-                eprintln!("usage: ffsd ext4-mv --image <path> <src> <dst>");
-                return ExitCode::from(2);
+            let (path, pos) = match parse_image_flag(rest) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("{msg}; usage: ffsd ext4-mv --image <path> <src> <dst>");
+                    return ExitCode::from(2);
+                }
             };
-            if pos.len() < 2 {
+            if pos.len() != 2 {
                 eprintln!("usage: ffsd ext4-mv --image <path> <src> <dst>");
                 return ExitCode::from(2);
             }
@@ -418,10 +591,17 @@ fn main() -> ExitCode {
             }
         }
         "ext4-check" => {
-            let Some((path, _)) = parse_image_flag(rest) else {
-                eprintln!("usage: ffsd ext4-check --image <path>");
-                return ExitCode::from(2);
+            let (path, pos) = match parse_image_flag(rest) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("{msg}; usage: ffsd ext4-check --image <path>");
+                    return ExitCode::from(2);
+                }
             };
+            if !pos.is_empty() {
+                eprintln!("unexpected ext4-check arg `{}`", pos[0]);
+                return ExitCode::from(2);
+            }
             match Ext4Volume::open_file(&path).and_then(|vol| vol.fsck_validate()) {
                 Ok(rep) => {
                     println!(
@@ -453,7 +633,7 @@ fn main() -> ExitCode {
 
 fn run_client_cmd(rest: &[String]) -> ExitCode {
     let mut sock: Option<PathBuf> = None;
-    let mut client_id = String::from("default");
+    let mut client_id: Option<String> = None;
     let mut mount_gen: Option<u64> = None;
     let mut op_id: Option<String> = None;
     let mut json_output = false;
@@ -469,16 +649,34 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
     while i < rest.len() {
         match rest[i].as_str() {
             "--sock" => {
+                if sock.is_some() {
+                    eprintln!("duplicate --sock flag");
+                    return ExitCode::from(2);
+                }
                 i += 1;
-                sock = rest.get(i).map(PathBuf::from);
+                let Some(p) = rest.get(i) else {
+                    eprintln!("missing --sock value");
+                    return ExitCode::from(2);
+                };
+                sock = Some(PathBuf::from(p));
             }
             "--client" => {
-                i += 1;
-                if let Some(c) = rest.get(i) {
-                    client_id = c.clone();
+                if client_id.is_some() {
+                    eprintln!("duplicate --client flag");
+                    return ExitCode::from(2);
                 }
+                i += 1;
+                let Some(c) = rest.get(i) else {
+                    eprintln!("missing --client value");
+                    return ExitCode::from(2);
+                };
+                client_id = Some(c.clone());
             }
             "--mount-gen" => {
+                if mount_gen.is_some() {
+                    eprintln!("duplicate --mount-gen flag");
+                    return ExitCode::from(2);
+                }
                 i += 1;
                 let Some(g) = rest.get(i).and_then(|s| s.parse::<u64>().ok()) else {
                     eprintln!("invalid --mount-gen value");
@@ -487,13 +685,25 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
                 mount_gen = Some(g);
             }
             "--op-id" => {
+                if op_id.is_some() {
+                    eprintln!("duplicate --op-id flag");
+                    return ExitCode::from(2);
+                }
                 i += 1;
-                op_id = rest.get(i).cloned();
+                let Some(id) = rest.get(i) else {
+                    eprintln!("missing --op-id value");
+                    return ExitCode::from(2);
+                };
+                op_id = Some(id.clone());
             }
             "--json" => json_output = true,
             "-p" => parents = true,
             "--recursive" | "-r" => recursive = true,
             "--capacity" => {
+                if capacity.is_some() {
+                    eprintln!("duplicate --capacity flag");
+                    return ExitCode::from(2);
+                }
                 i += 1;
                 let Some(c) = rest.get(i).and_then(|s| s.parse::<u64>().ok()) else {
                     eprintln!("invalid --capacity value");
@@ -502,6 +712,10 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
                 capacity = Some(c);
             }
             "--max-events" => {
+                if max_events.is_some() {
+                    eprintln!("duplicate --max-events flag");
+                    return ExitCode::from(2);
+                }
                 i += 1;
                 let Some(m) = rest.get(i).and_then(|s| s.parse::<u64>().ok()) else {
                     eprintln!("invalid --max-events value");
@@ -510,6 +724,10 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
                 max_events = Some(m);
             }
             "--reason" => {
+                if reason.is_some() {
+                    eprintln!("duplicate --reason flag");
+                    return ExitCode::from(2);
+                }
                 i += 1;
                 let Some(r) = rest.get(i) else {
                     eprintln!("missing --reason value");
@@ -518,14 +736,31 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
                 reason = Some(r.clone());
             }
             "--data" => {
+                if data_arg.is_some() {
+                    eprintln!("duplicate --data flag");
+                    return ExitCode::from(2);
+                }
                 i += 1;
-                data_arg = rest.get(i).map(|s| s.as_bytes().to_vec());
+                let Some(val) = rest.get(i) else {
+                    eprintln!("missing --data value");
+                    return ExitCode::from(2);
+                };
+                data_arg = Some(val.as_bytes().to_vec());
             }
             "--stdin" => read_stdin = true,
+            other if other.starts_with("--") => {
+                eprintln!("unknown client flag `{other}`");
+                return ExitCode::from(2);
+            }
             other => positional.push(other.to_owned()),
         }
         i += 1;
     }
+    if read_stdin && data_arg.is_some() {
+        eprintln!("--data and --stdin cannot be combined");
+        return ExitCode::from(2);
+    }
+    let client_id = client_id.unwrap_or_else(|| String::from("default"));
     let Some(sock_path) = sock else {
         eprintln!(
             "usage: ffsd client --sock <path> [--client <id>] [--mount-gen <N>] [--op-id <key>] [--json] <ping|mkdir|write|append|cat|ls|stat|rm|rmdir|mv|fsync|check|watch-register|watch-poll|watch-close|lease-acquire|lease-release|lease-list|activations|cancel-client|shutdown> ..."
@@ -544,25 +779,41 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
     let mut lease_id: Option<u64> = None;
     let (op, path, dst, data_hex, target_client) = match op_raw.as_str() {
         "ping" | "fsync" | "check" | "activations" | "shutdown" => {
+            if !op_args.is_empty() {
+                eprintln!("unexpected extra arg `{}` for {op_raw}", op_args[0]);
+                return ExitCode::from(2);
+            }
             (op_raw.clone(), None, None, None, None)
         }
-        "trace-summary" => ("trace_summary".to_owned(), None, None, None, None),
-        "mkdir" | "cat" | "stat" | "rm" | "rmdir" => {
-            let Some(p) = op_args.first() else {
-                eprintln!("missing path for {op_raw}");
+        "trace-summary" => {
+            if !op_args.is_empty() {
+                eprintln!("unexpected extra arg `{}` for {op_raw}", op_args[0]);
                 return ExitCode::from(2);
-            };
-            (op_raw.clone(), Some(p.clone()), None, None, None)
+            }
+            ("trace_summary".to_owned(), None, None, None, None)
         }
-        "ls" => (
-            "ls".to_owned(),
-            Some(op_args.first().cloned().unwrap_or_else(|| "/".to_owned())),
-            None,
-            None,
-            None,
-        ),
+        "mkdir" | "cat" | "stat" | "rm" | "rmdir" => {
+            if op_args.len() != 1 {
+                eprintln!("usage: ffsd client --sock <path> {op_raw} <path>");
+                return ExitCode::from(2);
+            }
+            (op_raw.clone(), Some(op_args[0].clone()), None, None, None)
+        }
+        "ls" => {
+            if op_args.len() > 1 {
+                eprintln!("usage: ffsd client --sock <path> ls [path]");
+                return ExitCode::from(2);
+            }
+            (
+                "ls".to_owned(),
+                Some(op_args.first().cloned().unwrap_or_else(|| "/".to_owned())),
+                None,
+                None,
+                None,
+            )
+        }
         "mv" => {
-            if op_args.len() < 2 {
+            if op_args.len() != 2 {
                 eprintln!("usage: ffsd client --sock <path> mv <src> <dst>");
                 return ExitCode::from(2);
             }
@@ -575,10 +826,11 @@ fn run_client_cmd(rest: &[String]) -> ExitCode {
             )
         }
         "write" | "append" => {
-            let Some(p) = op_args.first() else {
-                eprintln!("missing path for {op_raw}");
+            if op_args.len() != 1 {
+                eprintln!("usage: ffsd client --sock <path> {op_raw} <path>");
                 return ExitCode::from(2);
-            };
+            }
+            let p = &op_args[0];
             let bytes = if read_stdin {
                 let mut buf = Vec::new();
                 if let Err(e) = io::stdin().read_to_end(&mut buf) {

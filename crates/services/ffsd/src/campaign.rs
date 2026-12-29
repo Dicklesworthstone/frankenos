@@ -228,7 +228,80 @@ impl FrozenCorpus {
         }
     }
 
-    /// Verify frozen corpus count and reference digests before awarding campaign credit (`fos-zhab`).
+    fn verify_self_consistent(&self) -> Result<(), FfsdError> {
+        if self.expected_count == 0 || self.workloads.is_empty() {
+            return Err(FfsdError::CorpusMismatch(
+                "frozen corpus must contain at least one workload".into(),
+            ));
+        }
+        if self.workloads.len() != self.expected_count {
+            return Err(FfsdError::CorpusMismatch(format!(
+                "corpus workload length {} does not match expected_count {}",
+                self.workloads.len(),
+                self.expected_count
+            )));
+        }
+        let mut seen_names = BTreeSet::new();
+        let mut corpus_preimage = String::new();
+        for (idx, wl) in self.workloads.iter().enumerate() {
+            if wl.name.is_empty() || !seen_names.insert(wl.name.as_str()) {
+                return Err(FfsdError::CorpusMismatch(format!(
+                    "workload #{idx} has empty or duplicate name `{}`",
+                    wl.name
+                )));
+            }
+            let mut state = BTreeMap::new();
+            let mut expected_prefixes = vec![state.clone()];
+            let mut expected_milestones = Vec::new();
+            for (op_idx, (_, op, sync_now)) in wl.ops.iter().enumerate() {
+                RecoveredState::apply_op(&mut state, op);
+                expected_prefixes.push(state.clone());
+                if *sync_now
+                    && let JournalOp::CreateWrite {
+                        name: fname,
+                        content,
+                        synced: true,
+                    } = op
+                {
+                    expected_milestones.push((op_idx + 1, fname.clone(), content.clone()));
+                }
+            }
+            if wl.allowed_prefixes != expected_prefixes {
+                return Err(FfsdError::CorpusMismatch(format!(
+                    "workload #{idx} (`{}`) allowed_prefixes do not match ops replay",
+                    wl.name
+                )));
+            }
+            if wl.synced_milestones != expected_milestones {
+                return Err(FfsdError::CorpusMismatch(format!(
+                    "workload #{idx} (`{}`) synced_milestones do not match synced ops",
+                    wl.name
+                )));
+            }
+            let expected_final = RecoveredState::compute_namespace_digest(&state);
+            if wl.expected_final_digest != expected_final {
+                return Err(FfsdError::CorpusMismatch(format!(
+                    "workload #{idx} (`{}`) expected_final_digest mismatch: expected {expected_final}, got {}",
+                    wl.name, wl.expected_final_digest
+                )));
+            }
+            corpus_preimage.push_str(&wl.name);
+            corpus_preimage.push(':');
+            corpus_preimage.push_str(&expected_final);
+            corpus_preimage.push('\n');
+        }
+        let recomputed_digest = blake3_hex(corpus_preimage.as_bytes());
+        if self.corpus_digest != recomputed_digest {
+            return Err(FfsdError::CorpusMismatch(format!(
+                "corpus digest inconsistent with workloads: expected {recomputed_digest}, got {}",
+                self.corpus_digest
+            )));
+        }
+        Ok(())
+    }
+
+    /// Verify frozen corpus count, internal self-consistency, and reference digests before awarding
+    /// campaign credit (`fos-zhab`).
     pub fn verify_integrity(&self, reference: &FrozenCorpus) -> Result<(), FfsdError> {
         if self.expected_count != reference.expected_count
             || self.workloads.len() != reference.expected_count
@@ -259,6 +332,7 @@ impl FrozenCorpus {
                 reference.corpus_digest, self.corpus_digest
             )));
         }
+        self.verify_self_consistent()?;
         Ok(())
     }
 }
@@ -304,9 +378,16 @@ pub fn verify_crash_contract(
         }
     }
     // (c) Namespace state MUST match the exact allowed contiguous journal prefix at `watermark_lsn`!
-    let matches_prefix = workload
-        .allowed_prefixes
-        .get(recovered.watermark_lsn as usize)
+    let recomputed_digest = RecoveredState::compute_namespace_digest(&recovered.files);
+    if recovered.namespace_digest != recomputed_digest {
+        return Err(FfsdError::OracleViolation(format!(
+            "clause(c): recovered namespace_digest `{}` disagrees with files `{recomputed_digest}`",
+            recovered.namespace_digest
+        )));
+    }
+    let matches_prefix = usize::try_from(recovered.watermark_lsn)
+        .ok()
+        .and_then(|idx| workload.allowed_prefixes.get(idx))
         == Some(&recovered.files);
     if !matches_prefix {
         return Err(FfsdError::OracleViolation(format!(
@@ -339,6 +420,22 @@ pub fn verify_crash_contract(
             "clause(f): non-contiguous journal commit prefix".into(),
         ));
     }
+    for (idx, (lsn, op_id, op)) in recovered.committed_ops.iter().enumerate() {
+        let expected_lsn = (idx as u64) + 1;
+        if *lsn != expected_lsn {
+            return Err(FfsdError::OracleViolation(format!(
+                "clause(f): journal commit gap at index {idx}: expected lsn {expected_lsn}, got {lsn}"
+            )));
+        }
+        match workload.ops.get(idx) {
+            Some((exp_id, exp_op, _)) if exp_id == op_id && exp_op == op => {}
+            _ => {
+                return Err(FfsdError::OracleViolation(format!(
+                    "clause(f): committed op at lsn {lsn} (`{op_id}`) does not match workload prefix"
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -366,18 +463,15 @@ pub fn run_exhaustive_crash_campaign(
         let initial_img = srv.device().snapshot_durable_bytes()?;
         let base_ops = srv.device().history().len();
 
-        let mut known_bytes = BTreeSet::new();
+        // Derive known written/truncated file payloads directly from the verified prefix states
+        // so truncating one file never admits forged truncated slices of unrelated files.
+        let known_bytes: BTreeSet<Vec<u8>> = workload
+            .allowed_prefixes
+            .iter()
+            .flat_map(|prefix| prefix.values().cloned())
+            .collect();
         let mut commit_flush_rel_seqs: Vec<(usize, u64)> = Vec::new();
         for (op_idx, (op_id, op, sync_now)) in workload.ops.iter().enumerate() {
-            if let JournalOp::CreateWrite { content, .. } = op {
-                known_bytes.insert(content.clone());
-            } else if let JournalOp::Truncate { new_len, .. } = op {
-                for existing in known_bytes.clone() {
-                    let mut t = existing;
-                    t.resize(*new_len, 0);
-                    known_bytes.insert(t);
-                }
-            }
             srv.prepare_private("campaign", 1, op_id, op.clone())?;
             srv.publish_private(op_id, *sync_now)?;
             if *sync_now {
@@ -398,13 +492,20 @@ pub fn run_exhaustive_crash_campaign(
         let workload_ops = &history[base_ops..];
         let total_wl_ops = workload_ops.len();
 
-        // Permutations: (persist_jdata, persist_marker, persist_home, tear_last)
+        // Permutations: all 2^3 subsets of (persist_jdata, persist_marker, persist_home)
+        // plus torn-last-write combinations for journal data, commit marker, and home sectors.
         let perms = [
             (false, false, false, false),
             (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
             (true, true, false, false),
-            (true, true, true, false),
+            (true, false, true, false),
             (false, true, true, false),
+            (true, true, true, false),
+            (true, false, false, true),
+            (false, true, false, true),
+            (true, true, false, true),
             (true, true, true, true),
         ];
 
@@ -436,7 +537,11 @@ pub fn run_exhaustive_crash_campaign(
                 {
                     oracle_failures.push(format!("{}@cut{cut_rel}: {e}", workload.name));
                 }
-                digest_acc.push_str(&rec.namespace_digest[7..15]);
+                let dig = rec
+                    .namespace_digest
+                    .strip_prefix("blake3:")
+                    .unwrap_or(&rec.namespace_digest);
+                digest_acc.push_str(dig.get(..8).unwrap_or(dig));
             }
             total_cuts_executed += 1;
         }
@@ -444,6 +549,9 @@ pub fn run_exhaustive_crash_campaign(
 
     if !omitted_cuts.is_empty() {
         return Err(FfsdError::OmittedCutPoint(omitted_cuts[0]));
+    }
+    if let Some(requested_omit) = omit_cut_index {
+        return Err(FfsdError::OmittedCutPoint(requested_omit));
     }
     let campaign_credit_granted = oracle_failures.is_empty()
         && total_cuts_executed == total_cuts_expected
@@ -500,19 +608,17 @@ pub fn run_dishonest_flush_replica_check() -> Result<(bool, bool, u64), FfsdErro
     srv_r.device_mut().crash_power_cut();
 
     let audit = audit_replica_placement(srv_p.device(), srv_r.device())?;
-    let rec_p = recover_ext4_image(&srv_p.device().snapshot_durable_bytes()?)?;
-    let rec_r = recover_ext4_image(&srv_r.device().snapshot_durable_bytes()?)?;
+    let p_durable = srv_p.device().snapshot_durable_bytes()?;
+    let r_durable = srv_r.device().snapshot_durable_bytes()?;
+    let rec_p = recover_ext4_image(&p_durable)?;
+    let rec_r = recover_ext4_image(&r_durable)?;
     let primary_lost_commit = rec_p.watermark_lsn == 0 && !rec_p.files.contains_key("critical.db");
     let replica_recovered = primary_lost_commit
         && audit.independent_domains
         && audit.durability_credit_granted
+        && r_durable.len() == TOTAL_BLOCKS * BLOCK_SIZE
         && rec_r.watermark_lsn == 1
         && rec_r.files.get("critical.db").map(Vec::as_slice) == Some(b"committed-payload");
 
-    // Verify zero image size drift.
-    debug_assert_eq!(
-        srv_r.device().snapshot_durable_bytes()?.len(),
-        TOTAL_BLOCKS * BLOCK_SIZE
-    );
     Ok((same_rejected, replica_recovered, rec_r.watermark_lsn))
 }

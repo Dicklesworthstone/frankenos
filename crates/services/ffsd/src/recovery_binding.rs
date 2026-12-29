@@ -1801,6 +1801,41 @@ pub fn evaluate_concurrent_partial_order(
         };
     }
 
+    // Reject impossible self-contradictory intervals (`invoke_order > complete_order`) and
+    // fail closed (`DidNotRun`) when any operation lacks the expected content/destination
+    // needed to project its effect onto the namespace.
+    for call in calls {
+        if let (Some(inv), Some(comp)) = (call.invoke_order, call.complete_order)
+            && inv > comp
+        {
+            return ConcurrentOrderResult {
+                status: CheckStatus::Failed,
+                commuted_independent_pair: false,
+                overlapping_same_path: false,
+                legal_linearizations_matching: 0,
+                distinct_possible_namespaces: 0,
+                chosen_order: Vec::new(),
+                reason: Some("invalid_call_interval:invoke_order_after_complete_order".to_owned()),
+            };
+        }
+        let op_n = call.op_name.as_deref().unwrap_or("write");
+        if (matches!(op_n, "write" | "append") && call.expected_content.is_none())
+            || (op_n == "mv" && call.dst_path.is_none())
+        {
+            return ConcurrentOrderResult {
+                status: CheckStatus::DidNotRun,
+                commuted_independent_pair: false,
+                overlapping_same_path: false,
+                legal_linearizations_matching: 0,
+                distinct_possible_namespaces: 0,
+                chosen_order: Vec::new(),
+                reason: Some(
+                    "unchecked_operation_missing_expected_content_or_dst".to_owned(),
+                ),
+            };
+        }
+    }
+
     // Precedence edge `i -> j` iff `calls[i].complete_order < calls[j].invoke_order`.
     let mut must_precede = vec![vec![false; n]; n];
     for (i, row) in must_precede.iter_mut().enumerate() {
@@ -1879,16 +1914,37 @@ pub fn evaluate_concurrent_partial_order(
 
     let mut distinct_ns: BTreeSet<BTreeMap<String, Vec<u8>>> = BTreeSet::new();
     let mut matching_orders: Vec<Vec<usize>> = Vec::new();
+    let mut any_unchecked = false;
     for ord in &all_orders {
         let mut ns = BTreeMap::new();
+        let mut order_checked = true;
         for &idx in ord {
             let op_n = calls[idx].op_name.as_deref().unwrap_or("write");
-            apply_effect_to_namespace(&mut ns, &calls[idx], op_n);
+            if !apply_effect_to_namespace(&mut ns, &calls[idx], op_n) {
+                order_checked = false;
+                any_unchecked = true;
+                break;
+            }
+        }
+        if !order_checked {
+            continue;
         }
         if &ns == observed_files {
             matching_orders.push(ord.clone());
         }
         distinct_ns.insert(ns);
+    }
+
+    if distinct_ns.is_empty() && any_unchecked {
+        return ConcurrentOrderResult {
+            status: CheckStatus::DidNotRun,
+            commuted_independent_pair,
+            overlapping_same_path,
+            legal_linearizations_matching: 0,
+            distinct_possible_namespaces: 0,
+            chosen_order: Vec::new(),
+            reason: Some("unchecked_operation_missing_expected_content_or_source".to_owned()),
+        };
     }
 
     if matching_orders.is_empty() {
@@ -2719,8 +2775,23 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
                         .and_then(|span_bytes| {
                             crate::ext4_fs::Ext4Volume::open_bytes(&span_bytes).ok()
                         })
-                        .and_then(|span_vol| span_vol.read_file(&ack.path).ok())
-                        .is_some_and(|got| got.as_slice() == exp_bytes.as_slice());
+                        .and_then(|span_vol| {
+                            if let Some(ref dst) = ack.dst_path {
+                                if dst != &ack.path && span_vol.read_file(&ack.path).is_ok() {
+                                    return Some(false);
+                                }
+                                span_vol
+                                    .read_file(dst)
+                                    .ok()
+                                    .map(|got| got.as_slice() == exp_bytes.as_slice())
+                            } else {
+                                span_vol
+                                    .read_file(&ack.path)
+                                    .ok()
+                                    .map(|got| got.as_slice() == exp_bytes.as_slice())
+                            }
+                        })
+                        .unwrap_or(false);
                     if !matched {
                         rejections.push(RejectionReason::JointRelationMismatch {
                             detail: format!(
@@ -2905,23 +2976,35 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
 
     let mut replica_covered_dishonest_primary = false;
     if let Some(ref replica) = bundle.replica {
-        if replica.device_id == bundle.stream.block_owner_device_id {
+        if replica.device_id.trim().is_empty()
+            || replica.device_id == bundle.stream.block_owner_device_id
+        {
             rejections.push(RejectionReason::SameDomainReplicaForbidden {
                 device_id: replica.device_id.clone(),
             });
-        } else if replica.structural_valid {
+        } else if bundle.stream.persistence_profile == PersistenceProfile::DishonestDropFlushes
+            && replica.structural_valid
+            && !unchecked_evidence_dnr
+        {
             let all_ack_preserved = if use_projected_namespace {
                 replica.recovered_files == expected_namespace
             } else {
-                bundle.acknowledged_ops.iter().all(|ack| {
-                    if !ack.sync_acknowledged {
-                        return true;
-                    }
-                    match &ack.expected_content {
-                        Some(exp) => replica.recovered_files.get(&ack.path) == Some(exp),
-                        None => !replica.recovered_files.contains_key(&ack.path),
-                    }
-                })
+                bundle.acknowledged_ops.iter().any(|a| a.sync_acknowledged)
+                    && bundle.acknowledged_ops.iter().all(|ack| {
+                        if !ack.sync_acknowledged {
+                            return true;
+                        }
+                        match (&ack.expected_content, &ack.dst_path) {
+                            (Some(exp), Some(dst)) => {
+                                (dst == &ack.path
+                                    || !replica.recovered_files.contains_key(&ack.path))
+                                    && replica.recovered_files.get(dst) == Some(exp)
+                            }
+                            (Some(exp), None) => replica.recovered_files.get(&ack.path) == Some(exp),
+                            (None, Some(_)) => false,
+                            (None, None) => !replica.recovered_files.contains_key(&ack.path),
+                        }
+                    })
             };
             replica_covered_dishonest_primary = all_ack_preserved;
         }
@@ -3360,6 +3443,192 @@ mod tests {
             "expected JointRelationMismatch for corrupt span flush cut, got: {:?}",
             judgment.rejections
         );
+
+        // Under HonestSyncAll, an independent replica must NEVER mask LostAcknowledgedWrite
+        // on a primary whose cut image lost the file.
+        let mut honest_vol = Ext4Volume::format_memory(64, "HONEST1").expect("format");
+        let h_base = honest_vol.to_bytes();
+        honest_vol
+            .attach_observer(
+                "rev-honest",
+                "unix-socket",
+                EmbeddingKind::Hosted,
+                PersistenceProfile::HonestSyncAll,
+                "dev-primary",
+                1,
+                None,
+                true,
+            )
+            .expect("attach");
+        honest_vol.set_active_op("op-h1".into(), "c1".into(), "write".into(), 1);
+        honest_vol.write_file("/a.txt", b"GOOD-A").expect("write");
+        honest_vol.clear_active_op();
+        let h_cut = honest_vol.to_bytes();
+        let h_stream = honest_vol.trace_recorder().expect("rec").stream().clone();
+        let h_det = inspect_block_boundary(&h_base);
+        let lost_primary_reader = IndependentReaderReport {
+            reader_kind: ReaderKind::CrossProcessSpecObserver,
+            reader_tool: "sto_recovery_judge.py".to_owned(),
+            status: CheckStatus::Passed,
+            reason: None,
+            source_revision: "rev-honest".to_owned(),
+            image_digest: blake3_hex(&h_cut),
+            detected_format: h_det.format_id().to_owned(),
+            structural_valid: true,
+            recovered_files: BTreeMap::new(),
+        };
+        let mut repl_files = BTreeMap::new();
+        repl_files.insert("/a.txt".to_owned(), b"GOOD-A".to_vec());
+        let honest_lost_bundle = RecoveryEvidenceBundle {
+            declared_source_revision: "rev-honest".to_owned(),
+            declared_engine: BackendEngine::ServedExt4Fs,
+            declared_features: h_det.features_string(),
+            declared_transport: "unix-socket".to_owned(),
+            declared_embedding: EmbeddingKind::Hosted,
+            declared_format: h_det.format_id().to_owned(),
+            declared_geometry: h_det.geometry_tag(),
+            declared_mount_gen: 1,
+            declared_owner_pid: std::process::id(),
+            declared_serving_instance_id: None,
+            declared_run_id: None,
+            base_image_bytes: &h_base,
+            cut_image_bytes: &h_cut,
+            stream: &h_stream,
+            cut_index: h_stream.events.len(),
+            executed_cut_indices: None,
+            executed_cuts: None,
+            acknowledged_ops: vec![ClientAckRecord::file_write(
+                "op-h1",
+                "c1",
+                1,
+                "/a.txt",
+                b"GOOD-A".to_vec(),
+                true,
+            )],
+            independent_client_log: None,
+            reader_report: Some(lost_primary_reader),
+            replica: Some(ReplicaEvidence {
+                device_id: "dev-replica".to_owned(),
+                recovered_files: repl_files,
+                structural_valid: true,
+            }),
+            asserted_receipt_digest: None,
+        };
+        let j_honest_lost = evaluate_recovery_evidence(&honest_lost_bundle);
+        assert_eq!(
+            j_honest_lost.status,
+            CheckStatus::Failed,
+            "HonestSyncAll primary losing a write must fail even when a replica has the file: {j_honest_lost:?}"
+        );
+        assert!(
+            !j_honest_lost.hosted_served_recovery_credit
+                && !j_honest_lost.independent_recovery_credit,
+            "lost HonestSyncAll primary must earn zero recovery credit: {j_honest_lost:?}"
+        );
+        assert!(
+            j_honest_lost
+                .rejections
+                .iter()
+                .any(|r| matches!(r, RejectionReason::LostAcknowledgedWrite { .. })),
+            "expected LostAcknowledgedWrite on HonestSyncAll primary: {:?}",
+            j_honest_lost.rejections
+        );
+
+        // Under DishonestDropFlushes, blank replica device_id must be rejected and a rename
+        // replica must satisfy the destination path (not the stale pre-rename source path).
+        let mut mv_vol = Ext4Volume::format_memory(64, "DISHMV").expect("format");
+        mv_vol.write_file("/src.txt", b"RENAMED").expect("seed");
+        let mv_base = mv_vol.to_bytes();
+        mv_vol
+            .attach_observer(
+                "rev-dmv",
+                "unix-socket",
+                EmbeddingKind::Hosted,
+                PersistenceProfile::DishonestDropFlushes,
+                "dev-dish-prim",
+                1,
+                None,
+                true,
+            )
+            .expect("attach");
+        mv_vol.set_active_op("op-dmv".into(), "c1".into(), "mv".into(), 1);
+        mv_vol.rename("/src.txt", "/dst.txt").expect("rename");
+        mv_vol.clear_active_op();
+        let mv_stream = mv_vol.trace_recorder().expect("rec").stream().clone();
+        let mv_det = inspect_block_boundary(&mv_base);
+        let mut mv_ack = ClientAckRecord::rename("op-dmv", "c1", 1, "/src.txt", "/dst.txt", true);
+        mv_ack.expected_content = Some(b"RENAMED".to_vec());
+        let mv_reader = IndependentReaderReport {
+            reader_kind: ReaderKind::CrossProcessSpecObserver,
+            reader_tool: "sto_recovery_judge.py".to_owned(),
+            status: CheckStatus::Passed,
+            reason: None,
+            source_revision: "rev-dmv".to_owned(),
+            image_digest: blake3_hex(&mv_base),
+            detected_format: mv_det.format_id().to_owned(),
+            structural_valid: true,
+            recovered_files: BTreeMap::from([("/src.txt".to_owned(), b"RENAMED".to_vec())]),
+        };
+        let mut dish_mv_bundle = RecoveryEvidenceBundle {
+            declared_source_revision: "rev-dmv".to_owned(),
+            declared_engine: BackendEngine::ServedExt4Fs,
+            declared_features: mv_det.features_string(),
+            declared_transport: "unix-socket".to_owned(),
+            declared_embedding: EmbeddingKind::Hosted,
+            declared_format: mv_det.format_id().to_owned(),
+            declared_geometry: mv_det.geometry_tag(),
+            declared_mount_gen: 1,
+            declared_owner_pid: std::process::id(),
+            declared_serving_instance_id: None,
+            declared_run_id: None,
+            base_image_bytes: &mv_base,
+            cut_image_bytes: &mv_base,
+            stream: &mv_stream,
+            cut_index: mv_stream.events.len(),
+            executed_cut_indices: None,
+            executed_cuts: None,
+            acknowledged_ops: vec![mv_ack],
+            independent_client_log: None,
+            reader_report: Some(mv_reader),
+            replica: Some(ReplicaEvidence {
+                device_id: "   ".to_owned(),
+                recovered_files: BTreeMap::from([("/dst.txt".to_owned(), b"RENAMED".to_vec())]),
+                structural_valid: true,
+            }),
+            asserted_receipt_digest: None,
+        };
+        let j_blank_id = evaluate_recovery_evidence(&dish_mv_bundle);
+        assert_eq!(j_blank_id.status, CheckStatus::Failed);
+        assert!(
+            j_blank_id
+                .rejections
+                .iter()
+                .any(|r| matches!(r, RejectionReason::SameDomainReplicaForbidden { .. })),
+            "blank replica device_id must fail closed: {:?}",
+            j_blank_id.rejections
+        );
+        dish_mv_bundle.replica = Some(ReplicaEvidence {
+            device_id: "dev-dish-repl".to_owned(),
+            recovered_files: BTreeMap::from([("/src.txt".to_owned(), b"RENAMED".to_vec())]),
+            structural_valid: true,
+        });
+        let j_stale_src = evaluate_recovery_evidence(&dish_mv_bundle);
+        assert_eq!(
+            j_stale_src.status,
+            CheckStatus::Failed,
+            "replica holding pre-rename source instead of destination must fail: {j_stale_src:?}"
+        );
+        dish_mv_bundle.replica = Some(ReplicaEvidence {
+            device_id: "dev-dish-repl".to_owned(),
+            recovered_files: BTreeMap::from([("/dst.txt".to_owned(), b"RENAMED".to_vec())]),
+            structural_valid: true,
+        });
+        let j_good_dst = evaluate_recovery_evidence(&dish_mv_bundle);
+        assert_eq!(
+            j_good_dst.status,
+            CheckStatus::Passed,
+            "independent replica holding renamed destination must pass under DishonestDropFlushes: {j_good_dst:?}"
+        );
     }
 
     #[test]
@@ -3466,6 +3735,76 @@ mod tests {
                 .any(|r| matches!(r, RejectionReason::UncheckedOperationEvidence { .. })),
             "expected UncheckedOperationEvidence, got: {:?}",
             judgment.rejections
+        );
+
+        // Supplying expected_content on the rename ack with a matching destination reader
+        // must verify the renamed destination (not the removed source) at span flush cut.
+        let mut checked_mv = ClientAckRecord::rename("op-mv", "c1", 1, "/src.txt", "/dst.txt", true);
+        checked_mv.expected_content = Some(b"VALUABLE".to_vec());
+        let checked_reader = IndependentReaderReport {
+            reader_kind: ReaderKind::CrossProcessSpecObserver,
+            reader_tool: "sto_recovery_judge.py".to_owned(),
+            status: CheckStatus::Passed,
+            reason: None,
+            source_revision: "rev-mv".to_owned(),
+            image_digest: blake3_hex(&cut_bytes),
+            detected_format: det.format_id().to_owned(),
+            structural_valid: true,
+            recovered_files: BTreeMap::from([("/dst.txt".to_owned(), b"VALUABLE".to_vec())]),
+        };
+        let mut checked_bundle = bundle;
+        checked_bundle.acknowledged_ops = vec![checked_mv];
+        checked_bundle.reader_report = Some(checked_reader);
+        let j_checked_mv = evaluate_recovery_evidence(&checked_bundle);
+        assert_eq!(
+            j_checked_mv.status,
+            CheckStatus::Passed,
+            "rename ack with expected_content must verify destination at span flush cut: {j_checked_mv:?}"
+        );
+
+        // Concurrent partial-order judge must fail closed on hollow writes, unchecked renames,
+        // and self-contradictory `invoke_order > complete_order` intervals.
+        let hollow_call = ClientAckRecord {
+            op_id: "op-h".to_owned(),
+            client_id: "c1".to_owned(),
+            mount_gen: 1,
+            path: "/hollow.txt".to_owned(),
+            expected_content: None,
+            sync_acknowledged: true,
+            op_name: Some("write".to_owned()),
+            dst_path: None,
+            byte_len: Some(0),
+            flags: String::new(),
+            outcome: ClientAttemptOutcome::Applied,
+            invoke_order: Some(1),
+            complete_order: Some(2),
+        };
+        let r_hollow = evaluate_concurrent_partial_order(&[hollow_call], &BTreeMap::new(), None);
+        assert_eq!(
+            r_hollow.status,
+            CheckStatus::DidNotRun,
+            "hollow write must not silently pass partial-order check: {r_hollow:?}"
+        );
+        let lone_mv = ClientAckRecord::rename("op-m", "c1", 1, "/old", "/new", true);
+        let r_lone_mv = evaluate_concurrent_partial_order(&[lone_mv], &BTreeMap::new(), None);
+        assert_eq!(
+            r_lone_mv.status,
+            CheckStatus::DidNotRun,
+            "unchecked rename of unseeded source must return DidNotRun: {r_lone_mv:?}"
+        );
+        let mut bad_interval =
+            ClientAckRecord::file_write("op-bad", "c1", 1, "/x", b"x".to_vec(), true);
+        bad_interval.invoke_order = Some(5);
+        bad_interval.complete_order = Some(2);
+        let r_bad_interval = evaluate_concurrent_partial_order(
+            &[bad_interval],
+            &BTreeMap::from([("/x".to_owned(), b"x".to_vec())]),
+            None,
+        );
+        assert_eq!(
+            r_bad_interval.status,
+            CheckStatus::Failed,
+            "invoke_order > complete_order must fail closed: {r_bad_interval:?}"
         );
     }
 

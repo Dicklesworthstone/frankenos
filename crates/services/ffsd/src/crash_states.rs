@@ -91,8 +91,9 @@ fn splitmix64_next(state: &mut u64) -> u64 {
 }
 
 fn apply_write(img: &mut [u8], w: &PendingWrite) -> Result<(), FfsdError> {
-    let start = (w.lba as usize)
-        .checked_mul(BLOCK_SIZE)
+    let start = usize::try_from(w.lba)
+        .ok()
+        .and_then(|lba| lba.checked_mul(BLOCK_SIZE))
         .ok_or(FfsdError::OutOfBounds(w.lba))?;
     let end = start
         .checked_add(BLOCK_SIZE)
@@ -114,8 +115,9 @@ fn apply_torn_write(
             "invalid torn sector boundary {sectors_kept} (expected 1..={INNER_SECTOR_BOUNDARIES})"
         )));
     }
-    let start = (w.lba as usize)
-        .checked_mul(BLOCK_SIZE)
+    let start = usize::try_from(w.lba)
+        .ok()
+        .and_then(|lba| lba.checked_mul(BLOCK_SIZE))
         .ok_or(FfsdError::OutOfBounds(w.lba))?;
     let end = start
         .checked_add(BLOCK_SIZE)
@@ -208,7 +210,7 @@ fn build_group_states(
             let mut mask = 0u64;
             for &i in &indices {
                 apply_write(&mut img, &pending[i])?;
-                if i < 64 {
+                if m <= 64 {
                     mask |= 1u64 << i;
                 }
             }
@@ -290,10 +292,26 @@ pub fn build_crash_states_from_trace(
     let mut base_durable = base_image_bytes.to_vec();
     let mut pending: Vec<PendingWrite> = Vec::new();
     let mut group_start_seq: Option<usize> = None;
+    let mut prev_seq: Option<usize> = None;
 
     for ev in events {
+        if let Some(prev) = prev_seq
+            && ev.seq <= prev
+        {
+            return Err(FfsdError::Io(format!(
+                "non-monotonic trace event seq {} after {prev}",
+                ev.seq
+            )));
+        }
+        prev_seq = Some(ev.seq);
         match ev.kind {
             TraceEventKind::WriteBlock => {
+                if ev.byte_len != BLOCK_SIZE {
+                    return Err(FfsdError::Io(format!(
+                        "write_block seq {} invalid byte_len {} (expected {BLOCK_SIZE})",
+                        ev.seq, ev.byte_len
+                    )));
+                }
                 let lba = ev
                     .lba
                     .ok_or_else(|| FfsdError::Io("write_block missing lba".into()))?;
@@ -309,6 +327,15 @@ pub fn build_crash_states_from_trace(
                 }
                 let mut post = [0u8; BLOCK_SIZE];
                 post.copy_from_slice(post_vec);
+                if let Some(expected_digest) = ev.post_block_digest.as_deref() {
+                    let observed_digest = blake3_hex(&post);
+                    if observed_digest != expected_digest {
+                        return Err(FfsdError::Io(format!(
+                            "write_block seq {} post_block_digest mismatch: expected {expected_digest}, got {observed_digest}",
+                            ev.seq
+                        )));
+                    }
+                }
                 if group_start_seq.is_none() {
                     group_start_seq = Some(ev.seq);
                 }
@@ -367,6 +394,11 @@ pub fn build_crash_states_from_trace(
     let total_subset_states = groups.iter().map(|g| g.subset_states.len()).sum();
     let total_torn_states = groups.iter().map(|g| g.torn_states.len()).sum();
     let any_sampled = groups.iter().any(|g| g.sampled);
+    let effective_sample_size = if any_sampled {
+        sample_size.max(2)
+    } else {
+        sample_size
+    };
 
     Ok(TraceCrashStates {
         groups,
@@ -374,7 +406,7 @@ pub fn build_crash_states_from_trace(
         total_torn_states,
         any_sampled,
         sample_seed,
-        sample_size,
+        sample_size: effective_sample_size,
     })
 }
 
@@ -386,8 +418,14 @@ const TINY_HOME_LBA: u64 = 0;
 const TINY_JDAT_LBA: u64 = 1;
 const TINY_JCMT_LBA: u64 = 2;
 const TINY_BLOCKS: usize = 4;
+const TINY_MAX_VALUE_LEN: usize = BLOCK_SIZE - 64 - 20;
 
 fn encode_home_block(seq: u64, value: &[u8]) -> [u8; BLOCK_SIZE] {
+    assert!(
+        value.len() <= TINY_MAX_VALUE_LEN,
+        "tiny home payload {} exceeds max {TINY_MAX_VALUE_LEN}",
+        value.len()
+    );
     let mut blk = [0u8; BLOCK_SIZE];
     blk[0..8].copy_from_slice(b"TINYHOME");
     blk[8..16].copy_from_slice(&seq.to_le_bytes());
@@ -414,13 +452,18 @@ fn decode_home_block(blk: &[u8]) -> Option<(u64, Vec<u8>)> {
     }
     let seq = u64::from_le_bytes(blk[8..16].try_into().ok()?);
     let len = u32::from_le_bytes(blk[16..20].try_into().ok()?) as usize;
-    if 20 + len > BLOCK_SIZE - 64 {
+    if len > TINY_MAX_VALUE_LEN {
         return None;
     }
     Some((seq, blk[20..20 + len].to_vec()))
 }
 
 fn encode_jdat_block(seq: u64, value: &[u8]) -> [u8; BLOCK_SIZE] {
+    assert!(
+        value.len() <= TINY_MAX_VALUE_LEN,
+        "tiny journal payload {} exceeds max {TINY_MAX_VALUE_LEN}",
+        value.len()
+    );
     let mut blk = [0u8; BLOCK_SIZE];
     blk[0..8].copy_from_slice(b"TINYJDAT");
     blk[8..16].copy_from_slice(&seq.to_le_bytes());
@@ -450,38 +493,58 @@ fn encode_jcmt_block(seq: u64, committed: bool, jdat_block: &[u8; BLOCK_SIZE]) -
     blk
 }
 
+fn parse_committed_tiny_journal<'a>(jdat: &'a [u8], jcmt: &[u8]) -> Option<(u64, &'a [u8])> {
+    if jdat.len() != BLOCK_SIZE || jcmt.len() != BLOCK_SIZE {
+        return None;
+    }
+    if &jcmt[0..8] != b"TINYJCMT" || jcmt[16] != 1 || &jdat[0..8] != b"TINYJDAT" {
+        return None;
+    }
+    let exp_cmt = blake3_hex(&jcmt[..BLOCK_SIZE - 64]);
+    let exp_cmt_hex = exp_cmt
+        .strip_prefix("blake3:")
+        .unwrap_or(&exp_cmt)
+        .as_bytes();
+    if jcmt[BLOCK_SIZE - 64..BLOCK_SIZE] != exp_cmt_hex[..64] {
+        return None;
+    }
+    let obs_data = blake3_hex(jdat);
+    let obs_data_hex = obs_data
+        .strip_prefix("blake3:")
+        .unwrap_or(&obs_data)
+        .as_bytes();
+    if jcmt[24..88] != obs_data_hex[..64] {
+        return None;
+    }
+    let jcmt_seq = u64::from_le_bytes(jcmt[8..16].try_into().ok()?);
+    let jdat_seq = u64::from_le_bytes(jdat[8..16].try_into().ok()?);
+    if jcmt_seq == 0 || jcmt_seq != jdat_seq {
+        return None;
+    }
+    let jlen = u32::from_le_bytes(jdat[16..20].try_into().ok()?) as usize;
+    if jlen > TINY_MAX_VALUE_LEN {
+        return None;
+    }
+    Some((jdat_seq, &jdat[20..20 + jlen]))
+}
+
 /// Recover a copy of the small non-ext4 journaled image: replay a valid committed journal
-/// block into the home block, then verify the recovered home block checksum and value.
+/// block into the home block (never regressing a newer intact home block), then verify the
+/// recovered home block checksum and value.
 pub fn recover_tiny_journaled_copy(state_bytes: &[u8]) -> Result<(u64, Vec<u8>), String> {
     if state_bytes.len() != TINY_BLOCKS * BLOCK_SIZE {
         return Err("invalid tiny journaled image length".into());
     }
     let mut copy = state_bytes.to_vec();
-    let jdat = &copy[BLOCK_SIZE..2 * BLOCK_SIZE];
-    let jcmt = &copy[2 * BLOCK_SIZE..3 * BLOCK_SIZE];
+    let existing_home = decode_home_block(&copy[0..BLOCK_SIZE]);
+    let jdat = &state_bytes[BLOCK_SIZE..2 * BLOCK_SIZE];
+    let jcmt = &state_bytes[2 * BLOCK_SIZE..3 * BLOCK_SIZE];
 
-    // Check whether the journal commit block is completely intact and committed.
-    if &jcmt[0..8] == b"TINYJCMT" && jcmt[16] == 1 {
-        let exp_cmt = blake3_hex(&jcmt[..BLOCK_SIZE - 64]);
-        let exp_cmt_hex = exp_cmt
-            .strip_prefix("blake3:")
-            .unwrap_or(&exp_cmt)
-            .as_bytes();
-        if jcmt[BLOCK_SIZE - 64..BLOCK_SIZE] == exp_cmt_hex[..64] {
-            let obs_data = blake3_hex(jdat);
-            let obs_data_hex = obs_data
-                .strip_prefix("blake3:")
-                .unwrap_or(&obs_data)
-                .as_bytes();
-            if jcmt[24..88] == obs_data_hex[..64] && &jdat[0..8] == b"TINYJDAT" {
-                let jseq = u64::from_le_bytes(jdat[8..16].try_into().unwrap());
-                let jlen = u32::from_le_bytes(jdat[16..20].try_into().unwrap()) as usize;
-                if 20 + jlen <= BLOCK_SIZE - 64 {
-                    let replayed_home = encode_home_block(jseq, &jdat[20..20 + jlen]);
-                    copy[0..BLOCK_SIZE].copy_from_slice(&replayed_home);
-                }
-            }
-        }
+    if let Some((jseq, jval)) = parse_committed_tiny_journal(jdat, jcmt)
+        && existing_home.as_ref().is_none_or(|(hseq, _)| jseq >= *hseq)
+    {
+        let replayed_home = encode_home_block(jseq, jval);
+        copy[0..BLOCK_SIZE].copy_from_slice(&replayed_home);
     }
 
     decode_home_block(&copy[0..BLOCK_SIZE])

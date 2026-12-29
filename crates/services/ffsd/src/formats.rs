@@ -112,13 +112,16 @@ pub fn validate_fat32_esp(img: &[u8]) -> Result<(), FormatError> {
     let reserved_sectors = u16::from_le_bytes([img[14], img[15]]);
     let fat_copies = img[16];
     let root_entries = u16::from_le_bytes([img[17], img[18]]);
+    let tot_sec_16 = u16::from_le_bytes([img[19], img[20]]);
     let fat_size_16 = u16::from_le_bytes([img[22], img[23]]);
-    if bps != 512
+    if !matches!(img[0], 0xEB | 0xE9)
+        || bps != 512
         || spc == 0
         || !spc.is_power_of_two()
         || reserved_sectors == 0
         || fat_copies == 0
         || root_entries != 0
+        || tot_sec_16 != 0
         || fat_size_16 != 0
     {
         return Err(FormatError::InvalidFatVolume(
@@ -408,9 +411,19 @@ pub fn validate_secondary_header(format: SecondaryFormat, bytes: &[u8]) -> Resul
             }
             let bps = u16::from_le_bytes([bytes[11], bytes[12]]);
             let spc = bytes[13];
+            let reserved_sectors = u16::from_le_bytes([bytes[14], bytes[15]]);
+            let fat_copies = bytes[16];
+            let root_entries = u16::from_le_bytes([bytes[17], bytes[18]]);
+            let tot_sec_16 = u16::from_le_bytes([bytes[19], bytes[20]]);
+            let fat_size_16 = u16::from_le_bytes([bytes[22], bytes[23]]);
             if !matches!(bps, 512 | 1024 | 2048 | NTFS_MAX_SECTOR_BYTES)
                 || spc == 0
                 || !spc.is_power_of_two()
+                || reserved_sectors != 0
+                || fat_copies != 0
+                || root_entries != 0
+                || tot_sec_16 != 0
+                || fat_size_16 != 0
             {
                 return Err(FormatError::MalformedVolume {
                     format,
@@ -472,7 +485,7 @@ pub fn validate_secondary_header(format: SecondaryFormat, bytes: &[u8]) -> Resul
                 bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
                 bytes[23],
             ]);
-            if magic != 0x00ba_b10c || version == 0 || txg == 0 {
+            if magic != 0x00ba_b10c || version == 0 || version > 5000 || txg == 0 {
                 return Err(FormatError::MalformedVolume {
                     format,
                     reason: "invalid ZFS uberblock magic/version/txg".into(),
@@ -745,11 +758,45 @@ mod tests {
             validate_fat32_esp(&nonzero_root).is_err(),
             "FAT32 with non-zero root_entries must be rejected"
         );
-        let mut nonzero_fat16 = base_fat;
+        let mut nonzero_fat16 = base_fat.clone();
         nonzero_fat16[22..24].copy_from_slice(&32u16.to_le_bytes());
         assert!(
             validate_fat32_esp(&nonzero_fat16).is_err(),
             "FAT32 with non-zero fat_size_16 must be rejected"
+        );
+        let mut bad_jmp = base_fat.clone();
+        bad_jmp[0] = 0x00;
+        assert!(
+            validate_fat32_esp(&bad_jmp).is_err(),
+            "FAT32 with invalid boot jump opcode must be rejected"
+        );
+        let mut nonzero_tot16 = base_fat;
+        nonzero_tot16[19..21].copy_from_slice(&1024u16.to_le_bytes());
+        assert!(
+            validate_fat32_esp(&nonzero_tot16).is_err(),
+            "FAT32 with non-zero tot_sec_16 must be rejected"
+        );
+
+        // Hostile NTFS with FAT32 BPB fields (reserved_sectors/fat_copies) must be rejected.
+        let mut disguised_ntfs = make_valid_ntfs_image();
+        disguised_ntfs[14..16].copy_from_slice(&32u16.to_le_bytes());
+        assert!(
+            validate_secondary_header(SecondaryFormat::Ntfs, &disguised_ntfs).is_err(),
+            "NTFS with non-zero reserved_sectors must be rejected"
+        );
+        let mut disguised_ntfs_fats = make_valid_ntfs_image();
+        disguised_ntfs_fats[16] = 2;
+        assert!(
+            validate_secondary_header(SecondaryFormat::Ntfs, &disguised_ntfs_fats).is_err(),
+            "NTFS with non-zero fat_copies must be rejected"
+        );
+
+        // Hostile ZFS with out-of-spec uberblock version (> 5000) must be rejected.
+        let mut bad_zfs_ver = make_valid_zfs_image();
+        bad_zfs_ver[8..16].copy_from_slice(&5001u64.to_le_bytes());
+        assert!(
+            validate_secondary_header(SecondaryFormat::Zfs, &bad_zfs_ver).is_err(),
+            "ZFS uberblock with version > 5000 must be rejected"
         );
 
         // Hostile Btrfs with 2 GiB nodesize (power of two > 64 KiB spec cap).

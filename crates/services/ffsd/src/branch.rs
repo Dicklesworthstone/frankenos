@@ -278,10 +278,18 @@ impl BranchStack {
             .values()
             .filter_map(|n| n.data.as_ref().map(|d| d.len() as u64))
             .sum();
+        let max_v_ino = img
+            .origin_index
+            .values()
+            .copied()
+            .chain(img.upper_nodes.keys().copied())
+            .max()
+            .unwrap_or(99);
+        let safe_next_v_ino = img.next_v_ino.max(max_v_ino.saturating_add(1));
         let mut stack = Self {
             origin_base: img.origin_base.clone(),
             base: img.base.clone(),
-            next_v_ino: img.next_v_ino,
+            next_v_ino: safe_next_v_ino,
             origin_index: img.origin_index.clone(),
             upper_nodes: img.upper_nodes.clone(),
             upper_links: img.upper_links.clone(),
@@ -497,12 +505,39 @@ impl BranchStack {
         Ok(())
     }
 
+    /// True if `path` collides with an existing regular file acting as a parent prefix
+    /// (e.g. creating `a/b` while file `a` exists) or shadows an existing non-empty
+    /// directory prefix (e.g. creating `a` while `a/b` exists).
+    fn has_path_conflict(&self, path: &str) -> bool {
+        let vis = self.visible_namespace();
+        for existing in vis.keys() {
+            if existing == path {
+                continue;
+            }
+            if path
+                .strip_prefix(existing.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+                || existing
+                    .strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Create a brand-new upper file allocating a strictly monotonic `v_ino` (`fos-o63d`).
     pub fn create_file(&mut self, path: &str, mode: u32, data: &[u8]) -> Result<u64, BranchError> {
         self.require_writable()?;
         Self::validate_branch_path(path)?;
         if self.resolve_path_v_ino(path).is_some() {
             return Err(BranchError::AlreadyExists(path.to_string()));
+        }
+        if self.has_path_conflict(path) {
+            return Err(BranchError::InvalidPath(format!(
+                "file/directory path collision: {path}"
+            )));
         }
         let need = data.len() as u64;
         let avail = self.quota_bytes.saturating_sub(self.used_upper_bytes);
@@ -513,7 +548,10 @@ impl BranchStack {
             });
         }
         let v_ino = self.next_v_ino;
-        self.next_v_ino += 1;
+        self.next_v_ino = self
+            .next_v_ino
+            .checked_add(1)
+            .ok_or_else(|| BranchError::InvalidPath("virtual inode space exhausted".into()))?;
         self.upper_nodes.insert(
             v_ino,
             UpperNode {
@@ -669,7 +707,10 @@ impl BranchStack {
             .resolve_path_v_ino(path)
             .ok_or_else(|| BranchError::NotFound(path.to_string()))?;
         let hid = self.next_handle_id;
-        self.next_handle_id += 1;
+        self.next_handle_id = self
+            .next_handle_id
+            .checked_add(1)
+            .ok_or_else(|| BranchError::InvalidPath("handle id space exhausted".into()))?;
         self.open_handles.insert(
             hid,
             OpenHandle {
@@ -759,6 +800,11 @@ impl BranchStack {
             .ok_or_else(|| BranchError::NotFound(src.to_string()))?;
         if src == dst || self.resolve_path_v_ino(dst) == Some(v_ino) {
             return Ok(true);
+        }
+        if self.has_path_conflict(dst) {
+            return Err(BranchError::InvalidPath(format!(
+                "file/directory path collision: {dst}"
+            )));
         }
         let old_dst_info = self
             .resolve_path_v_ino(dst)
@@ -944,6 +990,9 @@ impl BranchStack {
         funded_budget: u64,
         drop_reply_to_caller: bool,
     ) -> Result<Option<SealRecord>, BranchError> {
+        if seal_id.is_empty() {
+            return Err(BranchError::SealNotFound(String::new()));
+        }
         if let Some(existing) = self.seals.get(seal_id) {
             return Ok(Some(existing.clone()));
         }

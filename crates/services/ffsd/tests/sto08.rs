@@ -77,6 +77,24 @@ fn fos_o63d_fos_0ro0_stable_virtual_inodes_origin_index_and_metadata_only_copyup
         allocated > ino_a_1,
         "new inode must never reuse persisted virtual inode numbers"
     );
+
+    // Regression: file-vs-directory path collisions must fail closed without mutating namespace,
+    // and remounting a persisted image with a stale `next_v_ino` must never recycle live inodes.
+    assert!(matches!(
+        remounted.create_file("shared/a.txt/child", 0o644, b"NO"),
+        Err(BranchError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        remounted.create_file("shared", 0o644, b"NO"),
+        Err(BranchError::InvalidPath(_))
+    ));
+    let mut stale_img = remounted.export_persisted();
+    stale_img.next_v_ino = 1;
+    let mut safe_remount = BranchStack::remount_from_persisted(stale_img, 16384);
+    let fresh_ino = safe_remount
+        .create_file("brand/second.txt", 0o644, b"SAFE")
+        .unwrap();
+    assert!(fresh_ino > allocated);
 }
 
 #[test]
@@ -230,6 +248,21 @@ fn fos_8mri_fos_hfox_whiteout_rename_crash_and_incremental_diff_merge() {
         Some(&DiffKind::MetadataOnly)
     );
 
+    // Regression: renaming a file onto an existing directory prefix or beneath an existing file
+    // must fail closed without altering source or namespace.
+    assert!(matches!(
+        meta_over.rename_with_whiteout_journaled("rename/orig.txt", "shared", None),
+        Err(BranchError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        meta_over.rename_with_whiteout_journaled("rename/orig.txt", "shared/b.txt/sub", None),
+        Err(BranchError::InvalidPath(_))
+    ));
+    assert_eq!(
+        meta_over.read_file("rename/orig.txt").unwrap(),
+        b"LOWER-HARDLINK-PAYLOAD"
+    );
+
     // `fos-hfox`: disjoint edits on opposite branches + conflict on one path verified against independent full walk!
     let base = sample_base();
     let mut left = BranchStack::from_frozen_base(base.clone(), 8192);
@@ -291,6 +324,14 @@ fn fos_awys_fos_ispp_funded_seal_handoff_compaction_crash_and_e2e_harness() {
         s.freeze_and_seal("seal-underfunded", 4, false),
         Err(BranchError::InsufficientSealBudget { .. })
     ));
+    assert!(matches!(
+        s.freeze_and_seal("", 64, false),
+        Err(BranchError::SealNotFound(_))
+    ));
+    assert!(
+        !s.is_frozen(),
+        "empty seal_id refusal must not freeze branch"
+    );
     let lost_reply = s.freeze_and_seal("seal-funded-9", 64, true).unwrap();
     assert!(lost_reply.is_none());
     assert!(s.is_frozen());

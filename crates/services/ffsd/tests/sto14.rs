@@ -57,10 +57,31 @@ fn fos_isds_bind_alias_ancestor_rename_hardlink_and_frozen_base_fenced() {
     ));
 
     // 4c. Renaming an ancestor directory above a hard-link alias of a leased inode
-    //     MUST also be refused (`FOS-INV-18` object-authority fence).
+    //     MUST also be refused (`FOS-INV-18` object-authority fence), and `lease_why`
+    //     must report the exact conflicting fence for that ancestor directory.
     assert!(matches!(
         fencer.check_rename_authorized(None, 20, 200, "other", "moved_other"),
         Err(LeaseError::AncestorRenameFenced { fence_token, .. }) if fence_token == g1.token
+    ));
+    let why_other = fencer.lease_why("other").unwrap();
+    assert!(why_other.fenced);
+    assert_eq!(why_other.fence_token, Some(g1.token));
+
+    // 4e. Empty or delimiter-containing session_id/idempotency_key and wildcard bind aliases
+    //     must fail closed at entry.
+    for (sess, idem) in [("", "k"), ("s", ""), ("s\t1", "k"), ("s", "k\n1")] {
+        assert!(matches!(
+            fencer.acquire_lease(sess, idem, 20, 200, "clean/**", 10),
+            Err(LeaseError::UnfenceablePath(_))
+        ));
+    }
+    assert!(matches!(
+        fencer.add_bind_alias("mnt/*", "repo/src"),
+        Err(LeaseError::UnfenceablePath(_))
+    ));
+    assert!(matches!(
+        fencer.add_bind_alias("mnt/ok", "repo/?"),
+        Err(LeaseError::UnfenceablePath(_))
     ));
     // 4d. Reusing `(session_id, idempotency_key)` with a DIFFERENT glob or holder binding
     //     MUST fail closed with `Conflict` rather than returning an unrelated receipt.
@@ -221,6 +242,22 @@ fn fos_ynad_delayed_mapped_write_survives_expiry_and_blocks_successor_until_sync
         fencer.acquire_lease("sess-err-succ", "k-4", 44, 440, "err/**", 10),
         Err(LeaseError::SuccessorBlockedPendingDrain { prior_token, pending_writes: 1 })
             if prior_token == g3.token
+    ));
+
+    // Regression: draining an unknown lease token must fail with LeaseNotFound, and
+    // acquiring a lease whose `now_tick + ttl_ticks` overflows u64 must fail closed.
+    let missing_tok = ffsd::lease_fence::LeaseToken {
+        boot_epoch: 99,
+        mount_gen: 99,
+        seq: 999,
+    };
+    assert_eq!(
+        fencer.drain_and_sync_to_volume(missing_tok, &mut srv, 7),
+        Err(LeaseError::LeaseNotFound(missing_tok))
+    );
+    assert!(matches!(
+        fencer.acquire_lease("sess-ovf", "k-ovf", 55, 550, "ovf/**", u64::MAX),
+        Err(LeaseError::UnfenceablePath(_))
     ));
 }
 

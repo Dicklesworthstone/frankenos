@@ -178,6 +178,34 @@ pub struct NamespaceChangeHub {
     journal_ring: VecDeque<ChangeEvent>,
 }
 
+fn normalize_watch_prefix(raw: &str) -> String {
+    let parts: Vec<&str> = raw
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+fn validate_event_path(path: &str) -> Result<(), FfsdError> {
+    if !path.starts_with('/') || path.len() < 2 || path.ends_with('/') || path.contains('\0') {
+        return Err(FfsdError::OracleViolation(format!(
+            "invalid watch event path: {path:?}"
+        )));
+    }
+    for seg in path[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(FfsdError::OracleViolation(format!(
+                "invalid watch event path segment: {path:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl NamespaceChangeHub {
     pub fn new(mount_generation: u64, journal_capacity: usize) -> Self {
         Self {
@@ -207,7 +235,7 @@ impl NamespaceChangeHub {
         self.watches.insert(
             id,
             WatchState {
-                prefix: prefix.to_string(),
+                prefix: normalize_watch_prefix(prefix),
                 recursive,
                 capacity: capacity.max(1),
                 queue: VecDeque::new(),
@@ -234,6 +262,7 @@ impl NamespaceChangeHub {
         let (inode, kind) =
             match pending.op {
                 PendingOp::Create { path, mode, data } => {
+                    validate_event_path(&path)?;
                     if self.entries.contains_key(&path) {
                         return Err(FfsdError::OracleViolation(format!(
                             "already exists: {path}"
@@ -254,6 +283,7 @@ impl NamespaceChangeHub {
                     (inode, ChangeKind::Created { path })
                 }
                 PendingOp::Write { path, data } => {
+                    validate_event_path(&path)?;
                     let entry = self.entries.get_mut(&path).ok_or_else(|| {
                         FfsdError::OracleViolation(format!("missing path: {path}"))
                     })?;
@@ -269,6 +299,7 @@ impl NamespaceChangeHub {
                     )
                 }
                 PendingOp::AttrChange { path, mode } => {
+                    validate_event_path(&path)?;
                     let entry = self.entries.get_mut(&path).ok_or_else(|| {
                         FfsdError::OracleViolation(format!("missing path: {path}"))
                     })?;
@@ -276,12 +307,20 @@ impl NamespaceChangeHub {
                     (entry.inode, ChangeKind::AttrChanged { path, mode })
                 }
                 PendingOp::Unlink { path } => {
+                    validate_event_path(&path)?;
                     let removed = self.entries.remove(&path).ok_or_else(|| {
                         FfsdError::OracleViolation(format!("missing path: {path}"))
                     })?;
                     (removed.inode, ChangeKind::Removed { path })
                 }
                 PendingOp::Rename { old_path, new_path } => {
+                    validate_event_path(&old_path)?;
+                    validate_event_path(&new_path)?;
+                    if old_path == new_path {
+                        return Err(FfsdError::OracleViolation(format!(
+                            "self rename is a no-op: {old_path}"
+                        )));
+                    }
                     let entry = self.entries.remove(&old_path).ok_or_else(|| {
                         FfsdError::OracleViolation(format!("missing src: {old_path}"))
                     })?;
@@ -300,6 +339,7 @@ impl NamespaceChangeHub {
         path: &str,
         reason: &str,
     ) -> Result<ChangeEvent, FfsdError> {
+        validate_event_path(path)?;
         let inode = self.entries.get(path).map_or(0, |e| e.inode);
         Ok(self.publish_event(
             inode,
