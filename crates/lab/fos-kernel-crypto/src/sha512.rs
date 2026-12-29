@@ -122,32 +122,30 @@ impl Sha512 {
     }
 
     pub fn update(&mut self, mut data: &[u8]) {
-        self.total_len += data.len() as u128;
+        self.total_len = self.total_len.wrapping_add(data.len() as u128);
         if self.buf_len > 0 {
             let take = (128 - self.buf_len).min(data.len());
             self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
             self.buf_len += take;
             data = &data[take..];
             if self.buf_len == 128 {
-                let block = self.buf;
-                self.compress(&block);
+                Self::compress(&mut self.state, &self.buf);
+                wipe_bytes(&mut self.buf);
                 self.buf_len = 0;
             }
         }
-        while data.len() >= 128 {
-            let mut block = [0u8; 128];
-            block.copy_from_slice(&data[..128]);
-            self.compress(&block);
-            data = &data[128..];
+        let (chunks, rem) = data.as_chunks::<128>();
+        for block in chunks {
+            Self::compress(&mut self.state, block);
         }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
         }
     }
 
     pub fn finalize(mut self) -> [u8; 64] {
-        let bit_len = self.total_len * 8;
+        let bit_len = self.total_len.wrapping_mul(8);
         let mut pad = [0u8; 256];
         pad[0] = 0x80;
         let pad_len = if self.buf_len < 112 {
@@ -167,19 +165,11 @@ impl Sha512 {
         out
     }
 
-    fn compress(&mut self, block: &[u8; 128]) {
+    fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
         let mut w = [0u64; 80];
-        for i in 0..16 {
-            w[i] = u64::from_be_bytes([
-                block[i * 8],
-                block[i * 8 + 1],
-                block[i * 8 + 2],
-                block[i * 8 + 3],
-                block[i * 8 + 4],
-                block[i * 8 + 5],
-                block[i * 8 + 6],
-                block[i * 8 + 7],
-            ]);
+        let (chunks, _) = block.as_chunks::<8>();
+        for (slot, chunk) in w[..16].iter_mut().zip(chunks) {
+            *slot = u64::from_be_bytes(*chunk);
         }
         for i in 16..80 {
             let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
@@ -190,7 +180,7 @@ impl Sha512 {
                 .wrapping_add(s1);
         }
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
         for i in 0..80 {
             let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
             let ch = (e & f) ^ ((!e) & g);
@@ -213,14 +203,14 @@ impl Sha512 {
             a = temp1.wrapping_add(temp2);
         }
 
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
         wipe_u64s(&mut w);
     }
 }

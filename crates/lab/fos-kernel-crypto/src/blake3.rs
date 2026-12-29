@@ -113,6 +113,7 @@ fn compress(
         state[i + 8] ^= chaining_value[i];
         i += 1;
     }
+    wipe_u32s(&mut block);
     state
 }
 
@@ -137,7 +138,6 @@ fn words_from_little_endian_bytes(bytes: &[u8], words: &mut [u32]) {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Output {
     input_chaining_value: [u32; 8],
     block_words: [u32; 16],
@@ -146,22 +146,32 @@ struct Output {
     flags: u32,
 }
 
+impl Drop for Output {
+    fn drop(&mut self) {
+        wipe_u32s(&mut self.input_chaining_value);
+        wipe_u32s(&mut self.block_words);
+    }
+}
+
 impl Output {
     fn chaining_value(&self) -> [u32; 8] {
-        first_8_words(compress(
+        let mut out = compress(
             &self.input_chaining_value,
             &self.block_words,
             self.counter,
             self.block_len,
             self.flags,
-        ))
+        );
+        let cv = first_8_words(out);
+        wipe_u32s(&mut out);
+        cv
     }
 
     fn root_output_bytes(&self, out_slice: &mut [u8]) {
         let mut output_block_counter = 0u64;
         let mut offset = 0usize;
         while offset < out_slice.len() {
-            let words = compress(
+            let mut words = compress(
                 &self.input_chaining_value,
                 &self.block_words,
                 output_block_counter,
@@ -179,6 +189,7 @@ impl Output {
                 }
                 w_idx += 1;
             }
+            wipe_u32s(&mut words);
             output_block_counter += 1;
         }
     }
@@ -223,15 +234,18 @@ impl ChunkState {
             if (self.block_len as usize) == BLOCK_LEN {
                 let mut block_words = [0u32; 16];
                 words_from_little_endian_bytes(&self.block, &mut block_words);
-                self.chaining_value = first_8_words(compress(
+                let mut out = compress(
                     &self.chaining_value,
                     &block_words,
                     self.chunk_counter,
                     BLOCK_LEN as u32,
                     self.flags | self.start_flag(),
-                ));
+                );
+                self.chaining_value = first_8_words(out);
+                wipe_u32s(&mut out);
+                wipe_u32s(&mut block_words);
                 self.blocks_compressed += 1;
-                self.block = [0u8; BLOCK_LEN];
+                wipe_bytes(&mut self.block);
                 self.block_len = 0;
             }
 
@@ -318,16 +332,21 @@ impl Hasher {
     pub fn new_keyed(key: &[u8; KEY_LEN]) -> Self {
         let mut key_words = [0u32; 8];
         words_from_little_endian_bytes(key, &mut key_words);
-        Self::new_internal(key_words, KEYED_HASH)
+        let hasher = Self::new_internal(key_words, KEYED_HASH);
+        wipe_u32s(&mut key_words);
+        hasher
     }
 
     pub fn new_derive_key(context: &str) -> Self {
         let mut ctx_hasher = Self::new_internal(IV, DERIVE_KEY_CONTEXT);
         ctx_hasher.update(context.as_bytes());
-        let ctx_key = ctx_hasher.finalize();
+        let mut ctx_key = ctx_hasher.finalize();
         let mut ctx_key_words = [0u32; 8];
         words_from_little_endian_bytes(&ctx_key, &mut ctx_key_words);
-        Self::new_internal(ctx_key_words, DERIVE_KEY_MATERIAL)
+        let hasher = Self::new_internal(ctx_key_words, DERIVE_KEY_MATERIAL);
+        wipe_bytes(&mut ctx_key);
+        wipe_u32s(&mut ctx_key_words);
+        hasher
     }
 
     fn push_stack(&mut self, cv: [u32; 8]) {
@@ -337,23 +356,32 @@ impl Hasher {
 
     fn pop_stack(&mut self) -> [u32; 8] {
         self.cv_stack_len -= 1;
-        self.cv_stack[self.cv_stack_len as usize]
+        let idx = self.cv_stack_len as usize;
+        let cv = self.cv_stack[idx];
+        wipe_u32s(&mut self.cv_stack[idx]);
+        cv
     }
 
     fn add_chunk_chaining_value(&mut self, mut new_cv: [u32; 8], mut total_chunks: u64) {
         while total_chunks & 1 == 0 {
-            new_cv = parent_cv(self.pop_stack(), new_cv, self.key_words, self.flags);
+            let mut left = self.pop_stack();
+            new_cv = parent_cv(left, new_cv, self.key_words, self.flags);
+            wipe_u32s(&mut left);
             total_chunks >>= 1;
         }
         self.push_stack(new_cv);
+        wipe_u32s(&mut new_cv);
     }
 
     pub fn update(&mut self, mut input: &[u8]) {
         while !input.is_empty() {
             if self.chunk_state.len() == CHUNK_LEN {
-                let chunk_cv = self.chunk_state.output().chaining_value();
+                let mut chunk_cv = self.chunk_state.output().chaining_value();
                 let total_chunks = self.chunk_state.chunk_counter + 1;
                 self.add_chunk_chaining_value(chunk_cv, total_chunks);
+                wipe_u32s(&mut chunk_cv);
+                wipe_u32s(&mut self.chunk_state.chaining_value);
+                wipe_bytes(&mut self.chunk_state.block);
                 self.chunk_state = ChunkState::new(self.key_words, total_chunks, self.flags);
             }
 

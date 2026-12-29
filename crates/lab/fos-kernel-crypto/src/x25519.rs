@@ -3,7 +3,7 @@
 
 use core::fmt;
 
-use crate::sha256::wipe_bytes;
+use crate::sha256::{ct_is_zero, wipe_bytes, wipe_u64s};
 
 pub const KEY_LEN: usize = 32;
 
@@ -207,7 +207,7 @@ impl Fe {
     /// Constant-time conditional swap: swaps `a` and `b` iff `swap == 1`.
     #[inline]
     fn cswap(swap: u64, a: &mut Self, b: &mut Self) {
-        let mask = 0u64.wrapping_sub(swap & 1);
+        let mask = 0u64.wrapping_sub(core::hint::black_box(swap & 1));
         for i in 0..5 {
             let x = mask & (a.0[i] ^ b.0[i]);
             a.0[i] ^= x;
@@ -342,7 +342,16 @@ pub fn x25519_raw(scalar: &[u8; KEY_LEN], u_coord: &[u8; KEY_LEN]) -> [u8; KEY_L
     Fe::cswap(swap, &mut z_2, &mut z_3);
     wipe_bytes(&mut k);
 
-    x_2.mul(z_2.invert()).to_bytes()
+    let mut inv = z_2.invert();
+    let mut prod = x_2.mul(inv);
+    let out = prod.to_bytes();
+    wipe_u64s(&mut x_2.0);
+    wipe_u64s(&mut z_2.0);
+    wipe_u64s(&mut x_3.0);
+    wipe_u64s(&mut z_3.0);
+    wipe_u64s(&mut inv.0);
+    wipe_u64s(&mut prod.0);
+    out
 }
 
 /// Derive the X25519 public key `X25519(secret, 9)`.
@@ -357,11 +366,7 @@ pub fn diffie_hellman(
     peer_public: &[u8; KEY_LEN],
 ) -> Result<[u8; KEY_LEN], X25519Error> {
     let mut shared = x25519_raw(secret, peer_public);
-    let mut acc = 0u8;
-    for &b in &shared {
-        acc |= b;
-    }
-    if core::hint::black_box(acc) == 0 {
+    if ct_is_zero(&shared) {
         wipe_bytes(&mut shared);
         Err(X25519Error::LowOrderPoint)
     } else {

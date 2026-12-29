@@ -17,7 +17,7 @@ use core::fmt;
 
 use crate::blake3;
 use crate::chacha20poly1305::{KEY_LEN, NONCE_LEN, chacha20_block};
-use crate::sha256::wipe_bytes;
+use crate::sha256::{ct_is_zero, wipe_bytes};
 
 pub const SEED_LEN: usize = 32;
 pub const AT_RANDOM_LEN: usize = 16;
@@ -58,12 +58,17 @@ pub fn derive_boot_csprng_seed(
 }
 
 /// Consume a boot seed from a handoff slot and immediately wipe the handoff bytes.
+/// Fails closed with `CsprngError::NoEntropySeed` if the slot is empty or all-zero.
 pub fn take_handoff_seed(slot: &mut Option<[u8; SEED_LEN]>) -> Result<[u8; SEED_LEN], CsprngError> {
     match slot.as_mut() {
         Some(secret) => {
-            let copied = *secret;
+            let mut copied = *secret;
             wipe_bytes(secret);
             *slot = None;
+            if ct_is_zero(&copied) {
+                wipe_bytes(&mut copied);
+                return Err(CsprngError::NoEntropySeed);
+            }
             Ok(copied)
         }
         None => Err(CsprngError::NoEntropySeed),
@@ -80,9 +85,13 @@ pub struct BootCsprng {
 
 impl BootCsprng {
     /// Construct from an explicit boot seed (production handoff or fixed simulator/test seed).
-    /// Returns `Err(CsprngError::NoEntropySeed)` when `seed` is `None`.
+    /// Returns `Err(CsprngError::NoEntropySeed)` when `seed` is `None` or all-zero.
     pub fn from_boot_seed(seed: Option<[u8; SEED_LEN]>) -> Result<Self, CsprngError> {
         let mut raw = seed.ok_or(CsprngError::NoEntropySeed)?;
+        if ct_is_zero(&raw) {
+            wipe_bytes(&mut raw);
+            return Err(CsprngError::NoEntropySeed);
+        }
         let root_key = blake3::derive_key(BOOT_CSPRNG_CONTEXT, &raw);
         wipe_bytes(&mut raw);
         Ok(Self {
@@ -93,8 +102,10 @@ impl BootCsprng {
 
     /// Consume a secret boot seed directly from Frame's handoff slot, wiping the handoff in place.
     pub fn from_handoff(slot: &mut Option<[u8; SEED_LEN]>) -> Result<Self, CsprngError> {
-        let seed = take_handoff_seed(slot)?;
-        Self::from_boot_seed(Some(seed))
+        let mut seed = take_handoff_seed(slot)?;
+        let res = Self::from_boot_seed(Some(seed));
+        wipe_bytes(&mut seed);
+        res
     }
 
     /// Derive a deterministic per-process CSPRNG keyed by `(boot_root_key, instance_id, pid, purpose)`.

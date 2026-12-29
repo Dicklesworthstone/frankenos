@@ -11,7 +11,7 @@
 use core::fmt;
 
 use crate::chacha20poly1305::{self, AeadError, KEY_LEN, NONCE_LEN, TAG_LEN};
-use crate::sha256::{self, DIGEST_LEN, HkdfError, wipe_bytes};
+use crate::sha256::{self, DIGEST_LEN, HkdfError, ct_is_zero, wipe_bytes};
 use crate::x25519::{self, X25519Error};
 
 pub const MODE_BASE: u8 = 0x00;
@@ -250,9 +250,9 @@ impl HpkeSenderContext {
 
     pub fn is_wiped(&self) -> bool {
         self.wiped
-            && self.key.iter().all(|&b| b == 0)
-            && self.base_nonce.iter().all(|&b| b == 0)
-            && self.exporter_secret.iter().all(|&b| b == 0)
+            && ct_is_zero(&self.key)
+            && ct_is_zero(&self.base_nonce)
+            && ct_is_zero(&self.exporter_secret)
     }
 }
 
@@ -333,9 +333,9 @@ impl HpkeReceiverContext {
 
     pub fn is_wiped(&self) -> bool {
         self.wiped
-            && self.key.iter().all(|&b| b == 0)
-            && self.base_nonce.iter().all(|&b| b == 0)
-            && self.exporter_secret.iter().all(|&b| b == 0)
+            && ct_is_zero(&self.key)
+            && ct_is_zero(&self.base_nonce)
+            && ct_is_zero(&self.exporter_secret)
     }
 }
 
@@ -443,5 +443,318 @@ mod tests {
         );
         sender.wipe();
         assert!(sender.is_wiped());
+        verify_ct_helpers_and_hashes();
+        verify_chacha_and_x25519();
+        verify_csprng_swap_and_crash_seal();
+    }
+
+    fn verify_ct_helpers_and_hashes() {
+        assert!(sha256::ct_is_zero(&[]));
+        assert!(sha256::ct_is_zero(&[0u8; 32]));
+        for idx in [0usize, 15, 31] {
+            let mut nonzero = [0u8; 32];
+            nonzero[idx] = 0x01;
+            assert!(!sha256::ct_is_zero(&nonzero));
+        }
+
+        assert!(sha256::ct_eq(b"franken", b"franken"));
+        assert!(!sha256::ct_eq(b"franken", b"franke"));
+        assert!(!sha256::ct_eq(b"franken", b"Franken"));
+        assert!(!sha256::ct_eq(b"franken", b"frankem"));
+
+        // SHA-256 streaming parity across 64-byte block boundaries + planted-negative flip.
+        let mut msg256 = [0u8; 137];
+        for (i, b) in msg256.iter_mut().enumerate() {
+            *b = ((i * 37) ^ 0x5a) as u8;
+        }
+        let oneshot256 = sha256::sha256(&msg256);
+        let mut h256 = sha256::Sha256::new();
+        h256.update(&msg256[..13]);
+        h256.update(&msg256[13..77]);
+        h256.update(&msg256[77..136]);
+        h256.update(&msg256[136..]);
+        assert_eq!(h256.finalize(), oneshot256);
+        msg256[136] ^= 0x01;
+        assert_ne!(sha256::sha256(&msg256), oneshot256);
+
+        // HMAC-SHA256 long-key (> 64 bytes) streaming parity + planted-negative key flip.
+        let mut long_key = [0x3cu8; 80];
+        let mac_oneshot = sha256::hmac_sha256(&long_key, b"long-key-audit");
+        let mut hmac = sha256::HmacSha256::new(&long_key);
+        hmac.update(b"long-key-");
+        hmac.update(b"audit");
+        assert_eq!(hmac.finalize(), mac_oneshot);
+        long_key[79] ^= 0x80;
+        assert_ne!(
+            sha256::hmac_sha256(&long_key, b"long-key-audit"),
+            mac_oneshot
+        );
+
+        // SHA-512 streaming parity across 128-byte block boundaries + planted-negative flip.
+        let mut msg512 = [0u8; 273];
+        for (i, b) in msg512.iter_mut().enumerate() {
+            *b = ((i * 53) ^ 0xa5) as u8;
+        }
+        let oneshot512 = crate::sha512::sha512(&msg512);
+        let mut h512 = crate::sha512::Sha512::new();
+        h512.update(&msg512[..17]);
+        h512.update(&msg512[17..145]);
+        h512.update(&msg512[145..272]);
+        h512.update(&msg512[272..]);
+        assert_eq!(h512.finalize(), oneshot512);
+        msg512[0] ^= 0x01;
+        assert_ne!(crate::sha512::sha512(&msg512), oneshot512);
+
+        // BLAKE3 streaming parity across 1024-byte chunk boundaries, keyed & derive_key modes.
+        let mut msg_b3 = [0u8; 2100];
+        for (i, b) in msg_b3.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let oneshot_b3 = crate::blake3::hash(&msg_b3);
+        let mut hb3 = crate::blake3::Hasher::new();
+        hb3.update(&msg_b3[..33]);
+        hb3.update(&msg_b3[33..1057]);
+        hb3.update(&msg_b3[1057..2057]);
+        hb3.update(&msg_b3[2057..]);
+        assert_eq!(hb3.finalize(), oneshot_b3);
+
+        let mut b3_key = [0x77u8; 32];
+        let keyed_one = crate::blake3::keyed_hash(&b3_key, &msg_b3[..1200]);
+        let mut hkey = crate::blake3::Hasher::new_keyed(&b3_key);
+        hkey.update(&msg_b3[..1024]);
+        hkey.update(&msg_b3[1024..1200]);
+        assert_eq!(hkey.finalize(), keyed_one);
+        b3_key[31] ^= 0x01;
+        assert_ne!(
+            crate::blake3::keyed_hash(&b3_key, &msg_b3[..1200]),
+            keyed_one
+        );
+
+        let derived_one = crate::blake3::derive_key("fos.wave9.ctx.v1", b"ikm-material");
+        let mut hder = crate::blake3::Hasher::new_derive_key("fos.wave9.ctx.v1");
+        hder.update(b"ikm-");
+        hder.update(b"material");
+        assert_eq!(hder.finalize(), derived_one);
+        assert_ne!(
+            crate::blake3::derive_key("fos.wave9.ctx.v2", b"ikm-material"),
+            derived_one
+        );
+    }
+
+    fn verify_chacha_and_x25519() {
+        let key = [0x24u8; KEY_LEN];
+        let nonce = [0x13u8; NONCE_LEN];
+
+        // Positive: 64 bytes at initial_counter = u32::MAX fits in 1 block without wrap.
+        let mut exact_block = [0x5au8; 64];
+        assert!(chacha20poly1305::chacha20_xor(&key, u32::MAX, &nonce, &mut exact_block).is_ok());
+        assert_ne!(exact_block, [0x5au8; 64]);
+        assert!(chacha20poly1305::chacha20_xor(&key, u32::MAX, &nonce, &mut exact_block).is_ok());
+        assert_eq!(exact_block, [0x5au8; 64]);
+
+        // Planted-negative: 65 bytes at u32::MAX wraps counter -> MessageTooLong, buffer untouched.
+        let mut overflow_block = [0x99u8; 65];
+        assert_eq!(
+            chacha20poly1305::chacha20_xor(&key, u32::MAX, &nonce, &mut overflow_block),
+            Err(AeadError::MessageTooLong)
+        );
+        assert_eq!(overflow_block, [0x99u8; 65]);
+
+        // Multi-slice AAD crossing Poly1305 16-byte block boundary matches concatenated AAD.
+        let mut pt_split = *b"poly1305-boundary-test-payload!";
+        let mut pt_flat = pt_split;
+        let tag_split = chacha20poly1305::seal_in_place(
+            &key,
+            &nonce,
+            &[b"short", b"longer-aad-past-16-bytes"],
+            &mut pt_split,
+        )
+        .expect("split aad seal");
+        let tag_flat = chacha20poly1305::seal_in_place(
+            &key,
+            &nonce,
+            &[b"shortlonger-aad-past-16-bytes"],
+            &mut pt_flat,
+        )
+        .expect("flat aad seal");
+        assert_eq!(pt_split, pt_flat);
+        assert_eq!(tag_split, tag_flat);
+
+        // Planted-negative: tampered tag fails and wipes buffer.
+        let mut bad_tag = tag_split;
+        bad_tag[15] ^= 0x01;
+        assert_eq!(
+            chacha20poly1305::open_in_place(
+                &key,
+                &nonce,
+                &[b"short", b"longer-aad-past-16-bytes"],
+                &mut pt_split,
+                &bad_tag,
+            ),
+            Err(AeadError::AuthenticationFailed)
+        );
+        assert!(sha256::ct_is_zero(&pt_split));
+
+        // X25519 non-canonical u = p + 9 (with and without bit 255 set) equals u = 9.
+        let sk = [0x42u8; 32];
+        let pk = x25519::public_key(&sk);
+        let mut non_canon_u = [0xffu8; 32];
+        non_canon_u[0] = 0xf6; // 2^255 - 10 == p + 9
+        non_canon_u[31] = 0x7f;
+        assert_eq!(x25519::diffie_hellman(&sk, &non_canon_u), Ok(pk));
+        non_canon_u[31] = 0xff; // MSB ignored per RFC 7748
+        assert_eq!(x25519::diffie_hellman(&sk, &non_canon_u), Ok(pk));
+
+        // Planted-negative: low-order point rejected.
+        assert_eq!(
+            x25519::diffie_hellman(&sk, &[0u8; 32]),
+            Err(X25519Error::LowOrderPoint)
+        );
+    }
+
+    fn verify_csprng_swap_and_crash_seal() {
+        use crate::crash_seal::{
+            self, COMPLETION_MARKER, CrashSealError, ENVELOPE_OVERHEAD, MARKER_LEN,
+            PrearmedCrashSlot, PrearmedCrashSpec, SlotState,
+        };
+        use crate::csprng::{BootCsprng, CsprngError, take_handoff_seed};
+        use crate::swap_aead::{SwapBootKey, SwapDescriptor, SwapError};
+
+        // CSPRNG planted-negative: all-zero boot seed rejected everywhere and slot cleared.
+        assert_eq!(
+            BootCsprng::from_boot_seed(Some([0u8; 32])).err(),
+            Some(CsprngError::NoEntropySeed)
+        );
+        let mut zero_slot = Some([0u8; 32]);
+        assert_eq!(
+            take_handoff_seed(&mut zero_slot),
+            Err(CsprngError::NoEntropySeed)
+        );
+        assert!(zero_slot.is_none());
+        let mut zero_slot2 = Some([0u8; 32]);
+        assert_eq!(
+            BootCsprng::from_handoff(&mut zero_slot2).err(),
+            Some(CsprngError::NoEntropySeed)
+        );
+        assert!(zero_slot2.is_none());
+
+        // CSPRNG positive: non-zero handoff seed succeeds, clears slot, and ratchets.
+        let mut good_slot = Some([0x1du8; 32]);
+        let mut boot_rng = BootCsprng::from_handoff(&mut good_slot).expect("valid boot seed");
+        assert!(good_slot.is_none());
+        let mut prng = boot_rng.spawn_process_rng(7, b"wave9");
+        let mut out = [0u8; 48];
+        prng.fill_bytes(&mut out).expect("fill bytes");
+        assert!(!sha256::ct_is_zero(&out));
+        assert_eq!(prng.ratchet_count(), 1);
+
+        // Swap AEAD planted-negative: all-zero key, inverted range, zero write_gen wipe.
+        assert_eq!(
+            SwapBootKey::new([0u8; 32], 1).err(),
+            Some(SwapError::InvalidBootKey)
+        );
+        assert_eq!(
+            SwapBootKey::with_generation_range([0x11u8; 32], 1, 9, 8).err(),
+            Some(SwapError::InvalidGenerationRange)
+        );
+        let mut swap_key = SwapBootKey::new([0x22u8; 32], 3).expect("valid swap key");
+        let desc = SwapDescriptor {
+            slot_id: 1,
+            vmo_id: 2,
+            vmo_incarnation: 3,
+            page_offset: 4096,
+            label_epoch: 4,
+            codec: 0,
+            raw_len: 16,
+            encoded_len: 16,
+        };
+        let mut page = *b"swap-page-bytes!";
+        let mut rec = swap_key.seal_in_place(&desc, &mut page).expect("seal swap");
+        let mut zero_gen_rec = rec;
+        zero_gen_rec.write_gen = [0u8; NONCE_LEN];
+        let mut bad_buf = page;
+        assert_eq!(
+            swap_key.open_in_place(&zero_gen_rec, &mut bad_buf),
+            Err(SwapError::InvalidGeneration)
+        );
+        assert!(sha256::ct_is_zero(&bad_buf));
+        swap_key.open_in_place(&rec, &mut page).expect("open swap");
+        assert_eq!(&page, b"swap-page-bytes!");
+        rec.slot_id += 1;
+        assert_eq!(
+            swap_key.open_in_place(&rec, &mut page),
+            Err(SwapError::IntegrityFault)
+        );
+        assert!(sha256::ct_is_zero(&page));
+        swap_key.wipe();
+        assert!(swap_key.is_wiped());
+
+        // Crash seal planted-negative: zero keys / low-order pk / stale marker / open wipe.
+        let recipient_sk = [0x61u8; 32];
+        let recipient_pk = x25519::public_key(&recipient_sk);
+        let mac_key = [0x5bu8; 32];
+        let ikm = [0x33u8; 32];
+        let spec = PrearmedCrashSpec {
+            boot_incarnation: 9,
+            cpu_id: 1,
+            recipient_gen: 1,
+            record_id: 42,
+            build_digest: [0x11u8; 32],
+            label_join: [0x22u8; 32],
+            flags: 0,
+        };
+        assert_eq!(
+            PrearmedCrashSlot::arm(&recipient_pk, spec, [0u8; 32], &ikm).err(),
+            Some(CrashSealError::InvalidKeyMaterial)
+        );
+        assert_eq!(
+            PrearmedCrashSlot::arm(&recipient_pk, spec, mac_key, &[0u8; 32]).err(),
+            Some(CrashSealError::InvalidKeyMaterial)
+        );
+        assert_eq!(
+            PrearmedCrashSlot::arm(&[0u8; 32], spec, mac_key, &ikm).err(),
+            Some(CrashSealError::LowOrderRecipientKey)
+        );
+
+        let mut short_slot =
+            PrearmedCrashSlot::arm(&recipient_pk, spec, mac_key, &ikm).expect("arm short slot");
+        let mut reused_short = [0xeeu8; 16];
+        reused_short[..MARKER_LEN].copy_from_slice(&COMPLETION_MARKER);
+        assert_eq!(
+            short_slot.seal_into(b"panic", &mut reused_short),
+            Err(CrashSealError::OutputBufferTooSmall)
+        );
+        assert_eq!(&reused_short[..MARKER_LEN], &[0u8; MARKER_LEN]);
+        assert!(short_slot.is_wiped());
+        assert_eq!(short_slot.state(), SlotState::Consumed);
+
+        let payload = *b"fault-payload";
+        let mut slot = PrearmedCrashSlot::arm(&recipient_pk, spec, mac_key, &ikm).expect("arm");
+        let mut env = [0u8; ENVELOPE_OVERHEAD + 13];
+        let written = slot.seal_into(&payload, &mut env).expect("seal crash");
+        assert_eq!(written, env.len());
+        assert!(slot.is_wiped());
+
+        let mut wrong_mac = mac_key;
+        wrong_mac[0] ^= 0x01;
+        let mut out_plain = [0xaau8; 13];
+        assert_eq!(
+            crash_seal::open_envelope(&env, &recipient_sk, &wrong_mac, &mut out_plain),
+            Err(CrashSealError::OuterMacMismatch)
+        );
+        assert!(sha256::ct_is_zero(&out_plain));
+
+        let mut tiny_plain = [0xbbu8; 4];
+        assert_eq!(
+            crash_seal::open_envelope(&env, &recipient_sk, &mac_key, &mut tiny_plain),
+            Err(CrashSealError::OutputBufferTooSmall)
+        );
+        assert!(sha256::ct_is_zero(&tiny_plain));
+
+        let (hdr, n) =
+            crash_seal::open_envelope(&env, &recipient_sk, &mac_key, &mut out_plain).expect("open");
+        assert_eq!(hdr.record_id, 42);
+        assert_eq!(n, payload.len());
+        assert_eq!(out_plain, payload);
     }
 }

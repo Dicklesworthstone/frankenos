@@ -24,7 +24,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicU8, Ordering, fence};
 
 use crate::hpke::{self, HpkeSenderContext, N_ENC, N_PK, N_SK, N_T};
-use crate::sha256::{DIGEST_LEN, HmacSha256, ct_eq, wipe_bytes};
+use crate::sha256::{DIGEST_LEN, HmacSha256, ct_eq, ct_is_zero, wipe_bytes};
 
 pub const CRASH_ENVELOPE_SCHEMA: u32 = 1;
 pub const COMPLETION_MARKER: [u8; 8] = *b"FOSCRSH1";
@@ -248,20 +248,27 @@ impl PrearmedCrashSlot {
     pub fn arm(
         recipient_pk: &[u8; N_PK],
         spec: PrearmedCrashSpec,
-        outer_mac_key: [u8; 32],
+        mut outer_mac_key: [u8; 32],
         ephemeral_ikm: &[u8; 32],
     ) -> Result<Self, CrashSealError> {
         if spec.boot_incarnation == 0 || spec.record_id == 0 {
+            wipe_bytes(&mut outer_mac_key);
             return Err(CrashSealError::InvalidSpec);
         }
-        if outer_mac_key.iter().all(|&b| b == 0) || ephemeral_ikm.iter().all(|&b| b == 0) {
+        if ct_is_zero(&outer_mac_key) || ct_is_zero(ephemeral_ikm) {
+            wipe_bytes(&mut outer_mac_key);
             return Err(CrashSealError::InvalidKeyMaterial);
         }
 
         let hpke_info = encode_hpke_info(&spec);
         let (enc, sender) =
-            hpke::setup_base_sender_deterministic(recipient_pk, &hpke_info, ephemeral_ikm)
-                .map_err(|_| CrashSealError::LowOrderRecipientKey)?;
+            match hpke::setup_base_sender_deterministic(recipient_pk, &hpke_info, ephemeral_ikm) {
+                Ok(v) => v,
+                Err(_) => {
+                    wipe_bytes(&mut outer_mac_key);
+                    return Err(CrashSealError::LowOrderRecipientKey);
+                }
+            };
 
         Ok(Self {
             state: AtomicU8::new(STATE_ARMED),
@@ -321,6 +328,11 @@ impl PrearmedCrashSlot {
     }
 
     fn seal_inner(&mut self, payload: &[u8], out: &mut [u8]) -> Result<usize, CrashSealError> {
+        // Step 1: clear any stale completion marker immediately before validating sizes,
+        // so a failed fault-time seal into a reused crash buffer never leaves `FOSCRSH1`.
+        let marker_clear = out.len().min(MARKER_LEN);
+        out[..marker_clear].fill(0);
+
         let Some(total_len) = envelope_len(payload.len()) else {
             return Err(CrashSealError::PayloadTooLarge);
         };
@@ -330,9 +342,6 @@ impl PrearmedCrashSlot {
         let Some(sender) = self.sender.as_mut() else {
             return Err(CrashSealError::SlotUnarmed);
         };
-
-        // Step 1: leave completion marker cleared until every byte of the envelope is written.
-        out[..MARKER_LEN].fill(0);
 
         // Step 2: encode canonical header and HPKE encapsulation.
         let header = encode_header(&self.spec, payload.len() as u32);
@@ -385,9 +394,7 @@ impl PrearmedCrashSlot {
     }
 
     pub fn is_wiped(&self) -> bool {
-        self.sender.is_none()
-            && self.outer_mac_key.iter().all(|&b| b == 0)
-            && self.enc.iter().all(|&b| b == 0)
+        self.sender.is_none() && ct_is_zero(&self.outer_mac_key) && ct_is_zero(&self.enc)
     }
 }
 
@@ -403,7 +410,7 @@ pub fn verify_outer_envelope(
     envelope: &[u8],
     outer_mac_key: &[u8; 32],
 ) -> Result<CrashEnvelopeHeader, CrashSealError> {
-    if outer_mac_key.iter().all(|&b| b == 0) {
+    if ct_is_zero(outer_mac_key) {
         return Err(CrashSealError::InvalidKeyMaterial);
     }
     if envelope.len() < ENVELOPE_OVERHEAD {
@@ -438,17 +445,24 @@ pub fn verify_outer_envelope(
 
 /// Authorized offline recovery (`fos crash show` / export): verifies the outer
 /// envelope first, then decapsulates HPKE and authenticates the inner AEAD tag.
-/// On inner authentication failure, `out_plain` is wiped and no unverified
-/// plaintext is released.
+/// On any verification or authentication failure, `out_plain` is wiped and no
+/// unverified plaintext is released.
 pub fn open_envelope(
     envelope: &[u8],
     recipient_sk: &[u8; N_SK],
     outer_mac_key: &[u8; 32],
     out_plain: &mut [u8],
 ) -> Result<(CrashEnvelopeHeader, usize), CrashSealError> {
-    let header = verify_outer_envelope(envelope, outer_mac_key)?;
+    let header = match verify_outer_envelope(envelope, outer_mac_key) {
+        Ok(h) => h,
+        Err(err) => {
+            wipe_bytes(out_plain);
+            return Err(err);
+        }
+    };
     let payload_len = header.payload_len as usize;
     if out_plain.len() < payload_len {
+        wipe_bytes(out_plain);
         return Err(CrashSealError::OutputBufferTooSmall);
     }
 
@@ -477,19 +491,23 @@ pub fn open_envelope(
     let mut receiver = match hpke::setup_base_receiver(&enc, recipient_sk, &hpke_info) {
         Ok(r) => r,
         Err(_) => {
-            wipe_bytes(&mut out_plain[..payload_len]);
+            wipe_bytes(out_plain);
             return Err(CrashSealError::InnerAuthenticationFailed);
         }
     };
 
     out_plain[..payload_len].copy_from_slice(&envelope[enc_end..ct_end]);
-    receiver
+    if receiver
         .open_in_place(
             &[INNER_AAD_DOMAIN, &envelope[hdr_start..hdr_end]],
             &mut out_plain[..payload_len],
             &inner_tag,
         )
-        .map_err(|_| CrashSealError::InnerAuthenticationFailed)?;
+        .is_err()
+    {
+        wipe_bytes(out_plain);
+        return Err(CrashSealError::InnerAuthenticationFailed);
+    }
 
     Ok((header, payload_len))
 }

@@ -98,6 +98,16 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     core::hint::black_box(diff) == 0
 }
 
+/// Constant-time all-zero check for secret keys, nonces, and wiped buffers.
+#[inline]
+pub fn ct_is_zero(bytes: &[u8]) -> bool {
+    let mut acc = 0u8;
+    for &b in bytes {
+        acc |= b;
+    }
+    core::hint::black_box(acc) == 0
+}
+
 /// Safe-Rust secret overwrite helper.
 ///
 /// Honest non-claim boundary: under `#![forbid(unsafe_code)]`, safe Rust cannot
@@ -214,20 +224,18 @@ impl Sha256 {
             self.block_len += take;
             data = &data[take..];
             if self.block_len == BLOCK_LEN {
-                let blk = self.block;
-                Self::compress(&mut self.state, &blk);
+                Self::compress(&mut self.state, &self.block);
+                wipe_bytes(&mut self.block);
                 self.block_len = 0;
             }
         }
-        while data.len() >= BLOCK_LEN {
-            let mut blk = [0u8; BLOCK_LEN];
-            blk.copy_from_slice(&data[..BLOCK_LEN]);
-            Self::compress(&mut self.state, &blk);
-            data = &data[BLOCK_LEN..];
+        let (chunks, rem) = data.as_chunks::<BLOCK_LEN>();
+        for blk in chunks {
+            Self::compress(&mut self.state, blk);
         }
-        if !data.is_empty() {
-            self.block[..data.len()].copy_from_slice(data);
-            self.block_len = data.len();
+        if !rem.is_empty() {
+            self.block[..rem.len()].copy_from_slice(rem);
+            self.block_len = rem.len();
         }
     }
 
@@ -238,16 +246,14 @@ impl Sha256 {
 
         if self.block_len > BLOCK_LEN - 8 {
             self.block[self.block_len..BLOCK_LEN].fill(0);
-            let blk = self.block;
-            Self::compress(&mut self.state, &blk);
+            Self::compress(&mut self.state, &self.block);
             self.block.fill(0);
         } else {
             self.block[self.block_len..BLOCK_LEN - 8].fill(0);
         }
 
         self.block[BLOCK_LEN - 8..BLOCK_LEN].copy_from_slice(&bit_len.to_be_bytes());
-        let blk = self.block;
-        Self::compress(&mut self.state, &blk);
+        Self::compress(&mut self.state, &self.block);
 
         let mut out = [0u8; DIGEST_LEN];
         for (i, &word) in self.state.iter().enumerate() {
@@ -283,8 +289,9 @@ impl HmacSha256 {
     pub fn new(key: &[u8]) -> Self {
         let mut key_block = [0u8; BLOCK_LEN];
         if key.len() > BLOCK_LEN {
-            let digest = sha256(key);
+            let mut digest = sha256(key);
             key_block[..DIGEST_LEN].copy_from_slice(&digest);
+            wipe_bytes(&mut digest);
         } else {
             key_block[..key.len()].copy_from_slice(key);
         }

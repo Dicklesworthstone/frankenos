@@ -12,7 +12,9 @@ use fos_kernel_crypto::crash_seal::{
     self, PrearmedCrashSlot, PrearmedCrashSpec, envelope_len, open_envelope, verify_outer_envelope,
 };
 use fos_kernel_crypto::swap_aead::{MAX_WRITE_GEN, SwapBootKey, SwapDescriptor};
-use fos_kernel_crypto::{blake3, chacha20poly1305, ed25519, hpke, x25519};
+use fos_kernel_crypto::{blake3, chacha20poly1305, ed25519, hpke, sha256, x25519};
+
+const MAX_BLAKE3_PATTERN_LEN: usize = 256 * 1024 * 1024;
 
 fn decode_hex(s: &str) -> Result<Vec<u8>, ()> {
     let trimmed = s.trim();
@@ -59,7 +61,7 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 
 fn parse_kv_file(path: &PathBuf) -> Result<Vec<(String, String)>, &'static str> {
     let text = fs::read_to_string(path).map_err(|_| "MissingVectorFile")?;
-    let mut pairs = Vec::new();
+    let mut pairs: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -68,7 +70,11 @@ fn parse_kv_file(path: &PathBuf) -> Result<Vec<(String, String)>, &'static str> 
         let Some((k, v)) = trimmed.split_once('=') else {
             return Err("MalformedVectorFile");
         };
-        pairs.push((k.trim().to_owned(), v.trim().to_owned()));
+        let key = k.trim();
+        if key.is_empty() || pairs.iter().any(|(existing, _)| existing == key) {
+            return Err("MalformedVectorFile");
+        }
+        pairs.push((key.to_owned(), v.trim().to_owned()));
     }
     Ok(pairs)
 }
@@ -130,11 +136,15 @@ fn run_blake3(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let msg = if let Some(len) = pattern_len {
-        (0..len).map(|idx| (idx % 251) as u8).collect::<Vec<u8>>()
+    let decoded_msg = if let Some(len) = pattern_len {
+        if len > MAX_BLAKE3_PATTERN_LEN {
+            eprintln!("fos-kernel-crypto status=unavailable reason=InvalidArguments");
+            return ExitCode::from(2);
+        }
+        None
     } else if let Some(hex) = msg_hex {
         match decode_hex(&hex) {
-            Ok(v) => v,
+            Ok(v) => Some(v),
             Err(()) => {
                 eprintln!("fos-kernel-crypto status=unavailable reason=InvalidHexInput");
                 return ExitCode::from(2);
@@ -158,21 +168,41 @@ fn run_blake3(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let digest = match derive_ctx.as_deref() {
-        Some(ctx) => blake3::derive_key(ctx, &msg),
-        None => blake3::hash(&msg),
+    let mut hasher = match derive_ctx.as_deref() {
+        Some(ctx) => blake3::Hasher::new_derive_key(ctx),
+        None => blake3::Hasher::new(),
     };
-    if digest.as_slice() == expected.as_slice() {
+    let msg_len = if let Some(len) = pattern_len {
+        let mut chunk = [0u8; 1024];
+        let mut offset = 0usize;
+        while offset < len {
+            let take = (len - offset).min(chunk.len());
+            for (j, byte) in chunk[..take].iter_mut().enumerate() {
+                *byte = ((offset + j) % 251) as u8;
+            }
+            hasher.update(&chunk[..take]);
+            offset += take;
+        }
+        len
+    } else if let Some(msg) = decoded_msg {
+        hasher.update(&msg);
+        msg.len()
+    } else {
+        return ExitCode::from(2);
+    };
+
+    let digest = hasher.finalize();
+    if sha256::ct_eq(&digest, &expected) {
         println!(
             "fos-kernel-crypto status=passed primitive=blake3 len={} digest={}",
-            msg.len(),
+            msg_len,
             encode_hex(&digest)
         );
         ExitCode::SUCCESS
     } else {
         eprintln!(
             "fos-kernel-crypto status=failed primitive=blake3 reason=DigestMismatch len={} observed={}",
-            msg.len(),
+            msg_len,
             encode_hex(&digest)
         );
         ExitCode::from(1)

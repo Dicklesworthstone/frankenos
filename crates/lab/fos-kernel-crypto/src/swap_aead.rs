@@ -11,7 +11,7 @@
 use core::fmt;
 
 use crate::chacha20poly1305::{self, KEY_LEN, NONCE_LEN, TAG_LEN};
-use crate::sha256::wipe_bytes;
+use crate::sha256::{ct_is_zero, wipe_bytes};
 
 const SWAP_AAD_DOMAIN: [u8; 16] = *b"FOS-SWAP-AEAD-v1";
 const SWAP_AAD_LEN: usize = 86;
@@ -122,15 +122,17 @@ impl SwapBootKey {
     /// 96-bit write-generation subrange `[start_gen, max_gen]` (e.g., per-CPU
     /// disjoint nonce ranges without a global lock).
     pub fn with_generation_range(
-        boot_key: [u8; KEY_LEN],
+        mut boot_key: [u8; KEY_LEN],
         boot_incarnation: u64,
         start_gen: u128,
         max_gen: u128,
     ) -> Result<Self, SwapError> {
-        if boot_incarnation == 0 || boot_key.iter().all(|&b| b == 0) {
+        if boot_incarnation == 0 || ct_is_zero(&boot_key) {
+            wipe_bytes(&mut boot_key);
             return Err(SwapError::InvalidBootKey);
         }
         if start_gen == 0 || max_gen > MAX_WRITE_GEN || start_gen > max_gen {
+            wipe_bytes(&mut boot_key);
             return Err(SwapError::InvalidGenerationRange);
         }
         Ok(Self {
@@ -203,7 +205,7 @@ impl SwapBootKey {
             wipe_bytes(scratch);
             return Err(SwapError::BootIncarnationMismatch);
         }
-        if expected.write_gen.iter().all(|&b| b == 0) {
+        if ct_is_zero(&expected.write_gen) {
             wipe_bytes(scratch);
             return Err(SwapError::InvalidGeneration);
         }
@@ -243,7 +245,7 @@ impl SwapBootKey {
     }
 
     pub fn is_wiped(&self) -> bool {
-        self.wiped && self.key.iter().all(|&b| b == 0)
+        self.wiped && ct_is_zero(&self.key)
     }
 }
 

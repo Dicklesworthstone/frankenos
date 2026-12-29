@@ -164,6 +164,7 @@ impl Poly1305 {
         let r2 = ((t1 >> 20) | (t2 << 12)) & MASK26;
         let r3 = ((t2 >> 14) | (t3 << 18)) & MASK26;
         let r4 = (t3 >> 8) & MASK26;
+        wipe_bytes(&mut r_bytes);
 
         let mut pad = [0u8; 16];
         pad.copy_from_slice(&one_time_key[16..32]);
@@ -229,20 +230,20 @@ impl Poly1305 {
             self.buf_len += take;
             data = &data[take..];
             if self.buf_len == 16 {
-                let blk = self.buf;
+                let mut blk = self.buf;
                 self.process_block(&blk, 1u64 << 24);
+                wipe_bytes(&mut blk);
+                wipe_bytes(&mut self.buf);
                 self.buf_len = 0;
             }
         }
-        while data.len() >= 16 {
-            let mut blk = [0u8; 16];
-            blk.copy_from_slice(&data[..16]);
-            self.process_block(&blk, 1u64 << 24);
-            data = &data[16..];
+        let (chunks, rem) = data.as_chunks::<16>();
+        for blk in chunks {
+            self.process_block(blk, 1u64 << 24);
         }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
         }
     }
 
@@ -261,6 +262,7 @@ impl Poly1305 {
             last[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
             last[self.buf_len] = 1;
             self.process_block(&last, 0);
+            wipe_bytes(&mut last);
             self.buf_len = 0;
         }
 
@@ -298,7 +300,7 @@ impl Poly1305 {
         g3 &= MASK26;
         let g4 = (h4 + c).wrapping_sub(1u64 << 26);
 
-        let mask = (g4 >> 63).wrapping_sub(1);
+        let mask = core::hint::black_box(g4 >> 63).wrapping_sub(1);
         let inv_mask = !mask;
         h0 = (h0 & inv_mask) | (g0 & mask);
         h1 = (h1 & inv_mask) | (g1 & mask);
