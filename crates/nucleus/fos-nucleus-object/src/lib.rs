@@ -354,6 +354,7 @@ impl CreateOptions {
         if (rights.contains(Rights::DUPLICATE) && !self.kind.allows_duplicate())
             || (rights.contains(Rights::TRANSFER) && !self.kind.allows_transfer())
             || (rights.contains(Rights::DERIVE_REVOCABLE) && !self.kind.allows_derive_revocable())
+            || (rights.contains(Rights::ACCEPT_ENTRY) && self.kind != ObjectKind::Region)
         {
             return Err(ObjectError::RightsDenied);
         }
@@ -1714,6 +1715,9 @@ impl ObjectManager {
         }
         if !accounting.is_member_at_home(home)? {
             return Err(ObjectError::Busy);
+        }
+        if opts.kind == ObjectKind::Revoker {
+            return Err(ObjectError::WrongObjectKind);
         }
         let rights = opts.checked_rights()?;
         if opts.kind == ObjectKind::Region {
@@ -3662,5 +3666,46 @@ impl AtomicRevocationObject {
             .get(slot)
             .is_some_and(|t| t.load(Ordering::Acquire) == TICKET_UNCLAIMED);
         cur_gen == grant_gen && active && pub_gen == grant_gen && unclaimed
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn create_object_rejects_orphan_revoker_and_non_region_accept_entry() {
+        let mut budget = AllocBudget::unlimited();
+        let mut ledger = SimpleRegionLedger::new_root(1024, 0, 1024, false, &mut budget).unwrap();
+        let mut mgr = ObjectManager::new(false);
+        let table = mgr.create_table(1, 16, 16, &mut budget).unwrap();
+
+        let revoker_opts = CreateOptions {
+            kind: ObjectKind::Revoker,
+            ..CreateOptions::value_cell(42)
+        };
+        assert_eq!(
+            mgr.create_object(&mut ledger, table, 0, revoker_opts, None, &mut budget),
+            Err(ObjectError::WrongObjectKind)
+        );
+
+        let bad_accept = CreateOptions {
+            initial_rights: Rights::READ.union(Rights::ACCEPT_ENTRY),
+            ..CreateOptions::value_cell(7)
+        };
+        assert_eq!(
+            mgr.create_object(&mut ledger, table, 0, bad_accept, None, &mut budget),
+            Err(ObjectError::RightsDenied)
+        );
+
+        let region_accept = CreateOptions {
+            kind: ObjectKind::Region,
+            initial_rights: Rights::READ.union(Rights::ACCEPT_ENTRY),
+            ..CreateOptions::value_cell(0)
+        };
+        assert!(
+            mgr.create_object(&mut ledger, table, 0, region_accept, Some(0), &mut budget)
+                .is_ok()
+        );
     }
 }

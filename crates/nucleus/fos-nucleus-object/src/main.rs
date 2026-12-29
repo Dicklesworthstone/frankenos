@@ -593,16 +593,22 @@ fn cmd_fuzz_rights(steps: usize, seed: u64) -> Result<(), String> {
             5 if !revokers.is_empty() => {
                 let idx = (rng.next_u64() as usize) % revokers.len();
                 let rh = revokers[idx];
-                match mgr.revoke_cell(&mut ledger, table, rh, 64, &mut budget) {
-                    Ok(_) => accepted += 1,
+                match mgr.revoke_cell(&mut ledger, table, rh, usize::MAX, &mut budget) {
+                    Ok(RevokeOutcome::Retired) => accepted += 1,
+                    Ok(RevokeOutcome::Draining) => {
+                        return Err("revoke_cell left draining unstalled consumers".into());
+                    }
                     Err(_) => refused += 1,
                 }
             }
             6 if !live.is_empty() => {
                 let idx = (rng.next_u64() as usize) % live.len();
                 let (h, _) = live[idx];
-                match mgr.revoke_whole_object(&mut ledger, table, h, 64, &mut budget) {
-                    Ok(_) => accepted += 1,
+                match mgr.revoke_whole_object(&mut ledger, table, h, usize::MAX, &mut budget) {
+                    Ok(RevokeOutcome::Retired) => accepted += 1,
+                    Ok(RevokeOutcome::Draining) => {
+                        return Err("revoke_whole_object left draining unstalled consumers".into());
+                    }
                     Err(_) => refused += 1,
                 }
             }
@@ -2733,13 +2739,30 @@ fn cmd_descriptor_alias_fuzz(steps: usize, seed: u64) -> Result<(), String> {
                 if !revokers.is_empty() && (rng.next_u64() & 1) == 0 {
                     let idx = (rng.next_u64() as usize) % revokers.len();
                     let (rt, rh) = revokers[idx];
-                    match mgr.revoke_cell(&mut ledger, rt, rh, 16, &mut budget) {
-                        Ok(_) => accepted += 1,
+                    match mgr.revoke_cell(&mut ledger, rt, rh, usize::MAX, &mut budget) {
+                        Ok(RevokeOutcome::Retired) => accepted += 1,
+                        Ok(RevokeOutcome::Draining) => {
+                            return Err(format!(
+                                "step {step}: revoke_cell left draining unstalled consumers"
+                            ));
+                        }
                         Err(_) => refused += 1,
                     }
                 } else {
-                    match dm.revoke_whole_fd(&mut mgr, &mut ledger, proc_id, fd, 16, &mut budget) {
-                        Ok(_) => accepted += 1,
+                    match dm.revoke_whole_fd(
+                        &mut mgr,
+                        &mut ledger,
+                        proc_id,
+                        fd,
+                        usize::MAX,
+                        &mut budget,
+                    ) {
+                        Ok(RevokeOutcome::Retired) => accepted += 1,
+                        Ok(RevokeOutcome::Draining) => {
+                            return Err(format!(
+                                "step {step}: revoke_whole_fd left draining unstalled consumers"
+                            ));
+                        }
                         Err(DescriptorError::Object(ObjectError::Revoked)) => {
                             refused += 1;
                             revoked_refusals += 1;
