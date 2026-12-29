@@ -10,7 +10,7 @@
 use crate::boot_info::PROBE_KEY;
 use crate::kernel::{Architecture, KernelImage};
 use fos_kernel_crypto::ed25519;
-use fos_kernel_crypto::sha256::{HmacSha256, ct_eq, sha256};
+use fos_kernel_crypto::sha256::{HmacSha256, Sha256, ct_eq, sha256};
 
 pub const SEGMENT_BYTES: usize = 512;
 pub const SEG0_OFFSET: usize = 0;
@@ -785,17 +785,48 @@ impl CommittedSelection {
         {
             return Err("slot_digest");
         }
-        if !sidecar.starts_with(b"FOSSIDE2\x02\0\0\0")
+        if sidecar.len() < 220
+            || !sidecar.starts_with(b"FOSSIDE2\x02\0\0\0")
             || sidecar.get(12..15) != Some(&header[16..19])
             || sidecar.get(15) != Some(&0)
             || sidecar.get(16..24) != Some(&header[32..40])
+            || sidecar.windows(32).any(|w| ct_eq(w, expected_envelope))
+            || !ct_eq(&sidecar[88..120], &header[168..200])
+            || !ct_eq(&sidecar[120..152], &header[200..232])
+            || !ct_eq(&sidecar[152..184], &header[232..264])
         {
+            return Err("slot_sidecar");
+        }
+        let vlen = u16::from_le_bytes([sidecar[216], sidecar[217]]) as usize;
+        let v_end = 218usize.checked_add(vlen).ok_or("slot_sidecar")?;
+        if v_end.checked_add(2).is_none_or(|e| e > sidecar.len())
+            || core::str::from_utf8(&sidecar[218..v_end]).is_err()
+        {
+            return Err("slot_sidecar");
+        }
+        let blen = u16::from_le_bytes([sidecar[v_end], sidecar[v_end + 1]]) as usize;
+        let b_start = v_end + 2;
+        let b_end = b_start.checked_add(blen).ok_or("slot_sidecar")?;
+        if b_end != sidecar.len() || core::str::from_utf8(&sidecar[b_start..b_end]).is_err() {
             return Err("slot_sidecar");
         }
         let (kernel, rest) = packed_file(payload)?;
         let (bootfs, tail) = packed_file(rest)?;
         if !tail.is_empty() || !ct_eq(&sha256(bootfs), &header[168..200]) {
             return Err("slot_payload");
+        }
+        let kernel_sha = sha256(kernel);
+        if !ct_eq(&kernel_sha, &sidecar[56..88]) {
+            return Err("slot_sidecar");
+        }
+        let mut expected_dag = Sha256::new();
+        expected_dag.update(b"FOS-BUILD-WITNESS-DAG-V1\0");
+        expected_dag.update(&kernel_sha);
+        expected_dag.update(&header[168..200]);
+        expected_dag.update(&header[200..232]);
+        expected_dag.update(&header[232..264]);
+        if !ct_eq(&expected_dag.finalize(), &sidecar[24..56]) {
+            return Err("slot_sidecar");
         }
         KernelImage::parse(kernel, self.arch)?;
         Ok(CommittedSlot {

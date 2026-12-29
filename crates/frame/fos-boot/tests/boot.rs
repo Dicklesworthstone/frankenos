@@ -497,9 +497,18 @@ impl fos_frame_pci::Device for FakeDisk {
         Some(())
     }
 
-    fn page_read(&mut self, _pa: u64, out: &mut [u8]) -> Option<()> {
+    fn page_read(&mut self, pa: u64, out: &mut [u8]) -> Option<()> {
         self.pages += 1;
         out.fill(0);
+        // VirtIO 1.2 §5.2.6.1: a completed 1-sector virtio-blk read writes 512 data bytes + 1 status byte.
+        if self.completes
+            && self.notified
+            && self.claim.function.device == 0x1001
+            && pa == 0x4000_2004
+            && out.len() == 8
+        {
+            out[4..8].copy_from_slice(&513u32.to_le_bytes());
+        }
         Some(())
     }
 

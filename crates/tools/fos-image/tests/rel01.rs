@@ -3383,10 +3383,17 @@ fn fos_axctx_guest_enforces_sealed_entry_manifest_and_rejects_inconsistent_archi
                 .copy_from_slice(&new_payload);
 
             // Update DetachedSidecar commitments (`bootfs_sha256` at 88..120,
-            // `bootfs_root_blake3` at 184..216).
+            // `bootfs_root_blake3` at 184..216, and `build_witness_dag_root` at 24..56).
             let sc_start = slot_off + sidecar_off;
             img[sc_start + 88..sc_start + 120].copy_from_slice(&bootfs_sha);
             img[sc_start + 184..sc_start + 216].copy_from_slice(&bootfs_root);
+            let mut dag = fos_kernel_crypto::sha256::Sha256::new();
+            dag.update(b"FOS-BUILD-WITNESS-DAG-V1\0");
+            dag.update(&img[sc_start + 56..sc_start + 88]);
+            dag.update(&bootfs_sha);
+            dag.update(&img[sc_start + 120..sc_start + 152]);
+            dag.update(&img[sc_start + 152..sc_start + 184]);
+            img[sc_start + 24..sc_start + 56].copy_from_slice(&dag.finalize());
             let sidecar_sha = sha256(&img[sc_start..sc_start + sidecar_len]);
 
             // Update SignedSlotEnvelope, which names its signer, and re-sign with the
@@ -4192,4 +4199,84 @@ fn bootfs_rejects_control_char_injection_in_version_and_arch() {
         build_guest_image(&spec),
         Err(VerifyError::BuildError(_))
     ));
+}
+
+#[test]
+fn fos_boot_cold_rejects_tampered_sidecar_dag_kernel_and_utf8() {
+    use fos_boot::cold::CommittedSelection;
+    use fos_boot::kernel::Architecture;
+
+    let spec = sample_spec(Arch::X86_64, 0x89);
+    let built = build_guest_image(&spec).unwrap();
+    let gpt = validate_gpt_image(&built.image_bytes).unwrap();
+    let slot_a = gpt.partition("SLOT-A").unwrap();
+    let raw_base =
+        built.image_bytes[slot_a.byte_offset()..slot_a.byte_offset() + slot_a.byte_len()].to_vec();
+    let sidecar_off = u64::from_le_bytes(raw_base[56..64].try_into().unwrap()) as usize;
+    let sidecar_len = u64::from_le_bytes(raw_base[64..72].try_into().unwrap()) as usize;
+    let pub_key = public_key_from_seed(&spec.signing_seed);
+
+    let re_sign = |raw: &mut [u8]| -> [u8; 32] {
+        let sc_sha = sha256(&raw[sidecar_off..sidecar_off + sidecar_len]);
+        raw[136..168].copy_from_slice(&sc_sha);
+        let sig = sign(&spec.signing_seed, &raw[..ENVELOPE_BODY_BYTES]);
+        raw[ENVELOPE_BODY_BYTES..ENVELOPE_TOTAL_BYTES].copy_from_slice(&sig);
+        sha256(&raw[..ENVELOPE_TOTAL_BYTES])
+    };
+    let make_sel = |env_sha: [u8; 32]| CommittedSelection {
+        generation: 1,
+        sector_digest: [0u8; 32],
+        min_floor: 1,
+        floor_pending: false,
+        arch: Architecture::X86_64,
+        layout: built.layout_identity,
+        envelope_digest: env_sha,
+        release_key: pub_key,
+    };
+
+    // Baseline succeeds.
+    assert!(
+        make_sel(built.envelope_sha256)
+            .verify_slot_bytes(
+                &raw_base,
+                1,
+                &built.envelope_sha256,
+                &built.payload_sha256,
+                1
+            )
+            .is_ok()
+    );
+
+    // 1. Tampered build_witness_dag_root (re-signed envelope) -> rejected with slot_sidecar.
+    let mut bad_dag = raw_base.clone();
+    bad_dag[sidecar_off + 24] ^= 0x01;
+    let dag_env = re_sign(&mut bad_dag);
+    assert_eq!(
+        make_sel(dag_env)
+            .verify_slot_bytes(&bad_dag, 1, &dag_env, &built.payload_sha256, 1)
+            .unwrap_err(),
+        "slot_sidecar"
+    );
+
+    // 2. Tampered kernel_sha256 in sidecar (re-signed envelope) -> rejected with slot_sidecar.
+    let mut bad_ksha = raw_base.clone();
+    bad_ksha[sidecar_off + 56] ^= 0x01;
+    let ksha_env = re_sign(&mut bad_ksha);
+    assert_eq!(
+        make_sel(ksha_env)
+            .verify_slot_bytes(&bad_ksha, 1, &ksha_env, &built.payload_sha256, 1)
+            .unwrap_err(),
+        "slot_sidecar"
+    );
+
+    // 3. Invalid UTF-8 in sidecar version string -> rejected with slot_sidecar.
+    let mut bad_utf8 = raw_base;
+    bad_utf8[sidecar_off + 218] = 0xFF;
+    let utf8_env = re_sign(&mut bad_utf8);
+    assert_eq!(
+        make_sel(utf8_env)
+            .verify_slot_bytes(&bad_utf8, 1, &utf8_env, &built.payload_sha256, 1)
+            .unwrap_err(),
+        "slot_sidecar"
+    );
 }
