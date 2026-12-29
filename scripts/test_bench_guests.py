@@ -5,6 +5,7 @@ import random
 import sys
 import tomllib
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -87,6 +88,42 @@ class Judged(unittest.TestCase):
             self.assertEqual(self.status(plan, boots), "did_not_run")
         for boots, said in ((short, "0 samples of stat"), (thin, "4 samples of spawn_wait")):
             self.assertEqual(bench.judge(plan, boots)["missing"][0], f"boot 8 linux: {said}, not 5")
+
+    def test_a_block_counts_only_with_the_boots_that_were_declared(self):
+        plan, good = comparison()
+        for systems in (["linux"] * 4, ["fos"] * 4, ["linux", "linux", "fos", "fos"], ["linux", "fos", "fos", "fos"]):
+            boots = copy.deepcopy(good)
+            for row, system in zip(boots[4:8], systems):
+                row["system"] = system
+            result = bench.judge(plan, boots)
+            self.assertEqual(result["status"], "did_not_run")
+            self.assertEqual(result["missing"][0], "the boots are not those declared")
+            self.assertIn("stat: 5 complete blocks, not 6", result["missing"])
+            self.assertEqual(result["cells"]["stat"]["blocks"], 5)
+
+    def test_a_sample_without_calls_or_time_is_missing(self):
+        plan, good = comparison()
+        # Three samples of five take the median of a boot with them, and one does not.
+        for damaged, field, value in ((3, 2, 0), (1, 2, 0), (1, 1, 0), (5, 2, 0), (1, 2, 10**400), (5, 2, 10**300)):
+            boots = copy.deepcopy(good)
+            for sample in [row for row in boots[8]["samples"] if row[0] == "stat"][:damaged]:
+                sample[field] = value
+            result = bench.judge(plan, boots)
+            self.assertEqual(result["status"], "did_not_run")
+            self.assertEqual(result["missing"][0], f"boot 8 linux: {5 - damaged} samples of stat, not 5")
+            self.assertEqual("stat: 5 complete blocks, not 6" in result["missing"], damaged == 5)
+
+    def test_a_ratio_without_an_interval_is_no_result(self):
+        plan, boots = comparison()
+        series = bench.lab08.evaluate_paired_series
+        for gone in ("geom_mean_ratio", "ci_95_low", "ci_95_high"):
+            def overflow(spec, gone=gone):
+                return series(spec) | {gone: None, "verdict": "NUMERIC_OVERFLOW"}
+
+            with unittest.mock.patch.object(bench.lab08, "evaluate_paired_series", overflow):
+                result = bench.judge(plan, boots)
+            self.assertEqual((result["status"], result["cells"]), ("did_not_run", {}))
+            self.assertIn("stat: NUMERIC_OVERFLOW ", result["missing"])
 
     def test_an_imitated_processor_gives_ratios_and_no_result(self):
         plan, boots = comparison()

@@ -50,6 +50,8 @@ CONTROL = "compute"
 CONTROL_BAND = (0.95, 1.05)
 # So many samples of each cell come from each boot (`SAMPLES` in the program).
 SAMPLES = 5
+# A batch has fewer calls and takes fewer nanoseconds than this. More is a damaged line.
+TOO_MUCH = 10**15
 # The most by which the boots of one system may spread, as the standard deviation of the logarithm.
 MAX_LOG_SD = 0.25
 CELLS = {
@@ -218,6 +220,9 @@ def judge(plan: dict[str, Any], boots: list[dict[str, Any]]) -> dict[str, Any]:
                 if row["stop"] != 0 or row["said"] != [finished]]
     if plan["accel"] == "tcg":
         missing.append("the processor was imitated")
+    # A batch without a call, or one so short that the clock did not see it, says nothing about a call. It is missing.
+    boots = [dict(row, samples=[sample for sample in row["samples"] if all(0 < n < TOO_MUCH for n in sample[1:])])
+             for row in boots]
     for row in boots:
         counts = collections.Counter(name for name, _, _ in row["samples"])
         missing += [f"boot {row['boot']} {row['system']}: {counts[cell]} samples of {cell}, not {plan['samples']}"
@@ -233,17 +238,18 @@ def judge(plan: dict[str, Any], boots: list[dict[str, Any]]) -> dict[str, Any]:
         whole = []
         for start in range(0, len(boots) - size + 1, size):
             block = list(zip(boots[start:start + size], values[cell][start:start + size]))
-            if all(value for _, value in block):
+            if all(value for _, value in block) and [row["system"] for row, _ in block] == list(plan["order"]):
                 whole.append({system: statistics.geometric_mean([v for row, v in block if row["system"] == system])
                               for system in ("linux", "fos")})
+        if len(whole) != plan["blocks"]:
+            missing.append(f"{cell}: {len(whole)} complete blocks, not {plan['blocks']}")
         if not whole:
-            missing.append(f"{cell}: no complete block")
             continue
         series = lab08.evaluate_paired_series(dict(
             polarity="cost", predeclared_blocks=plan["blocks"], max_log_sd=plan["max_log_sd"],
             block_pairs=[dict(incumbent=pair["linux"], candidate=pair["fos"]) for pair in whole]))
-        if "geom_mean_ratio" not in series:
-            missing.append(f"{cell}: {series.get('code')} {series.get('detail', '')}")
+        if any(series.get(key) is None for key in ("geom_mean_ratio", "ci_95_low", "ci_95_high")):
+            missing.append(f"{cell}: {series.get('code') or series['verdict']} {series.get('detail', '')}")
             continue
         sides = {system: [v for row, v in zip(boots, values[cell]) if v and row["system"] == system]
                  for system in ("linux", "fos")}
