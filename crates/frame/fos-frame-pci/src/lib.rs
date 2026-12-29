@@ -2752,7 +2752,9 @@ pub fn isolation(
         while bus != ecam.start_bus {
             let bridge = parent(cfg, present, bus)?.ok_or(PciError::Topology(f))?;
             match pcie(cfg, bridge) {
-                Some((PORT_UPSTREAM, _)) => {}
+                Some((PORT_UPSTREAM, _)) => {
+                    ports_isolate &= device_acs(cfg, bridge);
+                }
                 Some((PORT_ROOT | PORT_DOWNSTREAM, _)) => {
                     ports_isolate &= acs(cfg, bridge, PORT_ACS) && device_acs(cfg, bridge);
                 }
@@ -2887,4 +2889,102 @@ pub fn discover_mcfg<'a>(
         return Err(PciError::EcamAmbiguous);
     }
     Ok((windows, count))
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    struct TestSwitchBus {
+        upstream_multi: bool,
+        upstream_acs: u32,
+    }
+
+    impl ConfigRead for TestSwitchBus {
+        fn read32(&mut self, f: Function, offset: u16) -> u32 {
+            let (present, header, sec_bus, port_type, acs_bits) =
+                match (f.bus, f.device, f.function) {
+                    (0, 0x1C, 0) => (true, 0x01u8, 1u8, Some(PORT_ROOT), PORT_ACS),
+                    (1, 0, 0) => (
+                        true,
+                        if self.upstream_multi { 0x81 } else { 0x01 },
+                        2,
+                        Some(PORT_UPSTREAM),
+                        self.upstream_acs,
+                    ),
+                    (1, 0, 1) if self.upstream_multi => (true, 0x00, 0, Some(0), self.upstream_acs),
+                    (2, 0, 0) => (true, 0x01, 3, Some(PORT_DOWNSTREAM), PORT_ACS),
+                    (3, 0, 0) => (true, 0x00, 0, Some(0), 0),
+                    _ => (false, 0, 0, None, 0),
+                };
+            if !present {
+                return u32::MAX;
+            }
+            match offset {
+                0x00 => 0x1000_1AF4,
+                0x04 => STATUS_CAPS,
+                0x0C => u32::from(header) << 16,
+                0x18 if header & 0x7F == 1 => u32::from(sec_bus) << 8,
+                0x34 => 0x40,
+                0x40 => {
+                    let pt = port_type.unwrap_or(0);
+                    u32::from(CAP_PCIE) | (u32::from(pt) << 20)
+                }
+                0x44 => FLR,
+                0x100 if acs_bits != 0 => EXT_ACS,
+                0x104 if acs_bits != 0 => acs_bits << 16,
+                _ => 0,
+            }
+        }
+    }
+
+    #[test]
+    fn multifunction_upstream_port_requires_device_acs() {
+        let ecam = Ecam {
+            base: 0,
+            segment: 0,
+            start_bus: 0,
+            end_bus: 4,
+        };
+        let run = |upstream_multi: bool, upstream_acs: u32| -> bool {
+            let mut cfg = TestSwitchBus {
+                upstream_multi,
+                upstream_acs,
+            };
+            let mut present = [None; 8];
+            let n = enumerate(&mut cfg, &ecam, &mut present);
+            let mut compact = [Present {
+                at: Function {
+                    bus: 0,
+                    device: 0,
+                    function: 0,
+                },
+                vendor: 0,
+                device: 0,
+                class: 0,
+                header: 0,
+            }; 8];
+            for (dst, src) in compact.iter_mut().zip(present.iter().take(n)) {
+                *dst = src.unwrap();
+            }
+            let mut out = [None; 8];
+            let m = isolation(&mut cfg, &ecam, &compact[..n], &mut out).unwrap();
+            out[..m]
+                .iter()
+                .flatten()
+                .find(|iso| {
+                    iso.at
+                        == Function {
+                            bus: 3,
+                            device: 0,
+                            function: 0,
+                        }
+                })
+                .unwrap()
+                .acs_isolated
+        };
+        assert!(run(false, 0));
+        assert!(!run(true, 0));
+        assert!(run(true, FUNCTION_ACS));
+    }
 }
