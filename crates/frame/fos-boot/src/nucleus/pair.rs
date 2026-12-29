@@ -179,12 +179,53 @@ struct Run {
     ready: bool,
     /// The request it took and has not answered.
     taken: Option<RequestId>,
+    /// Reserved reply permits on `CLIENT_EP ^ 1` for each open request so replies
+    /// and teardown errors can never fail with `QueueFull`.
+    permits: [Option<(RequestId, SendPermitId)>; ROUTE_REQUESTS],
     /// The console has that request's bytes.
     dispatched: bool,
     /// The call its thread waits in since it was suspended.
     held: Option<Call>,
     /// How often the client has given way since then.
     waited: u64,
+}
+
+impl Run {
+    fn store_permit(&mut self, id: RequestId, permit: SendPermitId) -> Result<(), &'static str> {
+        let slot = self
+            .permits
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(PAIR)?;
+        *slot = Some((id, permit));
+        Ok(())
+    }
+
+    fn take_permit(&mut self, id: RequestId) -> Result<SendPermitId, &'static str> {
+        for slot in &mut self.permits {
+            if let Some((saved, permit)) = *slot
+                && saved == id
+            {
+                *slot = None;
+                return Ok(permit);
+            }
+        }
+        Err(PAIR)
+    }
+
+    fn send_with_permit(
+        ipc: &mut LoadedIpcState,
+        idx: usize,
+        permit: SendPermitId,
+        bytes: &[u8],
+        budget: &mut AllocBudget,
+    ) -> Result<(), &'static str> {
+        let ep = ipc.endpoints[idx].ok_or(PAIR)?;
+        ipc.channels
+            .channel_send_one_way(Some(permit), ep, bytes, &[], budget)
+            .map(|_| ())
+            .map_err(|_| PAIR)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -276,244 +317,168 @@ pub(super) fn run_pair<I: LoadedIo>(
     let mut stop = enter(LoadedStep::Start(&image))?;
 
     let mut generation = 0;
-    let mut run = Some(start_run(
-        sched,
-        regions,
-        supervisor,
-        &mut route,
-        &mut ipc_box,
-        generation,
-        idle,
-        budget,
-    )?);
-    print_route(&mut route, route_sink)?;
+    let mut run: Option<Run> = None;
     let mut ended: [Option<(u64, u64)>; 2] = [None; 2];
     let mut live = Live::Client;
     // Whether the stop the boot planned is behind it.
     let mut faulted = fault == PairFault::None;
-    let outcome = (|| loop {
-        let current = run.as_mut().ok_or(PAIR)?;
-        // A resumed run is still in the call it was suspended in, which the
-        // gateway admitted then.
-        let held = match live {
-            Live::Client => None,
-            Live::Service => current.held.take(),
-        };
-        let program = match live {
-            Live::Client => &mut client,
-            Live::Service => &mut current.native,
-        };
-        let loaded = program.loaded;
-        let (handles, thread) = (loaded.handles, loaded.thread);
-        let call = match held {
-            Some(call) => call,
-            None => admit(regions, evidence, program, stop)?,
-        };
-        let (id, argument, mask, args) = match call {
-            Call::Answered(value, status) => {
-                stop = enter(LoadedStep::AfterCall(value, status))?;
-                continue;
-            }
-            Call::Admitted {
-                id,
-                argument,
-                mask,
-                args,
-            } => (id, argument, mask, args),
-        };
-        let to = |rights| endpoint_index(regions, handles.table, argument, rights);
-        let stops = live == Live::Service
-            && !faulted
-            && match fault {
-                PairFault::None => false,
-                PairFault::Received | PairFault::Suspended => {
-                    id == CHANNEL_SEND_ID
-                        && current.taken.is_some()
-                        && to(Rights::WRITE) == Some(current.console)
-                }
-                PairFault::Dispatched => current.dispatched,
+    let outcome = (|| {
+        run = Some(start_run(
+            sched,
+            regions,
+            supervisor,
+            &mut route,
+            &mut ipc_box,
+            generation,
+            idle,
+            budget,
+        )?);
+        print_route(&mut route, route_sink)?;
+        loop {
+            let current = run.as_mut().ok_or(PAIR)?;
+            // A resumed run is still in the call it was suspended in, which the
+            // gateway admitted then.
+            let held = match live {
+                Live::Client => None,
+                Live::Service => current.held.take(),
             };
-        if stops && fault == PairFault::Suspended {
-            faulted = true;
-            route.pause(current.route, true).map_err(|_| PAIR)?;
-        } else if stops {
-            // The run stops at this call and never runs again: Frame
-            // scrubs it where it is.
-            faulted = true;
-            let old = run.take().ok_or(PAIR)?;
-            if enter(LoadedStep::Reap)? != LoadedStop::Retired {
-                return Err(PAIR);
-            }
-            let number = client.loaded.handles.number;
-            end_run(&mut route, &mut ipc_box, &old, number, budget)?;
-            print_route(&mut route, route_sink)?;
-            supervisor.yielded(sched, true, budget)?;
-            let stopped = old.native.loaded;
-            if regions.cancel(stopped.handles.child).is_err()
-                || sched.exit_current(0, budget, &NoopYield) != Ok(stopped.thread)
-            {
-                return Err(SCHED);
-            }
-            let next = dispatch(sched, budget)?;
-            if !client.loaded.runs(sched, &next) {
-                return Err(SCHED);
-            }
-            let end = LoadedEnd::new(enter, true);
-            ended[generation] = Some(old.native.close(regions, evidence, true, end, budget)?);
-            supervisor.closed(sched, stopped.handles.number, budget)?;
-            let slot = supervisor.init.service_slot(LOADED_SERVICE).ok_or(PAIR)?;
-            route.closed(&slot).map_err(|_| PAIR)?;
-            generation += 1;
-            run = Some(start_run(
-                sched,
-                regions,
-                supervisor,
-                &mut route,
-                &mut ipc_box,
-                generation,
-                idle,
-                budget,
-            )?);
-            print_route(&mut route, route_sink)?;
-            // The client comes back where it gave way.
-            if enter(LoadedStep::Swap { slot: SLOT })? != LoadedStop::MemoryOk(0) {
-                return Err(PAIR);
-            }
-            live = Live::Client;
-            stop = enter(LoadedStep::AfterYield)?;
-            continue;
-        }
-        let answer = match (live, id) {
-            (_, THREAD_YIELD_ID) => {
-                if live == Live::Client && current.held.is_some() {
-                    current.waited += 1;
-                    if current.waited == SUSPENDED_YIELDS {
-                        route.pause(current.route, false).map_err(|_| PAIR)?;
-                        print_route(&mut route, route_sink)?;
-                        sched
-                            .wake_remote(current.native.loaded.thread, &NoopYield)
-                            .map_err(|_| SCHED)?;
-                    }
-                }
-                let next = sched
-                    .yield_current(0, thread, budget, &NoopYield)
-                    .map_err(|_| SCHED)?;
-                if loaded.runs(sched, &next) {
-                    stop = enter(LoadedStep::AfterYield)?;
+            let program = match live {
+                Live::Client => &mut client,
+                Live::Service => &mut current.native,
+            };
+            let loaded = program.loaded;
+            let (handles, thread) = (loaded.handles, loaded.thread);
+            let call = match held {
+                Some(call) => call,
+                None => admit(regions, evidence, program, stop)?,
+            };
+            let (id, argument, mask, args) = match call {
+                Call::Answered(value, status) => {
+                    stop = enter(LoadedStep::AfterCall(value, status))?;
                     continue;
                 }
-                let (other, becomes) = match live {
-                    Live::Client => (&current.native.loaded, Live::Service),
-                    Live::Service => (&client.loaded, Live::Client),
+                Call::Admitted {
+                    id,
+                    argument,
+                    mask,
+                    args,
+                } => (id, argument, mask, args),
+            };
+            let to = |rights| endpoint_index(regions, handles.table, argument, rights);
+            let stops = live == Live::Service
+                && !faulted
+                && match fault {
+                    PairFault::None => false,
+                    PairFault::Received | PairFault::Suspended => {
+                        id == CHANNEL_SEND_ID
+                            && current.taken.is_some()
+                            && to(Rights::WRITE) == Some(current.console)
+                    }
+                    PairFault::Dispatched => current.dispatched,
                 };
-                if !other.runs(sched, &next)
-                    || enter(LoadedStep::Swap { slot: SLOT })? != LoadedStop::MemoryOk(0)
+            if stops && fault == PairFault::Suspended {
+                faulted = true;
+                route.pause(current.route, true).map_err(|_| PAIR)?;
+            } else if stops {
+                // The run stops at this call and never runs again: Frame
+                // scrubs it where it is.
+                faulted = true;
+                let mut old = run.take().ok_or(PAIR)?;
+                if enter(LoadedStep::Reap)? != LoadedStop::Retired {
+                    return Err(PAIR);
+                }
+                let number = client.loaded.handles.number;
+                end_run(&mut route, &mut ipc_box, &mut old, number, budget)?;
+                print_route(&mut route, route_sink)?;
+                supervisor.yielded(sched, true, budget)?;
+                let stopped = old.native.loaded;
+                if regions.cancel(stopped.handles.child).is_err()
+                    || sched.exit_current(0, budget, &NoopYield) != Ok(stopped.thread)
                 {
                     return Err(SCHED);
                 }
-                live = becomes;
-                stop = if live == Live::Service && !current.started {
-                    let file = ProgramSource::Memory(elf).open(None::<&mut I>, budget)?;
-                    let composed = compose_loaded(file, isa, window, false, budget, [0; 16])?;
-                    let mut image = composed.image;
-                    (image.initial_handle, image.service_handle) = current.entry;
-                    current.native.gateway = image.gateway;
-                    composed.stage(enter, None::<&mut I>, budget)?;
-                    drop(composed);
-                    current.native.loaded.own_space(regions, enter, budget)?;
-                    let first = enter(LoadedStep::Start(&image))?;
-                    current.started = true;
-                    first
-                } else if live == Live::Service && current.held.is_some() {
-                    continue;
-                } else {
-                    enter(LoadedStep::AfterYield)?
-                };
+                let next = dispatch(sched, budget)?;
+                if !client.loaded.runs(sched, &next) {
+                    return Err(SCHED);
+                }
+                let end = LoadedEnd::new(enter, true);
+                ended[generation] = Some(old.native.close(regions, evidence, true, end, budget)?);
+                supervisor.closed(sched, stopped.handles.number, budget)?;
+                let slot = supervisor.init.service_slot(LOADED_SERVICE).ok_or(PAIR)?;
+                route.closed(&slot).map_err(|_| PAIR)?;
+                generation += 1;
+                run = Some(start_run(
+                    sched,
+                    regions,
+                    supervisor,
+                    &mut route,
+                    &mut ipc_box,
+                    generation,
+                    idle,
+                    budget,
+                )?);
+                print_route(&mut route, route_sink)?;
+                // The client comes back where it gave way.
+                if enter(LoadedStep::Swap { slot: SLOT })? != LoadedStop::MemoryOk(0) {
+                    return Err(PAIR);
+                }
+                live = Live::Client;
+                stop = enter(LoadedStep::AfterYield)?;
                 continue;
             }
-            (Live::Client, THREAD_EXIT_ID) if argument == 0 => return Ok(()),
-            (Live::Client, THREAD_EXIT_ID) => return Err("reason=loaded_status"),
-            // Only bytes cross the route.
-            (_, CHANNEL_SEND_ID) if mask != 0 => (0, abi_err_bits(AbiErr::InvalidArgument)),
-            (Live::Client, CHANNEL_SEND_ID) => {
-                let sent = loaded_channel_send(
-                    regions,
-                    enter,
-                    handles,
-                    &mut ipc_box,
-                    None::<&mut I>,
-                    argument,
-                    0,
-                    args[0],
-                    args[1],
-                    0,
-                    budget,
-                )?;
-                if sent.1 != 0 || to(Rights::WRITE) != Some(CLIENT_EP) {
-                    sent
-                } else {
-                    let ipc = ipc_box.first_mut().ok_or(PAIR)?;
-                    let request = take(ipc, CLIENT_EP ^ 1, budget)?;
-                    match route.submit(handles.number) {
-                        Ok(_) => {
-                            put(ipc, current.request ^ 1, &request, budget)?;
-                            sent
-                        }
-                        Err(_) if put(ipc, CLIENT_EP ^ 1, NOT_READY, budget).is_ok() => sent,
-                        // Its answers fill its endpoint: the request was not sent.
-                        Err(_) => (0, abi_err_bits(AbiErr::RingFull)),
-                    }
-                }
-            }
-            (Live::Service, CHANNEL_SEND_ID) => {
-                let at = to(Rights::WRITE);
-                if at == Some(current.console) {
-                    // The route lets the run reach the console once, for the
-                    // request it took, and never while it is suspended.
-                    match current.taken.map(|id| route.dispatch(current.route, id)) {
-                        Some(Err(RouteError::Paused)) => {
-                            current.held = Some(Call::Admitted {
-                                id,
-                                argument,
-                                mask,
-                                args,
-                            });
+            let answer = match (live, id) {
+                (_, THREAD_YIELD_ID) => {
+                    if live == Live::Client && current.held.is_some() {
+                        current.waited += 1;
+                        if current.waited == SUSPENDED_YIELDS {
+                            route.pause(current.route, false).map_err(|_| PAIR)?;
                             print_route(&mut route, route_sink)?;
-                            if sched.block_current(0, false, budget, &NoopYield)
-                                != Ok((thread, None))
-                            {
-                                return Err(SCHED);
-                            }
-                            let next = dispatch(sched, budget)?;
-                            if !client.loaded.runs(sched, &next)
-                                || enter(LoadedStep::Swap { slot: SLOT })?
-                                    != LoadedStop::MemoryOk(0)
-                            {
-                                return Err(SCHED);
-                            }
-                            live = Live::Client;
-                            stop = enter(LoadedStep::AfterYield)?;
-                            continue;
+                            sched
+                                .wake_remote(current.native.loaded.thread, &NoopYield)
+                                .map_err(|_| SCHED)?;
                         }
-                        Some(Ok(())) => {
-                            current.dispatched = true;
-                            loaded_channel_send(
-                                regions,
-                                enter,
-                                handles,
-                                &mut ipc_box,
-                                Some(&mut *services),
-                                argument,
-                                0,
-                                args[0],
-                                args[1],
-                                0,
-                                budget,
-                            )?
-                        }
-                        _ => (0, abi_err_bits(AbiErr::AccessDenied)),
                     }
-                } else {
+                    let next = sched
+                        .yield_current(0, thread, budget, &NoopYield)
+                        .map_err(|_| SCHED)?;
+                    if loaded.runs(sched, &next) {
+                        stop = enter(LoadedStep::AfterYield)?;
+                        continue;
+                    }
+                    let (other, becomes) = match live {
+                        Live::Client => (&current.native.loaded, Live::Service),
+                        Live::Service => (&client.loaded, Live::Client),
+                    };
+                    if !other.runs(sched, &next)
+                        || enter(LoadedStep::Swap { slot: SLOT })? != LoadedStop::MemoryOk(0)
+                    {
+                        return Err(SCHED);
+                    }
+                    live = becomes;
+                    stop = if live == Live::Service && !current.started {
+                        let file = ProgramSource::Memory(elf).open(None::<&mut I>, budget)?;
+                        let composed = compose_loaded(file, isa, window, false, budget, [0; 16])?;
+                        let mut image = composed.image;
+                        (image.initial_handle, image.service_handle) = current.entry;
+                        current.native.gateway = image.gateway;
+                        composed.stage(enter, None::<&mut I>, budget)?;
+                        drop(composed);
+                        current.native.loaded.own_space(regions, enter, budget)?;
+                        let first = enter(LoadedStep::Start(&image))?;
+                        current.started = true;
+                        first
+                    } else if live == Live::Service && current.held.is_some() {
+                        continue;
+                    } else {
+                        enter(LoadedStep::AfterYield)?
+                    };
+                    continue;
+                }
+                (Live::Client, THREAD_EXIT_ID) if argument == 0 => return Ok(()),
+                (Live::Client, THREAD_EXIT_ID) => return Err("reason=loaded_status"),
+                // Only bytes cross the route.
+                (_, CHANNEL_SEND_ID) if mask != 0 => (0, abi_err_bits(AbiErr::InvalidArgument)),
+                (Live::Client, CHANNEL_SEND_ID) => {
                     let sent = loaded_channel_send(
                         regions,
                         enter,
@@ -527,60 +492,171 @@ pub(super) fn run_pair<I: LoadedIo>(
                         0,
                         budget,
                     )?;
-                    if sent.1 != 0 || at != Some(current.request) {
+                    if sent.1 != 0 || to(Rights::WRITE) != Some(CLIENT_EP) {
                         sent
                     } else {
                         let ipc = ipc_box.first_mut().ok_or(PAIR)?;
-                        let message = take(ipc, current.request ^ 1, budget)?;
-                        if !current.ready {
-                            if message != READY {
-                                (0, abi_err_bits(AbiErr::BadState))
-                            } else {
-                                supervisor.yielded(sched, false, budget)?;
-                                let slot = supervisor.init.service_slot(LOADED_SERVICE);
-                                route.ready(&slot.ok_or(PAIR)?).map_err(|_| PAIR)?;
-                                current.ready = true;
-                                sent
-                            }
-                        } else if let Some(id) = current.taken.take() {
-                            route.reply(current.route, id).map_err(|_| PAIR)?;
-                            current.dispatched = false;
-                            put(ipc, CLIENT_EP ^ 1, &message, budget)?;
-                            sent
-                        } else {
-                            (0, abi_err_bits(AbiErr::BadState))
+                        let request = take(ipc, CLIENT_EP ^ 1, budget)?;
+                        let reply_ep = ipc.endpoints[CLIENT_EP ^ 1].ok_or(PAIR)?;
+                        match ipc.channels.reserve_send_permit(reply_ep, budget) {
+                            Err(ChannelError::QueueFull) => (0, abi_err_bits(AbiErr::RingFull)),
+                            Err(_) => return Err(PAIR),
+                            Ok(permit) => match route.submit(handles.number) {
+                                Ok(id) => {
+                                    current.store_permit(id, permit)?;
+                                    put(ipc, current.request ^ 1, &request, budget)?;
+                                    sent
+                                }
+                                Err(RouteError::NotReady) => {
+                                    Run::send_with_permit(
+                                        ipc,
+                                        CLIENT_EP ^ 1,
+                                        permit,
+                                        NOT_READY,
+                                        budget,
+                                    )?;
+                                    sent
+                                }
+                                Err(_) => {
+                                    ipc.give_back(permit);
+                                    (0, abi_err_bits(AbiErr::RingFull))
+                                }
+                            },
                         }
                     }
                 }
-            }
-            (_, CHANNEL_RECEIVE_ID) => {
-                let takes = live == Live::Service && to(Rights::READ) == Some(current.request);
-                if takes && current.taken.is_some() {
-                    // One request at a time.
-                    (abi_err_bits(AbiErr::BadState), 0)
-                } else {
-                    let got = loaded_channel_receive(
-                        regions,
-                        enter,
-                        handles,
-                        &mut ipc_box,
-                        argument,
-                        mask,
-                        args[0],
-                        budget,
-                    )?;
-                    if takes && got.0 >> 32 == 0 {
-                        let id = route.waiting().ok_or(PAIR)?;
-                        route.receive(current.route, id).map_err(|_| PAIR)?;
-                        current.taken = Some(id);
+                (Live::Service, CHANNEL_SEND_ID) => {
+                    let at = to(Rights::WRITE);
+                    if at == Some(current.console) {
+                        // Reject oversized payloads before advancing route.dispatch so
+                        // an invalid buffer length never marks the request uncertain.
+                        if usize::try_from(args[1]).is_err_and(|_| true)
+                            || args[1] as usize > MAX_LOADED_IO
+                        {
+                            (0, abi_err_bits(AbiErr::BufferTooSmall))
+                        } else {
+                            // The route lets the run reach the console once, for the
+                            // request it took, and never while it is suspended.
+                            match current.taken.map(|id| route.dispatch(current.route, id)) {
+                                Some(Err(RouteError::Paused)) => {
+                                    current.held = Some(Call::Admitted {
+                                        id,
+                                        argument,
+                                        mask,
+                                        args,
+                                    });
+                                    print_route(&mut route, route_sink)?;
+                                    if sched.block_current(0, false, budget, &NoopYield)
+                                        != Ok((thread, None))
+                                    {
+                                        return Err(SCHED);
+                                    }
+                                    let next = dispatch(sched, budget)?;
+                                    if !client.loaded.runs(sched, &next)
+                                        || enter(LoadedStep::Swap { slot: SLOT })?
+                                            != LoadedStop::MemoryOk(0)
+                                    {
+                                        return Err(SCHED);
+                                    }
+                                    live = Live::Client;
+                                    stop = enter(LoadedStep::AfterYield)?;
+                                    continue;
+                                }
+                                Some(Ok(())) => {
+                                    current.dispatched = true;
+                                    loaded_channel_send(
+                                        regions,
+                                        enter,
+                                        handles,
+                                        &mut ipc_box,
+                                        Some(&mut *services),
+                                        argument,
+                                        0,
+                                        args[0],
+                                        args[1],
+                                        0,
+                                        budget,
+                                    )?
+                                }
+                                _ => (0, abi_err_bits(AbiErr::AccessDenied)),
+                            }
+                        }
+                    } else {
+                        let sent = loaded_channel_send(
+                            regions,
+                            enter,
+                            handles,
+                            &mut ipc_box,
+                            None::<&mut I>,
+                            argument,
+                            0,
+                            args[0],
+                            args[1],
+                            0,
+                            budget,
+                        )?;
+                        if sent.1 != 0 || at != Some(current.request) {
+                            sent
+                        } else {
+                            let ipc = ipc_box.first_mut().ok_or(PAIR)?;
+                            let message = take(ipc, current.request ^ 1, budget)?;
+                            if !current.ready {
+                                if message != READY {
+                                    (0, abi_err_bits(AbiErr::BadState))
+                                } else {
+                                    supervisor.yielded(sched, false, budget)?;
+                                    let slot = supervisor.init.service_slot(LOADED_SERVICE);
+                                    route.ready(&slot.ok_or(PAIR)?).map_err(|_| PAIR)?;
+                                    current.ready = true;
+                                    sent
+                                }
+                            } else if let Some(id) = current.taken.take() {
+                                route.reply(current.route, id).map_err(|_| PAIR)?;
+                                current.dispatched = false;
+                                let permit = current.take_permit(id)?;
+                                Run::send_with_permit(
+                                    ipc,
+                                    CLIENT_EP ^ 1,
+                                    permit,
+                                    &message,
+                                    budget,
+                                )?;
+                                sent
+                            } else {
+                                (0, abi_err_bits(AbiErr::BadState))
+                            }
+                        }
                     }
-                    got
                 }
-            }
-            _ => (0, abi_err_bits(AbiErr::NotImplemented)),
-        };
-        print_route(&mut route, route_sink)?;
-        stop = enter(LoadedStep::AfterCall(answer.0, answer.1))?;
+                (_, CHANNEL_RECEIVE_ID) => {
+                    let takes = live == Live::Service && to(Rights::READ) == Some(current.request);
+                    if takes && current.taken.is_some() {
+                        // One request at a time.
+                        (abi_err_bits(AbiErr::BadState), 0)
+                    } else {
+                        let got = loaded_channel_receive(
+                            regions,
+                            enter,
+                            handles,
+                            &mut ipc_box,
+                            argument,
+                            mask,
+                            args[0],
+                            budget,
+                        )?;
+                        if takes && got.0 >> 32 == 0 {
+                            let id = route.waiting().ok_or(PAIR)?;
+                            route.receive(current.route, id).map_err(|_| PAIR)?;
+                            current.taken = Some(id);
+                        }
+                        got
+                    }
+                }
+                _ => (0, abi_err_bits(AbiErr::NotImplemented)),
+            };
+            print_route(&mut route, route_sink)?;
+            stop = enter(LoadedStep::AfterCall(answer.0, answer.1))?;
+        }
     })();
     // Unmap and scrub both before anything else, whatever they did.
     let started = run.as_ref().is_some_and(|run| run.started);
@@ -593,10 +669,15 @@ pub(super) fn run_pair<I: LoadedIo>(
     if sched.exit_current(0, budget, &NoopYield) != Ok(client.loaded.thread) {
         return Err(SCHED);
     }
-    let last = run.take().ok_or(PAIR)?;
+    let mut last = run.take().ok_or(PAIR)?;
     let number = client.loaded.handles.number;
-    end_run(&mut route, &mut ipc_box, &last, number, budget)?;
+    end_run(&mut route, &mut ipc_box, &mut last, number, budget)?;
     let service = last.native.loaded;
+    if last.held.is_some() {
+        sched
+            .wake_remote(service.thread, &NoopYield)
+            .map_err(|_| SCHED)?;
+    }
     let next = dispatch(sched, budget)?;
     if !service.runs(sched, &next)
         || sched.exit_current(0, budget, &NoopYield) != Ok(service.thread)
@@ -698,6 +779,7 @@ fn start_run(
         started: false,
         ready: false,
         taken: None,
+        permits: [None; ROUTE_REQUESTS],
         dispatched: false,
         held: None,
         waited: 0,
@@ -734,7 +816,7 @@ fn open_pair(
 fn end_run(
     route: &mut ServiceRoute,
     ipc_box: &mut [LoadedIpcState],
-    run: &Run,
+    run: &mut Run,
     client: RegionId,
     budget: &mut AllocBudget,
 ) -> Result<(), &'static str> {
@@ -749,7 +831,13 @@ fn end_run(
         if ended.client != client {
             return Err(PAIR);
         }
-        put(ipc, CLIENT_EP ^ 1, answer, budget)?;
+        let permit = run.take_permit(ended.id)?;
+        Run::send_with_permit(ipc, CLIENT_EP ^ 1, permit, answer, budget)?;
+    }
+    for slot in &mut run.permits {
+        if let Some((_, permit)) = slot.take() {
+            ipc.give_back(permit);
+        }
     }
     for idx in [run.request, run.request + 1, run.console, run.console + 1] {
         if let Some(ep) = ipc.endpoints[idx].take() {

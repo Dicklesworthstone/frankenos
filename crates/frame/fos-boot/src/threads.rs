@@ -909,7 +909,7 @@ impl Shared {
         for object in 0..objects {
             let lock = LINK_LOCK_BASE + object as u64;
             let count = (object..plan.workers).step_by(objects).count();
-            let calls = rounds.checked_mul(6)?.checked_mul(count)?;
+            let calls = rounds.checked_mul(6)?.checked_mul(count)?.checked_add(1)?;
             links.push(Object::try_new(
                 lock,
                 Links::try_new(count, budget)?,
@@ -1772,8 +1772,9 @@ impl<P: Platform> Kernel<P> {
                 self.platform.at().hook.yield_at("irq_spin_wait");
             }
         });
-        work.passed.fetch_add(1, Ordering::AcqRel);
-        self.wake_worker(0);
+        if work.passed.fetch_add(1, Ordering::AcqRel) + 1 == work.plan.workers {
+            self.wake_worker(0);
+        }
     }
 
     /// Whether each worker has come to the end of [`Self::spread`].

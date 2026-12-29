@@ -457,7 +457,11 @@ impl Found {
             Node::Volume => return EXT4_ROOT_INO,
         };
         let thread = if self.tid != 0 { 0x800 } else { 0 };
-        ZONE_INO | (self.subject() as u32 & 0x3_FFFF) << 12 | thread | code
+        let id = match self.subject() {
+            0 => 0,
+            subject => ((subject - 1) % 0x3_FFFF) as u32 + 1,
+        };
+        ZONE_INO | id << 12 | thread | code
     }
 }
 
@@ -826,8 +830,9 @@ pub(super) fn records(
     let Node::Dir(dir) = found.node else {
         return Err(-LINUX_ENOTDIR);
     };
-    // Leave room for all names even at the maximum component length.
-    let size = if dir == Dir::Shm {
+    // Leave room for all names even at the maximum component length, FD count,
+    // or full process table.
+    let size = if matches!(dir, Dir::Shm | Dir::Fds | Dir::Proc) {
         EXT4_BLOCK_BYTES
     } else {
         1024
@@ -1511,7 +1516,7 @@ fn areas(task: &LinuxTask, program: &Program, base: u64, mut each: impl FnMut(Ar
             Some(PageAccess::ReadExecute) => *b"r-xp",
             Some(_) => *b"r--p",
             // It has the page and took every access away (`PROT_NONE`).
-            None if handed_out || segment.is_some() => *b"---p",
+            None if handed_out => *b"---p",
             None => {
                 if let Some(area) = last.take() {
                     each(area);
@@ -2678,8 +2683,15 @@ pub(super) fn open<I: LoadedIo>(
     let file = match found.node {
         Node::Dir(_) if how.writes() || how.creates => return Ok(-LINUX_EISDIR),
         Node::Dir(dir) => {
-            if dir == Dir::Fds && !how.path_only && proc.task_of(found.pid).is_none() {
-                return Ok(-LINUX_EACCES);
+            if dir == Dir::Fds && !how.path_only {
+                if !found.is_open_to(proc) {
+                    let mut path = [0; BOOT_MAX_NORM_PATH];
+                    let norm = found.path(&mut path);
+                    return Ok(missing(proc, services, Missing::FORBIDDEN, norm));
+                }
+                if proc.task_of(found.pid).is_none() {
+                    return Ok(-LINUX_EACCES);
+                }
             }
             let stat = match stat(proc, found, 0) {
                 Ok(stat) => stat,
@@ -4217,5 +4229,93 @@ pub(super) mod tests {
                 assert!(memory.iter().all(|&byte| byte == 0xA5), "{at:#x}");
             }
         }
+    }
+
+    #[test]
+    fn audit_zone_files_pid_wrap_fds_capacity_and_landlock_proc_fd_denial() {
+        // 1. PID multiples of 262_144 (0x4_0000) must not wrap to sentinel 0 / UID 0.
+        for subject in [1u64, 262_143, 262_144, 524_288] {
+            let f = Found::of(subject, Node::Dir(Dir::Fds));
+            assert_eq!(
+                owner_of(f.ino()),
+                OWNER,
+                "pid {subject} must remain owned by OWNER"
+            );
+        }
+        assert_eq!(owner_of(Found::zone(Node::Dir(Dir::Proc)).ino()), 0);
+
+        // 2. records() on /proc/<pid>/fd must fit >83 open FDs without -ENOSPC.
+        let mut instance = instance_of(TargetIsa::X86_64);
+        let proc = &mut instance[0];
+        let budget = &mut AllocBudget::unlimited();
+        let fd0 = proc
+            .alloc_fd(LinuxFd::Memory {
+                minor: 3,
+                readable: true,
+                writable: true,
+            })
+            .expect("descriptor room");
+        let slot = proc.task.descriptors.file(fd0).expect("open file slot");
+        for number in 10..110 {
+            proc.task.descriptors.name(number, slot);
+        }
+        let fds_dir = Found::of(proc.task.pid, Node::Dir(Dir::Fds));
+        let listed = records(proc, fds_dir, budget).expect("100 open fds must fit in Dir::Fds");
+        assert_eq!(listed.len(), EXT4_BLOCK_BYTES);
+
+        // 3. A Landlock-confined task must be denied open("/proc/<other>/fd") unless O_PATH.
+        let mut instance2 = instance_of(TargetIsa::X86_64);
+        let proc2 = &mut instance2[0];
+        let mut enter = |step: LoadedStep<'_>| match step {
+            LoadedStep::Clock { .. } => Ok(LoadedStop::Time(907_461_000_000)),
+            LoadedStep::Fork { .. } => Ok(LoadedStop::MemoryOk(0)),
+            LoadedStep::Space { slot: Some(0) } => Ok(LoadedStop::Space(5)),
+            _ => Err("reason=loaded_order"),
+        };
+        let regions = lone_regions(budget);
+        assert!(matches!(
+            linux_fork(
+                &mut enter,
+                proc2,
+                at_root(&regions),
+                (0, LinuxFork::Copy),
+                budget
+            ),
+            Ok(LinuxTurn::Return(5))
+        ));
+        proc2.task.binds.layers = 0b01;
+        proc2.parked[0].task.binds.layers = 0b00;
+        let peer_fds = find(proc2, "proc/5/fd").unwrap();
+        let denied = open::<NoLoadedIo>(
+            &mut enter,
+            proc2,
+            None,
+            peer_fds,
+            How {
+                access: 0,
+                path_only: false,
+                creates: false,
+                truncates: false,
+            },
+            budget,
+        )
+        .unwrap();
+        assert_eq!(denied, -LINUX_EACCES);
+        // O_PATH remains permitted (matching /proc/<pid>/maps and auxv).
+        let o_path = open::<NoLoadedIo>(
+            &mut enter,
+            proc2,
+            None,
+            peer_fds,
+            How {
+                access: 0,
+                path_only: true,
+                creates: false,
+                truncates: false,
+            },
+            budget,
+        )
+        .unwrap();
+        assert!(o_path >= 0);
     }
 }
