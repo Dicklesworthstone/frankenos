@@ -52,21 +52,43 @@ const fn pack(mpidr: u64) -> u32 {
 /// and says which is the last. `read` reads a 32-bit register. The early
 /// tables map devices below 1 GiB only.
 pub fn redistributor(first: u64, affinity: u32, read: impl Fn(u64) -> u32) -> Option<u64> {
+    let limit = STACK_BASE;
+    let len = limit.saturating_sub(first);
+    redistributor_bounded(first, len, affinity, read)
+}
+
+/// Bounded GICv3 redistributor scan within `[first, min(first + len, STACK_BASE))`,
+/// ensuring both RD_base and SGI_base (`+0x1_0000..+0x2_0000`) stay strictly inside
+/// the firmware-advertised GICR region and below Normal RAM (`STACK_BASE`).
+pub fn redistributor_bounded(
+    first: u64,
+    len: u64,
+    affinity: u32,
+    read: impl Fn(u64) -> u32,
+) -> Option<u64> {
+    let limit = first.checked_add(len)?.min(STACK_BASE);
     let mut frame = first;
     for _ in 0..MAX_CPUS {
-        if frame == 0 || frame >= STACK_BASE {
+        if frame == 0
+            || !frame.is_multiple_of(0x1_0000)
+            || frame.checked_add(0x2_0000).is_none_or(|end| end > limit)
+        {
             break;
         }
         let kind = read(frame + 0x0008);
+        // GICv4 adds two 64 KiB frames for virtual interrupts.
+        let frames = if kind & (1 << 1) != 0 { 4u64 } else { 2u64 };
+        let stride = frames << 16;
+        if frame.checked_add(stride).is_none_or(|end| end > limit) {
+            break;
+        }
         if read(frame + 0x000C) == affinity {
             return Some(frame);
         }
         if kind & (1 << 4) != 0 {
             break;
         }
-        // GICv4 adds two 64 KiB frames for virtual interrupts.
-        let frames = if kind & (1 << 1) != 0 { 4 } else { 2 };
-        frame += frames << 16;
+        frame += stride;
     }
     None
 }
@@ -351,4 +373,29 @@ pub fn smp_line(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn redistributor_never_returns_frame_whose_sgi_base_hits_stack_base_or_past_region() {
+        // First frame at 0x3FFD_0000 does not match; next frame 0x3FFF_0000 would place
+        // SGI_base at 0x4000_0000 (STACK_BASE / Normal RAM) and must be refused.
+        let found = redistributor(0x3FFD_0000, 1, |addr| match addr {
+            0x3FFD_0008 => 0,
+            0x3FFD_000C => 0,
+            _ => panic!("must not read truncated GICR frame at {addr:#x}"),
+        });
+        assert_eq!(found, None);
+
+        // Bounded scan stops at advertised firmware GICR length (1 * 128 KiB).
+        let bounded = redistributor_bounded(0x080A_0000, 0x2_0000, 1, |addr| match addr {
+            0x080A_0008 => 0,
+            0x080A_000C => 0,
+            _ => panic!("must not walk past advertised GICR len at {addr:#x}"),
+        });
+        assert_eq!(bounded, None);
+    }
 }

@@ -702,6 +702,7 @@ impl Numa {
                 Token::Prop(at, name, value) if level == 2 => {
                     let slot = match name {
                         b"device_type" => &mut node.device_type,
+                        b"status" => &mut node.status,
                         b"compatible" => &mut node.compatible,
                         b"numa-node-id" => &mut node.id,
                         b"reg" => &mut node.reg,
@@ -716,6 +717,12 @@ impl Numa {
                 Token::End => {
                     level = level.saturating_sub(1);
                     if level != 1 {
+                        return Ok(());
+                    }
+                    if node
+                        .status
+                        .is_some_and(|(_, s)| s != b"okay\0" && s != b"ok\0")
+                    {
                         return Ok(());
                     }
                     if node.device_type.is_some_and(|(_, v)| v == b"memory\0") {
@@ -826,6 +833,7 @@ impl Numa {
 struct RootChild<'a> {
     at: usize,
     device_type: Option<(usize, &'a [u8])>,
+    status: Option<(usize, &'a [u8])>,
     compatible: Option<(usize, &'a [u8])>,
     id: Option<(usize, &'a [u8])>,
     reg: Option<(usize, &'a [u8])>,

@@ -369,8 +369,29 @@ pub fn discover_acpi<'a>(
         if addr == 0 {
             return Err(InvalidTableRange);
         }
+        // Inspect the 36-byte SDT header first so damaged deferred topology
+        // tables (PPTT/SRAT/SLIT, §6.14) or unrelated OEM/SSDT tables never
+        // abort essential ACPI discovery.
+        let header = fetch(addr, 36)?;
+        let sig = &header[..4];
+        match sig {
+            b"PPTT" => {
+                resources.pptt.note(addr);
+                continue;
+            }
+            b"SRAT" => {
+                resources.srat.note(addr);
+                continue;
+            }
+            b"SLIT" => {
+                resources.slit.note(addr);
+                continue;
+            }
+            b"SPCR" | b"APIC" | b"GTDT" | b"FACP" | b"MCFG" => {}
+            _ => continue,
+        }
         let child = table(addr)?;
-        // SSDTs can repeat. Each essential resource has a single authority.
+        // Each essential resource has a single authority.
         let bit = match &child[..4] {
             b"SPCR" => 1,
             b"APIC" => 2,
@@ -383,12 +404,6 @@ pub fn discover_acpi<'a>(
         }
         seen |= bit;
         apply_acpi_table(child, &mut resources)?;
-        match &child[..4] {
-            b"PPTT" => resources.pptt.note(addr),
-            b"SRAT" => resources.srat.note(addr),
-            b"SLIT" => resources.slit.note(addr),
-            _ => {}
-        }
     }
     if seen != 15 {
         return Err(DiscoveryError::MissingEssentialResource);
@@ -648,6 +663,11 @@ pub(crate) fn fdt_blocks(dtb: &[u8]) -> Result<(&[u8], &[u8]), DiscoveryError> {
     let totalsize = read_u32_be(dtb, 4).ok_or(DiscoveryError::Truncated)? as usize;
     let off_struct = read_u32_be(dtb, 8).ok_or(DiscoveryError::Truncated)? as usize;
     let off_strings = read_u32_be(dtb, 12).ok_or(DiscoveryError::Truncated)? as usize;
+    let version = read_u32_be(dtb, 20).ok_or(DiscoveryError::Truncated)?;
+    let last_comp = read_u32_be(dtb, 24).ok_or(DiscoveryError::Truncated)?;
+    if version < 17 || last_comp > 17 || last_comp > version {
+        return Err(DiscoveryError::UnsupportedStructure);
+    }
     let size_strings = read_u32_be(dtb, 32).ok_or(DiscoveryError::Truncated)? as usize;
     let size_struct = read_u32_be(dtb, 36).ok_or(DiscoveryError::Truncated)? as usize;
     if totalsize > dtb.len()
@@ -714,10 +734,10 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
         // (bits 39:32, then bits 23:0). Its `phandle` and `numa-node-id`
         // are one cell each when present.
         let [kind, status, enable, phandle, node] = cpu;
-        if kind == Some(b"cpu\0")
-            && status.is_none_or(|s| s == b"okay\0" || s == b"ok\0")
-            && enable.is_none_or(|m| m == b"psci\0")
-        {
+        if status.is_some_and(|s| s != b"okay\0" && s != b"ok\0") {
+            return Ok(());
+        }
+        if kind == Some(b"cpu\0") && enable.is_none_or(|m| m == b"psci\0") {
             let mpidr = match reg {
                 Some(r) if r.len() == 4 => read_u32_be(r, 0).map(u64::from),
                 Some(r) if r.len() == 8 => read_u64_be(r, 0),
@@ -794,13 +814,13 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
         }
         if compatible_contains(c, b"arm,gic-v3-its")
             && let Some(r) = reg
-            && let Some(its) = read_u64_be(r, 0)
+            && let Some(its) = window(r, 0, 0x1000)
         {
             res.gic_its_base = its;
         }
         if compatible_contains(c, b"arm,gic-v2m-frame")
             && let Some(r) = reg
-            && let Some(msi) = read_u64_be(r, 0)
+            && let Some(msi) = window(r, 0, 0x1000)
         {
             res.gic_msi_frame_base = msi;
         }
@@ -930,4 +950,31 @@ pub fn parse_dtb(dtb: &[u8]) -> Result<PlatformResources, DiscoveryError> {
         }
     }
     Err(DiscoveryError::Truncated)
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn fdt_blocks_rejects_v16_and_incompatible_versions() {
+        let mut dtb = [0u8; 48];
+        dtb[0..4].copy_from_slice(&FDT_MAGIC.to_be_bytes());
+        dtb[4..8].copy_from_slice(&48u32.to_be_bytes());
+        dtb[8..12].copy_from_slice(&40u32.to_be_bytes());
+        dtb[12..16].copy_from_slice(&44u32.to_be_bytes());
+        dtb[20..24].copy_from_slice(&16u32.to_be_bytes()); // v16 lacks size_dt_struct
+        dtb[24..28].copy_from_slice(&16u32.to_be_bytes());
+        dtb[32..36].copy_from_slice(&4u32.to_be_bytes());
+        dtb[36..40].copy_from_slice(&4u32.to_be_bytes());
+        assert_eq!(fdt_blocks(&dtb), Err(DiscoveryError::UnsupportedStructure));
+
+        dtb[20..24].copy_from_slice(&18u32.to_be_bytes());
+        dtb[24..28].copy_from_slice(&18u32.to_be_bytes()); // incompatible with v17
+        assert_eq!(fdt_blocks(&dtb), Err(DiscoveryError::UnsupportedStructure));
+
+        dtb[20..24].copy_from_slice(&17u32.to_be_bytes());
+        dtb[24..28].copy_from_slice(&16u32.to_be_bytes());
+        assert!(fdt_blocks(&dtb).is_ok());
+    }
 }

@@ -37,11 +37,10 @@ impl<const N: usize> MarkerBuf<N> {
     /// Add what fits. A piece that does not fit ends `args`, so a reader
     /// misses a field and never reads a cut one.
     pub fn add(&mut self, args: fmt::Arguments<'_>) {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "every reader of a line looks for the fields it needs"
-        )]
-        let _ = self.write_fmt(args);
+        let before = self.len;
+        if self.write_fmt(args).is_err() {
+            self.len = before;
+        }
     }
 }
 
@@ -132,4 +131,23 @@ fn line_in<const N: usize>(
 ) -> Result<MarkerBuf<N>, fmt::Error> {
     format_in(stage, attempt, details, ok)
         .or_else(|_| format_in(stage, attempt, "reason=marker_overflow", false))
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn marker_buf_add_rolls_back_partial_write_fmt_overflow() {
+        let mut buf: MarkerBuf<16> = MarkerBuf::sized();
+        buf.add(format_args!("a=1"));
+        assert_eq!(buf.as_str(), "a=1");
+        // Multi-piece format where " key=" fits but "0123456789abcdef" overflows 16 bytes.
+        buf.add(format_args!(" key={}", "0123456789abcdef"));
+        assert_eq!(
+            buf.as_str(),
+            "a=1",
+            "partial write_fmt overflow must roll back cleanly without leaving a cut field"
+        );
+    }
 }
