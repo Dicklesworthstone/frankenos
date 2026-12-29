@@ -115,4 +115,35 @@ fn frm11_e2e_harness_passes_controls() {
             && g1_out.contains("\"cases_failed\": 0"),
         "FRM.11 G1 readiness summary mismatch:\n{g1_out}"
     );
+
+    // 5. CLI fail-closed controls: trailing args on miri-surface, duplicate value flags,
+    //    and non-UTF-8 arguments must exit 2 (`INVALID_ARG`) without panicking.
+    for bad_args in [
+        &["miri-surface", "--bogus"][..],
+        &["bounded-check", "--depth", "1", "--depth", "5"],
+        &["simd-selftest", "--isa", "x86_64", "--isa", "aarch64"],
+        &["kani-pin-check", "--checks", "1", "--checks", "2"],
+    ] {
+        let out = Command::new(bin)
+            .args(bad_args)
+            .output()
+            .expect("run fos-frm11 bad args");
+        assert_eq!(out.status.code(), Some(2), "{bad_args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("\"code\":\"INVALID_ARG\""),
+            "{bad_args:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let out = Command::new(bin)
+            .arg(OsStr::from_bytes(b"\xff"))
+            .output()
+            .expect("run fos-frm11 non-utf8");
+        assert_eq!(out.status.code(), Some(2), "non-utf8 must exit 2");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("\"code\":\"INVALID_ARG\""));
+    }
 }

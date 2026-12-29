@@ -85,6 +85,66 @@ fn fos_vfw_live_census_and_foreign_reference_survival() {
         fos_oracle_readiness::verify_live_census(&bad_owner),
         Err((77, 1, 0))
     );
+    // Dangling entry.object, dangling active guest, and live resources owned by a Closed region
+    // must all fail live census verification.
+    let mut bad_obj = dangling_model.state().clone();
+    bad_obj.entries.get_mut(&0).expect("slot 0").object = 99;
+    assert!(fos_oracle_readiness::verify_live_census(&bad_obj).is_err());
+
+    let mut bad_guest = dangling_model.state().clone();
+    bad_guest.guests.push(fos_reference::Guest {
+        home: fos_reference::ROOT,
+        region: 88,
+        active: true,
+    });
+    assert_eq!(
+        fos_oracle_readiness::verify_live_census(&bad_guest),
+        Err((88, 1, 0))
+    );
+    let mut bad_guest_home = dangling_model.state().clone();
+    bad_guest_home.guests.push(fos_reference::Guest {
+        home: 66,
+        region: fos_reference::ROOT,
+        active: true,
+    });
+    assert_eq!(
+        fos_oracle_readiness::verify_live_census(&bad_guest_home),
+        Err((66, 1, 0))
+    );
+
+    let mut closed_with_entry = dangling_model.state().clone();
+    closed_with_entry.accounts[fos_reference::ROOT].phase = fos_reference::Phase::Closed;
+    assert!(fos_oracle_readiness::verify_live_census(&closed_with_entry).is_err());
+
+    let mut closed_ob_model = fos_reference::Model::new(4);
+    closed_ob_model
+        .step(fos_reference::Op::Carve(fos_reference::ROOT, 2))
+        .expect("carve child");
+    closed_ob_model
+        .step(fos_reference::Op::Reserve(1, 1))
+        .expect("reserve obligation");
+    let mut closed_with_ob = closed_ob_model.state().clone();
+    closed_with_ob.accounts[1].phase = fos_reference::Phase::Closed;
+    assert_eq!(
+        fos_oracle_readiness::verify_live_census(&closed_with_ob),
+        Err((1, 0, 1))
+    );
+
+    let mut closed_guest_model = fos_reference::Model::new(4);
+    closed_guest_model
+        .step(fos_reference::Op::Carve(fos_reference::ROOT, 2))
+        .expect("carve child");
+    let mut closed_with_guest = closed_guest_model.state().clone();
+    closed_with_guest.accounts[1].phase = fos_reference::Phase::Closed;
+    closed_with_guest.guests.push(fos_reference::Guest {
+        home: fos_reference::ROOT,
+        region: 1,
+        active: true,
+    });
+    assert_eq!(
+        fos_oracle_readiness::verify_live_census(&closed_with_guest),
+        Err((1, 0, 1))
+    );
 }
 
 #[test]
@@ -205,36 +265,73 @@ fn fos_ofj_quiescence_and_obligation_linearity_controls() {
         DriverEvent::DeviceComplete { buf_id: 1, desc_id: 1 },
     ])
     .expect_err("duplicate DeviceComplete must fail");
-    assert_eq!((dup_complete.step, dup_complete.fault), (3, "DmaOwnershipViolation"));
+    assert_eq!(
+        (dup_complete.step, dup_complete.fault),
+        (3, "DmaOwnershipViolation")
+    );
     let unarmed_wake = check_driver_trace(&[
-        DriverEvent::SubmitDma { buf_id: 1, desc_id: 1 },
-        DriverEvent::DeviceComplete { buf_id: 1, desc_id: 1 },
+        DriverEvent::SubmitDma {
+            buf_id: 1,
+            desc_id: 1,
+        },
+        DriverEvent::DeviceComplete {
+            buf_id: 1,
+            desc_id: 1,
+        },
         DriverEvent::DeliverIrqWake { coalesced_count: 1 },
     ])
     .expect_err("DeliverIrqWake without irq_pending must fail");
-    assert_eq!((unarmed_wake.step, unarmed_wake.fault), (3, "MissedProgress"));
+    assert_eq!(
+        (unarmed_wake.step, unarmed_wake.fault),
+        (3, "MissedProgress")
+    );
     let zero_coalesced = check_driver_trace(&[
-        DriverEvent::SubmitDma { buf_id: 1, desc_id: 1 },
-        DriverEvent::ArmIrq { recheck_empty: true },
-        DriverEvent::DeviceComplete { buf_id: 1, desc_id: 1 },
+        DriverEvent::SubmitDma {
+            buf_id: 1,
+            desc_id: 1,
+        },
+        DriverEvent::ArmIrq {
+            recheck_empty: true,
+        },
+        DriverEvent::DeviceComplete {
+            buf_id: 1,
+            desc_id: 1,
+        },
         DriverEvent::DeliverIrqWake { coalesced_count: 0 },
     ])
     .expect_err("DeliverIrqWake with coalesced_count=0 must fail");
-    assert_eq!((zero_coalesced.step, zero_coalesced.fault), (4, "MissedProgress"));
+    assert_eq!(
+        (zero_coalesced.step, zero_coalesced.fault),
+        (4, "MissedProgress")
+    );
     let spurious_wait = check_driver_trace(&[
-        DriverEvent::SubmitDma { buf_id: 1, desc_id: 1 },
-        DriverEvent::DeviceComplete { buf_id: 1, desc_id: 1 },
-        DriverEvent::ArmIrq { recheck_empty: false },
+        DriverEvent::SubmitDma {
+            buf_id: 1,
+            desc_id: 1,
+        },
+        DriverEvent::DeviceComplete {
+            buf_id: 1,
+            desc_id: 1,
+        },
+        DriverEvent::ArmIrq {
+            recheck_empty: false,
+        },
         DriverEvent::WaitForIrq { woke: true },
     ])
     .expect_err("WaitForIrq woke=true without irq_pending must fail");
-    assert_eq!((spurious_wait.step, spurious_wait.fault), (4, "MissedProgress"));
+    assert_eq!(
+        (spurious_wait.step, spurious_wait.fault),
+        (4, "MissedProgress")
+    );
 
     // ORA-2: forged protected_settled=true on unsettled page must fail.
     let forged_settled = check_dirty_page_census_trace(
         4096,
         &[
-            DirtyEvent::MarkDirty { page_id: 1, new_gen: 1 },
+            DirtyEvent::MarkDirty {
+                page_id: 1,
+                new_gen: 1,
+            },
             DirtyEvent::DropRetainedCharge {
                 page_id: 1,
                 protected_settled: true,
@@ -243,15 +340,24 @@ fn fos_ofj_quiescence_and_obligation_linearity_controls() {
         ],
     )
     .expect_err("forged protected_settled must fail");
-    assert_eq!((forged_settled.step, forged_settled.fault), (2, "DirtyPageCensus"));
+    assert_eq!(
+        (forged_settled.step, forged_settled.fault),
+        (2, "DirtyPageCensus")
+    );
 
     // ORA-3: ticket_gen==0, duplicate IssueTicket, and valid out-of-order stale completion after newer gen settled.
     assert_eq!(
         check_dirty_page_census_trace(
             4096,
             &[
-                DirtyEvent::MarkDirty { page_id: 1, new_gen: 1 },
-                DirtyEvent::IssueTicket { page_id: 1, ticket_gen: 0 },
+                DirtyEvent::MarkDirty {
+                    page_id: 1,
+                    new_gen: 1
+                },
+                DirtyEvent::IssueTicket {
+                    page_id: 1,
+                    ticket_gen: 0
+                },
             ],
         )
         .expect_err("ticket_gen=0 must fail")
@@ -262,9 +368,18 @@ fn fos_ofj_quiescence_and_obligation_linearity_controls() {
         check_dirty_page_census_trace(
             4096,
             &[
-                DirtyEvent::MarkDirty { page_id: 1, new_gen: 1 },
-                DirtyEvent::IssueTicket { page_id: 1, ticket_gen: 1 },
-                DirtyEvent::IssueTicket { page_id: 1, ticket_gen: 1 },
+                DirtyEvent::MarkDirty {
+                    page_id: 1,
+                    new_gen: 1
+                },
+                DirtyEvent::IssueTicket {
+                    page_id: 1,
+                    ticket_gen: 1
+                },
+                DirtyEvent::IssueTicket {
+                    page_id: 1,
+                    ticket_gen: 1
+                },
             ],
         )
         .expect_err("duplicate ticket must fail")
@@ -274,10 +389,22 @@ fn fos_ofj_quiescence_and_obligation_linearity_controls() {
     check_dirty_page_census_trace(
         4096,
         &[
-            DirtyEvent::MarkDirty { page_id: 1, new_gen: 1 },
-            DirtyEvent::IssueTicket { page_id: 1, ticket_gen: 1 },
-            DirtyEvent::MarkDirty { page_id: 1, new_gen: 2 },
-            DirtyEvent::IssueTicket { page_id: 1, ticket_gen: 2 },
+            DirtyEvent::MarkDirty {
+                page_id: 1,
+                new_gen: 1,
+            },
+            DirtyEvent::IssueTicket {
+                page_id: 1,
+                ticket_gen: 1,
+            },
+            DirtyEvent::MarkDirty {
+                page_id: 1,
+                new_gen: 2,
+            },
+            DirtyEvent::IssueTicket {
+                page_id: 1,
+                ticket_gen: 2,
+            },
             DirtyEvent::CompleteWriteback {
                 page_id: 1,
                 ticket_gen: 2,
@@ -308,7 +435,10 @@ fn fos_ofj_quiescence_and_obligation_linearity_controls() {
         },
     ])
     .expect_err("overlapping RequestCancel must fail");
-    assert_eq!((overlap_cancel.step, overlap_cancel.fault), (3, "CancelBound"));
+    assert_eq!(
+        (overlap_cancel.step, overlap_cancel.fault),
+        (3, "CancelBound")
+    );
     let sat_overrun = check_cancel_bound_trace(&[
         CancelEvent::RequestCancel {
             cleanup_budget: u64::MAX,
@@ -325,4 +455,165 @@ fn fos_ofj_quiescence_and_obligation_linearity_controls() {
     ])
     .expect_err("u64::MAX + 1 cleanup_spent must fail");
     assert_eq!((sat_overrun.step, sat_overrun.fault), (3, "CancelBound"));
+
+    // Wave 8 G1 oracle soundness regressions:
+    // 1. Driver oracle: armed wait with in-flight DMA passes; disarmed sleep with in-flight DMA
+    //    and duplicate active desc_id aliasing across buffers both fail closed.
+    check_driver_trace(&[
+        DriverEvent::SubmitDma {
+            buf_id: 1,
+            desc_id: 10,
+        },
+        DriverEvent::ArmIrq {
+            recheck_empty: true,
+        },
+        DriverEvent::WaitForIrq { woke: false },
+    ])
+    .expect("armed wait with in-flight DMA and no completions must pass");
+    let disarmed_sleep = check_driver_trace(&[
+        DriverEvent::SubmitDma {
+            buf_id: 1,
+            desc_id: 10,
+        },
+        DriverEvent::WaitForIrq { woke: false },
+    ])
+    .expect_err("disarmed WaitForIrq with in-flight DMA must fail");
+    assert_eq!(
+        (disarmed_sleep.step, disarmed_sleep.fault),
+        (2, "MissedProgress")
+    );
+    let dup_desc = check_driver_trace(&[
+        DriverEvent::SubmitDma {
+            buf_id: 1,
+            desc_id: 10,
+        },
+        DriverEvent::SubmitDma {
+            buf_id: 2,
+            desc_id: 10,
+        },
+    ])
+    .expect_err("aliasing active desc_id across two buffers must fail");
+    assert_eq!(
+        (dup_desc.step, dup_desc.fault),
+        (2, "DmaOwnershipViolation")
+    );
+
+    // 2. Dirty-page census oracle: unsupported page_size (0 or 8192) cannot bypass retained-charge
+    //    checks, and re-issuing a ticket for an already-settled generation fails closed.
+    let zero_page_bypass = check_dirty_page_census_trace(
+        0,
+        &[
+            DirtyEvent::MarkDirty {
+                page_id: 1,
+                new_gen: 1,
+            },
+            DirtyEvent::DropRetainedCharge {
+                page_id: 1,
+                protected_settled: false,
+                loss_recorded: false,
+            },
+        ],
+    )
+    .expect_err("page_size=0 must be rejected before tracking charges");
+    assert_eq!(
+        (zero_page_bypass.step, zero_page_bypass.fault),
+        (0, "DirtyPageCensus")
+    );
+    let bad_page =
+        check_dirty_page_census_trace(8192, &[]).expect_err("unsupported page_size=8192 must fail");
+    assert_eq!((bad_page.step, bad_page.fault), (0, "DirtyPageCensus"));
+    let reissue_settled = check_dirty_page_census_trace(
+        4096,
+        &[
+            DirtyEvent::MarkDirty {
+                page_id: 1,
+                new_gen: 1,
+            },
+            DirtyEvent::IssueTicket {
+                page_id: 1,
+                ticket_gen: 1,
+            },
+            DirtyEvent::CompleteWriteback {
+                page_id: 1,
+                ticket_gen: 1,
+                clears_dirty: true,
+            },
+            DirtyEvent::MarkDirty {
+                page_id: 1,
+                new_gen: 2,
+            },
+            DirtyEvent::IssueTicket {
+                page_id: 1,
+                ticket_gen: 1,
+            },
+        ],
+    )
+    .expect_err("re-issuing ticket for already-settled gen must fail");
+    assert_eq!(
+        (reissue_settled.step, reissue_settled.fault),
+        (5, "DirtyPageCensus")
+    );
+
+    // 3. Cancel-bound oracle: pre-cancel non-cancel dispatch is valid; finalize without cancel,
+    //    double finalize, cancel-lane dispatch without active cancel, and nonzero cleanup_cost on
+    //    non-cancel lane all fail closed.
+    check_cancel_bound_trace(&[
+        CancelEvent::DispatchLane {
+            is_cancel_lane: false,
+            cleanup_cost: 0,
+        },
+        CancelEvent::RequestCancel {
+            cleanup_budget: 2,
+            starvation_bound: 1,
+        },
+        CancelEvent::DispatchLane {
+            is_cancel_lane: true,
+            cleanup_cost: 2,
+        },
+        CancelEvent::CleanFinalize,
+    ])
+    .expect("valid pre-cancel work followed by bounded cancel and clean finalize must pass");
+    assert_eq!(
+        check_cancel_bound_trace(&[CancelEvent::CleanFinalize])
+            .expect_err("CleanFinalize without RequestCancel must fail")
+            .step,
+        1
+    );
+    assert_eq!(
+        check_cancel_bound_trace(&[CancelEvent::ForcedFinalize])
+            .expect_err("ForcedFinalize without RequestCancel must fail")
+            .step,
+        1
+    );
+    assert_eq!(
+        check_cancel_bound_trace(&[
+            CancelEvent::RequestCancel {
+                cleanup_budget: 2,
+                starvation_bound: 1,
+            },
+            CancelEvent::CleanFinalize,
+            CancelEvent::ForcedFinalize,
+        ])
+        .expect_err("double finalize must fail")
+        .step,
+        3
+    );
+    assert_eq!(
+        check_cancel_bound_trace(&[CancelEvent::DispatchLane {
+            is_cancel_lane: true,
+            cleanup_cost: 0,
+        }])
+        .expect_err("cancel-lane dispatch without active cancel must fail")
+        .step,
+        1
+    );
+    assert_eq!(
+        check_cancel_bound_trace(&[CancelEvent::DispatchLane {
+            is_cancel_lane: false,
+            cleanup_cost: 5,
+        }])
+        .expect_err("nonzero cleanup_cost on non-cancel lane must fail")
+        .step,
+        1
+    );
 }

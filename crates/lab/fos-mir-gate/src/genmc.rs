@@ -239,6 +239,143 @@ pub struct Harness {
     pub subject_sha256: String,
 }
 
+/// Reject `#[path = ...]` attributes and out-of-line `mod <ident>;` declarations
+/// in single-file reduced GenMC subjects so external files cannot bypass scanning
+/// or `subject_sha256` hashing.
+fn has_external_module_decl(subject: &str) -> bool {
+    // Strip line and block comments and string/char literals before scanning tokens.
+    let bytes = subject.as_bytes();
+    let mut cleaned = String::with_capacity(subject.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if bytes[i..].starts_with(b"/*") {
+                block_depth += 1;
+                i += 2;
+            } else if bytes[i..].starts_with(b"*/") {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"//") {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"/*") {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            cleaned.push(' ');
+            continue;
+        }
+        if bytes[i] == b'\'' && i + 2 < bytes.len() {
+            // Skip char literal `'x'` or `'\x'` without swallowing lifetimes `'a`.
+            if bytes[i + 1] == b'\\' {
+                let mut j = i + 2;
+                if j < bytes.len() {
+                    j += 1;
+                }
+                while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'\'' {
+                    i = j + 1;
+                    cleaned.push(' ');
+                    continue;
+                }
+            } else if bytes[i + 2] == b'\'' {
+                i += 3;
+                cleaned.push(' ');
+                continue;
+            }
+        }
+        let ch = subject[i..].chars().next().unwrap();
+        cleaned.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Tokenize into identifiers and single punctuation characters.
+    let mut tokens: Vec<&str> = Vec::new();
+    let cb = cleaned.as_bytes();
+    let mut pos = 0usize;
+    while pos < cb.len() {
+        let ch = cleaned[pos..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            pos += ch.len_utf8();
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = pos;
+            while pos < cb.len() {
+                let c = cleaned[pos..].chars().next().unwrap();
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    pos += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(&cleaned[start..pos]);
+        } else {
+            let end = pos + ch.len_utf8();
+            tokens.push(&cleaned[pos..end]);
+            pos = end;
+        }
+    }
+
+    for w in tokens.windows(3) {
+        if w[0] == "#" && w[1] == "[" && w[2] == "path" {
+            return true;
+        }
+        if w[0] == "mod" && w[2] == ";" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse the primary conflicting event `(thread, index)` from non-assertion GenMC
+/// error headers such as `Event (1, 1) conflicts with event (0, 3) in graph:`.
+fn parse_conflict_event_coord(section: &str) -> Option<(u32, u32)> {
+    for line in section.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("Event (")
+            .or_else(|| trimmed.split_once("Event (").map(|(_, r)| r))
+        else {
+            continue;
+        };
+        let Some((coords, _)) = rest.split_once(')') else {
+            continue;
+        };
+        let Some((t_str, i_str)) = coords.split_once(',') else {
+            continue;
+        };
+        if let (Ok(t), Ok(i)) = (t_str.trim().parse::<u32>(), i_str.trim().parse::<u32>()) {
+            return Some((t, i));
+        }
+    }
+    None
+}
+
 /// Emit the harness text. Output depends only on the spec and subject bytes.
 pub fn emit_harness(
     spec: &HarnessSpec,
@@ -257,6 +394,9 @@ pub fn emit_harness(
     }
     if subject.contains("__VERIFIER") || subject.contains("fos_genmc") {
         return Err(spec_err("ReservedIdentifier", 0));
+    }
+    if has_external_module_decl(subject) {
+        return Err(spec_err("ExternalModuleForbidden", 0));
     }
     let spec_sha256 = digest_hex(spec_raw.as_bytes());
     let subject_sha256 = digest_hex(subject.as_bytes());
@@ -741,15 +881,25 @@ pub fn classify(exit: Option<i32>, output: &str, label: &str) -> Verdict {
             {
                 return Verdict::uncovered("ForeignAssertion");
             }
-            let events = parse_graph(error_graph(output));
+            let err_section = error_graph(output);
+            let events = parse_graph(err_section);
             let errors: Vec<&GraphEvent> = events.iter().filter(|e| e.kind == "ERROR").collect();
-            let [err] = errors.as_slice() else {
-                return Verdict::uncovered("MissingErrorEvent");
+            let error_event = match errors.as_slice() {
+                [err] => (err.thread, err.index),
+                [] if message.is_empty() => {
+                    let Some(coord) = parse_conflict_event_coord(err_section)
+                        .or_else(|| events.last().map(|e| (e.thread, e.index)))
+                    else {
+                        return Verdict::uncovered("MissingErrorEvent");
+                    };
+                    coord
+                }
+                _ => return Verdict::uncovered("MissingErrorEvent"),
             };
             Verdict::Violation {
                 error,
                 message,
-                error_event: (err.thread, err.index),
+                error_event,
                 executions: executions.unwrap_or(0),
                 events,
             }
@@ -1247,8 +1397,11 @@ pub fn run_harness(
         .unwrap_or_else(|| ("none".to_owned(), Vec::new()));
     // The independent traces must agree before a clean result binds to the
     // subject's MIR receipt.
-    let trace = compare_traces(&parse_graph(&output), &report.trace_events);
-    if let Verdict::BoundedClean { executions, .. } = verdict
+    let graph_events = parse_graph(&output);
+    let trace = compare_traces(&graph_events, &report.trace_events);
+    if matches!(verdict, Verdict::BoundedClean { .. }) && graph_events.is_empty() {
+        verdict = Verdict::uncovered("MissingExecGraphs");
+    } else if let Verdict::BoundedClean { executions, .. } = verdict
         && !trace.divergent.is_empty()
     {
         verdict = Verdict::TraceDivergence {

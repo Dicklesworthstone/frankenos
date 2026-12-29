@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::let_underscore_must_use)]
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -207,12 +208,18 @@ fn run() -> ExitCode {
         genmc_pin: None,
         proof_rustc_pin: None,
     };
+    let mut seen_flags: BTreeSet<String> = BTreeSet::new();
+    let mut genmc_bin_set = false;
 
     while let Some(arg) = args.next() {
         let Some(flag) = arg.to_str() else {
             eprintln!("fos-mir-gate status=unavailable reason=InvalidArguments");
             return ExitCode::from(2);
         };
+        if flag != "--irq-entry" && !seen_flags.insert(flag.to_owned()) {
+            eprintln!("fos-mir-gate status=unavailable reason=DuplicateArgument");
+            return ExitCode::from(2);
+        }
         let mut next_str = || -> Result<String, ExitCode> {
             args.next()
                 .and_then(|v| v.into_string().ok())
@@ -342,6 +349,7 @@ fn run() -> ExitCode {
                     return ExitCode::from(2);
                 };
                 kit.genmc_bin = PathBuf::from(v);
+                genmc_bin_set = true;
             }
             "--proof-rustc" => {
                 let Ok(v) = next_str() else {
@@ -408,6 +416,16 @@ fn run() -> ExitCode {
     if genmc_expected_record.is_some() {
         // Without a harness there is no record to check; never a G0 pass.
         eprintln!("fos-mir-gate status=unavailable reason=ExpectedRecordWithoutSpec");
+        return ExitCode::from(2);
+    }
+    if genmc_bin_set
+        || !kit.proof_rustc.as_os_str().is_empty()
+        || kit.genmc_pin.is_some()
+        || kit.proof_rustc_pin.is_some()
+        || genmc_record_out.is_some()
+        || genmc_ir_out.is_some()
+    {
+        eprintln!("fos-mir-gate status=unavailable reason=GenmcOptionWithoutSpec");
         return ExitCode::from(2);
     }
 

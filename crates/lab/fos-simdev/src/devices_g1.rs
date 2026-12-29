@@ -697,8 +697,9 @@ pub struct NetScenarioReport {
 }
 
 pub fn run_net_scenario(plan: &NetScenarioPlan) -> Result<NetScenarioReport, String> {
-    let canonical = plan.to_canonical_text();
-    let plan_sha256 = sha256_hex(canonical.as_bytes());
+    if plan.schema != 1 {
+        return Err(format!("unsupported net schema {}", plan.schema));
+    }
     let packets: &[(u64, u64, &[u8])] = &[
         (1, 10, b"pkt-one"),
         (2, 10, b"pkt-two"),
@@ -707,6 +708,53 @@ pub fn run_net_scenario(plan: &NetScenarioPlan) -> Result<NetScenarioReport, Str
         (5, 13, b"pkt-corrupt"),
         (6, 22, b"during-flap"),
     ];
+    let packet_len = |seq: u64| -> Option<usize> {
+        packets
+            .iter()
+            .find(|&&(s, _, _)| s == seq)
+            .map(|&(_, _, body)| body.len())
+    };
+    if let Some((down, up)) = plan.link_flap_window
+        && down >= up
+    {
+        return Err(format!(
+            "invalid link_flap_window ({down},{up}): start must be < end"
+        ));
+    }
+    if let Some(seq) = plan.drop_seq
+        && packet_len(seq).is_none()
+    {
+        return Err(format!("unknown drop_seq {seq}"));
+    }
+    if let Some(seq) = plan.duplicate_seq
+        && packet_len(seq).is_none()
+    {
+        return Err(format!("unknown duplicate_seq {seq}"));
+    }
+    if let Some((first, second)) = plan.reorder_pair
+        && (first == second || packet_len(first).is_none() || packet_len(second).is_none())
+    {
+        return Err(format!(
+            "invalid reorder_pair ({first},{second}): requires two distinct scenario packets"
+        ));
+    }
+    if let Some((cseq, off, mask)) = plan.corrupt_seq {
+        let Some(len) = packet_len(cseq) else {
+            return Err(format!("unknown corrupt_seq {cseq}"));
+        };
+        if off >= len || mask == 0 {
+            return Err(format!(
+                "invalid corrupt_seq ({cseq},{off},{mask}): offset must be < {len} and mask non-zero"
+            ));
+        }
+    }
+    if let Some((dseq, _)) = plan.delay_irq_for_seq
+        && packet_len(dseq).is_none()
+    {
+        return Err(format!("unknown delay_irq_for_seq {dseq}"));
+    }
+    let canonical = plan.to_canonical_text();
+    let plan_sha256 = sha256_hex(canonical.as_bytes());
 
     let mut in_flight: Vec<(u64, u64, u64, Vec<u8>, u64)> = Vec::new();
     let mut flap_refused_seqs = Vec::new();

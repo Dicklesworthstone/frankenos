@@ -88,6 +88,20 @@ pub fn check_driver_trace(events: &[DriverEvent]) -> Result<(), OracleViolation>
                         observed_state: format!("buf {buf_id} already {st:?}"),
                     });
                 }
+                if let Some((&other_buf, _)) = bufs.iter().find(|&(&id, &state)| {
+                    id != buf_id && state == DmaBufState::DeviceOwned { desc_id }
+                }) {
+                    return Err(OracleViolation {
+                        step,
+                        fault: "DmaOwnershipViolation",
+                        expected_state: format!(
+                            "active desc_id {desc_id} owned by at most one buffer"
+                        ),
+                        observed_state: format!(
+                            "buf {buf_id} aliased active desc_id {desc_id} already owned by buf {other_buf}"
+                        ),
+                    });
+                }
                 bufs.insert(buf_id, DmaBufState::DeviceOwned { desc_id });
             }
             DriverEvent::DeviceComplete { buf_id, desc_id } => {
@@ -176,19 +190,8 @@ pub fn check_driver_trace(events: &[DriverEvent]) -> Result<(), OracleViolation>
                 irq_pending = false;
             }
             DriverEvent::WaitForIrq { woke } => {
-                // Waiting while a completion is already queued and no wake arrives = missed IRQ wake!
-                if !woke && (!completed_unpolled.is_empty() || irq_pending) {
-                    return Err(OracleViolation {
-                        step,
-                        fault: "MissedProgress",
-                        expected_state: "woke=true when completions or irq_pending exist"
-                            .to_string(),
-                        observed_state: format!(
-                            "woke=false with {} unpolled completion(s) and irq_pending={irq_pending}",
-                            completed_unpolled.len()
-                        ),
-                    });
-                }
+                // Waiting while a completion is already queued and no wake arrives, or sleeping
+                // with IRQs disarmed while DMA is in flight, is a missed-progress defect!
                 if woke {
                     if !irq_pending {
                         return Err(OracleViolation {
@@ -200,6 +203,25 @@ pub fn check_driver_trace(events: &[DriverEvent]) -> Result<(), OracleViolation>
                         });
                     }
                     irq_pending = false;
+                } else {
+                    let has_in_flight = bufs
+                        .values()
+                        .any(|s| matches!(s, DmaBufState::DeviceOwned { .. }));
+                    if !completed_unpolled.is_empty()
+                        || irq_pending
+                        || (!irq_armed && has_in_flight)
+                    {
+                        return Err(OracleViolation {
+                            step,
+                            fault: "MissedProgress",
+                            expected_state: "woke=true when completions/irq_pending exist, or irq_armed=true while DMA is in flight"
+                                .to_string(),
+                            observed_state: format!(
+                                "woke=false with {} unpolled completion(s), irq_pending={irq_pending}, irq_armed={irq_armed}, in_flight={has_in_flight}",
+                                completed_unpolled.len()
+                            ),
+                        });
+                    }
                 }
             }
             DriverEvent::RecycleBuffer { buf_id } => {
@@ -266,6 +288,14 @@ pub fn check_dirty_page_census_trace(
     page_size: u32,
     events: &[DirtyEvent],
 ) -> Result<(), OracleViolation> {
+    if !VALID_PAGE_SIZES.contains(&page_size) {
+        return Err(OracleViolation {
+            step: 0,
+            fault: "DirtyPageCensus",
+            expected_state: "page_size in [4096, 16384]".to_string(),
+            observed_state: format!("unsupported page_size {page_size}"),
+        });
+    }
     let mut pages: BTreeMap<u64, PageRecord> = BTreeMap::new();
     let mut issued_tickets: BTreeSet<(u64, u64)> = BTreeSet::new();
     let page_bytes = u64::from(page_size);
@@ -294,16 +324,18 @@ pub fn check_dirty_page_census_trace(
                 page_id,
                 ticket_gen,
             } => {
-                let cur = pages.get(page_id).map_or(0, |r| r.dirty_gen);
-                if cur == 0 || *ticket_gen == 0 || *ticket_gen > cur {
+                let (cur, settled) = pages
+                    .get(page_id)
+                    .map_or((0, 0), |r| (r.dirty_gen, r.settled_gen));
+                if cur == 0 || *ticket_gen == 0 || *ticket_gen <= settled || *ticket_gen > cur {
                     return Err(OracleViolation {
                         step,
                         fault: "DirtyPageCensus",
                         expected_state: format!(
-                            "dirty page {page_id} with 1 <= ticket_gen <= {cur}"
+                            "dirty page {page_id} with {settled} < ticket_gen <= {cur}"
                         ),
                         observed_state: format!(
-                            "ticket_gen={ticket_gen} with current dirty_gen={cur}"
+                            "ticket_gen={ticket_gen} with settled_gen={settled}, dirty_gen={cur}"
                         ),
                     });
                 }
@@ -521,7 +553,6 @@ pub fn check_cancel_bound_trace(events: &[CancelEvent]) -> Result<(), OracleViol
     let mut cleanup_spent = 0u128;
     let mut starvation_bound = 0u32;
     let mut consecutive_non_cancel = 0u64;
-    let mut forced_finalized = false;
     let mut closed = false;
 
     for (idx, ev) in events.iter().enumerate() {
@@ -547,7 +578,6 @@ pub fn check_cancel_bound_trace(events: &[CancelEvent]) -> Result<(), OracleViol
                 cleanup_spent = 0;
                 starvation_bound = sb;
                 consecutive_non_cancel = 0;
-                forced_finalized = false;
                 closed = false;
             }
             CancelEvent::DispatchLane {
@@ -562,24 +592,21 @@ pub fn check_cancel_bound_trace(events: &[CancelEvent]) -> Result<(), OracleViol
                         observed_state: "dispatched after finalization".to_string(),
                     });
                 }
-                if cancel_active && !is_cancel_lane {
-                    consecutive_non_cancel = consecutive_non_cancel.saturating_add(1);
-                    if consecutive_non_cancel > u64::from(starvation_bound) {
+                if is_cancel_lane {
+                    if !cancel_active {
                         return Err(OracleViolation {
                             step,
                             fault: "CancelBound",
-                            expected_state: format!(
-                                "cancel lane dispatched within starvation_bound={starvation_bound}"
-                            ),
+                            expected_state: "active cancellation before cancel-lane dispatch"
+                                .to_string(),
                             observed_state: format!(
-                                "cancel lane starved for {consecutive_non_cancel} consecutive non-cancel dispatches"
+                                "cancel-lane dispatch with cancel_active=false (cleanup_cost={cleanup_cost})"
                             ),
                         });
                     }
-                } else if is_cancel_lane {
                     consecutive_non_cancel = 0;
                     cleanup_spent = cleanup_spent.saturating_add(u128::from(cleanup_cost));
-                    if cleanup_spent > u128::from(cleanup_budget) && !forced_finalized {
+                    if cleanup_spent > u128::from(cleanup_budget) {
                         return Err(OracleViolation {
                             step,
                             fault: "CancelBound",
@@ -591,14 +618,59 @@ pub fn check_cancel_bound_trace(events: &[CancelEvent]) -> Result<(), OracleViol
                             ),
                         });
                     }
+                } else {
+                    if cleanup_cost != 0 {
+                        return Err(OracleViolation {
+                            step,
+                            fault: "CancelBound",
+                            expected_state: "cleanup_cost == 0 on non-cancel lane".to_string(),
+                            observed_state: format!(
+                                "non-cancel lane billed cleanup_cost={cleanup_cost}"
+                            ),
+                        });
+                    }
+                    if cancel_active {
+                        consecutive_non_cancel = consecutive_non_cancel.saturating_add(1);
+                        if consecutive_non_cancel > u64::from(starvation_bound) {
+                            return Err(OracleViolation {
+                                step,
+                                fault: "CancelBound",
+                                expected_state: format!(
+                                    "cancel lane dispatched within starvation_bound={starvation_bound}"
+                                ),
+                                observed_state: format!(
+                                    "cancel lane starved for {consecutive_non_cancel} consecutive non-cancel dispatches"
+                                ),
+                            });
+                        }
+                    }
                 }
             }
             CancelEvent::ForcedFinalize => {
-                forced_finalized = true;
+                if !cancel_active {
+                    return Err(OracleViolation {
+                        step,
+                        fault: "CancelBound",
+                        expected_state: "active cancellation before ForcedFinalize".to_string(),
+                        observed_state: format!(
+                            "ForcedFinalize with cancel_active=false (closed={closed})"
+                        ),
+                    });
+                }
                 cancel_active = false;
                 closed = true;
             }
             CancelEvent::CleanFinalize => {
+                if !cancel_active {
+                    return Err(OracleViolation {
+                        step,
+                        fault: "CancelBound",
+                        expected_state: "active cancellation before CleanFinalize".to_string(),
+                        observed_state: format!(
+                            "CleanFinalize with cancel_active=false (closed={closed})"
+                        ),
+                    });
+                }
                 if cleanup_spent > u128::from(cleanup_budget) {
                     return Err(OracleViolation {
                         step,

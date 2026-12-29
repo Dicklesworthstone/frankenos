@@ -99,6 +99,33 @@ pub fn verify_live_census(state: &State) -> Result<IndependentCensus, (Region, u
             return Err((owner, count as u64, 0));
         }
     }
+    for entry in state.entries.values() {
+        if entry.object >= state.objects.len() {
+            return Err((
+                entry.owner,
+                0,
+                state
+                    .accounts
+                    .get(entry.owner)
+                    .map_or(1, |a| a.memory_local.max(1)),
+            ));
+        }
+    }
+    for (&region_id, &count) in &census.active_guests_by_region {
+        if region_id >= state.accounts.len() {
+            return Err((region_id, count as u64, 0));
+        }
+    }
+    for guest in &state.guests {
+        if guest.active && guest.home >= state.accounts.len() {
+            return Err((guest.home, 1, 0));
+        }
+    }
+    for (&owner, &count) in &census.reserved_obligations_by_region {
+        if owner >= state.accounts.len() {
+            return Err((owner, count as u64, 0));
+        }
+    }
     for (region_id, acc) in state.accounts.iter().enumerate() {
         let expected_homes = census
             .home_objects_by_region
@@ -110,6 +137,23 @@ pub fn verify_live_census(state: &State) -> Result<IndependentCensus, (Region, u
             .get(&region_id)
             .copied()
             .unwrap_or(0) as u64;
+        if acc.phase == Phase::Closed {
+            let leaked_guests = census
+                .active_guests_by_region
+                .get(&region_id)
+                .copied()
+                .unwrap_or(0) as u64;
+            let leaked_obs = census
+                .reserved_obligations_by_region
+                .get(&region_id)
+                .copied()
+                .unwrap_or(0) as u64;
+            let leaked_total = expected_entries + leaked_guests + leaked_obs;
+            if leaked_total > 0 || acc.memory_local != 0 {
+                return Err((region_id, 0, acc.memory_local.max(leaked_total)));
+            }
+            continue;
+        }
         let expected_local = expected_homes + expected_entries;
         if acc.memory_local != expected_local {
             return Err((region_id, expected_local, acc.memory_local));
@@ -676,7 +720,11 @@ pub fn run_fos_lt0_rehome(page_size: u32) -> Result<[SeededFaultReport; 5], Stri
             // Seed 2: budget-balanced forged holder change (owner 2 -> 1 with matching
             // memory/teardown shift so conservation alone cannot catch it) -> Fault::Rights.
             let mut changed_holder = after.clone();
-            changed_holder.entries.get_mut(&h.slot).unwrap().owner = 1;
+            changed_holder
+                .entries
+                .get_mut(&h.slot)
+                .ok_or("step 10: missing rehomed handle slot")?
+                .owner = 1;
             changed_holder.accounts[1].memory_local += 1;
             changed_holder.accounts[2].memory_local -= 1;
             if let Some(p1) = changed_holder.accounts[1].cpu_protected.as_mut() {

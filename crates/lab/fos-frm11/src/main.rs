@@ -28,7 +28,14 @@ fn jesc(s: &str) -> String {
     out
 }
 
-fn cmd_miri_surface() -> ExitCode {
+fn cmd_miri_surface(args: &[String]) -> ExitCode {
+    if !args.is_empty() {
+        println!(
+            "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+            jesc(&format!("unexpected arguments for miri-surface: {args:?}"))
+        );
+        return ExitCode::from(2);
+    }
     let rows: Vec<String> = MIRI_SURFACE_TABLE
         .iter()
         .map(|r| {
@@ -60,6 +67,7 @@ fn cmd_miri_surface() -> ExitCode {
 fn cmd_bounded_check(args: &[String]) -> ExitCode {
     let mut weaken = false;
     let mut depth = 5u32;
+    let mut depth_set = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -68,6 +76,13 @@ fn cmd_bounded_check(args: &[String]) -> ExitCode {
                 i += 1;
             }
             "--depth" => {
+                if depth_set {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"duplicate --depth\"}}"
+                    );
+                    return ExitCode::from(2);
+                }
+                depth_set = true;
                 let Some(raw) = args.get(i + 1) else {
                     println!(
                         "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"--depth requires u32\"}}"
@@ -142,17 +157,31 @@ fn cmd_kani_pin_check(args: &[String]) -> ExitCode {
                     return invalid(format!("{flag} needs a value"));
                 };
                 match flag {
-                    "--observed-kani" => kani = Some(value),
-                    "--observed-rustc" => rustc = Some(value),
-                    "--observed-cbmc" => cbmc = Some(value),
+                    "--observed-kani" => {
+                        if kani.replace(value).is_some() {
+                            return invalid(format!("duplicate {flag}"));
+                        }
+                    }
+                    "--observed-rustc" => {
+                        if rustc.replace(value).is_some() {
+                            return invalid(format!("duplicate {flag}"));
+                        }
+                    }
+                    "--observed-cbmc" => {
+                        if cbmc.replace(value).is_some() {
+                            return invalid(format!("duplicate {flag}"));
+                        }
+                    }
                     _ => {
                         let Ok(n) = value.parse::<u32>() else {
                             return invalid(format!("{flag} needs an integer, got `{value}`"));
                         };
                         if flag == "--checks" {
-                            checks = Some(n);
-                        } else {
-                            unwind = Some(n);
+                            if checks.replace(n).is_some() {
+                                return invalid(format!("duplicate {flag}"));
+                            }
+                        } else if unwind.replace(n).is_some() {
+                            return invalid(format!("duplicate {flag}"));
                         }
                     }
                 }
@@ -207,12 +236,20 @@ fn cmd_kani_pin_check(args: &[String]) -> ExitCode {
 
 fn cmd_simd_selftest(args: &[String]) -> ExitCode {
     let mut isa: &'static str = "aarch64";
+    let mut isa_set = false;
     let mut kill_switch = false;
     let mut inject_mismatch = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--isa" => {
+                if isa_set {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"duplicate --isa\"}}"
+                    );
+                    return ExitCode::from(2);
+                }
+                isa_set = true;
                 let Some(val) = args.get(i + 1).map(String::as_str) else {
                     println!(
                         "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"--isa requires x86_64 or aarch64\"}}"
@@ -395,13 +432,24 @@ fn cmd_g1_miri_exclusions(args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args = Vec::new();
+    for raw in env::args_os().skip(1) {
+        match raw.into_string() {
+            Ok(s) => args.push(s),
+            Err(_) => {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"arguments must be valid UTF-8\"}}"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!("usage: fos-frm11 <miri-surface|bounded-check|kani-pin-check|simd-selftest> ...");
         return ExitCode::from(2);
     };
     match cmd.as_str() {
-        "miri-surface" => cmd_miri_surface(),
+        "miri-surface" => cmd_miri_surface(rest),
         "bounded-check" => cmd_bounded_check(rest),
         "kani-pin-check" => cmd_kani_pin_check(rest),
         "simd-selftest" => cmd_simd_selftest(rest),

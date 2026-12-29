@@ -1930,4 +1930,414 @@ path = "forbid_ledgered.rs"
     assert!(fos_mir_gate::json::parse("\x0c{}").is_err());
 
     let _ = fs::remove_dir_all(&dir);
+    wave2_nested_macros_and_strict_json_fail_closed_on_hidden_unsafe();
+    wave2_const_fn_pointers_and_impl_methods_and_asm_labels_fail_closed();
+    wave2_guard_ref_aliasing_budget_recursive_closure_and_header_regressions();
+}
+
+fn wave2_nested_macros_and_strict_json_fail_closed_on_hidden_unsafe() {
+    let dir = scratch_dir("wave2-macros");
+    // 36 distinct nested macros produce rustc JSON expansion depth > 75 (> old 64 limit).
+    let mut src_body = String::from("macro_rules! m0 { ($e:expr) => { unsafe { $e } }; }\n");
+    for i in 1..=36 {
+        let prev = i - 1;
+        src_body.push_str(&format!(
+            "macro_rules! m{i} {{ ($e:expr) => {{ m{prev}!($e) }}; }}\n"
+        ));
+    }
+    src_body.push_str("pub fn deep_unsafe(p: *const u8) -> u8 { m36!(*p) }\n");
+    let src = write_file(&dir, "deep_macros.rs", &src_body);
+    let rep = verify_source(&GateConfig {
+        source_path: src,
+        package: "fos-nucleus-core".into(),
+        ..GateConfig::default()
+    })
+    .expect("deep macro crate must analyze");
+    assert!(
+        rep.findings.iter().any(|f| f.rule == Rule::HiddenUnsafe),
+        "36-level nested macro unsafe must be caught as HiddenUnsafe: {:?}",
+        rep.findings
+    );
+
+    // Negative control: malformed `{...` diagnostic JSON fails closed in strict parser.
+    assert!(
+        fos_mir_gate::mir::parse_unsafe_diagnostics_with_prefix_strict("{broken json", "").is_err()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn wave2_const_fn_pointers_and_impl_methods_and_asm_labels_fail_closed() {
+    let dir = scratch_dir("wave2-const-impl-asm");
+
+    // 1. Direct `const` fn pointer & copied `const` FFI pointer must fail closed.
+    let const_src = write_file(
+        &dir,
+        "const_fn_ptr.rs",
+        r#"
+const YIELD: fn() = std::thread::yield_now;
+pub fn escape_const() {
+    YIELD();
+}
+unsafe extern "C" {
+    fn hidden_ffi();
+}
+const F: unsafe extern "C" fn() = hidden_ffi;
+pub fn call_const_ffi() {
+    let f = F;
+    // SAFETY: SITE-CONST-FFI: test fixture.
+    unsafe { f(); }
+}
+"#,
+    );
+    let const_rep = verify_source(&GateConfig {
+        source_path: const_src,
+        package: "fos-nucleus-core".into(),
+        ..GateConfig::default()
+    })
+    .expect("const fn ptr fixture must run");
+    assert!(
+        const_rep.findings.iter().any(|f| {
+            f.rule == Rule::UnresolvedOpaqueEdge
+                && f.owner == "escape_const"
+                && f.detail.contains("kind=IndirectCall")
+        }),
+        "const fn pointer call must emit IndirectCall UnresolvedOpaqueEdge: {:?}",
+        const_rep.findings
+    );
+    assert!(
+        const_rep.findings.iter().any(|f| {
+            f.rule == Rule::UnresolvedOpaqueEdge
+                && f.owner == "call_const_ffi"
+                && f.detail.contains("kind=FfiCall")
+        }),
+        "copied const extern \"C\" fn pointer must emit FfiCall UnresolvedOpaqueEdge: {:?}",
+        const_rep.findings
+    );
+
+    // 2. Inherent & trait `impl` methods must resolve interprocedurally for IRQ, lock order, and leaks.
+    let impl_src = write_file(
+        &dir,
+        "impl_methods.rs",
+        r#"
+pub struct LockA;
+pub struct LockB;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+impl LockB { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+pub struct Driver;
+impl Driver {
+    pub fn alloc_in_method(&self) {
+        let _ = Vec::<u8>::with_capacity(64);
+    }
+    pub fn take_b(&self, b: &LockB) {
+        let _gb = b.lock();
+    }
+}
+pub trait Runner {
+    fn leak_a(&self, a: &LockA);
+}
+impl Runner for Driver {
+    fn leak_a(&self, a: &LockA) {
+        let g = a.lock();
+        core::mem::forget(g);
+    }
+}
+pub fn irq_handler(d: &Driver) {
+    d.alloc_in_method();
+}
+pub fn ab_via_method(a: &LockA, b: &LockB, d: &Driver) {
+    let _ga = a.lock();
+    d.take_b(b);
+}
+pub fn ba_direct(a: &LockA, b: &LockB) {
+    let _gb = b.lock();
+    let _ga = a.lock();
+}
+pub fn trigger_trait_leak(a: &LockA, d: &Driver) {
+    <Driver as Runner>::leak_a(d, a);
+}
+"#,
+    );
+    let impl_rep = verify_source(&GateConfig {
+        source_path: impl_src,
+        package: "fos-nucleus-core".into(),
+        irq_entries: vec!["irq_handler".into()],
+        ..GateConfig::default()
+    })
+    .expect("impl method fixture must run");
+    assert!(
+        impl_rep
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::IrqAllocation && f.owner.contains("irq_handler")),
+        "inherent impl method called from IRQ must emit IrqAllocation: {:?}",
+        impl_rep.findings
+    );
+    assert!(
+        impl_rep
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::LockOrderInversion),
+        "inherent impl method taking LockB under LockA must emit LockOrderInversion: {:?}",
+        impl_rep.findings
+    );
+    assert!(
+        impl_rep
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::LockNotReleased),
+        "trait impl method leaking guard must emit LockNotReleased: {:?}",
+        impl_rep.findings
+    );
+
+    // 3. `asm!(..., label { ... })` must remain an InlineAsm terminator and preserve CFG lock paths.
+    let asm_src = write_file(
+        &dir,
+        "asm_label.rs",
+        r#"
+pub struct LockA;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+pub fn asm_label_bypass(a: &LockA) {
+    let g = a.lock();
+    // SAFETY: SITE-ASM-LBL: test fixture.
+    unsafe { core::arch::asm!("/* {} */", label {}); }
+    core::mem::forget(g);
+}
+"#,
+    );
+    let asm_rep = verify_source(&GateConfig {
+        source_path: asm_src,
+        package: "fos-nucleus-core".into(),
+        ..GateConfig::default()
+    })
+    .expect("asm label fixture must run");
+    assert!(
+        asm_rep.findings.iter().any(|f| {
+            f.rule == Rule::UnresolvedOpaqueEdge && f.detail.contains("kind=InlineAsm")
+        }),
+        "asm! with label must emit InlineAsm UnresolvedOpaqueEdge: {:?}",
+        asm_rep.findings
+    );
+    assert!(
+        asm_rep
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::LockNotReleased && f.owner == "asm_label_bypass"),
+        "asm! with label must not truncate CFG before core::mem::forget(g): {:?}",
+        asm_rep.findings
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn wave2_guard_ref_aliasing_budget_recursive_closure_and_header_regressions() {
+    let dir = scratch_dir("wave2-locks-misc");
+
+    // 1. Positive control: clean Option::take + drop and clean Rc::clone + drop pass.
+    let clean_ref_src = write_file(
+        &dir,
+        "clean_ref_guards.rs",
+        r#"
+use std::rc::Rc;
+pub struct LockA;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+pub fn clean_option_take(a: &LockA) {
+    let mut s = Some(a.lock());
+    if let Some(g) = s.take() {
+        drop(g);
+    }
+}
+pub fn clean_rc_clone(a: &LockA) {
+    let r = Rc::new(a.lock());
+    let r2 = Rc::clone(&r);
+    drop(r2);
+    drop(r);
+}
+"#,
+    );
+    let clean_rep = verify_source(&GateConfig {
+        source_path: clean_ref_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("clean ref guard fixture must run");
+    assert!(
+        clean_rep.passed(),
+        "clean Option::take and Rc::clone must not false-positive: {:?}",
+        clean_rep.findings
+    );
+
+    // 2. Negative controls: Option::take leak, Rc::clone leak, Option::take inversion,
+    //    non-guard MoveLocal budget bypass, recursive closure self-deadlock, and P<'('/P<')'> headers.
+    let bad_src = write_file(
+        &dir,
+        "bad_ref_and_misc.rs",
+        r#"
+use std::rc::Rc;
+pub struct LockA;
+pub struct LockB;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+impl LockB { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+
+pub fn leak_opt_take(a: &LockA) {
+    let mut s = Some(a.lock());
+    if let Some(g) = s.take() {
+        core::mem::forget(g);
+    }
+}
+pub fn leak_rc_clone(a: &LockA) {
+    let r = Rc::new(a.lock());
+    let r2 = Rc::clone(&r);
+    core::mem::forget(r2);
+}
+pub fn inv_opt_take(a: &LockA, b: &LockB) {
+    let mut s = Some(a.lock());
+    let held = s.take();
+    drop(s);
+    let _gb = b.lock();
+    drop(held);
+}
+pub fn ba_order(a: &LockA, b: &LockB) {
+    let _gb = b.lock();
+    let _ga = a.lock();
+}
+struct Tok;
+fn eat(_: Tok) {}
+pub fn many_non_guard_moves_then_leak(flag: bool, mask: u32, a: &LockA) {
+    if flag {
+        let (t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11) =
+            (Tok, Tok, Tok, Tok, Tok, Tok, Tok, Tok, Tok, Tok, Tok, Tok);
+        if mask & 1 != 0 { eat(t0); }
+        if mask & 2 != 0 { eat(t1); }
+        if mask & 4 != 0 { eat(t2); }
+        if mask & 8 != 0 { eat(t3); }
+        if mask & 16 != 0 { eat(t4); }
+        if mask & 32 != 0 { eat(t5); }
+        if mask & 64 != 0 { eat(t6); }
+        if mask & 128 != 0 { eat(t7); }
+        if mask & 256 != 0 { eat(t8); }
+        if mask & 512 != 0 { eat(t9); }
+        if mask & 1024 != 0 { eat(t10); }
+        if mask & 2048 != 0 { eat(t11); }
+    } else {
+        let g = a.lock();
+        core::mem::forget(g);
+    }
+}
+pub fn self_deadlock_via_closure(a: &LockA, n: usize) {
+    let _g = (|| a.lock())();
+    if n > 0 {
+        self_deadlock_via_closure(a, n - 1);
+    }
+}
+pub struct P<const C: char>;
+pub fn header_char_open(_x: P<'('>) {}
+pub fn header_char_close(_x: P<')'>) {}
+"#,
+    );
+    let bad_rep = verify_source(&GateConfig {
+        source_path: bad_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("bad ref/budget/header fixture must run");
+    for fn_name in [
+        "leak_opt_take",
+        "leak_rc_clone",
+        "many_non_guard_moves_then_leak",
+    ] {
+        assert!(
+            bad_rep
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::LockNotReleased && f.owner == fn_name),
+            "expected LockNotReleased in {fn_name}: {:?}",
+            bad_rep.findings
+        );
+    }
+    assert!(
+        bad_rep
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::LockOrderInversion
+                && f.detail.contains("LockA")
+                && f.detail.contains("LockB")),
+        "expected LockA<->LockB inversion via Option::take: {:?}",
+        bad_rep.findings
+    );
+    assert!(
+        bad_rep
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::LockOrderInversion
+                && f.detail.contains("self_deadlock_via_closure")),
+        "expected recursive self-deadlock via closure: {:?}",
+        bad_rep.findings
+    );
+
+    // 3. Receipt binds edition and non-unsafe submodule source bytes.
+    let sub_dir = dir.join("receipt_sub");
+    fs::create_dir_all(&sub_dir).expect("mkdir sub_dir");
+    write_file(
+        &sub_dir,
+        "sub.rs",
+        "pub const X: u64 = 1;\npub fn v() -> u64 { X }\n",
+    );
+    let root_src = write_file(
+        &sub_dir,
+        "lib.rs",
+        "mod sub;\npub fn f() -> u64 { sub::v() }\n",
+    );
+    let r_2024 = verify_source(&GateConfig {
+        source_path: root_src.clone(),
+        edition: "2024".into(),
+        ..GateConfig::default()
+    })
+    .expect("edition 2024 run");
+    let r_2021 = verify_source(&GateConfig {
+        source_path: root_src.clone(),
+        edition: "2021".into(),
+        ..GateConfig::default()
+    })
+    .expect("edition 2021 run");
+    assert_ne!(
+        r_2024.receipt, r_2021.receipt,
+        "edition change must alter receipt"
+    );
+    write_file(
+        &sub_dir,
+        "sub.rs",
+        "pub const X: u64 = 2;\npub fn v() -> u64 { X }\n",
+    );
+    let r_sub_changed = verify_source(&GateConfig {
+        source_path: root_src,
+        edition: "2024".into(),
+        ..GateConfig::default()
+    })
+    .expect("modified submodule run");
+    assert_ne!(
+        r_2024.receipt, r_sub_changed.receipt,
+        "non-unsafe submodule edit must alter receipt"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

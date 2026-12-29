@@ -1066,6 +1066,50 @@ fn nuc01_nuc02_objects_v1_differential_campaign_matches_reference_and_passes_lab
     assert_ne!(early_div, late_div);
     assert_eq!(recs_16k.len(), 8);
 
+    // State hash commitment must include `initial_cpu_grace`, and campaign entrypoints must
+    // reject unsupported page sizes or unallocatable seed counts cleanly without panicking.
+    let mut st_b_grace = st_b.clone();
+    st_b_grace.accounts[0].initial_cpu_grace = Some(7);
+    let grace_chain = hash_transition_trace(
+        4096,
+        99,
+        &[
+            TransitionSample {
+                page_size: 4096,
+                seed: 99,
+                step: 1,
+                op: op_a,
+                ref_reply: rep_a,
+                nuc_reply: rep_a,
+                after_state: &st_a,
+                permitted_divergence: None,
+            },
+            TransitionSample {
+                page_size: 4096,
+                seed: 99,
+                step: 2,
+                op: op_b,
+                ref_reply: rep_b,
+                nuc_reply: rep_b,
+                after_state: &st_b_grace,
+                permitted_divergence: None,
+            },
+        ],
+    );
+    assert_ne!(
+        good_chain, grace_chain,
+        "initial_cpu_grace change must alter transition hash"
+    );
+    let bad_page = run_objects_v1_differential(u64::MAX / 64, 8192)
+        .expect_err("unsupported page_size must fail before capacity allocation");
+    assert_eq!(bad_page.kind, DivergenceKind::InvalidCampaign);
+    let oom_seeds = run_objects_v1_differential(u64::MAX / 64, 4096)
+        .expect_err("unallocatable seed_count must fail closed with InvalidCampaign");
+    assert_eq!(oom_seeds.kind, DivergenceKind::InvalidCampaign);
+    let bad_rec_page = run_objects_v1_seed_records(1, 8192)
+        .expect_err("unsupported page_size on seed-records must fail closed");
+    assert_eq!(bad_rec_page.kind, DivergenceKind::InvalidCampaign);
+
     // Reassigning per-seed boolean outcomes between two seeds while holding totals and
     // transition chain hashes fixed MUST change coverage_sha256 (fos-yoqv9 / fos-ldap6).
     let mut swapped_outcome = recs_4k.clone();
@@ -1150,6 +1194,87 @@ fn fos_93u_minimizer_returns_a_one_minimal_failing_input() {
     assert_eq!(retained.reduced_cause, Some(DivergenceKind::OracleFault));
     assert_eq!(retained.ops, orig);
     assert_eq!(retained.divergence.kind, DivergenceKind::ReplyMismatch);
+
+    // Fixed-point 1-minimality regression: `[1, 2, 3]` where `fails` holds on `[1, 2, 3]`,
+    // `[1, 2]`, and `[2]` (NOT `[2, 3]` or `[1, 3]`) requires a second pass after dropping `3`.
+    let two_pass = |ops: &[u8]| matches!(ops, [1, 2, 3] | [1, 2] | [2]);
+    assert_eq!(minimize(&[1u8, 2, 3], two_pass), Some(vec![2]));
+
+    // Fixed-point 1-minimality + OracleFault discriminant preservation in cause-preserving
+    // minimizer: swapping `oracle::Err(Budget)` for `oracle::Err(Quiescence)` on the exact same
+    // `(kind, page_size, op)` MUST be rejected, while shrinking an `ObligationLeaked` ticket index
+    // MUST still minimize cleanly.
+    let op_x = fos_reference::Op::AdvanceTo(1);
+    let op_y = fos_reference::Op::Spend(1, 1);
+    let op_z = fos_reference::Op::AdvanceTo(2);
+    let two_pass_ops = vec![op_x, op_y, op_z];
+    let eval_two_pass = |ops: &[fos_reference::Op]| -> Result<(), Box<Divergence>> {
+        if ops == [op_x, op_y, op_z] || ops == [op_x, op_y] || ops == [op_y] {
+            let ticket = ops.len().saturating_sub(1);
+            Err(Box::new(Divergence {
+                kind: DivergenceKind::OracleFault,
+                page_size: 4096,
+                seed: 0,
+                step: ops.len(),
+                op: op_y,
+                expected_transition: "oracle::Ok(())".into(),
+                observed_transition: format!(
+                    "oracle::Err(ObligationLeaked {{ ticket: {ticket} }})"
+                ),
+                detail: "same oracle fault across index shift".into(),
+            }))
+        } else {
+            Ok(())
+        }
+    };
+    let two_pass_rep =
+        minimize_divergence_preserving_cause(&two_pass_ops, eval_two_pass).expect("two-pass min");
+    assert!(two_pass_rep.minimized && two_pass_rep.cause_preserved);
+    assert_eq!(two_pass_rep.ops, vec![op_y]);
+
+    let fault_swap_orig = vec![op_x, op_y];
+    let eval_fault_swap = |ops: &[fos_reference::Op]| -> Result<(), Box<Divergence>> {
+        if ops.contains(&op_x) && ops.contains(&op_y) {
+            Err(Box::new(Divergence {
+                kind: DivergenceKind::OracleFault,
+                page_size: 4096,
+                seed: 0,
+                step: ops.len(),
+                op: op_y,
+                expected_transition: "oracle::Ok(())".into(),
+                observed_transition: "oracle::Err(Budget)".into(),
+                detail: "original budget oracle fault".into(),
+            }))
+        } else if ops == [op_y] {
+            Err(Box::new(Divergence {
+                kind: DivergenceKind::OracleFault,
+                page_size: 4096,
+                seed: 0,
+                step: ops.len(),
+                op: op_y,
+                expected_transition: "oracle::Ok(())".into(),
+                observed_transition: "oracle::Err(Quiescence)".into(),
+                detail: "substituted quiescence oracle fault".into(),
+            }))
+        } else {
+            Ok(())
+        }
+    };
+    let kept =
+        minimize_divergence_preserving_cause(&fault_swap_orig, eval_fault_swap).expect("kept");
+    assert!(!kept.minimized && kept.unminimized_retained && kept.cause_preserved);
+    assert_eq!(kept.ops, fault_swap_orig);
+    assert_eq!(kept.divergence.observed_transition, "oracle::Err(Budget)");
+
+    let verified_swap =
+        verify_reduced_or_retain_unminimized(&fault_swap_orig, &[op_y], eval_fault_swap)
+            .expect("swap retained");
+    assert!(verified_swap.unminimized_retained && !verified_swap.cause_preserved);
+    assert_eq!(verified_swap.ops, fault_swap_orig);
+    assert_eq!(
+        verified_swap.divergence.observed_transition,
+        "oracle::Err(Budget)"
+    );
 }
 
 /// `fos-8s40`: the close path agrees with `fos-reference` at both granules, and the

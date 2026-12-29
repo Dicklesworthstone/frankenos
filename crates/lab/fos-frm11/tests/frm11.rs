@@ -65,10 +65,37 @@ fn fos_tdm_bounded_models_pass_clean_and_catch_weakened_guard_plus_pin_checks() 
     let mut stale = exp.clone();
     stale.cbmc_solver = "cbmc-5.0-stale".to_string();
     assert_eq!(verify_kani_pin(&exp, &stale, 2).code, "StaleToolPin");
-    // Vacuous depth=0 bounded check must fail closed even with weaken_guard=true.
+    // Vacuous depth=0 and excessive max_depth bounded checks must fail closed.
     let zero_depth = run_bounded_exhaustive_check(0, true);
     assert_eq!(zero_depth.status, "failed");
     assert!(zero_depth.counterexample.is_some());
+    let over_depth =
+        run_bounded_exhaustive_check(fos_frm11::MAX_BOUNDED_EXHAUSTIVE_DEPTH + 1, false);
+    assert_eq!(over_depth.status, "failed");
+    assert!(over_depth.counterexample.is_some());
+
+    // Fail-closed Kani pin validation even when expected == observed: empty tool versions,
+    // expected unwind_bound == 0, and empty/all-zero/non-hex source digests must all fail!
+    let mut empty_ver = exp.clone();
+    empty_ver.kani_version = "   ".to_string();
+    assert_eq!(
+        verify_kani_pin(&empty_ver, &empty_ver, 2).code,
+        "InvalidToolPin"
+    );
+    let mut zero_expected_unwind = exp.clone();
+    zero_expected_unwind.unwind_bound = 0;
+    assert_eq!(
+        verify_kani_pin(&zero_expected_unwind, &zero_expected_unwind, 2).code,
+        "MissingUnwindBound"
+    );
+    for bad_digest in ["", "00000000", "zzzzzzzz"] {
+        let bad_pin = expected_g0_kani_pin(bad_digest);
+        assert_eq!(
+            verify_kani_pin(&bad_pin, &bad_pin, 2).code,
+            "InvalidSourceDigest",
+            "bad digest `{bad_digest}` must fail closed even when expected == observed"
+        );
+    }
 
     // 4. Page-table and ring boundary sanity.
     assert_eq!(page_table_index(0x0000_0000_0020_1000, 4096, 0), Ok(1));
@@ -121,6 +148,56 @@ fn fos_tdm_bounded_models_pass_clean_and_catch_weakened_guard_plus_pin_checks() 
     let stale_tr = fos_frm11::run_g1_allocator_translation_harness(true);
     assert_eq!(stale_tr.status, "failed");
     assert_eq!(stale_tr.code, "StaleTranslationFrameReuse");
+    assert!(
+        stale_tr
+            .counterexample
+            .as_deref()
+            .is_some_and(|c| c.contains("stale TLB alias")),
+        "expected TLB aliasing witness, got {:?}",
+        stale_tr.counterexample
+    );
+
+    // Direct TranslationAllocatorModel positive + planted wrong-ASID shootdown negative control:
+    // advancing tlb_epoch by flushing the WRONG ASID leaves old_asid's cached TLB entry intact,
+    // which check_tlb_aliasing_invariant() MUST catch even though tlb_epoch > retire_epoch!
+    let mut alloc_model = fos_frm11::TranslationAllocatorModel::new(4).expect("4 frames");
+    alloc_model
+        .alloc_and_map(0, 10, fos_frm11::AllocFrameKind::UserData)
+        .expect("map pfn 0");
+    alloc_model.unmap_and_retire(0).expect("retire pfn 0");
+    assert_eq!(
+        alloc_model.reallocate_retired(0, 20, fos_frm11::AllocFrameKind::PageTable, true),
+        Err("ShootdownEpochNotAdvanced")
+    );
+    let wrong_asid_epoch = alloc_model.complete_tlb_shootdown(99);
+    assert!(wrong_asid_epoch > 1);
+    alloc_model
+        .reallocate_retired(0, 20, fos_frm11::AllocFrameKind::PageTable, true)
+        .expect("epoch advanced despite wrong-ASID shootdown");
+    let alias_err = alloc_model
+        .check_tlb_aliasing_invariant()
+        .expect_err("wrong-ASID shootdown must trigger TLB aliasing invariant failure");
+    assert!(alias_err.contains("stale TLB alias"), "{alias_err}");
+    // Flushing the stale ASID removes the alias and leaves only the active owner's TLB entry.
+    let mut clean_model = fos_frm11::TranslationAllocatorModel::new(4).expect("4 frames");
+    clean_model
+        .alloc_and_map(0, 10, fos_frm11::AllocFrameKind::UserData)
+        .expect("map pfn 0");
+    clean_model.unmap_and_retire(0).expect("retire pfn 0");
+    clean_model.complete_tlb_shootdown(10);
+    clean_model
+        .reallocate_retired(0, 20, fos_frm11::AllocFrameKind::PageTable, true)
+        .expect("reallocate after correct-ASID shootdown");
+    assert!(clean_model.check_tlb_aliasing_invariant().is_ok());
+    assert_eq!(clean_model.live_tlb_entries_for(0), 1);
+    assert!(matches!(
+        clean_model.frame_state(0),
+        Some(fos_frm11::AllocFrameState::Mapped {
+            asid: 20,
+            kind: fos_frm11::AllocFrameKind::PageTable,
+            ..
+        })
+    ));
 
     let x86_excl = fos_frm11::MIRI_EXCLUDED_INSTRUCTIONS
         .iter()
@@ -140,10 +217,39 @@ fn fos_g2vf3_simd_kat_and_injected_mismatch_fallback_to_scalar() {
         internet_checksum_scalar(&[0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7]),
         0x220d
     );
+    // Independent differential parity between scalar bit/u16 references and byte-table/word32
+    // references across empty, odd, aligned, carry-wrap, and canonical KAT vectors.
+    for sample in [
+        &b""[..],
+        b"a",
+        b"ab",
+        b"abc",
+        b"abcd",
+        b"abcde",
+        &[0xff, 0xff, 0xff, 0xff, 0xff],
+        &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        &[0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7],
+        b"123456789",
+    ] {
+        assert_eq!(
+            fos_frm11::crc32c_table_reference(sample),
+            crc32c_scalar(sample),
+            "CRC32C table vs scalar mismatch on len={}",
+            sample.len()
+        );
+        assert_eq!(
+            fos_frm11::internet_checksum_word32_reference(sample),
+            internet_checksum_scalar(sample),
+            "RFC 1071 word32 vs scalar mismatch on len={}",
+            sample.len()
+        );
+    }
     #[cfg(not(miri))]
     {
         let big = vec![0xffu8; 131_076];
         assert_eq!(internet_checksum_scalar(&big), 0x0000);
+        assert_eq!(fos_frm11::internet_checksum_word32_reference(&big), 0x0000);
+        assert_eq!(fos_frm11::crc32c_table_reference(&big), crc32c_scalar(&big));
     }
 
     for isa in ["x86_64", "aarch64"] {

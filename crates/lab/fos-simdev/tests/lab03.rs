@@ -380,4 +380,22 @@ fn pass1_event_driven_ticks_short_deadline_and_post_completion_faults() {
             "execute_boot_plan silently accepted invalid rule ({label})"
         );
     }
+
+    // (f) Net scenario plans must fail closed on degenerate flap windows, zero/OOB corruption,
+    //     self/unknown reorder pairs, or unknown packet sequence targets.
+    let mut bad_flap = NetScenarioPlan::default_g1();
+    bad_flap.link_flap_window = Some((25, 25));
+    assert!(run_net_scenario(&bad_flap).is_err());
+    let mut bad_corrupt_mask = NetScenarioPlan::default_g1();
+    bad_corrupt_mask.corrupt_seq = Some((5, 0, 0));
+    assert!(run_net_scenario(&bad_corrupt_mask).is_err());
+    let mut bad_corrupt_off = NetScenarioPlan::default_g1();
+    bad_corrupt_off.corrupt_seq = Some((5, 999, 1));
+    assert!(run_net_scenario(&bad_corrupt_off).is_err());
+    let mut bad_reorder = NetScenarioPlan::default_g1();
+    bad_reorder.reorder_pair = Some((2, 2));
+    assert!(run_net_scenario(&bad_reorder).is_err());
+    let mut bad_drop = NetScenarioPlan::default_g1();
+    bad_drop.drop_seq = Some(99);
+    assert!(run_net_scenario(&bad_drop).is_err());
 }

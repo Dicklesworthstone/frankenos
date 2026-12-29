@@ -242,7 +242,17 @@ fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match run(&env::args().collect::<Vec<_>>()) {
+    let mut args = Vec::new();
+    for raw in env::args_os() {
+        match raw.into_string() {
+            Ok(s) => args.push(s),
+            Err(_) => {
+                eprintln!("{{\"status\":\"failed\",\"error\":\"arguments must be valid UTF-8\"}}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) if msg == "__DID_NOT_RUN__" => ExitCode::from(2),
         Err(msg) => {

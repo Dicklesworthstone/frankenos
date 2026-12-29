@@ -159,6 +159,7 @@ pub enum MirTerminator {
         template: String,
         return_bb: Option<usize>,
         unwind_bb: Option<usize>,
+        label_bbs: Vec<usize>,
         span: Span,
     },
     Goto {
@@ -225,15 +226,24 @@ pub fn parse_unsafe_diagnostics_with_prefix(
     stderr: &str,
     strip_prefix: &str,
 ) -> Vec<UnsafeDiagnostic> {
+    parse_unsafe_diagnostics_with_prefix_strict(stderr, strip_prefix).unwrap_or_default()
+}
+
+/// Strict variant of [`parse_unsafe_diagnostics_with_prefix`] that fails closed
+/// if any JSON diagnostic line emitted by `rustc --error-format=json` cannot be
+/// parsed (preventing deeply nested macro expansions or malformed JSON lines
+/// from silently dropping `unsafe_code` diagnostics).
+pub fn parse_unsafe_diagnostics_with_prefix_strict(
+    stderr: &str,
+    strip_prefix: &str,
+) -> Result<Vec<UnsafeDiagnostic>, String> {
     let mut out = Vec::new();
     for line in stderr.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with('{') {
             continue;
         }
-        let Ok(val) = json::parse(trimmed) else {
-            continue;
-        };
+        let val = json::parse(trimmed)?;
         let code = val
             .get("code")
             .and_then(|c| c.get("code"))
@@ -287,7 +297,7 @@ pub fn parse_unsafe_diagnostics_with_prefix(
             is_error,
         });
     }
-    out
+    Ok(out)
 }
 
 fn normalize_span_file(raw: &str, strip_prefix: &str) -> String {
@@ -303,6 +313,9 @@ fn normalize_span_file(raw: &str, strip_prefix: &str) -> String {
             && !rel.is_empty()
         {
             return rel.to_owned();
+        }
+        if !raw_norm.starts_with("/rustc/") {
+            return raw_norm;
         }
     }
     path_basename(raw).to_owned()
@@ -454,7 +467,7 @@ pub fn parse_mir_file(raw: &str, strip_prefix: &str) -> Result<Option<MirFunctio
                 }
             }
 
-            if let Some(term) = parse_terminator(code, &span, const_ty, strip_prefix) {
+            if let Some(term) = parse_terminator(code, &span, const_ty.clone(), strip_prefix) {
                 // `return;` and `resume;` spans reliably bracket the whole function body.
                 if matches!(
                     term,
@@ -487,7 +500,10 @@ pub fn parse_mir_file(raw: &str, strip_prefix: &str) -> Result<Option<MirFunctio
                 }
                 continue;
             } else {
-                let stmt = parse_stmt(code, &span, strip_prefix);
+                if code.trim().starts_with("asm!(") {
+                    return Err(format!("unparsed asm terminator: {code}"));
+                }
+                let stmt = parse_stmt(code, &span, const_ty.as_deref(), strip_prefix);
                 stmts.push(stmt);
                 i = look;
                 continue;
@@ -650,20 +666,32 @@ fn parse_fn_header(header: &str, strip_prefix: &str) -> Result<(String, String, 
     let name = strip_leading_path_dirs_in_spans(&normalize_mir_paths(raw_name, strip_prefix));
 
     let rest = &after_fn[p_start + 1..];
+    let rest_bytes = rest.as_bytes();
     let mut depth = 1usize;
     let mut p_end = None;
-    for (idx, ch) in rest.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
+    let mut r_idx = 0usize;
+    while r_idx < rest_bytes.len() {
+        if let Some(next) = skip_string_literal(rest, r_idx) {
+            r_idx = next;
+            continue;
+        }
+        if let Some(next) = skip_char_literal(rest, r_idx) {
+            r_idx = next;
+            continue;
+        }
+        match rest_bytes[r_idx] {
+            b'(' => depth += 1,
+            b')' => {
                 depth -= 1;
                 if depth == 0 {
-                    p_end = Some(idx);
+                    p_end = Some(r_idx);
                     break;
                 }
             }
             _ => {}
         }
+        let ch = rest[r_idx..].chars().next().unwrap();
+        r_idx += ch.len_utf8();
     }
     let Some(p_end) = p_end else {
         return Err(format!("unclosed params in fn header: {header}"));
@@ -798,7 +826,7 @@ fn extract_line_span(line: &str, strip_prefix: &str) -> Option<Span> {
     })
 }
 
-fn parse_stmt(code: &str, span: &Span, strip_prefix: &str) -> MirStmt {
+fn parse_stmt(code: &str, span: &Span, const_ty: Option<&str>, strip_prefix: &str) -> MirStmt {
     let clean = code.trim_end_matches(';').trim();
     if let Some(inner) = clean
         .strip_prefix("StorageDead(")
@@ -869,7 +897,7 @@ fn parse_stmt(code: &str, span: &Span, strip_prefix: &str) -> MirStmt {
                     span: span.clone(),
                 };
             }
-            if let Some((fn_name, is_foreign_abi)) = extract_fn_item_and_abi(&rhs_norm) {
+            if let Some((fn_name, is_foreign_abi)) = extract_fn_item_and_abi(&rhs_norm, const_ty) {
                 return MirStmt::AssignFnItem {
                     dst,
                     fn_name,
@@ -963,13 +991,14 @@ fn parse_terminator(
     }
     if clean.starts_with("asm!(")
         && let Some((asm_part, arrow_part)) = clean.rsplit_once(" -> ")
-        && let Some((return_bb, unwind_bb)) = parse_arrow_targets(arrow_part)
+        && let Some((return_bb, unwind_bb, label_bbs)) = parse_arrow_targets_with_labels(arrow_part)
     {
         let template = extract_asm_template(asm_part);
         return Some(MirTerminator::InlineAsm {
             template,
             return_bb,
             unwind_bb,
+            label_bbs,
             span: span.clone(),
         });
     }
@@ -985,9 +1014,10 @@ fn parse_terminator(
             (None, call_lhs.trim())
         };
         if let Some((callee_raw, args_str)) = split_call_callee_args(call_expr) {
-            let mut args = parse_call_args(args_str);
             let callee_norm =
                 strip_leading_path_dirs_in_spans(&normalize_mir_paths(callee_raw, strip_prefix));
+            let callee_generics = extract_generic_args(&callee_norm);
+            let mut args = parse_call_args(args_str, &callee_generics);
             let (target, strip_receiver) = classify_call_target(&callee_norm, &args, const_ty);
             if strip_receiver && !args.is_empty() {
                 args.remove(0);
@@ -1087,7 +1117,52 @@ fn classify_call_target(
         );
     }
 
-    // 3. External FFI symbol (`extern "C" fn(...)` / `unsafe extern "C" fn(...)`).
+    // 3. Direct call to a `const` item (`const YIELD()` / `const F()`):
+    //    `const` items holding `fn(...)` pointers are opaque indirect/FFI targets
+    //    unless `const_ty` identifies a concrete zero-sized fn-item `{path::to::fn}`.
+    if callee_norm.starts_with("const ") {
+        if let Some(ref ty) = const_ty {
+            if let Some(fn_name) = extract_fn_item_from_ty(ty) {
+                if is_foreign_extern_abi(ty) {
+                    return (
+                        CallTarget::Ffi {
+                            symbol: strip_generics(&fn_name),
+                            const_ty: ty.clone(),
+                        },
+                        false,
+                    );
+                }
+                let generic_args = extract_generic_args(&fn_name);
+                return (
+                    CallTarget::Direct {
+                        callee: fn_name,
+                        generic_args,
+                        const_ty: Some(ty.clone()),
+                        tupled_args: false,
+                    },
+                    false,
+                );
+            }
+            if is_foreign_extern_abi(ty) {
+                return (
+                    CallTarget::Ffi {
+                        symbol: strip_generics(callee_norm),
+                        const_ty: ty.clone(),
+                    },
+                    false,
+                );
+            }
+        }
+        return (
+            CallTarget::Indirect {
+                local: None,
+                raw: callee_norm.to_owned(),
+            },
+            false,
+        );
+    }
+
+    // 4. External FFI symbol (`extern "C" fn(...)` / `unsafe extern "C" fn(...)`).
     // Exclude Rust-internal ABIs (`"Rust"`, `"rust-call"`, `"rust-intrinsic"`, `"rust-cold"`).
     if let Some(ref ty) = const_ty
         && is_foreign_extern_abi(ty)
@@ -1101,7 +1176,7 @@ fn classify_call_target(
         );
     }
 
-    // 4. Direct or monomorphized generic call.
+    // 5. Direct or monomorphized generic call.
     let generic_args = extract_generic_args(callee_norm);
     (
         CallTarget::Direct {
@@ -1336,30 +1411,45 @@ fn extract_fn_item_from_ty(ty: &str) -> Option<String> {
     Some(inner.to_owned())
 }
 
-fn extract_fn_item_and_abi(rhs: &str) -> Option<(String, bool)> {
+fn extract_fn_item_and_abi(rhs: &str, const_ty: Option<&str>) -> Option<(String, bool)> {
     let rhs = rhs.trim();
-    let (candidate, is_foreign_abi) = if rhs.contains("PointerCoercion(ReifyFnPointer")
+    if rhs.contains("PointerCoercion(ReifyFnPointer")
         && let Some((lhs, cast_ty)) = rhs.split_once(" as ")
     {
         let raw = lhs.trim();
-        (
-            raw.strip_prefix("const ").unwrap_or(raw),
-            is_foreign_extern_abi(cast_ty.trim()),
-        )
-    } else if let Some(rest) = rhs.strip_prefix("const ")
+        let candidate = raw.strip_prefix("const ").unwrap_or(raw);
+        let base = strip_generics(candidate);
+        if is_valid_fn_ident_path(&base) {
+            return Some((base, is_foreign_extern_abi(cast_ty.trim())));
+        }
+        return None;
+    }
+    if let Some(rest) = rhs.strip_prefix("const ")
         && !rest.starts_with('"')
         && !rest.starts_with('\'')
         && !rest.ends_with(')')
+        && let Some(ty) = const_ty
     {
-        (rest.trim(), false)
-    } else {
-        return None;
-    };
-    let base = strip_generics(candidate);
-    if !base.is_empty()
+        if let Some(fn_name) = extract_fn_item_from_ty(ty) {
+            let base = strip_generics(&fn_name);
+            if is_valid_fn_ident_path(&base) {
+                return Some((base, is_foreign_extern_abi(ty)));
+            }
+        } else if is_foreign_extern_abi(ty) {
+            let base = strip_generics(rest.trim());
+            if is_valid_fn_ident_path(&base) {
+                return Some((base, true));
+            }
+        }
+    }
+    None
+}
+
+fn is_valid_fn_ident_path(base: &str) -> bool {
+    !base.is_empty()
         && !base.contains(' ')
-        && !matches!(base.as_str(), "true" | "false")
-        && parse_local_id(&base).is_none()
+        && !matches!(base, "true" | "false")
+        && parse_local_id(base).is_none()
         && base
             .chars()
             .next()
@@ -1367,14 +1457,32 @@ fn extract_fn_item_and_abi(rhs: &str) -> Option<(String, bool)> {
         && base
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':'))
-    {
-        return Some((base, is_foreign_abi));
-    }
-    None
 }
 
-fn extract_fn_item_from_const(rhs: &str) -> Option<String> {
-    extract_fn_item_and_abi(rhs).map(|(name, _)| name)
+fn extract_const_fn_item_matching_generics(
+    arg: &str,
+    callee_generics: &[GenericArg],
+) -> Option<String> {
+    let rest = arg.trim().strip_prefix("const ")?.trim();
+    if rest.starts_with('"') || rest.starts_with('\'') || rest.ends_with(')') {
+        return None;
+    }
+    let base = strip_generics(rest);
+    if !is_valid_fn_ident_path(&base) {
+        return None;
+    }
+    // Only treat `const <ident>` as a zero-sized fn-item argument when the
+    // callee's generic arguments explicitly name that fn-item; `const` items
+    // holding `fn(...)` pointers or `Ordering` constants remain `CallArg::Other`.
+    callee_generics.iter().find_map(|g| {
+        if let GenericArg::FnItem(name) = g {
+            let gbase = strip_generics(name);
+            if gbase == base || gbase.ends_with(&format!("::{base}")) {
+                return Some(gbase);
+            }
+        }
+        None
+    })
 }
 
 fn split_call_callee_args(expr: &str) -> Option<(&str, &str)> {
@@ -1429,7 +1537,7 @@ fn split_call_callee_args(expr: &str) -> Option<(&str, &str)> {
     Some((callee, args))
 }
 
-fn parse_call_args(args_str: &str) -> Vec<CallArg> {
+fn parse_call_args(args_str: &str, callee_generics: &[GenericArg]) -> Vec<CallArg> {
     let mut out = Vec::new();
     for raw in split_top_level(args_str, ',') {
         let t = raw.trim();
@@ -1444,8 +1552,8 @@ fn parse_call_args(args_str: &str) -> Vec<CallArg> {
             out.push(CallArg::CopyLocal(id));
         } else if let Some(ord) = extract_atomic_ordering(t) {
             out.push(CallArg::Ordering(ord));
-        } else if let Some(fn_name) =
-            extract_fn_item_from_ty(t).or_else(|| extract_fn_item_from_const(t))
+        } else if let Some(fn_name) = extract_fn_item_from_ty(t)
+            .or_else(|| extract_const_fn_item_matching_generics(t, callee_generics))
         {
             out.push(CallArg::FnItem(fn_name));
         } else if !t.starts_with("const ")
@@ -1830,27 +1938,35 @@ fn is_valid_unwind_action(s: &str) -> bool {
 }
 
 fn parse_arrow_targets(arrow: &str) -> Option<(Option<usize>, Option<usize>)> {
+    let (ret, unw, labels) = parse_arrow_targets_with_labels(arrow)?;
+    labels.is_empty().then_some((ret, unw))
+}
+
+fn parse_arrow_targets_with_labels(
+    arrow: &str,
+) -> Option<(Option<usize>, Option<usize>, Vec<usize>)> {
     let trimmed = arrow.trim();
     if let Some(bb) = parse_bb_ref(trimmed) {
-        return Some((Some(bb), None));
+        return Some((Some(bb), None, Vec::new()));
     }
     if let Some(u) = trimmed.strip_prefix("unwind: ") {
         let u = u.trim();
         if is_valid_unwind_action(u) {
-            return Some((None, parse_bb_ref(u)));
+            return Some((None, parse_bb_ref(u), Vec::new()));
         }
         return None;
     }
     if let Some(u) = trimmed.strip_prefix("unwind ") {
         let u = u.trim();
         if is_valid_unwind_action(u) {
-            return Some((None, parse_bb_ref(u)));
+            return Some((None, parse_bb_ref(u), Vec::new()));
         }
         return None;
     }
     let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?;
     let mut ret = None;
     let mut unw = None;
+    let mut labels = Vec::new();
     let mut saw_any = false;
     for part in split_top_level(inner, ',') {
         let p = part.trim();
@@ -1873,12 +1989,14 @@ fn parse_arrow_targets(arrow: &str) -> Option<(Option<usize>, Option<usize>)> {
                 return None;
             }
             unw = parse_bb_ref(u);
+        } else if let Some(lbl) = p.strip_prefix("label: ") {
+            labels.push(parse_bb_ref(lbl.trim())?);
         } else {
             let im = p.strip_prefix("imaginary: ")?;
             let _ = parse_bb_ref(im.trim())?;
         }
     }
-    saw_any.then_some((ret, unw))
+    saw_any.then_some((ret, unw, labels))
 }
 
 fn parse_bb_ref(s: &str) -> Option<usize> {

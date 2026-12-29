@@ -317,7 +317,18 @@ fn cmd_lab04_g1(args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args = Vec::new();
+    for raw in env::args_os().skip(1) {
+        match raw.into_string() {
+            Ok(s) => args.push(s),
+            Err(_) => {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"arguments must be valid UTF-8\"}}"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!("usage: fos-oracle-readiness <lab11-trace|lab04-row|lab04-g1> ...");
         return ExitCode::from(2);

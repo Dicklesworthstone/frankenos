@@ -81,6 +81,18 @@ fn refine_e2e_harness_passes_controls() {
             assert!(bad.stdout.is_empty(), "{args:?}");
             assert!(String::from_utf8_lossy(&bad.stderr).contains("\"status\":\"failed\""));
         }
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let bad = Command::new(bin)
+                .arg(OsStr::from_bytes(b"\xff"))
+                .output()
+                .unwrap();
+            assert_eq!(bad.status.code(), Some(1), "non-utf8 must exit 1");
+            assert!(bad.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&bad.stderr).contains("\"status\":\"failed\""));
+        }
         let output = Command::new("python3")
             .args(["-IB", "scripts/nuc_diff_evidence.py", "--bin", bin])
             .current_dir(&root)

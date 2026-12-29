@@ -184,6 +184,10 @@ pub fn expected_g0_kani_pin(source_sha256: &str) -> KaniToolPin {
     }
 }
 
+fn is_valid_hex_digest(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()) && s.bytes().any(|b| b != b'0')
+}
+
 /// Verify an observed Kani receipt pin against the frozen expected pin; reject stale pins or vacuity.
 pub fn verify_kani_pin(
     expected: &KaniToolPin,
@@ -198,7 +202,22 @@ pub fn verify_kani_pin(
                 .to_string(),
         };
     }
-    if observed.unwind_bound == 0 {
+    if expected.kani_version.trim().is_empty()
+        || expected.rustc_driver.trim().is_empty()
+        || expected.cbmc_solver.trim().is_empty()
+        || observed.kani_version.trim().is_empty()
+        || observed.rustc_driver.trim().is_empty()
+        || observed.cbmc_solver.trim().is_empty()
+        || (expected.target_pointer_width != 32 && expected.target_pointer_width != 64)
+    {
+        return KaniPinCheckResult {
+            valid: false,
+            code: "InvalidToolPin",
+            message: "Kani tool pin version fields and target pointer width must be valid"
+                .to_string(),
+        };
+    }
+    if expected.unwind_bound == 0 || observed.unwind_bound == 0 {
         return KaniPinCheckResult {
             valid: false,
             code: "MissingUnwindBound",
@@ -241,6 +260,16 @@ pub fn verify_kani_pin(
                 "target pointer width {} != {}",
                 observed.target_pointer_width, expected.target_pointer_width
             ),
+        };
+    }
+    if !is_valid_hex_digest(&expected.source_sha256)
+        || !is_valid_hex_digest(&observed.source_sha256)
+    {
+        return KaniPinCheckResult {
+            valid: false,
+            code: "InvalidSourceDigest",
+            message: "Kani receipt source_sha256 must be a non-empty non-zero hex digest"
+                .to_string(),
         };
     }
     if observed.source_sha256 != expected.source_sha256 {
@@ -413,19 +442,26 @@ pub struct BoundedCheckReport {
     pub counterexample: Option<String>,
 }
 
+/// Maximum DFS depth accepted by `run_bounded_exhaustive_check` to prevent unbounded explosion.
+pub const MAX_BOUNDED_EXHAUSTIVE_DEPTH: u32 = 16;
+
 /// Exhaustively verify bounded page-table index arithmetic, ring arithmetic (including u32 wrap),
 /// and frame-metadata transitions up to `max_depth` (`fos-tdm`).
 /// Clearly reports `Simulated` bounded exhaustive verification (never claims live Kani CBMC unless run).
 pub fn run_bounded_exhaustive_check(max_depth: u32, weaken_guard: bool) -> BoundedCheckReport {
-    if max_depth == 0 {
+    if max_depth == 0 || max_depth > MAX_BOUNDED_EXHAUSTIVE_DEPTH {
         return BoundedCheckReport {
             status: "failed",
             weaken_guard,
-            unwind_bound: 0,
+            unwind_bound: max_depth,
             transitions_checked: 0,
             pt_cases_checked: 0,
             ring_cases_checked: 0,
-            counterexample: Some("vacuous unwind bound: max_depth must be >= 1".to_string()),
+            counterexample: Some(if max_depth == 0 {
+                "vacuous unwind bound: max_depth must be >= 1".to_string()
+            } else {
+                format!("max_depth {max_depth} exceeds bounded cap {MAX_BOUNDED_EXHAUSTIVE_DEPTH}")
+            }),
         };
     }
     let mut pt_cases = 0u64;
@@ -433,13 +469,29 @@ pub fn run_bounded_exhaustive_check(max_depth: u32, weaken_guard: bool) -> Bound
         let max_idx = if granule == 4096 { 512usize } else { 2048usize };
         for level in 0u8..=3 {
             for sample in [0u64, 4096, 16384, 0x0000_7fff_ffff_f000, u64::MAX] {
-                if let Ok(idx) = page_table_index(sample, granule, level) {
-                    let bound = if granule == 16384 && level == 3 {
-                        2
-                    } else {
-                        max_idx
-                    };
-                    if idx >= bound {
+                match page_table_index(sample, granule, level) {
+                    Ok(idx) => {
+                        let bound = if granule == 16384 && level == 3 {
+                            2
+                        } else {
+                            max_idx
+                        };
+                        if idx >= bound {
+                            return BoundedCheckReport {
+                                status: "failed",
+                                weaken_guard,
+                                unwind_bound: max_depth,
+                                transitions_checked: 0,
+                                pt_cases_checked: pt_cases,
+                                ring_cases_checked: 0,
+                                counterexample: Some(format!(
+                                    "page_table_index({sample:#x}, {granule}, {level})={idx} >= {bound}"
+                                )),
+                            };
+                        }
+                        pt_cases += 1;
+                    }
+                    Err(err) => {
                         return BoundedCheckReport {
                             status: "failed",
                             weaken_guard,
@@ -448,45 +500,87 @@ pub fn run_bounded_exhaustive_check(max_depth: u32, weaken_guard: bool) -> Bound
                             pt_cases_checked: pt_cases,
                             ring_cases_checked: 0,
                             counterexample: Some(format!(
-                                "page_table_index({sample:#x}, {granule}, {level})={idx} >= {bound}"
+                                "page_table_index({sample:#x}, {granule}, {level}) failed unexpectedly: {err}"
                             )),
                         };
                     }
-                    pt_cases += 1;
                 }
             }
         }
     }
 
-    // Ring wrap-around check near u32::MAX across capacities 1, 2, 4, 8.
+    // Ring wrap-around check crossing u32::MAX -> 0 across EVERY capacity 1, 2, 4, 8.
     let mut ring_cases = 0u64;
     for cap in [1u32, 2, 4, 8] {
+        let start = u32::MAX - 1;
         let mut ring = BoundedRing {
             cap,
-            head: u32::MAX - 2,
-            tail: u32::MAX - 2,
+            head: start,
+            tail: start,
         };
-        let mut pushed_slots = Vec::with_capacity(cap as usize);
-        for _ in 0..cap {
-            match ring.push() {
-                Ok(slot) if slot < cap as usize => {
-                    pushed_slots.push(slot);
-                    ring_cases += 1;
-                }
-                other => {
-                    return BoundedCheckReport {
-                        status: "failed",
-                        weaken_guard,
-                        unwind_bound: max_depth,
-                        transitions_checked: 0,
-                        pt_cases_checked: pt_cases,
-                        ring_cases_checked: ring_cases,
-                        counterexample: Some(format!("ring push failed near wrap: {other:?}")),
-                    };
+        for _cycle in 0..2 {
+            let mut pushed_slots = Vec::with_capacity(cap as usize);
+            for _ in 0..cap {
+                match ring.push() {
+                    Ok(slot) if slot < cap as usize => {
+                        pushed_slots.push(slot);
+                        ring_cases += 1;
+                    }
+                    other => {
+                        return BoundedCheckReport {
+                            status: "failed",
+                            weaken_guard,
+                            unwind_bound: max_depth,
+                            transitions_checked: 0,
+                            pt_cases_checked: pt_cases,
+                            ring_cases_checked: ring_cases,
+                            counterexample: Some(format!("ring push failed near wrap: {other:?}")),
+                        };
+                    }
                 }
             }
+            if ring.push().is_ok() {
+                return BoundedCheckReport {
+                    status: "failed",
+                    weaken_guard,
+                    unwind_bound: max_depth,
+                    transitions_checked: 0,
+                    pt_cases_checked: pt_cases,
+                    ring_cases_checked: ring_cases,
+                    counterexample: Some("full ring accepted extra push".to_string()),
+                };
+            }
+            for expected_slot in pushed_slots {
+                match ring.pop() {
+                    Ok(slot) if slot == expected_slot => ring_cases += 1,
+                    other => {
+                        return BoundedCheckReport {
+                            status: "failed",
+                            weaken_guard,
+                            unwind_bound: max_depth,
+                            transitions_checked: 0,
+                            pt_cases_checked: pt_cases,
+                            ring_cases_checked: ring_cases,
+                            counterexample: Some(format!(
+                                "ring pop FIFO mismatch near wrap: expected Ok({expected_slot}), got {other:?}"
+                            )),
+                        };
+                    }
+                }
+            }
+            if ring.pop().is_ok() {
+                return BoundedCheckReport {
+                    status: "failed",
+                    weaken_guard,
+                    unwind_bound: max_depth,
+                    transitions_checked: 0,
+                    pt_cases_checked: pt_cases,
+                    ring_cases_checked: ring_cases,
+                    counterexample: Some("empty ring accepted extra pop".to_string()),
+                };
+            }
         }
-        if ring.push().is_ok() {
+        if ring.head() >= start || ring.tail() >= start {
             return BoundedCheckReport {
                 status: "failed",
                 weaken_guard,
@@ -494,36 +588,11 @@ pub fn run_bounded_exhaustive_check(max_depth: u32, weaken_guard: bool) -> Bound
                 transitions_checked: 0,
                 pt_cases_checked: pt_cases,
                 ring_cases_checked: ring_cases,
-                counterexample: Some("full ring accepted extra push".to_string()),
-            };
-        }
-        for expected_slot in pushed_slots {
-            match ring.pop() {
-                Ok(slot) if slot == expected_slot => ring_cases += 1,
-                other => {
-                    return BoundedCheckReport {
-                        status: "failed",
-                        weaken_guard,
-                        unwind_bound: max_depth,
-                        transitions_checked: 0,
-                        pt_cases_checked: pt_cases,
-                        ring_cases_checked: ring_cases,
-                        counterexample: Some(format!(
-                            "ring pop FIFO mismatch near wrap: expected Ok({expected_slot}), got {other:?}"
-                        )),
-                    };
-                }
-            }
-        }
-        if ring.pop().is_ok() {
-            return BoundedCheckReport {
-                status: "failed",
-                weaken_guard,
-                unwind_bound: max_depth,
-                transitions_checked: 0,
-                pt_cases_checked: pt_cases,
-                ring_cases_checked: ring_cases,
-                counterexample: Some("empty ring accepted extra pop".to_string()),
+                counterexample: Some(format!(
+                    "ring cap={cap} did not wrap across u32::MAX (head={}, tail={})",
+                    ring.head(),
+                    ring.tail()
+                )),
             };
         }
     }
@@ -682,6 +751,63 @@ pub fn internet_checksum_scalar(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+const fn build_crc32c_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 0x82f6_3b78;
+            } else {
+                c >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+
+const CRC32C_TABLE: [u32; 256] = build_crc32c_table();
+
+/// Pure safe-Rust byte-table Castagnoli CRC32C implementation independent of bit-by-bit
+/// `crc32c_scalar` for differential checking without tautological self-comparison.
+pub fn crc32c_table_reference(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        let idx = ((crc ^ u32::from(byte)) & 0xff) as usize;
+        crc = (crc >> 8) ^ CRC32C_TABLE[idx];
+    }
+    !crc
+}
+
+/// Pure safe-Rust 32-bit chunk RFC 1071 Internet checksum implementation independent of 16-bit
+/// `internet_checksum_scalar` for differential checking.
+pub fn internet_checksum_word32_reference(data: &[u8]) -> u16 {
+    let mut sum = 0u64;
+    let chunks4 = data.chunks_exact(4);
+    let rem4 = chunks4.remainder();
+    for chunk in chunks4 {
+        let word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        sum += u64::from(word);
+    }
+    let chunks2 = rem4.chunks_exact(2);
+    let rem2 = chunks2.remainder();
+    for pair in chunks2 {
+        sum += u64::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    if let Some(&odd) = rem2.first() {
+        sum += u64::from(u16::from_be_bytes([odd, 0]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SimdSelfTestReport {
     pub kernel: &'static str,
@@ -740,36 +866,47 @@ pub fn run_simd_selftest(
         });
     }
 
-    // 2. Differential check of candidate accelerated route against scalar references
-    //    for BOTH CRC32C and RFC 1071 Internet checksum.
-    let sample = b"franken-os-frm11-selftest-vector-0123456789";
-    let scalar_crc = crc32c_scalar(sample);
-    let scalar_inet = internet_checksum_scalar(sample);
-    let candidate_crc = if inject_mismatch {
-        scalar_crc ^ 0x0000_0001
-    } else {
-        scalar_crc
-    };
-    let candidate_inet = scalar_inet;
+    // 2. Differential check of independent candidate implementations against scalar references
+    //    across edge-case vectors (empty, 1-byte, odd-length, carry-wrap, canonical KAT, and
+    //    boot vector) for BOTH CRC32C and RFC 1071 Internet checksum.
+    let vectors: [&[u8]; 6] = [
+        b"",
+        b"a",
+        b"abc",
+        &[0xff, 0xff, 0xff, 0xff, 0xff],
+        b"123456789",
+        b"franken-os-frm11-selftest-vector-0123456789",
+    ];
+    for (idx, sample) in vectors.iter().enumerate() {
+        let scalar_crc = crc32c_scalar(sample);
+        let scalar_inet = internet_checksum_scalar(sample);
+        let raw_candidate_crc = crc32c_table_reference(sample);
+        let candidate_crc = if inject_mismatch && idx + 1 == vectors.len() {
+            raw_candidate_crc ^ 0x0000_0001
+        } else {
+            raw_candidate_crc
+        };
+        let candidate_inet = internet_checksum_word32_reference(sample);
 
-    if candidate_crc != scalar_crc || candidate_inet != scalar_inet {
-        // §6.10: mismatch disables the accelerated route, selects scalar, emits evidence, boot continues!
-        let ev = format!(
-            "SimdRouteFallback:isa={isa}:disabled={cpu_supported_route}:selected=scalar:crc_scalar={scalar_crc:#010x}:crc_candidate={candidate_crc:#010x}:inet_scalar={scalar_inet:#06x}:inet_candidate={candidate_inet:#06x}"
-        );
-        return Ok(SimdSelfTestReport {
-            kernel: "crc32c+inet_checksum",
-            isa,
-            cpu_supported_route,
-            executed_route: "scalar",
-            kill_switch_scalar: false,
-            kat_passed: true,
-            differential_passed: false,
-            fallback_evidence: Some(ev),
-            marker: format!(
-                "FOS_SIMD:kernel=crc32c+inet_checksum isa={isa} supported={cpu_supported_route} executed=scalar status=fallback_ok"
-            ),
-        });
+        if candidate_crc != scalar_crc || candidate_inet != scalar_inet {
+            // §6.10: mismatch disables the accelerated route, selects scalar, emits evidence, boot continues!
+            let ev = format!(
+                "SimdRouteFallback:isa={isa}:disabled={cpu_supported_route}:selected=scalar:crc_scalar={scalar_crc:#010x}:crc_candidate={candidate_crc:#010x}:inet_scalar={scalar_inet:#06x}:inet_candidate={candidate_inet:#06x}"
+            );
+            return Ok(SimdSelfTestReport {
+                kernel: "crc32c+inet_checksum",
+                isa,
+                cpu_supported_route,
+                executed_route: "scalar",
+                kill_switch_scalar: false,
+                kat_passed: true,
+                differential_passed: false,
+                fallback_evidence: Some(ev),
+                marker: format!(
+                    "FOS_SIMD:kernel=crc32c+inet_checksum isa={isa} supported={cpu_supported_route} executed=scalar status=fallback_ok"
+                ),
+            });
+        }
     }
 
     Ok(SimdSelfTestReport {
@@ -1066,6 +1203,199 @@ pub fn run_g1_ring_generation_harness(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocFrameKind {
+    UserData,
+    PageTable,
+    KernelSlab,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocFrameState {
+    Free,
+    Mapped {
+        asid: u16,
+        kind: AllocFrameKind,
+        install_epoch: u64,
+    },
+    Retired {
+        asid: u16,
+        prev_kind: AllocFrameKind,
+        retire_epoch: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TlbCacheEntry {
+    asid: u16,
+    pfn: usize,
+    kind: AllocFrameKind,
+    install_epoch: u64,
+}
+
+/// Bounded pure-safe-Rust allocator + translation retirement model (`fos-d38ur`, `FOS-INV-27`).
+/// Tracks per-PFN lifecycle (`Free -> Mapped -> Retired -> Mapped`) alongside cached per-ASID
+/// TLB entries so reallocating a retired frame without flushing the retiring ASID leaves a
+/// detectable stale translation alias.
+#[derive(Clone, Debug)]
+pub struct TranslationAllocatorModel {
+    frames: Vec<AllocFrameState>,
+    tlb: Vec<TlbCacheEntry>,
+    tlb_epoch: u64,
+}
+
+impl TranslationAllocatorModel {
+    pub fn new(frame_count: usize) -> Result<Self, &'static str> {
+        if frame_count == 0 || frame_count > 64 {
+            return Err("InvalidFrameCount");
+        }
+        Ok(Self {
+            frames: vec![AllocFrameState::Free; frame_count],
+            tlb: Vec::new(),
+            tlb_epoch: 1,
+        })
+    }
+
+    pub fn tlb_epoch(&self) -> u64 {
+        self.tlb_epoch
+    }
+
+    pub fn frame_state(&self, pfn: usize) -> Option<AllocFrameState> {
+        self.frames.get(pfn).copied()
+    }
+
+    pub fn live_tlb_entries_for(&self, pfn: usize) -> usize {
+        self.tlb.iter().filter(|e| e.pfn == pfn).count()
+    }
+
+    pub fn alloc_and_map(
+        &mut self,
+        pfn: usize,
+        asid: u16,
+        kind: AllocFrameKind,
+    ) -> Result<u64, &'static str> {
+        let state = self.frames.get_mut(pfn).ok_or("PfnOutOfBounds")?;
+        if *state != AllocFrameState::Free {
+            return Err("FrameNotFree");
+        }
+        let install_epoch = self.tlb_epoch;
+        *state = AllocFrameState::Mapped {
+            asid,
+            kind,
+            install_epoch,
+        };
+        self.tlb.push(TlbCacheEntry {
+            asid,
+            pfn,
+            kind,
+            install_epoch,
+        });
+        Ok(install_epoch)
+    }
+
+    pub fn unmap_and_retire(&mut self, pfn: usize) -> Result<u64, &'static str> {
+        let state = self.frames.get_mut(pfn).ok_or("PfnOutOfBounds")?;
+        let AllocFrameState::Mapped { asid, kind, .. } = *state else {
+            return Err("FrameNotMapped");
+        };
+        let retire_epoch = self.tlb_epoch;
+        *state = AllocFrameState::Retired {
+            asid,
+            prev_kind: kind,
+            retire_epoch,
+        };
+        Ok(retire_epoch)
+    }
+
+    /// Complete an architectural TLB shootdown for `asid`, invalidating cached translations
+    /// installed on or before the current epoch and advancing `tlb_epoch`.
+    pub fn complete_tlb_shootdown(&mut self, asid: u16) -> u64 {
+        let flush_epoch = self.tlb_epoch;
+        self.tlb
+            .retain(|e| e.asid != asid || e.install_epoch > flush_epoch);
+        self.tlb_epoch = self.tlb_epoch.saturating_add(1);
+        self.tlb_epoch
+    }
+
+    /// Reallocate a retired frame for `(new_asid, new_kind)`. When `enforce_shootdown_guard`
+    /// is true, refuses reallocation until `tlb_epoch > retire_epoch`. When false (seeded fault
+    /// injection), reallocates immediately, leaving any unflushed TLB entry live for the
+    /// independent `FOS-INV-27` aliasing oracle to catch.
+    pub fn reallocate_retired(
+        &mut self,
+        pfn: usize,
+        new_asid: u16,
+        new_kind: AllocFrameKind,
+        enforce_shootdown_guard: bool,
+    ) -> Result<u64, &'static str> {
+        let state = self.frames.get_mut(pfn).ok_or("PfnOutOfBounds")?;
+        let AllocFrameState::Retired { retire_epoch, .. } = *state else {
+            return Err("FrameNotRetired");
+        };
+        if enforce_shootdown_guard && self.tlb_epoch <= retire_epoch {
+            return Err("ShootdownEpochNotAdvanced");
+        }
+        let install_epoch = self.tlb_epoch;
+        *state = AllocFrameState::Mapped {
+            asid: new_asid,
+            kind: new_kind,
+            install_epoch,
+        };
+        self.tlb.push(TlbCacheEntry {
+            asid: new_asid,
+            pfn,
+            kind: new_kind,
+            install_epoch,
+        });
+        Ok(install_epoch)
+    }
+
+    /// Independent `FOS-INV-27` translation-aliasing oracle: verifies that no live TLB entry
+    /// aliases any frame under a different ASID, frame kind, or install epoch than its active
+    /// owner, and that no `Free` frame retains a cached translation.
+    pub fn check_tlb_aliasing_invariant(&self) -> Result<(), String> {
+        for entry in &self.tlb {
+            let Some(&state) = self.frames.get(entry.pfn) else {
+                return Err(format!(
+                    "tlb entry references out-of-bounds pfn={}",
+                    entry.pfn
+                ));
+            };
+            match state {
+                AllocFrameState::Mapped {
+                    asid,
+                    kind,
+                    install_epoch,
+                } => {
+                    if entry.asid != asid
+                        || entry.kind != kind
+                        || entry.install_epoch != install_epoch
+                    {
+                        return Err(format!(
+                            "pfn={} stale TLB alias (asid={}, kind={:?}, epoch={}) overlaps active owner (asid={}, kind={:?}, epoch={})",
+                            entry.pfn,
+                            entry.asid,
+                            entry.kind,
+                            entry.install_epoch,
+                            asid,
+                            kind,
+                            install_epoch
+                        ));
+                    }
+                }
+                AllocFrameState::Free => {
+                    return Err(format!(
+                        "pfn={} is Free but retains stale TLB entry for asid={}",
+                        entry.pfn, entry.asid
+                    ));
+                }
+                AllocFrameState::Retired { .. } => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct G1AllocTranslationReport {
     pub status: &'static str,
@@ -1075,27 +1405,90 @@ pub struct G1AllocTranslationReport {
     pub counterexample: Option<String>,
 }
 
-/// Bounded allocator + translation retirement check (`fos-d38ur`): verifies a retired mapped frame
-/// cannot be reallocated for a new kind before its TLB shootdown epoch completes.
+/// Bounded allocator + translation retirement check (`fos-d38ur`, `FOS-INV-27`): exercises
+/// `TranslationAllocatorModel` through `alloc_and_map -> unmap_and_retire -> shootdown ->
+/// reallocate_retired` and checks both epoch monotonicity and TLB aliasing invariance.
 pub fn run_g1_allocator_translation_harness(inject_stale_reuse: bool) -> G1AllocTranslationReport {
-    let mut tlb_epoch: u64 = 1;
     let frames = 8usize;
+    let mut model = TranslationAllocatorModel::new(frames).expect("valid frame count");
     for pfn in 0..frames {
-        let retire_epoch = tlb_epoch;
-        let shootdown_completed = !inject_stale_reuse;
-        if shootdown_completed {
-            tlb_epoch += 1;
+        let old_asid = (pfn as u16) + 1;
+        let new_asid = old_asid + 100;
+        if let Err(err) = model.alloc_and_map(pfn, old_asid, AllocFrameKind::UserData) {
+            return G1AllocTranslationReport {
+                status: "failed",
+                code: err,
+                frames_checked: pfn + 1,
+                stale_reuse_injected: inject_stale_reuse,
+                counterexample: Some(format!("pfn={pfn} alloc_and_map failed: {err}")),
+            };
         }
-        // Independent translation-retirement oracle: reallocating while `tlb_epoch <= retire_epoch`
-        // exposes a stale TLB entry to the new owner (FOS-INV-27)!
-        if tlb_epoch <= retire_epoch {
+        let retire_epoch = match model.unmap_and_retire(pfn) {
+            Ok(epoch) => epoch,
+            Err(err) => {
+                return G1AllocTranslationReport {
+                    status: "failed",
+                    code: err,
+                    frames_checked: pfn + 1,
+                    stale_reuse_injected: inject_stale_reuse,
+                    counterexample: Some(format!("pfn={pfn} unmap_and_retire failed: {err}")),
+                };
+            }
+        };
+        if !inject_stale_reuse {
+            if model.reallocate_retired(pfn, new_asid, AllocFrameKind::PageTable, true)
+                != Err("ShootdownEpochNotAdvanced")
+            {
+                return G1AllocTranslationReport {
+                    status: "failed",
+                    code: "PrematureReallocGuardMissing",
+                    frames_checked: pfn + 1,
+                    stale_reuse_injected: false,
+                    counterexample: Some(format!(
+                        "pfn={pfn} allowed premature reallocation before shootdown at epoch={retire_epoch}"
+                    )),
+                };
+            }
+            model.complete_tlb_shootdown(old_asid);
+        }
+        if let Err(err) = model.reallocate_retired(
+            pfn,
+            new_asid,
+            AllocFrameKind::PageTable,
+            !inject_stale_reuse,
+        ) {
+            return G1AllocTranslationReport {
+                status: "failed",
+                code: err,
+                frames_checked: pfn + 1,
+                stale_reuse_injected: inject_stale_reuse,
+                counterexample: Some(format!("pfn={pfn} reallocate_retired failed: {err}")),
+            };
+        }
+        // Independent translation-retirement + TLB aliasing oracle (`FOS-INV-27`):
+        let tlb_violation = model.check_tlb_aliasing_invariant().err();
+        if model.tlb_epoch() <= retire_epoch {
+            let suffix = tlb_violation.map(|m| format!(": {m}")).unwrap_or_default();
             return G1AllocTranslationReport {
                 status: "failed",
                 code: "StaleTranslationFrameReuse",
                 frames_checked: pfn + 1,
                 stale_reuse_injected: inject_stale_reuse,
                 counterexample: Some(format!(
-                    "pfn={pfn} reallocated at tlb_epoch={tlb_epoch} <= retire_epoch={retire_epoch}"
+                    "pfn={pfn} reallocated at tlb_epoch={} <= retire_epoch={retire_epoch}{suffix}",
+                    model.tlb_epoch()
+                )),
+            };
+        }
+        if let Some(msg) = tlb_violation {
+            return G1AllocTranslationReport {
+                status: "failed",
+                code: "StaleTranslationFrameReuse",
+                frames_checked: pfn + 1,
+                stale_reuse_injected: inject_stale_reuse,
+                counterexample: Some(format!(
+                    "pfn={pfn} reallocated at tlb_epoch={} (retire_epoch={retire_epoch}): {msg}",
+                    model.tlb_epoch()
                 )),
             };
         }

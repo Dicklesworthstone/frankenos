@@ -336,7 +336,18 @@ fn cmd_net_plan(plan: &NetScenarioPlan, save_path: Option<PathBuf>) -> ExitCode 
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args = Vec::new();
+    for raw in env::args_os().skip(1) {
+        match raw.into_string() {
+            Ok(s) => args.push(s),
+            Err(_) => {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"non-UTF-8 command-line argument\"}}"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
             "usage: fos-simdev <boot-clean|entropy-exhaust|drop-boot-response|post-completion-fault|replay-fault-plan|fault-table> ..."

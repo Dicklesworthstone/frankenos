@@ -658,4 +658,86 @@ pub fn publish_two(flag: &AtomicU64, other: &AtomicU64) -> u64 {
     );
 
     let _ = fs::remove_dir_all(&dir);
+    wave2_g1_fn_ptr_atomics_const_ordering_rmw_and_uninstantiated_callback();
+}
+
+fn wave2_g1_fn_ptr_atomics_const_ordering_rmw_and_uninstantiated_callback() {
+    let dir = scratch_dir("wave2-g1");
+    let src = write_file(
+        &dir,
+        "wave2_g1_subject.rs",
+        r#"use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+
+const FAIL_ORD: Ordering = Ordering::Relaxed;
+
+pub fn fn_ptr_atomic_load(a: &AtomicU64) -> u64 {
+    let f: fn(&AtomicU64, Ordering) -> u64 = AtomicU64::load;
+    f(a, Ordering::Relaxed)
+}
+
+pub fn cas_with_const_fail_order(a: &AtomicU64) {
+    let _ = a.compare_exchange(0, 1, Ordering::Acquire, FAIL_ORD);
+}
+
+pub fn newer_atomic_rmws(b: &AtomicBool, p: &AtomicPtr<u8>) {
+    let _ = b.fetch_not(Ordering::AcqRel);
+    let _ = p.fetch_byte_add(1, Ordering::Release);
+}
+
+pub fn two_callbacks<F: FnOnce(), G: FnOnce()>(f: F, g: G) {
+    f();
+    g();
+}
+
+pub fn call_two_with_opaque_second(g: fn()) {
+    two_callbacks(|| {}, g);
+}
+"#,
+    );
+    let rep = verify_source(&GateConfig {
+        source_path: src,
+        package: "fos-frame-sync".into(),
+        ..GateConfig::default()
+    })
+    .expect("wave2 g1 fixture must run");
+
+    assert!(
+        rep.trace_events.iter().any(|e| {
+            e.func == "fn_ptr_atomic_load"
+                && e.kind == "AtomicLoad"
+                && e.ordering == "Relaxed"
+                && e.access == AccessKind::Read
+        }),
+        "resolved local fn pointer to AtomicU64::load must emit AtomicLoad trace event: {:?}",
+        rep.trace_events
+    );
+    assert!(
+        rep.trace_events.iter().any(|e| {
+            e.func == "cas_with_const_fail_order"
+                && e.kind == "AtomicRmw"
+                && e.ordering == "Opaque"
+                && e.conservative
+        }),
+        "compare_exchange with const failure ordering must emit Opaque ordering: {:?}",
+        rep.trace_events
+    );
+    let rmw_count = rep
+        .trace_events
+        .iter()
+        .filter(|e| e.func == "newer_atomic_rmws" && e.kind == "AtomicRmw")
+        .count();
+    assert_eq!(
+        rmw_count, 2,
+        "fetch_not and fetch_byte_add must both classify as AtomicRmw: {:?}",
+        rep.trace_events
+    );
+    assert!(
+        rep.trace_events
+            .iter()
+            .any(|e| e.func == "two_callbacks" && e.kind == "OpaqueIndirect"),
+        "uninstantiated second callback parameter g must still emit OpaqueIndirect: {:?}",
+        rep.trace_events
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

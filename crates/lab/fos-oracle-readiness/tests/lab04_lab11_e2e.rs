@@ -53,4 +53,16 @@ fn lab11_and_lab04_e2e_harnesses_pass_all_cases() {
             "{script} did not report {expected_cases}/{expected_cases} clean passes:\n{stdout}"
         );
     }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let out = Command::new(bin)
+            .arg(OsStr::from_bytes(b"\xff"))
+            .output()
+            .expect("launch fos-oracle-readiness non-utf8");
+        assert_eq!(out.status.code(), Some(2), "non-utf8 arg must exit 2");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("\"code\":\"INVALID_ARG\""));
+    }
 }

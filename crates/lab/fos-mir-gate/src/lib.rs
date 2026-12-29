@@ -25,7 +25,7 @@ use ledger::{
     PolicyInputs, parse_opaque_summaries_tsv, parse_trace_annotations_tsv,
     parse_unsafe_crates_toml, parse_unsafe_ledger_toml,
 };
-use mir::{MirFunction, parse_mir_file, parse_unsafe_diagnostics_with_prefix};
+use mir::{MirFunction, parse_mir_file, parse_unsafe_diagnostics_with_prefix_strict};
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -214,7 +214,12 @@ pub fn verify_source(config: &GateConfig) -> Result<AnalysisReport, GateUnavaila
     })?;
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let unsafe_diags = parse_unsafe_diagnostics_with_prefix(&stderr, &strip_prefix);
+    let unsafe_diags =
+        parse_unsafe_diagnostics_with_prefix_strict(&stderr, &strip_prefix).map_err(|_| {
+            GateUnavailable {
+                reason: "DiagnosticJsonParseFailed".to_owned(),
+            }
+        })?;
 
     // If compilation failed with non-unsafe errors (e.g., syntax/type error), report unavailable.
     if !output.status.success() && !unsafe_diags.iter().any(|d| d.is_error) {
@@ -226,16 +231,32 @@ pub fn verify_source(config: &GateConfig) -> Result<AnalysisReport, GateUnavaila
     let functions = collect_mir_functions(&mir_dir, &strip_prefix)?;
     drop(scratch);
 
-    // A site in another module of the crate has its id in that module's file.
-    // Without the file it has no id, and is then not in the ledger.
+    // Load all referenced crate submodule files (both unsafe diagnostic spans and MIR
+    // function/span files) so receipts bind the full crate source tree and ledger IDs
+    // resolve across modules.
     let mut source_bytes = BTreeMap::from([(src_name, src_bytes)]);
+    let mut load_source = |file: &str| {
+        if file.is_empty() || file == "<unknown>" || source_bytes.contains_key(file) {
+            return;
+        }
+        let path = Path::new(file);
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            Path::new(&strip_prefix).join(file)
+        };
+        if let Ok(bytes) = fs::read(candidate) {
+            source_bytes.insert(file.to_owned(), bytes);
+        }
+    };
     for diag in &unsafe_diags {
-        for file in [&diag.expanded_span.file, &diag.call_site_span.file] {
-            if !source_bytes.contains_key(file)
-                && let Ok(bytes) = fs::read(Path::new(&strip_prefix).join(file))
-            {
-                source_bytes.insert(file.clone(), bytes);
-            }
+        load_source(&diag.expanded_span.file);
+        load_source(&diag.call_site_span.file);
+    }
+    for f in &functions {
+        load_source(&f.file);
+        for span in &f.all_spans {
+            load_source(&span.file);
         }
     }
 
@@ -243,6 +264,7 @@ pub fn verify_source(config: &GateConfig) -> Result<AnalysisReport, GateUnavaila
         package: config.package.clone(),
         target_kind: config.target_kind.clone(),
         target_name: config.target_name.clone(),
+        edition: config.edition.clone(),
         irq_entries: config.irq_entries.clone(),
         compiler_version,
         compiler_tag: config.compiler_tag.clone(),

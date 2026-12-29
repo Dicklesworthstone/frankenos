@@ -788,6 +788,31 @@ fn cli_refuses_a_stored_record_it_cannot_check() {
         assert_eq!(code, Some(2), "{err}");
         assert!(err.contains(reason), "{err}");
     }
+    let dup_source = std::process::Command::new(env!("CARGO_BIN_EXE_fos-mir-gate"))
+        .arg("--source")
+        .arg(&subject)
+        .arg("--source")
+        .arg(&subject)
+        .output()
+        .expect("run fos-mir-gate duplicate --source");
+    assert_eq!(dup_source.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&dup_source.stderr).contains("reason=DuplicateArgument"),
+        "{}",
+        String::from_utf8_lossy(&dup_source.stderr)
+    );
+    let stray_pin = std::process::Command::new(env!("CARGO_BIN_EXE_fos-mir-gate"))
+        .arg("--source")
+        .arg(&subject)
+        .args(["--genmc-pin", "v0.20.0 fab5bba"])
+        .output()
+        .expect("run fos-mir-gate stray --genmc-pin");
+    assert_eq!(stray_pin.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&stray_pin.stderr).contains("reason=GenmcOptionWithoutSpec"),
+        "{}",
+        String::from_utf8_lossy(&stray_pin.stderr)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -963,4 +988,65 @@ fn genmc_traces_must_agree_with_the_mir_trace_export() {
     };
     assert_eq!(error_event, (0, 4));
     assert_eq!(events.len(), 7);
+    wave2_g2_rejects_external_modules_and_classifies_non_assertion_data_race();
+}
+
+fn wave2_g2_rejects_external_modules_and_classifies_non_assertion_data_race() {
+    let spec = parse_spec(SPEC).expect("spec parses");
+
+    // Negative controls: `#[path = ...]` and out-of-line `mod foo;` must be refused.
+    let with_path_attr = format!("{SUBJECT}\n#[path = \"/tmp/extra.rs\"]\nmod extra;\n");
+    assert_eq!(
+        emit_harness(&spec, SPEC, &with_path_attr)
+            .unwrap_err()
+            .reason,
+        "ExternalModuleForbidden"
+    );
+    let with_out_of_line_mod = format!("{SUBJECT}\nmod external_file;\n");
+    assert_eq!(
+        emit_harness(&spec, SPEC, &with_out_of_line_mod)
+            .unwrap_err()
+            .reason,
+        "ExternalModuleForbidden"
+    );
+
+    // Positive control: inline `mod inner { ... }` remains permitted.
+    let with_inline_mod = format!("{SUBJECT}\nmod inner {{ pub fn helper() -> u64 {{ 1 }} }}\n");
+    assert!(emit_harness(&spec, SPEC, &with_inline_mod).is_ok());
+
+    // Non-assertion GenMC violation (data race without an `ERROR` event line) must
+    // classify as `Verdict::Violation`, NOT `Verdict::Uncovered("MissingErrorEvent")`.
+    let race_out = "\
+GenMC v0.20.0 (LLVM 21.1.8)
+Error: Non-atomic race!
+Event (1, 1) conflicts with event (0, 3) in graph:
+<-1, 0> main:
+\t(0, 1): THREAD_CREATE [1]
+\t(0, 2): Wna (, 1)
+\t(0, 3): Wna (, 2)
+<0, 1> thread_1:
+\t(1, 1): Rna (, 1) [(0, 2)]
+
+Number of complete executions explored: 1
+";
+    match classify(
+        Some(42),
+        race_out,
+        "fos-genmc:publication-release:0123456789abcdef",
+    ) {
+        Verdict::Violation {
+            error,
+            message,
+            error_event,
+            events,
+            executions,
+        } => {
+            assert_eq!(error, "Non-atomic race!");
+            assert!(message.is_empty());
+            assert_eq!(error_event, (1, 1));
+            assert_eq!(executions, 1);
+            assert_eq!(events.len(), 4);
+        }
+        other => panic!("expected Verdict::Violation on data race, got {other:?}"),
+    }
 }

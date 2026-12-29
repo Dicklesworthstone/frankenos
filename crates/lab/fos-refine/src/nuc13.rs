@@ -290,15 +290,28 @@ fn check_state_lockstep(
                 }
                 let rb = rm.remaining_budget(rcid);
                 let nb = nm.remaining_budget(cid);
-                if rb.ok() != nb.ok() {
-                    return Err(Nuc13Divergence {
-                        case,
-                        seed,
-                        step,
-                        op: format!("{op}[budget slot={}]", cid.slot),
-                        expected: format!("{rb:?}"),
-                        observed: format!("{nb:?}"),
-                    });
+                match (rb, nb) {
+                    (Ok(r), Ok(n)) if r == n => {}
+                    (Err(re), Err(ne)) => {
+                        check_err_eq(
+                            case,
+                            seed,
+                            step,
+                            &format!("{op}[budget slot={}]", cid.slot),
+                            re,
+                            ne,
+                        )?;
+                    }
+                    (r, n) => {
+                        return Err(Nuc13Divergence {
+                            case,
+                            seed,
+                            step,
+                            op: format!("{op}[budget slot={}]", cid.slot),
+                            expected: format!("{r:?}"),
+                            observed: format!("{n:?}"),
+                        });
+                    }
                 }
             }
             (Err(re), Err(ne)) => check_err_eq(case, seed, step, op, re, ne)?,
@@ -659,6 +672,16 @@ pub fn run_fos_7lj5_derive_differential(seeds: u64) -> Result<DeriveDiffStats, N
             let nc = nm.derive_clamped(cur_n, &req, &mut alloc);
             match (rc, nc) {
                 (Ok(rid), Ok(nid)) => {
+                    if to_ref_cx_id(nid) != rid {
+                        return Err(Nuc13Divergence {
+                            case: CASE,
+                            seed,
+                            step: depth_step,
+                            op: "derive_clamped".to_string(),
+                            expected: format!("id={rid:?}"),
+                            observed: format!("id={nid:?}"),
+                        });
+                    }
                     let nwire = nm.project_wire(nid).unwrap();
                     let rwire = rm.project_wire(rid).unwrap();
                     let nproj = to_ref_wire(&nwire);
@@ -1600,19 +1623,32 @@ pub fn run_fos_2sxk_integrated_lab_campaign(seeds: u64) -> Result<CampaignStats,
         let tok = nm.mint_delegation(root, s, 99, &mut alloc).unwrap();
         let mut short = AllocBudget::fail_on(1);
         let adopt_res = nm.cx_adopt(tok, s, 1, LabelSet::new(1, 8, 0, 1), &mut short);
-        if adopt_res == Err(CxError::OutOfMemory) {
-            stats.oom_adopt_checks += 1;
-            // Token MUST still be unconsumed after OOM!
-            let _adopted = nm
-                .cx_adopt(tok, s, 1, LabelSet::new(1, 8, 0, 1), &mut alloc)
-                .map_err(|e| Nuc13Divergence {
+        match adopt_res {
+            Ok(_) => {}
+            Err(CxError::OutOfMemory) => {
+                stats.oom_adopt_checks += 1;
+                // Token MUST still be unconsumed after OOM!
+                let _adopted = nm
+                    .cx_adopt(tok, s, 1, LabelSet::new(1, 8, 0, 1), &mut alloc)
+                    .map_err(|e| Nuc13Divergence {
+                        case: CASE,
+                        seed: pre_cxs as u64,
+                        step: 1,
+                        op: "oom-adopt-token-preserved".to_string(),
+                        expected: "Ok(CxId)".to_string(),
+                        observed: format!("Err({e:?})"),
+                    })?;
+            }
+            Err(other) => {
+                return Err(Nuc13Divergence {
                     case: CASE,
                     seed: pre_cxs as u64,
                     step: 1,
-                    op: "oom-adopt-token-preserved".to_string(),
-                    expected: "Ok(CxId)".to_string(),
-                    observed: format!("Err({e:?})"),
-                })?;
+                    op: "oom-adopt-sweep".to_string(),
+                    expected: "Ok(_) or Err(OutOfMemory)".to_string(),
+                    observed: format!("Err({other:?})"),
+                });
+            }
         }
     }
     // Sweep every allocation point inside `cx_enter` (thread slot, region guest slot, stack push):
@@ -1647,23 +1683,45 @@ pub fn run_fos_2sxk_integrated_lab_campaign(seeds: u64) -> Result<CampaignStats,
             .cx_adopt(tok, s, 1, LabelSet::new(1, 8, 0, 1), &mut alloc)
             .unwrap();
         let mut enter_short = AllocBudget::fail_on(fail_at);
-        if nm.cx_enter(0, adopted, &mut enter_short) == Err(CxError::OutOfMemory) {
-            stats.oom_enter_checks += 1;
-            if nm.region_guest_count(0) != 0 {
+        match nm.cx_enter(0, adopted, &mut enter_short) {
+            Ok(()) => {
+                nm.cx_exit(0).map_err(|e| Nuc13Divergence {
+                    case: CASE,
+                    seed: fail_at as u64,
+                    step: 2,
+                    op: "oom-enter-clean-exit".to_string(),
+                    expected: "Ok(())".to_string(),
+                    observed: format!("Err({e:?})"),
+                })?;
+            }
+            Err(CxError::OutOfMemory) => {
+                stats.oom_enter_checks += 1;
+                if nm.region_guest_count(0) != 0 {
+                    return Err(Nuc13Divergence {
+                        case: CASE,
+                        seed: fail_at as u64,
+                        step: 2,
+                        op: "oom-enter-no-guest-leak".to_string(),
+                        expected: "guests=0".to_string(),
+                        observed: format!("guests={}", nm.region_guest_count(0)),
+                    });
+                }
+                // Retrying with full budget must enter cleanly (guests=1) and exit cleanly (guests=0).
+                nm.cx_enter(0, adopted, &mut alloc).unwrap();
+                assert_eq!(nm.region_guest_count(0), 1);
+                nm.cx_exit(0).unwrap();
+                assert_eq!(nm.region_guest_count(0), 0);
+            }
+            Err(other) => {
                 return Err(Nuc13Divergence {
                     case: CASE,
                     seed: fail_at as u64,
                     step: 2,
-                    op: "oom-enter-no-guest-leak".to_string(),
-                    expected: "guests=0".to_string(),
-                    observed: format!("guests={}", nm.region_guest_count(0)),
+                    op: "oom-enter-sweep".to_string(),
+                    expected: "Ok(()) or Err(OutOfMemory)".to_string(),
+                    observed: format!("Err({other:?})"),
                 });
             }
-            // Retrying with full budget must enter cleanly (guests=1) and exit cleanly (guests=0).
-            nm.cx_enter(0, adopted, &mut alloc).unwrap();
-            assert_eq!(nm.region_guest_count(0), 1);
-            nm.cx_exit(0).unwrap();
-            assert_eq!(nm.region_guest_count(0), 0);
         }
     }
     if stats.oom_adopt_checks == 0 || stats.oom_enter_checks == 0 {

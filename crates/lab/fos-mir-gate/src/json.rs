@@ -88,7 +88,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<Value, String> {
-        if depth > 64 {
+        if depth > 1024 {
             return Err("json nesting limit exceeded".to_owned());
         }
         self.skip_ws();

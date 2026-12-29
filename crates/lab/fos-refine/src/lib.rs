@@ -947,6 +947,13 @@ fn hash_state(h: &mut Sha256, s: &RefState) {
         h.update_u64(a.memory_unassigned);
         h.update_u64(a.memory_local);
         h.update_u64(a.cpu_free);
+        match a.initial_cpu_grace {
+            None => h.update_u8(0),
+            Some(v) => {
+                h.update_u8(1);
+                h.update_u64(v);
+            }
+        }
         match a.cpu_grace {
             None => h.update_u8(0),
             Some(v) => {
@@ -1277,47 +1284,76 @@ pub fn minimize<T: Clone>(input: &[T], fails: impl Fn(&[T]) -> bool) -> Option<V
         return None;
     }
     let mut current = input.to_vec();
-    let mut index = 0;
-    while index < current.len() {
-        let mut candidate = current.clone();
-        candidate.remove(index);
-        if fails(&candidate) {
-            current = candidate;
-        } else {
-            index += 1;
+    loop {
+        let before = current.len();
+        let mut index = 0;
+        while index < current.len() {
+            let mut candidate = current.clone();
+            candidate.remove(index);
+            if fails(&candidate) {
+                current = candidate;
+            } else {
+                index += 1;
+            }
+        }
+        if current.len() == before {
+            break;
         }
     }
     Some(current)
 }
 
-/// Shrink `ops` ONLY while every reduction preserves `(kind, page_size, op)` (`fos-yoqv9`/`fos-ldap6`).
+fn fault_discriminant(observed: &str) -> &str {
+    let inner = observed
+        .strip_prefix("oracle::Err(")
+        .or_else(|| observed.strip_prefix("verify_invariants::Err("))
+        .unwrap_or(observed);
+    let end = inner.find(['{', '(', ')', ' ']).unwrap_or(inner.len());
+    &inner[..end]
+}
+
+fn same_divergence_cause(orig: &Divergence, cand: &Divergence) -> bool {
+    if cand.kind != orig.kind || cand.page_size != orig.page_size || cand.op != orig.op {
+        return false;
+    }
+    match orig.kind {
+        DivergenceKind::OracleFault
+        | DivergenceKind::UnrepresentableError
+        | DivergenceKind::InvariantViolation => {
+            fault_discriminant(&orig.observed_transition)
+                == fault_discriminant(&cand.observed_transition)
+        }
+        _ => true,
+    }
+}
+
+/// Shrink `ops` ONLY while every reduction preserves `(kind, page_size, op)` and fault
+/// discriminant (`fos-yoqv9`/`fos-ldap6`). Repeats to a 1-minimal fixed point.
 /// If a supplied reduced candidate changes the failure cause, retain the unminimized trace.
 pub fn minimize_divergence_preserving_cause<F>(ops: &[RefOp], eval: F) -> Option<MinimizedReport>
 where
     F: Fn(&[RefOp]) -> Result<(), Box<Divergence>>,
 {
-    let orig = eval(ops).err()?;
-    let target_kind = orig.kind;
-    let target_page = orig.page_size;
-    let target_op = orig.op;
     let mut current = ops.to_vec();
-    let mut current_div = orig;
-    let mut index = 0;
-    while index < current.len() {
-        let mut candidate = current.clone();
-        candidate.remove(index);
-        match eval(&candidate) {
-            Err(div)
-                if div.kind == target_kind
-                    && div.page_size == target_page
-                    && div.op == target_op =>
-            {
-                current = candidate;
-                current_div = div;
+    let mut current_div = eval(ops).err()?;
+    loop {
+        let before = current.len();
+        let mut index = 0;
+        while index < current.len() {
+            let mut candidate = current.clone();
+            candidate.remove(index);
+            match eval(&candidate) {
+                Err(div) if same_divergence_cause(&current_div, &div) => {
+                    current = candidate;
+                    current_div = div;
+                }
+                _ => {
+                    index += 1;
+                }
             }
-            _ => {
-                index += 1;
-            }
+        }
+        if current.len() == before {
+            break;
         }
     }
     let shrunk = current.len() < ops.len();
@@ -1332,7 +1368,8 @@ where
 }
 
 /// Verify a proposed reduced example against the original failure. If the reduction changes
-/// `(kind, page_size, op)` or stops reproducing, retain the unminimized failure honestly.
+/// `(kind, page_size, op)` or fault discriminant, or stops reproducing, retain the unminimized
+/// failure honestly.
 pub fn verify_reduced_or_retain_unminimized<F>(
     original_ops: &[RefOp],
     reduced_ops: &[RefOp],
@@ -1343,18 +1380,14 @@ where
 {
     let orig = eval(original_ops).err()?;
     match eval(reduced_ops) {
-        Err(div)
-            if div.kind == orig.kind && div.page_size == orig.page_size && div.op == orig.op =>
-        {
-            Some(MinimizedReport {
-                minimized: reduced_ops.len() < original_ops.len(),
-                unminimized_retained: false,
-                cause_preserved: true,
-                ops: reduced_ops.to_vec(),
-                divergence: div,
-                reduced_cause: Some(orig.kind),
-            })
-        }
+        Err(div) if same_divergence_cause(&orig, &div) => Some(MinimizedReport {
+            minimized: reduced_ops.len() < original_ops.len(),
+            unminimized_retained: false,
+            cause_preserved: true,
+            ops: reduced_ops.to_vec(),
+            divergence: div,
+            reduced_cause: Some(orig.kind),
+        }),
         Err(other) => Some(MinimizedReport {
             minimized: false,
             unminimized_retained: true,
@@ -1579,6 +1612,55 @@ pub fn aggregate_seed_records(
     })
 }
 
+fn check_campaign_page_size(page_size: u32) -> Result<(), Box<Divergence>> {
+    if SUPPORTED_PAGE_SIZES.contains(&page_size) {
+        Ok(())
+    } else {
+        Err(Box::new(Divergence {
+            kind: DivergenceKind::InvalidCampaign,
+            page_size,
+            seed: 0,
+            step: 0,
+            op: RefOp::AdvanceTo(0),
+            expected_transition: "page_size in [4096, 16384]".into(),
+            observed_transition: format!("page_size={page_size}"),
+            detail: format!("unsupported page_size {page_size}"),
+        }))
+    }
+}
+
+fn try_alloc_seed_records(
+    seed_count: u64,
+    page_size: u32,
+) -> Result<Vec<SeedRecord>, Box<Divergence>> {
+    let cap = usize::try_from(seed_count).map_err(|_| {
+        Box::new(Divergence {
+            kind: DivergenceKind::InvalidCampaign,
+            page_size,
+            seed: 0,
+            step: 0,
+            op: RefOp::AdvanceTo(0),
+            expected_transition: "allocatable seed_count".into(),
+            observed_transition: format!("seed_count={seed_count}"),
+            detail: format!("seed_count {seed_count} exceeds addressable capacity"),
+        })
+    })?;
+    let mut records = Vec::new();
+    if let Err(err) = records.try_reserve_exact(cap) {
+        return Err(Box::new(Divergence {
+            kind: DivergenceKind::InvalidCampaign,
+            page_size,
+            seed: 0,
+            step: 0,
+            op: RefOp::AdvanceTo(0),
+            expected_transition: "allocatable seed_count".into(),
+            observed_transition: format!("seed_count={seed_count}"),
+            detail: format!("cannot allocate seed record buffer for {seed_count} seeds: {err}"),
+        }));
+    }
+    Ok(records)
+}
+
 /// Run the exact `objects-v1` schedule across `seed_count` seeds (16,384 => 1,048,576 steps!)
 /// comparing real `fos-nucleus-object` + `fos-nucleus-region` vs `fos-reference::Model`
 /// and running `fos-lab::oracle::check` on EVERY step, returning the bound `coverage_sha256`.
@@ -1586,6 +1668,7 @@ pub fn run_objects_v1_differential(
     seed_count: u64,
     page_size: u32,
 ) -> Result<CampaignStats, Box<Divergence>> {
+    check_campaign_page_size(page_size)?;
     if seed_count == 0 || seed_count.checked_mul(OBJECTS_V1_STEPS as u64).is_none() {
         return Err(Box::new(Divergence {
             kind: DivergenceKind::InvalidCampaign,
@@ -1598,7 +1681,7 @@ pub fn run_objects_v1_differential(
             detail: "expected a nonempty campaign with a representable step count".into(),
         }));
     }
-    let mut records = Vec::with_capacity(seed_count as usize);
+    let mut records = try_alloc_seed_records(seed_count, page_size)?;
     for seed in 0..seed_count {
         records.push(run_objects_v1_seed(seed, page_size)?);
     }
@@ -1621,6 +1704,7 @@ pub fn run_objects_v1_seed_records(
     seed_count: u64,
     page_size: u32,
 ) -> Result<(Vec<SeedRecord>, CampaignStats), Box<Divergence>> {
+    check_campaign_page_size(page_size)?;
     if seed_count == 0 || seed_count > MAX_SEED_RECORDS_CLI {
         return Err(Box::new(Divergence {
             kind: DivergenceKind::InvalidCampaign,
@@ -1633,7 +1717,7 @@ pub fn run_objects_v1_seed_records(
             detail: format!("seed-records supports 1..={MAX_SEED_RECORDS_CLI} seeds"),
         }));
     }
-    let mut records = Vec::with_capacity(seed_count as usize);
+    let mut records = try_alloc_seed_records(seed_count, page_size)?;
     for seed in 0..seed_count {
         records.push(run_objects_v1_seed(seed, page_size)?);
     }
@@ -2604,11 +2688,13 @@ pub fn run_cancel_severity_differential(seeds: u64) -> Result<CancelSeverityStat
                     a.cpu_protected
                 ));
             }
-            if idx == 5 && (a.first_cancel != Some(NucCancel::CostBudget) || a.cpu_grace != Some(12))
+            if idx == 5
+                && (a.first_cancel != Some(NucCancel::CostBudget) || a.cpu_grace != Some(12))
             {
                 return Err(format!("expected CostBudget grace=12 at step 6, got {a:?}"));
             }
-            if idx == 6 && (a.first_cancel != Some(NucCancel::CostBudget) || a.cpu_grace != Some(12))
+            if idx == 6
+                && (a.first_cancel != Some(NucCancel::CostBudget) || a.cpu_grace != Some(12))
             {
                 return Err(format!("milder Timeout mutated state at step 7: {a:?}"));
             }
@@ -2725,7 +2811,12 @@ pub fn run_cancel_severity_differential(seeds: u64) -> Result<CancelSeverityStat
             let page_size = SUPPORTED_PAGE_SIZES[(seed as usize) % SUPPORTED_PAGE_SIZES.len()];
             let mut pair = DifferentialPair::with_budget(root_b, true, page_size)?;
             let carve_reply = pair
-                .step_checked(seed, 1, RefOp::CarveWithGrace(ROOT, child_b, initial_grace), false)
+                .step_checked(
+                    seed,
+                    1,
+                    RefOp::CarveWithGrace(ROOT, child_b, initial_grace),
+                    false,
+                )
                 .map_err(|d| format!("{d:?}"))?;
             if carve_reply != Ok(RefReply::Child(1)) {
                 return Err(format!("seed={seed} carve failed: {carve_reply:?}"));
