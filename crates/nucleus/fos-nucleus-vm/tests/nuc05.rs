@@ -4699,3 +4699,84 @@ fn fos_gmu0o_3_3_a_refused_discard_changes_nothing() {
     let space = w.space;
     assert_eq!(read(&mut w, space, second + 1), (11 + second, false));
 }
+
+#[test]
+fn vmo_discard_bytes_overflow_still_invalidates_translation() {
+    let mut w = world();
+    let max_pages = u64::MAX / PAGE;
+    let huge =
+        w.vm.vmo_create(
+            w.home,
+            max_pages,
+            ObjectKind::Anonymous,
+            false,
+            &mut alloc(),
+        )
+        .unwrap();
+    w.vm.vm_map(w.root, huge, req(BASE, 1, Perm::RW, w.owner), &mut alloc())
+        .unwrap();
+    assert!(matches!(
+        w.vm.fault_on_cpu(1, w.space, BASE, Access::Write, &mut alloc()),
+        Ok(Resolved::Mapped { .. })
+    ));
+    // Discarding the full max_pages span must clamp to the mapping end without u64 wrap
+    // and invalidate the live TLB translation before dropping the frame.
+    assert_eq!(w.vm.vmo_discard(huge.object, 0, max_pages), Ok(1));
+    assert_eq!(w.vm.census(), Ok(()));
+}
+
+#[test]
+fn region_close_refuses_while_paying_for_cow_or_pinned_frames() {
+    let mut vm = Vm::new();
+    let r_space = vm.region_open(1 << 20, &mut alloc()).unwrap();
+    let r_parent = vm.region_open(1 << 20, &mut alloc()).unwrap();
+    let r_child = vm.region_open(1 << 20, &mut alloc()).unwrap();
+    let (space, root) = vm.space_create(r_space, BASE, TOP, &mut alloc()).unwrap();
+    let o1 = vm
+        .vmo_create(r_parent, 1, ObjectKind::Anonymous, false, &mut alloc())
+        .unwrap();
+    vm.vm_map(root, o1, req(BASE, 1, Perm::RW, r_space), &mut alloc())
+        .unwrap();
+    assert!(matches!(
+        vm.fault_on_cpu(1, space, BASE, Access::Write, &mut alloc()),
+        Ok(Resolved::Mapped { .. })
+    ));
+    let o2 = vm.vmo_clone(o1, r_child, &mut alloc()).unwrap();
+    vm.vm_unmap(root, BASE, PAGE, &mut alloc()).unwrap();
+    vm.vmo_destroy(o1.object).unwrap();
+    // r_parent still pays for the COW-shared frame retained by o2.
+    assert_eq!(vm.region_close(r_parent), Err(VmError::Busy));
+    assert_eq!(vm.census(), Ok(()));
+    // Once o2 releases the shared frame, r_parent closes cleanly.
+    vm.vmo_destroy(o2.object).unwrap();
+    assert_eq!(vm.region_close(r_parent), Ok(0));
+    assert_eq!(vm.census(), Ok(()));
+}
+
+#[test]
+fn vmo_destroy_refuses_dma_pinned_physical_object() {
+    let mut w = world();
+    let phys_base = 0x10_0000;
+    let o_phys =
+        w.vm.vmo_pin(
+            w.home,
+            1,
+            ObjectKind::Physical,
+            phys_base,
+            false,
+            &mut alloc(),
+        )
+        .unwrap();
+    let f = w.vm.frame_pin(o_phys.object, 0, &mut alloc()).unwrap();
+    w.vm.external_writer_begin(f).unwrap();
+    assert_eq!(w.vm.vmo_destroy(o_phys.object), Err(VmError::Busy));
+    // Re-pinning the same physical frame as executable while DMA is active stays blocked.
+    assert_eq!(
+        w.vm.vmo_pin(w.home, 1, ObjectKind::Sealed, phys_base, true, &mut alloc()),
+        Err(VmError::Overlap)
+    );
+    w.vm.external_writer_drain(f, None).unwrap();
+    w.vm.frame_unpin(f).unwrap();
+    assert_eq!(w.vm.vmo_destroy(o_phys.object), Ok(()));
+    assert_eq!(w.vm.census(), Ok(()));
+}

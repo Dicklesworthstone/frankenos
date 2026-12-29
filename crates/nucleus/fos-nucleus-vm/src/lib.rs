@@ -829,6 +829,20 @@ impl Vm {
     }
 
     pub(crate) fn destroy_unmapped_object(&mut self, oid: ObjectId) {
+        if let Some(o) = self.object(oid).copied()
+            && let Some(base) = o.base
+            && let Some(end) = o
+                .pages
+                .checked_mul(o.page_size)
+                .and_then(|bytes| base.checked_add(bytes))
+        {
+            while let Some(&(fid, _)) = self.frames.as_slice().iter().find(|(fid, meta)| {
+                matches!(*fid, FrameId::Physical(addr) if base <= addr && addr < end)
+                    && meta.pin_count == 0
+            }) {
+                self.frames.remove(&fid);
+            }
+        }
         while let Some(&(key, frame)) = self
             .committed
             .as_slice()
@@ -848,8 +862,19 @@ impl Vm {
     /// Destroy an object that nothing maps, with its pages. `Busy` while a
     /// mapping needs it or somebody outside holds one of its pages.
     pub fn vmo_destroy(&mut self, object: ObjectId) -> Result<(), VmError> {
-        self.object(object).ok_or(VmError::Stale)?;
+        let o = *self.object(object).ok_or(VmError::Stale)?;
         let mapped = self.mappings().any(|(_, m)| m.object == object);
+        let pinned_phys = o.base.is_some_and(|base| {
+            let end = o
+                .pages
+                .checked_mul(o.page_size)
+                .and_then(|bytes| base.checked_add(bytes))
+                .unwrap_or(u64::MAX);
+            self.frames.as_slice().iter().any(|(fid, meta)| {
+                matches!(*fid, FrameId::Physical(addr) if base <= addr && addr < end)
+                    && meta.pin_count != 0
+            })
+        });
         let pages = self.committed.as_slice().iter();
         let mut frames = pages.filter(|((o, _), _)| *o == object.0);
         let pinned = |frame| {
@@ -857,7 +882,7 @@ impl Vm {
                 .get(frame)
                 .is_some_and(|meta| meta.pin_count != 0)
         };
-        if mapped || frames.any(|(_, frame)| pinned(frame)) {
+        if mapped || pinned_phys || frames.any(|(_, frame)| pinned(frame)) {
             return Err(VmError::Busy);
         }
         self.destroy_unmapped_object(object);
@@ -1500,8 +1525,9 @@ impl Vm {
                 && m.object == object
                 && overlaps((m.offset, m.offset + (m.end - m.start)), bytes)
             {
+                let map_end_off = m.offset + (m.end - m.start);
                 let from = m.start + (bytes.0.max(m.offset) - m.offset);
-                let to = m.end.min(m.start + (bytes.1 - m.offset));
+                let to = m.start + (bytes.1.min(map_end_off) - m.offset);
                 self.invalidate(m.space, from, to);
             }
         }
@@ -1737,7 +1763,12 @@ impl Vm {
             .iter()
             .flatten()
             .any(|o| o.home == id);
-        if homes_space || homes_object {
+        let pays_frame = self
+            .frames
+            .as_slice()
+            .iter()
+            .any(|(_, m)| m.payer == Some(id));
+        if homes_space || homes_object || pays_frame {
             return Err(VmError::Busy);
         }
         let mut removed = 0;
@@ -1896,6 +1927,13 @@ impl Vm {
                 .map(|r| r.list.as_slice().iter().filter(|&&x| x == id).count());
             if listed != Ok(1) {
                 return Err(CensusFault::RegionList(id));
+            }
+        }
+        for (_, meta) in self.frames.as_slice() {
+            if let Some(payer) = meta.payer
+                && self.region(payer).is_err()
+            {
+                return Err(CensusFault::Budget(payer));
             }
         }
         for (rid, region) in self.regions.as_slice().iter().enumerate() {

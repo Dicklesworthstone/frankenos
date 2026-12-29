@@ -1330,6 +1330,9 @@ struct ObjectCell<F> {
     /// It has all its pages, and nobody writes to them any more. This and the owner
     /// only change along with the key.
     sealed: AtomicBool,
+    /// A failed [`VmCore::object_seal`] left some pages sealed; restrict mappings
+    /// to a single mapping at a time so partial-seal COW never leaves stale aliases.
+    partial_seal: AtomicBool,
     index: IrqSpinMutex<Option<Hung<Index<F>>>>,
 }
 
@@ -1558,6 +1561,7 @@ impl<H: Hardware> VmCore<H> {
                         owner: AtomicU64::new(ANY_SPACE),
                         code: AtomicU64::new(NO_CODE),
                         sealed: AtomicBool::new(false),
+                        partial_seal: AtomicBool::new(false),
                         index: IrqSpinMutex::new(OBJECT_LOCK_BASE + place, None),
                     })
                 },
@@ -1907,6 +1911,7 @@ impl<H: Hardware> VmCore<H> {
                 cell.owner.store(owner, SeqCst);
                 cell.code.store(code, SeqCst);
                 cell.sealed.store(false, SeqCst);
+                cell.partial_seal.store(false, SeqCst);
                 let more = match cell.kind() {
                     ObjectKind::Sealed => Rights::EXECUTE,
                     _ => Rights::WRITE.union(Rights::MAP_WRITE),
@@ -2032,6 +2037,12 @@ impl<H: Hardware> VmCore<H> {
             self.effect(at, Step::Closed);
             cell.owner.store(ANY_SPACE, SeqCst);
             cell.sealed.store(true, SeqCst);
+            cell.partial_seal.store(false, SeqCst);
+        } else {
+            let pages = cell.pages.load(SeqCst);
+            if frames(&index, pages).any(|frame| self.hardware.is_shared(frame)) {
+                cell.partial_seal.store(true, SeqCst);
+            }
         }
         *cell.index.lock(at.cpu, at.mask, at.hook) = index;
         if let Some(error) = refused {
@@ -2159,10 +2170,11 @@ impl<H: Hardware> VmCore<H> {
             return Err(VmError::Rights);
         }
         Vm::rule(kind, request.perm)?;
-        let alone = owner != ANY_SPACE;
-        if alone && owner != space.0.pack() {
+        let private = owner != ANY_SPACE;
+        if private && owner != space.0.pack() {
             return Err(VmError::Rule);
         }
+        let alone = private || object.partial_seal.load(SeqCst);
         let (start, end) =
             span_with_page(request.start, request.len, facts.start, facts.end, PAGE)?;
         let last = request.offset.checked_add(request.len);
@@ -2884,6 +2896,7 @@ impl<H: Hardware> VmCore<H> {
                 self.free_marked(at, object, first..first + (to - from) / PAGE);
                 self.leave_object(object);
                 self.space(space)?.word.leave(HOLD);
+                self.hardware.reclaim(at);
                 settled?;
             }
             from = to;
@@ -2926,7 +2939,12 @@ impl<H: Hardware> VmCore<H> {
             return Ok((from, None));
         }
         let end = end.min(m.end);
-        let address = |page: u64| m.start + (page * PAGE - m.offset);
+        let address = |page: u64| {
+            page.checked_mul(PAGE)
+                .and_then(|bytes| bytes.checked_sub(m.offset))
+                .and_then(|delta| m.start.checked_add(delta))
+                .unwrap_or(u64::MAX)
+        };
         let pages = object.pages.load(SeqCst);
         let number = m.page_number(from);
         let first = number - number % FANOUT_4K as u64;
@@ -3162,6 +3180,7 @@ impl<H: Hardware> VmCore<H> {
         }
         self.leave_object(object);
         word.leave(HOLD);
+        self.hardware.reclaim(at);
         Ok(done)
     }
 
@@ -3784,6 +3803,7 @@ impl<H: Hardware> VmCore<H> {
                 let object = m.and_then(|m| objects.get_mut(m.object.0.place as usize));
                 m.zip(object).is_some_and(|(m, object)| {
                     let (pages, private) = (object.pages.load(SeqCst), object.is_private());
+                    let single_holder = private || object.partial_seal.load(SeqCst);
                     let need = &mut Need::default();
                     let page = page_at(object.index.get_mut(), pages, m.page_number(span.0), need);
                     let Page::Here(frame) = page else {
@@ -3791,7 +3811,7 @@ impl<H: Hardware> VmCore<H> {
                     };
                     let writes = m.perm.writable();
                     // The last holder can still have it read-only from before.
-                    private && writes && shows(table, index, Some((frame, Perm::R)))
+                    single_holder && writes && shows(table, index, Some((frame, Perm::R)))
                         || !(writes && hardware.is_shared(frame))
                             && shows(table, index, Some((frame, m.perm)))
                 })
