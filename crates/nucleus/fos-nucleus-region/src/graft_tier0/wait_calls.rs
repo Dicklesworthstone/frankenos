@@ -375,8 +375,13 @@ impl Sets {
     /// first. That is news about each set that one of them is in, also if it stood there
     /// already. No set is in itself, so this ends.
     fn queue(&mut self, mut due: [bool; MOST_ENTRIES]) {
+        let mut seen = [false; MOST_ENTRIES];
         while let Some(at) = due.iter().rposition(|&due| due) {
             due[at] = false;
+            if seen[at] {
+                continue;
+            }
+            seen[at] = true;
             let turn = self.turns;
             let Some(entry) = self.entries.get_mut(at) else {
                 continue;
@@ -497,6 +502,9 @@ impl Sets {
     /// Whether the set `set` can have the set `file` in it: neither would be in itself,
     /// and no more than [`MOST_SETS`] would be in each other.
     fn can_hold(&self, set: u64, file: u64) -> bool {
+        if set == file {
+            return false;
+        }
         let below = self.nested(file, |key| (key.set, key.file), set);
         let above = self.nested(set, |key| (key.file, key.set), file);
         let both = below.zip(above).map(|(below, above)| below + above);
@@ -1443,6 +1451,55 @@ mod tests {
                 rt.verify_invariants().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn audit_sets_can_hold_rejects_self_loop_and_queue_handles_dense_5_level_dag() {
+        let mut budget = AllocBudget::unlimited();
+        let mut sets = Sets::new();
+        let asks = Event {
+            bits: POLLIN,
+            data: 1,
+        };
+        // Direct self-loop must be rejected even if the caller bypasses control().
+        let self_key = Key {
+            set: 10,
+            file: 10,
+            number: 0,
+        };
+        assert_eq!(
+            sets.add((self_key, true), asks, 0, &mut budget),
+            Err(-ELOOP)
+        );
+
+        // Build a dense 5-level epoll DAG (set 1 -> 2 -> 3 -> 4 -> 5 -> leaf 99)
+        // with 12 duplicate fd entries per hop (48 set edges + 12 leaf edges = 60 <= 64).
+        // Without visited-set deduplication in Sets::queue, this triggers ~12^5 (~248k)
+        // or up to ~23.7M recursive checks on a single news() call.
+        for level in 1u64..=4 {
+            for dup in 0u32..12 {
+                let key = Key {
+                    set: level,
+                    file: level + 1,
+                    number: dup,
+                };
+                assert_eq!(sets.add((key, true), asks, 0, &mut budget), Ok(()));
+            }
+        }
+        for dup in 0u32..12 {
+            let key = Key {
+                set: 5,
+                file: 99,
+                number: dup,
+            };
+            assert_eq!(sets.add((key, false), asks, 0, &mut budget), Ok(()));
+        }
+
+        // News on the leaf must propagate all the way to root set 1 cleanly.
+        sets.news(99, POLLIN);
+        let end = sets.end();
+        assert!(sets.first(5, end).is_some());
+        assert!(sets.first(1, end).is_some());
     }
 
     /// The numbers that no program here gets to.

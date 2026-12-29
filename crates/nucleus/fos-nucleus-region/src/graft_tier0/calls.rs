@@ -294,7 +294,7 @@ fn sched_getaffinity<C: Caller>(
         return Ok(-EINVAL);
     }
     let pid = named(caller, pid);
-    if !caller.is_process(pid) {
+    if !caller.is_process(pid) && caller.thread_by_tid(pid).is_none() {
         return Ok(-ESRCH);
     }
     for place in (0..len).step_by(WORD as usize) {
@@ -417,7 +417,7 @@ fn capget<C: Caller>(caller: &mut C, head_va: u64, sets_va: u64) -> Result<i64, 
         return Ok(-EINVAL);
     }
     let pid = named(caller, pid as u64);
-    if caller.settings(pid).is_none() {
+    if caller.settings(pid).is_none() && caller.thread_by_tid(pid).is_none() {
         return Ok(-ESRCH);
     }
     const _: () = assert!(cap_data_legacy::STRIDE <= cap_data::STRIDE);
@@ -705,6 +705,13 @@ fn sleep<C: Caller>(
     (base, absolute): (u64, bool),
     time_va: u64,
 ) -> Result<i64, C::Stop> {
+    if let Some(until) = caller.until() {
+        let now = caller.now()?;
+        if until <= now {
+            return Ok(0);
+        }
+        return Ok(caller.wait(Some(until)).unwrap_or(0));
+    }
     let mut wire = [0u8; timespec::STRIDE];
     if let Err(errno) = caller.read(time_va, &mut wire)? {
         return Ok(errno);
@@ -713,11 +720,11 @@ fn sleep<C: Caller>(
         return Ok(-EINVAL);
     };
     let now = caller.now()?;
-    let until = caller.until().unwrap_or(if absolute {
+    let until = if absolute {
         time.saturating_sub(base)
     } else {
         now.saturating_add(time)
-    });
+    };
     if until <= now {
         return Ok(0);
     }
@@ -1362,6 +1369,111 @@ mod tests {
             // The room ends within the set.
             assert_eq!(ask(0, 128, SET, len as usize - 1).0, -EFAULT);
         }
+    }
+
+    #[test]
+    fn audit_sleep_wakeup_skips_re_reading_timespec_and_sibling_tid_queries_work() {
+        // 1. After waking from a nanosleep (`until` set), sleep() must not re-read `time_va`
+        //    even if the user pointer is now unmapped (0 / EFAULT).
+        let mut bare = Bare {
+            isa: TargetIsa::X86_64,
+            who: Who {
+                pid: 7,
+                ppid: 3,
+                uid: 1000,
+                gid: 1000,
+                children: [0; MOST_CHILDREN],
+            },
+            data: Vec::from([0u8; 64]),
+            now: 600,
+            until: Some(1_000),
+            settings: Settings::new(16),
+            child: Settings::new(16),
+            processors: ONE,
+        };
+        let Ok(slept) = answer(&mut bare, Syscall::Nanosleep, [8, 0, 0, 0, 0, 0]);
+        assert_eq!((slept, bare.now), (Some(0), 1_000));
+
+        // 2. sched_getaffinity and capget must accept a live sibling TID even when it is
+        //    not a process leader (`is_process(tid) == false`, `thread_by_tid(tid).is_some()`).
+        struct SiblingCaller(Bare);
+        impl Program for SiblingCaller {
+            type Stop = Infallible;
+            fn isa(&self) -> TargetIsa {
+                self.0.isa()
+            }
+            fn read(&mut self, va: u64, into: &mut [u8]) -> Result<Result<(), i64>, Infallible> {
+                self.0.read(va, into)
+            }
+            fn write(&mut self, va: u64, from: &[u8]) -> Result<Result<(), i64>, Infallible> {
+                self.0.write(va, from)
+            }
+        }
+        impl Caller for SiblingCaller {
+            fn ids(&self) -> Ids {
+                self.0.ids()
+            }
+            fn built(&self) -> Built {
+                self.0.built()
+            }
+            fn settings(&mut self, pid: u32) -> Option<&mut Settings> {
+                self.0.settings(pid)
+            }
+            fn thread_by_tid(&mut self, tid: u32) -> Option<Thread> {
+                if tid == 99 {
+                    Some(self.0.settings.thread)
+                } else {
+                    self.0.thread_by_tid(tid)
+                }
+            }
+            fn wait_futex(&mut self, wait: FutexWait, until: Option<u64>) -> Option<i64> {
+                self.0.wait_futex(wait, until)
+            }
+            fn wake_futex(&mut self, wake: &mut Wake) {
+                self.0.wake_futex(wake);
+            }
+            fn is_process(&self, pid: u32) -> bool {
+                self.0.is_process(pid)
+            }
+            fn processors(&mut self) -> Result<Processors, Infallible> {
+                self.0.processors()
+            }
+            fn now(&mut self) -> Result<u64, Infallible> {
+                self.0.now()
+            }
+            fn usage(&mut self) -> Result<Usage, Infallible> {
+                self.0.usage()
+            }
+            fn until(&self) -> Option<u64> {
+                self.0.until()
+            }
+            fn wait(&mut self, until: Option<u64>) -> Option<i64> {
+                self.0.wait(until)
+            }
+            fn random(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+                self.0.random(bytes)
+            }
+        }
+
+        let mut sib = SiblingCaller(bare);
+        let Ok(aff) = answer(
+            &mut sib,
+            Syscall::SchedGetaffinity,
+            [99, 8, DATA_VA, 0, 0, 0],
+        );
+        assert_eq!(aff, Some(8));
+
+        // Write a v3 cap header targeting sibling TID 99 at DATA_VA and a data buffer at DATA_VA + 16.
+        let mut hdr = [0u8; cap_header::STRIDE];
+        cap_header::VERSION.write(&mut hdr, (_LINUX_CAPABILITY_VERSION_3 as u32).to_le_bytes());
+        cap_header::PID.write(&mut hdr, 99i32.to_le_bytes());
+        sib.0.data[..hdr.len()].copy_from_slice(&hdr);
+        let Ok(cap) = answer(
+            &mut sib,
+            Syscall::Capget,
+            [DATA_VA, DATA_VA + 16, 0, 0, 0, 0],
+        );
+        assert_eq!(cap, Some(0));
     }
 
     /// A wait that was interrupted ends when it would have ended, not later.

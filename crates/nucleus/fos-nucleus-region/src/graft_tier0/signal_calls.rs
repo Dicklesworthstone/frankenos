@@ -1260,7 +1260,7 @@ pub fn handle<S: Signalled>(
         if process.write(frame.at, &frame.bytes[..frame.len])?.is_err() {
             return Ok(Some(SIGSEGV));
         }
-        frame.enter(registers);
+        frame.enter(isa, registers);
         let own = process.own();
         own.signals.mask |= action.mask;
         if action.flags & SA_NODEFER == 0 {
@@ -1518,12 +1518,18 @@ impl Frame {
     }
 
     /// Make `registers` those with which the handler starts. It keeps every other
-    /// register of the program, but no flag: a function expects the direction
-    /// flag clear.
-    fn enter(&self, registers: &mut Registers<'_>) {
+    /// register of the program, but no flag (a function expects the direction
+    /// flag clear) and starts with a clean floating-point/SIMD state whose
+    /// interrupted values were already saved in the signal frame.
+    fn enter(&self, isa: TargetIsa, registers: &mut Registers<'_>) {
         (*registers.pc, *registers.sp, *registers.flags) = (self.pc, self.at, 0);
         for (number, value) in self.regs {
             registers.regs[number] = value;
+        }
+        registers.fp.fill(0);
+        if isa == TargetIsa::X86_64 {
+            put(registers.fp, 0, &FCW_AT_START.to_le_bytes());
+            put(registers.fp, FXSAVE_MXCSR, &MXCSR_AT_START.to_le_bytes());
         }
     }
 
@@ -2650,6 +2656,36 @@ mod tests {
                 machine.own().has_used(used(user_ns, system_ns));
                 assert_eq!(machine.signals[0].waiting(), rang, "{number}");
             }
+        }
+    }
+
+    #[test]
+    fn audit_frame_enter_resets_fp_state_on_both_isas() {
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let mut machine = Machine::new(isa);
+            machine.acts_on(SIGALRM, ACTION);
+            assert_eq!(machine.sends(SIGALRM, SI_USER, CHILD), Ok(()));
+            let old = Saved::of_a_program();
+            let mut new = old.clone();
+            assert_eq!(handle(&mut machine, &mut new.all(), None), Ok(None));
+
+            let mut expected_fp = [0u8; FP_BYTES];
+            if isa == TargetIsa::X86_64 {
+                put(&mut expected_fp, 0, &FCW_AT_START.to_le_bytes());
+                put(
+                    &mut expected_fp,
+                    FXSAVE_MXCSR,
+                    &MXCSR_AT_START.to_le_bytes(),
+                );
+            }
+            assert_eq!(
+                new.fp, expected_fp,
+                "signal handler entry must start with clean FP/SIMD state on {isa:?}"
+            );
+
+            // sigreturn still restores the interrupted program's original FP state from the frame.
+            let (ends, found) = leaves(&mut machine, &new);
+            assert_eq!((ends, found), (None, old.after_a_frame(isa)));
         }
     }
 

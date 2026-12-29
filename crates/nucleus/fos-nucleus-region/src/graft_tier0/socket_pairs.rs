@@ -93,6 +93,7 @@ impl StreamEnd {
     /// A listener disappeared or stopped accepting before this caller
     /// was accepted. No request bytes are needed for a reset in this case.
     pub fn not_accepted(&mut self) {
+        self.gone = true;
         self.reset();
     }
 
@@ -424,6 +425,18 @@ mod tests {
             let steps = (own, peers, closes);
             assert_eq!(end.events(0, false), shows, "{steps:?}");
         }
+    }
+
+    #[test]
+    fn audit_unix_not_accepted_reports_pollout_even_when_buffer_full() {
+        let mut end = StreamEnd::unix();
+        end.not_accepted();
+        let events = end.events(0, false);
+        assert_eq!(
+            events,
+            POLLIN | POLLRDHUP | POLLHUP | POLLERR | POLLOUT,
+            "not_accepted unix socket must report POLLOUT even when send pipe has no room"
+        );
     }
 
     #[test]
