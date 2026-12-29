@@ -546,12 +546,15 @@ impl RadixDirectory {
     }
 }
 
+const FREE_BITMAP_WORDS: usize = MAX_EPOCH_SLOTS.div_ceil(64);
+
 /// Single-writer mutator bound by unique `dir_id` to a `RadixDirectory`.
 /// Manages lazy leaf activation, slot allocation, pre-reserved epoch retirement,
 /// and generation-safe slot reuse.
 pub struct RadixWriter {
     dir_id: u64,
     free_slots: Vec<usize>,
+    free_bitmap: [u64; FREE_BITMAP_WORDS],
     slot_values: Box<[u64]>,
     reclaim_queue: ReclaimQueue,
     next_leaf: usize,
@@ -560,6 +563,21 @@ pub struct RadixWriter {
 }
 
 impl RadixWriter {
+    #[inline]
+    fn is_free(&self, idx: usize) -> bool {
+        (self.free_bitmap[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+
+    #[inline]
+    fn set_free(&mut self, idx: usize, free: bool) {
+        let mask = 1u64 << (idx % 64);
+        if free {
+            self.free_bitmap[idx / 64] |= mask;
+        } else {
+            self.free_bitmap[idx / 64] &= !mask;
+        }
+    }
+
     /// Construct a single writer bound to `dir`, pre-allocating slot tracking and reclaim headroom.
     /// Each `RadixDirectory` may be bound to at most one `RadixWriter` over its lifetime so writer
     /// private state (`next_leaf`, `free_slots`, `slot_values`, `reclaim_queue`) can never alias
@@ -572,14 +590,19 @@ impl RadixWriter {
             return Err(CollectionError::DirectoryMismatch);
         }
         let max_slots = dir.domain.slot_count();
+        if max_slots > MAX_EPOCH_SLOTS {
+            return Err(CollectionError::Sync(SyncError::InvalidCapacity));
+        }
         let max_leaves = dir.leaves.len();
         budget.charge()?;
         let mut free_slots = Vec::new();
         free_slots
             .try_reserve_exact(max_slots)
             .map_err(|_| CollectionError::AllocFailed)?;
+        let mut free_bitmap = [0u64; FREE_BITMAP_WORDS];
         for idx in (0..max_slots).rev() {
             free_slots.push(idx);
+            free_bitmap[idx / 64] |= 1u64 << (idx % 64);
         }
         budget.charge()?;
         let mut slot_values = Vec::new();
@@ -598,6 +621,7 @@ impl RadixWriter {
         Ok(Self {
             dir_id: dir.id,
             free_slots,
+            free_bitmap,
             slot_values: slot_values.into_boxed_slice(),
             reclaim_queue,
             next_leaf: 0,
@@ -671,10 +695,12 @@ impl RadixWriter {
 
         // Publish new value slot first (still invisible in radix directory if this fails).
         self.free_slots.pop();
+        self.set_free(new_slot, false);
         let new_gen = match dir.domain.publish_slot(new_slot, value, hook) {
             Ok(g) => g,
             Err(err) => {
                 self.free_slots.push(new_slot);
+                self.set_free(new_slot, true);
                 return Err(err.into());
             }
         };
@@ -766,7 +792,8 @@ impl RadixWriter {
         let count = self.reclaim_queue.try_reclaim(&dir.domain, hook);
         if count > 0 {
             for idx in 0..self.max_slots {
-                if dir.domain.slot_is_free(idx) == Some(true) && !self.free_slots.contains(&idx) {
+                if dir.domain.slot_is_free(idx) == Some(true) && !self.is_free(idx) {
+                    self.set_free(idx, true);
                     self.free_slots.push(idx);
                 }
             }
