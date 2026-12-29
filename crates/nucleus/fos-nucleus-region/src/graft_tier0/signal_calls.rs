@@ -773,10 +773,21 @@ fn tkill<S: Signalled>(process: &mut S, pid: Option<u64>, tid: u64, signal: u64)
     if pid.is_some_and(|pid| pid != task.pid) {
         return Outcome::Return(-ESRCH);
     }
+    let owner_pid = task.pid;
+    let same_thread = task.tid == owner_pid;
     match signal {
         0 => Outcome::Return(0),
         SIGSTOP => Outcome::Stops,
         n if n > SIGNALS => Outcome::Return(-EINVAL),
+        SIGKILL if !same_thread => {
+            // `SIGKILL` is unblockable and kills the entire thread group: deliver
+            // process-wide on the group owner so the live thread observes it
+            // immediately and `execve` cannot erase it by retiring parked siblings.
+            let Some(mut owner) = process.addressee(owner_pid) else {
+                return Outcome::Return(-ESRCH);
+            };
+            Outcome::Return(owner.send(To::Process, SIGKILL, origin).err().unwrap_or(0))
+        }
         _ => Outcome::Return(task.send(To::Thread, signal, origin).err().unwrap_or(0)),
     }
 }
@@ -2732,5 +2743,88 @@ mod tests {
             assert_eq!(sent, Outcome::Return(-errno), "{to} {signal}");
         }
         assert_eq!(waits(&mut machine), [false; 2]);
+    }
+
+    #[test]
+    fn tkill_and_tgkill_sigkill_to_sibling_reaches_thread_group_owner() {
+        const SIBLING_TID: u64 = 99;
+        struct SiblingMachine {
+            inner: Machine,
+            sibling: Signals,
+        }
+        impl Program for SiblingMachine {
+            type Stop = Infallible;
+            fn isa(&self) -> TargetIsa {
+                self.inner.isa()
+            }
+            fn read(&mut self, va: u64, into: &mut [u8]) -> Result<Result<(), i64>, Infallible> {
+                self.inner.read(va, into)
+            }
+            fn write(&mut self, va: u64, from: &[u8]) -> Result<Result<(), i64>, Infallible> {
+                self.inner.write(va, from)
+            }
+        }
+        impl Signalled for SiblingMachine {
+            fn own(&mut self) -> Addressee<'_> {
+                self.inner.own()
+            }
+            fn addressee(&mut self, pid: u64) -> Option<Addressee<'_>> {
+                self.inner.addressee(pid)
+            }
+            fn task(&mut self, tid: u64) -> Option<Addressee<'_>> {
+                if tid == SIBLING_TID {
+                    return Some(Addressee {
+                        pid: OWN,
+                        tid: SIBLING_TID,
+                        signals: &mut self.sibling,
+                        most: self.inner.most,
+                        zone: &mut self.inner.zone,
+                    });
+                }
+                self.inner.task(tid)
+            }
+            fn uid(&self) -> u32 {
+                self.inner.uid()
+            }
+            fn group(&self) -> u64 {
+                self.inner.group()
+            }
+            fn peers(&self) -> impl Iterator<Item = Peer> {
+                self.inner.peers()
+            }
+            fn now(&mut self) -> Result<u64, Infallible> {
+                self.inner.now()
+            }
+            fn used(&mut self) -> Result<CpuTime, Infallible> {
+                self.inner.used()
+            }
+            fn stack_pointer(&mut self) -> Result<u64, Infallible> {
+                self.inner.stack_pointer()
+            }
+            fn restorer(&mut self) -> Option<u64> {
+                self.inner.restorer()
+            }
+        }
+
+        let mut m = SiblingMachine {
+            inner: Machine::new(TargetIsa::X86_64),
+            sibling: Signals::default(),
+        };
+        // Non-SIGKILL tkill to parked sibling stays thread-directed to the sibling.
+        assert_eq!(
+            tkill(&mut m, Some(OWN), SIBLING_TID, SIGALRM),
+            Outcome::Return(0)
+        );
+        assert_eq!(m.inner.signals[0].waiting() & bit(SIGALRM), 0);
+        assert_ne!(m.sibling.waiting() & bit(SIGALRM), 0);
+
+        // Unblockable SIGKILL via tgkill/tkill to parked sibling must reach the group owner
+        // immediately so the live thread cannot escape termination via execve.
+        assert_eq!(
+            tkill(&mut m, Some(OWN), SIBLING_TID, SIGKILL),
+            Outcome::Return(0)
+        );
+        assert_ne!(m.inner.signals[0].waiting() & bit(SIGKILL), 0);
+        assert!(m.inner.zone.acts(OWN, &m.inner.signals[0]));
     }
 }
