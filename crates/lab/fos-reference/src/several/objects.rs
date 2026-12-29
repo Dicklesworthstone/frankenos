@@ -167,7 +167,7 @@ impl Model {
     }
 
     fn table(&self, id: usize) -> Result<&Table, Refusal> {
-        let table = &self.0.several.tables[id];
+        let table = self.0.several.tables.get(id).ok_or(Refusal::NoTable)?;
         if self.account(table.region)?.phase == Phase::Closed {
             return Err(Refusal::NoTable);
         }
@@ -182,7 +182,13 @@ impl Model {
 
     /// Whoever calls works in the region of the table or of the handle.
     fn calls(&self, who: Member, table: usize, owner: Region) -> Result<(), Refusal> {
-        let table = self.0.several.tables[table].region;
+        let table = self
+            .0
+            .several
+            .tables
+            .get(table)
+            .ok_or(Refusal::NoTable)?
+            .region;
         if who.region != table && who.region != owner {
             return Err(Refusal::Denied);
         }
@@ -191,13 +197,25 @@ impl Model {
 
     /// A handle belongs to the region of its table or to one below that.
     pub(super) fn may_own(&self, table: usize, owner: Region, seen: bool) -> Result<(), Refusal> {
-        let table = self.0.several.tables[table].region;
+        let table = self
+            .0
+            .several
+            .tables
+            .get(table)
+            .ok_or(Refusal::NoTable)?
+            .region;
         let mut here = owner;
         while here != table {
             if !seen {
                 self.account(here)?;
             }
-            here = self.0.accounts[here].parent.ok_or(Refusal::Denied)?;
+            here = self
+                .0
+                .accounts
+                .get(here)
+                .ok_or(Refusal::NoRegion)?
+                .parent
+                .ok_or(Refusal::Denied)?;
         }
         Ok(())
     }
@@ -328,6 +346,9 @@ impl Model {
         if matches!(thing.kind, Kind::Revoker | Kind::Region) {
             return Err(Refusal::WrongKind);
         }
+        if thing.condition != Condition::Live || thing.behind.is_some() || thing.region.is_some() {
+            return Err(Refusal::Denied);
+        }
         self.make_now(table, thing, rights, marks)
     }
 
@@ -361,7 +382,7 @@ impl Model {
     ) -> Result<(usize, Handle), Refusal> {
         self.free_slot(table)?;
         let owner = thing.home;
-        let units = thing.pages + 2;
+        let units = thing.pages.checked_add(2).ok_or(Refusal::Exhausted)?;
         self.check_memory(&[(owner, i128::from(units))])?;
         self.pay(owner, units, 2)?;
         marks.once |= thing.kind == Kind::Reply;
@@ -483,7 +504,7 @@ impl Model {
         if thing.home == to {
             return Ok(());
         }
-        let units = thing.pages + 1;
+        let units = thing.pages.checked_add(1).ok_or(Refusal::Exhausted)?;
         let by = i128::from(units);
         self.check_memory(&[(to, by), (thing.home, -by)])?;
         self.pay(to, units, 1)?;
@@ -580,7 +601,7 @@ impl Model {
     fn end_thing(&mut self, object: usize) {
         let thing = &mut self.0.several.things[object];
         thing.condition = Condition::Gone;
-        let (home, units, region) = (thing.home, thing.pages + 1, thing.region);
+        let (home, units, region) = (thing.home, thing.pages.saturating_add(1), thing.region);
         self.unpay(home, units);
         if let Some(region) = region {
             self.forget(region);
@@ -606,11 +627,82 @@ impl Model {
     }
 
     fn swept(&self, object: usize, condition: Condition) -> Result<(), Refusal> {
-        let thing = self.0.several.things[object];
+        let thing = *self.0.several.things.get(object).ok_or(Refusal::Stale)?;
         let finalizing = self.account(thing.home)?.phase == Phase::Finalizing;
         if thing.condition != condition || !finalizing {
             return Err(Refusal::WrongPhase);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::{Model, ROOT};
+
+    const fn memory_thing(home: Region, pages: u64) -> Thing {
+        Thing {
+            kind: Kind::Memory,
+            home,
+            label: 0,
+            value: 0,
+            pages,
+            pinned: false,
+            custody: false,
+            condition: Condition::Live,
+            behind: None,
+            region: None,
+        }
+    }
+
+    #[test]
+    fn overflow_pages_unsanitized_thing_and_oob_ids_fail_closed() {
+        let mut model = Model::new(100);
+        let root = ROOT;
+        let member = Member::first(root);
+        let table = model.make_table(root, 4, 4).unwrap();
+        let rights = Rights::READ;
+        let marks = Marks::default();
+
+        // pages = u64::MAX - 1 must return Exhausted rather than wrapping to 0.
+        let mut huge = memory_thing(root, u64::MAX - 1);
+        assert_eq!(
+            model.make(member, table, huge, rights, marks),
+            Err(Refusal::Exhausted)
+        );
+        huge.pages = u64::MAX;
+        assert_eq!(
+            model.make(member, table, huge, rights, marks),
+            Err(Refusal::Exhausted)
+        );
+
+        // Unsanitized Thing metadata must be rejected with Denied.
+        let mut gone = memory_thing(root, 1);
+        gone.condition = Condition::Gone;
+        assert_eq!(
+            model.make(member, table, gone, rights, marks),
+            Err(Refusal::Denied)
+        );
+        let mut bad_behind = memory_thing(root, 1);
+        bad_behind.behind = Some(999);
+        assert_eq!(
+            model.make(member, table, bad_behind, rights, marks),
+            Err(Refusal::Denied)
+        );
+        let mut bad_region = memory_thing(root, 1);
+        bad_region.region = Some(root);
+        assert_eq!(
+            model.make(member, table, bad_region, rights, marks),
+            Err(Refusal::Denied)
+        );
+
+        // Out-of-bounds table and object IDs must return typed Refusal instead of panicking.
+        assert_eq!(
+            model.make(member, 999, memory_thing(root, 1), rights, marks),
+            Err(Refusal::NoTable)
+        );
+        assert_eq!(model.void(999), Err(Refusal::Stale));
+        assert_eq!(model.give_back(999), Err(Refusal::Stale));
     }
 }
