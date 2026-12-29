@@ -200,9 +200,13 @@ impl ApPlan {
         let page = allocate(1, PAGE_LIMIT)
             .filter(|&p| below(p, PAGE, PAGE_LIMIT))
             .ok_or(SmpRefusal::NoPage)?;
-        let stacks = allocate((self.stack_bytes() / PAGE) as usize, STACK_LIMIT)
-            .filter(|&s| below(s, self.stack_bytes(), STACK_LIMIT))
+        let stack_bytes = self.stack_bytes();
+        let stacks = allocate((stack_bytes / PAGE) as usize, STACK_LIMIT)
+            .filter(|&s| below(s, stack_bytes, STACK_LIMIT))
             .ok_or(SmpRefusal::NoPage)?;
+        if page < stacks + stack_bytes && stacks < page + PAGE {
+            return Err(SmpRefusal::NoPage);
+        }
         self.page = page;
         self.stacks = stacks;
         Ok(self)
@@ -376,4 +380,28 @@ pub fn smp_line(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn reserve_rejects_overlapping_trampoline_and_stacks() {
+        let plan = ApPlan {
+            ids: [0; MAX_APS],
+            count: 1,
+            clock: None,
+            page: 0,
+            stacks: 0,
+        };
+        // Return the exact same address for the startup page and the AP stack block.
+        let mut calls = 0usize;
+        let res = plan.reserve(|_pages, _below| {
+            calls += 1;
+            Some(0x8000)
+        });
+        assert_eq!(res, Err(SmpRefusal::NoPage));
+        assert_eq!(calls, 2);
+    }
 }

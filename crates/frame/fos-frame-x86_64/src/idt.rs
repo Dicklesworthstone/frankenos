@@ -60,7 +60,7 @@ impl IdtEntry {
     /// Encode a 64-bit kernel interrupt gate targeting `handler` in segment `cs_selector`.
     /// Rejects non-canonical handler addresses and out-of-range IST slots (`0..=7`).
     pub const fn interrupt_gate(handler: u64, cs_selector: u16, ist: u8) -> Option<Self> {
-        if !is_canonical_48(handler) || ist > 7 || cs_selector == 0 {
+        if !is_canonical_48(handler) || ist > 7 || cs_selector == 0 || (cs_selector & 0x7) != 0 {
             return None;
         }
         Some(Self {
@@ -158,5 +158,23 @@ pub const fn validate_return_rip(rip: u64, user_mode: bool) -> bool {
         rip < 0x0000_8000_0000_0000
     } else {
         true
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn interrupt_gate_rejects_null_ldt_and_non_ring0_selectors() {
+        let handler = 0xFFFF_8000_0010_0000;
+        for bad in [0x0000, 0x0001, 0x0002, 0x0003, 0x0004, 0x000C, 0x000B] {
+            assert_eq!(
+                IdtEntry::interrupt_gate(handler, bad, 0),
+                None,
+                "selector {bad:#x} must be rejected"
+            );
+        }
+        assert!(IdtEntry::interrupt_gate(handler, 0x0008, 0).is_some());
     }
 }

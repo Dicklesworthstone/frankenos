@@ -87,6 +87,25 @@ impl PixelFormat {
         }
     }
 
+    /// Decode UEFI GOP `PixelFormat` + `EFI_PIXEL_BITMASK` (including `ReservedMask`) fail-closed.
+    /// Rejects `PixelBltOnly`, unknown discriminants, 24bpp modes (`reserved_mask == 0`), and
+    /// non-8-bit or overlapping bitmasks.
+    pub const fn from_uefi_with_reserved(
+        raw_format: u32,
+        red_mask: u32,
+        green_mask: u32,
+        blue_mask: u32,
+        reserved_mask: u32,
+    ) -> Result<Self, FbError> {
+        if raw_format == UEFI_PIXEL_BITMASK {
+            let expected_reserved = !(red_mask | green_mask | blue_mask);
+            if byte_lane_shift(reserved_mask).is_none() || reserved_mask != expected_reserved {
+                return Err(FbError::UnsupportedFormat);
+            }
+        }
+        Self::from_uefi(raw_format, red_mask, green_mask, blue_mask)
+    }
+
     /// Encode an `(r, g, b)` triple into a 32-bit little-endian framebuffer pixel.
     pub const fn encode_rgb(self, r: u8, g: u8, b: u8) -> u32 {
         match self {
@@ -201,7 +220,14 @@ impl FramebufferInfo {
         let Some(end) = self.base.checked_add(aligned_size) else {
             return Err(FbError::AddressOverflow);
         };
-        if !is_canonical_48(self.base) || !is_canonical_48(end - 1) {
+        // UEFI physical GOP framebuffers must lie in the lower canonical half (bit 47..63 clear);
+        // upper-half canonical virtual addresses are never valid physical addresses.
+        const PHYS_LIMIT: u64 = 1u64 << 47;
+        if self.base >= PHYS_LIMIT
+            || end > PHYS_LIMIT
+            || !is_canonical_48(self.base)
+            || !is_canonical_48(end - 1)
+        {
             return Err(FbError::NonCanonical);
         }
         // Automatically use 2x integer scaling on HiDPI panels (e.g., 3000x2000 Surface Book)
@@ -1146,3 +1172,43 @@ const FONT_8X16: [[u8; 16]; 95] = [
     // 0x7E '~'
     [0x00,0x00,0x76,0xDC,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00],
 ];
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn validate_rejects_upper_half_canonical_addresses_and_24bpp_bitmask() {
+        let info = FramebufferInfo {
+            base: 0xFFFF_8000_0000_0000,
+            size: 1024 * 768 * 4,
+            width: 1024,
+            height: 768,
+            stride: 1024,
+            format: PixelFormat::Bgrx8888,
+        };
+        assert_eq!(info.validate(), Err(FbError::NonCanonical));
+
+        // 24bpp PixelBitMask (reserved_mask == 0) must be rejected; 32bpp with unused top lane accepted.
+        assert_eq!(
+            PixelFormat::from_uefi_with_reserved(
+                UEFI_PIXEL_BITMASK,
+                0x0000_00FF,
+                0x0000_FF00,
+                0x00FF_0000,
+                0,
+            ),
+            Err(FbError::UnsupportedFormat)
+        );
+        assert!(
+            PixelFormat::from_uefi_with_reserved(
+                UEFI_PIXEL_BITMASK,
+                0x0000_00FF,
+                0x0000_FF00,
+                0x00FF_0000,
+                0xFF00_0000,
+            )
+            .is_ok()
+        );
+    }
+}

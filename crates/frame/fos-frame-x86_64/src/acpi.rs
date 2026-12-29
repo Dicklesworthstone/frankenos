@@ -292,6 +292,9 @@ fn walk<'a>(
     mut each: impl FnMut(&[u8], &dyn Fn() -> Result<&'a [u8], TableError>),
 ) -> Result<(), AcpiError> {
     let fetch = |at: u64, len: usize| {
+        if at == 0 {
+            return None;
+        }
         at.checked_add(len as u64)
             .and_then(|_| read(at, len))
             .filter(|bytes| bytes.len() == len)
@@ -591,7 +594,10 @@ pub fn parse_madt(t: &[u8]) -> Result<Madt, TableError> {
                     address: u32_at(e, 4).unwrap_or(0),
                     gsi_base: u32_at(e, 8).unwrap_or(0),
                 };
-                if io.address == 0 || !io.address.is_multiple_of(16) {
+                if io.address == 0
+                    || !io.address.is_multiple_of(16)
+                    || io.address.checked_add(32).is_none()
+                {
                     return Err(TableError::Value(field(4)));
                 }
                 if madt.io_apics().iter().any(|o| o.id == io.id) {
@@ -684,7 +690,7 @@ pub fn parse_madt(t: &[u8]) -> Result<Madt, TableError> {
         }
         off += len;
     }
-    if lapic.0 == 0 || !lapic.0.is_multiple_of(4096) {
+    if lapic.0 == 0 || !lapic.0.is_multiple_of(4096) || lapic.0.checked_add(4096).is_none() {
         return Err(TableError::Value(lapic.1));
     }
     madt.lapic = lapic.0;
@@ -718,9 +724,14 @@ pub fn parse_fadt(t: &[u8]) -> Result<Fadt, TableError> {
     // 4-byte counter must lie wholly in the port range, or be aligned in
     // memory.
     let pm_timer = match gas(t, 208).filter(|_| revision >= 3) {
-        Some((space, _, _, address)) if address != 0 => {
+        Some((space, width, offset, address)) if address != 0 => {
             let fits = match space {
-                0 => address.is_multiple_of(4),
+                0 => {
+                    address.is_multiple_of(4)
+                        && address.checked_add(4).is_some()
+                        && width == 32
+                        && offset == 0
+                }
                 1 => address <= 0xFFFC,
                 _ => false,
             };
@@ -796,7 +807,7 @@ pub fn parse_hpet(t: &[u8]) -> Result<Hpet, TableError> {
     if space != 0 {
         return Err(TableError::Value(40));
     }
-    if address == 0 || !address.is_multiple_of(1024) {
+    if address == 0 || !address.is_multiple_of(1024) || address.checked_add(1024).is_none() {
         return Err(TableError::Value(44));
     }
     let page_protection = t[55] & 0x0F;
@@ -943,5 +954,27 @@ const fn space(id: u8) -> &'static str {
         0 => "mem",
         1 => "io",
         _ => "pci",
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn walk_refuses_null_rsdp_without_invoking_reader_and_hpet_rejects_wraparound() {
+        let res = discover(0, |_at, _len| {
+            panic!("reader must not be invoked for null physical address 0");
+        });
+        assert_eq!(res, Err(AcpiError::Unreadable(0)));
+
+        // HPET base 0xFFFF_FFFF_FFFF_FC00 is 1024-aligned but wraps u64 on +1024.
+        let mut hpet = [0u8; 56];
+        hpet[0..4].copy_from_slice(b"HPET");
+        hpet[4..8].copy_from_slice(&56u32.to_le_bytes());
+        hpet[36..40].copy_from_slice(&0x8086_0001u32.to_le_bytes());
+        hpet[40] = 0; // System Memory
+        hpet[44..52].copy_from_slice(&0xFFFF_FFFF_FFFF_FC00u64.to_le_bytes());
+        assert_eq!(parse_hpet(&hpet), Err(TableError::Value(44)));
     }
 }

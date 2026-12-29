@@ -79,10 +79,10 @@ pub const SYSRET: u64 = LEAVE + 16;
 /// The address in the first part of what every part has there, for the pages that all of
 /// them share. Any other address stays as it is.
 pub const fn in_first(address: u64) -> u64 {
-    if address < BASE {
-        address
-    } else {
+    if processor_at(address).is_some() {
         BASE + (address - BASE) % PART_BYTES
+    } else {
+        address
     }
 }
 
@@ -278,5 +278,20 @@ impl EntryTables {
             && lower
             && (leaves.enumerate())
                 .all(|(at, &leaf)| Self::leaf(at, behind).is_ok_and(|want| same(leaf, want)))
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn in_first_leaves_addresses_past_entry_region_unchanged() {
+        let past_end = BASE + CPUS as u64 * PART_BYTES + 0x1234;
+        assert_eq!(processor_at(past_end), None);
+        assert_eq!(in_first(past_end), past_end);
+        let in_cpu_1 = at(1, PartPage::Text) + 0x40;
+        assert_eq!(processor_at(in_cpu_1), Some(1));
+        assert_eq!(in_first(in_cpu_1), at(0, PartPage::Text) + 0x40);
     }
 }
