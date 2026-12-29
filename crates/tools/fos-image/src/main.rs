@@ -439,9 +439,38 @@ fn cmd_build(args: &[String]) -> Result<(), (u8, String)> {
         let out = out_path.ok_or_else(|| release_fail(ReleaseError::MissingInput("--out")))?;
         validate_disposable_target(&out)
             .map_err(|e| release_fail(ReleaseError::InvalidArgument(e.to_string())))?;
+        let precheck_new_output = |path: &Path, flag: &str| -> Result<(), (u8, String)> {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+                && !fs::metadata(parent).is_ok_and(|m| m.is_dir())
+            {
+                return Err(release_fail(ReleaseError::InvalidArgument(format!(
+                    "{flag} parent directory `{}` does not exist",
+                    parent.display()
+                ))));
+            }
+            match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Ok(_) => Err(release_fail(ReleaseError::InvalidArgument(format!(
+                    "{flag} output `{}` already exists; refusing to overwrite",
+                    path.display()
+                )))),
+                Err(e) => Err(release_fail(ReleaseError::InvalidArgument(format!(
+                    "stat {flag} `{}`: {e}",
+                    path.display()
+                )))),
+            }
+        };
+        precheck_new_output(&out, "--out")?;
         if let Some(rec_path) = record_out_path.as_deref() {
             validate_disposable_json_target(rec_path)
                 .map_err(|e| release_fail(ReleaseError::InvalidArgument(e.to_string())))?;
+            if rec_path == out.as_path() {
+                return Err(release_fail(ReleaseError::InvalidArgument(
+                    "--record-out must differ from --out".into(),
+                )));
+            }
+            precheck_new_output(rec_path, "--record-out")?;
         }
         let efi_p = efi_path.ok_or_else(|| release_fail(ReleaseError::MissingInput("--efi")))?;
         let efi_pin = expected_efi

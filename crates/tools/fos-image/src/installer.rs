@@ -23,8 +23,8 @@ use crate::candidate::{
 use crate::ed25519_sign::public_key_from_seed;
 use crate::gpt::validate_gpt_image;
 use crate::journal::{
-    JOURNAL_MAGIC, JOURNAL_SEG0_OFFSET, JOURNAL_SEG1_OFFSET, JOURNAL_SEGMENT_BYTES, JournalState,
-    SlotId,
+    ColdUpdateJournal, DEFAULT_TRIAL_ATTEMPTS, JOURNAL_MAGIC, JOURNAL_SEG0_OFFSET,
+    JOURNAL_SEG1_OFFSET, JOURNAL_SEGMENT_BYTES, JournalState, SlotId,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -512,6 +512,7 @@ fn cold_journal_slot_status(
     image: &[u8],
     cold_offset: usize,
     cold_len: usize,
+    journal_key: Option<&[u8; 32]>,
 ) -> Result<(SlotId, JournalState, SlotId), InstallerError> {
     let min_len = JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES;
     if cold_len < min_len || cold_offset.saturating_add(cold_len) > image.len() {
@@ -523,8 +524,34 @@ fn cold_journal_slot_status(
     let mut best: Option<(u64, SlotId, JournalState, SlotId)> = None;
     for (seg_idx, off) in [(0usize, JOURNAL_SEG0_OFFSET), (1usize, JOURNAL_SEG1_OFFSET)] {
         let seg = &part[off..off + JOURNAL_SEGMENT_BYTES];
-        if seg[0..8] != JOURNAL_MAGIC {
+        // Only an all-zero sector is legitimately unwritten; any non-zero torn sector
+        // MUST fail closed rather than silently falling back to an older segment.
+        if seg.iter().all(|&b| b == 0) {
             continue;
+        }
+        if let Some(key) = journal_key {
+            let j = ColdUpdateJournal::decode_segment(seg, key)
+                .map_err(|e| InstallerError::VerificationFailed(e.to_string()))?;
+            if (j.generation % 2) as usize != seg_idx {
+                return Err(InstallerError::VerificationFailed(format!(
+                    "COLD-JOURNAL segment {seg_idx} generation {} parity mismatch",
+                    j.generation
+                )));
+            }
+            if best.is_none_or(|(best_gen, _, _, _)| j.generation > best_gen) {
+                best = Some((j.generation, j.committed_slot, j.state, j.candidate_slot));
+            }
+            continue;
+        }
+        if seg[0..8] != JOURNAL_MAGIC {
+            return Err(InstallerError::VerificationFailed(format!(
+                "COLD-JOURNAL segment {seg_idx} is non-zero with invalid magic"
+            )));
+        }
+        if seg[480..512].iter().all(|&b| b == 0) {
+            return Err(InstallerError::VerificationFailed(format!(
+                "COLD-JOURNAL segment {seg_idx} has all-zero MAC"
+            )));
         }
         let generation = u64::from_le_bytes(seg[8..16].try_into().unwrap_or([0; 8]));
         if generation == 0 {
@@ -553,11 +580,67 @@ fn cold_journal_slot_status(
             .map_err(|e| InstallerError::VerificationFailed(e.to_string()))?;
         let _previous_slot = SlotId::from_u8(seg[27])
             .map_err(|e| InstallerError::VerificationFailed(e.to_string()))?;
-        if seg[31] > 1 {
-            return Err(InstallerError::VerificationFailed(format!(
-                "COLD-JOURNAL segment has invalid outstanding_boot flag {}",
-                seg[31]
-            )));
+        let required_healthy_boots = seg[28];
+        let remaining_attempts = seg[29];
+        let healthy_credits = seg[30];
+        let outstanding_boot = match seg[31] {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(InstallerError::VerificationFailed(format!(
+                    "COLD-JOURNAL segment has invalid outstanding_boot flag {other}"
+                )));
+            }
+        };
+        let trial_id = u64::from_le_bytes(seg[64..72].try_into().unwrap_or([0; 8]));
+        let candidate_digest = &seg[72..104];
+        let excluded_trial_id = u64::from_le_bytes(seg[104..112].try_into().unwrap_or([0; 8]));
+        let excluded_digest = &seg[112..144];
+        if excluded_trial_id == 0 && excluded_digest.iter().any(|&b| b != 0) {
+            return Err(InstallerError::VerificationFailed(
+                "COLD-JOURNAL segment has excluded digest without failed trial ID".into(),
+            ));
+        }
+        if state != JournalState::Trial {
+            if trial_id != 0
+                || required_healthy_boots != 0
+                || remaining_attempts != 0
+                || healthy_credits != 0
+                || outstanding_boot
+            {
+                return Err(InstallerError::VerificationFailed(
+                    "COLD-JOURNAL non-trial segment carries trial ID or counters".into(),
+                ));
+            }
+        } else {
+            if trial_id == 0 || candidate_digest.iter().all(|&b| b == 0) {
+                return Err(InstallerError::VerificationFailed(
+                    "COLD-JOURNAL trial segment missing trial ID or candidate digest".into(),
+                ));
+            }
+            if !(1..=DEFAULT_TRIAL_ATTEMPTS).contains(&required_healthy_boots) {
+                return Err(InstallerError::VerificationFailed(
+                    "COLD-JOURNAL trial segment has invalid required_healthy_boots".into(),
+                ));
+            }
+            let accounted = u16::from(remaining_attempts)
+                + u16::from(healthy_credits)
+                + u16::from(outstanding_boot);
+            if healthy_credits >= required_healthy_boots
+                || accounted > u16::from(DEFAULT_TRIAL_ATTEMPTS)
+                || (remaining_attempts < DEFAULT_TRIAL_ATTEMPTS
+                    && !outstanding_boot
+                    && healthy_credits == 0)
+            {
+                return Err(InstallerError::VerificationFailed(
+                    "COLD-JOURNAL trial counters do not match spent attempts".into(),
+                ));
+            }
+            if candidate_slot == committed_slot {
+                return Err(InstallerError::VerificationFailed(
+                    "COLD-JOURNAL trial segment targets committed slot".into(),
+                ));
+            }
         }
         if seg[184..480].iter().any(|&b| b != 0) {
             return Err(InstallerError::VerificationFailed(
@@ -774,6 +857,44 @@ pub fn install_to_disposable_image(
     provisioning: &HostProvisioningBundle,
     cut: InstallCutStage,
 ) -> Result<(), InstallerError> {
+    install_to_disposable_image_inner(
+        target_img,
+        provisioning_sidecar,
+        built,
+        provisioning,
+        cut,
+        None,
+    )
+}
+
+/// Authenticated variant of [`install_to_disposable_image`] that verifies the HMAC-SHA256
+/// tag on every non-zero `COLD-JOURNAL` segment before mutating inactive `SLOT-B`.
+pub fn install_to_disposable_image_authenticated(
+    target_img: &Path,
+    provisioning_sidecar: &Path,
+    built: &BuiltImage,
+    provisioning: &HostProvisioningBundle,
+    cut: InstallCutStage,
+    journal_key: &[u8; 32],
+) -> Result<(), InstallerError> {
+    install_to_disposable_image_inner(
+        target_img,
+        provisioning_sidecar,
+        built,
+        provisioning,
+        cut,
+        Some(journal_key),
+    )
+}
+
+fn install_to_disposable_image_inner(
+    target_img: &Path,
+    provisioning_sidecar: &Path,
+    built: &BuiltImage,
+    provisioning: &HostProvisioningBundle,
+    cut: InstallCutStage,
+    journal_key: Option<&[u8; 32]>,
+) -> Result<(), InstallerError> {
     validate_disposable_target(target_img)?;
     validate_disposable_path(provisioning_sidecar, &["json"])?;
     if cut == InstallCutStage::BeforeWrite {
@@ -812,8 +933,12 @@ pub fn install_to_disposable_image(
                 let cold = dst_gpt.partition("COLD-JOURNAL").ok_or_else(|| {
                     InstallerError::VerificationFailed("existing image missing COLD-JOURNAL".into())
                 })?;
-                let (committed_slot, state, candidate_slot) =
-                    cold_journal_slot_status(&existing, cold.byte_offset(), cold.byte_len())?;
+                let (committed_slot, state, candidate_slot) = cold_journal_slot_status(
+                    &existing,
+                    cold.byte_offset(),
+                    cold.byte_len(),
+                    journal_key,
+                )?;
                 if committed_slot != SlotId::SlotA
                     || (state == JournalState::Trial && candidate_slot == SlotId::SlotB)
                 {
@@ -1223,5 +1348,53 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
         }
 
         other => Err(format!("unknown rel01-g3 case: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn cold_journal_slot_status_rejects_torn_magic_zero_mac_invalid_state_and_bad_hmac() {
+        let key = [0x42u8; 32];
+        let mut part = vec![0u8; JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES];
+        let j1 = ColdUpdateJournal::new_idle(SlotId::SlotA, [0x11; 32], 1);
+        let seg1 = j1.encode_segment(&key);
+        part[JOURNAL_SEG1_OFFSET..JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES]
+            .copy_from_slice(&seg1);
+
+        let mut j2 = j1.clone();
+        j2.generation = 2;
+        j2.committed_slot = SlotId::SlotB;
+        let seg0 = j2.encode_segment(&key);
+        part[JOURNAL_SEG0_OFFSET..JOURNAL_SEG0_OFFSET + JOURNAL_SEGMENT_BYTES]
+            .copy_from_slice(&seg0);
+
+        // Both valid segments: authenticated decode picks gen 2 (SlotB).
+        assert_eq!(
+            cold_journal_slot_status(&part, 0, part.len(), Some(&key)).unwrap(),
+            (SlotId::SlotB, JournalState::Idle, SlotId::SlotB)
+        );
+
+        // Torn magic on seg0 MUST NOT fall back to stale seg1 (SlotA).
+        let mut torn = part.clone();
+        torn[JOURNAL_SEG0_OFFSET] ^= 0xFF;
+        assert!(cold_journal_slot_status(&torn, 0, torn.len(), None).is_err());
+        assert!(cold_journal_slot_status(&torn, 0, torn.len(), Some(&key)).is_err());
+
+        // Forged MAC on seg0 fails authenticated check; all-zero MAC fails unkeyed check too.
+        let mut bad_mac = part.clone();
+        bad_mac[JOURNAL_SEG0_OFFSET + 24] = 0; // flip SlotB -> SlotA without recomputing MAC
+        assert!(cold_journal_slot_status(&bad_mac, 0, bad_mac.len(), Some(&key)).is_err());
+
+        let mut zero_mac = part.clone();
+        zero_mac[JOURNAL_SEG0_OFFSET + 480..JOURNAL_SEG0_OFFSET + 512].fill(0);
+        assert!(cold_journal_slot_status(&zero_mac, 0, zero_mac.len(), None).is_err());
+
+        // Invalid Idle segment carrying outstanding_boot == 1 fails structural validation.
+        let mut bad_state = part;
+        bad_state[JOURNAL_SEG0_OFFSET + 31] = 1;
+        assert!(cold_journal_slot_status(&bad_state, 0, bad_state.len(), None).is_err());
     }
 }
