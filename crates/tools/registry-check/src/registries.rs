@@ -4155,7 +4155,7 @@ fn is_valid_tool_source(val: &str) -> bool {
             .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
 }
 
-fn is_tokio_ecosystem_crate(name: &str) -> bool {
+pub(crate) fn is_tokio_ecosystem_crate(name: &str) -> bool {
     let norm = name.to_ascii_lowercase().replace('-', "_");
     norm == "tokio"
         || norm.starts_with("tokio_")
@@ -4215,12 +4215,53 @@ struct ParsedDevTool {
     decided: bool,
 }
 
+fn is_valid_advisory_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("RUSTSEC-") else {
+        return false;
+    };
+    let Some((year, num)) = rest.split_once('-') else {
+        return false;
+    };
+    year.len() == 4
+        && year.bytes().all(|b| b.is_ascii_digit())
+        && num.len() >= 4
+        && num.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_lock_rel_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split(['/', '\\']).collect();
+    if parts.iter().any(|p| p.is_empty() || *p == "..") {
+        return false;
+    }
+    parts.last().copied() == Some("Cargo.lock")
+}
+
+fn is_placeholder_advisory_reason(val: &str) -> bool {
+    let lower = val.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "" | "none" | "n/a" | "unknown" | "placeholder"
+    ) || lower.starts_with("todo")
+        || lower.starts_with("tbd")
+        || lower.starts_with("pending")
+        || lower.starts_with("fixme")
+}
+
 fn parse_and_validate_deps(
     text: &str,
     observed: &[DepClosureObservation],
 ) -> Result<(DepsReport, BTreeMap<String, ParsedDevTool>), RegistryFinding> {
     let doc = parse_registry(text, "deps.toml", RegistryGroup::Deps)?;
-    check_top_level_schema(&doc, RegistryGroup::Deps, &["decisions"], "decisions")?;
+    check_top_level_schema(
+        &doc,
+        RegistryGroup::Deps,
+        &["decisions", "advisory_exceptions"],
+        "decisions",
+    )?;
 
     let rows = doc
         .arrays
@@ -4641,6 +4682,142 @@ fn parse_and_validate_deps(
                 required_area,
                 RegistryReason::MissingRequiredArea,
             ));
+        }
+    }
+
+    if let Some(exc_rows) = doc.arrays.get("advisory_exceptions") {
+        let mut seen_exceptions: BTreeSet<(String, Option<String>, Option<String>)> =
+            BTreeSet::new();
+        for (idx, table) in exc_rows.iter().enumerate() {
+            let row = idx + 1;
+            let id = req_non_empty(
+                table,
+                "id",
+                RegistryGroup::Deps,
+                row,
+                RegistryReason::ParseError,
+            )?;
+            if !is_valid_advisory_id(id.trim()) {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    id,
+                    RegistryReason::ParseError,
+                ));
+            }
+            check_allowed_fields(
+                table,
+                &["id", "reason", "bead", "crate", "lock", "expires"],
+                RegistryGroup::Deps,
+                row,
+                id,
+            )?;
+            let reason = req_non_empty(
+                table,
+                "reason",
+                RegistryGroup::Deps,
+                row,
+                RegistryReason::ParseError,
+            )?;
+            if is_placeholder_advisory_reason(reason) {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    id,
+                    RegistryReason::ParseError,
+                ));
+            }
+            let bead = req_non_empty(
+                table,
+                "bead",
+                RegistryGroup::Deps,
+                row,
+                RegistryReason::ParseError,
+            )?;
+            if !is_valid_bead_id(bead.trim()) {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    id,
+                    RegistryReason::ParseError,
+                ));
+            }
+            let norm_crate = if table.fields.contains_key("crate") {
+                let crate_name = req_non_empty(
+                    table,
+                    "crate",
+                    RegistryGroup::Deps,
+                    row,
+                    RegistryReason::ParseError,
+                )?
+                .trim();
+                if !is_valid_crate_ident(crate_name) {
+                    return Err(finding(
+                        RegistryGroup::Deps,
+                        row,
+                        id,
+                        RegistryReason::ParseError,
+                    ));
+                }
+                if is_tokio_ecosystem_crate(crate_name) {
+                    return Err(finding(
+                        RegistryGroup::Deps,
+                        row,
+                        format!("{id}/{crate_name}"),
+                        RegistryReason::ForbiddenTokioCrate,
+                    ));
+                }
+                Some(crate_name.to_ascii_lowercase().replace('-', "_"))
+            } else {
+                None
+            };
+            let lock = if table.fields.contains_key("lock") {
+                let lock_path = req_non_empty(
+                    table,
+                    "lock",
+                    RegistryGroup::Deps,
+                    row,
+                    RegistryReason::ParseError,
+                )?
+                .trim();
+                if !is_valid_lock_rel_path(lock_path) {
+                    return Err(finding(
+                        RegistryGroup::Deps,
+                        row,
+                        id,
+                        RegistryReason::ParseError,
+                    ));
+                }
+                Some(lock_path.to_owned())
+            } else {
+                None
+            };
+            if table.fields.contains_key("expires") {
+                let expires = req_non_empty(
+                    table,
+                    "expires",
+                    RegistryGroup::Deps,
+                    row,
+                    RegistryReason::ParseError,
+                )?
+                .trim();
+                if !is_valid_iso_date(expires) {
+                    return Err(finding(
+                        RegistryGroup::Deps,
+                        row,
+                        id,
+                        RegistryReason::ParseError,
+                    ));
+                }
+            }
+            if !seen_exceptions.insert((id.trim().to_owned(), norm_crate, lock)) {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    id,
+                    RegistryReason::DuplicateId,
+                ));
+            }
         }
     }
 

@@ -2502,6 +2502,83 @@ unsafe_digest = \"22222222222222222222222222222222222222222222222222222222222222
     }
 
     #[test]
+    fn gov06_deps_advisory_exceptions_schema_matches_advisory_audit() {
+        use crate::registries::check_deps_text;
+
+        let deps = fs::read_to_string(repo_root().join("registries/deps.toml")).expect("deps.toml");
+
+        let valid = format!(
+            "{deps}\n[[advisory_exceptions]]\n\
+             id = \"RUSTSEC-2026-0620\"\n\
+             crate = \"curve25519-dalek\"\n\
+             lock = \"crates/services/ffsd/Cargo.lock\"\n\
+             expires = \"2027-01-28\"\n\
+             reason = \"nats signing code is unreferenced\"\n\
+             bead = \"fos-h114l\"\n"
+        );
+        assert!(
+            check_deps_text(&valid, &[]).is_ok(),
+            "valid [[advisory_exceptions]] row should be accepted"
+        );
+
+        for (label, row, expected_reason) in [
+            (
+                "bad-id",
+                "id = \"CVE-2026-0620\"\nreason = \"not reached\"\nbead = \"fos-h114l\"\n",
+                RegistryReason::ParseError,
+            ),
+            (
+                "placeholder-reason",
+                "id = \"RUSTSEC-2026-0620\"\nreason = \"TODO\"\nbead = \"fos-h114l\"\n",
+                RegistryReason::ParseError,
+            ),
+            (
+                "bad-bead",
+                "id = \"RUSTSEC-2026-0620\"\nreason = \"not reached\"\nbead = \"bad-id\"\n",
+                RegistryReason::ParseError,
+            ),
+            (
+                "bad-expires",
+                "id = \"RUSTSEC-2026-0620\"\nreason = \"not reached\"\nbead = \"fos-h114l\"\nexpires = \"2026-02-31\"\n",
+                RegistryReason::ParseError,
+            ),
+            (
+                "escaping-lock",
+                "id = \"RUSTSEC-2026-0620\"\nreason = \"not reached\"\nbead = \"fos-h114l\"\nlock = \"../Cargo.lock\"\n",
+                RegistryReason::ParseError,
+            ),
+            (
+                "unknown-field",
+                "id = \"RUSTSEC-2026-0620\"\nreason = \"not reached\"\nbead = \"fos-h114l\"\nextra = \"nope\"\n",
+                RegistryReason::UnsupportedSchema,
+            ),
+            (
+                "tokio-crate",
+                "id = \"RUSTSEC-2026-0620\"\ncrate = \"tokio\"\nreason = \"not reached\"\nbead = \"fos-h114l\"\n",
+                RegistryReason::ForbiddenTokioCrate,
+            ),
+        ] {
+            let bad = format!("{deps}\n[[advisory_exceptions]]\n{row}");
+            assert_eq!(
+                check_deps_text(&bad, &[]).unwrap_err().reason,
+                expected_reason,
+                "case {label}"
+            );
+        }
+
+        let dup = format!(
+            "{deps}\n[[advisory_exceptions]]\n\
+             id = \"RUSTSEC-2026-0620\"\ncrate = \"curve25519-dalek\"\nreason = \"first\"\nbead = \"fos-h114l\"\n\n\
+             [[advisory_exceptions]]\n\
+             id = \"RUSTSEC-2026-0620\"\ncrate = \"curve25519_dalek\"\nreason = \"dup\"\nbead = \"fos-h114l\"\n"
+        );
+        assert_eq!(
+            check_deps_text(&dup, &[]).unwrap_err().reason,
+            RegistryReason::DuplicateId
+        );
+    }
+
+    #[test]
     fn gov09_g2_dev_tool_rows_and_genmc_record_refusal() {
         use crate::registries::{GenmcToolsReport, check_deps_text, check_genmc_record_text};
 

@@ -35,9 +35,11 @@ NATIVE_GUEST_SPECS = (
 )
 
 HOSTED_SERVICE_MANIFESTS = (
+    ("crates/services/atlasd/Cargo.toml", "Hosted", "host"),
     ("crates/services/hosted-plane/Cargo.toml", "Hosted", "host"),
     ("crates/services/depotd/Cargo.toml", "Hosted", "host"),
     ("crates/services/ffsd/Cargo.toml", "Hosted", "host"),
+    ("crates/sys/fos-frame-unwind/Cargo.toml", "Hosted", "host"),
     ("crates/tools/fos-image/Cargo.toml", "Hosted", "host"),
     ("crates/tools/fos-sh/Cargo.toml", "Hosted", "host"),
     ("crates/tools/fos-utils/Cargo.toml", "Hosted", "host"),

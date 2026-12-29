@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::registries::AUTHORIZED_DRIVER_HOSTS;
+use crate::registries::{AUTHORIZED_DRIVER_HOSTS, is_tokio_ecosystem_crate};
 use crate::toml;
 
 /// Plan §§5.3 & 32.1 architectural placement layer for a workspace package.
@@ -2870,6 +2870,14 @@ fn is_layer_import_allowed(
     let dst_pkg = package_name_from_ident(dst_ident);
     let dst_layer = classify_layer(dst_ident);
 
+    // Doctrine C2: nothing from the Tokio ecosystem is admissible anywhere.
+    if !matches!(src_layer, PlacementLayer::External) && is_tokio_ecosystem_crate(dst_ident) {
+        return Err((
+            PlacementReason::ForbiddenLayerImport,
+            "c2-no-tokio-ecosystem".to_owned(),
+        ));
+    }
+
     match src_layer {
         PlacementLayer::Reference => {
             if is_std_facade_crate(dst_ident) {
@@ -3828,6 +3836,33 @@ pub fn check_workspace_placement(
                 violation,
             });
         };
+
+        // Doctrine C2: reject any Tokio-ecosystem crate declared directly in Cargo metadata,
+        // even if no source file imports it yet. Emits nothing on Tokio-free targets.
+        if !matches!(layer, PlacementLayer::External) {
+            let fallback_unit = SourceFileUnit {
+                rel_path: format!("{}/Cargo.toml", target.package),
+                module_path: "crate".to_owned(),
+                source: String::new(),
+            };
+            let anchor_file = target.files.first().unwrap_or(&fallback_unit);
+            for dep in &target.declared_deps {
+                if is_tokio_ecosystem_crate(dep) {
+                    push_record(
+                        anchor_file,
+                        1,
+                        "cargo_dep",
+                        format!("{}->{}", target.package, dep),
+                        None,
+                        false,
+                        None,
+                        false,
+                        "c2-no-tokio-ecosystem".to_owned(),
+                        Some(PlacementReason::ForbiddenLayerImport),
+                    );
+                }
+            }
+        }
 
         for (file, facts) in target.files.iter().zip(all_facts.iter()) {
             let is_crate_root = file.module_path == "crate" || file.module_path.is_empty();
@@ -5269,5 +5304,85 @@ vec!(fos_nucleus_object, ObjectManager);
 "#,
         );
         assert!(!r8b.passed(), "C8 vec! shadow must be caught");
+    }
+
+    #[test]
+    fn service_or_tool_rejects_tokio_ecosystem_imports_and_declared_deps() {
+        let manifest = PlacementBoundaryManifest::canonical_g1();
+
+        let service_with_tokio_use = TargetPlacementUnit {
+            package: "atlasd".to_owned(),
+            target_name: "atlasd".to_owned(),
+            target_kind: "lib".to_owned(),
+            embedding: "Hosted".to_owned(),
+            target_triple: "host".to_owned(),
+            declared_deps: BTreeSet::from(["tokio".to_owned()]),
+            files: vec![SourceFileUnit {
+                rel_path: "crates/services/atlasd/src/lib.rs".to_owned(),
+                module_path: "crate".to_owned(),
+                source: "use tokio::runtime::Runtime;\n".to_owned(),
+            }],
+            expanded: false,
+        };
+        let r_use = check_workspace_placement(&manifest, &[service_with_tokio_use]);
+        assert!(!r_use.passed(), "tokio import in ServiceOrTool must fail");
+        assert!(
+            r_use.findings.iter().any(|f| {
+                f.reason == PlacementReason::ForbiddenLayerImport
+                    && f.owner == "c2-no-tokio-ecosystem"
+            }),
+            "expected c2-no-tokio-ecosystem finding, got {:?}",
+            r_use.findings
+        );
+
+        let service_with_cargo_only_reqwest = TargetPlacementUnit {
+            package: "atlasd".to_owned(),
+            target_name: "atlasd".to_owned(),
+            target_kind: "lib".to_owned(),
+            embedding: "Hosted".to_owned(),
+            target_triple: "host".to_owned(),
+            declared_deps: BTreeSet::from(["reqwest".to_owned()]),
+            files: vec![SourceFileUnit {
+                rel_path: "crates/services/atlasd/src/lib.rs".to_owned(),
+                module_path: "crate".to_owned(),
+                source: "pub fn ok() -> usize { 1 }\n".to_owned(),
+            }],
+            expanded: false,
+        };
+        let r_dep = check_workspace_placement(&manifest, &[service_with_cargo_only_reqwest]);
+        assert!(
+            !r_dep.passed(),
+            "Cargo-only Tokio-ecosystem dep must fail closed"
+        );
+        assert!(
+            r_dep
+                .findings
+                .iter()
+                .any(|f| f.reason == PlacementReason::ForbiddenLayerImport
+                    && f.edge == "atlasd->reqwest"),
+            "expected atlasd->reqwest finding, got {:?}",
+            r_dep.findings
+        );
+
+        let clean_service = TargetPlacementUnit {
+            package: "atlasd".to_owned(),
+            target_name: "atlasd".to_owned(),
+            target_kind: "lib".to_owned(),
+            embedding: "Hosted".to_owned(),
+            target_triple: "host".to_owned(),
+            declared_deps: BTreeSet::from(["fsqlite".to_owned()]),
+            files: vec![SourceFileUnit {
+                rel_path: "crates/services/atlasd/src/lib.rs".to_owned(),
+                module_path: "crate".to_owned(),
+                source: "use fsqlite::Connection;\n".to_owned(),
+            }],
+            expanded: false,
+        };
+        let r_clean = check_workspace_placement(&manifest, &[clean_service]);
+        assert!(
+            r_clean.passed(),
+            "non-Tokio service dep should remain allowed: {:?}",
+            r_clean.findings
+        );
     }
 }
