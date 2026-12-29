@@ -159,6 +159,9 @@ fn cmd_scenario() -> Result<(), String> {
 /// Race whole-object revocation, selective revocation, and consumer close with
 /// concurrent grant publication and stalled DMA (`fos-heu`, `fos-58i`, §7.5).
 fn cmd_revocation_race(mappings: usize) -> Result<(), String> {
+    if mappings == 0 {
+        return Err("revocation-race requires mappings >= 1".into());
+    }
     let mut budget = AllocBudget::unlimited();
     let shared = Arc::new(
         AtomicRevocationObject::try_new(mappings, &mut budget)
@@ -450,6 +453,9 @@ fn cmd_gen_exhaust() -> Result<(), String> {
 /// Deterministic seeded fuzz of handle calls asserting zero rights gain (FOS-INV-03),
 /// authority enforcement (FOS-INV-02), chain depth bound, and census invariants (`fos-93u`).
 fn cmd_fuzz_rights(steps: usize, seed: u64) -> Result<(), String> {
+    if steps == 0 {
+        return Err("fuzz-rights requires steps >= 1".into());
+    }
     let mut budget = AllocBudget::unlimited();
     let mut rng = SplitMix64(seed);
     let mut ledger = SimpleRegionLedger::new_root(1024, 1024, 2048, true, &mut budget)
@@ -2419,6 +2425,9 @@ fn descriptor_scm_rights(steps: &mut Steps) -> Result<(), String> {
 /// `exec_cloexec`, `fork_process`, `SCM_RIGHTS`, selective & whole-object revocation, verifying
 /// zero rights gains, zero active mappings on revoked objects, and strict stale-handle refusal.
 fn cmd_descriptor_alias_fuzz(steps: usize, seed: u64) -> Result<(), String> {
+    if steps == 0 {
+        return Err("descriptor-alias-fuzz requires steps >= 1".into());
+    }
     let mut rng = SplitMix64(seed);
     let mut budget = AllocBudget::unlimited();
     let mut ledger = SimpleRegionLedger::new_root(1024, 1024, 1024, true, &mut budget)
@@ -2817,11 +2826,52 @@ fn cmd_descriptor_alias_fuzz(steps: usize, seed: u64) -> Result<(), String> {
     dm.verify_invariants()
         .map_err(|e| format!("final descriptor invariant failed: {e:?}"))?;
     let census = mgr.census();
+    if rights_gains != 0 {
+        return Err(format!(
+            "descriptor-alias-fuzz detected {rights_gains} rights gain(s)"
+        ));
+    }
+    if census.active_consumers_on_revoked_objects != 0
+        || census.active_consumers_on_revoked_cells != 0
+        || census.unclaimed_tickets_on_removed_consumers != 0
+    {
+        return Err(format!(
+            "descriptor-alias-fuzz final census invariant failed: {census:?}"
+        ));
+    }
     println!(
         "{{\"check\":\"descriptor-alias-fuzz\",\"status\":\"passed\",\"steps\":{steps},\"seed\":{seed},\"accepted\":{accepted},\"refused\":{refused},\"forks\":{forks},\"scm_transfers\":{scm_transfers},\"stale_refusals\":{stale_refusals},\"revoked_refusals\":{revoked_refusals},\"rights_gains\":{rights_gains},\"revoked_object_mappings\":{},\"revoked_cell_mappings\":{}}}",
         census.active_consumers_on_revoked_objects, census.active_consumers_on_revoked_cells
     );
     Ok(())
+}
+
+fn parse_optional_usize(
+    args: &[String],
+    idx: usize,
+    name: &str,
+    default: usize,
+) -> Result<usize, String> {
+    match args.get(idx) {
+        None => Ok(default),
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| format!("invalid {name} argument: {raw:?}")),
+    }
+}
+
+fn parse_optional_u64(
+    args: &[String],
+    idx: usize,
+    name: &str,
+    default: u64,
+) -> Result<u64, String> {
+    match args.get(idx) {
+        None => Ok(default),
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| format!("invalid {name} argument: {raw:?}")),
+    }
 }
 
 fn main() -> ExitCode {
@@ -2842,37 +2892,21 @@ fn main() -> ExitCode {
         }
         Some("descriptor-scm-rights") => run_steps("descriptor-scm-rights", descriptor_scm_rights),
         Some("descriptor-alias-fuzz") => {
-            let steps = args
-                .get(2)
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(2_000);
-            let seed = args
-                .get(3)
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0x37CC_2026);
-            cmd_descriptor_alias_fuzz(steps, seed)
+            parse_optional_usize(&args, 2, "steps", 2_000).and_then(|steps| {
+                parse_optional_u64(&args, 3, "seed", 0x37CC_2026)
+                    .and_then(|seed| cmd_descriptor_alias_fuzz(steps, seed))
+            })
         }
         Some("scenario") => cmd_scenario(),
         Some("revocation-race") => {
-            let n = args
-                .get(2)
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(5_000);
-            cmd_revocation_race(n)
+            parse_optional_usize(&args, 2, "mappings", 5_000).and_then(cmd_revocation_race)
         }
         Some("rehome") => cmd_rehome(),
         Some("gen-exhaust") => cmd_gen_exhaust(),
-        Some("fuzz-rights") => {
-            let steps = args
-                .get(2)
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(10_000);
-            let seed = args
-                .get(3)
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0x5EED_0001);
-            cmd_fuzz_rights(steps, seed)
-        }
+        Some("fuzz-rights") => parse_optional_usize(&args, 2, "steps", 10_000).and_then(|steps| {
+            parse_optional_u64(&args, 3, "seed", 0x5EED_0001)
+                .and_then(|seed| cmd_fuzz_rights(steps, seed))
+        }),
         _ => Err(
             "usage: fos-nucleus-object <lifetime-trace|slot-reuse|lookup-checks|attenuation|selective-drain|rehome-moves|grant-race|descriptor-dup-lifecycle|descriptor-fork-inheritance|descriptor-scm-rights|descriptor-alias-fuzz [steps] [seed]|scenario|revocation-race [N]|rehome|gen-exhaust|fuzz-rights [steps] [seed]>"
                 .into(),

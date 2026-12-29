@@ -3681,3 +3681,256 @@ fn pane5_descriptor_ensure_slot_oom_and_scm_aliasing_and_max_fds() {
         .unwrap();
     assert_eq!(dm.verify_invariants(), Ok(()));
 }
+
+#[test]
+fn revoke_whole_object_resumes_draining_and_rejects_revoker_handle() {
+    let mut budget = AllocBudget::unlimited();
+    let mut ledger = SimpleRegionLedger::new_root(256, 256, 512, true, &mut budget).unwrap();
+    let r_home = ledger.open_child(0, 1, 64, 64, 128, &mut budget).unwrap();
+    let r_peer = ledger.open_child(0, 2, 64, 64, 128, &mut budget).unwrap();
+
+    let mut mgr = ObjectManager::new(true);
+    let table = mgr.create_table(1, 16, u64::MAX, &mut budget).unwrap();
+    let root = mgr
+        .create_object(
+            &mut ledger,
+            table,
+            r_home,
+            CreateOptions::memory_object(11, 0),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let readonly = mgr
+        .duplicate(&mut ledger, table, root, Rights::READ, &mut budget)
+        .unwrap();
+    let (_derived, revoker) = mgr
+        .derive_revocable(
+            &mut ledger,
+            table,
+            root,
+            Rights::READ.union(Rights::MAP_READ),
+            DeriveOptions { unmaps: true },
+            &mut budget,
+        )
+        .unwrap();
+    // `revoke_whole_object` MUST refuse a `Revoker` handle instead of revoking the Revoker object.
+    assert_eq!(
+        mgr.revoke_whole_object(&mut ledger, table, revoker, 8, &mut budget),
+        Err(ObjectError::WrongObjectKind)
+    );
+    assert_eq!(mgr.revoker_is_retired(&ledger, table, revoker), Ok(false));
+
+    // Direct stalled consumer on `root`: first call returns Draining; retry after quiescing MUST
+    // succeed and complete teardown instead of failing with `ObjectError::Revoked`.
+    let c_stalled = mgr
+        .register_consumer(
+            &mut ledger,
+            ConsumerSpec {
+                table_id: table,
+                handle: root,
+                consumer_region: r_peer,
+                kind: ConsumerKind::DeviceDma,
+                dma_stalled: true,
+            },
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(
+        mgr.revoke_whole_object(&mut ledger, table, root, 8, &mut budget),
+        Ok(RevokeOutcome::Draining)
+    );
+    // A non-REVOKE handle cannot resume drain.
+    assert_eq!(
+        mgr.revoke_whole_object(&mut ledger, table, readonly, 8, &mut budget),
+        Err(ObjectError::Revoked)
+    );
+    mgr.quiesce_consumer_dma(c_stalled).unwrap();
+    assert_eq!(
+        mgr.revoke_whole_object(&mut ledger, table, root, 8, &mut budget),
+        Ok(RevokeOutcome::Retired)
+    );
+    assert_eq!(mgr.census().active_consumers_on_revoked_objects, 0);
+}
+
+#[test]
+fn register_consumer_enforces_kind_and_confinement_flags() {
+    let mut budget = AllocBudget::unlimited();
+    let mut ledger = SimpleRegionLedger::new_root(256, 256, 512, true, &mut budget).unwrap();
+    let r_home = ledger.open_child(0, 1, 64, 64, 128, &mut budget).unwrap();
+    let r_peer = ledger.open_child(0, 2, 64, 64, 128, &mut budget).unwrap();
+
+    let mut mgr = ObjectManager::new(false);
+    let table = mgr.create_table(1, 16, u64::MAX, &mut budget).unwrap();
+
+    // Region handle cannot back a persistent consumer.
+    let region_opts = CreateOptions {
+        kind: ObjectKind::Region,
+        initial_rights: Rights::READ
+            .union(Rights::MAP_READ)
+            .union(Rights::ACCEPT_ENTRY),
+        initial_value: 0,
+        page_charge: 0,
+        label: 0,
+        pinned: false,
+        custody_bound: false,
+        sealed_executable: false,
+        entry_flags: EntryFlags::ordinary(),
+    };
+    let h_region = mgr
+        .create_object(
+            &mut ledger,
+            table,
+            r_home,
+            region_opts,
+            Some(r_home),
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(
+        mgr.register_consumer(
+            &mut ledger,
+            ConsumerSpec {
+                table_id: table,
+                handle: h_region,
+                consumer_region: r_home,
+                kind: ConsumerKind::Mapping,
+                dma_stalled: false,
+            },
+            &mut budget,
+        ),
+        Err(ObjectError::WrongObjectKind)
+    );
+
+    // One-shot handle cannot register a persistent consumer even in its own region.
+    let mut oneshot_opts = CreateOptions::memory_object(1, 0);
+    oneshot_opts.entry_flags.one_shot = true;
+    let h_oneshot = mgr
+        .create_object(&mut ledger, table, r_home, oneshot_opts, None, &mut budget)
+        .unwrap();
+    assert_eq!(
+        mgr.register_consumer(
+            &mut ledger,
+            ConsumerSpec {
+                table_id: table,
+                handle: h_oneshot,
+                consumer_region: r_home,
+                kind: ConsumerKind::Mapping,
+                dma_stalled: false,
+            },
+            &mut budget,
+        ),
+        Err(ObjectError::RightsDenied)
+    );
+
+    // Confined (borrowed/nondelegable/custody_bound) handle cannot register a foreign consumer.
+    let mut confined_opts = CreateOptions::memory_object(2, 0);
+    confined_opts.entry_flags.borrowed = true;
+    let h_confined = mgr
+        .create_object(&mut ledger, table, r_home, confined_opts, None, &mut budget)
+        .unwrap();
+    assert_eq!(
+        mgr.register_consumer(
+            &mut ledger,
+            ConsumerSpec {
+                table_id: table,
+                handle: h_confined,
+                consumer_region: r_peer,
+                kind: ConsumerKind::Mapping,
+                dma_stalled: false,
+            },
+            &mut budget,
+        ),
+        Err(ObjectError::RightsDenied)
+    );
+}
+
+#[test]
+fn restore_table_rejects_zero_refcount_closing_home_and_forged_kind_rights() {
+    let mut budget = AllocBudget::unlimited();
+    let mut ledger = SimpleRegionLedger::new_root(256, 256, 512, true, &mut budget).unwrap();
+    let r_home = ledger.open_child(0, 1, 64, 64, 128, &mut budget).unwrap();
+    let r_peer = ledger.open_child(0, 2, 64, 64, 128, &mut budget).unwrap();
+
+    let mut mgr = ObjectManager::new(false);
+    let t_home = mgr.create_table(1, 16, u64::MAX, &mut budget).unwrap();
+    let t_peer = mgr.create_table(2, 16, u64::MAX, &mut budget).unwrap();
+
+    // 1. Zero-refcount object with a lingering consumer must NOT have handle authority resurrected.
+    let h_zero = mgr
+        .create_object(
+            &mut ledger,
+            t_home,
+            r_home,
+            CreateOptions::memory_object(7, 0),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let _c = mgr
+        .register_consumer(
+            &mut ledger,
+            ConsumerSpec {
+                table_id: t_home,
+                handle: h_zero,
+                consumer_region: r_peer,
+                kind: ConsumerKind::Mapping,
+                dma_stalled: false,
+            },
+            &mut budget,
+        )
+        .unwrap();
+    let snap_zero = mgr.snapshot_table(t_home, &mut budget).unwrap();
+    mgr.release(&mut ledger, t_home, h_zero, &mut budget)
+        .unwrap();
+    assert_eq!(
+        mgr.restore_table(&ledger, &snap_zero, &mut budget),
+        Err(ObjectError::InvalidSnapshot)
+    );
+
+    // 2. Forged ACCEPT_ENTRY on a non-Region object and forged rights on a Revoker object fail closed.
+    let h_mem = mgr
+        .create_object(
+            &mut ledger,
+            t_home,
+            r_home,
+            CreateOptions::memory_object(8, 0),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let mut snap_accept = mgr.snapshot_table(t_home, &mut budget).unwrap();
+    for i in 0..snap_accept.slots.len() {
+        if let Some(slot) = snap_accept.slots.get_mut(i)
+            && let SlotState::Occupied(ref mut entry) = slot.state
+        {
+            entry.rights = entry.rights.union(Rights::ACCEPT_ENTRY);
+        }
+    }
+    assert_eq!(
+        mgr.restore_table(&ledger, &snap_accept, &mut budget),
+        Err(ObjectError::InvalidSnapshot)
+    );
+
+    // 3. Object whose `obj.home` is Draining/Closing cannot gain restored handles via peer table.
+    let h_xfer = mgr
+        .transfer(
+            &mut ledger,
+            TransferSpec {
+                src_table: t_home,
+                handle: h_mem,
+                dst_table: t_peer,
+                dst_region: r_peer,
+                mask: Some(Rights::READ),
+            },
+            &mut budget,
+        )
+        .unwrap();
+    let _ = h_xfer;
+    let snap_peer = mgr.snapshot_table(t_peer, &mut budget).unwrap();
+    ledger.set_phase(r_home, RegionPhase::Draining).unwrap();
+    assert_eq!(
+        mgr.restore_table(&ledger, &snap_peer, &mut budget),
+        Err(ObjectError::RegionClosing)
+    );
+}

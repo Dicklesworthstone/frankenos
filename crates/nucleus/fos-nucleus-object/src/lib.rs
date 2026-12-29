@@ -1600,9 +1600,27 @@ impl ObjectManager {
                     .objects
                     .get(entry.object_id)
                     .ok_or(ObjectError::InvalidSnapshot)?;
+                if accounting.region_phase(obj.home)? != RegionPhase::Open {
+                    return Err(ObjectError::RegionClosing);
+                }
                 if obj.retired
+                    || obj.refcount == 0
                     || entry.object_generation.0 == 0
                     || entry.object_generation.0 > obj.generation.0
+                {
+                    return Err(ObjectError::InvalidSnapshot);
+                }
+                if entry.rights.contains(Rights::ACCEPT_ENTRY) && obj.kind != ObjectKind::Region {
+                    return Err(ObjectError::InvalidSnapshot);
+                }
+                if obj.kind == ObjectKind::Region && obj.region_target.is_none() {
+                    return Err(ObjectError::InvalidSnapshot);
+                }
+                let revoker_allowed = Rights::REVOKE.union(Rights::WAIT).union(Rights::INSPECT);
+                if obj.kind == ObjectKind::Revoker
+                    && (obj.revoker_target_cell.is_none()
+                        || !entry.revocation_chain.is_empty()
+                        || !entry.rights.is_subset_of(revoker_allowed))
                 {
                     return Err(ObjectError::InvalidSnapshot);
                 }
@@ -2443,6 +2461,21 @@ impl ObjectManager {
             ConsumerKind::DeviceDma => Rights::DMA_READ,
         };
         let (entry, obj) = self.authorize(accounting, table_id, handle, None, required)?;
+        if matches!(obj.kind, ObjectKind::Region | ObjectKind::Revoker) {
+            return Err(ObjectError::WrongObjectKind);
+        }
+        if entry.flags.one_shot {
+            return Err(ObjectError::RightsDenied);
+        }
+        if consumer_region != entry.owner
+            && (entry.flags.borrowed
+                || entry.flags.per_activation
+                || entry.flags.custody_bound
+                || entry.flags.nondelegable
+                || obj.custody_bound)
+        {
+            return Err(ObjectError::RightsDenied);
+        }
         // Persistent registration creates new authority: ALL three regions must be strictly Open.
         if accounting.region_phase(entry.owner)? != RegionPhase::Open
             || accounting.region_phase(obj.home)? != RegionPhase::Open
@@ -2626,6 +2659,8 @@ impl ObjectManager {
     }
 
     /// Tier-1 whole-object revocation via an authorized handle carrying `Rights::REVOKE` (`fos-heu`).
+    /// Idempotent for direct holders with `Rights::REVOKE` so bounded consumer drain can resume
+    /// after `RevokeOutcome::Draining` (e.g., after `quiesce_consumer_dma`).
     pub fn revoke_whole_object<A: RegionAccounting>(
         &mut self,
         accounting: &mut A,
@@ -2634,8 +2669,45 @@ impl ObjectManager {
         max_teardown_steps: usize,
         budget: &mut AllocBudget,
     ) -> Result<RevokeOutcome, ObjectError> {
-        let (entry, _) = self.authorize(accounting, table_id, handle, None, Rights::REVOKE)?;
-        self.revoke_object_by_id(accounting, entry.object_id, max_teardown_steps, budget)
+        let entry = self.table(table_id)?.lookup_raw(handle)?;
+        let obj = self
+            .objects
+            .get(entry.object_id)
+            .ok_or(ObjectError::StaleHandle)?;
+
+        if obj.revoked
+            && obj.kind != ObjectKind::Revoker
+            && entry.object_generation.0.checked_add(1) == Some(obj.generation.0)
+            && entry.revocation_chain.is_empty()
+            && entry.rights.contains(Rights::REVOKE)
+        {
+            for region in [entry.owner, obj.home] {
+                let phase = accounting.region_phase(region)?;
+                match phase {
+                    RegionPhase::Open => {}
+                    RegionPhase::Draining
+                        if !accounting.is_cleanup_fenced(region)?
+                            && Rights::REVOKE.is_admitted_cleanup_subset() => {}
+                    _ => return Err(ObjectError::RegionClosing),
+                }
+            }
+            if !accounting.is_member_at_home(entry.owner)? {
+                return Err(ObjectError::Busy);
+            }
+            return self.revoke_object_by_id(
+                accounting,
+                entry.object_id,
+                max_teardown_steps,
+                budget,
+            );
+        }
+
+        let (entry, obj) = self.authorize(accounting, table_id, handle, None, Rights::REVOKE)?;
+        if obj.kind == ObjectKind::Revoker {
+            return Err(ObjectError::WrongObjectKind);
+        }
+        let object_id = entry.object_id;
+        self.revoke_object_by_id(accounting, object_id, max_teardown_steps, budget)
     }
 
     /// Tier-1 whole-object revocation by object ID, for an authorized handle or
