@@ -1030,10 +1030,22 @@ pub fn parse_ivrs_into(t: &[u8], ivrs: &mut Ivrs) -> Result<(), TableError> {
                     return Err(TableError::Value(off + 24));
                 };
                 if ivrs.ivmds().iter().any(|m| {
-                    m.scope == scope
-                        && m.device_id == device_id
-                        && start_addr < m.start_addr + m.mem_length
-                        && m.start_addr < end
+                    let scopes_overlap = match (m.scope, scope) {
+                        (IvmdScope::AllPeripherals, _) | (_, IvmdScope::AllPeripherals) => true,
+                        (IvmdScope::SingleDevice, IvmdScope::SingleDevice) => {
+                            m.device_id == device_id
+                        }
+                        (IvmdScope::SingleDevice, IvmdScope::DeviceRange) => {
+                            m.device_id >= device_id && m.device_id <= aux_data
+                        }
+                        (IvmdScope::DeviceRange, IvmdScope::SingleDevice) => {
+                            device_id >= m.device_id && device_id <= m.aux_data
+                        }
+                        (IvmdScope::DeviceRange, IvmdScope::DeviceRange) => {
+                            m.device_id <= aux_data && device_id <= m.aux_data
+                        }
+                    };
+                    scopes_overlap && start_addr < m.start_addr + m.mem_length && m.start_addr < end
                 }) {
                     return Err(TableError::Duplicate(off + 16));
                 }
@@ -1243,4 +1255,56 @@ pub fn parse_pptt(t: &[u8]) -> Result<PpttSummary, TableError> {
         threads,
         caches,
     })
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    fn build_ivrs_with_two_ivmds(
+        e1: (u8, u16, u16, u64, u64),
+        e2: (u8, u16, u16, u64, u64),
+    ) -> [u8; 48 + 32 + 32] {
+        let mut buf = [0u8; 48 + 32 + 32];
+        let total = buf.len();
+        buf[0..4].copy_from_slice(b"IVRS");
+        buf[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        buf[8] = 2;
+        let iv_info: u32 = (48u32 << 15) | (48u32 << 8);
+        buf[36..40].copy_from_slice(&iv_info.to_le_bytes());
+        for (idx, (kind, dev, aux, start, len)) in [e1, e2].into_iter().enumerate() {
+            let o = 48 + idx * 32;
+            buf[o] = kind;
+            buf[o + 1] = 0x07; // unity + read + write
+            buf[o + 2..o + 4].copy_from_slice(&32u16.to_le_bytes());
+            buf[o + 4..o + 6].copy_from_slice(&dev.to_le_bytes());
+            buf[o + 6..o + 8].copy_from_slice(&aux.to_le_bytes());
+            buf[o + 16..o + 24].copy_from_slice(&start.to_le_bytes());
+            buf[o + 24..o + 32].copy_from_slice(&len.to_le_bytes());
+        }
+        let sum: u8 = buf.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        buf[9] = 0u8.wrapping_sub(sum);
+        buf
+    }
+
+    #[test]
+    fn parse_ivrs_rejects_overlapping_device_ranges_and_cross_scope_ivmds() {
+        let overlap_ranges = build_ivrs_with_two_ivmds(
+            (0x22, 0x0010, 0x0020, 0x1_0000, 0x1_0000),
+            (0x22, 0x0018, 0x0028, 0x1_0000, 0x1_0000),
+        );
+        assert!(matches!(
+            parse_ivrs(&overlap_ranges),
+            Err(TableError::Duplicate(_))
+        ));
+
+        let cross_scope = build_ivrs_with_two_ivmds(
+            (0x20, 0x0000, 0x0000, 0x2_0000, 0x1_0000),
+            (0x21, 0x0008, 0x0000, 0x2_0000, 0x1_0000),
+        );
+        assert!(matches!(
+            parse_ivrs(&cross_scope),
+            Err(TableError::Duplicate(_))
+        ));
+    }
 }

@@ -1459,9 +1459,15 @@ impl ShootdownDomain {
             return Err(MmuError::SplitAlreadyActive);
         }
         let split_gen = self.next_split_gen;
-        self.next_split_gen = split_gen
+        let next_split_gen = split_gen
             .checked_add(1)
             .ok_or(MmuError::GenerationExhausted)?;
+        let next_root_gen = self
+            .root_gen
+            .checked_add(1)
+            .ok_or(MmuError::GenerationExhausted)?;
+        self.next_split_gen = next_split_gen;
+        self.root_gen = next_root_gen;
         let mut target_mask = 0u8;
         for cpu in 0..self.cpu_count {
             if let CpuLifecycle::Active { root, .. } = self.cpus[cpu]
@@ -1564,7 +1570,13 @@ impl ShootdownDomain {
                     return Err(MmuError::StaleShootdownAck);
                 }
                 *acked_mask |= bit;
-                Ok(*target_mask & !*acked_mask)
+                let remaining = *target_mask & !*acked_mask;
+                if (self.pending_shootdown_mask & bit) == 0
+                    && let CpuLifecycle::Active { cached_gen, .. } = &mut self.cpus[cpu]
+                {
+                    *cached_gen = self.root_gen;
+                }
+                Ok(remaining)
             }
             _ => Err(MmuError::StaleShootdownAck),
         }
@@ -2219,5 +2231,31 @@ impl<C: ProbeOwner> ProbeLead<'_, C> {
         self.cpu.publish_code();
         self.all(ProbeStep::Synchronize, 0)?;
         self.all(ProbeStep::Call, value)
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn huge_split_advances_root_gen_so_parked_cpu_flushes_on_wake() {
+        let mut dom = ShootdownDomain::new(2, RootId(8), 0x40_0000, 0x50_0000).unwrap();
+        let huge_va = 0x20_0000;
+        dom.park_cpu(1).unwrap();
+
+        let (gen_id, target_mask) = dom
+            .begin_huge_split(huge_va, Granule::Page4K, false, 0x500_C0DE)
+            .unwrap();
+        assert_eq!(target_mask, 0b01);
+        assert_eq!(dom.ack_huge_split(0, gen_id, true), Ok(0));
+        dom.finish_huge_split(gen_id, false).unwrap();
+
+        // Active CPU 0 acked the split and stays synchronized.
+        assert!(dom.access_data(0, 0x40_0000).is_ok());
+
+        // Parked CPU 1 MUST observe stale root_gen and flush on wake (FOS-INV-27).
+        assert_eq!(dom.wake_cpu(1, false), Ok(true));
+        assert_eq!(dom.wake_flushes, 1);
     }
 }

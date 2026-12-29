@@ -1066,7 +1066,14 @@ fn fire_once<const N: usize>(
             run.irqs += 1;
             now = interrupt.seen_ns;
             let early = due.saturating_sub(now.min(interrupt.set_ns));
-            let ppm = (u128::from(early) * 1_000_000).div_ceil(u128::from(delay)) as u64;
+            let ppm = if early == 0 {
+                0
+            } else if delay == 0 {
+                u64::MAX
+            } else {
+                u64::try_from((u128::from(early) * 1_000_000).div_ceil(u128::from(delay)))
+                    .unwrap_or(u64::MAX)
+            };
             run.early_ppm = run.early_ppm.max(ppm);
             if now < due {
                 now = hw.now()?;
@@ -1789,5 +1796,58 @@ impl CrossCpuClockAudit {
             lock_contended,
             lock_spins,
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    struct BrokenResetTimer {
+        now: u64,
+        fired: bool,
+    }
+
+    impl OneShot for BrokenResetTimer {
+        fn now(&mut self) -> Result<u64, TimeError> {
+            Ok(self.now)
+        }
+
+        fn fire(&mut self, wait_ns: u64) -> Result<Interrupt, TimeError> {
+            if !self.fired {
+                self.fired = true;
+                let seen = self.now.saturating_add(wait_ns);
+                self.now = seen;
+                // Broken timer reports set_ns = 0 at huge uptime, which previously wrapped
+                // `(u128::from(early) * 1_000_000).div_ceil(delay) as u64` modulo 2^64 to 384.
+                Ok(Interrupt {
+                    set_ns: 0,
+                    seen_ns: seen,
+                })
+            } else {
+                let seen = self.now.saturating_add(wait_ns);
+                self.now = seen;
+                Ok(Interrupt {
+                    set_ns: seen,
+                    seen_ns: seen,
+                })
+            }
+        }
+    }
+
+    #[test]
+    fn fire_deadlines_saturates_u128_early_ppm_instead_of_wrapping() {
+        let mut hw = BrokenResetTimer {
+            now: 18_446_744_073_708_552,
+            fired: false,
+        };
+        let run = fire_deadlines(
+            &mut hw,
+            ClockSource::X86TscDeadline,
+            Provenance::Simulated,
+            [1_000],
+        )
+        .unwrap();
+        assert_eq!(run.early_ppm, u64::MAX);
     }
 }

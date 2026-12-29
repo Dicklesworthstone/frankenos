@@ -526,6 +526,7 @@ pub enum VirtError {
     TargetCpuOffline,
     UnansweredMigrationIpi,
     MissingVmclearOnSourceCpu,
+    MissingSpeculativeMitigations,
     InvalidSvmWorldSwitch,
     IllegalGuestReturnState,
     WrongVirtArch,
@@ -561,6 +562,7 @@ struct VcpuSlot {
     pending_irq: Option<u8>,
     vmcs_launched: bool,
     vmx_vmclear_clean: bool,
+    migrated_without_vmclear: bool,
     svm_asid: u16,
     svm_vmcb_clean_bits: u32,
     migrations: u32,
@@ -650,7 +652,7 @@ impl VirtController {
             next_vm_id: 1,
             next_vcpu_id: 1,
             next_mapping_gen: 1,
-            cpu_asid_seq: [1; 64],
+            cpu_asid_seq: [0; 64],
             vms: [None; MAX_VMS],
             vm_count: 0,
             vcpus: [None; MAX_VCPUS],
@@ -763,6 +765,46 @@ impl VirtController {
         self.find_vm(vm_id).map(|v| v.caps)
     }
 
+    /// Allocate an AMD SVM ASID on `cpu` that does not collide with any other vCPU loaded
+    /// on `cpu` (`1..self.host.max_asid_or_vmid`), preferring a value distinct from `avoid_asid`.
+    fn allocate_svm_asid_on_cpu(
+        &mut self,
+        cpu: u8,
+        exclude_vcpu: Option<VcpuId>,
+        avoid_asid: Option<u16>,
+    ) -> Result<u16, VirtError> {
+        let max_asid = self.host.max_asid_or_vmid;
+        if max_asid <= 1 {
+            return Err(VirtError::CapacityExceeded);
+        }
+        let usable = usize::from(max_asid - 1);
+        let cur_seq = self.cpu_asid_seq[usize::from(cpu)];
+        let is_free = |cand: u16| -> bool {
+            !self.vcpus[..self.vcpu_count]
+                .iter()
+                .flatten()
+                .any(|v| v.loaded_cpu == cpu && Some(v.id) != exclude_vcpu && v.svm_asid == cand)
+        };
+        let mut fallback: Option<u16> = None;
+        let mut cand = cur_seq;
+        for _ in 0..usable {
+            cand = if cand + 1 >= max_asid { 1 } else { cand + 1 };
+            if is_free(cand) {
+                if Some(cand) != avoid_asid {
+                    self.cpu_asid_seq[usize::from(cpu)] = cand;
+                    return Ok(cand);
+                }
+                fallback.get_or_insert(cand);
+            }
+        }
+        if let Some(chosen) = fallback {
+            self.cpu_asid_seq[usize::from(cpu)] = chosen;
+            Ok(chosen)
+        } else {
+            Err(VirtError::CapacityExceeded)
+        }
+    }
+
     /// Create a vCPU bound to `vm_id` and initially loaded on an online `initial_cpu`.
     pub fn create_vcpu(&mut self, vm_id: VmId, initial_cpu: u8) -> Result<VcpuId, VirtError> {
         let vmid_base = self
@@ -776,6 +818,11 @@ impl VirtController {
         if self.vcpu_count >= MAX_VCPUS {
             return Err(VirtError::CapacityExceeded);
         }
+        let initial_asid = if self.host.arch == VirtArch::AmdSvm {
+            self.allocate_svm_asid_on_cpu(initial_cpu, None, None)?
+        } else {
+            vmid_base
+        };
         let id = VcpuId(self.next_vcpu_id);
         self.next_vcpu_id = self.next_vcpu_id.saturating_add(1);
         let idx = self.vcpu_count;
@@ -788,7 +835,8 @@ impl VirtController {
             pending_irq: None,
             vmcs_launched: false,
             vmx_vmclear_clean: true,
-            svm_asid: vmid_base,
+            migrated_without_vmclear: false,
+            svm_asid: initial_asid,
             svm_vmcb_clean_bits: 0,
             migrations: 0,
             epoch: 1,
@@ -1265,12 +1313,14 @@ impl VirtController {
         if !handshake.migration_ipi_acked {
             return Err(VirtError::UnansweredMigrationIpi);
         }
+        if !handshake.rsb_stuffed || !handshake.verw_cleared {
+            return Err(VirtError::MissingSpeculativeMitigations);
+        }
         let defect = self.defect;
-        let max_asid = self.host.max_asid_or_vmid;
 
         // Validate every precondition on the vCPU and architecture handshake BEFORE mutating
         // `cpu_asid_seq` or any vCPU field so failed migrations are side-effect free.
-        {
+        let prev_svm_asid = {
             let v = self.find_vcpu(vcpu_id).ok_or(VirtError::VcpuNotFound)?;
             if v.running {
                 return Err(VirtError::VcpuStillRunning);
@@ -1295,14 +1345,12 @@ impl VirtController {
                     return Err(VirtError::WrongVirtArch);
                 }
             }
-        }
+            v.svm_asid
+        };
 
-        // Allocate fresh local SVM ASID on target CPU only after every validation succeeds.
+        // Allocate fresh non-colliding local SVM ASID on target CPU after validation succeeds.
         let fresh_svm_asid = if arch == VirtArch::AmdSvm {
-            let slot = &mut self.cpu_asid_seq[usize::from(handshake.target_cpu)];
-            let next = if *slot + 1 >= max_asid { 1 } else { *slot + 1 };
-            *slot = next;
-            next
+            self.allocate_svm_asid_on_cpu(handshake.target_cpu, Some(vcpu_id), Some(prev_svm_asid))?
         } else {
             0
         };
@@ -1312,6 +1360,9 @@ impl VirtController {
             VirtArch::IntelVmx => {
                 v.vmcs_launched = false;
                 v.vmx_vmclear_clean = handshake.vmx_vmclear_acked_on_source;
+                if !handshake.vmx_vmclear_acked_on_source {
+                    v.migrated_without_vmclear = true;
+                }
             }
             VirtArch::AmdSvm => {
                 v.svm_asid = fresh_svm_asid;
@@ -1326,7 +1377,6 @@ impl VirtController {
         v.host_state_cpu = handshake.target_cpu;
         v.migrations = v.migrations.saturating_add(1);
         v.epoch = v.epoch.saturating_add(1);
-        let _mitigations = (handshake.rsb_stuffed, handshake.verw_cleared);
         Ok(v.x86_ctx)
     }
 
@@ -1367,12 +1417,28 @@ impl VirtController {
                 return Err("retired stage-2 frame still has unacknowledged caching CPUs");
             }
         }
-        for v in self.vcpus[..self.vcpu_count].iter().flatten() {
+        for (i, v) in self.vcpus[..self.vcpu_count].iter().enumerate() {
+            let Some(v) = v else {
+                continue;
+            };
             if v.host_state_cpu != v.loaded_cpu {
                 return Err("vCPU host state CPU disagrees with loaded CPU");
             }
-            if self.host.arch == VirtArch::IntelVmx && v.migrations > 0 && !v.vmx_vmclear_clean {
+            if self.host.arch == VirtArch::IntelVmx && v.migrated_without_vmclear {
                 return Err("VMX vCPU migrated without VMCLEAR on source CPU");
+            }
+            if self.host.arch == VirtArch::AmdSvm {
+                if v.svm_asid == 0 || v.svm_asid >= self.host.max_asid_or_vmid {
+                    return Err("SVM vCPU holds out-of-range ASID");
+                }
+                for other in self.vcpus[(i + 1)..self.vcpu_count].iter().flatten() {
+                    if other.vm_id != v.vm_id
+                        && other.loaded_cpu == v.loaded_cpu
+                        && other.svm_asid == v.svm_asid
+                    {
+                        return Err("distinct SVM VMs share an ASID on the same CPU");
+                    }
+                }
             }
             if matches!(
                 self.host.arch,
@@ -1429,5 +1495,102 @@ impl VirtController {
                     && matches!(m.state, Stage2State::PendingInvalidation { .. })
             })
             .ok_or(VirtError::StaleRetirementToken)
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn svm_migration_never_collides_live_asids_across_vms() {
+        let host = VirtHostCaps::new(
+            VirtArch::AmdSvm,
+            Provenance::Simulated,
+            false,
+            false,
+            SAVE_BASE_GPRS,
+            4, // usable ASIDs: 1, 2, 3
+            2,
+        );
+        let mut ctrl = VirtController::new(host).unwrap();
+        let vm1 = ctrl
+            .create_vm(
+                VmCapabilitySet::new(VirtArch::AmdSvm, SAVE_BASE_GPRS),
+                CpuFeaturePolicy::default_deny(0),
+            )
+            .unwrap();
+        let vm2 = ctrl
+            .create_vm(
+                VmCapabilitySet::new(VirtArch::AmdSvm, SAVE_BASE_GPRS),
+                CpuFeaturePolicy::default_deny(0),
+            )
+            .unwrap();
+        let v1 = ctrl.create_vcpu(vm1, 0).unwrap();
+        let v2 = ctrl.create_vcpu(vm2, 1).unwrap();
+        let v2_extra = ctrl.create_vcpu(vm2, 1).unwrap();
+        let hs = MigrationHandshake {
+            target_cpu: 1,
+            migration_ipi_acked: true,
+            vmx_vmclear_acked_on_source: false,
+            svm_gif_disciplined: true,
+            svm_vmsave_vmload_done: true,
+            rsb_stuffed: true,
+            verw_cleared: true,
+        };
+        ctrl.migrate_vcpu(v1, hs).unwrap();
+        let a1 = ctrl.vcpu_status(v1).unwrap().svm_asid;
+        let a2 = ctrl.vcpu_status(v2).unwrap().svm_asid;
+        let a2b = ctrl.vcpu_status(v2_extra).unwrap().svm_asid;
+        assert_ne!(a1, a2);
+        assert_ne!(a1, a2b);
+        assert_eq!(ctrl.verify_invariants(), Ok(()));
+
+        // Exhausting all 3 usable ASIDs on CPU 1 must refuse a 4th vCPU migration.
+        let v3 = ctrl.create_vcpu(vm1, 0).unwrap();
+        assert_eq!(ctrl.migrate_vcpu(v3, hs), Err(VirtError::CapacityExceeded));
+    }
+
+    #[test]
+    fn migrate_vcpu_enforces_speculative_mitigations_and_vmx_snapshot_preserves_invariants() {
+        let host = VirtHostCaps::new(
+            VirtArch::IntelVmx,
+            Provenance::Simulated,
+            false,
+            false,
+            SAVE_BASE_GPRS,
+            16,
+            2,
+        );
+        let mut ctrl = VirtController::new(host).unwrap();
+        let vm = ctrl
+            .create_vm(
+                VmCapabilitySet::new(VirtArch::IntelVmx, SAVE_BASE_GPRS),
+                CpuFeaturePolicy::default_deny(0),
+            )
+            .unwrap();
+        let vcpu = ctrl.create_vcpu(vm, 0).unwrap();
+        let bad_hs = MigrationHandshake {
+            target_cpu: 1,
+            migration_ipi_acked: true,
+            vmx_vmclear_acked_on_source: true,
+            svm_gif_disciplined: false,
+            svm_vmsave_vmload_done: false,
+            rsb_stuffed: false,
+            verw_cleared: true,
+        };
+        assert_eq!(
+            ctrl.migrate_vcpu(vcpu, bad_hs),
+            Err(VirtError::MissingSpeculativeMitigations)
+        );
+        let good_hs = MigrationHandshake {
+            rsb_stuffed: true,
+            ..bad_hs
+        };
+        ctrl.migrate_vcpu(vcpu, good_hs).unwrap();
+        // Subsequent execution + preemption snapshot must NOT falsely fail VMX migration check.
+        ctrl.save_vcpu_snapshot(vcpu, VcpuSnapshot::empty(), false, None)
+            .unwrap();
+        assert_eq!(ctrl.verify_invariants(), Ok(()));
     }
 }

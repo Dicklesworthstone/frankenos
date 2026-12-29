@@ -876,14 +876,17 @@ impl IommuController {
                 return Err(IommuError::OverlapsReservedWindow);
             }
         }
-        if window.scope != ReservedWindowScope::AllPeripherals {
-            for slot in self.devices[..self.device_count].iter().flatten() {
-                if let Some(dom_id) = slot.attached_domain
-                    && self
-                        .find_domain(dom_id)
-                        .is_some_and(|d| d.state == DomainState::Active)
-                    && window.applies_to(slot.desc.segment, slot.desc.id)
-                {
+        for slot in self.devices[..self.device_count].iter().flatten() {
+            if let Some(dom_id) = slot.attached_domain
+                && self
+                    .find_domain(dom_id)
+                    .is_some_and(|d| d.state == DomainState::Active)
+                && window.applies_to(slot.desc.segment, slot.desc.id)
+            {
+                if window.firmware_trust_domain != slot.desc.firmware_trust_domain {
+                    return Err(IommuError::ReservedWindowBoundaryViolation);
+                }
+                if window.scope != ReservedWindowScope::AllPeripherals {
                     let expands = self.devices[..self.device_count]
                         .iter()
                         .flatten()
@@ -891,7 +894,7 @@ impl IommuController {
                             other.attached_domain != Some(dom_id)
                                 && window.applies_to(other.desc.segment, other.desc.id)
                         });
-                    if expands || window.firmware_trust_domain != slot.desc.firmware_trust_domain {
+                    if expands {
                         return Err(IommuError::ReservedWindowBoundaryViolation);
                     }
                 }
@@ -921,15 +924,18 @@ impl IommuController {
                 .ok_or(IommuError::InvalidReservedWindow)?;
             let scopes = dmar.scopes_of(rmrr.scope_start, rmrr.scope_count);
             for scope in scopes {
-                if scope.scope_type != DmarScopeType::PciEndpoint
-                    && scope.scope_type != DmarScopeType::PciSubHierarchy
-                {
-                    continue;
-                }
-                let Some(&(dev, func)) = scope.path().last() else {
-                    return Err(IommuError::InvalidReservedWindow);
+                let dev_id = match scope.scope_type {
+                    DmarScopeType::PciEndpoint => {
+                        let [(dev, func)] = *scope.path() else {
+                            return Err(IommuError::InvalidReservedWindow);
+                        };
+                        DeviceId::from_bdf(scope.start_bus, dev, func)
+                    }
+                    DmarScopeType::PciSubHierarchy => {
+                        return Err(IommuError::InvalidReservedWindow);
+                    }
+                    _ => continue,
                 };
-                let dev_id = DeviceId::from_bdf(scope.start_bus, dev, func);
                 self.add_reserved_window(ReservedWindow {
                     segment: rmrr.segment,
                     base: rmrr.base,
@@ -1462,9 +1468,17 @@ impl IommuController {
                 && end <= m.iova + m.len
             {
                 let allows_write =
-                    matches!(m.grant_rights, DmaRights::WriteOnly | DmaRights::ReadWrite);
+                    matches!(m.grant_rights, DmaRights::WriteOnly | DmaRights::ReadWrite)
+                        && matches!(
+                            m.direction,
+                            DmaDirection::FromDevice | DmaDirection::Bidirectional
+                        );
                 let allows_read =
-                    matches!(m.grant_rights, DmaRights::ReadOnly | DmaRights::ReadWrite);
+                    matches!(m.grant_rights, DmaRights::ReadOnly | DmaRights::ReadWrite)
+                        && matches!(
+                            m.direction,
+                            DmaDirection::ToDevice | DmaDirection::Bidirectional
+                        );
                 if is_write && !allows_write {
                     self.record_fault(FaultRecord::Dma {
                         requester,
@@ -2061,6 +2075,25 @@ impl IommuController {
                 return Err("legacy 32-bit IRTE holds sparse/broadcast destination (FOS-INV-24)");
             }
         }
+
+        // 5. No active device may overlap a reserved window from a foreign firmware trust domain.
+        for slot in self.devices[..self.device_count].iter().flatten() {
+            if let Some(dom_id) = slot.attached_domain
+                && self
+                    .find_domain(dom_id)
+                    .is_some_and(|d| d.state == DomainState::Active)
+            {
+                for w in &self.reserved[..self.reserved_count] {
+                    if w.applies_to(slot.desc.segment, slot.desc.id)
+                        && w.firmware_trust_domain != slot.desc.firmware_trust_domain
+                    {
+                        return Err(
+                            "active device covered by foreign-trust reserved window (FOS-INV-24)",
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2261,5 +2294,194 @@ impl IommuController {
                 slot.group_id = GroupId(root as u16 + 1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::acpi::parse_dmar;
+
+    fn test_caps() -> IommuHardwareCaps {
+        IommuHardwareCaps {
+            family: IommuFamily::IntelVtd,
+            provenance: Provenance::Simulated,
+            host_address_width: 48,
+            coherent_dma: true,
+            intel_intr_remap: true,
+            intel_x2apic_opt_out: false,
+            intel_eim_enabled_readback: true,
+            amd_ga_sup: false,
+            amd_xt_sup: false,
+            amd_ga_xt_enabled_readback: false,
+            arm_smmu_its_ready: false,
+            ats_supported: false,
+        }
+    }
+
+    fn test_dev(id: DeviceId, trust_domain: u16) -> DeviceDescriptor {
+        DeviceDescriptor {
+            id,
+            segment: 0,
+            dma_alias_group: 0,
+            peer_group: 0,
+            interrupt_group: 0,
+            reset_group: 0,
+            acs_isolated: true,
+            ats_capable: false,
+            firmware_trust_domain: trust_domain,
+            protected_mmio_granule: None,
+        }
+    }
+
+    #[test]
+    fn dma_direction_constrains_read_and_write_permissions() {
+        let mut ctrl = IommuController::new(test_caps(), IrteMode::IntelVtdEim).unwrap();
+        let dev_a = DeviceId::from_bdf(0, 1, 0);
+        let dev_b = DeviceId::from_bdf(0, 2, 0);
+        let _ga = ctrl.register_device(test_dev(dev_a, 1)).unwrap();
+        let _gb = ctrl.register_device(test_dev(dev_b, 1)).unwrap();
+        let tgen = ctrl.topology_gen;
+        let dom_a = ctrl
+            .admit_group(PrincipalId(1), &[dev_a], tgen, false)
+            .unwrap();
+        let dom_b = ctrl
+            .admit_group(PrincipalId(2), &[dev_b], tgen, false)
+            .unwrap();
+        ctrl.enable_bus_mastering(dom_a).unwrap();
+        ctrl.enable_bus_mastering(dom_b).unwrap();
+
+        ctrl.map_dma(
+            dom_a,
+            0x1000_0000,
+            0x8000_0000,
+            4096,
+            DmaRights::ReadWrite,
+            DmaDirection::ToDevice,
+            Granule::Page4K,
+            false,
+        )
+        .unwrap();
+        ctrl.map_dma(
+            dom_b,
+            0x2000_0000,
+            0x8000_0000,
+            4096,
+            DmaRights::ReadOnly,
+            DmaDirection::ToDevice,
+            Granule::Page4K,
+            false,
+        )
+        .unwrap();
+        // ToDevice allows device reads, MUST refuse device writes even with ReadWrite grant.
+        assert_eq!(
+            ctrl.simulate_device_dma(dev_a, 0x1000_0000, 64, false),
+            Ok(0x8000_0000)
+        );
+        assert_eq!(
+            ctrl.simulate_device_dma(dev_a, 0x1000_0000, 64, true),
+            Err(IommuError::DmaFault(DmaFaultKind::WritePermissionDenied))
+        );
+
+        // FromDevice allows device writes, MUST refuse device reads even with ReadWrite grant.
+        ctrl.map_dma(
+            dom_a,
+            0x1001_0000,
+            0x8001_0000,
+            4096,
+            DmaRights::ReadWrite,
+            DmaDirection::FromDevice,
+            Granule::Page4K,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            ctrl.simulate_device_dma(dev_a, 0x1001_0000, 64, true),
+            Ok(0x8001_0000)
+        );
+        assert_eq!(
+            ctrl.simulate_device_dma(dev_a, 0x1001_0000, 64, false),
+            Err(IommuError::DmaFault(DmaFaultKind::ReadPermissionDenied))
+        );
+    }
+
+    #[test]
+    fn post_admission_all_peripherals_reserved_window_checks_trust_domain() {
+        let mut ctrl = IommuController::new(test_caps(), IrteMode::IntelVtdEim).unwrap();
+        let dev = DeviceId::from_bdf(0, 3, 0);
+        let _g = ctrl.register_device(test_dev(dev, 1)).unwrap();
+        let tgen = ctrl.topology_gen;
+        let _dom = ctrl
+            .admit_group(PrincipalId(1), &[dev], tgen, false)
+            .unwrap();
+
+        let err = ctrl.add_reserved_window(ReservedWindow {
+            segment: 0,
+            base: 0x7E00_0000,
+            len: 4096,
+            kind: ReservedWindowKind::IvrsIvmd,
+            scope: ReservedWindowScope::AllPeripherals,
+            unity_mapped: true,
+            readable: true,
+            writable: true,
+            exclusion_range: false,
+            firmware_trust_domain: 2,
+        });
+        assert_eq!(err, Err(IommuError::ReservedWindowBoundaryViolation));
+        assert_eq!(ctrl.verify_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn ingest_dmar_rmrrs_refuses_multihop_and_subhierarchy_scopes() {
+        let build_dmar = |scope_type: u8, path: &[(u8, u8)]| -> ([u8; 128], usize) {
+            let mut buf = [0u8; 128];
+            let scope_len = 6 + path.len() * 2;
+            let rmrr_len = 24 + scope_len;
+            let drhd_len = 16;
+            let total = 48 + drhd_len + rmrr_len;
+            buf[0..4].copy_from_slice(b"DMAR");
+            buf[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+            buf[8] = 1;
+            buf[36] = 47; // HAW = 48
+            // DRHD at offset 48 (len 16)
+            buf[48..50].copy_from_slice(&0u16.to_le_bytes());
+            buf[50..52].copy_from_slice(&(drhd_len as u16).to_le_bytes());
+            buf[52] = 1; // INCLUDE_PCI_ALL
+            buf[56..64].copy_from_slice(&0xFED9_0000u64.to_le_bytes());
+            // RMRR at offset 64
+            let ro = 48 + drhd_len;
+            buf[ro..ro + 2].copy_from_slice(&1u16.to_le_bytes());
+            buf[ro + 2..ro + 4].copy_from_slice(&(rmrr_len as u16).to_le_bytes());
+            buf[ro + 8..ro + 16].copy_from_slice(&0x7E00_0000u64.to_le_bytes());
+            buf[ro + 16..ro + 24].copy_from_slice(&0x7E00_0FFFu64.to_le_bytes());
+            let so = ro + 24;
+            buf[so] = scope_type;
+            buf[so + 1] = scope_len as u8;
+            buf[so + 5] = 0; // start_bus
+            for (i, &(d, f)) in path.iter().enumerate() {
+                buf[so + 6 + i * 2] = d;
+                buf[so + 7 + i * 2] = f;
+            }
+            let sum: u8 = buf[..total].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+            buf[9] = 0u8.wrapping_sub(sum);
+            (buf, total)
+        };
+
+        // 2-hop PCI endpoint path cannot be collapsed onto start_bus.
+        let (raw_2hop, len_2hop) = build_dmar(1, &[(0x1C, 0), (0, 0)]);
+        let dmar_2hop = parse_dmar(&raw_2hop[..len_2hop]).unwrap();
+        let mut ctrl = IommuController::new(test_caps(), IrteMode::IntelVtdEim).unwrap();
+        assert_eq!(
+            ctrl.ingest_dmar_rmrrs(&dmar_2hop, 1),
+            Err(IommuError::InvalidReservedWindow)
+        );
+
+        // PCI Sub-hierarchy cannot be truncated to a single device.
+        let (raw_sub, len_sub) = build_dmar(2, &[(0x1C, 0)]);
+        let dmar_sub = parse_dmar(&raw_sub[..len_sub]).unwrap();
+        assert_eq!(
+            ctrl.ingest_dmar_rmrrs(&dmar_sub, 1),
+            Err(IommuError::InvalidReservedWindow)
+        );
     }
 }

@@ -187,8 +187,20 @@ impl Granule16KTable {
             return Err(Granule16KError::Unaligned16KAddress);
         }
         for s in self.slots[..self.count].iter().flatten() {
-            if s.state != Slot16KState::Retired && va < s.va + s.len && s.va < va + len {
-                return Err(Granule16KError::OverlappingMapping);
+            if s.state != Slot16KState::Retired {
+                if va < s.va + s.len && s.va < va + len {
+                    return Err(Granule16KError::OverlappingMapping);
+                }
+                if pa < s.pa + s.len
+                    && s.pa < pa + len
+                    && matches!(
+                        (perm, s.perm),
+                        (Perm16K::ReadExec, Perm16K::ReadWrite)
+                            | (Perm16K::ReadWrite, Perm16K::ReadExec)
+                    )
+                {
+                    return Err(Granule16KError::MixedPermission16KGranule);
+                }
             }
         }
         let idx = if let Some(pos) = self.slots[..self.count]
@@ -244,11 +256,22 @@ impl Granule16KTable {
             return Err(Granule16KError::CapacityExceeded);
         }
         let pages = pages_u64 as usize;
-        // Pre-check overlap across every page before mutating.
+        // Pre-check VA overlap and PA W^X aliasing across every page before mutating.
         for s in self.slots[..self.count].iter().flatten() {
-            if s.state != Slot16KState::Retired && va_start < s.va + s.len && s.va < va_start + len
-            {
-                return Err(Granule16KError::OverlappingMapping);
+            if s.state != Slot16KState::Retired {
+                if va_start < s.va + s.len && s.va < va_start + len {
+                    return Err(Granule16KError::OverlappingMapping);
+                }
+                if pa_start < s.pa + s.len
+                    && s.pa < pa_start + len
+                    && matches!(
+                        (perm, s.perm),
+                        (Perm16K::ReadExec, Perm16K::ReadWrite)
+                            | (Perm16K::ReadWrite, Perm16K::ReadExec)
+                    )
+                {
+                    return Err(Granule16KError::MixedPermission16KGranule);
+                }
             }
         }
         for i in 0..pages {
@@ -351,11 +374,20 @@ impl Granule16KTable {
                 return Err("misaligned or overflowing mapping in 16 KiB table");
             }
             for other in self.slots[(i + 1)..self.count].iter().flatten() {
-                if other.state != Slot16KState::Retired
-                    && s.va < other.va + other.len
-                    && other.va < s.va + s.len
-                {
-                    return Err("overlapping non-retired mappings in 16 KiB table");
+                if other.state != Slot16KState::Retired {
+                    if s.va < other.va + other.len && other.va < s.va + s.len {
+                        return Err("overlapping non-retired mappings in 16 KiB table");
+                    }
+                    if s.pa < other.pa + other.len
+                        && other.pa < s.pa + s.len
+                        && matches!(
+                            (s.perm, other.perm),
+                            (Perm16K::ReadExec, Perm16K::ReadWrite)
+                                | (Perm16K::ReadWrite, Perm16K::ReadExec)
+                        )
+                    {
+                        return Err("physical W^X alias across non-retired 16 KiB mappings");
+                    }
                 }
             }
         }
@@ -1016,5 +1048,48 @@ pub const fn evaluate_g5_workload_matrix(
         g3_workloads_complete: g3_complete,
         missing_g3_workload_mask: missing_g3,
         overall_passed,
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn granule16k_rejects_physical_wx_aliasing_until_retired() {
+        let mut tbl = Granule16KTable::new();
+        tbl.map(
+            0x1_0000,
+            0x8_0000,
+            BlockLevel16K::L3Page16K,
+            Perm16K::ReadWrite,
+        )
+        .unwrap();
+        assert_eq!(
+            tbl.map(
+                0x2_0000,
+                0x8_0000,
+                BlockLevel16K::L3Page16K,
+                Perm16K::ReadExec
+            ),
+            Err(Granule16KError::MixedPermission16KGranule)
+        );
+        // Even while PendingInvalidation (not yet Retired), RX alias stays blocked.
+        let tok = tbl.begin_unmap(0x1_0000).unwrap();
+        assert_eq!(
+            tbl.map_split_range(0x2_0000, 0x8_0000, GRANULE_16K_BYTES, Perm16K::ReadExec),
+            Err(Granule16KError::MixedPermission16KGranule)
+        );
+        tbl.complete_invalidation(&tok).unwrap();
+        tbl.retire(tok).unwrap();
+        // Once retired, RX mapping on the reclaimed PA succeeds cleanly.
+        tbl.map(
+            0x2_0000,
+            0x8_0000,
+            BlockLevel16K::L3Page16K,
+            Perm16K::ReadExec,
+        )
+        .unwrap();
+        assert_eq!(tbl.verify_invariants(), Ok(()));
     }
 }

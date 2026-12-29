@@ -518,6 +518,12 @@ impl IpiMailbox {
         self.len -= 1;
         item
     }
+
+    fn clear_queue(&mut self) {
+        self.entries = [None; MAX_IPI_QUEUE];
+        self.head = 0;
+        self.len = 0;
+    }
 }
 
 /// Result of broadcasting a typed IPI to every online peer CPU.
@@ -574,6 +580,9 @@ impl<const N: usize> IpiBus<N> {
     pub fn set_online(&mut self, cpu: usize, is_online: bool) -> Result<(), SmpError> {
         self.check_cpu(cpu)?;
         self.online[cpu] = is_online;
+        if !is_online {
+            self.mailboxes[cpu].clear_queue();
+        }
         Ok(())
     }
 
@@ -676,6 +685,9 @@ impl<const N: usize> IpiBus<N> {
         mut handler: impl FnMut(IpiEnvelope),
     ) -> Result<usize, SmpError> {
         self.check_cpu(cpu)?;
+        if !self.online[cpu] {
+            return Err(SmpError::CpuOffline(cpu));
+        }
         if self.irq_masked[cpu] {
             return Ok(0);
         }
@@ -722,5 +734,32 @@ impl<const N: usize> IpiBus<N> {
         self.check_cpu(cpu)?;
         let mb = &self.mailboxes[cpu];
         Ok((mb.watchdog_deliveries, mb.last_watchdog_epoch))
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn offline_cpu_rejects_drain_and_clears_stale_queued_ipis() {
+        let mut bus = IpiBus::<4>::try_new(2).unwrap();
+        bus.set_online(1, true).unwrap();
+        bus.set_irq_masked(1, true).unwrap();
+        bus.send(0, 1, IpiKind::TlbShootdown { generation: 7 })
+            .unwrap();
+        assert_eq!(bus.pending_count(1), Ok(1));
+
+        // Taking CPU 1 offline clears stale queued maskable IPIs and rejects drain.
+        bus.set_online(1, false).unwrap();
+        assert_eq!(bus.pending_count(1), Ok(0));
+        assert_eq!(bus.drain_maskable(1, |_| {}), Err(SmpError::CpuOffline(1)));
+
+        // Re-onlining and unmasking must NOT replay stale IPIs from the prior epoch.
+        bus.set_online(1, true).unwrap();
+        bus.set_irq_masked(1, false).unwrap();
+        let mut seen = 0usize;
+        assert_eq!(bus.drain_maskable(1, |_| seen += 1), Ok(0));
+        assert_eq!(seen, 0);
     }
 }

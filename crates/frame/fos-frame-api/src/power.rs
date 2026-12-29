@@ -433,14 +433,21 @@ pub fn rest(
     let mut idle = IdleController::new(isa);
     let (root, start) = (cpu.root(), cpu.now()?);
     // The boot image gives its processors no inbox yet, so none is pending.
-    let early = Some(start + asked_ns / 4);
+    let early = Some(
+        start
+            .checked_add(asked_ns / 4)
+            .ok_or(TimeError::TimeOutOfRange)?,
+    );
+    let live_deadline = start
+        .checked_add(asked_ns)
+        .ok_or(TimeError::TimeOutOfRange)?;
     let (method, cancelled) = idle.prepare_idle(root, 0, start, early, &MwaitCaps::NONE)?;
     let mut wakes = [cancelled, None];
     if let Some(token) = cancelled
         && defect != Some(IdleDefect::Early)
     {
         idle.cancel_pending_wake(token)?;
-        wakes[1] = Some(idle.arm_live_wake(start + asked_ns)?);
+        wakes[1] = Some(idle.arm_live_wake(live_deadline)?);
     }
     let (mut halts, mut ignored) = (0, 0);
     for token in wakes.into_iter().flatten() {
@@ -521,5 +528,39 @@ pub fn after_ready(
             "FOS_POWER:end arch={arch} attempt={attempt} want={want} method={name} reason=went_on fail\n"
         ));
         next = method.next();
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    struct HighClockCpu(u64);
+
+    impl LastCpu for HighClockCpu {
+        fn root(&mut self) -> RootId {
+            RootId(0x1000)
+        }
+
+        fn now(&mut self) -> Result<u64, TimeError> {
+            Ok(self.0)
+        }
+
+        fn halt_for(&mut self, _wait_ns: u64) -> Result<(), TimeError> {
+            Ok(())
+        }
+
+        fn end(&mut self, _method: EndMethod) {}
+
+        fn print(&mut self, _args: core::fmt::Arguments<'_>) {}
+    }
+
+    #[test]
+    fn rest_refuses_u64_deadline_overflow_without_panic_or_wrap() {
+        let mut cpu = HighClockCpu(u64::MAX - 500_000_000);
+        assert_eq!(
+            rest(&mut cpu, Isa::X86_64, 1_000, None),
+            Err(PowerError::Time(TimeError::TimeOutOfRange))
+        );
     }
 }
