@@ -451,6 +451,9 @@ fn rearrange(c: &mut Cpu, w: u32, total: u32) -> Done {
     if u {
         // EXT.
         let from = field(w, 14, 11);
+        if from >= count {
+            return Err(BAD);
+        }
         let mut out = 0;
         for i in 0..count {
             let j = from + i;
@@ -711,7 +714,7 @@ fn misc(u: bool, op: u32, size: u32, (n, d): (u128, u128), total: u32) -> Result
             }
             out
         }
-        (2 | 6, _) => {
+        (2 | 6, _) if !one && size < 3 => {
             let mut out = 0;
             for i in 0..total / (16 << size) {
                 let sum = number(lane(n, size, 2 * i), size, u)
@@ -721,11 +724,11 @@ fn misc(u: bool, op: u32, size: u32, (n, d): (u128, u128), total: u32) -> Result
             }
             out
         }
-        (4, false) => each(n, size, total, |a| {
+        (4, false) if !one && size < 3 => each(n, size, total, |a| {
             let a = signed(a);
             u64::from((a ^ a >> 63).leading_zeros()) - (64 - (8 << size)) - 1
         }),
-        (4, true) => each(n, size, total, |a| {
+        (4, true) if !one && size < 3 => each(n, size, total, |a| {
             u64::from(a.leading_zeros()) - (64 - (8 << size))
         }),
         (5, false) => each(n, 0, total, |a| a.count_ones().into()),
@@ -844,6 +847,9 @@ fn pair(u: bool, op: u32, size: u32, n: u128) -> Result<u128, Trap> {
 }
 
 fn across(u: bool, op: u32, size: u32, n: u128, total: u32) -> Result<u64, Trap> {
+    if size >= 3 {
+        return Err(BAD);
+    }
     let count = total / (8 << size);
     let lanes = (0..count).map(|i| number(lane(n, size, i), size, u));
     let v = match (op, u) {
@@ -1026,20 +1032,28 @@ pub fn structures(c: &mut Cpu, m: &mut Memory, w: u32) -> Done {
             _ => return Err(BAD),
         };
         let lanes = (if q { 16 } else { 8 }) >> size;
-        for group in 0..registers / together {
-            for i in 0..lanes {
-                for r in 0..together {
-                    let r = next(rt, group + r);
-                    if load {
-                        if i == 0 {
-                            c.v[r] = 0;
-                        }
+        if load {
+            let mut loaded = [0u128; 4];
+            for group in 0..registers / together {
+                for i in 0..lanes {
+                    for r in 0..together {
                         let v = read(m, at, size)?;
-                        put(&mut c.v[r], size, i, v);
-                    } else {
-                        write(m, at, size, lane(c.v[r], size, i))?;
+                        put(&mut loaded[(group + r) as usize], size, i, v);
+                        at = at.wrapping_add(1 << size);
                     }
-                    at = at.wrapping_add(1 << size);
+                }
+            }
+            for r in 0..registers {
+                c.v[next(rt, r)] = loaded[r as usize];
+            }
+        } else {
+            for group in 0..registers / together {
+                for i in 0..lanes {
+                    for r in 0..together {
+                        let r = next(rt, group + r);
+                        write(m, at, size, lane(c.v[r], size, i))?;
+                        at = at.wrapping_add(1 << size);
+                    }
                 }
             }
         }
@@ -1055,21 +1069,28 @@ pub fn structures(c: &mut Cpu, m: &mut Memory, w: u32) -> Done {
             2 => (3, index >> 3),
             _ => (size, 0),
         };
-        for r in 0..=together {
-            let r = next(rt, r);
-            if load {
+        if load {
+            let mut loaded: [u128; 4] = std::array::from_fn(|r| c.v[next(rt, r as u32)]);
+            for r in 0..=together {
                 let v = read(m, at, size)?;
                 if every {
-                    c.v[r] = each(0, size, if q { 128 } else { 64 }, |_| v);
+                    loaded[r as usize] = each(0, size, if q { 128 } else { 64 }, |_| v);
                 } else {
-                    put(&mut c.v[r], size, index, v);
+                    put(&mut loaded[r as usize], size, index, v);
                 }
-            } else if every {
-                return Err(BAD);
-            } else {
-                write(m, at, size, lane(c.v[r], size, index))?;
+                at = at.wrapping_add(1 << size);
             }
-            at = at.wrapping_add(1 << size);
+            for r in 0..=together {
+                c.v[next(rt, r)] = loaded[r as usize];
+            }
+        } else if every {
+            return Err(BAD);
+        } else {
+            for r in 0..=together {
+                let r = next(rt, r);
+                write(m, at, size, lane(c.v[r], size, index))?;
+                at = at.wrapping_add(1 << size);
+            }
         }
     }
     if bit(w, 23) {

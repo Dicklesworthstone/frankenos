@@ -107,9 +107,11 @@ pub fn warden(req: &JsonValue) -> Reply {
     .map_err(|e| name(&e))?;
     let mut rows = Vec::new();
     let mut now = SEC;
-    let mut approvals = 0;
+    let mut approvals: u64 = 0;
     for step in list(req, "steps")? {
-        now += SEC / 10;
+        now = now
+            .checked_add(SEC / 10)
+            .ok_or_else(|| "timestamp overflow".to_owned())?;
         let mut row: Vec<(&str, JsonValue)> = Vec::new();
         let proposal = || -> Result<EffectProposal, String> {
             let scope = match text(step, "ref")? {
@@ -127,11 +129,16 @@ pub fn warden(req: &JsonValue) -> Reply {
         match text(step, "do")? {
             "audit" => eng.observe_audit_degraded(flag("degraded")),
             "approve" => {
-                approvals += 1;
+                approvals = approvals
+                    .checked_add(1)
+                    .ok_or_else(|| "approval id overflow".to_owned())?;
+                let grant_id = 100u64
+                    .checked_add(approvals)
+                    .ok_or_else(|| "grant id overflow".to_owned())?;
                 let id = compute_identity_hash(&proposal()?.identity);
                 eng.register_approval_grant(
                     ApprovalGrant {
-                        grant_id: 100 + approvals,
+                        grant_id,
                         approval_id: approvals,
                         identity_hash: id,
                         session_principal: 42,
@@ -218,7 +225,12 @@ pub fn warden(req: &JsonValue) -> Reply {
             .map_err(|e| format!("{e:?}"))?;
         row.push(("arrived", n(remote.dispatches().len() as u64)));
         let now = eng.capture_snapshot(&mut alloc).map_err(|e| name(&e))?;
-        row.push(("left", n(now.standing_grants.as_slice()[0].uses_remaining)));
+        let left = now
+            .standing_grants
+            .as_slice()
+            .first()
+            .map_or(0, |grant| grant.uses_remaining);
+        row.push(("left", n(left)));
         rows.push(obj(row));
     }
     Ok(vec![("steps", JsonValue::Array(rows))])

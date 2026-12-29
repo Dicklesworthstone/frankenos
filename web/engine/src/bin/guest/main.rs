@@ -59,7 +59,7 @@ fn install(io: &mut NativeLoadedIo<'_, '_, '_, '_>, mut files: &[u8]) -> Result<
         let mut offset = head.len();
         for data in more.chunks(EXT4_MAX_FILE_BYTES) {
             let change = Ext4Change::Write {
-                offset: offset as u32,
+                offset: u32::try_from(offset).map_err(|_| "file too large")?,
                 data,
             };
             let name = path;
@@ -185,7 +185,11 @@ fn read_setup(input: &mut impl BufRead) -> Result<(Setup, Vec<u8>), Reason> {
         release: part()?,
         files: part()?,
     };
-    Ok((setup, part()?))
+    let disk = part()?;
+    if lengths.next().is_some() {
+        return Err("bad header");
+    }
+    Ok((setup, disk))
 }
 
 fn main() {

@@ -209,6 +209,9 @@ impl Virtio {
             0x1E => self.selected as u32,
             0x1000 => 0,
             0x2000..=0x2FFF => {
+                if len == 0 || len > 4 {
+                    return None;
+                }
                 let at = (off - 0x2000) as usize;
                 let byte = |i| u32::from(self.config.get(at + i).copied().unwrap_or(0));
                 (0..usize::from(len)).fold(0, |v, i| v | byte(i) << (8 * i))
@@ -255,23 +258,33 @@ impl Virtio {
         let Queue {
             size, rings, taken, ..
         } = self.queues[q];
-        if self.half(rings[1] + 2)? == taken || size == 0 {
+        if size == 0 || self.half(rings[1].checked_add(2)?)? == taken {
             return None;
         }
-        let head = self.half(rings[1] + 4 + 2 * u64::from(u32::from(taken) % size))?;
-        self.queues[q].taken = taken.wrapping_add(1);
+        let avail_off = 4u64.checked_add(2u64.checked_mul(u64::from(u32::from(taken) % size))?)?;
+        let head = self.half(rings[1].checked_add(avail_off)?)?;
         let (mut at, mut chain) = (head, Vec::new());
+        let mut terminated = false;
         while chain.len() < size as usize {
-            let d = self.bytes(rings[0] + 16 * u64::from(at), 16)?;
+            if u32::from(at) >= size {
+                return None;
+            }
+            let desc_addr = rings[0].checked_add(16u64.checked_mul(u64::from(at))?)?;
+            let d = self.bytes(desc_addr, 16)?;
             let addr = u64::from_le_bytes(d[..8].try_into().ok()?);
-            let len = u32::from_le_bytes(d[8..12].try_into().ok()?) as usize;
+            let len = usize::try_from(u32::from_le_bytes(d[8..12].try_into().ok()?)).ok()?;
             let flags = u16::from_le_bytes([d[12], d[13]]);
             at = u16::from_le_bytes([d[14], d[15]]);
             chain.push((addr, len, flags & 2 != 0));
             if flags & 1 == 0 {
+                terminated = true;
                 break;
             }
         }
+        if !terminated {
+            return None;
+        }
+        self.queues[q].taken = taken.wrapping_add(1);
         Some((head, chain))
     }
 
@@ -279,14 +292,19 @@ impl Virtio {
         let Queue {
             size, rings, done, ..
         } = self.queues[q];
-        let slot = rings[2] + 4 + 8 * u64::from(u32::from(done) % size);
-        let entry = [u32::from(head), written as u32].map(u32::to_le_bytes);
+        if size == 0 {
+            return None;
+        }
+        let written = u32::try_from(written).ok()?;
+        let used_off = 4u64.checked_add(8u64.checked_mul(u64::from(u32::from(done) % size))?)?;
+        let slot = rings[2].checked_add(used_off)?;
+        let entry = [u32::from(head), written].map(u32::to_le_bytes);
         self.bytes_mut(slot, 8)?
             .copy_from_slice(entry.as_flattened());
         let done = done.wrapping_add(1);
-        self.queues[q].done = done;
-        self.bytes_mut(rings[2] + 2, 2)?
+        self.bytes_mut(rings[2].checked_add(2)?, 2)?
             .copy_from_slice(&done.to_le_bytes());
+        self.queues[q].done = done;
         Some(())
     }
 
@@ -342,12 +360,17 @@ impl Virtio {
 
     /// A header of kind and sector, then the data, then a status byte.
     fn serve_disk(&mut self, chain: &[Buffer]) -> Option<usize> {
+        if chain.len() < 2 {
+            return None;
+        }
         let (&(head, 16, false), &(status, 1, true)) = (chain.first()?, chain.last()?) else {
             return None;
         };
         let h = self.bytes(head, 16)?;
         let kind = u32::from_le_bytes(h[..4].try_into().ok()?);
-        let sector = u64::from_le_bytes(h[8..].try_into().ok()?) as usize;
+        let sector_u64 = u64::from_le_bytes(h[8..].try_into().ok()?);
+        let sector = usize::try_from(sector_u64).ok()?;
+        let sector_off = usize::try_from(sector_u64.checked_mul(SECTOR as u64)?).ok()?;
         let base = self.base;
         let Self {
             kind: Kind::Disk(image),
@@ -357,28 +380,38 @@ impl Virtio {
         else {
             return None;
         };
-        let mut written = 0;
-        let mut at = sector * SECTOR;
-        for &(addr, len, _) in &chain[1..chain.len() - 1] {
+        let mut written = 0usize;
+        let mut at = sector_off;
+        for &(addr, len, writable) in &chain[1..chain.len() - 1] {
             let from = usize::try_from(addr.checked_sub(base)?).ok()?;
-            let memory = pages.get_mut(from..from + len)?;
-            let media = image.get_mut(at..at + len)?;
+            let from_end = from.checked_add(len)?;
+            let at_end = at.checked_add(len)?;
+            let memory = pages.get_mut(from..from_end)?;
+            let media = image.get_mut(at..at_end)?;
             match kind {
                 0 => {
+                    if !writable {
+                        return None;
+                    }
                     memory.copy_from_slice(media);
-                    written += len;
+                    written = written.checked_add(len)?;
                 }
-                1 => media.copy_from_slice(memory),
+                1 => {
+                    if writable {
+                        return None;
+                    }
+                    media.copy_from_slice(memory);
+                }
                 _ => {}
             }
-            at += len;
+            at = at_end;
         }
         match kind {
             0 => trace::disk_read(sector, written / SECTOR),
             1 => {
                 trace::disk_write(sector);
                 // The last record of a block of the audit log is the one this write added.
-                let block = image.get(sector * SECTOR..(sector + 1) * SECTOR)?;
+                let block = image.get(sector_off..sector_off.checked_add(SECTOR)?)?;
                 let mut records = block
                     .chunks(64)
                     .skip(1)
@@ -397,7 +430,7 @@ impl Virtio {
         } else {
             2
         };
-        Some(written + 1)
+        written.checked_add(1)
     }
 
     fn print(&mut self, chain: &[Buffer]) -> Option<()> {
@@ -419,17 +452,22 @@ impl Virtio {
             let Some((head, chain)) = self.take(0) else {
                 break;
             };
+            let &(at, len, true) = chain.first()? else {
+                return None;
+            };
+            let n = {
+                let Kind::Network(waiting) = &self.kind else {
+                    return None;
+                };
+                12usize.checked_add(waiting.front()?.len())?
+            };
+            if n > len || self.bytes(at, n).is_none() {
+                return None;
+            }
             let Kind::Network(waiting) = &mut self.kind else {
                 return None;
             };
             let frame = waiting.pop_front()?;
-            let &(at, len, true) = chain.first()? else {
-                return None;
-            };
-            let n = 12 + frame.len();
-            if n > len {
-                return None;
-            }
             let memory = self.bytes_mut(at, n)?;
             memory[..12].fill(0);
             memory[12..].copy_from_slice(&frame);

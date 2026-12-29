@@ -48,7 +48,11 @@ impl Ram {
     }
 
     fn number(&self, address: u64) -> Option<PageNumber> {
-        let number = u32::try_from(address.checked_sub(BASE)? / PAGE).ok()?;
+        let offset = address.checked_sub(BASE)?;
+        if !offset.is_multiple_of(PAGE) {
+            return None;
+        }
+        let number = u32::try_from(offset / PAGE).ok()?;
         (number < PAGES).then_some(PageNumber(number))
     }
 

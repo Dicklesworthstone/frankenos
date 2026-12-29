@@ -22,6 +22,10 @@ fn line(text: std::fmt::Arguments<'_>) {
 }
 
 pub fn text(kind: &str, value: &str) {
+    let kind: String = kind
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\\' | '\0'..='\x1F'))
+        .collect();
     let value: String = value
         .chars()
         .filter(|c| !matches!(c, '"' | '\\' | '\0'..='\x1F'))
@@ -89,18 +93,17 @@ pub fn audit(record: &[u8]) {
 
 /// A packet that reached the wire.
 pub fn sent(ip: &[u8], port: &[u8], payload: &[u8]) {
+    let ([a, b, c, d], [p0, p1]) = (ip, port) else {
+        return;
+    };
     let text = String::from_utf8_lossy(payload);
     let text: String = text
         .chars()
         .filter(|c| !matches!(c, '"' | '\\' | '\0'..='\x1F'))
         .collect();
-    let port = u16::from_be_bytes([port[0], port[1]]);
+    let port = u16::from_be_bytes([*p0, *p1]);
     line(format_args!(
-        r#"{{"on":"sent","to":"{}.{}.{}.{}:{port}","bytes":{},"text":"{text}"}}"#,
-        ip[0],
-        ip[1],
-        ip[2],
-        ip[3],
+        r#"{{"on":"sent","to":"{a}.{b}.{c}.{d}:{port}","bytes":{},"text":"{text}"}}"#,
         payload.len()
     ));
 }

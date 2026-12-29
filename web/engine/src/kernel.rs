@@ -21,7 +21,10 @@ fn parse(item: &JsonValue) -> Result<Op, String> {
         .and_then(JsonValue::as_str)
         .ok_or("an operation starts with a name")?;
     let at = |i: usize| arg(items, i);
-    let id = |i: usize| arg(items, i).map(|v| v as usize);
+    let id = |i: usize| {
+        arg(items, i)
+            .and_then(|v| usize::try_from(v).map_err(|_| format!("operand {i} is out of range")))
+    };
     let handle = || -> Result<Handle, String> {
         Ok(Handle {
             slot: id(1)?,
@@ -118,7 +121,8 @@ fn state(st: &State) -> JsonValue {
 /// one from `from` onward. A disagreement between the two is an error.
 pub fn script(req: &JsonValue) -> Reply {
     let mut pair = DifferentialPair::new_cost(num(req, "grant")?, 4096)?;
-    let from = num(req, "from").unwrap_or(0) as usize;
+    let from =
+        usize::try_from(num(req, "from").unwrap_or(0)).map_err(|_| "from is out of range")?;
     let mut steps = Vec::new();
     for (i, item) in list(req, "ops")?.iter().enumerate() {
         let result = pair
@@ -147,10 +151,13 @@ pub fn script(req: &JsonValue) -> Reply {
 /// Seeded schedules of 64 operations: every reply and every state compared, every step checked.
 pub fn campaign(req: &JsonValue) -> Reply {
     let (first, count) = (num(req, "first")?, num(req, "count")?);
-    let page = num(req, "page")? as u32;
+    let end = first
+        .checked_add(count)
+        .ok_or_else(|| "seed range overflows u64".to_owned())?;
+    let page = u32::try_from(num(req, "page")?).map_err(|_| "page size is out of range")?;
     let mut accepted = 0u64;
     let mut refused = BTreeMap::<String, u64>::new();
-    for seed in first..first + count {
+    for seed in first..end {
         let mut pair = DifferentialPair::new_cost(64, page)?;
         for (i, op) in objects_v1_schedule(seed).into_iter().enumerate() {
             match pair.step_checked(seed, i, op, false) {

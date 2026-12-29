@@ -632,11 +632,15 @@ impl Cpu {
         }
     }
 
-    pub fn load_vector(&mut self, m: &Memory, at: u64, size: u32, rt: u32) -> Done {
-        self.v[rt as usize & 31] = match size {
+    fn read_vector(m: &Memory, at: u64, size: u32) -> Result<u128, Trap> {
+        Ok(match size {
             4 => u128::from_le_bytes(m.load(at, Read)?),
             _ => Self::load_sized(m, at, size)?.into(),
-        };
+        })
+    }
+
+    pub fn load_vector(&mut self, m: &Memory, at: u64, size: u32, rt: u32) -> Done {
+        self.v[rt as usize & 31] = Self::read_vector(m, at, size)?;
         Ok(())
     }
 
@@ -771,8 +775,10 @@ impl Cpu {
         let second = at.wrapping_add(1 << size);
         match (bit(w, 22), vector) {
             (true, true) => {
-                self.load_vector(m, at, size, rt)?;
-                self.load_vector(m, second, size, rt2)?;
+                let a = Self::read_vector(m, at, size)?;
+                let b = Self::read_vector(m, second, size)?;
+                self.v[rt as usize & 31] = a;
+                self.v[rt2 as usize & 31] = b;
             }
             (false, true) => {
                 self.store_vector(m, at, size, rt)?;

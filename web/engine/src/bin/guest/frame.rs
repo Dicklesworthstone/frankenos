@@ -219,62 +219,106 @@ impl Frame {
 
     /// The loader answers the kernel. The trace says what it did.
     pub fn step(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
-        // The kernel can be refused these three, and goes on.
-        let (mut forks, mut threads, mut maps) = (None, None, None);
-        match &step {
+        enum Pending {
+            None,
+            Clock { prev_skipped: u64 },
+            Start(LoadedImage),
+            Answered(Option<u64>),
+            Fork(usize),
+            Thread(usize),
+            SwitchThread { slot: usize, ending: bool },
+            EndThreads,
+            Remap(LoadedImage),
+            Swap(usize),
+            Replace(usize),
+            Discard(usize),
+            Gone,
+        }
+
+        let pending = match &step {
             LoadedStep::Clock { until } => {
                 // Nothing runs while a program sleeps, so its sleep takes no time here.
                 let host = self.programs.runner();
-                host.skipped += until.saturating_sub(host.now()?);
+                let prev_skipped = host.skipped;
+                host.skipped = host
+                    .skipped
+                    .saturating_add(until.saturating_sub(host.now()?));
+                Pending::Clock { prev_skipped }
             }
-            LoadedStep::Start(image) => {
+            LoadedStep::Start(image) => Pending::Start(**image),
+            LoadedStep::AfterLinuxSyscall(value) => Pending::Answered(Some(*value)),
+            LoadedStep::ResumeAt(_) => Pending::Answered(None),
+            LoadedStep::Fork { slot, .. } => Pending::Fork(*slot),
+            LoadedStep::Thread { slot, .. } => Pending::Thread(*slot),
+            LoadedStep::SwitchThread { slot, ending } => Pending::SwitchThread {
+                slot: *slot,
+                ending: *ending,
+            },
+            LoadedStep::EndThreads => Pending::EndThreads,
+            LoadedStep::Remap(image) => Pending::Remap(**image),
+            LoadedStep::Swap { slot } => Pending::Swap(*slot),
+            LoadedStep::Replace { slot } => Pending::Replace(*slot),
+            LoadedStep::Discard { slot } => Pending::Discard(*slot),
+            LoadedStep::Reap | LoadedStep::Retire | LoadedStep::Kill => Pending::Gone,
+            _ => Pending::None,
+        };
+        let stop = match self.programs.step(step) {
+            Ok(stop) => stop,
+            Err(err) => {
+                if let Pending::Clock { prev_skipped } = pending {
+                    self.programs.runner().skipped = prev_skipped;
+                }
+                return Err(err);
+            }
+        };
+        let (mut forks, mut threads, mut maps) = (None, None, None);
+        match pending {
+            Pending::None | Pending::Clock { .. } => {}
+            Pending::Start(image) => {
                 let id = self.replaces.take().unwrap_or_else(|| self.next());
                 self.live = Some(Program {
                     id,
-                    image: **image,
+                    image,
                     call: None,
                 });
                 trace::start(id);
             }
-            LoadedStep::AfterLinuxSyscall(value) => self.answered(Some(*value)),
-            LoadedStep::ResumeAt(_) => self.answered(None),
-            LoadedStep::Fork { slot, .. } => forks = Some(*slot),
-            LoadedStep::Thread { slot, .. } => threads = Some(*slot),
-            LoadedStep::SwitchThread { slot, ending } => {
-                if let (Some(old), Some(new)) = (self.live, self.take(*slot)) {
+            Pending::Answered(value) => self.answered(value),
+            Pending::Fork(slot) => forks = Some(slot),
+            Pending::Thread(slot) => threads = Some(slot),
+            Pending::SwitchThread { slot, ending } => {
+                if let (Some(old), Some(new)) = (self.live, self.take(slot)) {
                     self.live = Some(Program {
                         image: old.image,
                         ..new
                     });
-                    self.spares[*slot] = (!ending).then_some(old);
+                    self.spares[slot] = (!ending).then_some(old);
                 }
             }
-            LoadedStep::EndThreads => self.forget(self.live),
-            LoadedStep::Remap(image) => maps = Some(**image),
-            LoadedStep::Swap { slot } => {
-                if let Some(spare) = self.spares.get_mut(*slot) {
+            Pending::EndThreads => self.forget(self.live),
+            Pending::Remap(image) => maps = Some(image),
+            Pending::Swap(slot) => {
+                if let Some(spare) = self.spares.get_mut(slot) {
                     std::mem::swap(&mut self.live, spare);
                 }
                 if let Some(p) = &self.live {
                     trace::switch(p.id);
                 }
             }
-            LoadedStep::Replace { slot } => {
-                let old = self.take(*slot);
+            Pending::Replace(slot) => {
+                let old = self.take(slot);
                 self.forget(old);
                 self.replaces = old.map(|p| p.id);
             }
-            LoadedStep::Discard { slot } => {
-                let old = self.take(*slot);
+            Pending::Discard(slot) => {
+                let old = self.take(slot);
                 self.gone(old);
             }
-            LoadedStep::Reap | LoadedStep::Retire | LoadedStep::Kill => {
+            Pending::Gone => {
                 let old = self.live.take();
                 self.gone(old);
             }
-            _ => {}
         }
-        let stop = self.programs.step(step)?;
         match stop {
             LoadedStop::MemoryOk(_) => {
                 if let (Some(slot), Some(p)) = (forks, self.live) {
