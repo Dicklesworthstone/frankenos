@@ -773,7 +773,11 @@ def main(argv: list[str] | None = None) -> int:
     }
     for subject, (cmd, used) in commands.items():
         rc, summary, stderr, elapsed = base.run_json(cmd, timeout=3600)
-        res = "did-not-run" if (rc == 2 or rc is None) else ("failed" if summary is None else summary.get("status", "failed"))
+        res = (
+            "did-not-run"
+            if (rc == 2 or rc is None)
+            else ("failed" if (rc != 0 or summary is None) else summary.get("status", "failed"))
+        )
         events.append(dict(cell=f"product/{subject}", command=cmd, elapsed_ms=elapsed, returncode=rc,
                            subject_digest=base.digest(summary) if summary else None, observed=summary,
                            stderr_tail=stderr, result=res))
@@ -788,15 +792,20 @@ def main(argv: list[str] | None = None) -> int:
         total = summary.get("cases_expected", summary.get("cases_total", summary.get("cells_expected")))
         passed = summary.get("cases_passed", summary.get("cells_matched"))
         cells.append(dict(scope="product", name=subject, producer=PRODUCTS[subject], run=summary.get("run"),
-                          tree=summary.get("tree"), status=summary.get("status"), cases_passed=passed,
-                          cases_total=total, gaps=summary.get("gaps", summary.get("failures", [])),
+                          tree=summary.get("tree"), status="failed" if rc != 0 else summary.get("status"),
+                          cases_passed=passed, cases_total=total,
+                          gaps=summary.get("gaps", summary.get("failures", [])),
                           binaries={name: records[name] for name in used}, replay=" ".join(cmd)))
 
     ready_events = out_dir / "lab11-readiness-events.jsonl"
     ready_cmd = ["python3", "-IB", READINESS, "--bin", str(bins["oracle"]), "--tree", full_tree or "unbound",
                  "--events", str(ready_events)]
     rc, summary, stderr, elapsed = base.run_json(ready_cmd, timeout=900)
-    res = "did-not-run" if (rc == 2 or rc is None) else ("failed" if summary is None else summary.get("status", "failed"))
+    res = (
+        "did-not-run"
+        if (rc == 2 or rc is None)
+        else ("failed" if (rc != 0 or summary is None) else summary.get("status", "failed"))
+    )
     events.append(dict(cell="readiness/LAB.11", command=ready_cmd, elapsed_ms=elapsed, returncode=rc,
                        subject_digest=base.digest(summary) if summary else None, observed=summary,
                        stderr_tail=stderr, result=res))
@@ -807,22 +816,30 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(run_val, str) and run_val:
             runs.add(run_val)
         cells.append(dict(scope="readiness", name="LAB.11", producer=READINESS, run=summary.get("run"),
-                          tree=summary.get("tree"), status=summary.get("status"),
+                          tree=summary.get("tree"), status="failed" if rc != 0 else summary.get("status"),
                           binaries={"oracle": records["oracle"]}, replay=" ".join(ready_cmd)))
 
     context = dict(run=run_id, tree=full_tree, binaries={"refine": records["refine"]})
     hand_cmd = [str(bins["refine"]), "hand-worked"]
     rc, hand, raw, elapsed = run_cli(hand_cmd)
-    hand_res = "did-not-run" if rc is None else ("failed" if hand is None else hand.get("status", "failed"))
+    hand_res = (
+        "did-not-run"
+        if rc is None
+        else ("failed" if (rc != 0 or hand is None) else hand.get("status", "failed"))
+    )
     events.append(dict(cell="nucleus/hand-worked", command=hand_cmd, returncode=rc, elapsed_ms=elapsed,
                        subject_digest=base.sha256_bytes(raw), observed=hand,
                        result=hand_res))
     if rc is None:
         unrun.append(HAND_WORKED)
     elif hand is not None:
+        hand_status = (
+            "failed"
+            if rc != 0
+            else (hand.get("status") if hand.get("check") == "hand-worked-diff" else "foreign-report")
+        )
         cells.append(dict(context, scope="nucleus", name="hand-worked", producer=HAND_WORKED,
-                          status=hand.get("status") if hand.get("check") == "hand-worked-diff" else "foreign-report",
-                          observed=hand, replay=" ".join(hand_cmd)))
+                          status=hand_status, observed=hand, replay=" ".join(hand_cmd)))
 
     campaign_paths: dict[int, Path] = {}
     for size in PAGE_SIZES:
@@ -837,7 +854,11 @@ def main(argv: list[str] | None = None) -> int:
                                                         "divergences", "oracle_faults", "target",
                                                         "permitted_divergences", "coverage_sha256",
                                                         "first_divergence")}
-        camp_res = "did-not-run" if rc is None else ("failed" if report is None else report.get("status", "failed"))
+        camp_res = (
+            "did-not-run"
+            if rc is None
+            else ("failed" if (rc != 0 or report is None) else report.get("status", "failed"))
+        )
         events.append(dict(cell=f"nucleus/objects-v1/{size}", command=cmd, returncode=rc, elapsed_ms=elapsed,
                            subject_digest=base.sha256_bytes(raw), observed=observed,
                            result=camp_res))
@@ -847,24 +868,33 @@ def main(argv: list[str] | None = None) -> int:
         if report is None:
             continue
         ok = report.get("check") == "objects-v1-diff"
+        camp_status = "failed" if rc != 0 else (report.get("status") if ok else "foreign-report")
         cells.append(dict(context, scope="nucleus", name=f"objects-v1/{size}", producer=OBJECTS_V1,
-                          status=report.get("status") if ok else "foreign-report", observed=observed,
-                          replay=" ".join(cmd)))
+                          status=camp_status, observed=observed, replay=" ".join(cmd)))
 
     test_rc, test_log = divergence_test_log(bins["divergences-tests"], out_dir / "divergences-test.log")
     div_cmd = ["python3", "-IB", DIVERGENCES, "--test-log", str(test_log), "--seeds", seeds,
                "--refine-4k-json", str(campaign_paths.get(4096, out_dir / "missing")),
                "--refine-16k-json", str(campaign_paths.get(16384, out_dir / "missing"))]
     rc, div, stderr, elapsed = base.run_json(div_cmd, timeout=900)
-    div_res = "did-not-run" if (rc == 2 or rc is None or test_rc is None) else ("failed" if div is None else div.get("status", "failed"))
+    div_res = (
+        "did-not-run"
+        if (rc == 2 or rc is None or test_rc is None)
+        else ("failed" if (rc != 0 or test_rc != 0 or div is None) else div.get("status", "failed"))
+    )
     events.append(dict(cell="nucleus/divergences", command=div_cmd, returncode=rc, elapsed_ms=elapsed,
                        harness_returncode=test_rc, subject_digest=base.digest(div) if div else None,
                        observed=div, stderr_tail=stderr, result=div_res))
     if rc == 2 or rc is None or test_rc is None:
         unrun.append(DIVERGENCES)
     elif div is not None:
+        div_status = (
+            f"harness exit {test_rc}"
+            if test_rc != 0
+            else ("failed" if rc != 0 else div.get("status"))
+        )
         cells.append(dict(scope="nucleus", name="divergences", producer=DIVERGENCES, run=run_id, tree=full_tree,
-                          status=div.get("status") if test_rc == 0 else f"harness exit {test_rc}", observed=div,
+                          status=div_status, observed=div,
                           binaries={"divergences-tests": records["divergences-tests"], "refine": records["refine"]},
                           replay=" ".join(div_cmd)))
 

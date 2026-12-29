@@ -298,7 +298,11 @@ def main(argv: list[str] | None = None) -> int:
     }
     for subject, (cmd, used) in commands.items():
         rc, summary, stderr, elapsed = base.run_json(cmd, timeout=1800)
-        res = "did-not-run" if (rc == 2 or rc is None) else ("failed" if summary is None else summary.get("status", "failed"))
+        res = (
+            "did-not-run"
+            if (rc == 2 or rc is None)
+            else ("failed" if (rc != 0 or summary is None) else summary.get("status", "failed"))
+        )
         events.append(dict(cell=f"product/{subject}", command=cmd, elapsed_ms=elapsed, returncode=rc,
                            subject_digest=base.digest(summary) if summary else None, observed=summary,
                            stderr_tail=stderr, result=res))
@@ -312,6 +316,8 @@ def main(argv: list[str] | None = None) -> int:
             runs.add(run_val)
         cell = base.product_cell(subject, summary, {name: records[name] for name in used}, cmd)
         cell.update(scope="product", name=subject)
+        if rc != 0:
+            cell["status"] = "failed"
         cells.append(cell)
 
     ready_events_path = out_dir / "lab04-readiness-events.jsonl"
@@ -335,7 +341,11 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, UnicodeDecodeError, ValueError, RecursionError):
             ready_corrupt = True
             ready_events = []
-    res = "did-not-run" if (rc == 2 or rc is None) else ("failed" if (summary is None or ready_corrupt) else summary.get("status", "failed"))
+    res = (
+        "did-not-run"
+        if (rc == 2 or rc is None)
+        else ("failed" if (rc != 0 or summary is None or ready_corrupt) else summary.get("status", "failed"))
+    )
     events.append(dict(cell="reference/readiness", command=ready_cmd, elapsed_ms=elapsed, returncode=rc,
                        subject_digest=base.digest(summary) if summary else None, observed=summary,
                        stderr_tail=stderr, result=res))
@@ -346,7 +356,11 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(run_val, str) and run_val:
             runs.add(run_val)
         context = dict(tree=summary.get("tree"), binaries={"oracle": records["oracle"]})
-        cells.extend(reference_cells(summary, ready_events, context))
+        ref_cells = reference_cells(summary, ready_events, context)
+        if rc != 0:
+            for c in ref_cells:
+                c["status"] = "failed"
+        cells.extend(ref_cells)
 
     own_cmd = [str(bins["oracle-tests"]), "--exact", OWNERSHIP_TEST, "--test-threads=1"]
     started = time.monotonic()
@@ -371,24 +385,40 @@ def main(argv: list[str] | None = None) -> int:
     context = dict(run=run_id, tree=full_tree, binaries={"refine": records["refine"]})
     hand_cmd = [str(bins["refine"]), "hand-worked"]
     rc, report, raw, elapsed = run_cli(hand_cmd)
-    hand_res = "did-not-run" if rc is None else ("failed" if report is None else report.get("status", "failed"))
+    hand_res = (
+        "did-not-run"
+        if rc is None
+        else ("failed" if (rc != 0 or report is None) else report.get("status", "failed"))
+    )
     events.append(dict(cell="nucleus/hand-worked", command=hand_cmd, returncode=rc, elapsed_ms=elapsed,
                        subject_digest=base.sha256_bytes(raw), result=hand_res,
                        observed={k: (report or {}).get(k) for k in ("check", "status", "page_sizes",
                                                                     "seeded_faults_caught")}))
     if rc is None:
         unrun.append(HAND_WORKED)
-    cells.extend(nucleus_cells(report, dict(context, replay=" ".join(hand_cmd))))
+    nuc_cells = nucleus_cells(report, dict(context, replay=" ".join(hand_cmd)))
+    if rc != 0:
+        for c in nuc_cells:
+            c["status"] = "failed"
+    cells.extend(nuc_cells)
     clean_cmd = [str(bins["refine"]), "objects-v1", str(args.seeds), "4096"]
     rc, clean_report, _, elapsed = run_cli(clean_cmd)
-    clean_res = "did-not-run" if rc is None else ("failed" if clean_report is None else clean_report.get("status", "failed"))
+    clean_res = (
+        "did-not-run"
+        if rc is None
+        else ("failed" if (rc != 0 or clean_report is None) else clean_report.get("status", "failed"))
+    )
     events.append(dict(cell="nucleus/clean", command=clean_cmd, returncode=rc, elapsed_ms=elapsed,
                        result=clean_res,
                        observed={k: (clean_report or {}).get(k) for k in ("seeds", "total_steps", "divergences",
                                                                           "oracle_faults")}))
     if rc is None:
         unrun.append(OBJECTS_V1)
-    cells.extend(clean_cell(clean_report, args.seeds, dict(context, replay=" ".join(clean_cmd))))
+    c_cells = clean_cell(clean_report, args.seeds, dict(context, replay=" ".join(clean_cmd)))
+    if rc != 0:
+        for c in c_cells:
+            c["status"] = "failed"
+    cells.extend(c_cells)
 
     mismatches = match_inventory(cells, trees, runs)
     raw_caught = (report or {}).get("seeded_faults_caught")

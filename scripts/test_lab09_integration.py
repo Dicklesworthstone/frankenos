@@ -460,7 +460,7 @@ def main(argv: list[str] | None = None) -> int:
             else "did-not-run"
             if (rc == 2 or rc is None)
             else "failed"
-            if summary is None
+            if (rc != 0 or summary is None)
             else summary.get("status", "failed")
         )
         events.append(
@@ -494,7 +494,7 @@ def main(argv: list[str] | None = None) -> int:
                 producer=producer,
                 run=summary.get("run"),
                 tree=summary.get("tree"),
-                status="failed" if leaked else summary.get("status"),
+                status="failed" if (leaked or rc != 0) else summary.get("status"),
                 leaked_canary=leaked,
                 cases_passed=passed,
                 cases_total=total,

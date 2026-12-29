@@ -518,8 +518,13 @@ def main(argv: list[str] | None = None) -> int:
             run_val = summary.get("run")
             if isinstance(run_val, str) and run_val:
                 runs.add(run_val)
-            cells.append(product_cell(subject, summary, {name: records[name] for name in used}, cmd))
-            event["result"] = summary.get("status")
+            cell = product_cell(subject, summary, {name: records[name] for name in used}, cmd)
+            if rc != 0:
+                cell["status"] = "failed"
+                event["result"] = "failed"
+            else:
+                event["result"] = summary.get("status")
+            cells.append(cell)
         events.append(event)
 
     ready_events_path = out_dir / "lab10-readiness-events.jsonl"
@@ -541,7 +546,11 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, UnicodeDecodeError, ValueError, RecursionError):
             ready_events_corrupt = True
             ready_events = []
-    ready_result = "did-not-run" if (rc == 2 or rc is None) else ("failed" if (summary is None or ready_events_corrupt) else summary.get("status", "failed"))
+    ready_result = (
+        "did-not-run"
+        if (rc == 2 or rc is None)
+        else ("failed" if (rc != 0 or summary is None or ready_events_corrupt) else summary.get("status", "failed"))
+    )
     events.append(dict(cell="LAB.10/readiness", command=ready_cmd, elapsed_ms=elapsed, returncode=rc,
                        subject_digest=digest(summary) if summary else None, observed=summary, stderr_tail=stderr,
                        result=ready_result))
@@ -551,7 +560,11 @@ def main(argv: list[str] | None = None) -> int:
         run_val = summary.get("run")
         if isinstance(run_val, str) and run_val:
             runs.add(run_val)
-        cells.extend(readiness_cells(summary, ready_events))
+        r_cells = readiness_cells(summary, ready_events)
+        if rc != 0:
+            for c in r_cells:
+                c["status"] = "failed"
+        cells.extend(r_cells)
 
     try:
         manifest_text = MANIFEST.read_text(encoding="utf-8")

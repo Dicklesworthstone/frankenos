@@ -318,6 +318,15 @@ def run_e2e(events_path: Path | None, lane: str, guests: dict[str, list[str] | N
                 observed.update({key: payload[key] for key in expected})
             if proc.returncode != expected_exit:
                 divergence = f"exit expected {expected_exit}, observed {proc.returncode}"
+        except subprocess.TimeoutExpired as exc:
+            needle = canary.encode()
+            for blob in (exc.stdout, exc.stderr):
+                if isinstance(blob, bytes) and needle in blob:
+                    leaked = True
+                elif isinstance(blob, str) and canary in blob:
+                    leaked = True
+            observed["exit"] = None
+            divergence = "canary in child output" if leaked else f"timed out after {exc.timeout}s"
         except (Invalid, Unavailable) as exc:
             divergence = str(exc)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
