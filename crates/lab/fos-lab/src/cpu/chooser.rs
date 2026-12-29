@@ -353,6 +353,7 @@ impl PctCampaignReport {
             return None;
         }
         if self.long_runs > 0
+            || self.max_observed_steps == 0
             || self.max_observed_steps > self.configured_k
             || self.defects_found_in_long_runs > 0
         {
@@ -361,7 +362,10 @@ impl PctCampaignReport {
         if self.inconclusive_runs > 0 {
             return None;
         }
-        if self.planted_defect_pct_hits == 0 {
+        if self.planted_defect_pct_hits == 0
+            || self.planted_defect_pct_hits > self.pct_runs
+            || self.planted_defect_uniform_hits > self.uniform_runs
+        {
             return None;
         }
         Some(self.target_depth)

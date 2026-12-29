@@ -778,6 +778,91 @@ fn mmu_premature_publication_mutant_catches_stale_translation_at_access() {
         ),
         "expected stale-translation detection on buffered store drain, got {drain_err:?}"
     );
+
+    // MMU-W11-1: Core 1 must NOT be able to write over or mask its stale buffered write
+    // to reclaimed `old_frame` (at the same or another offset), nor read another byte of
+    // `old_frame` cleanly while the stale write remains queued.
+    let expected_stale = MmuError::StaleTranslationAccess {
+        core: 1,
+        asid,
+        page,
+        frame: old_frame,
+        cached_gen: g1,
+        live_gen,
+    };
+    assert_eq!(
+        mmu.write_user(1, next, page, 3, 0x77),
+        Err(expected_stale.clone())
+    );
+    assert_eq!(
+        mmu.write_user(1, next, page, 4, 0x88),
+        Err(expected_stale.clone())
+    );
+    assert_eq!(mmu.read_user(1, next, page, 4), Err(expected_stale));
+    assert_eq!(mmu.pending_stores(1), 1);
+    // Positive control: clean Core 0 writes and forwards normally on the reclaimed frame.
+    mmu.write_user(0, next, page, 3, 0x55).unwrap();
+    assert_eq!(mmu.read_user(0, next, page, 3), Ok(0x55));
+
+    // MMU-W11-2: `bbm_begin` on a reclaimed frame MUST fence any core still holding an
+    // undrained buffered write targeting that physical frame under a previous `(asid, page)`,
+    // even when that core has never cached `(next, page)` in its TLB and `target_cores` is empty.
+    let mut fence_case = MmuModel::new(2);
+    let fg1 = fence_case
+        .map_initial(asid, page, old_frame, Perms::RW)
+        .unwrap();
+    fence_case.write_user(1, asid, page, 3, 0x42).unwrap();
+    let ft1 = fence_case.bbm_begin(asid, page, &[0, 1]).unwrap();
+    fence_case.ack_shootdown(0, ft1).unwrap();
+    fence_case
+        .premature_publish_mutant(ft1, new_frame, Perms::RW)
+        .unwrap();
+    let fg_reclaimed = fence_case
+        .map_initial(next, page, old_frame, Perms::RW)
+        .unwrap();
+    let ft2 = fence_case.bbm_begin(next, page, &[]).unwrap();
+    assert_eq!(
+        fence_case.bbm_publish_replacement(ft2, old_frame, Perms::RO),
+        Err(MmuError::PrematurePublication {
+            ticket_id: ft2,
+            unacked_cores: vec![1],
+        })
+    );
+    assert_eq!(
+        fence_case.ack_shootdown(1, ft2),
+        Err(MmuError::StaleTranslationAccess {
+            core: 1,
+            asid,
+            page,
+            frame: old_frame,
+            cached_gen: fg1,
+            live_gen: fg_reclaimed,
+        })
+    );
+    assert_eq!(fence_case.pending_stores(1), 1);
+
+    // Positive control: once Core 1 properly acked the first shootdown before reclamation,
+    // a subsequent break on `(next, page)` with no holders publishes cleanly.
+    let mut clean_case = MmuModel::new(2);
+    clean_case
+        .map_initial(asid, page, old_frame, Perms::RW)
+        .unwrap();
+    clean_case.write_user(1, asid, page, 3, 0x42).unwrap();
+    let ct1 = clean_case.bbm_begin(asid, page, &[0, 1]).unwrap();
+    clean_case.ack_shootdown(0, ct1).unwrap();
+    clean_case.ack_shootdown(1, ct1).unwrap();
+    clean_case
+        .bbm_publish_replacement(ct1, new_frame, Perms::RW)
+        .unwrap();
+    clean_case
+        .map_initial(next, page, old_frame, Perms::RW)
+        .unwrap();
+    let ct2 = clean_case.bbm_begin(next, page, &[]).unwrap();
+    assert!(
+        clean_case
+            .bbm_publish_replacement(ct2, old_frame, Perms::RO)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -2002,6 +2087,31 @@ fn pct_spin_wait_finishes_and_turn_limit_is_inconclusive() {
     assert_eq!(
         PctCampaignReport {
             required_pct_runs: None,
+            ..base.clone()
+        }
+        .claimed_depth(),
+        None
+    );
+    // PCT-W11-1: inconsistent report counts (0 observed steps or hits > runs) must fail closed.
+    assert_eq!(
+        PctCampaignReport {
+            max_observed_steps: 0,
+            ..base.clone()
+        }
+        .claimed_depth(),
+        None
+    );
+    assert_eq!(
+        PctCampaignReport {
+            planted_defect_pct_hits: 61,
+            ..base.clone()
+        }
+        .claimed_depth(),
+        None
+    );
+    assert_eq!(
+        PctCampaignReport {
+            planted_defect_uniform_hits: 257,
             ..base
         }
         .claimed_depth(),
@@ -2278,4 +2388,66 @@ fn check_unified_probe_precedence_and_metadata_replay() {
         SchedulerStop::ReplayMismatch { step, ref detail }
             if step == long_run.decisions.len() && detail.contains("exceeded_max_steps")
     ));
+
+    // SCHED-W11-1: `RunnerProbe::enter` must use atomic 0->1 CAS so rejected concurrent
+    // callers never transiently inflate `active_count()` above 1 or poison subsequent entries.
+    let probe = fos_lab::cpu::scheduler::RunnerProbe::default();
+    let guard = probe.enter(EventKind::Cpu(0)).unwrap();
+    assert_eq!(probe.active_count(), 1);
+    let intruder = probe.clone();
+    let refused = std::thread::spawn(move || intruder.enter(EventKind::RuntimeTimer(1)))
+        .join()
+        .unwrap();
+    assert!(matches!(
+        refused,
+        Err(SchedulerStop::ConcurrentRunner {
+            active: 2,
+            participant: EventKind::RuntimeTimer(1),
+        })
+    ));
+    assert_eq!(probe.active_count(), 1);
+    assert_eq!(
+        probe.violation(),
+        Some(SchedulerStop::ConcurrentRunner {
+            active: 2,
+            participant: EventKind::RuntimeTimer(1),
+        })
+    );
+    drop(guard);
+    assert_eq!(probe.active_count(), 0);
+    // Positive control: a fresh legitimate entry succeeds cleanly after the holder releases.
+    let guard2 = probe.enter(EventKind::Cpu(0)).unwrap();
+    assert_eq!(probe.active_count(), 1);
+    drop(guard2);
+    assert_eq!(probe.active_count(), 0);
+
+    // End-to-end negative control: a discarded concurrent `enter` inside a CPU turn fails the run.
+    let concurrent_masked = explore_unified(
+        1,
+        7,
+        8,
+        |_| Ok(()),
+        |cpu| {
+            let refused = cpu
+                .scheduler()
+                .runner_probe()
+                .enter(EventKind::RuntimeTimer(9));
+            assert!(matches!(
+                refused,
+                Err(SchedulerStop::ConcurrentRunner {
+                    active: 2,
+                    participant: EventKind::RuntimeTimer(9),
+                })
+            ));
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        concurrent_masked,
+        SchedulerStop::ConcurrentRunner {
+            active: 2,
+            participant: EventKind::RuntimeTimer(9),
+        }
+    );
 }

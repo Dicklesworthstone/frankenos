@@ -333,6 +333,60 @@ fn div_asy_03_budget_meet_carve_escrow_and_priority_donation() {
     assert_eq!(kp.end_priority_donation(high_call), Err(Refusal::Stale));
     assert_eq!(kp.end_priority_donation(low_call), Ok(2));
     assert_eq!(kp.effective_priority(2), Ok(2));
+
+    // Wave 10 regressions (DIV-ASY-03):
+    // 1. Transitive chain 1 (prio 4) -> 2 (prio 2) -> 3 (prio 1): ending 1 -> 2 must immediately
+    //    restore 3's effective priority to 2 (not leave 3 stuck at stale snapshot 4).
+    let (call_1_2, eff_2) = kp.donate_priority(1, 2).expect("donate 1 -> 2");
+    assert_eq!(eff_2, 4);
+    let (call_2_3, eff_3) = kp.donate_priority(2, 3).expect("donate 2 -> 3");
+    assert_eq!(eff_3, 4);
+    // 2. Cyclic donations (2 -> 1 and 3 -> 1) must be refused without mutating state.
+    assert_eq!(kp.donate_priority(2, 1), Err(Refusal::Denied));
+    assert_eq!(kp.donate_priority(3, 1), Err(Refusal::Denied));
+    assert_eq!(kp.effective_priority(3), Ok(4));
+    // Ending upstream 1 -> 2 immediately drops both 2 and 3 to 2!
+    assert_eq!(kp.end_priority_donation(call_1_2), Ok(2));
+    assert_eq!(kp.effective_priority(3), Ok(2));
+    // 3. Active outgoing caller (2 -> 3) must block Finalize(2) with Busy until ended.
+    assert_eq!(kp.step(Op::Cancel(2)), Ok(Reply::Done));
+    assert_eq!(kp.step(Op::Drain(2)), Ok(Reply::Done));
+    assert_eq!(kp.step(Op::Finalize(2)), Err(Refusal::Busy));
+    assert_eq!(kp.end_priority_donation(call_2_3), Ok(1));
+    assert_eq!(kp.step(Op::Finalize(2)), Ok(Reply::Done));
+    assert_eq!(kp.step(Op::Close(2)), Ok(Reply::Done));
+
+    // 4. Forced finalization of a caller with an active donation must drop the phantom boost on server.
+    let mut kp_force = KernelProfile::with_funded_close(parent_budget).expect("funded");
+    let g_hi = Budget {
+        cost: 4,
+        cpu: 4,
+        priority_ceiling: 4,
+        deadline: 90,
+        ..Budget::cost(4)
+    };
+    let g_lo = Budget {
+        cost: 4,
+        cpu: 4,
+        priority_ceiling: 1,
+        deadline: 90,
+        ..Budget::cost(4)
+    };
+    assert_eq!(
+        kp_force.step(Op::CarveWithGrace(ROOT, g_hi, 1)),
+        Ok(Reply::Child(1))
+    );
+    assert_eq!(
+        kp_force.step(Op::CarveBudget(ROOT, g_lo)),
+        Ok(Reply::Child(2))
+    );
+    let (_call, eff_srv) = kp_force.donate_priority(1, 2).expect("donate 1 -> 2");
+    assert_eq!(eff_srv, 4);
+    assert_eq!(kp_force.step(Op::Cancel(1)), Ok(Reply::Done));
+    assert_eq!(kp_force.step(Op::DrainUntil(1, 10)), Ok(Reply::Done));
+    assert_eq!(kp_force.step(Op::AdvanceTo(10)), Ok(Reply::Done));
+    assert!(kp_force.force_finalize_at_trap(1).is_ok());
+    assert_eq!(kp_force.effective_priority(2), Ok(1));
 }
 
 /// DIV-ASY-04: A task belongs to one region in asupersync; in Nucleus a thread can also be a
@@ -530,6 +584,12 @@ fn div_asy_05_resource_dimension_vector_and_timeslice_preemption() {
     assert_eq!(kp.state().accounts[1].cpu_spent, 7);
     assert_eq!(kp.state().accounts[1].cpu_free, 0);
     assert_k6_conservation(kp.state());
+
+    // Wave 10 regression (DIV-ASY-05): run_timeslice on a closing/closed region must report
+    // Closing even when cpu_units exceeds the remaining timeslice quantum.
+    assert_eq!(kp.step(Op::Cancel(1)), Ok(Reply::Done));
+    assert_eq!(kp.run_timeslice(1, 99), Err(Refusal::Closing));
+    assert_eq!(kp.run_timeslice(1, 1), Err(Refusal::Closing));
 }
 
 /// DIV-ASY-06: asupersync uses a capability row of five booleans; Nucleus uses a coarse effect

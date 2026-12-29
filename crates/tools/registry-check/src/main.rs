@@ -891,6 +891,27 @@ fn run() -> ExitCode {
     let mut check_page_size_literals_flag = false;
     let mut page_size_lint_json_path: Option<PathBuf> = None;
 
+    let set_path = |slot: &mut Option<PathBuf>, val: std::ffi::OsString| -> Result<(), ExitCode> {
+        if slot.is_some() {
+            eprintln!("registry-check status=unavailable reason=DuplicateArgument");
+            return Err(ExitCode::from(2));
+        }
+        *slot = Some(PathBuf::from(val));
+        Ok(())
+    };
+    let set_utf8 = |slot: &mut Option<String>, val: std::ffi::OsString| -> Result<(), ExitCode> {
+        if slot.is_some() {
+            eprintln!("registry-check status=unavailable reason=DuplicateArgument");
+            return Err(ExitCode::from(2));
+        }
+        let Some(s) = val.to_str() else {
+            eprintln!("registry-check status=unavailable reason=InvalidArguments");
+            return Err(ExitCode::from(2));
+        };
+        *slot = Some(s.to_owned());
+        Ok(())
+    };
+
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--root") => {
@@ -898,42 +919,54 @@ fn run() -> ExitCode {
                     eprintln!("registry-check status=unavailable reason=MissingRootArg");
                     return ExitCode::from(2);
                 };
-                root = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut root, val) {
+                    return code;
+                }
             }
             Some("--edges-tsv") => {
                 let Some(val) = args.next() else {
                     eprintln!("registry-check status=unavailable reason=MissingEdgesArg");
                     return ExitCode::from(2);
                 };
-                edges_path = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut edges_path, val) {
+                    return code;
+                }
             }
             Some("--unsafe-sites-tsv") => {
                 let Some(val) = args.next() else {
                     eprintln!("registry-check status=unavailable reason=MissingSitesArg");
                     return ExitCode::from(2);
                 };
-                sites_path = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut sites_path, val) {
+                    return code;
+                }
             }
             Some("--scan-targets-tsv") => {
                 let Some(val) = args.next() else {
                     eprintln!("registry-check status=unavailable reason=MissingTargetsArg");
                     return ExitCode::from(2);
                 };
-                targets_path = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut targets_path, val) {
+                    return code;
+                }
             }
             Some("--gate-lanes-tsv") => {
                 let Some(val) = args.next() else {
                     eprintln!("registry-check status=unavailable reason=MissingGateLanesArg");
                     return ExitCode::from(2);
                 };
-                gate_lanes_path = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut gate_lanes_path, val) {
+                    return code;
+                }
             }
             Some("--expected-commit") => {
                 let Some(val) = args.next() else {
                     eprintln!("registry-check status=unavailable reason=MissingCommitArg");
                     return ExitCode::from(2);
                 };
-                expected_commit = Some(val.to_string_lossy().into_owned());
+                if let Err(code) = set_utf8(&mut expected_commit, val) {
+                    return code;
+                }
             }
             Some("--check-deps") => {
                 check_deps = true;
@@ -944,7 +977,9 @@ fn run() -> ExitCode {
                     return ExitCode::from(2);
                 };
                 check_deps = true;
-                deps_closure_path = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut deps_closure_path, val) {
+                    return code;
+                }
             }
             Some("--genmc-record") => {
                 let Some(val) = args.next() else {
@@ -952,7 +987,9 @@ fn run() -> ExitCode {
                     return ExitCode::from(2);
                 };
                 check_deps = true;
-                genmc_record_path = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut genmc_record_path, val) {
+                    return code;
+                }
             }
             Some("--require-decided-tools") => {
                 require_decided_tools = true;
@@ -964,7 +1001,9 @@ fn run() -> ExitCode {
                     );
                     return ExitCode::from(2);
                 };
-                placement_targets_path = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut placement_targets_path, val) {
+                    return code;
+                }
             }
             Some("--placement-manifest") => {
                 let Some(val) = args.next() else {
@@ -973,14 +1012,18 @@ fn run() -> ExitCode {
                     );
                     return ExitCode::from(2);
                 };
-                placement_manifest_path = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut placement_manifest_path, val) {
+                    return code;
+                }
             }
             Some("--placement-json") => {
                 let Some(val) = args.next() else {
                     eprintln!("registry-check status=unavailable reason=MissingPlacementJsonArg");
                     return ExitCode::from(2);
                 };
-                placement_json_path = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut placement_json_path, val) {
+                    return code;
+                }
             }
             Some("--placement-inventory-only") => {
                 placement_inventory_only = true;
@@ -992,7 +1035,9 @@ fn run() -> ExitCode {
                     );
                     return ExitCode::from(2);
                 };
-                boot_item_inventory_path = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut boot_item_inventory_path, val) {
+                    return code;
+                }
             }
             Some("--boot-inventory-json") => {
                 let Some(val) = args.next() else {
@@ -1001,7 +1046,9 @@ fn run() -> ExitCode {
                     );
                     return ExitCode::from(2);
                 };
-                boot_inventory_json_path = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut boot_inventory_json_path, val) {
+                    return code;
+                }
             }
             Some("--allow-open-boot-items") => {
                 allow_open_boot_items = true;
@@ -1011,28 +1058,36 @@ fn run() -> ExitCode {
                     eprintln!("registry-check status=unavailable reason=MissingPerfLedgerArg");
                     return ExitCode::from(2);
                 };
-                perf_ledger_path = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut perf_ledger_path, val) {
+                    return code;
+                }
             }
             Some("--gate") => {
                 let Some(val) = args.next() else {
                     eprintln!("registry-check status=unavailable reason=MissingGateArg");
                     return ExitCode::from(2);
                 };
-                target_gate = Some(val.to_string_lossy().into_owned());
+                if let Err(code) = set_utf8(&mut target_gate, val) {
+                    return code;
+                }
             }
             Some("--plan") => {
                 let Some(val) = args.next() else {
                     eprintln!("registry-check status=unavailable reason=MissingPlanArg");
                     return ExitCode::from(2);
                 };
-                plan_path = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut plan_path, val) {
+                    return code;
+                }
             }
             Some("--source-root") => {
                 let Some(val) = args.next() else {
                     eprintln!("registry-check status=unavailable reason=MissingSourceRootArg");
                     return ExitCode::from(2);
                 };
-                source_root = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut source_root, val) {
+                    return code;
+                }
             }
             Some("--check-scripts") => {
                 check_scripts = true;
@@ -1045,14 +1100,18 @@ fn run() -> ExitCode {
                     eprintln!("registry-check status=unavailable reason=MissingAsOfDateArg");
                     return ExitCode::from(2);
                 };
-                as_of_date = Some(val.to_string_lossy().into_owned());
+                if let Err(code) = set_utf8(&mut as_of_date, val) {
+                    return code;
+                }
             }
             Some("--crates-root") => {
                 let Some(val) = args.next() else {
                     eprintln!("registry-check status=unavailable reason=MissingCratesRootArg");
                     return ExitCode::from(2);
                 };
-                crates_root = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut crates_root, val) {
+                    return code;
+                }
             }
             Some("--check-page-size-literals") => {
                 check_page_size_literals_flag = true;
@@ -1065,7 +1124,9 @@ fn run() -> ExitCode {
                     return ExitCode::from(2);
                 };
                 check_page_size_literals_flag = true;
-                page_size_lint_json_path = Some(PathBuf::from(val));
+                if let Err(code) = set_path(&mut page_size_lint_json_path, val) {
+                    return code;
+                }
             }
             _ => {
                 eprintln!("registry-check status=unavailable reason=InvalidArguments");

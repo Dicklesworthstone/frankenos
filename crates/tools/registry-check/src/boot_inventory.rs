@@ -878,6 +878,7 @@ fn extract_items_from_tokens(
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut in_item_rhs = false;
+    let mut anon_const_header = false;
 
     let pop_local_cfg =
         |pending_cfgs: &mut Vec<PendingAttrCfg>, b: usize, p: usize, k: usize| -> Option<String> {
@@ -976,6 +977,14 @@ fn extract_items_from_tokens(
         }
 
         if matches!(tokens[i].kind, TokKind::LBrace) {
+            let enter_anon_const_block = !scopes.iter().any(|s| s.is_block)
+                && anon_const_header
+                && in_item_rhs
+                && paren_depth == 0
+                && bracket_depth == 0;
+            if enter_anon_const_block {
+                anon_const_header = false;
+            }
             if !scopes.iter().any(|s| s.is_block) {
                 in_item_rhs = false;
             }
@@ -987,7 +996,7 @@ fn extract_items_from_tokens(
                 cfg_gate: gate,
                 in_cfg_test: is_test,
                 mod_name: None,
-                is_block: true,
+                is_block: !enter_anon_const_block,
             });
             i += 1;
             continue;
@@ -1193,6 +1202,29 @@ fn extract_items_from_tokens(
                             }
                             bi += 1;
                         }
+                    } else {
+                        let body_idents: Vec<&str> = body
+                            .iter()
+                            .filter_map(|t| match &t.kind {
+                                TokKind::Ident(s) | TokKind::StrLit(s) => Some(s.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        let synth_name = format!("{mname}!depth_exceeded_L{line}");
+                        let suspected =
+                            infer_suspected_owner_from_idents(&synth_name, body_idents.into_iter());
+                        out.push(ObservedBootItem {
+                            key: BootItemKey {
+                                file: file.to_owned(),
+                                module: module.clone(),
+                                kind: "macro_item".to_owned(),
+                                name: synth_name,
+                            },
+                            line,
+                            cfg_gate: cfg_gate.clone(),
+                            via_macro: true,
+                            suspected_owner: suspected,
+                        });
                     }
                 }
                 end_idx = close + 1;
@@ -1219,11 +1251,33 @@ fn extract_items_from_tokens(
             let (cfg_gate, in_cfg_test) = active_item_cfg(&file_scope, &scopes, &pending_cfgs);
             let module = current_module(&scopes);
             let inner = &tokens[i + 3..close];
-            if !in_cfg_test
-                && !is_standard_non_import_macro(&mname)
-                && macro_depth < MAX_ITEM_MACRO_DEPTH
-            {
-                if mname == "cfg_if" {
+            if !in_cfg_test && !is_standard_non_import_macro(&mname) {
+                if macro_depth >= MAX_ITEM_MACRO_DEPTH {
+                    if mname == "cfg_if" || item_macros.contains(&mname) || !in_item_rhs {
+                        let arg_idents: Vec<&str> = inner
+                            .iter()
+                            .filter_map(|t| match &t.kind {
+                                TokKind::Ident(s) | TokKind::StrLit(s) => Some(s.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        let synth_name = format!("{mname}!depth_exceeded_L{line}");
+                        let suspected =
+                            infer_suspected_owner_from_idents(&synth_name, arg_idents.into_iter());
+                        out.push(ObservedBootItem {
+                            key: BootItemKey {
+                                file: file.to_owned(),
+                                module,
+                                kind: "macro_item".to_owned(),
+                                name: synth_name,
+                            },
+                            line,
+                            cfg_gate,
+                            via_macro: true,
+                            suspected_owner: suspected,
+                        });
+                    }
+                } else if mname == "cfg_if" {
                     // Scan each `{ ... }` branch inside `cfg_if! { ... }` as module scope.
                     let mut ci = 0usize;
                     while ci < inner.len() {
@@ -1341,9 +1395,25 @@ fn extract_items_from_tokens(
             continue;
         }
 
+        if !in_block
+            && paren_depth == 0
+            && bracket_depth == 0
+            && is_ident(tokens.get(i), "const")
+            && is_ident(tokens.get(i + 1), "_")
+            && matches!(
+                tokens.get(i + 2).map(|t| &t.kind),
+                Some(TokKind::Other(':'))
+            )
+        {
+            anon_const_header = true;
+            i += 1;
+            continue;
+        }
+
         if matches!(tokens[i].kind, TokKind::Semi) {
             if !in_block && paren_depth == 0 && bracket_depth == 0 {
                 in_item_rhs = false;
+                anon_const_header = false;
             }
             let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
         } else if matches!(tokens[i].kind, TokKind::Eq)

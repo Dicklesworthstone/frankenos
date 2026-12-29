@@ -633,6 +633,75 @@ fn req_non_empty<'a>(
     }
 }
 
+fn check_top_level_schema(
+    doc: &Document,
+    group: RegistryGroup,
+    allowed_arrays: &[&str],
+    key: &str,
+) -> Result<(), RegistryFinding> {
+    if doc.root.fields.len() != 1
+        || !doc.tables.is_empty()
+        || doc
+            .arrays
+            .keys()
+            .any(|section| !allowed_arrays.contains(&section.as_str()))
+    {
+        return Err(finding(group, 1, key, RegistryReason::UnsupportedSchema));
+    }
+    Ok(())
+}
+
+fn check_allowed_fields(
+    table: &Table,
+    allowed: &[&str],
+    group: RegistryGroup,
+    row: usize,
+    key: impl Into<String>,
+) -> Result<(), RegistryFinding> {
+    if table.fields.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return Err(finding(group, row, key, RegistryReason::UnsupportedSchema));
+    }
+    Ok(())
+}
+
+fn is_valid_site_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("SITE-") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && rest
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_valid_bead_id(bead: &str) -> bool {
+    let Some(rest) = bead.strip_prefix("fos-") else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.contains("..")
+        && !rest.contains("--")
+        && rest
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && rest
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
 const PROC_SOURCE: &str = "crates/tools/registry-check/tests/graft.rs#proc_";
 const PROC_TIERS: &[(&str, u64)] = &[("status", 0), ("limits", 1), ("statm", 2), ("uid_map", 3)];
 const ABI_ARCHES: [&str; 2] = ["x86_64", "aarch64"];
@@ -1372,6 +1441,12 @@ fn sentinel_layout<'a>(record: &'a Observation, doc: &Document) -> Option<Observ
         if traced_call != call {
             return None;
         }
+        let traced_row = syscall_rows
+            .iter()
+            .find(|row| row.get_str("name") == Some(traced_call))?;
+        if traced_row.get_int(&nr_key)? != traced_nr {
+            return None;
+        }
         for cname in SENTINEL_COMPILERS {
             let comp = compilers.get(cname)?.as_obj()?;
             let version = comp.get("version").and_then(json::Value::as_str)?;
@@ -1580,6 +1655,14 @@ fn check_linux_constants(doc: &Document, text: &str, scanner: &str) -> Result<()
                     _ => row.get_str("group").unwrap_or_default(),
                 };
                 let name = row.get_str("name").unwrap_or_default();
+                if section != "syscalls" && group == "syscalls" {
+                    return Err(finding(
+                        RegistryGroup::LinuxAbi,
+                        idx + 1,
+                        format!("{group}.{name}:{arch}"),
+                        RegistryReason::UnsupportedAbiSource,
+                    ));
+                }
                 let value = if SIGNED_FLAG_GROUPS.contains(&group) {
                     row.get_i64(&format!("{arch}_{value_key}"))
                         .map(ObservedValue::Signed)
@@ -1806,7 +1889,7 @@ fn syscall_number(table: &Table, arch: &str) -> Result<Option<u64>, RegistryReas
             _ => return Err(invalid),
         }
     }
-    if table.fields.contains_key("refusal_errno") {
+    if status == "refused" || table.fields.contains_key("refusal_errno") {
         let err = table.get_str("refusal_errno").ok_or(invalid)?;
         if status != "refused" || !REFUSAL_ERRNOS.contains(&err) {
             return Err(invalid);
@@ -1823,13 +1906,14 @@ fn syscall_number(table: &Table, arch: &str) -> Result<Option<u64>, RegistryReas
         None if !table.fields.contains_key("handler") => "",
         None => return Err(invalid),
     };
-    if (handler.is_empty() && status == "implemented")
+    let is_active = matches!(status, "implemented" | "partial");
+    if (handler.is_empty() && is_active)
         || (!handler.is_empty() && !handler.split("::").all(abi_ident))
     {
         return Err(invalid);
     }
     let probe = format!("{arch}_probe");
-    if (status == "implemented" || table.fields.contains_key(&probe))
+    if (is_active || table.fields.contains_key(&probe))
         && !table
             .get_str(&probe)
             .is_some_and(|src| names_abi_probe(src, arch) && !src.starts_with("probe:graft-v1-"))
@@ -1858,12 +1942,20 @@ pub fn is_permitted_abi_source(source: &str) -> bool {
     let forbidden_in_suffix = [
         "linux/",
         "include/uapi",
+        "include/linux",
+        "include/asm",
+        "uapi/",
+        "asm-generic/",
         "torvalds/linux",
-        "kernel.org/",
+        "kernel.org",
         "arch/x86",
         "arch/arm64",
         "/usr/include/",
         "glibc/",
+        ".tbl",
+        "%2e",
+        "%2f",
+        "%5c",
     ];
     let permitted_prefixes = [
         "https://man7.org/linux/man-pages/",
@@ -1905,6 +1997,7 @@ fn classify_package(name: &str) -> CrateFamily {
         "fos-lab"
         | "fos-lab-asupersync"
         | "fos-vlab"
+        | "fos-vlab-ptrace"
         | "fos-refine"
         | "fos-mir-gate"
         | "fos-fuzz"
@@ -1919,6 +2012,7 @@ fn classify_package(name: &str) -> CrateFamily {
             CrateFamily::SysOrSeam
         }
         "fos-seam-hosted" | "fos-seam-hosted-ffi" | "registry-check" => CrateFamily::ServiceOrTool,
+        n if n.starts_with("fos-lab-") || n.starts_with("fos-vlab-") => CrateFamily::Lab,
         n if n.starts_with("fos-frame-") => CrateFamily::KernelFrame,
         n if n.starts_with("fos-nucleus-") => CrateFamily::NucleusInternal,
         n if n.starts_with("fos-graft-") => CrateFamily::Graft,
@@ -1970,6 +2064,9 @@ pub fn is_allowed_cargo_edge(from: &str, to: &str, kind: &str) -> bool {
                 CrateFamily::KernelFrame | CrateFamily::NucleusInternal | CrateFamily::Reference
             ) {
                 return false;
+            }
+            if to == "fos-seam-hosted-ffi" {
+                return from == "fos-seam-hosted";
             }
             if matches!(dst, CrateFamily::Lab) {
                 return from == "fos-seam-hosted" && to == "fos-lab" && kind == "dev";
@@ -2068,11 +2165,12 @@ pub fn scan_rust_unsafe_sites(source: &str) -> Vec<UnsafeSite> {
                 });
                 None
             }
-            "global_asm" | "naked_asm" if word(at + 1) == "!" => {
+            "global_asm" | "naked_asm" | "r#global_asm" | "r#naked_asm" if word(at + 1) == "!" => {
+                let macro_name = token.text.strip_prefix("r#").unwrap_or(token.text);
                 sites.push(UnsafeSite {
                     line: token.line,
                     id: id.take(),
-                    item: items.name(token.text),
+                    item: items.name(macro_name),
                 });
                 None
             }
@@ -2125,9 +2223,16 @@ pub fn parse_unsafe_sites_tsv(text: &str) -> Result<Vec<UnsafeSiteObservation>, 
         let [package, target_kind, target_name, path, line, id, item] = fields[..] else {
             return Err(format!("malformed unsafe-sites-tsv row {}", idx + 1));
         };
-        let line = line
-            .parse()
-            .map_err(|_| format!("invalid line number in unsafe-sites-tsv row {}", idx + 1))?;
+        if [package, target_kind, target_name, path, id, item]
+            .iter()
+            .any(|field| field.trim().is_empty())
+        {
+            return Err(format!("empty unsafe-sites-tsv field at row {}", idx + 1));
+        }
+        let line: u64 =
+            line.parse().ok().filter(|&n| n >= 1).ok_or_else(|| {
+                format!("invalid line number in unsafe-sites-tsv row {}", idx + 1)
+            })?;
         out.push(UnsafeSiteObservation {
             package: package.to_owned(),
             target_kind: target_kind.to_owned(),
@@ -2212,6 +2317,7 @@ pub fn list_unsafe_sites(
         "unsafe_ledger.toml",
         RegistryGroup::UnsafeLedger,
     )?;
+    check_top_level_schema(&doc, RegistryGroup::UnsafeLedger, &["sites"], "sites")?;
     let rows = doc.arrays.get("sites").map_or(&[][..], Vec::as_slice);
     let mut ledger = LedgerSites::new();
     let mut used_ids = BTreeSet::new();
@@ -2221,16 +2327,23 @@ pub fn list_unsafe_sites(
         let id = table.get_str("id").unwrap_or_default();
         let place = ledger_place(table, idx + 1);
         let stores_line = table.fields.contains_key("line");
+        let missing_id = id.trim().is_empty();
         for (wrong, reason) in [
             (stores_line, RegistryReason::UnsupportedSchema),
-            (ledger.contains_key(id), RegistryReason::DuplicateId),
+            (missing_id, RegistryReason::IncompleteLedgerRow),
+            (
+                !missing_id && ledger.contains_key(id),
+                RegistryReason::DuplicateId,
+            ),
         ] {
             if wrong {
                 faults += 1;
                 lines.push(format!("{} {id} {} {reason}", place.path, place.item));
             }
         }
-        ledger.entry(id).or_insert(place);
+        if !missing_id {
+            ledger.entry(id).or_insert(place);
+        }
     }
     for observed in sites {
         let verdict = match site_fault(observed, &ledger, &mut used_ids) {
@@ -2259,8 +2372,8 @@ fn safety_id(comment: &str) -> Option<String> {
         .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'))
         .unwrap_or(text.len());
     let (id, rest) = text.split_at(end);
-    let is_id = id.len() > "SITE-".len() && id.starts_with("SITE-");
-    (is_id && (rest.starts_with(':') || rest.trim().is_empty())).then(|| id.to_owned())
+    (is_valid_site_id(id) && (rest.starts_with(':') || rest.trim().is_empty()))
+        .then(|| id.to_owned())
 }
 
 /// The items around a place in a source file, from the outermost.
@@ -2476,21 +2589,11 @@ fn rust_tokens(source: &str) -> Vec<RustToken<'_>> {
             continue;
         }
         // Char or byte char literal (avoiding lifetimes like 'a)
-        if b == b'\'' {
-            if i + 3 < len && bytes[i + 1] == b'\\' {
-                // Skip opening quote, backslash, and the escaped byte (handles '\'' and '\\').
-                i += 3;
-                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                if i < len && bytes[i] == b'\'' {
-                    i += 1;
-                }
-                continue;
-            } else if i + 2 < len && bytes[i + 2] == b'\'' && bytes[i + 1] != b'\n' {
-                i += 3;
-                continue;
-            }
+        if b == b'\''
+            && let Some(end) = skip_char_literal(source, i)
+        {
+            i = end;
+            continue;
         }
         if b == b'\n' {
             line += 1;
@@ -2522,6 +2625,33 @@ fn rust_tokens(source: &str) -> Vec<RustToken<'_>> {
     }
 
     tokens
+}
+
+/// Skip a Rust char or byte-char literal starting at the opening `'` byte offset `start`,
+/// handling escapes (`'\''`, `'\\'`, `'\x..'`, `'\u{...}'`) and multi-byte UTF-8 scalars
+/// without confusing lifetimes (`'a`, `'static`, `'_`).
+fn skip_char_literal(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if bytes.get(start) != Some(&b'\'') {
+        return None;
+    }
+    if bytes.get(start + 1) == Some(&b'\\') {
+        if start + 3 >= bytes.len() {
+            return None;
+        }
+        // Skip opening quote, backslash, and the escaped byte (handles '\'' and '\\').
+        let mut j = start + 3;
+        while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+            j += 1;
+        }
+        return (bytes.get(j) == Some(&b'\'')).then_some(j + 1);
+    }
+    let ch = source.get(start + 1..)?.chars().next()?;
+    if matches!(ch, '\'' | '\\' | '\n' | '\r') {
+        return None;
+    }
+    let close = start + 1 + ch.len_utf8();
+    (bytes.get(close) == Some(&b'\'')).then_some(close + 1)
 }
 
 fn skip_raw_string(bytes: &[u8], start: usize) -> Option<(usize, u64)> {
@@ -2706,6 +2836,14 @@ pub fn check_registry_texts(
             RegistryReason::ParseError,
         )?;
         if let Some(&binding) = REQUIRED_G0_INVARIANTS.iter().find(|r| r.id == id) {
+            if stage != "G0" {
+                return Err(finding(
+                    RegistryGroup::Invariants,
+                    row,
+                    id,
+                    RegistryReason::InvalidStage,
+                ));
+            }
             check_binding(Invariant { id, owner, checker }, binding, &g0_checkers).map_err(
                 |fault| {
                     let reason = match fault {
@@ -2840,6 +2978,19 @@ pub fn check_registry_texts(
                 RegistryReason::DuplicateId,
             ));
         }
+        check_allowed_fields(
+            table,
+            &[
+                "package",
+                "target_kind",
+                "target_name",
+                "category",
+                "reason",
+            ],
+            RegistryGroup::UnsafeCrates,
+            row,
+            pkg,
+        )?;
     }
 
     if admitted_targets.len() != BOUNDARIES.len() {
@@ -2887,7 +3038,7 @@ pub fn check_registry_texts(
             row,
             RegistryReason::IncompleteLedgerRow,
         )?;
-        req_non_empty(
+        let path = req_non_empty(
             table,
             "path",
             RegistryGroup::UnsafeLedger,
@@ -2936,6 +3087,14 @@ pub fn check_registry_texts(
             row,
             RegistryReason::IncompleteLedgerRow,
         )?;
+        if !is_valid_site_id(id) || !is_safe_repo_rel_path(path) {
+            return Err(finding(
+                RegistryGroup::UnsafeLedger,
+                row,
+                id,
+                RegistryReason::IncompleteLedgerRow,
+            ));
+        }
         // A row from before the ids. Nothing would keep its line right.
         if table.fields.contains_key("line") {
             return Err(finding(
@@ -2945,6 +3104,25 @@ pub fn check_registry_texts(
                 RegistryReason::UnsupportedSchema,
             ));
         }
+        check_allowed_fields(
+            table,
+            &[
+                "id",
+                "package",
+                "target_kind",
+                "target_name",
+                "path",
+                "item",
+                "invariant",
+                "safety_invariant",
+                "evidence",
+                "fallback",
+                "no_claim",
+            ],
+            RegistryGroup::UnsafeLedger,
+            row,
+            id,
+        )?;
         if ledger_sites.insert(id, ledger_place(table, row)).is_some() {
             return Err(finding(
                 RegistryGroup::UnsafeLedger,
@@ -3124,6 +3302,22 @@ pub fn check_registry_texts(
                 RegistryReason::ParseError,
             ));
         }
+        check_allowed_fields(
+            table,
+            &[
+                "id",
+                "task",
+                "due_gate",
+                "owner",
+                "tool",
+                "invariants",
+                "receipt_gate",
+                "receipt_status",
+            ],
+            RegistryGroup::ProofManifest,
+            row,
+            id,
+        )?;
         let subj_key = (id.to_owned(), task.to_owned(), due_gate.to_owned());
         if seen_subjects
             .insert(subj_key, (row, owner.to_owned()))
@@ -3323,7 +3517,13 @@ pub fn check_registry_texts(
                 return Err(fail(RegistryReason::UnsupportedAbiSource));
             }
             let subkey = match section.as_str() {
-                "flags" => field("group")?,
+                "flags" => {
+                    let grp = field("group")?;
+                    if grp == "syscalls" {
+                        return Err(invalid());
+                    }
+                    grp
+                }
                 "layouts" => field("field")?,
                 _ => "",
             };
@@ -3343,9 +3543,10 @@ pub fn check_registry_texts(
                 match section.as_str() {
                     "flags" => {
                         let val_key = format!("{arch}_value");
-                        if ABSENT_GROUPS.contains(&(arch, subkey))
-                            && !table.fields.contains_key(&val_key)
-                        {
+                        if ABSENT_GROUPS.contains(&(arch, subkey)) {
+                            if table.fields.contains_key(&val_key) {
+                                return Err(invalid());
+                            }
                             if table
                                 .get_str(&format!("{arch}_source"))
                                 .is_some_and(|s| s.starts_with("probe:constants-"))
@@ -3389,6 +3590,53 @@ pub fn check_registry_texts(
                 }
                 *present = true;
             }
+            let allowed_row_keys: &[&str] = match section.as_str() {
+                "flags" => &[
+                    "group",
+                    "name",
+                    "x86_64_value",
+                    "x86_64_source",
+                    "aarch64_value",
+                    "aarch64_source",
+                ],
+                "layouts" => &[
+                    "name",
+                    "field",
+                    "x86_64_offset",
+                    "x86_64_stride",
+                    "x86_64_align",
+                    "x86_64_source",
+                    "x86_64_console",
+                    "aarch64_offset",
+                    "aarch64_stride",
+                    "aarch64_align",
+                    "aarch64_source",
+                    "aarch64_console",
+                ],
+                _ => &[
+                    "name",
+                    "status",
+                    "tier",
+                    "group",
+                    "target_tier",
+                    "refusal_errno",
+                    "args",
+                    "handler",
+                    "x86_64_nr",
+                    "x86_64_source",
+                    "x86_64_probe",
+                    "aarch64_nr",
+                    "aarch64_source",
+                    "aarch64_probe",
+                ],
+            };
+            check_allowed_fields(
+                table,
+                allowed_row_keys,
+                RegistryGroup::LinuxAbi,
+                row,
+                section.as_str(),
+            )?;
         }
     }
 
@@ -3475,6 +3723,12 @@ pub fn check_claims_text(
     gate_lanes: &[GateLaneObservation],
 ) -> Result<ClaimsReport, RegistryFinding> {
     let doc = parse_registry(claims_toml, "claims.toml", RegistryGroup::Claims)?;
+    check_top_level_schema(
+        &doc,
+        RegistryGroup::Claims,
+        &["claims", "targets"],
+        "claims",
+    )?;
     let claim_rows = doc.arrays.get("claims").map_or(&[][..], Vec::as_slice);
     if claim_rows.is_empty() {
         return Err(finding(
@@ -3495,6 +3749,14 @@ pub fn check_claims_text(
     }
     let mut lanes = BTreeMap::new();
     for (idx, lane) in gate_lanes.iter().enumerate() {
+        if lane.lane.trim().is_empty() {
+            return Err(finding(
+                RegistryGroup::Claims,
+                idx + 1,
+                "lane",
+                RegistryReason::ParseError,
+            ));
+        }
         if lanes.insert(lane.lane.as_str(), lane).is_some() {
             return Err(finding(
                 RegistryGroup::Claims,
@@ -3676,6 +3938,23 @@ pub fn check_claims_text(
                 ));
             }
         }
+        check_allowed_fields(
+            table,
+            &[
+                "id",
+                "kind",
+                "capability",
+                "state",
+                "embedding",
+                "rung",
+                "gate_lane",
+                "ledger_row",
+                "limits",
+            ],
+            RegistryGroup::Claims,
+            row,
+            id,
+        )?;
     }
 
     let target_rows = doc.arrays.get("targets").map_or(&[][..], Vec::as_slice);
@@ -3689,7 +3968,7 @@ pub fn check_claims_text(
             row,
             RegistryReason::InvalidTargetClaim,
         )?;
-        if !seen_targets.insert(id.to_owned()) {
+        if !seen_targets.insert(id.to_owned()) || seen_ids.contains(id) {
             return Err(finding(
                 RegistryGroup::Claims,
                 row,
@@ -3729,6 +4008,13 @@ pub fn check_claims_text(
                 RegistryReason::InvalidTargetClaim,
             ));
         }
+        check_allowed_fields(
+            table,
+            &["id", "label", "gate", "comparison_cell", "measured"],
+            RegistryGroup::Claims,
+            row,
+            id,
+        )?;
     }
 
     Ok(ClaimsReport {
@@ -3814,7 +4100,10 @@ fn is_valid_llvm_version(val: &str) -> bool {
     }
     let mut count = 0usize;
     for part in val.split('.') {
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        if part.is_empty()
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
             return false;
         }
         count += 1;
@@ -3842,13 +4131,13 @@ fn is_valid_tool_source(val: &str) -> bool {
 }
 
 fn is_tokio_ecosystem_crate(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == "tokio"
-        || lower.starts_with("tokio-")
-        || lower.starts_with("tokio_")
-        || lower == "hyper-util"
-        || lower == "tower-http"
-        || lower == "axum"
+    let norm = name.to_ascii_lowercase().replace('-', "_");
+    norm == "tokio"
+        || norm.starts_with("tokio_")
+        || norm == "hyper_util"
+        || norm == "tower_http"
+        || norm == "axum"
+        || norm.starts_with("axum_")
 }
 
 fn is_valid_iso_date(date: &str) -> bool {
@@ -3862,9 +4151,21 @@ fn is_valid_iso_date(date: &str) -> bool {
     if !digits_ok {
         return false;
     }
+    let year: u32 = date[0..4].parse().unwrap_or(0);
     let month: u32 = date[5..7].parse().unwrap_or(0);
     let day: u32 = date[8..10].parse().unwrap_or(0);
-    (1..=12).contains(&month) && (1..=31).contains(&day)
+    if year == 0 || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    day <= max_day
 }
 
 struct ParsedDepDecision {
@@ -3887,6 +4188,7 @@ fn parse_and_validate_deps(
     observed: &[DepClosureObservation],
 ) -> Result<(DepsReport, BTreeMap<String, ParsedDevTool>), RegistryFinding> {
     let doc = parse_registry(text, "deps.toml", RegistryGroup::Deps)?;
+    check_top_level_schema(&doc, RegistryGroup::Deps, &["decisions"], "decisions")?;
 
     let rows = doc
         .arrays
@@ -4082,7 +4384,7 @@ fn parse_and_validate_deps(
             "decided" => {
                 let reviewer = table.get_str("reviewer").unwrap_or("").trim();
                 let evidence = table.get_str("review_evidence").unwrap_or("").trim();
-                if reviewer.is_empty() || evidence.is_empty() {
+                if is_placeholder_value(reviewer) || is_placeholder_value(evidence) {
                     return Err(finding(
                         RegistryGroup::Deps,
                         row,
@@ -4161,7 +4463,14 @@ fn parse_and_validate_deps(
                     RegistryReason::ForbiddenTokioCrate,
                 ));
             }
-            admitted.insert(c.clone());
+            if !admitted.insert(c.clone()) {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    format!("{id}/{c}"),
+                    RegistryReason::InvalidClosureSpec,
+                ));
+            }
         }
 
         let mut closure = BTreeSet::new();
@@ -4182,7 +4491,14 @@ fn parse_and_validate_deps(
                     RegistryReason::ForbiddenTokioCrate,
                 ));
             }
-            closure.insert(c.clone());
+            if !closure.insert(c.clone()) {
+                return Err(finding(
+                    RegistryGroup::Deps,
+                    row,
+                    format!("{id}/{c}"),
+                    RegistryReason::InvalidClosureSpec,
+                ));
+            }
         }
 
         if scope == "kernel" && (!admitted.is_empty() || !closure.is_empty()) {
@@ -4212,6 +4528,15 @@ fn parse_and_validate_deps(
             ));
         }
 
+        if admitted.is_empty() && !closure.is_empty() {
+            return Err(finding(
+                RegistryGroup::Deps,
+                row,
+                id,
+                RegistryReason::InvalidClosureSpec,
+            ));
+        }
+
         for c in &admitted {
             if !closure.contains(c) {
                 return Err(finding(
@@ -4222,6 +4547,35 @@ fn parse_and_validate_deps(
                 ));
             }
         }
+
+        let mut allowed_dep_keys = vec![
+            "id",
+            "area",
+            "need",
+            "status",
+            "scope",
+            "why_no_suite",
+            "admitted_crates",
+            "transitive_closure",
+            "unsafe_digest",
+            "no_c",
+            "removal_path",
+            "plan_ref",
+        ];
+        if is_decided {
+            allowed_dep_keys.extend(["reviewer", "review_evidence"]);
+        } else {
+            allowed_dep_keys.extend(["owner", "review_due", "deciding_gate"]);
+        }
+        if let Some((tool, _, _)) = dev_tool_fields.as_ref() {
+            allowed_dep_keys.extend(["tool", "pin", "source", "ships"]);
+            if tool == "tlc" {
+                allowed_dep_keys.push("jar_sha256");
+            } else {
+                allowed_dep_keys.push("llvm");
+            }
+        }
+        check_allowed_fields(table, &allowed_dep_keys, RegistryGroup::Deps, row, id)?;
 
         if let Some((tool, pin, llvm)) = dev_tool_fields {
             dev_tools.insert(
@@ -4537,6 +4891,7 @@ fn linux_ratio_is_consistent(table: &Table) -> bool {
 /// matching control (plan §30.1).
 pub fn check_perf_ledger_text(text: &str) -> Result<PerfLedgerReport, RegistryFinding> {
     let doc = parse_registry(text, "perf_ledger.toml", RegistryGroup::PerfLedger)?;
+    check_top_level_schema(&doc, RegistryGroup::PerfLedger, &["entries"], "entries")?;
     let rows = doc
         .arrays
         .get("entries")
@@ -4770,6 +5125,7 @@ pub fn check_perf_ledger_text(text: &str) -> Result<PerfLedgerReport, RegistryFi
                 ));
             }
         } else if incumbent != "none"
+            || table.fields.contains_key("ab_blocks")
             || LINUX_RATIO_KEYS
                 .iter()
                 .any(|key| table.fields.contains_key(*key))
@@ -4787,6 +5143,39 @@ pub fn check_perf_ledger_text(text: &str) -> Result<PerfLedgerReport, RegistryFi
             RegistryGroup::PerfLedger,
             row,
             RegistryReason::InvalidPerfLedgerRow,
+        )?;
+        let mut allowed_perf_keys = vec![
+            "id",
+            "subsystem",
+            "embedding",
+            "commit",
+            "host",
+            "filesystem",
+            "durability_class",
+            "batch_size",
+            "flush_interval_ms",
+            "durability_barriers",
+            "samples",
+            "p50_us",
+            "p95_us",
+            "p99_us",
+            "throughput_ops_s",
+            "fixture",
+            "replay_cmd",
+            "linux_ratio_claimed",
+            "incumbent",
+            "notes",
+        ];
+        if linux_ratio_claimed {
+            allowed_perf_keys.push("ab_blocks");
+            allowed_perf_keys.extend(LINUX_RATIO_KEYS);
+        }
+        check_allowed_fields(
+            table,
+            &allowed_perf_keys,
+            RegistryGroup::PerfLedger,
+            row,
+            id,
         )?;
     }
 
@@ -4869,12 +5258,7 @@ fn validate_invariant_checker_metadata(
     checker: &str,
 ) -> Result<(), RegistryFinding> {
     if checker == "missing" {
-        let Some(bead) = table.get_str("bead").filter(|b| {
-            b.starts_with("fos-")
-                && b.len() > 4
-                && b.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.')
-        }) else {
+        let Some(bead) = table.get_str("bead").filter(|b| is_valid_bead_id(b)) else {
             return Err(finding(
                 RegistryGroup::Invariants,
                 row,
@@ -4894,7 +5278,23 @@ fn validate_invariant_checker_metadata(
                 RegistryReason::ParseError,
             ));
         }
-        return Ok(());
+        return check_allowed_fields(
+            table,
+            &[
+                "id",
+                "class",
+                "owner",
+                "extended_by",
+                "required_from",
+                "checker",
+                "embedding",
+                "first_subject",
+                "bead",
+            ],
+            RegistryGroup::Invariants,
+            row,
+            id,
+        );
     }
 
     if !is_valid_checker_path(checker) {
@@ -4903,6 +5303,15 @@ fn validate_invariant_checker_metadata(
             row,
             id,
             RegistryReason::UnknownChecker,
+        ));
+    }
+
+    if table.fields.contains_key("bead") {
+        return Err(finding(
+            RegistryGroup::Invariants,
+            row,
+            id,
+            RegistryReason::ParseError,
         ));
     }
 
@@ -4962,7 +5371,25 @@ fn validate_invariant_checker_metadata(
             ));
         }
     }
-    Ok(())
+    check_allowed_fields(
+        table,
+        &[
+            "id",
+            "class",
+            "owner",
+            "extended_by",
+            "required_from",
+            "checker",
+            "embedding",
+            "first_subject",
+            "checker_source",
+            "seeded_violation",
+            "seeded_violation_pass",
+        ],
+        RegistryGroup::Invariants,
+        row,
+        id,
+    )
 }
 
 fn extract_task_tokens(cell: &str) -> Vec<String> {
@@ -5051,7 +5478,10 @@ pub fn parse_appendix_c_invariants(
         }
         let id = cols[0].trim_matches('`');
         let class = cols[1].trim_matches('`');
-        if !id.starts_with("FOS-INV-")
+        let valid_inv_id = id
+            .strip_prefix("FOS-INV-")
+            .is_some_and(|num| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()));
+        if !valid_inv_id
             || !matches!(class, "safety" | "liveness" | "security")
             || !seen.insert(id.to_owned())
         {
@@ -5099,87 +5529,51 @@ pub fn parse_appendix_c_invariants(
     Ok(out)
 }
 
-/// Extract code-level identifier tokens from Rust source, skipping comments and string/char literals.
-fn scan_rust_code_idents(source: &str) -> Vec<&str> {
-    let bytes = source.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut block_depth = 0usize;
-    let mut out = Vec::new();
-    while i < len {
-        let b = bytes[i];
-        if block_depth > 0 {
-            if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                block_depth += 1;
-                i += 2;
-            } else if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                block_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            block_depth = 1;
-            i += 2;
-            continue;
-        }
-        if (b == b'r' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r'))
-            && let Some((end, _)) = skip_raw_string(bytes, i)
-        {
-            i = end;
-            continue;
-        }
-        if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
-            i += if b == b'"' { 1 } else { 2 };
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'\'' {
-            if i + 3 < len && bytes[i + 1] == b'\\' {
-                i += 3;
-                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                if i < len && bytes[i] == b'\'' {
-                    i += 1;
-                }
-                continue;
-            } else if i + 2 < len && bytes[i + 2] == b'\'' && bytes[i + 1] != b'\n' {
-                i += 3;
+fn rust_tokens_define_type_or_impl(tokens: &[RustToken<'_>], name: &str) -> bool {
+    let mut in_use = false;
+    for (i, token) in tokens.iter().enumerate() {
+        match token.text {
+            "use" if tokens.get(i + 1).is_some_and(|next| next.text != "<") => {
+                in_use = true;
                 continue;
             }
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+            ";" => {
+                in_use = false;
+                continue;
             }
-            if let Ok(tok) = std::str::from_utf8(&bytes[start..i]) {
-                out.push(tok);
+            _ if in_use => continue,
+            "struct" | "enum" | "trait" | "type" => {
+                if tokens.get(i + 1).is_some_and(|next| next.text == name) {
+                    return true;
+                }
             }
-            continue;
+            "impl" => {
+                let mut angles = 0usize;
+                let mut last_ident = "";
+                let mut j = i + 1;
+                while let Some(tok) = tokens.get(j) {
+                    match tok.text {
+                        "<" => angles += 1,
+                        ">" if j > 0 && tokens[j - 1].text != "-" => {
+                            angles = angles.saturating_sub(1);
+                        }
+                        _ if angles > 0 => {}
+                        "{" | ";" | "where" => break,
+                        "for" => last_ident = "",
+                        "dyn" | "mut" | "const" | "unsafe" | "extern" | "fn" => {}
+                        text if is_rust_name(text) => last_ident = text,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if last_ident == name {
+                    return true;
+                }
+            }
+            _ => {}
         }
-        i += 1;
     }
-    out
+    false
 }
 
 fn rust_source_defines_symbol(source: &str, checker_path: &str) -> bool {
@@ -5187,8 +5581,51 @@ fn rust_source_defines_symbol(source: &str, checker_path: &str) -> bool {
     let Some(&leaf) = parts.last() else {
         return false;
     };
-    let idents = scan_rust_code_idents(source);
-    if !idents.contains(&leaf) {
+    let tokens = rust_tokens(source);
+    let leaf_is_upper = leaf.as_bytes().first().is_some_and(u8::is_ascii_uppercase);
+    let mut in_use = false;
+    let mut leaf_defined = false;
+    for (i, token) in tokens.iter().enumerate() {
+        match token.text {
+            "use" if tokens.get(i + 1).is_some_and(|next| next.text != "<") => {
+                in_use = true;
+                continue;
+            }
+            ";" => {
+                in_use = false;
+                continue;
+            }
+            _ if in_use => continue,
+            _ => {}
+        }
+        if leaf_is_upper {
+            if token.text != leaf {
+                continue;
+            }
+            let prev = i.checked_sub(1).and_then(|p| tokens.get(p)).map(|t| t.text);
+            let next = tokens.get(i + 1).map(|t| t.text);
+            let direct_def = matches!(
+                prev,
+                Some("struct" | "enum" | "trait" | "type" | "const" | "static")
+            );
+            let variant_def =
+                prev != Some(":") && matches!(next, Some("," | "{" | "(" | "}" | "=" | ":" | "<"));
+            if direct_def || variant_def {
+                leaf_defined = true;
+                break;
+            }
+        } else if matches!(token.text, "fn" | "mod" | "const" | "static")
+            && tokens.get(i + 1).is_some_and(|next| next.text == leaf)
+            && (token.text != "fn"
+                || tokens
+                    .get(i + 2)
+                    .is_some_and(|after| matches!(after.text, "(" | "<")))
+        {
+            leaf_defined = true;
+            break;
+        }
+    }
+    if !leaf_defined {
         return false;
     }
     if parts.len() >= 2 {
@@ -5197,7 +5634,7 @@ fn rust_source_defines_symbol(source: &str, checker_path: &str) -> bool {
             .as_bytes()
             .first()
             .is_some_and(u8::is_ascii_uppercase)
-            && !idents.contains(&parent)
+            && !rust_tokens_define_type_or_impl(&tokens, parent)
         {
             return false;
         }
@@ -5205,15 +5642,79 @@ fn rust_source_defines_symbol(source: &str, checker_path: &str) -> bool {
     true
 }
 
+/// Remove Python `#` line comments and triple-quoted strings/docstrings outside quoted strings
+/// so commented-out or docstring-only names cannot satisfy seeded-violation checks.
+fn strip_python_comments_and_docstrings(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut seg_start = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'#' {
+            out.push_str(&source[seg_start..i]);
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            seg_start = i;
+            continue;
+        }
+        if (b == b'"' || b == b'\'') && i + 2 < len && bytes[i + 1] == b && bytes[i + 2] == b {
+            out.push_str(&source[seg_start..i]);
+            out.push(' ');
+            i += 3;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if i + 2 < len && bytes[i] == b && bytes[i + 1] == b && bytes[i + 2] == b {
+                    i += 3;
+                    break;
+                }
+                i += 1;
+            }
+            seg_start = i;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&source[seg_start..len]);
+    out
+}
+
 fn source_contains_seeded_violation(source: &str, rel_path: &str, target: &str) -> bool {
     if rel_path.ends_with(".rs") {
-        let idents = scan_rust_code_idents(source);
-        return idents.windows(2).any(|w| w[0] == "fn" && w[1] == target);
+        let tokens = rust_tokens(source);
+        return tokens
+            .windows(3)
+            .any(|w| w[0].text == "fn" && w[1].text == target && matches!(w[2].text, "(" | "<"));
     }
+    let code = strip_python_comments_and_docstrings(source);
     let dq = format!("\"{target}\"");
     let sq = format!("'{target}'");
     let def = format!("def {target}(");
-    source.contains(&dq) || source.contains(&sq) || source.contains(&def)
+    code.contains(&dq) || code.contains(&sq) || code.contains(&def)
 }
 
 /// Validate `registries/invariants.toml` against Appendix C for a target gate (`G0`..`G5`),
@@ -5375,6 +5876,14 @@ where
             RegistryReason::ParseError,
         )?;
         if let Some(&binding) = REQUIRED_G0_INVARIANTS.iter().find(|r| r.id == id) {
+            if stage != "G0" {
+                return Err(finding(
+                    RegistryGroup::Invariants,
+                    row,
+                    id,
+                    RegistryReason::InvalidStage,
+                ));
+            }
             check_binding(Invariant { id, owner, checker }, binding, &g0_checkers).map_err(
                 |fault| {
                     let reason = match fault {
@@ -5526,6 +6035,17 @@ where
                 RegistryGroup::Invariants,
                 idx + 1,
                 &spec.id,
+                RegistryReason::MissingRequiredInvariant,
+            ));
+        }
+    }
+    // Independently require all 8 G0 invariants even if a truncated --plan omits them.
+    for (idx, required) in REQUIRED_G0_INVARIANTS.iter().enumerate() {
+        if !seen_ids.contains(required.id) {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                idx + 1,
+                required.id,
                 RegistryReason::MissingRequiredInvariant,
             ));
         }

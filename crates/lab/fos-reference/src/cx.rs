@@ -236,6 +236,19 @@ pub fn check_monotonic(parent: &RefCxLimits, child: &RefCxLimits) -> Result<(), 
     if !child.labels.dominates(parent.labels) {
         return Err("derived labels downgraded below parent");
     }
+    if child.labels.epoch < parent.labels.epoch {
+        return Err("derived label epoch regressed below parent");
+    }
+    if child.labels.interned_id
+        != RefLabelSet::intern_id(
+            child.labels.confidentiality,
+            child.labels.integrity,
+            child.labels.taint,
+            child.labels.epoch,
+        )
+    {
+        return Err("derived labels carry forged interned_id");
+    }
     if matches!(
         (parent.mode, child.mode),
         (RefMode::Strict, RefMode::Hardened)
@@ -417,8 +430,9 @@ impl RefCxModel {
                 .generation
                 .checked_add(1)
                 .ok_or(RefCxErr::InvalidPrincipal)?;
+            let slot = u32::try_from(idx).map_err(|_| RefCxErr::InvalidPrincipal)?;
             let pref = RefPrincipal {
-                slot: idx as u32,
+                slot,
                 generation: next_gen,
                 stable_id,
             };
@@ -434,7 +448,7 @@ impl RefCxModel {
             };
             return Ok(pref);
         }
-        let slot = self.principals.len() as u32;
+        let slot = u32::try_from(self.principals.len()).map_err(|_| RefCxErr::InvalidPrincipal)?;
         let pref = RefPrincipal {
             slot,
             generation: 1,
@@ -486,9 +500,9 @@ impl RefCxModel {
     ) -> Result<RefCxId, RefCxErr> {
         let chain = self.verify_principal_live(principal)?.chain.clone();
         self.verify_chain_live(&chain)?;
+        let slot = u32::try_from(self.contexts.len()).map_err(|_| RefCxErr::InvalidCx)?;
         let span = self.next_span;
         self.next_span += 1;
-        let slot = self.contexts.len() as u32;
         self.contexts.push(CxEntry {
             generation: 1,
             live: true,
@@ -537,10 +551,10 @@ impl RefCxModel {
         if usize::from(parent.depth) + 1 >= MAX_CHAIN_DEPTH {
             return Err(RefCxErr::DelegationDepthExceeded);
         }
+        let slot = u32::try_from(self.contexts.len()).map_err(|_| RefCxErr::InvalidCx)?;
         let out = derive_limits(&parent.limits, req);
         let span = self.next_span;
         self.next_span += 1;
-        let slot = self.contexts.len() as u32;
         self.contexts.push(CxEntry {
             generation: 1,
             live: true,
@@ -666,9 +680,9 @@ impl RefCxModel {
             .map_or(caller.region, |a| a.delegating_region);
         let mut limits = caller.limits;
         limits.labels = caller.limits.labels.join(server_labels);
+        let slot = u32::try_from(self.contexts.len()).map_err(|_| RefCxErr::InvalidCx)?;
         let span = self.next_span;
         self.next_span += 1;
-        let slot = self.contexts.len() as u32;
         self.tokens[token_id.0].consumed = true;
         self.contexts.push(CxEntry {
             generation: 1,

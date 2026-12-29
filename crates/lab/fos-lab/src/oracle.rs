@@ -137,7 +137,7 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
             open(id)?;
             at_home(id)?;
             let parent = account(id)?;
-            if request.deadline <= s.now {
+            if request.deadline.min(parent.grant.deadline) <= s.now {
                 return Err(DeadlineElapsed);
             }
             let grace = match op {
@@ -230,6 +230,9 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
                 open(guest.region)?;
                 let payer = account(guest.region)?;
                 if matches!(op, Op::QueueService(_)) {
+                    if payer.cpu_protected.is_none() {
+                        return Err(Denied);
+                    }
                     capacity(guest.region, 1)?;
                 } else if let Op::ChargeGuest(_, amount) = op {
                     traffic_fits(amount, payer.traffic_free)?;
@@ -243,9 +246,15 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
         Op::Carve(id, n) | Op::Spend(id, n) | Op::Reserve(id, n) => {
             open(id)?;
             at_home(id)?;
-            if matches!(op, Op::Carve(..)) && account(id)?.cpu_protected.is_some() {
-                // Cost-only carves request no CPU for the new region.
-                return Err(Exhausted);
+            if matches!(op, Op::Carve(..)) {
+                let parent = account(id)?;
+                if parent.grant.deadline <= s.now {
+                    return Err(DeadlineElapsed);
+                }
+                if parent.cpu_protected.is_some() {
+                    // Cost-only carves request no CPU for the new region.
+                    return Err(Exhausted);
+                }
             }
             if matches!(op, Op::Reserve(..)) {
                 capacity(id, 1)?;
@@ -1014,7 +1023,7 @@ pub fn check(
                 (0, units)
             }
             (Op::Close(id), Ok(_)) if id == i => (0, close_charge),
-            (Op::AbandonService(id), Ok(_)) if before.tickets[id].owner == i => (0, 1),
+            (Op::AbandonService(id), Ok(_)) if funded && before.tickets[id].owner == i => (0, 1),
             (Op::Commit(id), Ok(_)) if before.tickets[id].owner == i => {
                 (before.tickets[id].amount, 0)
             }

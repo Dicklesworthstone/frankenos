@@ -1740,6 +1740,65 @@ fn check_crashpack_fail_closed_hardening(tmp: &std::path::Path) {
         .unwrap();
     assert_eq!(cli_not_dir.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&cli_not_dir.stdout).contains("\"IO_ERROR\""));
+
+    // 6. Duplicate policy/padding flags and non-UTF-8 args on LAB.05 commands must fail closed
+    //    with JSON INVALID_ARG exit 2 (never silently escalate --clearance!).
+    let cli_dup_clearance = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+        .args([
+            "verify-qemu-capture",
+            tmp.to_str().unwrap(),
+            "--clearance",
+            "Public",
+            "--clearance",
+            "PrivateSecret",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cli_dup_clearance.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&cli_dup_clearance.stdout).contains("duplicate --clearance"));
+
+    let cli_dup_arch = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+        .args([
+            "verify-qemu-capture",
+            tmp.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            "--arch",
+            "aarch64",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cli_dup_arch.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&cli_dup_arch.stdout).contains("duplicate --arch"));
+
+    let cli_dup_padding = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+        .args([
+            "crashpack-emit",
+            tmp.to_str().unwrap(),
+            "--padding",
+            "1",
+            "--padding",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cli_dup_padding.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&cli_dup_padding.stdout).contains("duplicate --padding"));
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_utf8 = OsString::from_vec(vec![0xff, 0xfe]);
+        let cli_bad_utf8 = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+            .arg("verify-qemu-capture")
+            .arg(bad_utf8)
+            .output()
+            .unwrap();
+        assert_eq!(cli_bad_utf8.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&cli_bad_utf8.stdout).contains("\"INVALID_ARG\""));
+    }
 }
 
 #[test]
@@ -2300,8 +2359,8 @@ fn qemu_minimization_rejects_same_exit_decoy_changed_oracle_and_preserves_smp_ga
             Some(format!("StrictOrderGuardMissing:{arch}:loader_missing_order_guard").as_str())
         );
 
-        // Changing cpu, devices, or fault_policy in the minimized bundle MUST be refused!
-        for field in ["cpu", "devices", "fault_policy"] {
+        // Changing cpu, devices, icount_spec, or fault_policy in the minimized bundle MUST be refused!
+        for field in ["cpu", "devices", "icount_spec", "fault_policy"] {
             let drift_dir = tmp.join(format!("min-drift-{field}-{arch}"));
             let mut drift_m = write_test_qemu_bundle(
                 &drift_dir,
@@ -2319,6 +2378,9 @@ fn qemu_minimization_rejects_same_exit_decoy_changed_oracle_and_preserves_smp_ga
             match field {
                 "cpu" => drift_m.cpu = "qemu64,-smep".to_string(),
                 "devices" => drift_m.devices = "virtio-blk-blkreplay,serial-stdio".to_string(),
+                "icount_spec" => {
+                    drift_m.icount_spec = "shift=1,rr=record,rrsnapshot=init".to_string()
+                }
                 _ => drift_m.fault_policy = "altered_fault_policy_v2".to_string(),
             }
             std::fs::write(
@@ -2331,6 +2393,63 @@ fn qemu_minimization_rejects_same_exit_decoy_changed_oracle_and_preserves_smp_ga
                 QemuCaptureError::MalformedManifest(_)
             ));
         }
+
+        // Wave 11 (W11-P3): downgrading clearance on minimized capture, all-zero tree/firmware,
+        // non-canonical leading-zero integers, control-char input payloads, and unhashed
+        // initial_vars.raw while initial_vars_sha256=none MUST all fail closed!
+        let downgraded_dir = tmp.join(format!("min-downgrade-{arch}"));
+        write_test_qemu_bundle(
+            &downgraded_dir,
+            arch,
+            &attempt,
+            &min_inputs,
+            &cold_order,
+            &cold_order,
+            &ckpt_order,
+            "loader",
+            420_000,
+            "none",
+            ClearanceTier::Public,
+        );
+        assert!(matches!(
+            verify_qemu_minimization(&orig_dir, &downgraded_dir, &policy).unwrap_err(),
+            QemuCaptureError::AccessRefused { .. }
+        ));
+        let non_canon = std::fs::read_to_string(orig_dir.join("capture_manifest.txt"))
+            .unwrap()
+            .replace("seed=77\n", "seed=077\n");
+        assert!(
+            fos_lab::qemu_capture::QemuCaptureManifest::from_canonical_text(&non_canon).is_err()
+        );
+        assert!(
+            fos_lab::qemu_capture::serialize_permitted_inputs(
+                arch,
+                &attempt,
+                77,
+                &[(PermittedInputKind::BootCfg, "bad\x07bell".to_string())]
+            )
+            .is_err()
+        );
+        let unhashed_vars_dir = tmp.join(format!("unhashed-vars-{arch}"));
+        write_test_qemu_bundle(
+            &unhashed_vars_dir,
+            arch,
+            &attempt,
+            &min_inputs,
+            &cold_order,
+            &cold_order,
+            &ckpt_order,
+            "loader",
+            420_000,
+            "none",
+            ClearanceTier::Operator,
+        );
+        std::fs::write(unhashed_vars_dir.join("initial_vars.raw"), b"rogue-vars").unwrap();
+        assert!(matches!(
+            fos_lab::qemu_capture::verify_qemu_capture_dir(&unhashed_vars_dir, &policy)
+                .unwrap_err(),
+            QemuCaptureError::MalformedManifest(_)
+        ));
 
         // Unmodeled physical SMP gap on the minimized bundle while orig had replay_gap="none"
         // MUST be refused with UnmodeledGapCannotExtractSim!

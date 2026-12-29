@@ -71,11 +71,19 @@ fn run_lab05_cmd(tree: &str, args: &[String]) -> Option<ExitCode> {
                 return Some(ExitCode::from(2));
             };
             let mut padding: usize = 10_000;
+            let mut seen_padding = false;
             let mut native = false;
             let mut i = 1;
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--padding" if i + 1 < rest.len() => {
+                        if seen_padding {
+                            println!(
+                                "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"duplicate --padding\"}}"
+                            );
+                            return Some(ExitCode::from(2));
+                        }
+                        seen_padding = true;
                         const MAX_CRASHPACK_PADDING: usize = 1_000_000;
                         let Ok(n) = rest[i + 1].parse::<usize>() else {
                             println!(
@@ -444,10 +452,19 @@ fn run_lab05_cmd(tree: &str, args: &[String]) -> Option<ExitCode> {
 
 fn parse_capture_policy(args: &[String]) -> Result<CaptureVerifyPolicy, ()> {
     let mut policy = CaptureVerifyPolicy::default();
+    let mut seen_clearance = false;
+    let mut seen_oracle_version = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--clearance" if i + 1 < args.len() => {
+                if seen_clearance {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"duplicate --clearance\"}}"
+                    );
+                    return Err(());
+                }
+                seen_clearance = true;
                 let Ok(tier) = ClearanceTier::parse(&args[i + 1]) else {
                     println!(
                         "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"invalid --clearance\"}}"
@@ -458,22 +475,53 @@ fn parse_capture_policy(args: &[String]) -> Result<CaptureVerifyPolicy, ()> {
                 i += 2;
             }
             "--arch" if i + 1 < args.len() => {
+                if policy.expected_arch.is_some() {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"duplicate --arch\"}}"
+                    );
+                    return Err(());
+                }
                 policy.expected_arch = Some(args[i + 1].clone());
                 i += 2;
             }
             "--tree" if i + 1 < args.len() => {
+                if policy.expected_tree.is_some() {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"duplicate --tree\"}}"
+                    );
+                    return Err(());
+                }
                 policy.expected_tree = Some(args[i + 1].clone());
                 i += 2;
             }
             "--firmware-sha256" if i + 1 < args.len() => {
+                if policy.expected_firmware_sha256.is_some() {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"duplicate --firmware-sha256\"}}"
+                    );
+                    return Err(());
+                }
                 policy.expected_firmware_sha256 = Some(args[i + 1].clone());
                 i += 2;
             }
             "--guest-sha256" if i + 1 < args.len() => {
+                if policy.expected_guest_binary_sha256.is_some() {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"duplicate --guest-sha256\"}}"
+                    );
+                    return Err(());
+                }
                 policy.expected_guest_binary_sha256 = Some(args[i + 1].clone());
                 i += 2;
             }
             "--oracle-version" if i + 1 < args.len() => {
+                if seen_oracle_version {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"duplicate --oracle-version\"}}"
+                    );
+                    return Err(());
+                }
+                seen_oracle_version = true;
                 policy.expected_oracle_version = args[i + 1].clone();
                 i += 2;
             }
@@ -517,10 +565,26 @@ fn main() -> ExitCode {
         .iter()
         .map(|a| a.to_str().map(str::to_string))
         .collect();
-    if let Some(ref sargs) = str_args
-        && let Some(code) = run_lab05_cmd(tree, sargs)
-    {
-        return code;
+    if let Some(ref sargs) = str_args {
+        if let Some(code) = run_lab05_cmd(tree, sargs) {
+            return code;
+        }
+    } else if raw_args.first().and_then(|a| a.to_str()).is_some_and(|c| {
+        matches!(
+            c,
+            "discover-race"
+                | "crashpack-emit"
+                | "replay-crashpack"
+                | "shrink-crashpack"
+                | "reduce-exec-replay"
+                | "verify-qemu-capture"
+                | "verify-qemu-minimization"
+        )
+    }) {
+        println!(
+            "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"non-UTF-8 command-line argument\"}}"
+        );
+        return ExitCode::from(2);
     }
 
     let trace = match raw_args.as_slice() {

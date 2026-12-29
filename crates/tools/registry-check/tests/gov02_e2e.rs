@@ -504,6 +504,69 @@ fn check_cli_standalone_conflict_and_symlink_controls(root: &Path, bin: &str) {
             "expected MissingFile for symlinked registry"
         );
     }
+
+    // Negative 5: duplicate value-taking flags must fail closed (exit 2) rather than silently
+    // overwriting earlier gate/root/date arguments.
+    let root_str = root.to_str().expect("utf8 root");
+    for (label, args) in [
+        (
+            "duplicate-root",
+            vec!["--root", root_str, "--root", root_str, "--check-scripts"],
+        ),
+        (
+            "duplicate-gate",
+            vec!["--root", root_str, "--gate", "G1", "--gate", "G0"],
+        ),
+        (
+            "duplicate-as-of-date",
+            vec![
+                "--root",
+                root_str,
+                "--check-scripts",
+                "--as-of-date",
+                "2026-12-22",
+                "--as-of-date",
+                "2026-12-23",
+            ],
+        ),
+    ] {
+        let out = Command::new(bin)
+            .args(&args)
+            .output()
+            .expect("run duplicate flag control");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "duplicate flag {label} must exit 2, stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("DuplicateArgument"),
+            "expected DuplicateArgument for {label}, got: {stderr}"
+        );
+    }
+
+    // Negative 6: non-UTF-8 string option values must fail closed (exit 2), never lossily decode.
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let out = Command::new(bin)
+            .args(["--root", root_str, "--check-scripts", "--as-of-date"])
+            .arg(OsStr::from_bytes(b"2026-\xff-22"))
+            .output()
+            .expect("run non-utf8 --as-of-date control");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "non-UTF-8 --as-of-date must exit 2, stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("InvalidArguments"),
+            "expected InvalidArguments for non-UTF-8 --as-of-date, got: {stderr}"
+        );
+    }
 }
 
 #[test]

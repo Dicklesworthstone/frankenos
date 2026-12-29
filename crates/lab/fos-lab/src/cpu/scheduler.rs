@@ -132,11 +132,14 @@ impl RunnerProbe {
     /// Enter the single-runner critical section for `participant`.
     /// Fails closed if another host carrier is simultaneously active.
     pub fn enter(&self, participant: EventKind) -> Result<RunnerGuard, SchedulerStop> {
-        let prev = self.active.fetch_add(1, Ordering::AcqRel);
-        if prev != 0 {
-            self.active.fetch_sub(1, Ordering::AcqRel);
+        // Atomic 0 -> 1 transition ensures a rejected concurrent intruder never
+        // transiently inflates `active` above 1 or falsely trips a subsequent caller.
+        if let Err(observed) =
+            self.active
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        {
             return Err(self.record(SchedulerStop::ConcurrentRunner {
-                active: prev + 1,
+                active: observed.saturating_add(1),
                 participant,
             }));
         }

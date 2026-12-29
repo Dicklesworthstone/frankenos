@@ -1554,4 +1554,36 @@ fn consumer_device_resumes_oob_returns_stale_and_installed_requires_installing_s
         Err(Refusal::Denied)
     );
     assert_eq!(m.device_resumes((who, table, h1), cid), Err(Refusal::Stale));
+    check_monotonic_rejects_regressed_label_epoch_and_forged_interned_id();
+}
+
+fn check_monotonic_rejects_regressed_label_epoch_and_forged_interned_id() {
+    use fos_reference::cx::{RefCxLimits, RefEffects, RefLabelSet, RefMode, check_monotonic};
+
+    let parent = RefCxLimits {
+        effects: RefEffects(0x1f),
+        deadline: 1000,
+        priority: 5,
+        budget_cost: 100,
+        budget_cpu: 500,
+        labels: RefLabelSet::new(2, 8, 0x01, 5),
+        mode: RefMode::Strict,
+    };
+    let valid_child = RefCxLimits {
+        labels: parent.labels.join(RefLabelSet::new(3, 6, 0x04, 7)),
+        ..parent
+    };
+    assert_eq!(check_monotonic(&parent, &valid_child), Ok(()));
+
+    // Planted negative 1: label epoch regressed below parent (4 < 5) must fail.
+    let regressed_epoch = RefCxLimits {
+        labels: RefLabelSet::new(3, 6, 0x05, 4),
+        ..parent
+    };
+    assert!(check_monotonic(&parent, &regressed_epoch).is_err());
+
+    // Planted negative 2: forged interned_id must fail even when (C, I, T, epoch) dominate.
+    let mut forged_id = valid_child;
+    forged_id.labels.interned_id ^= 1;
+    assert!(check_monotonic(&parent, &forged_id).is_err());
 }

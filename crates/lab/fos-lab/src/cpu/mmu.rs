@@ -302,6 +302,16 @@ impl MmuModel {
         if !mapping.perms.read {
             return Err(MmuError::PermissionFault { core, asid, page });
         }
+        // Any older stale-generation write targeting this physical frame must fault
+        // immediately at access time (FOS-INV-27), never be masked by a newer write
+        // or skipped on a different byte offset within the reclaimed frame.
+        if let Some(stale) = self.cores[core]
+            .store_buffer
+            .iter()
+            .find(|w| w.frame == mapping.frame && w.mapping_gen != mapping.generation)
+        {
+            return Err(stale.stale(core, mapping.generation));
+        }
         // Same-core store-buffer forwarding (models TSO/weak per-core visibility).
         if let Some(buffered) = self.cores[core]
             .store_buffer
@@ -309,9 +319,6 @@ impl MmuModel {
             .rev()
             .find(|w| w.frame == mapping.frame && w.offset == offset)
         {
-            if buffered.mapping_gen != mapping.generation {
-                return Err(buffered.stale(core, mapping.generation));
-            }
             return Ok(buffered.value);
         }
         Ok(self.frames[&mapping.frame].bytes[offset])
@@ -332,6 +339,13 @@ impl MmuModel {
         let mapping = self.resolve_for_core(core, asid, page)?;
         if !mapping.perms.write {
             return Err(MmuError::PermissionFault { core, asid, page });
+        }
+        if let Some(stale) = self.cores[core]
+            .store_buffer
+            .iter()
+            .find(|w| w.frame == mapping.frame && w.mapping_gen != mapping.generation)
+        {
+            return Err(stale.stale(core, mapping.generation));
         }
         if self.cores[core].store_buffer.len() >= MAX_STORE_BUFFER {
             return Err(MmuError::StoreBufferFull { core });
@@ -404,9 +418,13 @@ impl MmuModel {
         page: VirtPage,
         target_cores: &[usize],
     ) -> Result<u64, MmuError> {
-        if self.page_tables.get(&(asid, page)) == Some(&PteState::Invalid) {
-            return Err(MmuError::ActiveBreakInProgress { asid, page });
-        }
+        let old_frame = match self.page_tables.get(&(asid, page)) {
+            Some(PteState::Invalid) => {
+                return Err(MmuError::ActiveBreakInProgress { asid, page });
+            }
+            Some(PteState::Valid(m)) => Some(m.frame),
+            None => None,
+        };
         let mut pending = BTreeSet::new();
         for &c in target_cores {
             if c >= self.cores.len() {
@@ -421,7 +439,7 @@ impl MmuModel {
                 || core
                     .store_buffer
                     .iter()
-                    .any(|w| (w.asid, w.page) == (asid, page))
+                    .any(|w| (w.asid, w.page) == (asid, page) || old_frame == Some(w.frame))
             {
                 pending.insert(id);
             }

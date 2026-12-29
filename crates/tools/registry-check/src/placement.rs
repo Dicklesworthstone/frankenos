@@ -2531,21 +2531,19 @@ fn record_macro_invocation(
         });
         return;
     }
-    if is_scannable_expr_macro(&mname) {
-        if macro_depth < MAX_MACRO_SCAN_DEPTH {
-            extract_tokens_facts(
-                inner,
-                cfg_gate,
-                in_cfg_test,
-                cur_mod_path,
-                cur_scope_id,
-                cur_in_block,
-                macro_depth + 1,
-                mname == "cfg_if",
-                next_scope_id,
-                facts,
-            );
-        }
+    if is_scannable_expr_macro(&mname) && macro_depth < MAX_MACRO_SCAN_DEPTH {
+        extract_tokens_facts(
+            inner,
+            cfg_gate,
+            in_cfg_test,
+            cur_mod_path,
+            cur_scope_id,
+            cur_in_block,
+            macro_depth + 1,
+            mname == "cfg_if",
+            next_scope_id,
+            facts,
+        );
         return;
     }
     let idents: Vec<String> = inner

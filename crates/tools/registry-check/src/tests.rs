@@ -935,8 +935,12 @@ aarch64_source = "probe:other-aarch64"
             "man:open\n",
             "probe:fake\\path",
             "crates/tools/registry-check/tests/graft.rs#unknown",
+            "probe:kernel.org",
+            "probe:uapi/asm-generic/unistd.h",
+            "man:foo/%2e%2e/bar",
+            "probe:syscall_64.tbl",
         ] {
-            assert!(!is_permitted_abi_source(source));
+            assert!(!is_permitted_abi_source(source), "{source}");
         }
         let mut regs = load_repo_registries();
         regs.linux_abi.push_str(
@@ -949,6 +953,29 @@ aarch64_source = "probe:other-aarch64"
             "aarch64_source = \"probe:flag-aarch64\"\nx86_64_value = 1\naarch64_value = 1\n",
         );
         check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges()).expect("sourced flag");
+        // Wave 11: [[flags]] group = "syscalls" collision and fabricated absent-group value fail closed.
+        let mut flag_collision = load_repo_registries();
+        flag_collision.linux_abi.push_str(
+            "\n[[flags]]\ngroup = \"syscalls\"\nname = \"fake\"\nx86_64_value = 1\nx86_64_source = \"posix:test\"\naarch64_value = 1\naarch64_source = \"posix:test\"\n",
+        );
+        assert_eq!(
+            check_registry_texts(&flag_collision.as_texts(), &[], &live_scaffold_edges())
+                .unwrap_err()
+                .reason,
+            RegistryReason::ParseError
+        );
+        let mut absent_val = load_repo_registries();
+        absent_val.linux_abi = absent_val.linux_abi.replacen(
+            "group = \"arch_prctl\"\n",
+            "group = \"arch_prctl\"\naarch64_value = 1\n",
+            1,
+        );
+        assert_eq!(
+            check_registry_texts(&absent_val.as_texts(), &[], &live_scaffold_edges())
+                .unwrap_err()
+                .reason,
+            RegistryReason::ParseError
+        );
         regs.linux_abi
             .push_str("\n[[unknown]]\nname = \"unreviewed\"\n");
         let err = check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges()).unwrap_err();
@@ -1657,9 +1684,32 @@ no_claim = "No hardware TLB timing claim"
             format!("{row}\t42"),
             format!("{row}\t42\t-\ta\tb"),
             format!("{row}\tx\t-\ta"),
+            format!("{row}\t0\t-\ta"),
+            format!("{row}\t42\t\ta"),
         ] {
             assert!(parse_unsafe_sites_tsv(&wrong).is_err(), "{wrong}");
         }
+        // Wave 11: unsafe_ledger path traversal & extra smuggled key fail closed.
+        let mut bad_path = regs.clone();
+        bad_path.unsafe_ledger = bad_path.unsafe_ledger.replace(path, "../escape.rs");
+        assert_eq!(
+            check_registry_texts(&bad_path.as_texts(), &[], &live_scaffold_edges())
+                .unwrap_err()
+                .reason,
+            RegistryReason::IncompleteLedgerRow
+        );
+        let mut extra_key = regs.clone();
+        extra_key.unsafe_ledger.push_str("extra = \"smuggled\"\n");
+        assert_eq!(
+            check_registry_texts(
+                &extra_key.as_texts(),
+                std::slice::from_ref(&good_site),
+                &live_scaffold_edges()
+            )
+            .unwrap_err()
+            .reason,
+            RegistryReason::UnsupportedSchema
+        );
 
         // Second target (bin) in an admitted crate expanding to an unlisted unsafe site fails.
         let second_target = UnsafeSiteObservation {
@@ -1718,6 +1768,15 @@ fn real() {
                 "core::arch::global_asm\n    !(\"nop\");\ncore::arch::global_asm /* hide */ !(\"nop\");\ncore::arch::naked_asm!(\"ret\");\n"
             ),
             [1, 3, 4]
+        );
+        // Wave 11: multi-byte UTF-8 char literal before quote char & raw-identifier asm macros.
+        assert_eq!(
+            lines("fn f(c: char) -> bool { match c { '§'|'\"' => true, _ => unsafe { false } } }"),
+            [1]
+        );
+        assert_eq!(
+            lines("core::arch::r#global_asm!(\"nop\");\ncore::arch::r#naked_asm!(\"ret\");\n"),
+            [1, 2]
         );
         assert!(check_cargo_edges(&[]).is_err());
     }
@@ -2016,6 +2075,41 @@ fn real() {
         assert_eq!(err.group, RegistryGroup::ProofManifest);
         assert_eq!(err.key, "M2/NUC.01/G0");
         assert_eq!(err.reason, RegistryReason::MissingModelSubject);
+
+        // Wave 11: lab/vlab/seam-hosted-ffi edge enforcement & proof_manifest schema tightening.
+        assert!(!crate::registries::is_allowed_cargo_edge(
+            "fos-atlasd",
+            "fos-vlab-ptrace",
+            "normal"
+        ));
+        assert!(!crate::registries::is_allowed_cargo_edge(
+            "fos-atlasd",
+            "fos-lab-net",
+            "normal"
+        ));
+        assert!(!crate::registries::is_allowed_cargo_edge(
+            "fos-atlasd",
+            "fos-seam-hosted-ffi",
+            "normal"
+        ));
+        assert!(crate::registries::is_allowed_cargo_edge(
+            "fos-seam-hosted",
+            "fos-seam-hosted-ffi",
+            "normal"
+        ));
+        let mut smuggled_proof = load_repo_registries();
+        smuggled_proof.proof_manifest = base.proof_manifest.replacen(
+            "receipt_status = \"pending\"\n",
+            "receipt_status = \"pending\"\nproof_verdict = \"passed\"\n",
+            1,
+        );
+        assert_ne!(smuggled_proof.proof_manifest, base.proof_manifest);
+        assert_eq!(
+            check_registry_texts(&smuggled_proof.as_texts(), &[], &live_scaffold_edges())
+                .unwrap_err()
+                .reason,
+            RegistryReason::UnsupportedSchema
+        );
     }
 
     #[test]
@@ -2095,13 +2189,30 @@ fn real() {
                 .reason,
             RegistryReason::DuplicateId
         );
-        let mut missing = lanes;
+        let mut missing = lanes.clone();
         missing[0].commit.clear();
         assert_eq!(
             check_claims_text(&claims, commit, &missing)
                 .unwrap_err()
                 .reason,
             RegistryReason::StaleCommit
+        );
+        // Wave 11: typo section [[claim]] and whitespace-only gate_lane.lane fail closed.
+        let mut typo_claims = claims.clone();
+        typo_claims.push_str("\n[[claim]]\nid = \"CLM-99\"\n");
+        assert_eq!(
+            check_claims_text(&typo_claims, commit, &lanes)
+                .unwrap_err()
+                .reason,
+            RegistryReason::UnsupportedSchema
+        );
+        let mut blank_lane = lanes;
+        blank_lane[0].lane = "   ".into();
+        assert_eq!(
+            check_claims_text(&claims, commit, &blank_lane)
+                .unwrap_err()
+                .reason,
+            RegistryReason::ParseError
         );
     }
 
@@ -2322,6 +2433,60 @@ unsafe_digest = \"22222222222222222222222222222222222222222222222222222222222222
         assert_eq!(err.group, RegistryGroup::Deps);
         assert_eq!(err.key, "shader-frontend");
         assert_eq!(err.reason, RegistryReason::MissingRequiredArea);
+
+        // Wave 11: invalid leap-day ISO date, placeholder reviewer, underscore Tokio/axum,
+        // empty-admitted non-empty-closure, leading-zero LLVM, and typo section fail closed.
+        let bad_leap = deps.replacen(
+            "review_due = \"2026-12-31\"",
+            "review_due = \"2026-02-29\"",
+            1,
+        );
+        assert_eq!(
+            check_deps_text(&bad_leap, &[]).unwrap_err().reason,
+            RegistryReason::MissingOpenMetadata
+        );
+        let placeholder_rev = deps.replacen(
+            "reviewer = \"plan-C2-zero-external-crates\"",
+            "reviewer = \"TBD\"",
+            1,
+        );
+        assert_eq!(
+            check_deps_text(&placeholder_rev, &[]).unwrap_err().reason,
+            RegistryReason::MissingReviewer
+        );
+        for tokio_like in ["hyper_util", "axum-core", "tower_http"] {
+            let bad_tokio = reviewed_deps.replacen(
+                "transitive_closure = [\"fgit-ssh\", \"asupersync\"]",
+                &format!("transitive_closure = [\"fgit-ssh\", \"asupersync\", \"{tokio_like}\"]"),
+                1,
+            );
+            assert_eq!(
+                check_deps_text(&bad_tokio, &[]).unwrap_err().reason,
+                RegistryReason::ForbiddenTokioCrate,
+                "{tokio_like}"
+            );
+        }
+        let orphan_closure = deps.replacen(
+            "why_no_suite = \"registry-check and fos-mir-gate use std only; any future service serialization crate remains subject to constellation.lock admission.\"\nadmitted_crates = []\ntransitive_closure = []",
+            "why_no_suite = \"registry-check and fos-mir-gate use std only; any future service serialization crate remains subject to constellation.lock admission.\"\nadmitted_crates = []\ntransitive_closure = [\"foo\"]",
+            1,
+        );
+        assert_ne!(orphan_closure, deps);
+        assert_eq!(
+            check_deps_text(&orphan_closure, &[]).unwrap_err().reason,
+            RegistryReason::InvalidClosureSpec
+        );
+        let leading_zero_llvm = deps.replacen("llvm = \"21.1.8\"", "llvm = \"021.1.8\"", 1);
+        assert_eq!(
+            check_deps_text(&leading_zero_llvm, &[]).unwrap_err().reason,
+            RegistryReason::InvalidToolRow
+        );
+        let mut extra_dep_section = deps.clone();
+        extra_dep_section.push_str("\n[[decision]]\nid = \"DEP-TYPO\"\n");
+        assert_eq!(
+            check_deps_text(&extra_dep_section, &[]).unwrap_err().reason,
+            RegistryReason::UnsupportedSchema
+        );
     }
 
     #[test]
@@ -3111,6 +3276,40 @@ authorized_crates = ["core", "fos-nucleus-cap-api"]
             PlacementReason::GraftPrivateKernelImport
         );
 
+        // 2b. Deeply nested scannable macro (> MAX_MACRO_SCAN_DEPTH = 32) MUST fail closed
+        //     instead of silently skipping forbidden crate references inside the nested payload.
+        let mut deep_src = "use fos_nucleus_object::ObjectManager;\n".to_owned();
+        for _ in 0..34 {
+            deep_src = format!("cfg_if! {{ if #[cfg(all())] {{ {deep_src} }} }}");
+        }
+        let deep_graft = TargetPlacementUnit {
+            package: "fos-graft-exec".to_owned(),
+            target_kind: "lib".to_owned(),
+            target_name: "fos_graft_exec".to_owned(),
+            embedding: "Native".to_owned(),
+            target_triple: "aarch64-unknown-uefi".to_owned(),
+            expanded: false,
+            declared_deps: deps(&["fos_nucleus_cap_api"]),
+            files: vec![SourceFileUnit {
+                rel_path: "crates/graft/fos-graft-exec/src/lib.rs".to_owned(),
+                module_path: "crate".to_owned(),
+                source: deep_src,
+            }],
+        };
+        let deep_rep = check_workspace_placement(&manifest, &[deep_graft]);
+        assert!(
+            !deep_rep.passed(),
+            "deeply nested cfg_if! hiding fos_nucleus_object must fail closed"
+        );
+        assert!(
+            deep_rep.findings.iter().any(|f| {
+                f.reason == PlacementReason::MacroBypassImport
+                    && f.edge.contains("fos_nucleus_object")
+            }),
+            "expected MacroBypassImport for deeply nested cfg_if!, got: {:?}",
+            deep_rep.findings
+        );
+
         // 3. Paired local-name vs forbidden-reexport resolution (`fos-4nq6a` / `fos-fg56r`):
         //    (a) Function-local `use layout::*;` inside `smp.rs` MUST NOT poison `use crate::smp::{STACK_SHIFT, layout}`
         //        or `layout::IDTR` in sibling `hw.rs`.
@@ -3542,10 +3741,17 @@ notes = "Hosted Sync two-barrier witness append with MMR frontier and dual-slot 
             );
         }
 
-        // A row that claims no ratio must not carry one either.
-        let silent = format!("{valid}ratio_milli = 900\n");
-        let err = check_perf_ledger_text(&silent).expect_err("reject an unclaimed ratio");
-        assert_eq!(err.reason, RegistryReason::InvalidPerfLedgerRow);
+        // A row that claims no ratio must not carry one either (including ab_blocks).
+        for extra in ["ratio_milli = 900\n", "ab_blocks = 6\n"] {
+            let silent = format!("{valid}{extra}");
+            let err = check_perf_ledger_text(&silent).expect_err("reject an unclaimed ratio");
+            assert_eq!(err.reason, RegistryReason::InvalidPerfLedgerRow, "{extra}");
+        }
+        let extra_entry = format!("{valid}\n[[entry]]\nid = \"TYPO\"\n");
+        assert_eq!(
+            check_perf_ledger_text(&extra_entry).unwrap_err().reason,
+            RegistryReason::UnsupportedSchema
+        );
 
         // Live registries/perf_ledger.toml in the workspace must pass.
         let live_path = repo_root().join("registries/perf_ledger.toml");
@@ -3701,6 +3907,58 @@ notes = "Hosted Sync two-barrier witness append with MMR frontier and dual-slot 
         assert_eq!(err.group, RegistryGroup::Invariants);
         assert_eq!(err.key, "FOS-INV-17");
         assert_eq!(err.reason, RegistryReason::MissingCheckerBead);
+
+        // 11. Wave 11: truncated --plan cannot drop REQUIRED_G0_INVARIANTS, dead `use` import
+        //     cannot satisfy checker definition, and commented Python/fn-ptr Rust seeded targets fail.
+        let drop_g0_start = inv_text
+            .find("[[invariants]]\nid = \"FOS-INV-01\"")
+            .expect("FOS-INV-01 block");
+        let drop_g0_next = inv_text[drop_g0_start + 10..]
+            .find("\n[[invariants]]")
+            .expect("next block")
+            + 10;
+        let without_inv01 = format!(
+            "{}{}",
+            &inv_text[..drop_g0_start],
+            &inv_text[drop_g0_start + drop_g0_next + 1..]
+        );
+        let plan_without_inv01 = plan_text
+            .lines()
+            .filter(|line| !line.starts_with("| FOS-INV-01 |"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let err =
+            check_invariants_for_gate(&without_inv01, Some(&plan_without_inv01), "G0", reader)
+                .expect_err("truncated plan dropping FOS-INV-01 must still fail");
+        assert_eq!(err.key, "FOS-INV-01");
+        assert_eq!(err.reason, RegistryReason::MissingRequiredInvariant);
+
+        let dead_use_reader = |rel: &str| {
+            if rel == "crates/nucleus/fos-nucleus-region/src/cx.rs" {
+                Some("use foo::CxManager::verify_attribution_completeness;\n".to_owned())
+            } else {
+                reader(rel)
+            }
+        };
+        let err = check_invariants_for_gate(&inv_text, Some(&plan_text), "G1", dead_use_reader)
+            .expect_err("dead use import must not satisfy live checker symbol");
+        assert_eq!(err.key, "FOS-INV-19");
+        assert_eq!(err.reason, RegistryReason::UnknownChecker);
+
+        let commented_py_reader = |rel: &str| {
+            if rel == "scripts/test_nuc13_e2e.py" {
+                Some(
+                    "# \"nuc13-negative-controls\"\n\"\"\" \"nuc13-negative-controls\" \"\"\"\n"
+                        .to_owned(),
+                )
+            } else {
+                reader(rel)
+            }
+        };
+        let err = check_invariants_for_gate(&inv_text, Some(&plan_text), "G1", commented_py_reader)
+            .expect_err("commented/docstring-only Python seeded target must fail");
+        assert_eq!(err.key, "FOS-INV-19");
+        assert_eq!(err.reason, RegistryReason::CheckerNotLive);
     }
 
     #[test]
@@ -4205,6 +4463,61 @@ mod tests {
         let bad_rep = check_fos_boot_items(&clean_unit, &bad_inv, &live_triples);
         assert!(bad_rep.invalid_entries >= 1);
         assert!(!bad_rep.gate_usable());
+
+        // 2g. Anonymous `const _: () = { assert!(...); };` stays clean, while items smuggled
+        //     inside an anonymous `const _: () = { ... };` block are caught fail-closed.
+        let clean_anon_const = vec![SourceFileUnit {
+            rel_path: "crates/frame/fos-boot/src/boot.rs".to_owned(),
+            module_path: "crate::boot".to_owned(),
+            source: format!("{base_src}\nconst _: () = {{ assert!(1 + 1 == 2); }};\n"),
+        }];
+        let clean_anon_rep = check_fos_boot_items(&clean_anon_const, &base_inv, &live_triples);
+        assert_eq!(
+            clean_anon_rep.blocking_violations(),
+            0,
+            "assert-only anonymous const block must not trigger false positives: {:?}",
+            clean_anon_rep.findings
+        );
+
+        let smuggled_anon_const = vec![SourceFileUnit {
+            rel_path: "crates/frame/fos-boot/src/boot.rs".to_owned(),
+            module_path: "crate::boot".to_owned(),
+            source: format!(
+                "{base_src}\nconst _: () = {{ pub extern \"C\" fn smuggled_http_server() {{}} }};\n"
+            ),
+        }];
+        let smuggled_anon_rep =
+            check_fos_boot_items(&smuggled_anon_const, &base_inv, &live_triples);
+        assert_eq!(smuggled_anon_rep.unclassified_items, 1);
+        assert!(smuggled_anon_rep.findings.iter().any(|f| {
+            f.kind == BootItemFindingKind::UnclassifiedItem
+                && f.name == "smuggled_http_server"
+                && f.owner == "netd"
+        }));
+
+        // 2h. Deeply nested `cfg_if!` beyond MAX_ITEM_MACRO_DEPTH (= 8) MUST fail closed
+        //     rather than silently dropping the nested subtree.
+        let mut deep_boot_macro = "fn hidden_deep_ext4_server() {}\n".to_owned();
+        for _ in 0..10 {
+            deep_boot_macro = format!("cfg_if! {{ if #[cfg(all())] {{ {deep_boot_macro} }} }}");
+        }
+        let deep_boot_unit = vec![SourceFileUnit {
+            rel_path: "crates/frame/fos-boot/src/boot.rs".to_owned(),
+            module_path: "crate::boot".to_owned(),
+            source: format!("{base_src}\n{deep_boot_macro}\n"),
+        }];
+        let deep_boot_rep = check_fos_boot_items(&deep_boot_unit, &base_inv, &live_triples);
+        assert!(
+            deep_boot_rep.unclassified_items >= 1,
+            "deeply nested cfg_if! in fos-boot must fail closed: {:?}",
+            deep_boot_rep.findings
+        );
+        assert!(deep_boot_rep.findings.iter().any(|f| {
+            f.kind == BootItemFindingKind::UnclassifiedItem
+                && f.via_macro
+                && f.name.starts_with("cfg_if!depth_exceeded_")
+                && f.owner == "ffsd"
+        }));
     }
 
     #[test]

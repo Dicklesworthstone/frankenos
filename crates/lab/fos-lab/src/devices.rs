@@ -321,7 +321,10 @@ impl SimulatedBlockDevice {
     /// - Optionally flips a media bit (`bit_flip`).
     /// - Returns the list of LBA sectors whose raw media is torn/corrupted before WAL recovery.
     pub fn inject_power_loss(&mut self) -> Vec<usize> {
-        let mut torn_lbas = Vec::new();
+        if self.disappeared {
+            return Vec::new();
+        }
+        let mut candidates = Vec::new();
         let had_staged = !self.staged.is_empty();
         if let Some(last) = self.staged.pop() {
             // Drop completion for the torn last unflushed write (`fos-mmz`)!
@@ -334,7 +337,7 @@ impl SimulatedBlockDevice {
                     torn[..cut].copy_from_slice(&last.framed_bytes[..cut]);
                     self.media[last.lba] = torn;
                     if cut < self.block_size {
-                        torn_lbas.push(last.lba);
+                        candidates.push(last.lba);
                     }
                     self.trace.push(format!(
                         "torn_write seq={} lba={} cut={cut}",
@@ -371,13 +374,19 @@ impl SimulatedBlockDevice {
             && off < self.block_size
         {
             self.media[lba][off] ^= mask;
-            if !torn_lbas.contains(&lba) {
-                torn_lbas.push(lba);
+            if !candidates.contains(&lba) {
+                candidates.push(lba);
             }
             self.trace
                 .push(format!("bit_flip lba={lba} off={off} mask={mask:#x}"));
         }
-        torn_lbas
+        candidates
+            .into_iter()
+            .filter(|&lba| {
+                let raw = &self.media[lba];
+                !raw.iter().all(|&b| b == 0) && Self::decode_frame(raw).is_none()
+            })
+            .collect()
     }
 
     /// Recover the logical durable prefix after power loss by validating every sector's
@@ -560,12 +569,31 @@ impl SimulatedNetLink {
                 }
             } else if seq == second {
                 deliver_tick = sent_tick.saturating_add(1);
-                // Guarantee `first` arrives strictly after `second` even when `sent_tick` is spaced apart.
-                for (f_dt, f_it, f_pkt) in &mut self.in_flight {
-                    if f_pkt.seq == first && *f_dt <= deliver_tick {
-                        let f_irq_delta = f_it.saturating_sub(*f_dt);
-                        *f_dt = deliver_tick.saturating_add(2);
-                        *f_it = f_dt.saturating_add(f_irq_delta);
+                // Guarantee `first` (and any duplicate copy of `first`) arrives strictly after
+                // `second` (and any duplicate copy of `second`) while preserving duplicate spacing.
+                let target_dt = if self.fault_plan.duplicate_seq == Some(second) {
+                    deliver_tick.saturating_add(1)
+                } else {
+                    deliver_tick
+                };
+                if self
+                    .in_flight
+                    .iter()
+                    .any(|(dt, _, p)| p.seq == first && *dt <= target_dt)
+                {
+                    let min_first_dt = target_dt.saturating_add(2);
+                    let bump = self
+                        .in_flight
+                        .iter()
+                        .filter(|(_, _, p)| p.seq == first)
+                        .map(|(dt, _, _)| min_first_dt.saturating_sub(*dt))
+                        .max()
+                        .unwrap_or(0);
+                    for (f_dt, f_it, f_pkt) in &mut self.in_flight {
+                        if f_pkt.seq == first {
+                            *f_dt = f_dt.saturating_add(bump);
+                            *f_it = f_it.saturating_add(bump);
+                        }
                     }
                 }
             }

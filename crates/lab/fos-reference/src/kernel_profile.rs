@@ -4,7 +4,7 @@
 //! Uses only `std` collections and integers inside `fos-reference`, never importing any
 //! Nucleus crate or production helper (plan §29.3, Independence of the model).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Budget, Model, Op, Phase, ROOT, Refusal, Region, Reply, State, Ticket};
 
@@ -51,8 +51,8 @@ pub struct CallId(pub usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PriorityDonation {
+    caller: Region,
     server: Region,
-    donated_priority: u8,
     active: bool,
 }
 
@@ -289,7 +289,7 @@ impl KernelProfile {
             && self
                 .donations
                 .iter()
-                .any(|d| d.active && d.server == region)
+                .any(|d| d.active && (d.server == region || d.caller == region))
         {
             return Err(Refusal::Busy);
         }
@@ -327,7 +327,7 @@ impl KernelProfile {
         self.require_core_healthy()?;
         let (leaked_permits, detached_guests) = self.model.force_finalize_expired(region)?;
         for d in &mut self.donations {
-            if d.server == region {
+            if d.server == region || d.caller == region {
                 d.active = false;
             }
         }
@@ -435,25 +435,49 @@ impl KernelProfile {
     // DIV-ASY-03: Priority donation across a call takes maximum priority (NUC.03/07)
     // -------------------------------------------------------------------------
 
+    fn reaches_via_donations(&self, from: Region, target: Region) -> bool {
+        let mut stack = vec![from];
+        let mut visited = BTreeSet::new();
+        while let Some(node) = stack.pop() {
+            if node == target {
+                return true;
+            }
+            if !visited.insert(node) {
+                continue;
+            }
+            for d in &self.donations {
+                if d.active && d.caller == node {
+                    stack.push(d.server);
+                }
+            }
+        }
+        false
+    }
+
     /// Effective priority of `region`, taking the **maximum** of its own `priority_ceiling`
-    /// and all currently active caller priority donations.
+    /// and all currently active direct and transitive caller priority donations.
     pub fn effective_priority(&self, region: Region) -> Result<u8, Refusal> {
-        let base = self
-            .model
-            .state()
-            .accounts
-            .get(region)
-            .ok_or(Refusal::NoRegion)?
-            .grant
-            .priority_ceiling;
-        let donated = self
-            .donations
-            .iter()
-            .filter(|d| d.active && d.server == region)
-            .map(|d| d.donated_priority)
-            .max()
-            .unwrap_or(0);
-        Ok(base.max(donated))
+        let accounts = &self.model.state().accounts;
+        if region >= accounts.len() {
+            return Err(Refusal::NoRegion);
+        }
+        let mut best = 0u8;
+        let mut stack = vec![region];
+        let mut visited = BTreeSet::new();
+        while let Some(node) = stack.pop() {
+            if !visited.insert(node) {
+                continue;
+            }
+            if let Some(acc) = accounts.get(node) {
+                best = best.max(acc.grant.priority_ceiling);
+            }
+            for d in &self.donations {
+                if d.active && d.server == node {
+                    stack.push(d.caller);
+                }
+            }
+        }
+        Ok(best)
     }
 
     /// Donate `caller`'s effective priority to `server` across an IPC call so the server
@@ -482,11 +506,13 @@ impl KernelProfile {
         if caller_acc.phase != Phase::Open || server_acc.phase != Phase::Open {
             return Err(Refusal::Closing);
         }
-        let donated_priority = self.effective_priority(caller)?;
+        if self.reaches_via_donations(server, caller) {
+            return Err(Refusal::Denied);
+        }
         let call = CallId(self.donations.len());
         self.donations.push(PriorityDonation {
+            caller,
             server,
-            donated_priority,
             active: true,
         });
         let effective = self.effective_priority(server)?;
@@ -546,6 +572,15 @@ impl KernelProfile {
         let Some(&slice) = self.timeslices.get(&region) else {
             return Err(Refusal::NoRegion);
         };
+        let acc = self
+            .model
+            .state()
+            .accounts
+            .get(region)
+            .ok_or(Refusal::NoRegion)?;
+        if acc.phase != Phase::Open {
+            return Err(Refusal::Closing);
+        }
         if cpu_units == 0 {
             return Err(Refusal::Denied);
         }
@@ -691,10 +726,12 @@ impl KernelProfile {
             .filter(|(_, f)| f.region == region && !f.completed)
             .map(|(idx, _)| idx)
             .collect();
-        let total_units: u64 = pending_indices
+        let total_units = pending_indices
             .iter()
-            .map(|&idx| self.finalizers[idx].units)
-            .sum();
+            .try_fold(0u64, |acc, &idx| {
+                acc.checked_add(self.finalizers[idx].units)
+            })
+            .ok_or(Refusal::Exhausted)?;
         if total_units > 0 {
             self.model.charge_finalizer_cpu(region, total_units)?;
         }

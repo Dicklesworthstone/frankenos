@@ -29,11 +29,105 @@ fn is_hex(s: &str, expected_len: usize) -> bool {
     s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn is_nonzero_hex(s: &str, expected_len: usize) -> bool {
+    is_hex(s, expected_len) && s.bytes().any(|b| b != b'0')
+}
+
 fn is_valid_token(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+}
+
+fn has_ascii_control(s: &str) -> bool {
+    s.as_bytes().iter().any(u8::is_ascii_control)
+}
+
+fn is_canonical_decimal(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    match bytes {
+        [] => false,
+        [b'0'] => true,
+        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
+}
+
+fn parse_canonical_u32(s: &str) -> Option<u32> {
+    if is_canonical_decimal(s) {
+        s.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn parse_canonical_u64(s: &str) -> Option<u64> {
+    if is_canonical_decimal(s) {
+        s.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn is_valid_stage_name(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+fn is_valid_marker_key(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn is_valid_marker_val(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+}
+
+fn is_valid_icount_spec(spec: &str) -> bool {
+    if spec.is_empty() || spec.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    let mut keys = BTreeMap::new();
+    for part in spec.split(',') {
+        let Some((k, v)) = part.split_once('=') else {
+            return false;
+        };
+        if !is_valid_marker_key(k) || !is_valid_marker_val(v) || keys.insert(k, v).is_some() {
+            return false;
+        }
+    }
+    let Some(&shift) = keys.get("shift") else {
+        return false;
+    };
+    let valid_shift = shift == "auto"
+        || (is_canonical_decimal(shift) && matches!(shift.parse::<u8>(), Ok(0..=10)));
+    if !valid_shift || keys.get("rr").copied() != Some("record") {
+        return false;
+    }
+    if keys
+        .get("accel")
+        .is_some_and(|v| !v.eq_ignore_ascii_case("tcg"))
+    {
+        return false;
+    }
+    if keys
+        .get("thread")
+        .is_some_and(|v| v.eq_ignore_ascii_case("multi"))
+    {
+        return false;
+    }
+    true
 }
 
 fn strip_ansi_before_marker(raw: &str) -> String {
@@ -45,25 +139,45 @@ fn strip_ansi_before_marker(raw: &str) -> String {
         if let Some(pos) = line.find("FOS_BOOT:") {
             let prefix = &line[..pos];
             let tail = &line[pos..];
-            let mut chars = prefix.chars().peekable();
-            while let Some(c) = chars.next() {
-                if c == '\x1b' && chars.peek() == Some(&'[') {
-                    chars.next();
-                    for nc in chars.by_ref() {
-                        if nc.is_ascii_alphabetic() {
+            let bytes = prefix.as_bytes();
+            let mut start = 0usize;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
+                    let mut j = i + 2;
+                    while let Some(&b) = bytes.get(j) {
+                        if b.is_ascii_digit() || matches!(b, b';' | b'?' | b'=') {
+                            j += 1;
+                        } else {
                             break;
                         }
                     }
-                } else {
-                    out.push(c);
+                    if bytes.get(j).is_some_and(u8::is_ascii_alphabetic) {
+                        out.push_str(&prefix[start..i]);
+                        i = j + 1;
+                        start = i;
+                        continue;
+                    }
                 }
+                i += 1;
             }
+            out.push_str(&prefix[start..]);
             out.push_str(tail);
         } else {
             out.push_str(line);
         }
     }
     out
+}
+
+fn normalized_serial_line(serial_text: &str, line_no: usize) -> Option<String> {
+    let cleaned = strip_ansi_before_marker(serial_text);
+    cleaned.split('\n').nth(line_no.checked_sub(1)?).map(|l| {
+        l.strip_suffix('\r')
+            .unwrap_or(l)
+            .trim_matches([' ', '\t'])
+            .to_string()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -186,6 +300,11 @@ pub fn serialize_permitted_inputs(
     seed: u64,
     raw_inputs: &[(PermittedInputKind, String)],
 ) -> Result<(String, String), QemuCaptureError> {
+    if !is_valid_token(arch) || !is_valid_token(attempt_id) {
+        return Err(QemuCaptureError::MalformedInputLog(
+            "invalid arch or attempt_id for input log".to_string(),
+        ));
+    }
     if raw_inputs.is_empty() {
         return Err(QemuCaptureError::EmptyInputLog);
     }
@@ -194,9 +313,9 @@ pub fn serialize_permitted_inputs(
     let mut lines = Vec::with_capacity(raw_inputs.len() + 1);
     let mut entries = Vec::with_capacity(raw_inputs.len());
     for (idx, (kind, payload)) in raw_inputs.iter().enumerate() {
-        if payload.contains('|') || payload.contains('\n') || payload.contains('\r') {
+        if payload.contains('|') || has_ascii_control(payload) {
             return Err(QemuCaptureError::MalformedInputLog(
-                "payload contains forbidden delimiter".to_string(),
+                "payload contains forbidden delimiter or control character".to_string(),
             ));
         }
         if contains_unredacted_secret(payload) {
@@ -223,6 +342,11 @@ pub fn parse_and_verify_permitted_inputs(
     attempt_id: &str,
     seed: u64,
 ) -> Result<(Vec<PermittedInputEntry>, String), QemuCaptureError> {
+    if !is_valid_token(arch) || !is_valid_token(attempt_id) {
+        return Err(QemuCaptureError::MalformedInputLog(
+            "invalid arch or attempt_id for input log".to_string(),
+        ));
+    }
     if contains_unredacted_secret(text) {
         return Err(QemuCaptureError::UnredactedSecret { file: "inputs.txt" });
     }
@@ -245,7 +369,7 @@ pub fn parse_and_verify_permitted_inputs(
                         "duplicate input header key `total`".to_string(),
                     ));
                 }
-                total = Some(v.parse().map_err(|_| {
+                total = Some(parse_canonical_u64(v).ok_or_else(|| {
                     QemuCaptureError::MalformedInputLog(format!("invalid total `{v}`"))
                 })?);
             }
@@ -307,9 +431,14 @@ pub fn parse_and_verify_permitted_inputs(
             .strip_prefix("sha256=")
             .ok_or_else(|| QemuCaptureError::MalformedInputLog("missing sha256=".into()))?;
 
-        let seq: u64 = seq_str
-            .parse()
-            .map_err(|_| QemuCaptureError::MalformedInputLog(format!("invalid seq `{seq_str}`")))?;
+        if has_ascii_control(payload) {
+            return Err(QemuCaptureError::MalformedInputLog(
+                "payload contains forbidden control character".into(),
+            ));
+        }
+        let seq: u64 = parse_canonical_u64(seq_str).ok_or_else(|| {
+            QemuCaptureError::MalformedInputLog(format!("invalid seq `{seq_str}`"))
+        })?;
         if seq == 0 || seq > total {
             return Err(QemuCaptureError::InputOrderInvalid {
                 detail: format!("seq {seq} out of declared range 1..={total}"),
@@ -518,6 +647,12 @@ impl QemuCaptureManifest {
             let (k, v) = line
                 .split_once('=')
                 .ok_or_else(|| format!("manifest line {}: expected key=value", idx + 1))?;
+            if has_ascii_control(k) || has_ascii_control(v) {
+                return Err(format!(
+                    "manifest line {}: forbidden control character",
+                    idx + 1
+                ));
+            }
             if kv.insert(k.to_string(), v.to_string()).is_some() {
                 return Err(format!("manifest line {}: duplicate key `{k}`", idx + 1));
             }
@@ -526,7 +661,7 @@ impl QemuCaptureManifest {
             kv.remove(k)
                 .ok_or_else(|| format!("missing capture manifest key `{k}`"))
         };
-        let schema: u32 = get("schema")?.parse().map_err(|_| "invalid schema")?;
+        let schema: u32 = parse_canonical_u32(&get("schema")?).ok_or("invalid schema")?;
         if schema != CAPTURE_SCHEMA_V2 {
             return Err(format!("unsupported capture schema {schema}"));
         }
@@ -551,10 +686,9 @@ impl QemuCaptureManifest {
             initial_vars_sha256: get("initial_vars_sha256")?,
             snapshot_disk_sha256: get("snapshot_disk_sha256")?,
             rr_log_sha256: get("rr_log_sha256")?,
-            rr_log_bytes: get("rr_log_bytes")?
-                .parse()
-                .map_err(|_| "invalid rr_log_bytes")?,
-            seed: get("seed")?.parse().map_err(|_| "invalid seed")?,
+            rr_log_bytes: parse_canonical_u64(&get("rr_log_bytes")?)
+                .ok_or("invalid rr_log_bytes")?,
+            seed: parse_canonical_u64(&get("seed")?).ok_or("invalid seed")?,
             fault_policy: get("fault_policy")?,
             unrecorded_inputs_allowed: get("unrecorded_inputs_allowed")?
                 .parse()
@@ -562,9 +696,8 @@ impl QemuCaptureManifest {
             clearance: ClearanceTier::parse(&get("clearance")?)?,
             retention_policy: get("retention_policy")?,
             checkpoint_tag: get("checkpoint_tag")?,
-            checkpoint_icount: get("checkpoint_icount")?
-                .parse()
-                .map_err(|_| "invalid checkpoint_icount")?,
+            checkpoint_icount: parse_canonical_u64(&get("checkpoint_icount")?)
+                .ok_or("invalid checkpoint_icount")?,
             checkpoint_stage: get("checkpoint_stage")?,
             checkpoint_sha256: get("checkpoint_sha256")?,
             inputs_sha256: get("inputs_sha256")?,
@@ -620,7 +753,7 @@ pub fn extract_boot_marker_lines(serial_text: &str) -> Vec<String> {
     let cleaned = strip_ansi_before_marker(serial_text);
     cleaned
         .split('\n')
-        .map(|l| l.trim_end_matches('\r').trim_matches([' ', '\t']))
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).trim_matches([' ', '\t']))
         .filter(|l| l.starts_with("FOS_BOOT:"))
         .map(ToString::to_string)
         .collect()
@@ -639,6 +772,11 @@ pub fn judge_guest_boot_markers(
             expected: "x86_64|aarch64".to_string(),
             observed: expected_arch.to_string(),
         });
+    }
+    if !is_valid_token(expected_attempt) {
+        return Err(QemuCaptureError::MalformedManifest(format!(
+            "invalid expected_attempt `{expected_attempt}`"
+        )));
     }
     if oracle_version != ORACLE_V2 && oracle_version != ORACLE_V3_STRICT_GUARD {
         return Err(QemuCaptureError::UnsupportedOracleVersion {
@@ -669,7 +807,10 @@ pub fn judge_guest_boot_markers(
 
     for (zero_line, raw_line) in cleaned.split('\n').enumerate() {
         let line_no = zero_line + 1;
-        let line = raw_line.trim_end_matches('\r').trim_matches([' ', '\t']);
+        let line = raw_line
+            .strip_suffix('\r')
+            .unwrap_or(raw_line)
+            .trim_matches([' ', '\t']);
         if !line.starts_with("FOS_BOOT:") {
             if line.contains("FOS_BOOT:") && failed_record.is_none() {
                 return Ok(GuestBootVerdict::Failed {
@@ -701,7 +842,7 @@ pub fn judge_guest_boot_markers(
         }
 
         let stage = &tokens[0]["FOS_BOOT:".len()..];
-        if stage.is_empty()
+        if !is_valid_stage_name(stage)
             || tokens.len() < 4
             || !tokens[1].starts_with("arch=")
             || !tokens[2].starts_with("attempt=")
@@ -741,6 +882,17 @@ pub fn judge_guest_boot_markers(
                     stages_before_divergence: seen,
                 });
             };
+            if !is_valid_marker_key(k) || !is_valid_marker_val(v) {
+                return Ok(GuestBootVerdict::Failed {
+                    oracle_version: oracle_version.to_string(),
+                    exit_code: 1,
+                    error_code: "MalformedMarker".to_string(),
+                    violated_transition: format!("MalformedMarker:{expected_arch}:kv"),
+                    first_bad_line: Some(line_no),
+                    first_bad_event_index: event_index,
+                    stages_before_divergence: seen,
+                });
+            }
             if kv.insert(k, v).is_some() {
                 return Ok(GuestBootVerdict::Failed {
                     oracle_version: oracle_version.to_string(),
@@ -1174,9 +1326,12 @@ pub fn verify_qemu_capture_dir(
             caller: policy.caller_clearance,
         });
     }
-    if manifest.retention_policy.is_empty()
+    if !is_valid_token(&manifest.retention_policy)
         || !manifest.retention_policy.contains("no_egress")
-        || manifest.retention_policy.contains("external")
+        || manifest
+            .retention_policy
+            .to_ascii_lowercase()
+            .contains("external")
     {
         return Err(QemuCaptureError::RetentionPolicyViolation(format!(
             "invalid retention policy `{}`",
@@ -1205,9 +1360,9 @@ pub fn verify_qemu_capture_dir(
             detail: "capture manifest permits unrecorded inputs".to_string(),
         });
     }
-    if !is_hex(&manifest.candidate_tree, 40) {
+    if !is_nonzero_hex(&manifest.candidate_tree, 40) {
         return Err(QemuCaptureError::MalformedManifest(
-            "candidate_tree must be 40 lowercase hex chars".to_string(),
+            "candidate_tree must be 40 nonzero lowercase hex chars".to_string(),
         ));
     }
     if !is_valid_token(&manifest.run_id)
@@ -1230,12 +1385,7 @@ pub fn verify_qemu_capture_dir(
                 .to_string(),
         ));
     }
-    if !manifest.icount_spec.contains("shift=")
-        || !manifest.icount_spec.contains("rr=record")
-        || manifest.icount_spec.contains("accel=kvm")
-        || manifest.icount_spec.contains("accel=hvf")
-        || manifest.icount_spec.contains("thread=multi")
-    {
+    if !is_valid_icount_spec(&manifest.icount_spec) {
         return Err(QemuCaptureError::InvalidIcountSpec {
             spec: manifest.icount_spec,
         });
@@ -1296,7 +1446,7 @@ pub fn verify_qemu_capture_dir(
             observed: manifest.candidate_tree,
         });
     }
-    if !is_hex(&manifest.firmware_sha256, 64) {
+    if !is_nonzero_hex(&manifest.firmware_sha256, 64) {
         return Err(QemuCaptureError::MalformedManifest(
             "invalid firmware_sha256".to_string(),
         ));
@@ -1328,13 +1478,38 @@ pub fn verify_qemu_capture_dir(
     }
 
     // 4. Verify EVERY on-disk artifact digest strictly BEFORE judging/replaying!
-    let _guest_bytes = read_bytes_checked(dir, "guest.efi", &manifest.guest_binary_sha256)?;
-    let _disk_bytes = read_bytes_checked(dir, "initial_disk.raw", &manifest.initial_disk_sha256)?;
-    if manifest.initial_vars_sha256 != "none" {
-        let _vars = read_bytes_checked(dir, "initial_vars.raw", &manifest.initial_vars_sha256)?;
+    let guest_bytes = read_bytes_checked(dir, "guest.efi", &manifest.guest_binary_sha256)?;
+    if guest_bytes.is_empty() {
+        return Err(QemuCaptureError::MalformedManifest(
+            "guest.efi must be non-empty".to_string(),
+        ));
     }
-    let _snap_bytes =
+    let disk_bytes = read_bytes_checked(dir, "initial_disk.raw", &manifest.initial_disk_sha256)?;
+    if disk_bytes.is_empty() {
+        return Err(QemuCaptureError::MalformedManifest(
+            "initial_disk.raw must be non-empty".to_string(),
+        ));
+    }
+    if manifest.initial_vars_sha256 != "none" {
+        let vars = read_bytes_checked(dir, "initial_vars.raw", &manifest.initial_vars_sha256)?;
+        if vars.is_empty() {
+            return Err(QemuCaptureError::MalformedManifest(
+                "initial_vars.raw must be non-empty".to_string(),
+            ));
+        }
+    } else if fs::symlink_metadata(dir.join("initial_vars.raw")).is_ok() {
+        return Err(QemuCaptureError::MalformedManifest(
+            "unexpected unhashed initial_vars.raw present while initial_vars_sha256=none"
+                .to_string(),
+        ));
+    }
+    let snap_bytes =
         read_bytes_checked(dir, "snapshot_disk.qcow2", &manifest.snapshot_disk_sha256)?;
+    if snap_bytes.is_empty() {
+        return Err(QemuCaptureError::MalformedManifest(
+            "snapshot_disk.qcow2 must be non-empty".to_string(),
+        ));
+    }
     let rr_bytes = read_bytes_checked(dir, "replay.bin", &manifest.rr_log_sha256)?;
     if rr_bytes.len() as u64 != manifest.rr_log_bytes {
         return Err(QemuCaptureError::DigestMismatch {
@@ -1388,7 +1563,26 @@ pub fn verify_qemu_capture_dir(
         &[],
     )?;
     let repeat_markers = extract_boot_marker_lines(&serial_cold_repeat);
-    if cold_verdict != repeat_verdict || repeat_markers != extracted_markers {
+    let repeat_bad_line_mismatch = match (&cold_verdict, &repeat_verdict) {
+        (
+            GuestBootVerdict::Failed {
+                first_bad_line: Some(c_ln),
+                ..
+            },
+            GuestBootVerdict::Failed {
+                first_bad_line: Some(r_ln),
+                ..
+            },
+        ) => {
+            normalized_serial_line(&serial_cold, *c_ln)
+                != normalized_serial_line(&serial_cold_repeat, *r_ln)
+        }
+        _ => false,
+    };
+    if cold_verdict != repeat_verdict
+        || repeat_markers != extracted_markers
+        || repeat_bad_line_mismatch
+    {
         return Err(QemuCaptureError::ColdRepeatDiverged {
             cold: format!("{cold_verdict:?} markers={extracted_markers:?}"),
             repeat: format!("{repeat_verdict:?} markers={repeat_markers:?}"),
@@ -1485,6 +1679,7 @@ pub fn verify_qemu_capture_dir(
         }
         GuestBootVerdict::Failed {
             violated_transition,
+            first_bad_line,
             first_bad_event_index,
             stages_before_divergence,
             ..
@@ -1525,18 +1720,27 @@ pub fn verify_qemu_capture_dir(
             match &ck_v {
                 GuestBootVerdict::Failed {
                     violated_transition: ck_trans,
+                    first_bad_line: ck_line,
                     first_bad_event_index: ck_idx,
                     stages_before_divergence: ck_stages,
                     ..
                 } if ck_trans == violated_transition
                     && ck_idx == first_bad_event_index
-                    && ck_stages == stages_before_divergence =>
+                    && ck_stages == stages_before_divergence
+                    && ck_line.is_some() == first_bad_line.is_some() =>
                 {
                     let ckpt_markers = extract_boot_marker_lines(&serial_ckpt);
                     let expected_suffix = extracted_markers
                         .get(pre_ckpt_stages.len()..)
                         .unwrap_or(&[]);
-                    if ckpt_markers.as_slice() != expected_suffix {
+                    let bad_line_mismatch = match (*first_bad_line, *ck_line) {
+                        (Some(c_ln), Some(k_ln)) => {
+                            normalized_serial_line(&serial_cold, c_ln)
+                                != normalized_serial_line(&serial_ckpt, k_ln)
+                        }
+                        _ => false,
+                    };
+                    if ckpt_markers.as_slice() != expected_suffix || bad_line_mismatch {
                         return Err(QemuCaptureError::CheckpointDiverged {
                             expected: format!("{expected_suffix:?}"),
                             observed: format!("{ckpt_markers:?}"),
@@ -1578,6 +1782,14 @@ pub fn run_simulated_boot_order_model(
     oracle_version: &str,
     inputs: &[PermittedInputEntry],
 ) -> Result<GuestBootVerdict, QemuCaptureError> {
+    if inputs.is_empty() {
+        return Err(QemuCaptureError::EmptyInputLog);
+    }
+    if !is_valid_token(attempt_id) {
+        return Err(QemuCaptureError::MalformedManifest(format!(
+            "invalid attempt_id `{attempt_id}`"
+        )));
+    }
     let mut serial = String::new();
     let strict_guard = if oracle_version == ORACLE_V3_STRICT_GUARD {
         " order_guard=verified"
@@ -1720,14 +1932,21 @@ pub fn verify_qemu_minimization(
             replay_gap: mini.manifest.replay_gap,
         });
     }
+    if mini.manifest.clearance < orig.manifest.clearance {
+        return Err(QemuCaptureError::AccessRefused {
+            required: orig.manifest.clearance,
+            caller: mini.manifest.clearance,
+        });
+    }
     if mini.manifest.emulator_version != orig.manifest.emulator_version
         || mini.manifest.machine != orig.manifest.machine
         || mini.manifest.cpu != orig.manifest.cpu
+        || mini.manifest.icount_spec != orig.manifest.icount_spec
         || mini.manifest.devices != orig.manifest.devices
         || mini.manifest.fault_policy != orig.manifest.fault_policy
     {
         return Err(QemuCaptureError::MalformedManifest(
-            "minimized capture changed emulator_version, machine, cpu, devices, or fault_policy"
+            "minimized capture changed emulator_version, machine, cpu, icount_spec, devices, or fault_policy"
                 .to_string(),
         ));
     }
@@ -1741,18 +1960,33 @@ pub fn verify_qemu_minimization(
         return Err(QemuCaptureError::MinimizationNotSubsequence);
     }
 
-    let orig_trans = orig
-        .cold_verdict
-        .violated_transition()
-        .ok_or(QemuCaptureError::ExpectedFailingCapture)?;
-    let min_trans = mini
-        .cold_verdict
-        .violated_transition()
-        .ok_or(QemuCaptureError::ExpectedFailingCapture)?;
+    let (
+        GuestBootVerdict::Failed {
+            violated_transition: orig_trans,
+            first_bad_event_index: orig_idx,
+            stages_before_divergence: orig_stages,
+            ..
+        },
+        GuestBootVerdict::Failed {
+            violated_transition: min_trans,
+            first_bad_event_index: min_idx,
+            stages_before_divergence: min_stages,
+            ..
+        },
+    ) = (&orig.cold_verdict, &mini.cold_verdict)
+    else {
+        return Err(QemuCaptureError::ExpectedFailingCapture);
+    };
     if orig_trans != min_trans {
         return Err(QemuCaptureError::DivergenceMismatch {
-            expected: orig_trans.to_string(),
-            observed: min_trans.to_string(),
+            expected: orig_trans.clone(),
+            observed: min_trans.clone(),
+        });
+    }
+    if orig_idx != min_idx || orig_stages != min_stages {
+        return Err(QemuCaptureError::DivergenceMismatch {
+            expected: format!("{orig_trans}@{orig_idx}"),
+            observed: format!("{min_trans}@{min_idx}"),
         });
     }
 
@@ -1764,10 +1998,10 @@ pub fn verify_qemu_minimization(
         &mini.inputs,
     )?;
     match sim_verdict.violated_transition() {
-        Some(sim_trans) if sim_trans == orig_trans => {}
+        Some(sim_trans) if sim_trans == orig_trans.as_str() => {}
         other => {
             return Err(QemuCaptureError::SimulatedRegressionMismatch {
-                expected: orig_trans.to_string(),
+                expected: orig_trans.clone(),
                 observed: format!("{other:?}"),
             });
         }
@@ -1781,7 +2015,7 @@ pub fn verify_qemu_minimization(
         minimized_manifest_sha256: mini.manifest_sha256,
         original_input_count: orig.inputs.len(),
         minimized_input_count: mini.inputs.len(),
-        violated_transition: orig_trans.to_string(),
+        violated_transition: orig_trans.clone(),
         checkpoint_icount: mini.manifest.checkpoint_icount,
         checkpoint_stage: mini.manifest.checkpoint_stage,
         reproduced_twice: orig.replay_reproduced_twice && mini.replay_reproduced_twice,

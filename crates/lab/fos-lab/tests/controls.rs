@@ -187,6 +187,71 @@ fn scheduler_custody_survives_member_exit_and_blocks_early_close() {
         (root.cpu_free, root.cpu_protected, root.cpu_spent),
         (3, Some(1), 1)
     );
+
+    // Wave 11 (W11-P3): oracle must refuse guest QueueService when target region lacks
+    // cpu_protected, and enforce parent.grant.deadline <= now on CarveBudget and Carve.
+    let mut unfunded = Model::new(7);
+    observed(&mut unfunded, Carve(ROOT, 0), Ok(Reply::Child(1)));
+    observed(
+        &mut unfunded,
+        EnterGuest {
+            home: ROOT,
+            region: 1,
+        },
+        Err(Denied),
+    );
+    let mut unfunded_with_guest = unfunded.state().clone();
+    unfunded_with_guest.guests.push(fos_reference::Guest {
+        home: ROOT,
+        region: 1,
+        active: true,
+    });
+    assert_eq!(
+        check(
+            &unfunded_with_guest,
+            QueueService(Payer::Guest(GuestId(0))),
+            Err(Denied),
+            &unfunded_with_guest,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check(
+            &unfunded_with_guest,
+            QueueService(Payer::Guest(GuestId(0))),
+            Ok(Reply::Queued(0)),
+            &unfunded_with_guest,
+        ),
+        Err(Fault::Authority)
+    );
+    let mut expired_parent = before;
+    expired_parent.accounts[1].grant.deadline = 10;
+    expired_parent.now = 10;
+    assert_eq!(
+        check(
+            &expired_parent,
+            CarveBudget(
+                1,
+                Budget {
+                    cpu: 2,
+                    deadline: 100,
+                    ..Budget::cost(0)
+                }
+            ),
+            Err(DeadlineElapsed),
+            &expired_parent,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check(
+            &expired_parent,
+            Carve(1, 0),
+            Err(DeadlineElapsed),
+            &expired_parent,
+        ),
+        Ok(())
+    );
 }
 
 #[test]
@@ -742,6 +807,193 @@ fn metered_storage_charges_once_at_dispatch_and_preserves_the_sync_point() {
     assert_eq!(net.send(1, u64::MAX, b"first".to_vec()), Ok(()));
     assert_eq!(net.send(2, u64::MAX, b"second".to_vec()), Ok(()));
     assert_eq!(net.drain_all().len(), 3);
+
+    // W11-D1: `inject_power_loss` must report `torn_lbas` honestly when:
+    // (a) a reordered write to the same LBA replaces the torn sector with a valid frame,
+    // (b) a prefix tear <= 4 bytes only rewrites identical `FOSB` magic on a written sector,
+    // (c) a second `bit_flip` XORs a bit back to a valid frame, or
+    // (d) the device has already disappeared.
+    let mut same_lba_tear = SimulatedBlockDevice::new(
+        2,
+        128,
+        BlockFaultPlan {
+            tear_last_unflushed_at: Some(40),
+            reorder_unflushed_writes: true,
+            ..BlockFaultPlan::default()
+        },
+    );
+    let sl_cap = same_lba_tear.payload_capacity();
+    let sl_v1 = vec![0x10u8; sl_cap];
+    let sl_v2 = vec![0x20u8; sl_cap];
+    let sl_v3 = vec![0x30u8; sl_cap];
+    same_lba_tear.write_block(0, &sl_v1).unwrap();
+    same_lba_tear.flush().unwrap();
+    same_lba_tear.write_block(0, &sl_v2).unwrap();
+    same_lba_tear.write_block(0, &sl_v3).unwrap();
+    assert!(same_lba_tear.inject_power_loss().is_empty());
+    assert_eq!(
+        same_lba_tear.raw_read_verified(0).unwrap().unwrap().epoch,
+        2
+    );
+    assert_eq!(
+        same_lba_tear.recover_durable_prefix().unwrap().get(&0),
+        Some(&sl_v1)
+    );
+
+    let mut magic_tear = SimulatedBlockDevice::new(
+        2,
+        128,
+        BlockFaultPlan {
+            tear_last_unflushed_at: Some(4),
+            ..BlockFaultPlan::default()
+        },
+    );
+    magic_tear.write_block(0, &sl_v1).unwrap();
+    magic_tear.flush().unwrap();
+    magic_tear.write_block(0, &sl_v2).unwrap();
+    assert!(magic_tear.inject_power_loss().is_empty());
+    assert_eq!(magic_tear.raw_read_verified(0).unwrap().unwrap().epoch, 1);
+
+    let mut unflip = SimulatedBlockDevice::new(
+        2,
+        128,
+        BlockFaultPlan {
+            bit_flip: Some((0, 32, 0x01)),
+            ..BlockFaultPlan::default()
+        },
+    );
+    unflip.write_block(0, &sl_v1).unwrap();
+    unflip.flush().unwrap();
+    assert_eq!(unflip.inject_power_loss(), vec![0]);
+    assert!(unflip.inject_power_loss().is_empty());
+    assert_eq!(unflip.raw_read_verified(0).unwrap().unwrap().epoch, 1);
+
+    assert!(vanishing.inject_power_loss().is_empty());
+
+    // W11-C1..C4: Crashpack raw-byte tamper classification, strict canonical manifest parsing,
+    // rejected `ValidateHeader` clearing stale state, and lexical `shrink_crashpack` overwrite guard.
+    {
+        use fos_lab::crashpack::{
+            CrashpackEmbedding, CrashpackError, CrashpackManifest, CrashpackSpec, EventKind,
+            RaceOracleVerdict, ScheduleEvent, build_padded_three_step_race, evaluate_schedule,
+            replay_crashpack, serialize_schedule, shrink_crashpack, verify_crashpack_before_exec,
+            write_crashpack,
+        };
+
+        // W11-C3: a subsequent rejecting ValidateHeader must clear stale validated_bound.
+        let rejected_then_refetch = [
+            ScheduleEvent {
+                actor: 0,
+                kind: EventKind::ValidateHeader { max_len: 8 },
+            },
+            ScheduleEvent {
+                actor: 1,
+                kind: EventKind::HostileMutateHeader { new_len: 32 },
+            },
+            ScheduleEvent {
+                actor: 0,
+                kind: EventKind::ValidateHeader { max_len: 8 },
+            },
+            ScheduleEvent {
+                actor: 0,
+                kind: EventKind::RefetchAndCopy,
+            },
+        ];
+        assert_eq!(
+            evaluate_schedule(&rejected_then_refetch),
+            RaceOracleVerdict::Clean
+        );
+
+        let tmp = std::env::temp_dir().join(format!("fos-lab-w11-ctrl-{}", std::process::id()));
+        if tmp.exists() {
+            std::fs::remove_dir_all(&tmp).unwrap();
+        }
+        let cp_dir = tmp.join("cp");
+        let events = build_padded_three_step_race(4);
+        let sched = serialize_schedule(&events);
+        let manifest = write_crashpack(
+            &cp_dir,
+            &CrashpackSpec {
+                embedding: CrashpackEmbedding::Simulated,
+                build_id: "unbound",
+                seed: 11,
+                oracle_fired: "double_fetch_length_oracle_v1",
+                first_bad_transition: "DoubleFetchLengthOverflow",
+                config: "c=1\n",
+                schedule_text: &sched,
+                fault_plan: "f=1\n",
+                trace: "t=1\n",
+            },
+        )
+        .unwrap();
+        assert!(replay_crashpack(&cp_dir).is_ok());
+
+        // W11-C2: reject trailing spaces, control chars, and CR/CRLF in manifest fields/text.
+        assert!(matches!(
+            write_crashpack(
+                &tmp.join("ws_build_id"),
+                &CrashpackSpec {
+                    embedding: CrashpackEmbedding::Simulated,
+                    build_id: "unbound ",
+                    seed: 11,
+                    oracle_fired: "o",
+                    first_bad_transition: "t",
+                    config: "c\n",
+                    schedule_text: "0:noop:0\n",
+                    fault_plan: "f\n",
+                    trace: "t\n",
+                },
+            ),
+            Err(CrashpackError::MalformedManifest(_))
+        ));
+        let canon = manifest.to_canonical_text();
+        assert!(
+            CrashpackManifest::from_canonical_text(
+                &canon.replace("build_id=unbound", "build_id=unbound\x0b")
+            )
+            .is_err()
+        );
+        assert!(CrashpackManifest::from_canonical_text(&canon.replace('\n', "\r\n")).is_err());
+        assert!(
+            CrashpackManifest::from_canonical_text(
+                &canon.replace("build_id=unbound", "build_id=unbound ")
+            )
+            .is_err()
+        );
+
+        // W11-C4: `in_dir/missing/..` must not bypass the in-place overwrite refusal.
+        let alias_out = cp_dir.join("missing_sub").join("..");
+        assert!(matches!(
+            shrink_crashpack(&cp_dir, &alias_out),
+            Err(CrashpackError::Io(_))
+        ));
+        assert!(!cp_dir.join("missing_sub").exists());
+        assert!(replay_crashpack(&cp_dir).is_ok());
+
+        // W11-C1: bit-7 flip producing invalid UTF-8 must report DigestMismatch (not Io),
+        // and non-UTF-8 bytes beside a secret must report UnredactedSecret (not Io).
+        let mut sched_bytes = std::fs::read(cp_dir.join("schedule.txt")).unwrap();
+        sched_bytes[0] ^= 0x80;
+        std::fs::write(cp_dir.join("schedule.txt"), &sched_bytes).unwrap();
+        assert!(matches!(
+            verify_crashpack_before_exec(&cp_dir),
+            Err(CrashpackError::DigestMismatch {
+                file: "schedule.txt",
+                ..
+            })
+        ));
+        sched_bytes[0] ^= 0x80;
+        std::fs::write(cp_dir.join("schedule.txt"), &sched_bytes).unwrap();
+        std::fs::write(cp_dir.join("trace.txt"), b"CANARY_BIN\xff\n").unwrap();
+        assert_eq!(
+            verify_crashpack_before_exec(&cp_dir),
+            Err(CrashpackError::UnredactedSecret { file: "trace.txt" })
+        );
+
+        if tmp.exists() {
+            std::fs::remove_dir_all(&tmp).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -836,6 +1088,45 @@ fn metered_streams_charge_short_transfers_and_preserve_refused_bytes() {
     let rp1 = rev_obs.iter().find(|o| o.seq == 1).unwrap();
     let rp2 = rev_obs.iter().find(|o| o.seq == 2).unwrap();
     assert!(rp2.deliver_tick < rp1.deliver_tick);
+
+    // W11-D2: `reorder_pair` must preserve duplicate spacing on `first` and keep `first`
+    // strictly after both copies when `second` is duplicated.
+    let mut dup_first = SimulatedNetLink::new(
+        8,
+        NetFaultPlan {
+            reorder_pair: Some((1, 2)),
+            duplicate_seq: Some(1),
+            ..NetFaultPlan::default()
+        },
+    );
+    dup_first.send(1, 10, b"first".to_vec()).unwrap();
+    dup_first.send(2, 20, b"second".to_vec()).unwrap();
+    let df_obs = dup_first.drain_all().to_vec();
+    let df_s = df_obs.iter().find(|o| o.seq == 2).unwrap();
+    let df_f: Vec<_> = df_obs.iter().filter(|o| o.seq == 1).collect();
+    assert_eq!(df_f.len(), 2);
+    assert!(df_s.deliver_tick < df_f[0].deliver_tick);
+    assert!(df_f[0].deliver_tick < df_f[1].deliver_tick);
+
+    let mut dup_second = SimulatedNetLink::new(
+        9,
+        NetFaultPlan {
+            reorder_pair: Some((1, 2)),
+            duplicate_seq: Some(2),
+            ..NetFaultPlan::default()
+        },
+    );
+    dup_second.send(1, 10, b"first".to_vec()).unwrap();
+    dup_second.send(2, 12, b"second".to_vec()).unwrap();
+    let ds_obs = dup_second.drain_all().to_vec();
+    let ds_f = ds_obs.iter().find(|o| o.seq == 1).unwrap();
+    let ds_s_max = ds_obs
+        .iter()
+        .filter(|o| o.seq == 2)
+        .map(|o| o.deliver_tick)
+        .max()
+        .unwrap();
+    assert!(ds_s_max < ds_f.deliver_tick);
 }
 
 #[test]

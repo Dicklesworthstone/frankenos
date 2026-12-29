@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use crate::cpu::dpor::{AccessMode, OrderingKind, StepSpec, compare_bounded_preemptions};
 
@@ -152,7 +152,7 @@ fn is_hex_64(s: &str) -> bool {
 }
 
 fn is_valid_manifest_scalar(s: &str) -> bool {
-    !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+    !s.is_empty() && s.trim() == s && !s.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
 // ---------------------------------------------------------------------------
@@ -267,10 +267,8 @@ pub fn evaluate_schedule(events: &[ScheduleEvent]) -> RaceOracleVerdict {
         match ev.kind {
             EventKind::NoOp { .. } => {}
             EventKind::ValidateHeader { max_len } => {
-                if header_len <= max_len {
-                    validated_bound = Some(max_len);
-                    mutated_after_validation = false;
-                }
+                validated_bound = (header_len <= max_len).then_some(max_len);
+                mutated_after_validation = false;
             }
             EventKind::HostileMutateHeader { new_len } => {
                 header_len = new_len;
@@ -568,13 +566,21 @@ impl CrashpackManifest {
     }
 
     pub fn from_canonical_text(text: &str) -> Result<Self, String> {
+        if text.contains('\r') {
+            return Err("manifest contains CR; expected LF-only canonical text".into());
+        }
         let mut kv = BTreeMap::new();
         for (idx, raw) in text.lines().enumerate() {
-            let line = raw.trim();
-            if line.is_empty() {
+            if raw.is_empty() {
                 continue;
             }
-            let (k, v) = line
+            if raw.trim() != raw {
+                return Err(format!(
+                    "manifest line {}: unexpected leading or trailing whitespace",
+                    idx + 1
+                ));
+            }
+            let (k, v) = raw
                 .split_once('=')
                 .ok_or_else(|| format!("manifest line {}: expected key=value", idx + 1))?;
             if kv.insert(k.to_string(), v.to_string()).is_some() {
@@ -797,13 +803,16 @@ pub fn write_crashpack(
 
 /// Verify ALL crashpack provenance digests and redaction strictly BEFORE any execution (`fos-4yc`).
 pub fn verify_crashpack_before_exec(dir: &Path) -> Result<VerifiedCrashpack, CrashpackError> {
-    let manifest_raw = fs::read_to_string(dir.join("manifest.txt"))
+    let manifest_bytes = fs::read(dir.join("manifest.txt"))
         .map_err(|e| CrashpackError::Io(format!("manifest.txt: {e}")))?;
-    if contains_unredacted_secret(&manifest_raw) {
+    if contains_unredacted_secret(&String::from_utf8_lossy(&manifest_bytes)) {
         return Err(CrashpackError::UnredactedSecret {
             file: "manifest.txt",
         });
     }
+    let manifest_raw = String::from_utf8(manifest_bytes).map_err(|_| {
+        CrashpackError::MalformedManifest("manifest.txt: invalid UTF-8".to_string())
+    })?;
     let manifest = CrashpackManifest::from_canonical_text(&manifest_raw)
         .map_err(CrashpackError::MalformedManifest)?;
     if manifest.embedding == CrashpackEmbedding::Native {
@@ -811,12 +820,12 @@ pub fn verify_crashpack_before_exec(dir: &Path) -> Result<VerifiedCrashpack, Cra
     }
 
     let read_and_check = |file: &'static str, expected: &str| -> Result<String, CrashpackError> {
-        let body = fs::read_to_string(dir.join(file))
-            .map_err(|e| CrashpackError::Io(format!("{file}: {e}")))?;
-        if contains_unredacted_secret(&body) {
+        let raw =
+            fs::read(dir.join(file)).map_err(|e| CrashpackError::Io(format!("{file}: {e}")))?;
+        if contains_unredacted_secret(&String::from_utf8_lossy(&raw)) {
             return Err(CrashpackError::UnredactedSecret { file });
         }
-        let observed = sha256_hex(body.as_bytes());
+        let observed = sha256_hex(&raw);
         if !ct_eq_bytes(observed.as_bytes(), expected.as_bytes()) {
             return Err(CrashpackError::DigestMismatch {
                 file,
@@ -824,7 +833,8 @@ pub fn verify_crashpack_before_exec(dir: &Path) -> Result<VerifiedCrashpack, Cra
                 observed,
             });
         }
-        Ok(body)
+        String::from_utf8(raw)
+            .map_err(|_| CrashpackError::MalformedManifest(format!("{file}: invalid UTF-8")))
     };
 
     let config = read_and_check("config.txt", &manifest.config_sha256)?;
@@ -902,11 +912,32 @@ pub fn replay_crashpack(dir: &Path) -> Result<CrashpackReplayResult, CrashpackEr
 /// write a new verified crashpack to `out_dir`, and confirm `out_dir` replays cleanly (`fos-z8o` + `fos-4yc`).
 pub fn shrink_crashpack(in_dir: &Path, out_dir: &Path) -> Result<ShrinkResult, CrashpackError> {
     let verified = verify_crashpack_before_exec(in_dir)?;
-    let same_dir = in_dir == out_dir
-        || matches!(
-            (fs::canonicalize(in_dir), fs::canonicalize(out_dir)),
-            (Ok(a), Ok(b)) if a == b
-        );
+    let normalize_missing = |path: &Path| -> Option<PathBuf> {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().ok()?.join(path)
+        };
+        let mut out = PathBuf::new();
+        for comp in abs.components() {
+            match comp {
+                Component::Prefix(p) => out.push(p.as_os_str()),
+                Component::RootDir => out.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::Normal(seg) => out.push(seg),
+            }
+        }
+        fs::canonicalize(&out).ok().or(Some(out))
+    };
+    let canonical_in = fs::canonicalize(in_dir).ok();
+    let canonical_out = fs::canonicalize(out_dir)
+        .ok()
+        .or_else(|| normalize_missing(out_dir));
+    let same_dir =
+        in_dir == out_dir || matches!((canonical_in, canonical_out), (Some(a), Some(b)) if a == b);
     if same_dir {
         return Err(CrashpackError::Io(
             "shrink_crashpack refuses to overwrite input directory in place".to_string(),

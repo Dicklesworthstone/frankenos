@@ -46,14 +46,15 @@ fn main() -> Result<(), String> {
     let tree = std::env::var_os("FOS_SOURCE_TREE").unwrap_or_else(|| "unbound".into());
     let tree = tree.to_str().ok_or("invalid FOS_SOURCE_TREE encoding")?;
     const LIMIT: usize = 1 << 20;
-    let mut record = String::new();
+    let mut raw = Vec::new();
     io::stdin()
         .take((LIMIT + 1) as u64)
-        .read_to_string(&mut record)
+        .read_to_end(&mut raw)
         .map_err(|e| e.to_string())?;
-    if record.len() > LIMIT {
+    if raw.len() > LIMIT {
         return Err("trace exceeds 1 MiB".into());
     }
+    let record = String::from_utf8(raw).map_err(|e| e.to_string())?;
     match profile {
         Profile::Spark => fos_lab::replay(&record, tree)?,
         Profile::Cpu => fos_lab::cpu::replay(&record, tree)?,
