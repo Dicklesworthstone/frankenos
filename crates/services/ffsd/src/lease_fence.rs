@@ -366,6 +366,28 @@ impl PathLeaseFencer {
                 "bind alias paths cannot contain glob wildcards".into(),
             ));
         }
+        if a == c || is_same_or_descendant(&a, &c) {
+            return Err(LeaseError::UnfenceablePath(
+                "bind alias would create a cycle or self-mapping".into(),
+            ));
+        }
+        // Reject dynamic bind-alias registration over any active/draining lease or registered
+        // inode path so callers cannot redirect around live fences (`FOS-INV-18`).
+        let alias_subtree = format!("{a}/**");
+        if self.leases.values().any(|lease| {
+            matches!(lease.state, LeaseState::Active | LeaseState::Draining)
+                && (globs_overlap(&lease.canonical_glob, &alias_subtree)
+                    || is_ancestor_of_glob(&a, &lease.canonical_glob)
+                    || glob_matches_path(&lease.canonical_glob, &a))
+        }) || self
+            .path_inodes
+            .keys()
+            .any(|p| is_same_or_descendant(&a, p) || is_same_or_descendant(p, &a))
+        {
+            return Err(LeaseError::UnfenceablePath(
+                "cannot add bind alias overlapping live leases or registered inode paths".into(),
+            ));
+        }
         self.bind_aliases.insert(a, c);
         Ok(())
     }
@@ -425,6 +447,9 @@ impl PathLeaseFencer {
     }
 
     fn has_strict_descendant_inode_in_lease(&self, dir_path: &str, glob: &str) -> bool {
+        if glob_matches_path(glob, dir_path) {
+            return false;
+        }
         let mut descendant_inodes = BTreeSet::new();
         for (path, &ino) in &self.path_inodes {
             if path != dir_path && is_same_or_descendant(dir_path, path) {
@@ -467,6 +492,14 @@ impl PathLeaseFencer {
             .count()
     }
 
+    fn glob_spans_bind_alias(&self, canonical_glob: &str) -> bool {
+        self.bind_aliases.keys().any(|alias| {
+            let alias_subtree = format!("{alias}/**");
+            glob_matches_path(canonical_glob, alias)
+                || globs_overlap(canonical_glob, &alias_subtree)
+        })
+    }
+
     /// Acquire the internal VFS/branch-layer base-tree lease (`§18.10`, `§19.2`).
     /// Has no expiry and cannot be acquired or released by external callers.
     pub fn acquire_internal_base_lease(
@@ -475,6 +508,11 @@ impl PathLeaseFencer {
     ) -> Result<LeaseToken, LeaseError> {
         let base = self.canonicalize(raw_prefix)?;
         let glob = format!("{base}/**");
+        if self.glob_spans_bind_alias(&glob) {
+            return Err(LeaseError::UnfenceablePath(
+                "lease glob spans an unexpanded bind mountpoint".into(),
+            ));
+        }
         for lease in self.leases.values() {
             if lease.state == LeaseState::Draining
                 && self.globs_overlap_with_inodes(&lease.canonical_glob, &glob)
@@ -601,6 +639,11 @@ impl PathLeaseFencer {
         }
 
         let canonical_glob = self.canonicalize(raw_glob)?;
+        if self.glob_spans_bind_alias(&canonical_glob) {
+            return Err(LeaseError::UnfenceablePath(
+                "lease glob spans an unexpanded bind mountpoint".into(),
+            ));
+        }
 
         // Check every active or draining lease for path or hard-link inode overlap.
         for lease in self.leases.values() {
@@ -885,7 +928,11 @@ impl PathLeaseFencer {
                 });
             }
 
+            let concrete_src_in = glob_matches_path(&lease.canonical_glob, &c_src);
+            let concrete_dst_in = glob_matches_path(&lease.canonical_glob, &c_dst);
             let is_holder = presented_token == Some(lease.token)
+                && concrete_src_in
+                && concrete_dst_in
                 && self
                     .validate_holder_token(lease.token, caller_region_id, caller_thread_id, &c_src)
                     .is_ok();
@@ -915,12 +962,8 @@ impl PathLeaseFencer {
             }
         }
         if let Some((tok, lease)) = presented_lease {
-            let covers_src = equivs_src
-                .iter()
-                .any(|p| glob_matches_path(&lease.canonical_glob, p));
-            let covers_dst = equivs_dst
-                .iter()
-                .any(|p| glob_matches_path(&lease.canonical_glob, p));
+            let covers_src = glob_matches_path(&lease.canonical_glob, &c_src);
+            let covers_dst = glob_matches_path(&lease.canonical_glob, &c_dst);
             if !covers_src || !covers_dst {
                 return Err(LeaseError::NonHolderWriteRefused {
                     canonical_path: if !covers_src { c_src } else { c_dst },

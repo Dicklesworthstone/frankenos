@@ -204,6 +204,7 @@ pub struct PersistedBranchImage {
     pub upper_nodes: BTreeMap<u64, UpperNode>,
     pub upper_links: BTreeMap<String, u64>,
     pub whiteouts: BTreeSet<String>,
+    pub mapped_generations: BTreeMap<u64, u64>,
     pub snapshots: Vec<SnapshotRecord>,
     pub frozen: bool,
     pub writer_region_closed: bool,
@@ -294,7 +295,7 @@ impl BranchStack {
             upper_nodes: img.upper_nodes.clone(),
             upper_links: img.upper_links.clone(),
             whiteouts: img.whiteouts.clone(),
-            mapped_generations: BTreeMap::new(),
+            mapped_generations: img.mapped_generations.clone(),
             quota_bytes,
             used_upper_bytes: used,
             next_handle_id: 1,
@@ -325,6 +326,7 @@ impl BranchStack {
             upper_nodes: self.upper_nodes.clone(),
             upper_links: self.upper_links.clone(),
             whiteouts: self.whiteouts.clone(),
+            mapped_generations: self.mapped_generations.clone(),
             snapshots: self.snapshots.clone(),
             frozen: self.frozen,
             writer_region_closed: self.writer_region_closed,
@@ -932,8 +934,46 @@ impl BranchStack {
         Ok(self.snapshots.len())
     }
 
-    /// Incremental diff touching ONLY changed upper links & whiteouts (`fos-hfox`).
+    /// Incremental diff touching ONLY changed upper links & whiteouts (`fos-hfox`),
+    /// falling back to origin-base comparison when the upper layer has been compacted
+    /// (`self.base != self.origin_base`).
     pub fn incremental_diff(&self) -> Vec<DiffEntry> {
+        if self.base != self.origin_base {
+            let orig = base_visible_files(&self.origin_base);
+            let cur = self.visible_namespace();
+            let mut all_paths: BTreeSet<&str> = BTreeSet::new();
+            for p in orig.keys() {
+                all_paths.insert(p.as_str());
+            }
+            for p in cur.keys() {
+                all_paths.insert(p.as_str());
+            }
+            let mut entries = Vec::new();
+            for path in all_paths {
+                match (orig.get(path), cur.get(path)) {
+                    (None, Some(_)) => entries.push(DiffEntry {
+                        path: path.to_string(),
+                        kind: DiffKind::Added,
+                    }),
+                    (Some(_), None) => entries.push(DiffEntry {
+                        path: path.to_string(),
+                        kind: DiffKind::Deleted,
+                    }),
+                    (Some((om, od)), Some((_, cm, cd))) if om != cm || od != cd => {
+                        entries.push(DiffEntry {
+                            path: path.to_string(),
+                            kind: if od == cd {
+                                DiffKind::MetadataOnly
+                            } else {
+                                DiffKind::Modified
+                            },
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            return entries;
+        }
         let mut touched: BTreeSet<&str> = BTreeSet::new();
         for p in self.upper_links.keys() {
             touched.insert(p.as_str());
@@ -1214,6 +1254,27 @@ pub fn three_way_merge(left: &BranchStack, right: &BranchStack) -> MergeResult {
             }
             (false, false) => {}
         }
+    }
+
+    // Detect file-vs-directory ancestor/descendant collisions across branches (e.g. left
+    // creates file `pkg`, right creates `pkg/mod.rs`).
+    let mut collision_paths = BTreeSet::new();
+    for path in merged.keys() {
+        let mut prefix = path.as_str();
+        while let Some((anc, _)) = prefix.rsplit_once('/') {
+            if merged.contains_key(anc) {
+                collision_paths.insert(anc.to_string());
+                collision_paths.insert(path.clone());
+            }
+            prefix = anc;
+        }
+    }
+    for path in collision_paths {
+        merged.remove(&path);
+        conflicts.push(MergeConflict {
+            path,
+            reason: "file-vs-directory ancestor/descendant collision across branches",
+        });
     }
 
     MergeResult {

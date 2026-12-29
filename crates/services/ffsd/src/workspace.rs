@@ -371,7 +371,8 @@ impl WorkspaceRegistry {
         if ws.closed {
             return Err(WorkspaceError::WorkspaceClosed(ws_id.to_string()));
         }
-        let changed = !ws.branch.incremental_diff().is_empty();
+        let changed = !ws.branch.incremental_diff().is_empty()
+            || ws.branch.namespace_digest() != ws.base_head_digest;
         if !changed && !force_for_bulk_delete {
             return Ok(None);
         }
@@ -403,6 +404,9 @@ impl WorkspaceRegistry {
                 .ok_or_else(|| WorkspaceError::WorkspaceNotFound(ws_id.to_string()))?;
             if ws.closed {
                 return Err(WorkspaceError::WorkspaceClosed(ws_id.to_string()));
+            }
+            if ws.branch.is_frozen() {
+                return Err(WorkspaceError::Branch("branch is frozen".into()));
             }
             let mut seen = BTreeSet::new();
             for &p in paths {
@@ -563,6 +567,32 @@ impl WorkspaceRegistry {
                     }
                 }
             }
+        }
+
+        // Detect file-vs-directory ancestor/descendant collisions across branches (e.g. left
+        // creates file `pkg`, right creates `pkg/mod.rs`).
+        let mut collision_paths = BTreeSet::new();
+        for path in merged.keys() {
+            let mut prefix = path.as_str();
+            while let Some((anc, _)) = prefix.rsplit_once('/') {
+                if merged.contains_key(anc) {
+                    collision_paths.insert(anc.to_string());
+                    collision_paths.insert(path.clone());
+                }
+                prefix = anc;
+            }
+        }
+        for path in collision_paths {
+            let b = base_files.get(&path);
+            let o = ours_files.get(&path);
+            let t = theirs_files.get(&path);
+            conflicts.push(WorkspaceConflict {
+                path,
+                kind: "file_dir_collision",
+                base_digest: b.map(|(_, d)| blake3_hex(d)),
+                ours_digest: o.map(|(_, d)| blake3_hex(d)),
+                theirs_digest: t.map(|(_, d)| blake3_hex(d)),
+            });
         }
 
         if !conflicts.is_empty() {

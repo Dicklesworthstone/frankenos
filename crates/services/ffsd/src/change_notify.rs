@@ -97,6 +97,19 @@ impl WatchState {
         }
     }
 
+    fn is_strict_ancestor_of_prefix(&self, path: &str) -> bool {
+        let p = self.prefix.trim_end_matches('/');
+        if p.is_empty() || p == "/" {
+            return false;
+        }
+        let candidate = path.trim_end_matches('/');
+        if candidate.is_empty() || candidate == "/" {
+            return true;
+        }
+        p.strip_prefix(candidate)
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
+
     fn matches_event(&self, ev: &ChangeEvent) -> bool {
         match &ev.kind {
             ChangeKind::Created { path }
@@ -105,7 +118,10 @@ impl WatchState {
             | ChangeKind::Removed { path }
             | ChangeKind::ServerChanged { path, .. } => self.matches_path(path),
             ChangeKind::Renamed { old_path, new_path } => {
-                self.matches_path(old_path) || self.matches_path(new_path)
+                self.matches_path(old_path)
+                    || self.matches_path(new_path)
+                    || self.is_strict_ancestor_of_prefix(old_path)
+                    || self.is_strict_ancestor_of_prefix(new_path)
             }
         }
     }
@@ -244,6 +260,26 @@ impl NamespaceChangeHub {
             },
         );
         id
+    }
+
+    /// Validated watch registration rejecting `\0` and `..` traversal segments fail-closed.
+    pub fn try_add_watch(
+        &mut self,
+        prefix: &str,
+        recursive: bool,
+        capacity: usize,
+    ) -> Result<u64, FfsdError> {
+        if prefix.contains('\0') || prefix.split('/').any(|seg| seg == "..") {
+            return Err(FfsdError::OracleViolation(format!(
+                "invalid watch prefix: {prefix:?}"
+            )));
+        }
+        Ok(self.add_watch(prefix, recursive, capacity))
+    }
+
+    /// Unregister an existing watch so closed subscribers do not leak memory or clone events.
+    pub fn remove_watch(&mut self, watch_id: u64) -> bool {
+        self.watches.remove(&watch_id).is_some()
     }
 
     pub fn prepare(&mut self, op: PendingOp) -> PendingMutation {
