@@ -2174,6 +2174,31 @@ pub fn scan_rust_unsafe_sites(source: &str) -> Vec<UnsafeSite> {
                 });
                 None
             }
+            "global_asm" | "naked_asm" | "r#global_asm" | "r#naked_asm" if word(at + 1) == "as" => {
+                // Reject aliased inline-asm macro imports (`use core::arch::global_asm as g;`)
+                // as unledgered unsafe sites so renamed macro calls cannot evade scanning.
+                let macro_name = token.text.strip_prefix("r#").unwrap_or(token.text);
+                sites.push(UnsafeSite {
+                    line: token.line,
+                    id: None,
+                    item: items.name(macro_name),
+                });
+                None
+            }
+            "*" if at >= 3
+                && word(at - 1) == ":"
+                && word(at - 2) == ":"
+                && word(at - 3) == "arch" =>
+            {
+                // Reject glob imports of `arch::*` that could pull `global_asm!`/`naked_asm!`
+                // into scope without explicit ledgered invocations.
+                sites.push(UnsafeSite {
+                    line: token.line,
+                    id: None,
+                    item: items.name("arch_glob_import"),
+                });
+                None
+            }
             "fn" | "mod" | "trait" | "type" if named => Some(word(at + 1).to_owned()),
             "const" | "static" if !matches!(before, "<" | "," | "*") => {
                 let name = at + if word(at + 1) == "mut" { 2 } else { 1 };
@@ -6153,4 +6178,24 @@ where
         live_count,
         missing_by_owner,
     })
+}
+
+#[cfg(test)]
+mod aliased_asm_tests {
+    use super::*;
+
+    #[test]
+    fn scan_rust_unsafe_sites_flags_aliased_asm_and_arch_glob_imports() {
+        let src = r#"
+use core::arch::global_asm as g;
+use std::arch::naked_asm as n;
+use core::arch::*;
+"#;
+        let sites = scan_rust_unsafe_sites(src);
+        assert_eq!(sites.len(), 3, "expected 3 unledgered sites, got {sites:?}");
+        assert!(sites.iter().all(|s| s.id.is_none()));
+        assert_eq!(sites[0].item, "global_asm");
+        assert_eq!(sites[1].item, "naked_asm");
+        assert_eq!(sites[2].item, "arch_glob_import");
+    }
 }

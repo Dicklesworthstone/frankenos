@@ -272,6 +272,7 @@ fn parse_targets_tsv(path: &Path) -> Result<Vec<TargetEntry>, String> {
 fn collect_module_files(
     dir: &Path,
     other_roots: &BTreeSet<PathBuf>,
+    is_src_root: bool,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|_| "cannot read target source dir".to_owned())?;
@@ -286,11 +287,12 @@ fn collect_module_files(
             return Err("symlink in source inventory".to_owned());
         }
         if path.is_dir() {
-            // Do not cross into `src/bin` when scanning a library target's `src/` tree.
-            if path.file_name().and_then(|s| s.to_str()) == Some("bin") {
+            // Only skip top-level `src/bin` when scanning a library target's `src/` tree;
+            // nested `<submod>/bin/` directories remain ordinary library submodules.
+            if is_src_root && path.file_name().and_then(|s| s.to_str()) == Some("bin") {
                 continue;
             }
-            collect_module_files(&path, other_roots, out)?;
+            collect_module_files(&path, other_roots, false, out)?;
         } else if path.extension().and_then(|s| s.to_str()) == Some("rs")
             && !other_roots.contains(&path)
         {
@@ -388,7 +390,7 @@ fn scan_targets(
         if is_crate_dir_root && let Some(parent) = resolved.parent() {
             let mut other = all_roots.clone();
             other.remove(&resolved);
-            collect_module_files(parent, &other, &mut files)?;
+            collect_module_files(parent, &other, true, &mut files)?;
         } else {
             files.push(resolved);
         }
@@ -674,7 +676,7 @@ fn load_placement_units(
         let src_dir_for_mods = if is_crate_dir_root && let Some(parent) = resolved.parent() {
             let mut other = all_roots.clone();
             other.remove(&resolved);
-            collect_module_files(parent, &other, &mut files)?;
+            collect_module_files(parent, &other, true, &mut files)?;
             Some(parent.to_path_buf())
         } else {
             files.push(resolved.clone());

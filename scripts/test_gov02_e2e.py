@@ -310,19 +310,22 @@ def live_edges() -> str:
     return result.stdout
 
 
-# Every package of registries/unsafe-crates.toml that exists outside the root workspace.
-FREESTANDING_MANIFESTS = (
-    "crates/frame/fos-boot/Cargo.toml",
-    "crates/frame/fos-frame-mm/Cargo.toml",
-    "crates/frame/fos-frame-sync/Cargo.toml",
-    "crates/lab/fos-mir-gate/Cargo.toml",
-    "crates/frame/fos-frame-x86_64/Cargo.toml",
-    "crates/frame/fos-frame-aarch64/Cargo.toml",
-)
+def discover_manifests() -> list[str | None]:
+    """Discover the root workspace plus every non-target Cargo.toml under crates/ and web/engine/."""
+    manifests: list[str | None] = [None]
+    for sub in ("crates", "web/engine"):
+        base = ROOT / sub
+        if not base.exists():
+            continue
+        for manifest in sorted(base.rglob("Cargo.toml")):
+            if "target" in manifest.parts:
+                continue
+            manifests.append(manifest.relative_to(ROOT).as_posix())
+    return manifests
 
 
 def live_targets() -> str:
-    manifests = [None, *FREESTANDING_MANIFESTS]
+    manifests = discover_manifests()
     rows_set: set[str] = set()
     for manifest in manifests:
         cmd = ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"]
