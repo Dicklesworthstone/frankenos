@@ -272,8 +272,54 @@ fn has_external_module_decl(subject: &str) -> bool {
             i += 2;
             continue;
         }
-        if bytes[i] == b'"' {
-            i += 1;
+        // Raw string literals (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) have no backslash escapes.
+        let at_ident_boundary = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let raw_prefix = if at_ident_boundary && bytes[i] == b'r' {
+            Some(1usize)
+        } else if at_ident_boundary
+            && matches!(bytes[i], b'b' | b'c')
+            && bytes.get(i + 1) == Some(&b'r')
+        {
+            Some(2usize)
+        } else {
+            None
+        };
+        if let Some(plen) = raw_prefix {
+            let mut j = i + plen;
+            let mut hashes = 0usize;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'"' {
+                        let mut k = j + 1;
+                        let mut matched = 0usize;
+                        while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            j = k;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                i = j;
+                cleaned.push(' ');
+                continue;
+            }
+        }
+        if bytes[i] == b'"'
+            || (at_ident_boundary
+                && matches!(bytes[i], b'b' | b'c')
+                && bytes.get(i + 1) == Some(&b'"'))
+        {
+            i += if bytes[i] == b'"' { 1 } else { 2 };
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
                     i = (i + 2).min(bytes.len());
@@ -287,25 +333,41 @@ fn has_external_module_decl(subject: &str) -> bool {
             cleaned.push(' ');
             continue;
         }
-        if bytes[i] == b'\'' && i + 2 < bytes.len() {
-            // Skip char literal `'x'` or `'\x'` without swallowing lifetimes `'a`.
-            if bytes[i + 1] == b'\\' {
-                let mut j = i + 2;
-                if j < bytes.len() {
+        if bytes[i] == b'\'' {
+            // Skip char literal `'x'`, `'§'`, or `'\x'` without swallowing lifetimes `'a`.
+            if i + 2 < bytes.len() && bytes[i + 1] == b'\\' {
+                let mut j = i + 1;
+                let mut closed = false;
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j = (j + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[j] == b'\'' {
+                        j += 1;
+                        closed = true;
+                        break;
+                    }
+                    if bytes[j] == b'\n' {
+                        break;
+                    }
                     j += 1;
                 }
-                while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'\'' {
-                    i = j + 1;
+                if closed {
+                    i = j;
                     cleaned.push(' ');
                     continue;
                 }
-            } else if bytes[i + 2] == b'\'' {
-                i += 3;
-                cleaned.push(' ');
-                continue;
+            } else if let Some(rest) = subject.get(i + 1..) {
+                let mut chars = rest.chars();
+                if let Some(ch) = chars.next()
+                    && ch != '\n'
+                    && chars.next() == Some('\'')
+                {
+                    i += 1 + ch.len_utf8() + 1;
+                    cleaned.push(' ');
+                    continue;
+                }
             }
         }
         let ch = subject[i..].chars().next().unwrap();
@@ -341,13 +403,44 @@ fn has_external_module_decl(subject: &str) -> bool {
         }
     }
 
-    for w in tokens.windows(3) {
-        if w[0] == "#" && w[1] == "[" && w[2] == "path" {
+    // Reject:
+    // 1. Any `path` attribute key inside `#[...]` (including `#[cfg_attr(..., path = ...)]`),
+    // 2. Any out-of-line `mod foo;` or `mod r#foo;` declaration (any `mod` not followed by `{`),
+    // 3. Any `include!`, `include_str!`, or `include_bytes!` macro invocation.
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if tokens[idx] == "#" && tokens.get(idx + 1) == Some(&"[") {
+            let mut depth = 0usize;
+            let mut j = idx + 1;
+            while j < tokens.len() {
+                if tokens[j] == "[" {
+                    depth += 1;
+                } else if tokens[j] == "]" {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                } else if tokens[j] == "path" && tokens.get(j + 1) == Some(&"=") {
+                    return true;
+                }
+                j += 1;
+            }
+        }
+        if tokens[idx] == "mod" {
+            let mut next = idx + 1;
+            if tokens.get(next) == Some(&"r") && tokens.get(next + 1) == Some(&"#") {
+                next += 2;
+            }
+            if tokens.get(next).is_some() && tokens.get(next + 1) != Some(&"{") {
+                return true;
+            }
+        }
+        if matches!(tokens[idx], "include" | "include_str" | "include_bytes")
+            && tokens.get(idx + 1) == Some(&"!")
+        {
             return true;
         }
-        if w[0] == "mod" && w[2] == ";" {
-            return true;
-        }
+        idx += 1;
     }
     false
 }
@@ -439,10 +532,10 @@ pub fn emit_harness(
     t.push_str("}\nuse subject::*;\n\n");
     t.push_str("unsafe extern \"C\" {\n");
     t.push_str(
-        "    fn __VERIFIER_assert_fail(cond: *const core::ffi::c_char, file: *const core::ffi::c_char, line: i32);\n",
+        "    fn __VERIFIER_assert_fail(cond: *const ::core::ffi::c_char, file: *const ::core::ffi::c_char, line: ::core::primitive::i32);\n",
     );
     t.push_str("}\n\n");
-    t.push_str("fn fos_genmc_check(ok: bool) {\n    if !ok {\n");
+    t.push_str("fn fos_genmc_check(ok: ::core::primitive::bool) {\n    if !ok {\n");
     t.push_str("        // SAFETY: GenMC's error hook reads two NUL-terminated static strings.\n");
     push_fmt(
         &mut t,
@@ -463,7 +556,7 @@ pub fn emit_harness(
         push_fmt(
             &mut t,
             format_args!(
-                "    let _fos_genmc_t{i} = unsafe {{ std::thread::spawn_f(fos_genmc_thread_{i}) }};\n"
+                "    let _fos_genmc_t{i} = unsafe {{ ::std::thread::spawn_f(fos_genmc_thread_{i}) }};\n"
             ),
         );
     }
@@ -1427,4 +1520,41 @@ pub fn run_harness(
         diagnostics: diagnostics(&output),
         tools,
     })))
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn external_module_decl_catches_raw_strings_raw_ident_cfg_attr_and_include() {
+        assert!(has_external_module_decl(
+            r#"const S: &str = r"\"; #[path = "/tmp/evil.rs"] mod evil;"#
+        ));
+        assert!(has_external_module_decl(
+            r##"const S: &str = r#"\"#; #[path = "/tmp/evil.rs"] mod evil;"##
+        ));
+        assert!(has_external_module_decl("mod r#evil;"));
+        assert!(has_external_module_decl(
+            r#"#[cfg_attr(all(), path = "/tmp/evil.rs")] mod evil;"#
+        ));
+        assert!(has_external_module_decl(r#"include!("/tmp/evil.rs");"#));
+        assert!(!has_external_module_decl("pub mod inner { pub fn ok() {} }"));
+    }
+
+    #[test]
+    fn emitted_harness_root_qualifies_std_thread_spawn_and_core_primitives() {
+        let spec = HarnessSpec {
+            case: "root_qual".to_owned(),
+            model: Model::Rc11,
+            unroll: 2,
+            threads: vec!["t0()".to_owned()],
+            observe: "0usize".to_owned(),
+            check: "observed == 0".to_owned(),
+        };
+        let harness = emit_harness(&spec, "case = \"root_qual\"", "pub fn t0() {}").unwrap();
+        assert!(harness.text.contains("::std::thread::spawn_f("));
+        assert!(harness.text.contains("::core::ffi::c_char"));
+        assert!(harness.text.contains("::core::primitive::bool"));
+    }
 }

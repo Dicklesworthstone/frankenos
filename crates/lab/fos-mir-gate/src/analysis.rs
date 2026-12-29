@@ -329,7 +329,14 @@ pub fn run_analysis(
         input.package.as_str(),
         "fos-seam-hosted" | "fos-seam-hosted-ffi"
     );
-    let irq_set: BTreeSet<&str> = input.irq_entries.iter().map(String::as_str).collect();
+    let mut irq_set: BTreeSet<&str> = input.irq_entries.iter().map(String::as_str).collect();
+    for entry in &input.irq_entries {
+        if let Some(matched) = fn_map.get(&canonical_callee_key(entry)) {
+            for f in matched {
+                irq_set.insert(f.name.as_str());
+            }
+        }
+    }
     let fn_acquired_locks = precompute_fn_acquired_locks(functions, &fn_map, &closure_map, policy);
 
     let ctx = WalkCtx {
@@ -1466,10 +1473,19 @@ fn is_forbidden_host_api(base: &str, const_ty: Option<&str>) -> bool {
         "std::net::",
         "std::process::",
         "std::thread::",
+        "std::env::",
         "std::time::SystemTime",
-        "std::os::unix::net::",
-        "std::os::unix::process::",
+        "std::time::Instant",
+        "std::os::unix::",
+        "std::os::fd::",
+        "std::os::linux::",
+        "std::os::macos::",
         "std::os::windows::",
+        "std::io::stdin",
+        "std::io::stdout",
+        "std::io::stderr",
+        "std::io::_print",
+        "std::io::_eprint",
     ];
     if PREFIXES
         .iter()
@@ -1495,6 +1511,14 @@ fn is_forbidden_host_api(base: &str, const_ty: Option<&str>) -> bool {
         "UnixDatagram::pair",
         "Command::new",
         "SystemTime::now",
+        "Instant::now",
+        "Path::exists",
+        "Path::try_exists",
+        "Path::is_file",
+        "Path::is_dir",
+        "Path::is_symlink",
+        "Path::canonicalize",
+        "Path::read_link",
     ];
     SHORT_NAMES
         .iter()
@@ -1856,8 +1880,13 @@ fn analyze_locks_in_fn(
     let empty_params = BTreeMap::new();
     let mut returned_guards: Vec<HeldLock> = Vec::new();
 
-    // Bounded worklist over `(bb_id, local_guards, moved_out_guard_locals)`.
-    type StateKey = (usize, Vec<(usize, Vec<(String, Vec<usize>)>)>, Vec<usize>);
+    // Bounded worklist over `(bb_id, local_guards, moved_out_guard_locals, ref_targets)`.
+    type StateKey = (
+        usize,
+        Vec<(usize, Vec<(String, Vec<usize>)>)>,
+        Vec<usize>,
+        Vec<(usize, usize)>,
+    );
     struct LockWorkItem {
         bb_id: usize,
         guards: BTreeMap<usize, Vec<HeldLock>>,
@@ -1883,6 +1912,7 @@ fn analyze_locks_in_fn(
             bb_id,
             param_guards_key(&guards),
             moved_out.iter().copied().collect(),
+            ref_targets.iter().map(|(&k, &v)| (k, v)).collect(),
         );
         if !visited_states.insert(key) {
             continue;
@@ -2223,7 +2253,8 @@ fn analyze_locks_in_fn(
                     ..
                 } = target
                 {
-                    if is_mem_forget(callee) {
+                    let is_local_fn = ctx.fn_map.contains_key(&canonical_callee_key(callee));
+                    if !is_local_fn && is_mem_forget(callee) {
                         for arg in args {
                             if let CallArg::MoveLocal(id) | CallArg::CopyLocal(id) = arg
                                 && let Some(leaked_list) = guards.remove(id)
@@ -2243,13 +2274,13 @@ fn analyze_locks_in_fn(
                                 }
                             }
                         }
-                    } else if is_mem_drop(callee) {
+                    } else if !is_local_fn && is_mem_drop(callee) {
                         for arg in args {
                             if let CallArg::MoveLocal(id) | CallArg::CopyLocal(id) = arg {
                                 guards.remove(id);
                             }
                         }
-                    } else if is_guard_wrapper_ctor(callee) {
+                    } else if !is_local_fn && is_guard_wrapper_ctor(callee) {
                         let mut wrapped = Vec::new();
                         for arg in args {
                             if let CallArg::MoveLocal(id) = arg
@@ -2291,13 +2322,13 @@ fn analyze_locks_in_fn(
                                 }
                             }
                         }
-                    } else if is_manually_drop_drop(callee) {
+                    } else if !is_local_fn && is_manually_drop_drop(callee) {
                         if let Some(CallArg::MoveLocal(id) | CallArg::CopyLocal(id)) = args.first()
                             && let Some(&root) = ref_targets.get(id)
                         {
                             guards.remove(&root);
                         }
-                    } else if is_guard_ref_extract(callee) {
+                    } else if !is_local_fn && is_guard_ref_extract(callee) {
                         if let Some(CallArg::MoveLocal(id) | CallArg::CopyLocal(id)) = args.first()
                             && let Some(&root) = ref_targets.get(id)
                             && let Some(extracted) = guards.remove(&root)
@@ -2332,7 +2363,7 @@ fn analyze_locks_in_fn(
                         {
                             guards.insert(root, rep_gs);
                         }
-                    } else if is_guard_ref_clone(callee) {
+                    } else if !is_local_fn && is_guard_ref_clone(callee) {
                         if let Some(CallArg::MoveLocal(id) | CallArg::CopyLocal(id)) = args.first()
                             && let Some(&root) = ref_targets.get(id)
                             && let Some(cloned) = guards.get(&root).cloned()
@@ -2355,7 +2386,7 @@ fn analyze_locks_in_fn(
                                 }
                             }
                         }
-                    } else if is_guard_ref_swap(callee) {
+                    } else if !is_local_fn && is_guard_ref_swap(callee) {
                         if let (
                             Some(CallArg::MoveLocal(a_id) | CallArg::CopyLocal(a_id)),
                             Some(CallArg::MoveLocal(b_id) | CallArg::CopyLocal(b_id)),
@@ -3219,66 +3250,181 @@ fn record_opaque_summary_locks(
 fn detect_lock_cycles(target: &str, edges: &[LockEdge], findings: &mut BTreeSet<Finding>) {
     // Group first witness edge per directed pair `(from, to)`.
     let mut adj: BTreeMap<&str, Vec<&LockEdge>> = BTreeMap::new();
+    let mut all_nodes: BTreeSet<&str> = BTreeSet::new();
     let mut seen_pair: BTreeSet<(&str, &str)> = BTreeSet::new();
     for edge in edges {
+        all_nodes.insert(edge.from.as_str());
+        all_nodes.insert(edge.to.as_str());
         if seen_pair.insert((edge.from.as_str(), edge.to.as_str())) {
             adj.entry(edge.from.as_str()).or_default().push(edge);
         }
     }
-    let nodes: Vec<&str> = adj.keys().copied().collect();
-    let mut reported_cycles: BTreeSet<Vec<String>> = BTreeSet::new();
-    let mut dfs_steps = 0usize;
 
-    for &start in &nodes {
-        let mut path_nodes: Vec<&str> = vec![start];
-        let mut path_edges: Vec<&LockEdge> = Vec::new();
-        dfs_lock_cycles(
-            start,
-            start,
-            &adj,
-            &mut path_nodes,
-            &mut path_edges,
-            &mut reported_cycles,
-            &mut dfs_steps,
-            target,
-            findings,
-        );
+    // O(V + E) Tarjan strongly connected components: never starves cycles on dense DAGs
+    // and never truncates cycles longer than 16 locks.
+    struct Tarjan<'a> {
+        index_counter: usize,
+        indices: BTreeMap<&'a str, usize>,
+        lowlink: BTreeMap<&'a str, usize>,
+        stack: Vec<&'a str>,
+        on_stack: BTreeSet<&'a str>,
+        sccs: Vec<Vec<&'a str>>,
     }
-}
 
-const MAX_CYCLE_DFS_STEPS: usize = 100_000;
+    fn strongconnect<'a>(
+        v: &'a str,
+        adj: &BTreeMap<&'a str, Vec<&'a LockEdge>>,
+        st: &mut Tarjan<'a>,
+    ) {
+        let idx = st.index_counter;
+        st.index_counter += 1;
+        st.indices.insert(v, idx);
+        st.lowlink.insert(v, idx);
+        st.stack.push(v);
+        st.on_stack.insert(v);
 
-#[allow(clippy::too_many_arguments)]
-fn dfs_lock_cycles<'a>(
-    start: &'a str,
-    cur: &'a str,
-    adj: &BTreeMap<&'a str, Vec<&'a LockEdge>>,
-    path_nodes: &mut Vec<&'a str>,
-    path_edges: &mut Vec<&'a LockEdge>,
-    reported: &mut BTreeSet<Vec<String>>,
-    dfs_steps: &mut usize,
-    target: &str,
-    findings: &mut BTreeSet<Finding>,
-) {
-    if *dfs_steps >= MAX_CYCLE_DFS_STEPS {
-        return;
+        if let Some(neighbors) = adj.get(v) {
+            for edge in neighbors {
+                let w = edge.to.as_str();
+                if !st.indices.contains_key(w) {
+                    strongconnect(w, adj, st);
+                    let lw = st.lowlink[w];
+                    let lv = st.lowlink[v];
+                    if lw < lv {
+                        st.lowlink.insert(v, lw);
+                    }
+                } else if st.on_stack.contains(w) {
+                    let iw = st.indices[w];
+                    let lv = st.lowlink[v];
+                    if iw < lv {
+                        st.lowlink.insert(v, iw);
+                    }
+                }
+            }
+        }
+
+        if st.lowlink[v] == st.indices[v] {
+            let mut comp = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack.remove(w);
+                comp.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            comp.sort_unstable();
+            st.sccs.push(comp);
+        }
     }
-    *dfs_steps += 1;
-    let Some(neighbors) = adj.get(cur) else {
-        return;
+
+    let nodes: Vec<&str> = all_nodes.into_iter().collect();
+    let mut tarjan = Tarjan {
+        index_counter: 0,
+        indices: BTreeMap::new(),
+        lowlink: BTreeMap::new(),
+        stack: Vec::new(),
+        on_stack: BTreeSet::new(),
+        sccs: Vec::new(),
     };
-    for &edge in neighbors {
-        let next = edge.to.as_str();
-        if next == start {
-            // Canonicalize cycle rotation so A->B->A is emitted once with both witnesses.
-            let mut cycle_nodes: Vec<String> = path_nodes.iter().map(|s| (*s).to_owned()).collect();
+    for &node in &nodes {
+        if !tarjan.indices.contains_key(node) {
+            strongconnect(node, &adj, &mut tarjan);
+        }
+    }
+    let sccs = tarjan.sccs;
+
+    let mut reported_cycles: BTreeSet<Vec<String>> = BTreeSet::new();
+    for scc in sccs {
+        let scc_set: BTreeSet<&str> = scc.iter().copied().collect();
+        // Emit any direct self-loop inside this SCC first.
+        for &node in &scc {
+            if let Some(self_edge) = adj
+                .get(node)
+                .and_then(|es| es.iter().copied().find(|e| e.to.as_str() == node))
+            {
+                let cycle_nodes = vec![node.to_owned()];
+                if reported_cycles.insert(cycle_nodes) {
+                    let witness = format!(
+                        "{}@{}>{}@{}(via:{})",
+                        safe_ident(&self_edge.from),
+                        self_edge.from_span,
+                        safe_ident(&self_edge.to),
+                        self_edge.to_span,
+                        safe_ident(&self_edge.via)
+                    );
+                    findings.insert(Finding {
+                        rule: Rule::LockOrderInversion,
+                        target: target.to_owned(),
+                        owner: safe_ident(&self_edge.via),
+                        span: self_edge.to_span.to_string(),
+                        detail: format!("cycle={witness}"),
+                    });
+                }
+            }
+        }
+        if scc.len() == 1 {
+            continue;
+        }
+
+        // For every cyclic SCC (size >= 2), extract a shortest multi-lock witness cycle
+        // from the lexicographically smallest node using BFS strictly inside the SCC
+        // (ignoring direct self-loops on hop 1, which were already emitted above).
+        let start = scc[0];
+        let mut parent: BTreeMap<&str, (&str, &LockEdge)> = BTreeMap::new();
+        let mut queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+        let mut closing_edge: Option<&LockEdge> = None;
+        if let Some(neighbors) = adj.get(start) {
+            for &edge in neighbors {
+                let next = edge.to.as_str();
+                if next == start || !scc_set.contains(next) {
+                    continue;
+                }
+                if !parent.contains_key(next) {
+                    parent.insert(next, (start, edge));
+                    queue.push_back(next);
+                }
+            }
+        }
+        let mut closing_from = start;
+        'bfs: while closing_edge.is_none()
+            && let Some(cur) = queue.pop_front()
+        {
+            if let Some(neighbors) = adj.get(cur) {
+                for &edge in neighbors {
+                    let next = edge.to.as_str();
+                    if !scc_set.contains(next) {
+                        continue;
+                    }
+                    if next == start {
+                        closing_edge = Some(edge);
+                        closing_from = cur;
+                        break 'bfs;
+                    }
+                    if !parent.contains_key(next) {
+                        parent.insert(next, (cur, edge));
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+        if let Some(last_edge) = closing_edge {
+            let mut rev_edges: Vec<&LockEdge> = vec![last_edge];
+            let mut cur = closing_from;
+            while cur != start {
+                let Some(&(prev, edge)) = parent.get(cur) else {
+                    break;
+                };
+                rev_edges.push(edge);
+                cur = prev;
+            }
+            rev_edges.reverse();
+            let mut cycle_nodes: Vec<String> =
+                rev_edges.iter().map(|e| e.from.clone()).collect();
             if let Some((min_idx, _)) = cycle_nodes.iter().enumerate().min_by(|a, b| a.1.cmp(b.1)) {
                 cycle_nodes.rotate_left(min_idx);
             }
-            if reported.insert(cycle_nodes) {
-                let mut all_edges: Vec<&LockEdge> = path_edges.clone();
-                all_edges.push(edge);
-                let witness_parts: Vec<String> = all_edges
+            if reported_cycles.insert(cycle_nodes) {
+                let witness_parts: Vec<String> = rev_edges
                     .iter()
                     .map(|e| {
                         format!(
@@ -3291,8 +3437,7 @@ fn dfs_lock_cycles<'a>(
                         )
                     })
                     .collect();
-                // Report the closing (inversion) witness as primary owner & span.
-                let closing = all_edges.last().copied().unwrap_or(edge);
+                let closing = rev_edges.last().copied().unwrap_or(last_edge);
                 findings.insert(Finding {
                     rule: Rule::LockOrderInversion,
                     target: target.to_owned(),
@@ -3301,20 +3446,7 @@ fn dfs_lock_cycles<'a>(
                     detail: format!("cycle={}", witness_parts.join("_vs_")),
                 });
             }
-            continue;
         }
-        // Symmetry breaking: explore each elementary cycle only from its
-        // lexicographically smallest node so dense graphs never blow up O(N!).
-        if next < start || path_nodes.contains(&next) || path_nodes.len() >= 16 {
-            continue;
-        }
-        path_nodes.push(next);
-        path_edges.push(edge);
-        dfs_lock_cycles(
-            start, next, adj, path_nodes, path_edges, reported, dfs_steps, target, findings,
-        );
-        path_edges.pop();
-        path_nodes.pop();
     }
 }
 
@@ -4267,27 +4399,37 @@ fn is_unsafe_cell_access(base: &str) -> bool {
 }
 
 fn classify_raw_ptr_op(base: &str, const_ty: Option<&str>) -> Option<(&'static str, AccessKind)> {
-    let has_ptr_ty = const_ty.is_some_and(|t| t.contains("*const") || t.contains("*mut"));
+    let has_ptr_ty = const_ty
+        .is_some_and(|t| t.contains("*const") || t.contains("*mut") || t.contains("NonNull<"));
     if !has_ptr_ty {
         return None;
     }
     let method = base.rsplit("::").next().unwrap_or(base);
+    let is_ptr_or_nonnull = base.contains("ptr::") || base.contains("NonNull::");
     match method {
         "read_volatile" => Some(("VolatileRead", AccessKind::Read)),
         "write_volatile" => Some(("VolatileWrite", AccessKind::Write)),
         "read" | "read_unaligned"
-            if base.contains("ptr::")
+            if is_ptr_or_nonnull
                 || const_ty.is_some_and(|t| t.contains("unsafe fn(*const")) =>
         {
             Some(("RawPtrRead", AccessKind::Read))
         }
-        "write" | "write_unaligned"
-            if base.contains("ptr::") || const_ty.is_some_and(|t| t.contains("unsafe fn(*mut")) =>
+        "write" | "write_unaligned" | "write_bytes"
+            if is_ptr_or_nonnull || const_ty.is_some_and(|t| t.contains("unsafe fn(*mut")) =>
         {
             Some(("RawPtrWrite", AccessKind::Write))
         }
-        "copy" | "copy_nonoverlapping" | "replace" | "swap"
-            if base.contains("ptr::") || const_ty.is_some_and(|t| t.contains("unsafe fn(*")) =>
+        "copy"
+        | "copy_nonoverlapping"
+        | "copy_from"
+        | "copy_from_nonoverlapping"
+        | "copy_to"
+        | "copy_to_nonoverlapping"
+        | "replace"
+        | "swap"
+        | "swap_nonoverlapping"
+            if is_ptr_or_nonnull || const_ty.is_some_and(|t| t.contains("unsafe fn(*")) =>
         {
             Some(("RawPtrWrite", AccessKind::ReadWrite))
         }
@@ -4443,4 +4585,83 @@ fn compute_receipt(
     }
 
     h.finalize_hex()
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn tarjan_lock_cycle_detection_finds_long_cycles_and_survives_dense_dags() {
+        let span = Span {
+            file: "src/lib.rs".to_owned(),
+            line: 1,
+            col: 1,
+        };
+        let mut edges = Vec::new();
+        // Dense 18-node DAG A00 -> A01 .. A17 (all i < j) that used to starve DFS at 100k steps.
+        for i in 0..18 {
+            for j in (i + 1)..18 {
+                edges.push(LockEdge {
+                    from: format!("A{i:02}"),
+                    to: format!("A{j:02}"),
+                    from_span: span.clone(),
+                    to_span: span.clone(),
+                    via: "dag".to_owned(),
+                });
+            }
+        }
+        // Plus a 2-node cycle lexicographically after the DAG.
+        edges.push(LockEdge {
+            from: "Z1".to_owned(),
+            to: "Z2".to_owned(),
+            from_span: span.clone(),
+            to_span: span.clone(),
+            via: "f1".to_owned(),
+        });
+        edges.push(LockEdge {
+            from: "Z2".to_owned(),
+            to: "Z1".to_owned(),
+            from_span: span.clone(),
+            to_span: span.clone(),
+            via: "f2".to_owned(),
+        });
+        // Plus a 17-node cycle L00 -> ... -> L16 -> L00 (longer than old 16-node cap).
+        for i in 0..17 {
+            edges.push(LockEdge {
+                from: format!("L{i:02}"),
+                to: format!("L{:02}", (i + 1) % 17),
+                from_span: span.clone(),
+                to_span: span.clone(),
+                via: "ring".to_owned(),
+            });
+        }
+        let mut findings = BTreeSet::new();
+        detect_lock_cycles("test_target", &edges, &mut findings);
+        assert!(
+            findings.iter().any(|f| f.detail.contains("Z1") && f.detail.contains("Z2")),
+            "Tarjan SCC must detect Z1<->Z2 cycle despite dense DAG: {findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| f.detail.contains("L00") && f.detail.contains("L16")),
+            "Tarjan SCC must detect 17-lock cycle: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn forbidden_host_apis_and_nonnull_raw_ptr_ops_are_classified() {
+        assert!(is_forbidden_host_api("std::env::var", None));
+        assert!(is_forbidden_host_api("std::time::Instant::now", None));
+        assert!(is_forbidden_host_api("std::os::unix::fs::symlink", None));
+        assert!(is_forbidden_host_api("std::io::_print", None));
+        assert!(is_forbidden_host_api("Path::canonicalize", None));
+        assert_eq!(
+            classify_raw_ptr_op("core::ptr::NonNull::write_volatile", Some("NonNull<u32>")),
+            Some(("VolatileWrite", AccessKind::Write))
+        );
+        assert_eq!(
+            classify_raw_ptr_op("core::ptr::write_bytes", Some("unsafe fn(*mut u8, u8, usize)")),
+            Some(("RawPtrWrite", AccessKind::Write))
+        );
+    }
 }

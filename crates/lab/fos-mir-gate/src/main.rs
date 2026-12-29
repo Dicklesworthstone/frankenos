@@ -99,11 +99,12 @@ fn run_genmc_mode(
             return ExitCode::from(2);
         }
     };
+    let mut record_write_failed = false;
     if let Some(path) = record_out
         && write_new(path, &format!("{}\n", record.to_json_line())).is_err()
     {
         eprintln!("fos-mir-gate status=unavailable reason=RecordWriteFailed");
-        return ExitCode::from(2);
+        record_write_failed = true;
     }
     let digest = record.digest();
     // A run that did not cover the harness says nothing about a stored record.
@@ -134,6 +135,9 @@ fn run_genmc_mode(
             executions,
             blocked,
         } => {
+            if record_write_failed {
+                return ExitCode::from(2);
+            }
             println!(
                 "fos-mir-gate status=passed mode=genmc case={} model={} unroll={} executions={executions} blocked={blocked} coverage=bounded record={digest}",
                 record.case,

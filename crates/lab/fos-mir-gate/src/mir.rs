@@ -888,20 +888,23 @@ fn parse_stmt(code: &str, span: &Span, const_ty: Option<&str>, strip_prefix: &st
             }
             let rhs_norm =
                 strip_leading_path_dirs_in_spans(&normalize_mir_paths(rhs, strip_prefix));
-            if let Some(key) = extract_closure_key(&rhs_norm) {
-                let moved_fields = extract_moved_fields(rhs);
-                return MirStmt::AssignClosure {
-                    dst,
-                    closure_key: key,
-                    moved_fields,
-                    span: span.clone(),
-                };
-            }
+            // Check function-item coercions BEFORE closure-key extraction so a generic
+            // fn-item instantiated with a closure type (e.g. `std::thread::spawn::<{closure@...}, ()>
+            // as fn(...) (PointerCoercion(ReifyFnPointer))`) is never mistaken for the closure itself.
             if let Some((fn_name, is_foreign_abi)) = extract_fn_item_and_abi(&rhs_norm, const_ty) {
                 return MirStmt::AssignFnItem {
                     dst,
                     fn_name,
                     is_foreign_abi,
+                    span: span.clone(),
+                };
+            }
+            if let Some(key) = extract_closure_rvalue_key(&rhs_norm) {
+                let moved_fields = extract_moved_fields(rhs);
+                return MirStmt::AssignClosure {
+                    dst,
+                    closure_key: key,
+                    moved_fields,
                     span: span.clone(),
                 };
             }
@@ -1358,10 +1361,10 @@ fn extract_generic_args(callee: &str) -> Vec<GenericArg> {
         let inner = &callee[inner_start..end];
         for arg in split_top_level(inner, ',') {
             let t = arg.trim();
-            if let Some(key) = extract_closure_key(t) {
-                out.push(GenericArg::Closure(key));
-            } else if let Some(fn_name) = extract_fn_item_from_ty(t) {
+            if let Some(fn_name) = extract_fn_item_from_ty(t) {
                 out.push(GenericArg::FnItem(fn_name));
+            } else if let Some(key) = extract_exact_closure_key(t) {
+                out.push(GenericArg::Closure(key));
             }
         }
         i = end + 1;
@@ -1369,16 +1372,69 @@ fn extract_generic_args(callee: &str) -> Vec<GenericArg> {
     out
 }
 
+/// Extract `{closure@...}` ONLY when `text` is a closure type itself (optionally behind
+/// leading `&`, `'lifetime`, or `mut` qualifiers), never when `{closure@...}` appears inside
+/// a generic fn-item, function pointer, or composite type.
+pub fn extract_exact_closure_key(text: &str) -> Option<String> {
+    let mut s = text.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix('&') {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix('\'') {
+            let after_lt = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+            s = after_lt.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("mut")
+            && rest.chars().next().is_some_and(char::is_whitespace)
+        {
+            s = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    if !s.starts_with("{closure@") || !s.ends_with('}') {
+        return None;
+    }
+    // Require the closing `}` to match the opening `{` at index 0.
+    let mut depth = 0usize;
+    for (idx, b) in s.bytes().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (idx + 1 == s.len()).then(|| s.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Extract `{closure@...}` from a MIR closure construction rvalue (e.g.
+/// `{closure@src/lib.rs:5:13: 5:15} { x: move _2 }` or `const {closure@...}`).
+fn extract_closure_rvalue_key(rhs: &str) -> Option<String> {
+    let s = rhs.trim();
+    let s = s.strip_prefix("const ").map(str::trim_start).unwrap_or(s);
+    if !s.starts_with("{closure@") {
+        return None;
+    }
+    let end = s.find('}')?;
+    Some(s[..=end].to_owned())
+}
+
 pub fn extract_closure_key(text: &str) -> Option<String> {
-    let start = text.find("{closure@")?;
-    let rest = &text[start..];
-    let end = rest.find('}')?;
-    Some(rest[..=end].to_owned())
+    extract_exact_closure_key(text)
 }
 
 fn extract_fn_item_from_ty(ty: &str) -> Option<String> {
     // Matches `fn(...) -> ... {path::to::func}` or `unsafe fn(...) {func}`,
-    // balancing nested `{...}` (e.g. `fn() {helper::<{closure@...}>}`).
+    // balancing nested `{...}` (e.g. `fn() {helper::<{closure@...}>}`), while rejecting
+    // return types like `fn() -> {async fn body ...}` or `{coroutine@...}`.
     let trimmed = ty.trim();
     if !trimmed.contains("fn(") || !trimmed.ends_with('}') {
         return None;
@@ -1401,11 +1457,16 @@ fn extract_fn_item_from_ty(ty: &str) -> Option<String> {
         }
     }
     let open = open?;
-    if close <= open + 1 {
+    if close <= open + 1 || trimmed[..open].trim_end().ends_with("->") {
         return None;
     }
     let inner = trimmed[open + 1..close].trim();
-    if inner.is_empty() || inner.starts_with("closure@") || inner.contains(';') {
+    if inner.is_empty()
+        || inner.starts_with("closure@")
+        || inner.starts_with("coroutine@")
+        || inner.starts_with("async ")
+        || inner.contains(';')
+    {
         return None;
     }
     Some(inner.to_owned())
@@ -2151,4 +2212,39 @@ fn split_top_level(s: &str, delim: char) -> Vec<&str> {
     }
     parts.push(&s[start..]);
     parts
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn exact_closure_key_and_fn_item_ty_reject_coercion_and_async_return_spoofing() {
+        assert_eq!(
+            extract_exact_closure_key("{closure@src/lib.rs:5:13: 5:15}"),
+            Some("{closure@src/lib.rs:5:13: 5:15}".to_owned())
+        );
+        assert_eq!(
+            extract_exact_closure_key("&'a mut {closure@src/lib.rs:5:13: 5:15}"),
+            Some("{closure@src/lib.rs:5:13: 5:15}".to_owned())
+        );
+        assert_eq!(
+            extract_exact_closure_key(
+                "std::thread::spawn::<{closure@src/lib.rs:5:13: 5:15}, ()> as fn(_) -> std::thread::JoinHandle<()> (PointerCoercion(ReifyFnPointer))"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_fn_item_from_ty("fn() -> {async fn body of dummy()}"),
+            None
+        );
+        assert_eq!(
+            extract_fn_item_from_ty("fn() -> {coroutine@src/lib.rs:3:1: 3:10}"),
+            None
+        );
+        assert_eq!(
+            extract_fn_item_from_ty("fn() {helper::<{closure@src/lib.rs:5:1: 5:5}>}"),
+            Some("helper::<{closure@src/lib.rs:5:1: 5:5}>".to_owned())
+        );
+    }
 }
