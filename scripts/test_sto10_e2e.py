@@ -138,7 +138,7 @@ def run_harness(binary: Path, *, sample_seed: int, sample_size: int, flush_group
     run_id = str(uuid.uuid4())
     canary = f"CANARY_STO10_{uuid.uuid4().hex[:10]}"
     try:
-        root = Path(tempfile.mkdtemp(prefix="fos-s10-", dir=os.getenv("BIG_SCRATCH") or None)).resolve()
+        root = Path(tempfile.mkdtemp(prefix="fos-s10-", dir=judge._select_socket_scratch_dir())).resolve()
     except OSError as exc:
         print(json.dumps({"run": run_id, "result": "did_not_run", "reason": type(exc).__name__}, sort_keys=True))
         return 2

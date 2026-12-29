@@ -535,7 +535,7 @@ def run_harness(binary: Path) -> int:
     repo_root = Path(__file__).resolve().parent.parent
     source_rev, source_tree = judge.git_source_identity(repo_root)
     try:
-        root = Path(tempfile.mkdtemp(prefix="fos-s05-", dir=os.getenv("BIG_SCRATCH") or None)).resolve()
+        root = Path(tempfile.mkdtemp(prefix="fos-s05-", dir=judge._select_socket_scratch_dir())).resolve()
     except OSError as exc:
         print(json.dumps({"run": run_id, "result": "did_not_run", "reason": type(exc).__name__}))
         return 2
