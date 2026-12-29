@@ -7,13 +7,14 @@ use std::env::consts::{ARCH, OS};
 use std::future::{Future, pending, poll_fn};
 use std::pin::pin;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
+use std::time::Duration;
 
 use asupersync::cx::Cx;
-use asupersync::runtime::reactor::Interest;
+use asupersync::runtime::reactor::{Event, Interest, Token};
 use asupersync::time::sleep_until;
 use asupersync::types::Time;
 use fos_lab::cpu::Stop;
@@ -1103,4 +1104,125 @@ fn fos_v2lyy_a_runtime_that_is_not_admitted_does_not_run() {
         why.starts_with(&format!("did not run: {nowhere}: ")),
         "{why}"
     );
+}
+
+async fn read_once_token(named: Arc<Mutex<Option<Token>>>) {
+    let mut registered = None;
+    poll_fn(|cx| {
+        if registered.is_some() {
+            return Poll::Ready(());
+        }
+        let source = std::io::stdin();
+        let runtime = Cx::current().expect("a task runs with its context");
+        let io = runtime
+            .register_io(&source, Interest::READABLE)
+            .expect("the simulated reactor takes every source");
+        assert!(io.update_waker(cx.waker().clone()));
+        *named.lock().expect("no one panics with it") = Some(io.token());
+        registered = Some(io);
+        Poll::Pending
+    })
+    .await;
+}
+
+#[test]
+fn delayed_reactor_event_delivers_without_task_leak() {
+    let delivered = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&delivered);
+    let runtime = Mutex::new(None);
+    let run = explore_unified(
+        1,
+        7,
+        1_000,
+        |turns| {
+            let lab = Runtime::new(turns, 7);
+            let token = Arc::new(Mutex::new(None));
+            let ready = Arc::clone(&token);
+            let seen_task = Arc::clone(&seen);
+            lab.spawn(async move {
+                read_once_token(token).await;
+                seen_task.store(true, SeqCst);
+            })?;
+            lab.io(1, 50, move |reactor| {
+                if let Some(tok) = ready.lock().ok().and_then(|t| *t) {
+                    reactor.inject_event(tok, Event::readable(tok), Duration::from_millis(10));
+                }
+            })?;
+            *runtime.lock().map_err(|_| Stop::Disconnected)? = Some(lab);
+            Ok(())
+        },
+        |_cpu| Ok(()),
+    )
+    .expect("delayed reactor injection should run cleanly");
+    assert!(!run.decisions.is_empty());
+    assert!(delivered.load(SeqCst));
+    let rt = runtime.into_inner().unwrap().unwrap();
+    assert!(rt.faults().unwrap().is_empty());
+    rt.close()
+        .expect("first close succeeds on quiescent runtime");
+    assert!(
+        rt.close().is_err(),
+        "second close on already-closed root must fail"
+    );
+    // Spawn after explore_unified must fail without leaking a task into faults().
+    assert!(rt.spawn(async {}).is_err());
+    assert!(rt.faults().unwrap().is_empty());
+}
+
+#[test]
+fn cancelled_later_subms_timer_does_not_fire_earlier_live_timer() {
+    for seed in 0..32u64 {
+        let run = explore_unified(
+            1,
+            seed,
+            1_000,
+            |turns| {
+                let lab = Runtime::new(turns, seed);
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let cancel_ref = Arc::clone(&cancel_flag);
+                lab.spawn(async move {
+                    let mut sleep = Box::pin(sleep_until(Time::from_millis(50)));
+                    poll_fn(|cx| {
+                        if cancel_ref.load(SeqCst) {
+                            return Poll::Ready(());
+                        }
+                        assert!(sleep.as_mut().poll(cx).is_pending());
+                        cancel_ref.store(true, SeqCst);
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    })
+                    .await;
+                })?;
+                let turns_inner = turns.clone();
+                lab.spawn(async move {
+                    sleep_until(Time::from_nanos(49_500_000)).await;
+                    turns_inner.note("live-awake").expect("active turn");
+                })?;
+                Ok(())
+            },
+            |_cpu| Ok(()),
+        )
+        .expect("sub-ms timer scenario should complete");
+        let live_timer_positions: Vec<usize> = run
+            .decisions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| (d.chosen == EventKind::RuntimeTimer(49_500_000)).then_some(i))
+            .collect();
+        assert_eq!(
+            live_timer_positions.len(),
+            1,
+            "seed {seed}: live timer must fire exactly once"
+        );
+        let awake_pos = run
+            .decisions
+            .iter()
+            .position(|d| d.notes.iter().any(|n| n == "live-awake"))
+            .expect("live timer task must wake");
+        assert!(
+            awake_pos > live_timer_positions[0],
+            "seed {seed}: cancelled 50ms timer woke 49.5ms live timer early (awake={awake_pos}, live_timer={})",
+            live_timer_positions[0]
+        );
+    }
 }

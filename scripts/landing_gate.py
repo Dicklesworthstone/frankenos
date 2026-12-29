@@ -167,7 +167,14 @@ MIR_IGNORED = {
     ),
 }
 MIR_CASES = {
-    "fos-mir-gate": ["sha256::tests::nist_sha256_vectors"],
+    "fos-mir-gate": [
+        "sha256::tests::nist_sha256_vectors",
+        "analysis::audit_tests::forbidden_host_apis_and_nonnull_raw_ptr_ops_are_classified",
+        "analysis::audit_tests::tarjan_lock_cycle_detection_finds_long_cycles_and_survives_dense_dags",
+        "genmc::audit_tests::emitted_harness_root_qualifies_std_thread_spawn_and_core_primitives",
+        "genmc::audit_tests::external_module_decl_catches_raw_strings_raw_ident_cfg_attr_and_include",
+        "mir::audit_tests::exact_closure_key_and_fn_item_ty_reject_coercion_and_async_return_spoofing",
+    ],
     "gov09_unit": [
         "ffp_detects_hidden_macro_unsafe_and_enforces_ledger_and_receipt_invalidation",
         "hosted_escape_rule_sees_std_calls_whose_mir_paths_would_be_trimmed",
@@ -213,6 +220,7 @@ ISOLATED = {
             "fos-kernel-crypto": [
                 "ed25519::tests::reducing_borrows_through_whole_words",
                 "hpke::tests::rfc9180_appendix_a21_internal_key_schedule_matches",
+                "csprng::audit_tests::zero_entropy_fails_closed_and_derive_does_not_collide_with_spawn",
             ],
             "vectors": [
                 "blake3_official_published_vectors_and_streaming_equivalence",
@@ -279,6 +287,8 @@ ISOLATED = {
                 "fos_v2lyy_every_trace_is_the_one_that_the_rules_give",
                 "fos_v2lyy_the_seed_also_decides_which_started_task_runs_first",
                 "fos_v2lyy_one_host_thread_runs_at_a_time",
+                "cancelled_later_subms_timer_does_not_fire_earlier_live_timer",
+                "delayed_reactor_event_delivers_without_task_leak",
             ],
         },
     ),
@@ -412,12 +422,15 @@ ISOLATED = {
     "fos-oracle-readiness": dict(
         root="lab/fos-oracle-readiness",
         targets={
-            "src/lib.rs": ("lib", "fos_oracle_readiness", None),
+            "src/lib.rs": ("lib", "fos_oracle_readiness", "fos-oracle-readiness"),
             "src/main.rs": ("bin", "fos-oracle-readiness", None),
             "tests/lab04_lab11.rs": ("test", "lab04_lab11", "lab04_lab11"),
             "tests/lab04_lab11_e2e.rs": ("test", "lab04_lab11_e2e", "lab04_lab11_e2e"),
         },
         cases={
+            "fos-oracle-readiness": [
+                "g1::audit_tests::check_cancel_bound_rejects_unfinalized_active_cancellation",
+            ],
             "lab04_lab11": [
                 "fos_t6oo6_hand_worked_12_unit_trace_passes_at_4k_and_16k_with_tombstone_check",
                 "fos_vfw_live_census_and_foreign_reference_survival",
@@ -547,12 +560,15 @@ ISOLATED = {
     "fos-nucleus-object": dict(
         root="nucleus/fos-nucleus-object",
         targets={
-            "src/lib.rs": ("lib", "fos_nucleus_object", None),
+            "src/lib.rs": ("lib", "fos_nucleus_object", "fos-nucleus-object"),
             "src/main.rs": ("bin", "fos-nucleus-object", None),
             "tests/nuc01.rs": ("test", "nuc01", "nuc01"),
             "tests/nuc01_e2e.rs": ("test", "nuc01_e2e", "nuc01_e2e"),
         },
         cases={
+            "fos-nucleus-object": [
+                "audit_tests::create_object_rejects_orphan_revoker_and_non_region_accept_entry",
+            ],
             "nuc01": [
                 "fos_vet_s4e_object_kinds_slot_generation_exhaustion_and_restore",
                 "fos_07u_umt_lookup_order_attenuation_transfer_and_oom_rollback",
@@ -569,6 +585,9 @@ ISOLATED = {
                 "fos_1zh46_an_object_out_of_reach_costs_its_home_nothing",
                 "fos_gmu0o_3_11_a_region_is_cleaned_in_slices",
                 "fos_gmu0o_3_11_others_do_not_hold_up_a_cleanup",
+                "register_consumer_enforces_kind_and_confinement_flags",
+                "restore_table_rejects_zero_refcount_closing_home_and_forged_kind_rights",
+                "revoke_whole_object_resumes_draining_and_rejects_revoker_handle",
             ],
             "nuc01_e2e": [
                 "nuc01_e2e_harness_passes_controls",
@@ -753,6 +772,30 @@ ISOLATED = {
                 "net_proto::receive_tests::fos_rhdgw_a_full_socket_cannot_displace_another_or_survive_close",
                 "net_proto::receive_tests::fos_rhdgw_closed_and_listening_ports_answer_only_valid_requests",
                 "vfs::tests::fos_gmu0o_3_7_a_file_without_a_name_is_gone_with_its_last_handle",
+                "cx::batch4_audit_tests::cx_policy_epoch_monotonic_and_delegation_rejects_retired_server_parent",
+                "cx::batch4_audit_tests::drv_framework_quarantine_topology_change_recovers_independent_domain_peers",
+                "cx::batch4_audit_tests::hybrid_rtm_fences_vfork_cancel_and_abort_resumes_parent",
+                "cx::batch4_audit_tests::net_config_cgnat_blocked_and_unpin_revoked_wildcard_evicts",
+                "cx::batch4_audit_tests::netd_restart_retires_snat_and_undelivered_rx_and_labels_rejects_sink_zero",
+                "cx::batch4_audit_tests::seccomp_equal_action_prefers_newer_filter_and_prevents_errno_zero_bypass",
+                "egress_broker::audit_tests::unbound_backend_ip_rfc1918_and_zero_cost_requests_fail_closed",
+                "elf_loader::audit_tests::tls_variant_i_high_align_and_zero_page_size_and_stack_overlap_guarded",
+                "graft_tier0::calls::tests::audit_sleep_wakeup_skips_re_reading_timespec_and_sibling_tid_queries_work",
+                "graft_tier0::signal_calls::tests::audit_frame_enter_resets_fp_state_on_both_isas",
+                "graft_tier0::signal_calls::tests::tkill_and_tgkill_sigkill_to_sibling_reaches_thread_group_owner",
+                "graft_tier0::socket_pairs::tests::audit_unix_not_accepted_reports_pollout_even_when_buffer_full",
+                "graft_tier0::wait_calls::tests::audit_sets_can_hold_rejects_self_loop_and_queue_handles_dense_5_level_dag",
+                "label_flow::batch5_audit_tests::egress_broker_rejects_crlf_and_whitespace_request_smuggling",
+                "label_flow::batch5_audit_tests::evidence_waiters_admit_on_drain_and_prune_cancelled",
+                "label_flow::batch5_audit_tests::label_flow_rejects_duplicate_output_and_allows_private_to_private_sink",
+                "label_flow::batch5_audit_tests::mcp_gateway_rejects_zero_or_duplicate_method_id_and_checks_session_first",
+                "label_flow::batch5_audit_tests::proc_sys_dev_fd_reuse_does_not_hijack_existing_magic_link_handle",
+                "label_flow::batch5_audit_tests::tcp_stream_in_window_rst_sends_challenge_ack_without_resetting",
+                "mail_leases::tests::revoked_principal_cannot_acquire_or_use_prior_lease",
+                "socket_obj::audit_tests::public_create_socket_rejects_arbitrary_stream_loopback_peer_injection",
+                "vfs::tests::zero_byte_write_past_eof_lock_rights_and_set_mode_lease_invalidation",
+                "virtqueue_guard::audit_tests::gpu2d_ring_aliasing_high_msix_overflow_and_reset_detach_fail_closed",
+                "witness::audit_tests::mmr_append_leaf_is_atomic_on_oom_during_merge",
             ],
             "rtm07_route": [
                 "a_request_reaches_only_the_instance_that_is_ready",
@@ -1038,6 +1081,9 @@ ISOLATED = {
                 "fos_gmu0o_3_3_a_reverse_walk_finds_what_was_split_or_joined",
                 "fos_gmu0o_3_3_a_discarded_page_is_zero_and_the_others_stay",
                 "fos_gmu0o_3_3_a_refused_discard_changes_nothing",
+                "region_close_refuses_while_paying_for_cow_or_pinned_frames",
+                "vmo_destroy_refuses_dma_pinned_physical_object",
+                "vmo_discard_bytes_overflow_still_invalidates_translation",
             ],
         },
     ),
@@ -1051,7 +1097,13 @@ ISOLATED = {
             "tests/drv04.rs": ("test", "drv04", "drv04"),
         },
         cases={
-            "fos-drv-virtio": ["tests::slots_census_sees_duplicates_and_strays"],
+            "fos-drv-virtio": [
+                "tests::slots_census_sees_duplicates_and_strays",
+                "console::audit_tests::console_rejects_cross_queue_rx_tx_dma_aliasing",
+                "net::audit_tests::nic_rejects_tx_header_alias_and_cross_queue_rx_tx_overlap",
+                "ring::audit_tests::ring_queue_refuses_null_base_iova_even_with_nonzero_offset",
+                "tests::disk_rejects_cross_request_dma_aliasing_header_write_and_identify_size_max",
+            ],
             "drv02": [
                 "drv02_ring_geometry_and_round_trip",
                 "drv02_out_of_order_completion_never_reuses_live_descriptors",
@@ -1092,13 +1144,16 @@ ISOLATED = {
     "fos-refine": dict(
         root="lab/fos-refine",
         targets={
-            "src/lib.rs": ("lib", "fos_refine", None),
+            "src/lib.rs": ("lib", "fos_refine", "fos-refine"),
             "src/main.rs": ("bin", "fos-refine", None),
             "tests/refine.rs": ("test", "refine", "refine"),
             "tests/refine_e2e.rs": ("test", "refine_e2e", "refine_e2e"),
             "tests/sta01_device.rs": ("test", "sta01_device", "sta01_device"),
         },
         cases={
+            "fos-refine": [
+                "audit_tests::same_divergence_cause_distinguishes_reply_mismatches_and_rejects_non_shrinking_candidates",
+            ],
             "refine": [
                 "nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_and_lab04",
                 "nuc01_nuc02_funded_guests_grace_and_leak_oracle_agree_with_reference_and_lab04",
@@ -1135,15 +1190,20 @@ ISOLATED = {
             "tests::refuses_bad_ranges_and_detects_lost_page",
             "tests::seeded_fault_modes_trigger_detectable_violations",
             "tests::sets_the_page_records_aside_for_good",
+            "tests::failed_init_clears_partial_bitmap_and_extra_extents_before_reinit",
         ]},
     ),
     "fos-frame-pci": dict(
         root="frame/fos-frame-pci",
         targets={
-            "src/lib.rs": ("lib", "fos_frame_pci", None),
+            "src/lib.rs": ("lib", "fos_frame_pci", "fos-frame-pci"),
             "tests/frm10_pci.rs": ("test", "frm10_pci", "frm10_pci"),
         },
-        cases={"frm10_pci": [
+        cases={
+            "fos-frame-pci": [
+                "audit_tests::multifunction_upstream_port_requires_device_acs",
+            ],
+            "frm10_pci": [
             "frm10_mcfg_names_ecam_windows",
             "frm10_partial_bus_ranges_start_at_their_first_bus",
             "frm10_enumeration_follows_multifunction_rules",
@@ -1183,11 +1243,18 @@ ISOLATED = {
         root="frame/fos-frame-x86_64",
         uefi=("x86_64",),
         targets={
-            "src/lib.rs": ("lib", "fos_frame_x86_64", None),
+            "src/lib.rs": ("lib", "fos_frame_x86_64", "fos-frame-x86_64"),
             "tests/frm02.rs": ("test", "frm02", "frm02"),
             "tests/two_roots.rs": ("test", "two_roots", "two_roots_x86_64"),
         },
         cases={
+            "fos-frame-x86_64": [
+                "acpi::audit_tests::walk_refuses_null_rsdp_without_invoking_reader_and_hpet_rejects_wraparound",
+                "entry::audit_tests::in_first_leaves_addresses_past_entry_region_unchanged",
+                "fb::audit_tests::validate_rejects_upper_half_canonical_addresses_and_24bpp_bitmask",
+                "idt::audit_tests::interrupt_gate_rejects_null_ldt_and_non_ring0_selectors",
+                "smp::audit_tests::reserve_rejects_overlapping_trampoline_and_stacks",
+            ],
             "frm02": [
                 "fos_10ij_x86_entry_plans_validate_before_privilege_transition",
                 "fos_10ij_x86_gdt_tss_and_syscall_msrs_encode_the_ring_split",
@@ -1264,11 +1331,16 @@ ISOLATED = {
         root="frame/fos-frame-aarch64",
         uefi=("aarch64",),
         targets={
-            "src/lib.rs": ("lib", "fos_frame_aarch64", None),
+            "src/lib.rs": ("lib", "fos_frame_aarch64", "fos-frame-aarch64"),
             "tests/frm03.rs": ("test", "frm03", "frm03"),
             "tests/two_roots.rs": ("test", "two_roots", "two_roots_aarch64"),
         },
         cases={
+            "fos-frame-aarch64": [
+                "discovery::audit_tests::fdt_blocks_rejects_v16_and_incompatible_versions",
+                "markers::audit_tests::marker_buf_add_rolls_back_partial_write_fmt_overflow",
+                "smp::audit_tests::redistributor_never_returns_frame_whose_sgi_base_hits_stack_base_or_past_region",
+            ],
             "frm03": [
                 "el0_image_rejects_aliases_and_permission_drift",
                 "fos_typ_arm_features_refuse_armv80_lacking_pan_or_lse_or_bad_granule",
@@ -1473,6 +1545,7 @@ ISOLATED = {
                 "nucleus::pair::tests::both_programs_are_scrubbed_whatever_ends_the_pair",
                 "nucleus::regions::tests::fos_gmu0o_3_3_every_end_of_a_region_takes_its_address_spaces_along",
                 "nucleus::regions::tests::fos_gmu0o_3_3_a_region_does_not_close_without_the_proof_for_each_space",
+                "nucleus::zone_files::tests::audit_zone_files_pid_wrap_fds_capacity_and_landlock_proc_fd_denial",
             ],
             "fos-boot": [
                 "cfg::tests::parses_valid_boot_cfg_and_rejects_malformed_inputs",
@@ -1501,7 +1574,7 @@ ISOLATED = {
     "fos-frame-api": dict(
         root="frame/fos-frame-api",
         targets={
-            "src/lib.rs": ("lib", "fos_frame_api", None),
+            "src/lib.rs": ("lib", "fos_frame_api", "fos-frame-api"),
             "tests/frm04_frm08.rs": ("test", "frm04_frm08", "frm04_frm08"),
             "tests/frm05_frm17.rs": ("test", "frm05_frm17", "frm05_frm17"),
             "tests/frm09_iommu.rs": ("test", "frm09_iommu", "frm09_iommu"),
@@ -1519,6 +1592,19 @@ ISOLATED = {
             ),
         ),
         cases={
+            "fos-frame-api": [
+                "acpi::audit_tests::parse_ivrs_rejects_overlapping_device_ranges_and_cross_scope_ivmds",
+                "granule16k::audit_tests::granule16k_rejects_physical_wx_aliasing_until_retired",
+                "iommu::audit_tests::dma_direction_constrains_read_and_write_permissions",
+                "iommu::audit_tests::ingest_dmar_rmrrs_refuses_multihop_and_subhierarchy_scopes",
+                "iommu::audit_tests::post_admission_all_peripherals_reserved_window_checks_trust_domain",
+                "mmu::audit_tests::huge_split_advances_root_gen_so_parked_cpu_flushes_on_wake",
+                "power::audit_tests::rest_refuses_u64_deadline_overflow_without_panic_or_wrap",
+                "smp::audit_tests::offline_cpu_rejects_drain_and_clears_stale_queued_ipis",
+                "time::audit_tests::fire_deadlines_saturates_u128_early_ppm_instead_of_wrapping",
+                "virt::audit_tests::migrate_vcpu_enforces_speculative_mitigations_and_vmx_snapshot_preserves_invariants",
+                "virt::audit_tests::svm_migration_never_collides_live_asids_across_vms",
+            ],
             "frm04_frm08": [
                 "fos_a1jl_reserved_boot_overlap_refusal_and_single_frame_accounting",
                 "fos_8yod_fallible_slab_refill_failure_exhaustion_and_no_alloc_probe",
@@ -2570,7 +2656,7 @@ ISOLATED = {
     "fos-image": dict(
         root="tools/fos-image",
         targets={
-            "src/lib.rs": ("lib", "fos_image", None),
+            "src/lib.rs": ("lib", "fos_image", "fos-image"),
             "src/main.rs": ("bin", "fos-image", None),
             "tests/rel01.rs": ("test", "rel01", "rel01"),
             "tests/rel01_g3.rs": ("test", "rel01_g3", "rel01_g3"),
@@ -2578,6 +2664,9 @@ ISOLATED = {
             "tests/sta08.rs": ("test", "sta08", "sta08"),
         },
         cases={
+            "fos-image": [
+                "installer::audit_tests::cold_journal_slot_status_rejects_torn_magic_zero_mac_invalid_state_and_bad_hmac",
+            ],
             "rel01": [
                 "fos_ed25519_rfc8032_vectors_and_kernel_crypto_cross_verify",
                 "fos_p3h_generate_both_arches_and_reject_swapped_architecture_payloads",
@@ -2589,6 +2678,7 @@ ISOLATED = {
                 "fos_sqciw_signed_slot_says_where_its_programs_may_send_and_how_often_they_change_files",
                 "bootfs_rejects_control_char_injection_in_version_and_arch",
                 "gpt_signature_covers_entry_order_unique_guid_attributes_and_rejects_unsigned_slack",
+                "fos_boot_cold_rejects_tampered_sidecar_dag_kernel_and_utf8",
             ],
             "rel01_g3": [
                 "fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build",
@@ -2736,11 +2826,15 @@ ISOLATED = {
     "fos-utils": dict(
         root="tools/fos-utils",
         targets={
-            "src/lib.rs": ("lib", "fos_utils", None),
+            "src/lib.rs": ("lib", "fos_utils", "fos-utils"),
             "src/main.rs": ("bin", "fos-utils", None),
             "tests/run02.rs": ("test", "run02", "run02"),
         },
         cases={
+            "fos-utils": [
+                "utils::audit_tests::cp_recursive_checks_parent_and_rejects_impossible_dry_run_paths",
+                "utils::audit_tests::mkdir_canonicalizes_planned_dirs_for_aliases_and_children",
+            ],
             "run02": [
                 "fos_bzo5_cp_tree_preserves_symlink_identity_and_rm_quarantines_outside_branch",
                 "fos_rlps_extended_option_boundaries_and_sha256_vectors",
@@ -2997,7 +3091,13 @@ def reconcile_static_events(path, cases, run, tree, target):
 CASES = {
     "graft": ["proc_status", "proc_limits", "proc_statm", "proc_uid_map"],
     "gov02_e2e": ["gov02_e2e_harness_passes_all_cases"],
-    "fos-lab": ["tests::simulated_clock_follows_the_shared_contract"],
+    "fos-lab": [
+        "tests::simulated_clock_follows_the_shared_contract",
+        "cpu::chooser::audit_tests::spin_yield_clears_after_non_spin_step_preserving_pct_depth2_priority",
+        "crashpack::audit_tests::judge_exec_replay_fails_closed_on_empty_truncated_and_duplicate_boot_traces",
+        "devices::audit_tests::durable_prefix_oracle_discards_unflushed_writes_on_power_loss",
+        "qemu_capture::audit_tests::prefix_padded_boot_after_failure_and_non_tcg_aarch64_machine_are_rejected",
+    ],
     "controls": [
         "scheduler_custody_survives_member_exit_and_blocks_early_close",
         "queued_service_samples_the_deadline_before_dispatch",
@@ -3100,7 +3200,10 @@ CASES = {
         "qemu_minimization_rejects_same_exit_decoy_changed_oracle_and_preserves_smp_gap",
         "pct_replay_and_python_e2e_mirror_match_rust_choices_byte_for_byte",
     ],
-    "fos-reference": ["tests::retire_the_last_generation_instead_of_wrapping_the_slot"],
+    "fos-reference": [
+        "tests::retire_the_last_generation_instead_of_wrapping_the_slot",
+        "several::objects::audit_tests::overflow_pages_unsanitized_thing_and_oob_ids_fail_closed",
+    ],
     "lifetime": [
         "fos_twuo4_a_member_that_exits_does_not_count_as_one_that_stays",
         "fos_twuo4_a_member_that_is_away_does_not_hold_up_the_others",
@@ -3196,6 +3299,15 @@ CASES = {
         "tests::gov02_tests::gov05_g1_script_reachability_and_dispositions_enforces_imports_comments_orphans_and_overdue",
         "tests::gov02_tests::fos_gmu0o_3_1_boot_item_inventory_live_and_seeded_controls",
         "tests::gov02_tests::fos_gmu0o_13_page_size_literal_lint_live_and_seeded_controls",
+        "boot_inventory::audit_tests::wrapped_nested_anon_const_qualified_macro_rhs_include_and_non_ascii_mod_are_observed",
+        "page_size_lint::audit_tests::attr_on_const_generic_and_type_block_do_not_exempt_4k_and_casts_are_caught",
+        "page_size_lint::audit_tests::cfg_test_on_const_generic_and_tuple_fn_ptr_cannot_hide_production_4k",
+        "page_size_lint::audit_tests::escaped_char_literals_do_not_swallow_following_4k_literals",
+        "placement::audit_tests::escaped_cfg_string_utf8_char_non_ascii_mod_generic_cfg_and_shadowed_macros_fail_closed",
+        "placement::audit_tests::service_or_tool_rejects_tokio_ecosystem_imports_and_declared_deps",
+        "registries::aliased_asm_tests::scan_rust_unsafe_sites_flags_aliased_asm_and_arch_glob_imports",
+        "scripts_gate::audit_tests::multiline_shell_quotes_python_docstrings_utf8_rust_char_and_retired_bfs_do_not_forge_reachability",
+        "tests::gov02_tests::gov06_deps_advisory_exceptions_schema_matches_advisory_audit",
     ],
 }
 
