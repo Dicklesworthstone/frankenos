@@ -142,17 +142,23 @@ fn cmd_kani_pin_check(args: &[String]) -> ExitCode {
     };
     let mut stale_pin = false;
     let mut vacuous = false;
-    // A live receipt: the versions and check count a real Kani run reported.
+    // A live receipt: the versions, source digest, and check count a real Kani run reported.
     let (mut kani, mut rustc, mut cbmc) = (None, None, None);
     let (mut checks, mut unwind) = (None, None);
+    let (mut expected_src_sha, mut observed_src_sha) = (None, None);
     let mut i = 0;
     while i < args.len() {
         let value = args.get(i + 1).cloned();
         match args[i].as_str() {
             "--stale-pin" => stale_pin = true,
             "--vacuous" => vacuous = true,
-            flag @ ("--observed-kani" | "--observed-rustc" | "--observed-cbmc" | "--checks"
-            | "--unwind") => {
+            flag @ ("--observed-kani"
+            | "--observed-rustc"
+            | "--observed-cbmc"
+            | "--checks"
+            | "--unwind"
+            | "--expected-source-sha256"
+            | "--observed-source-sha256") => {
                 let Some(value) = value else {
                     return invalid(format!("{flag} needs a value"));
                 };
@@ -169,6 +175,22 @@ fn cmd_kani_pin_check(args: &[String]) -> ExitCode {
                     }
                     "--observed-cbmc" => {
                         if cbmc.replace(value).is_some() {
+                            return invalid(format!("duplicate {flag}"));
+                        }
+                    }
+                    "--expected-source-sha256" => {
+                        if value.is_empty() {
+                            return invalid(format!("{flag} must be non-empty"));
+                        }
+                        if expected_src_sha.replace(value).is_some() {
+                            return invalid(format!("duplicate {flag}"));
+                        }
+                    }
+                    "--observed-source-sha256" => {
+                        if value.is_empty() {
+                            return invalid(format!("{flag} must be non-empty"));
+                        }
+                        if observed_src_sha.replace(value).is_some() {
                             return invalid(format!("duplicate {flag}"));
                         }
                     }
@@ -191,8 +213,17 @@ fn cmd_kani_pin_check(args: &[String]) -> ExitCode {
         }
         i += 1;
     }
-    let expected = expected_g0_kani_pin("0123456789abcdef");
+    if expected_src_sha.is_some() != observed_src_sha.is_some() {
+        return invalid(
+            "source digest checks require both --expected-source-sha256 and --observed-source-sha256"
+                .to_string(),
+        );
+    }
+    let expected = expected_g0_kani_pin(expected_src_sha.as_deref().unwrap_or("0123456789abcdef"));
     let mut observed = expected.clone();
+    if let Some(obs_sha) = observed_src_sha {
+        observed.source_sha256 = obs_sha;
+    }
     let live =
         kani.is_some() || rustc.is_some() || cbmc.is_some() || checks.is_some() || unwind.is_some();
     if live {
