@@ -337,15 +337,6 @@ fn cmd_ls(args: &[String], json: bool, limit: Option<usize>) -> CmdOutput {
             targets.push(PathBuf::from(a));
         }
     }
-    if in_branch && quarantine_dir.is_some() {
-        return CmdOutput::err(
-            "rm",
-            json,
-            2,
-            "USAGE_ERROR",
-            "rm cannot combine --branch and --quarantine",
-        );
-    }
     if targets.is_empty() {
         targets.push(PathBuf::from("."));
     }
@@ -2328,15 +2319,6 @@ fn cmd_du(args: &[String], json: bool, limit: Option<usize>) -> CmdOutput {
         } else {
             targets.push(PathBuf::from(a));
         }
-    }
-    if in_branch && quarantine_dir.is_some() {
-        return CmdOutput::err(
-            "rm",
-            json,
-            2,
-            "USAGE_ERROR",
-            "rm cannot combine --branch and --quarantine",
-        );
     }
     if targets.is_empty() {
         targets.push(PathBuf::from("."));

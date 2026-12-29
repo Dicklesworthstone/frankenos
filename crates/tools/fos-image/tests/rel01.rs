@@ -3051,8 +3051,15 @@ fn check_cold_cuts() {
         for cut in 0..=512 {
             let mut crash = disk.clone();
             crash.fault_plan.tear_last_unflushed_at = Some(header + cut);
-            assert_eq!(crash.inject_power_loss(), [0]);
+            let torn_lbas = crash.inject_power_loss();
             let torn = &crash.raw_sector(0).unwrap()[header..];
+            if torn == new {
+                assert!(torn_lbas.is_empty(), "step={step} cut={cut}");
+                assert!(crash.raw_read_verified(0).is_ok());
+            } else {
+                assert_eq!(torn_lbas, [0], "step={step} cut={cut}");
+                assert!(crash.raw_read_verified(0).is_err());
+            }
             let mut media = before.cold_partition.clone();
             media[sector(off)].copy_from_slice(torn);
             for (owner, available) in [(before, true), (after, torn == new)] {

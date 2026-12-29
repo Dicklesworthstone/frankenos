@@ -486,10 +486,20 @@ fn fos_im684_torn_and_reordered_sectors_preserve_the_last_protected_cut() {
                 let disk = &mut disks[side].media;
                 disk.fault_plan.tear_last_unflushed_at = Some(split);
                 disk.fault_plan.reorder_unflushed_writes = true;
-                assert_eq!(disk.inject_power_loss(), [lba]);
+                let torn_lbas = disk.inject_power_loss();
                 let raw = disk.raw_sector(lba).unwrap();
                 assert_eq!(&raw[..split], &new[..split]);
                 assert_eq!(&raw[split..], &old[split..]);
+                if raw == old || raw == new {
+                    assert!(torn_lbas.is_empty(), "lba={lba} side={side} split={split}");
+                    assert!(disk.raw_read_verified(lba).is_ok());
+                } else {
+                    assert_eq!(torn_lbas, [lba], "lba={lba} side={side} split={split}");
+                    assert_eq!(
+                        disk.raw_read_verified(lba),
+                        Err(DeviceError::CorruptedBlockChecksum { lba })
+                    );
+                }
                 // The preceding unflushed write may survive in full. Its
                 // checksum succeeds but the old decision excludes it.
                 if matches!(lba, 5 | 6) {
