@@ -1901,6 +1901,7 @@ impl<S, M: IrqMask> Drop for IrqSpinGuard<'_, S, M> {
 
 /// Guard returned by [`IrqSpinLock::lock_with_cpu_state`] that enforces matching
 /// LIFO release on `CpuLockState` (`IrqShared` then `MaskIrq`).
+#[must_use]
 pub struct CheckedIrqSpinGuard<'a, S, M: IrqMask> {
     guard: Option<IrqSpinGuard<'a, S, M>>,
 }
@@ -1916,6 +1917,48 @@ impl<S, M: IrqMask> CheckedIrqSpinGuard<'_, S, M> {
             return Ok(());
         };
         let lock_id = guard.lock.lock_id;
+        let expected_cpu = guard.cpu_id();
+        if cpu.cpu_id() != expected_cpu {
+            drop(guard);
+            return Err(SyncError::NotOwner {
+                expected: Some(expected_cpu as u64),
+                actual: cpu.cpu_id() as u64,
+            });
+        }
+        let depth = cpu.frame_depth();
+        match cpu.holds.as_slice() {
+            [.., prev, top]
+                if top.guard == LockClass::IrqShared(lock_id)
+                    && top.frame_depth == depth
+                    && prev.guard == LockClass::MaskIrq
+                    && prev.frame_depth == depth => {}
+            [.., top] if top.frame_depth != depth => {
+                drop(guard);
+                return Err(SyncError::ReleaseWrongFrame {
+                    guard_frame: top.frame_depth,
+                    current_frame: depth,
+                });
+            }
+            [.., top] => {
+                let requested = if top.guard == LockClass::IrqShared(lock_id) {
+                    LockClass::MaskIrq
+                } else {
+                    LockClass::IrqShared(lock_id)
+                };
+                drop(guard);
+                return Err(SyncError::ReleaseMismatch {
+                    top: Some(top.guard),
+                    requested,
+                });
+            }
+            [] => {
+                drop(guard);
+                return Err(SyncError::ReleaseMismatch {
+                    top: None,
+                    requested: LockClass::IrqShared(lock_id),
+                });
+            }
+        }
         let masked_ok = guard.check_irq_masked();
         drop(guard);
         cpu.release(LockClass::IrqShared(lock_id), hook)?;

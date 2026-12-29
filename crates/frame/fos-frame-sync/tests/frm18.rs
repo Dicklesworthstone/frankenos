@@ -1367,4 +1367,59 @@ fn fos_pkf_deferred_cancel_is_observed_only_after_the_protected_region() {
     cpu.release(PageTable(2), &NoopYield)
         .expect("outer release");
     assert_eq!(cpu.check_thread_exit(), Ok(()));
+
+    checked_irq_spin_guard_unlock_rejects_wrong_cpu_and_non_lifo_without_corrupting_holds();
+}
+
+fn checked_irq_spin_guard_unlock_rejects_wrong_cpu_and_non_lifo_without_corrupting_holds() {
+    use fos_frame_sync::IrqSpinLock;
+
+    let mut budget = AllocBudget::unlimited();
+    let lock_a = IrqSpinLock::new(11, 0u64);
+    let lock_b = IrqSpinLock::new(11, 0u64);
+    let mask0 = AtomicIrqMask::new(false);
+    let mask1 = AtomicIrqMask::new(false);
+    let mut cpu0 = CpuLockState::try_new(0, 8, 8).expect("cpu0");
+    let mut cpu1 = CpuLockState::try_new(1, 8, 8).expect("cpu1");
+
+    let g0 = lock_a
+        .lock_with_cpu_state(&mut cpu0, &mask0, &mut budget, &NoopYield)
+        .expect("cpu0 lock");
+    let g1 = lock_b
+        .lock_with_cpu_state(&mut cpu1, &mask1, &mut budget, &NoopYield)
+        .expect("cpu1 lock");
+
+    // Cross-CPU unlock must fail closed with NotOwner and leave cpu1's holds intact.
+    assert_eq!(
+        g0.unlock(&mut cpu1, &NoopYield),
+        Err(SyncError::NotOwner {
+            expected: Some(0),
+            actual: 1,
+        })
+    );
+    assert_eq!(cpu1.hold_count(), 2);
+    assert!(mask1.is_masked());
+    // cpu1 still releases its own guard cleanly.
+    assert_eq!(g1.unlock(&mut cpu1, &NoopYield), Ok(()));
+    assert_eq!(cpu1.hold_count(), 0);
+    assert!(!mask1.is_masked());
+
+    // Non-LIFO unlock (inner Preempt guard still held above IrqShared) fails closed without
+    // popping the inner Preempt guard or partially mutating CpuLockState.
+    let mut cpu2 = CpuLockState::try_new(2, 8, 8).expect("cpu2");
+    let mask2 = AtomicIrqMask::new(false);
+    let g2 = lock_a
+        .lock_with_cpu_state(&mut cpu2, &mask2, &mut budget, &NoopYield)
+        .expect("cpu2 lock");
+    cpu2.acquire(LockClass::Preempt, &mut budget, &NoopYield)
+        .expect("nested preempt");
+    let before = cpu2.clone();
+    assert_eq!(
+        g2.unlock(&mut cpu2, &NoopYield),
+        Err(SyncError::ReleaseMismatch {
+            top: Some(LockClass::Preempt),
+            requested: LockClass::IrqShared(11),
+        })
+    );
+    assert_eq!(cpu2, before);
 }

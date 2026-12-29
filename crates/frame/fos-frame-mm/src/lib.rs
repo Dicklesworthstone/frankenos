@@ -441,7 +441,18 @@ impl BootFramesState {
     }
 
     fn clear_all(&self) {
-        let prev = self.active_words.load(Ordering::Relaxed).min(WORDS);
+        self.clear_all_up_to(
+            self.active_words.load(Ordering::Relaxed),
+            self.extra_count.load(Ordering::Relaxed),
+        );
+    }
+
+    fn clear_all_up_to(&self, words: usize, extents: usize) {
+        let prev = self
+            .active_words
+            .load(Ordering::Relaxed)
+            .max(words)
+            .min(WORDS);
         for i in 0..prev {
             self.free[i].store(0, Ordering::Relaxed);
             self.managed[i].store(0, Ordering::Relaxed);
@@ -464,6 +475,7 @@ impl BootFramesState {
         let prev_ext = self
             .extra_count
             .load(Ordering::Relaxed)
+            .max(extents)
             .min(MAX_EXTRA_EXTENTS);
         for ext in self.extra_extents.iter().take(prev_ext) {
             ext.start.store(0, Ordering::Relaxed);
@@ -956,7 +968,7 @@ impl BootFrames {
                 || !range.start.is_multiple_of(PAGE)
                 || !range.end.is_multiple_of(PAGE)
             {
-                state.clear_all();
+                state.clear_all_up_to(max_word, ext_count);
                 return Err("invalid_frame_range");
             }
             // 1. Dense bitmap portion in [base, base + WINDOW).
@@ -970,7 +982,7 @@ impl BootFrames {
                     let bit = 1u64 << (index % 64);
                     let cur = state.free[w].load(Ordering::Relaxed);
                     if cur & bit != 0 {
-                        state.clear_all();
+                        state.clear_all_up_to(max_word, ext_count);
                         return Err("duplicate_frame");
                     }
                     state.free[w].store(cur | bit, Ordering::Relaxed);
@@ -994,7 +1006,7 @@ impl BootFrames {
                     let prev_s = state.extra_extents[i].start.load(Ordering::Relaxed);
                     let prev_e = state.extra_extents[i].end.load(Ordering::Relaxed);
                     if ex_start < prev_e && prev_s < ex_end {
-                        state.clear_all();
+                        state.clear_all_up_to(max_word, ext_count);
                         return Err("duplicate_frame");
                     }
                 }
@@ -1019,7 +1031,7 @@ impl BootFrames {
             }
         }
         if total == 0 {
-            state.clear_all();
+            state.clear_all_up_to(max_word, ext_count);
             return Err("no_boot_frames");
         }
         state.active_words.store(max_word, Ordering::Relaxed);
@@ -2943,5 +2955,57 @@ mod tests {
                 first_missing: SMP_CHECK_CPUS,
             })
         );
+    }
+
+    #[test]
+    fn failed_init_clears_partial_bitmap_and_extra_extents_before_reinit() {
+        let pool = BootFrames::empty();
+        // Mid-loop invalid_frame_range after admitting PA 0x0 must clear free[0]/managed[0].
+        assert_eq!(pool.init(0, [0..PAGE, 1..PAGE]), Err("invalid_frame_range"));
+        // Re-initializing WITHOUT PA 0x0 must never hand out unadmitted PA 0x0 or underflow `available`.
+        pool.init(0, core::iter::once(PAGE..2 * PAGE))
+            .expect("clean re-init");
+        assert_eq!(pool.total(), 1);
+        assert_eq!(pool.available(), 1);
+        let f = pool
+            .alloc_id(0, &AlreadyMaskedIrq, &NoopYield)
+            .expect("single frame");
+        assert_eq!(f.address, PAGE);
+        assert_eq!(pool.available(), 0);
+        assert_eq!(
+            pool.alloc_id(0, &AlreadyMaskedIrq, &NoopYield),
+            Err(FrameError::OutOfMemory)
+        );
+        assert_eq!(pool.available(), 0);
+        assert!(pool.verify_invariants().is_ok());
+
+        // Re-initializing with PA 0x0 after a duplicate_frame abort must not spuriously collide.
+        assert_eq!(pool.init(0, [0..PAGE, 0..PAGE]), Err("duplicate_frame"));
+        pool.init(0, core::iter::once(0..PAGE))
+            .expect("re-init PA 0x0 cleanly");
+        assert_eq!(pool.total(), 1);
+        assert_eq!(pool.available(), 1);
+        assert!(pool.verify_invariants().is_ok());
+
+        // Mid-loop extra-extent duplicate_frame must clear partially written extra_extents too.
+        let high_a = WINDOW;
+        let high_b = WINDOW + PAGE;
+        assert_eq!(
+            pool.init(0, [0..PAGE, high_a..high_b, high_a..high_b]),
+            Err("duplicate_frame")
+        );
+        pool.init(0, core::iter::once(high_b..high_b + PAGE))
+            .expect("re-init high extent cleanly");
+        assert_eq!(pool.total(), 1);
+        assert_eq!(pool.available(), 1);
+        let hf = pool
+            .alloc_id(0, &AlreadyMaskedIrq, &NoopYield)
+            .expect("high frame");
+        assert_eq!(hf.address, high_b);
+        assert_eq!(
+            pool.alloc_id(0, &AlreadyMaskedIrq, &NoopYield),
+            Err(FrameError::OutOfMemory)
+        );
+        assert!(pool.verify_invariants().is_ok());
     }
 }
