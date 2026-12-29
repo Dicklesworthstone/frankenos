@@ -703,5 +703,59 @@ fn drv03_refusals_change_nothing() {
         dup_disk.read(&mut dup_q, &mut dup_mem, 1, &[data(S, 1)]),
         Err(DiskError::Stopped(Anomaly::UnknownToken(Token(77))))
     );
+    // Device-writable reads/identify aliasing the private header buffer or overlapping
+    // read segments must be refused before writing headers or submitting to the queue.
+    let mut alias_disk = Disk::new(valid_info, HEADER, 4).unwrap();
+    let mut alias_mem = Mem {
+        bufs: vec![vec![0; 4 * SLOT_BYTES as usize], vec![0; 4 * S]],
+    };
+    let mut alias_q = Model::new(true, false);
+    assert_eq!(
+        alias_disk.identify(
+            &mut alias_q,
+            &mut alias_mem,
+            Data {
+                buffer: HEADER,
+                offset: 0,
+                len: fos_drv_virtio::ID_LEN,
+            },
+        ),
+        Err(DiskError::Range)
+    );
+    assert_eq!(
+        alias_disk.read(
+            &mut alias_q,
+            &mut alias_mem,
+            0,
+            &[Data {
+                buffer: HEADER,
+                offset: 0,
+                len: S as u32,
+            }],
+        ),
+        Err(DiskError::Range)
+    );
+    assert_eq!(
+        alias_disk.read(
+            &mut alias_q,
+            &mut alias_mem,
+            0,
+            &[
+                Data {
+                    buffer: DATA,
+                    offset: 0,
+                    len: 256,
+                },
+                Data {
+                    buffer: DATA,
+                    offset: 128,
+                    len: 256,
+                },
+            ],
+        ),
+        Err(DiskError::Range)
+    );
+    assert_eq!(alias_disk.in_flight(), 0);
+    assert!(alias_disk.census());
     assert!(dup_disk.census());
 }

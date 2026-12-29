@@ -409,6 +409,30 @@ fn drv02_console_and_entropy_refusals_change_nothing() {
         Err(StreamError::Stopped(StreamAnomaly::UnknownToken(Token(42))))
     );
     assert!(e_dup.census());
+    // Overlapping live inbound buffers must be refused before submitting to the queue.
+    let mut c_alias = Console::new(F_VERSION_1, &[], 4, 4).unwrap();
+    let mut p_alias = Peer::new();
+    c_alias.post(&mut p_alias.rxq, input(0, 16)).unwrap();
+    assert_eq!(
+        c_alias.post(
+            &mut p_alias.rxq,
+            Data {
+                buffer: IN,
+                offset: 8,
+                len: 16,
+            },
+        ),
+        Err(StreamError::Range)
+    );
+    assert_eq!(c_alias.posted(), 1);
+    let mut e_alias = Entropy::new(F_VERSION_1, 4).unwrap();
+    e_alias.request(&mut p_alias.rxq, input(0, 32)).unwrap();
+    assert_eq!(
+        e_alias.request(&mut p_alias.rxq, input(0, 16)),
+        Err(StreamError::Range)
+    );
+    assert_eq!(e_alias.pending(), 1);
+    assert!(c_alias.census() && e_alias.census());
     assert!(c.census() && e.census() && c2.census());
     assert_eq!(p.violations, Vec::<String>::new());
 }

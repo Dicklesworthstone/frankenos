@@ -7,7 +7,7 @@
 
 use crate::{
     Completion, Data, Direction, F_ACCESS_PLATFORM, F_VERSION_1, Queue, QueueError, Segment, Slots,
-    Token,
+    Token, data_overlaps,
 };
 
 pub const CONSOLE_F_SIZE: u64 = 1 << 0;
@@ -91,6 +91,9 @@ impl Inbound {
     fn post(&mut self, queue: &mut impl Queue, buffer: Data) -> Result<(), StreamError> {
         self.running()?;
         whole(buffer)?;
+        if self.rx.values().any(|live| data_overlaps(live, buffer)) {
+            return Err(StreamError::Range);
+        }
         let slot = self.rx.free().ok_or(StreamError::Busy)?;
         let chain = [Segment {
             buffer: buffer.buffer,

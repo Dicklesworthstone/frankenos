@@ -591,6 +591,12 @@ fn drv02_reset_forgets_chains_but_never_reuses_tokens() {
         );
         assert_eq!((ring.in_flight(), ring.free_descriptors()), (0, 8));
     }
+    // Null descriptor IOVA (`addr == 0`) must be refused without consuming descriptors.
+    assert_eq!(
+        ring.submit(&mut bus, &[desc(0, 16, true)]),
+        Err(QueueError::Refused)
+    );
+    assert_eq!((ring.in_flight(), ring.free_descriptors()), (0, 8));
     // BoundedRingQueue enforces per-buffer byte bounds and write permission before publishing.
     let region = |buf: Buffer| match buf.0 {
         0 => Some(BufferRegion {
@@ -603,6 +609,16 @@ fn drv02_reset_forgets_chains_but_never_reuses_tokens() {
             len: 64,
             writable: true,
         }),
+        2 => Some(BufferRegion {
+            iova: 0,
+            len: 64,
+            writable: true,
+        }),
+        3 => Some(BufferRegion {
+            iova: u64::MAX - 16,
+            len: 64,
+            writable: true,
+        }),
         _ => None,
     };
     let mut bq = BoundedRingQueue {
@@ -610,6 +626,18 @@ fn drv02_reset_forgets_chains_but_never_reuses_tokens() {
         dma: &mut bus,
         region,
     };
+    // Null region IOVA and wrapping region end refused before publishing.
+    for bad_buf in [Buffer(2), Buffer(3)] {
+        assert_eq!(
+            bq.submit(&[Segment {
+                buffer: bad_buf,
+                offset: 0,
+                len: 8,
+                direction: Direction::DeviceWrite,
+            }]),
+            Err(QueueError::Refused)
+        );
+    }
     // DeviceWrite into read-only Buffer(0) refused.
     assert_eq!(
         bq.submit(&[Segment {

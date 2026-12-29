@@ -859,4 +859,43 @@ fn drv04_late_completion_after_reset_frees_nothing() {
     r.peer = Peer::new();
     let current = r.send(1, &frame(2, 64));
     assert_eq!(r.nic.complete_tx(late), Ok(current));
+    // Device-writable RX buffers aliasing HEADER or overlapping a live in-flight RX buffer
+    // must be refused before clearing headers or submitting to the queue.
+    let mut alias = rig(BASIC, 1, 4, 4);
+    assert_eq!(
+        alias.nic.post_rx(
+            &mut alias.peer.rxq,
+            &mut alias.mem,
+            Data {
+                buffer: HEADER,
+                offset: 0,
+                len: RX_LEN,
+            },
+        ),
+        Err(NetError::Range)
+    );
+    alias
+        .nic
+        .post_rx(&mut alias.peer.rxq, &mut alias.mem, rx_buffer(0))
+        .unwrap();
+    assert_eq!(
+        alias
+            .nic
+            .post_rx(&mut alias.peer.rxq, &mut alias.mem, rx_buffer(0)),
+        Err(NetError::Range)
+    );
+    assert_eq!(
+        alias.nic.post_rx(
+            &mut alias.peer.rxq,
+            &mut alias.mem,
+            Data {
+                buffer: RX_POOL,
+                offset: 16,
+                len: RX_LEN,
+            },
+        ),
+        Err(NetError::Range)
+    );
+    assert_eq!(alias.nic.posted(), 1);
+    assert!(alias.nic.census());
 }

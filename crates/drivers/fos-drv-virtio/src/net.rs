@@ -10,7 +10,7 @@
 
 use crate::{
     Buffer, Completion, Data, Direction, F_ACCESS_PLATFORM, F_VERSION_1, MemError, Memory, Queue,
-    QueueError, Segment, Slots, Token,
+    QueueError, Segment, Slots, Token, data_overlaps,
 };
 
 pub const NET_F_CSUM: u64 = 1 << 0;
@@ -281,8 +281,10 @@ impl Nic {
         buffer: Data,
     ) -> Result<(), NetError> {
         self.running()?;
-        if buffer.len < self.info.rx_buffer()
+        if buffer.buffer == self.header
+            || buffer.len < self.info.rx_buffer()
             || buffer.offset.checked_add(u64::from(buffer.len)).is_none()
+            || self.rx.values().any(|live| data_overlaps(live, buffer))
         {
             return Err(NetError::Range);
         }

@@ -272,7 +272,8 @@ impl SplitRing {
             && chain.iter().all(|d| d.len != 0)
             && chain[first_writable..].iter().all(|d| d.writable)
             && chain.iter().all(|d| {
-                d.addr.checked_add(u64::from(d.len)).is_some()
+                d.addr != 0
+                    && d.addr.checked_add(u64::from(d.len)).is_some()
                     && !self.layout.overlaps_ring(d.addr, u64::from(d.len))
             });
         let writable: u64 = chain
@@ -500,6 +501,9 @@ impl<D: Dma, F: Fn(Buffer) -> Option<BufferRegion>> Queue for BoundedRingQueue<'
         }; MAX_CHAIN];
         for (desc, seg) in descs.iter_mut().zip(chain) {
             let reg = (self.region)(seg.buffer).ok_or(QueueError::Refused)?;
+            if reg.iova == 0 || reg.iova.checked_add(reg.len).is_none() {
+                return Err(QueueError::Refused);
+            }
             let writable = seg.direction == Direction::DeviceWrite;
             if writable && !reg.writable {
                 return Err(QueueError::Refused);

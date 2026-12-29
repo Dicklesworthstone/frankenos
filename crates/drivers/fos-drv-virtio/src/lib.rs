@@ -264,6 +264,10 @@ impl<T: Copy> Slots<T> {
         self.slots[..self.count].iter().flatten().map(|(t, _)| *t)
     }
 
+    pub(crate) fn values(&self) -> impl Iterator<Item = T> + '_ {
+        self.slots[..self.count].iter().flatten().map(|(_, v)| *v)
+    }
+
     /// Tokens are unique and slots past the count are free.
     pub(crate) fn census(&self) -> bool {
         let unique = self
@@ -272,6 +276,13 @@ impl<T: Copy> Slots<T> {
             .all(|(i, a)| self.tokens().skip(i + 1).all(|b| b != a));
         unique && self.slots[self.count..].iter().all(Option::is_none)
     }
+}
+
+/// Whether two caller data ranges overlap in the same DMA buffer.
+pub(crate) fn data_overlaps(a: Data, b: Data) -> bool {
+    a.buffer == b.buffer
+        && a.offset < b.offset.saturating_add(u64::from(b.len))
+        && b.offset < a.offset.saturating_add(u64::from(a.len))
 }
 
 /// Feature selection: a subset of the offer, refused without `VERSION_1`.
@@ -450,7 +461,10 @@ impl Disk {
         id: Data,
     ) -> Result<ReqId, DiskError> {
         self.running()?;
-        if id.len != ID_LEN || id.offset.checked_add(u64::from(id.len)).is_none() {
+        if id.buffer == self.header
+            || id.len != ID_LEN
+            || id.offset.checked_add(u64::from(id.len)).is_none()
+        {
             return Err(DiskError::Range);
         }
         self.submit(queue, mem, Kind::Id, 0, &[id])
@@ -475,7 +489,13 @@ impl Disk {
                     && d.offset.checked_add(u64::from(d.len)).is_some()
                     && self.info.size_max.is_none_or(|max| d.len <= max)
             });
-        if !segments_ok {
+        let write_alias = kind == Kind::Read
+            && (data.iter().any(|d| d.buffer == self.header)
+                || data
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &a)| data[i + 1..].iter().any(|&b| data_overlaps(a, b))));
+        if !segments_ok || write_alias {
             return Err(DiskError::Range);
         }
         let bytes: u64 = data.iter().map(|d| u64::from(d.len)).sum();
