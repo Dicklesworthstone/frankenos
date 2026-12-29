@@ -529,6 +529,10 @@ impl Word {
     /// One more of `what`, unless there are `most`. Someone who is already
     /// counted here (`counted`) may still join while the place closes.
     fn join(&self, key: Key, what: u64, most: u64, counted: bool) -> Result<(), VmError> {
+        self.join_before(key, what, most, counted).map(|_| ())
+    }
+
+    fn join_before(&self, key: Key, what: u64, most: u64, counted: bool) -> Result<Seen, VmError> {
         let open = |seen: Seen| seen.is(key) && (counted || seen.state() == LIVE);
         let full = |seen: Seen| {
             most <= match what {
@@ -537,7 +541,7 @@ impl Word {
             }
         };
         match self.change(|seen| (open(seen) && !full(seen)).then_some(seen.0 + what)) {
-            Ok(_) => Ok(()),
+            Ok(before) => Ok(before),
             Err(seen) if open(seen) && seen.mappings() == ALONE => Err(VmError::Busy),
             Err(seen) if open(seen) => Err(VmError::Limit),
             Err(_) => Err(VmError::Stale),
@@ -2121,6 +2125,8 @@ impl<H: Hardware> VmCore<H> {
         counted: bool,
         alone: bool,
     ) -> Result<(), VmError> {
+        let obj_cell = self.object(m.object)?;
+        let alone = alone || (!counted && obj_cell.partial_seal.load(SeqCst));
         let words = [
             (&self.space(space)?.word, space.0, MAX_SPACE_MAPPINGS),
             (
@@ -2129,20 +2135,32 @@ impl<H: Hardware> VmCore<H> {
                 MAX_REGION_MAPPINGS,
             ),
             (
-                &self.object(m.object)?.word,
+                &obj_cell.word,
                 m.object.0,
                 if alone { 1 } else { MAX_OBJECT_MAPPINGS },
             ),
         ];
+        let mut obj_before = Seen(0);
         for (done, (word, key, most)) in words.iter().enumerate() {
-            if let Err(error) = word.join(*key, MAPPING, *most as u64, counted) {
-                words[..done]
-                    .iter()
-                    .for_each(|(word, ..)| word.leave(MAPPING));
-                // The object is the last of the three.
-                let taken = alone && done == 2 && error == VmError::Limit;
-                return Err(if taken { VmError::Busy } else { error });
+            match word.join_before(*key, MAPPING, *most as u64, counted) {
+                Ok(before) => {
+                    if done == 2 {
+                        obj_before = before;
+                    }
+                }
+                Err(error) => {
+                    words[..done]
+                        .iter()
+                        .for_each(|(word, ..)| word.leave(MAPPING));
+                    // The object is the last of the three.
+                    let taken = alone && done == 2 && error == VmError::Limit;
+                    return Err(if taken { VmError::Busy } else { error });
+                }
             }
+        }
+        if !counted && obj_before.mappings() != 0 && obj_cell.partial_seal.load(SeqCst) {
+            words.iter().for_each(|(word, ..)| word.leave(MAPPING));
+            return Err(VmError::Busy);
         }
         let region = self.payer(m.region);
         region
@@ -3456,6 +3474,14 @@ impl<H: Hardware> VmCore<H> {
         // One hold is that of the fork.
         if self.space(space)?.word.read().holds() != 1 {
             return Err(VmError::Busy);
+        }
+        // A partially-sealed shared object cannot safely be mapped into two
+        // spaces at once (replace() only flushes the faulting space).
+        for m in &mappings {
+            let cell = self.object(m.object)?;
+            if !cell.is_private() && cell.partial_seal.load(SeqCst) {
+                return Err(VmError::Busy);
+            }
         }
         // Also what should be read-only: a protect may still be running.
         for m in &mappings {
