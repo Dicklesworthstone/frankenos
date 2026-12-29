@@ -363,18 +363,36 @@ fn check_method(svc: &str, om: &MethodDef, nm: &MethodDef, findings: &mut Vec<Br
                         ),
                     });
                 }
-                if op.default_value.is_some()
-                    && np.default_value.is_none()
-                    && !np.ty.is_optional()
-                {
-                    findings.push(BreakingChange {
+                match (&op.default_value, &np.default_value) {
+                    (Some(_), None) => findings.push(BreakingChange {
                         code: "RemovedParamDefault",
                         subject: format!("{mpath}({})", op.name),
                         message: format!(
                             "parameter `{}` on `{mpath}` removed its default value within same major version",
                             op.name
                         ),
-                    });
+                    }),
+                    (Some(old_def), Some(new_def)) if old_def != new_def => {
+                        findings.push(BreakingChange {
+                            code: "ChangedParamDefault",
+                            subject: format!("{mpath}({})", op.name),
+                            message: format!(
+                                "parameter `{}` on `{mpath}` changed its default value from `{old_def}` to `{new_def}` within same major version",
+                                op.name
+                            ),
+                        });
+                    }
+                    (None, Some(new_def)) if op.ty.is_optional() => {
+                        findings.push(BreakingChange {
+                            code: "ChangedParamDefault",
+                            subject: format!("{mpath}({})", op.name),
+                            message: format!(
+                                "optional parameter `{}` on `{mpath}` added default value `{new_def}` within same major version",
+                                op.name
+                            ),
+                        });
+                    }
+                    _ => {}
                 }
             }
         }

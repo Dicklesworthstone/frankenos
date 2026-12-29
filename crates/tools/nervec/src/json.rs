@@ -467,6 +467,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
+        if depth > MAX_DEPTH {
+            return Err(JsonError {
+                code: "NestingLimit",
+                message: "JSON nesting depth exceeded".to_string(),
+                offset: self.pos,
+            });
+        }
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
@@ -497,6 +504,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
+        if depth > MAX_DEPTH {
+            return Err(JsonError {
+                code: "NestingLimit",
+                message: "JSON nesting depth exceeded".to_string(),
+                offset: self.pos,
+            });
+        }
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();

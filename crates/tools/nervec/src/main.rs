@@ -24,7 +24,7 @@ use nervec::parser::{MAX_SOURCE_BYTES, parse_and_validate_bytes};
 use nervec::plane_session::PlaneSession;
 use nervec::secret_input;
 use nervec::validator::validate_binding_trace_json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -36,6 +36,16 @@ use std::time::{Duration, Instant};
 
 fn jstr(s: &str) -> JsonValue {
     JsonValue::Str(s.to_string())
+}
+
+struct CleanupDir(PathBuf);
+
+impl Drop for CleanupDir {
+    fn drop(&mut self) {
+        if let Err(e) = fs::remove_dir_all(&self.0) {
+            eprintln!("{} is left over: {e}", self.0.display());
+        }
+    }
 }
 
 fn jobj(pairs: Vec<(&str, JsonValue)>) -> JsonValue {
@@ -126,10 +136,11 @@ fn read_nerve_bounded_text(path: &PathBuf) -> Result<String, String> {
 }
 
 fn cmd_parse(args: &[String]) -> ExitCode {
-    let Some(path) = args.first().map(PathBuf::from) else {
+    if args.len() != 1 {
         eprintln!("usage: nervec parse <file.nerve>");
         return ExitCode::from(2);
-    };
+    }
+    let path = PathBuf::from(&args[0]);
     let bytes = match read_nerve_bytes(&path) {
         Ok(b) => b,
         Err(rc) => return rc,
@@ -288,7 +299,7 @@ fn cmd_method_table(args: &[String]) -> ExitCode {
 }
 
 fn cmd_check(args: &[String]) -> ExitCode {
-    if args.len() < 3 || args[0] != "--against" {
+    if args.len() != 3 || args[0] != "--against" {
         eprintln!("usage: nervec check --against <old.nerve> <new.nerve>");
         return ExitCode::from(2);
     }
@@ -380,10 +391,11 @@ fn cmd_check(args: &[String]) -> ExitCode {
 }
 
 fn cmd_validate_binding(args: &[String]) -> ExitCode {
-    let Some(path) = args.first().map(PathBuf::from) else {
+    if args.len() != 1 {
         eprintln!("usage: nervec validate-binding <trace.json>");
         return ExitCode::from(2);
-    };
+    }
+    let path = PathBuf::from(&args[0]);
     let src = match read_text(&path) {
         Ok(s) => s,
         Err(rc) => return rc,
@@ -430,7 +442,7 @@ fn cmd_validate_binding(args: &[String]) -> ExitCode {
 }
 
 fn cmd_verify_wire(args: &[String]) -> ExitCode {
-    if args.len() < 4 {
+    if args.len() != 4 {
         eprintln!("usage: nervec verify-wire <gen_dir> <ipc|mcp|cli> <method> <payload.json>");
         return ExitCode::from(2);
     }
@@ -465,7 +477,7 @@ fn cmd_verify_wire(args: &[String]) -> ExitCode {
 }
 
 fn cmd_verify_bundle(args: &[String]) -> ExitCode {
-    if args.len() < 2 || args[0] != "--dir" {
+    if args.len() != 2 || args[0] != "--dir" {
         eprintln!("usage: nervec verify-bundle --dir <generated-dir>");
         return ExitCode::from(2);
     }
@@ -533,7 +545,7 @@ fn cmd_verify_bundle(args: &[String]) -> ExitCode {
 }
 
 fn cmd_verify_parity(args: &[String]) -> ExitCode {
-    if args.len() < 2 || args[0] != "--socket" {
+    if args.len() != 2 || args[0] != "--socket" {
         eprintln!("usage: nervec verify-parity --socket <path.sock>");
         return ExitCode::from(2);
     }
@@ -584,7 +596,7 @@ fn cmd_verify_parity(args: &[String]) -> ExitCode {
 }
 
 fn cmd_contract_kit(args: &[String]) -> ExitCode {
-    let nerve_dir = if args.len() >= 2 && args[0] == "--nerve-dir" {
+    let nerve_dir = if args.len() == 2 && args[0] == "--nerve-dir" {
         PathBuf::from(&args[1])
     } else if args.is_empty() {
         PathBuf::from("nerve")
@@ -710,7 +722,7 @@ fn cmd_judge_replies(args: &[String]) -> ExitCode {
 }
 
 fn cmd_retry_matrix(args: &[String]) -> ExitCode {
-    if args.len() < 2 || args[0] != "--socket" {
+    if args.len() != 2 || args[0] != "--socket" {
         eprintln!("usage: nervec retry-matrix --socket <path.sock>");
         return ExitCode::from(2);
     }
@@ -777,18 +789,26 @@ fn cmd_hosted_sample(args: &[String]) -> ExitCode {
             eprintln!("--serve needs a lifetime pipe on stdin");
             return ExitCode::from(2);
         }
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = PathBuf::from(format!("/tmp/nervec-{}-{stamp}", std::process::id()));
-        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir) {
-            eprintln!("could not create a private sample directory: {e}");
-            return ExitCode::from(7);
-        }
-        let path = dir.join("lease.sock");
+        let make_private_dir = || -> Result<PathBuf, ExitCode> {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let dir = PathBuf::from(format!("/tmp/nervec-{}-{stamp}", std::process::id()));
+            if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir) {
+                eprintln!("could not create a private sample directory: {e}");
+                return Err(ExitCode::from(7));
+            }
+            Ok(dir)
+        };
 
         if args.len() == 1 {
+            let dir = match make_private_dir() {
+                Ok(dir) => dir,
+                Err(rc) => return rc,
+            };
+            let _cleanup = CleanupDir(dir.clone());
+            let path = dir.join("lease.sock");
             let _service = match start_cli_lease_sample(&path) {
                 Ok(server) => server,
                 Err(e) => {
@@ -864,7 +884,11 @@ fn cmd_hosted_sample(args: &[String]) -> ExitCode {
                 }
                 "--epoch" => {
                     i += 1;
-                    let Some(ep) = args.get(i).and_then(|s| parse_canonical_u64_str(s).ok()) else {
+                    let Some(ep) = args
+                        .get(i)
+                        .and_then(|s| parse_canonical_u64_str(s).ok())
+                        .filter(|&v| v >= 1)
+                    else {
                         eprintln!("--epoch requires a positive integer");
                         return ExitCode::from(2);
                     };
@@ -877,6 +901,10 @@ fn cmd_hosted_sample(args: &[String]) -> ExitCode {
                         Err(refused) => return refused,
                     };
                 }
+                other if other == "--session-secret" || other.starts_with("--session-secret=") => {
+                    eprintln!("{}", secret_input::not_an_option("--session-secret"));
+                    return ExitCode::from(2);
+                }
                 "--clock-ms" => {
                     i += 1;
                     let Some(ms) = args.get(i).and_then(|s| parse_canonical_u64_str(s).ok()) else {
@@ -885,13 +913,19 @@ fn cmd_hosted_sample(args: &[String]) -> ExitCode {
                     };
                     cfg.clock_ms = Some(ms);
                 }
-                other => {
-                    eprintln!("unknown --serve option `{other}`");
+                _ => {
+                    eprintln!("unknown --serve option");
                     return ExitCode::from(2);
                 }
             }
             i += 1;
         }
+        let dir = match make_private_dir() {
+            Ok(dir) => dir,
+            Err(rc) => return rc,
+        };
+        let _cleanup = CleanupDir(dir.clone());
+        let path = dir.join("lease.sock");
         let session_label = cfg
             .session
             .clone()
@@ -951,13 +985,10 @@ fn cmd_hosted_sample(args: &[String]) -> ExitCode {
 
 fn cmd_fos(args: &[String]) -> ExitCode {
     let mut nerve_path = None;
-    let mut narrow = false;
-    let mut read_foreign_stdin = false;
-    let mut fos_args: Vec<String> = Vec::new();
-    let mut positional = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--" => break,
             "--nerve" => {
                 i += 1;
                 let Some(p) = args.get(i).filter(|p| !p.starts_with("--")) else {
@@ -969,9 +1000,69 @@ fn cmd_fos(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
+            flag if nervec::fos_cli::option_takes_value(flag)
+                || matches!(flag, "--plane-socket" | "--principal") =>
+            {
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let lease_src = nerve_path.as_ref().map(read_nerve_bounded_text).transpose();
+    let lease_src = match lease_src {
+        Ok(src) => src,
+        Err(why) => {
+            eprintln!("{why}");
+            return ExitCode::from(2);
+        }
+    };
+    let source = lease_src
+        .as_deref()
+        .unwrap_or(include_str!("../../../../nerve/lease.nerve"));
+    let mut dynamic_value_flags = BTreeSet::new();
+    if let Ok(iface) = parse_and_validate_bytes(source.as_bytes()) {
+        for svc in &iface.services {
+            for m in &svc.methods {
+                for p in &m.params {
+                    if p.ty.wire_encoding() != "boolean" {
+                        let flag = format!("--{}", p.name.replace('_', "-"));
+                        if p.ty.is_secret() {
+                            dynamic_value_flags.insert(format!("{flag}-file"));
+                        }
+                        dynamic_value_flags.insert(flag);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut narrow = false;
+    let mut read_foreign_stdin = false;
+    let mut fos_args: Vec<String> = Vec::new();
+    let mut positional = Vec::new();
+    let mut after_double_dash = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        if after_double_dash {
+            fos_args.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--" => {
+                after_double_dash = true;
+                fos_args.push("--".into());
+            }
+            "--nerve" => {
+                i += 1;
+            }
             "--narrow-clearance" if !narrow => narrow = true,
             "--read-foreign-stdin" if !read_foreign_stdin => read_foreign_stdin = true,
-            flag if nervec::fos_cli::option_takes_value(flag) => {
+            flag if nervec::fos_cli::option_takes_value(flag)
+                || matches!(flag, "--plane-socket" | "--principal")
+                || dynamic_value_flags.contains(flag) =>
+            {
                 fos_args.push(flag.into());
                 i += 1;
                 // Keep a misplaced control flag visible to the runtime so
@@ -989,17 +1080,6 @@ fn cmd_fos(args: &[String]) -> ExitCode {
         }
         i += 1;
     }
-    let lease_src = nerve_path.as_ref().map(read_nerve_bounded_text).transpose();
-    let lease_src = match lease_src {
-        Ok(src) => src,
-        Err(why) => {
-            eprintln!("{why}");
-            return ExitCode::from(2);
-        }
-    };
-    let source = lease_src
-        .as_deref()
-        .unwrap_or(include_str!("../../../../nerve/lease.nerve"));
     let mut rt = match FosRuntime::from_nerve(source, narrow) {
         Ok(r) => r,
         Err(e) => {
@@ -1281,38 +1361,42 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
             ExitCode::from(2),
         );
     }
+    let invalid_params = |id: JsonValue, msg: &str| {
+        finish_json(
+            &jobj(vec![
+                ("jsonrpc", jstr("2.0")),
+                ("id", id),
+                (
+                    "error",
+                    jobj(vec![
+                        ("code", JsonValue::Int(-32602)),
+                        ("message", jstr(msg)),
+                    ]),
+                ),
+            ]),
+            ExitCode::from(2),
+        )
+    };
     let Some(params) = rpc.get("params").and_then(JsonValue::as_object) else {
-        return ExitCode::from(2);
+        return invalid_params(rpc_id, "params must be a JSON object");
     };
     let Some(tool_name) = params.get("name").and_then(JsonValue::as_str) else {
-        return ExitCode::from(2);
+        return invalid_params(rpc_id, "params.name must be a string");
     };
     let Some(arguments) = params.get("arguments").and_then(JsonValue::as_object) else {
-        return ExitCode::from(2);
+        return invalid_params(rpc_id, "params.arguments must be a JSON object");
     };
     let ctx = match params.get("context") {
         None | Some(JsonValue::Null) => BTreeMap::new(),
         Some(JsonValue::Object(map)) => map.clone(),
         Some(_) => {
-            return finish_json(
-                &jobj(vec![
-                    ("jsonrpc", jstr("2.0")),
-                    ("id", rpc_id),
-                    (
-                        "error",
-                        jobj(vec![
-                            ("code", JsonValue::Int(-32602)),
-                            ("message", jstr("params.context must be a JSON object")),
-                        ]),
-                    ),
-                ]),
-                ExitCode::from(2),
-            );
+            return invalid_params(rpc_id, "params.context must be a JSON object");
         }
     };
 
     let mut method_name: Option<String> = None;
     let mut declared_effect: Option<String> = None;
+    let mut supports_dry_run = false;
     let mut is_declared_nerve_method = false;
     if let Some(tools) = mcp_tools_doc.get("tools").and_then(JsonValue::as_array) {
         for tool in tools {
@@ -1325,6 +1409,11 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
                     .get("effect")
                     .and_then(JsonValue::as_str)
                     .map(str::to_string);
+                supports_dry_run = tool
+                    .get("inputSchema")
+                    .and_then(|s| s.get("properties"))
+                    .and_then(|p| p.get("dry_run"))
+                    .is_some();
                 is_declared_nerve_method = true;
                 break;
             }
@@ -1459,8 +1548,9 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
             "acquire" | "revoke" | "approve_challenge" | "batch" | "compact" | "complete_sync"
         ),
     };
-    let is_mutation =
-        method_mutates && arguments.get("dry_run").and_then(JsonValue::as_bool) != Some(true);
+    let dry_run_requested =
+        supports_dry_run && arguments.get("dry_run").and_then(JsonValue::as_bool) == Some(true);
+    let is_mutation = method_mutates && !dry_run_requested;
     let frame = jobj(frame_pairs);
 
     let emit_mcp = |rpc_id: JsonValue, env: JsonValue| -> ExitCode {
@@ -1708,6 +1798,18 @@ fn cmd_approve_challenge(args: &[String]) -> ExitCode {
                 } else {
                     session_secret = secret;
                 }
+            }
+            option @ ("--session-mac" | "--session-secret") => {
+                eprintln!("{}", secret_input::not_an_option(option));
+                return ExitCode::from(2);
+            }
+            other if other.starts_with("--session-mac=") => {
+                eprintln!("{}", secret_input::not_an_option("--session-mac"));
+                return ExitCode::from(2);
+            }
+            other if other.starts_with("--session-secret=") => {
+                eprintln!("{}", secret_input::not_an_option("--session-secret"));
+                return ExitCode::from(2);
             }
             _ => {
                 eprintln!("unknown approve-challenge option");
@@ -1974,17 +2076,58 @@ fn cmd_wait_child(args: &[String]) -> ExitCode {
 
     // Read while the child runs. It could not end with more to say than a pipe holds.
     let stdout_pipe = child.stdout.take();
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        stdout_pipe
+        let res = stdout_pipe
             .map_or(Ok(0), |mut pipe| pipe.read_to_end(&mut bytes))
-            .map(|_| bytes)
+            .map(|_| bytes);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "receiver may already have returned on WAIT_INTERRUPTED_DEADLINE"
+        )]
+        let _ = stdout_tx.send(res);
     });
 
     if kill_sigkill && let Err(e) = child.kill() {
         eprintln!("wait-child: the child cannot be killed: {e}");
         return ExitCode::from(16);
     }
+
+    let make_deadline_env = |pid: u32| {
+        jobj(vec![
+            ("ok", JsonValue::Bool(false)),
+            ("tool_version", jstr(FOS_TOOL_VERSION)),
+            ("data", JsonValue::Null),
+            (
+                "meta",
+                jobj(vec![
+                    ("schema", jstr("fos.wait.child.v1")),
+                    ("anchor", jstr("hosted-live-cut-1")),
+                    ("embedding", jstr("Hosted")),
+                    ("child_pid", jstr(&pid.to_string())),
+                ]),
+            ),
+            ("warnings", JsonValue::Array(Vec::new())),
+            ("commands", JsonValue::Array(Vec::new())),
+            (
+                "error",
+                jobj(vec![
+                    ("code", jstr("WAIT_INTERRUPTED_DEADLINE")),
+                    ("class", jstr("deadline")),
+                    (
+                        "message",
+                        jstr(
+                            "wait exceeded deadline without re-launching child; wait again on its handle",
+                        ),
+                    ),
+                    ("wrote", jstr("none")),
+                    ("retryable", JsonValue::Bool(true)),
+                    ("fix", JsonValue::Array(vec![])),
+                ]),
+            ),
+        ])
+    };
 
     let started = Instant::now();
     let status = loop {
@@ -1999,39 +2142,7 @@ fn cmd_wait_child(args: &[String]) -> ExitCode {
                         eprintln!("wait-child: the child cannot be ended: {e}");
                         return ExitCode::from(16);
                     }
-                    let env = jobj(vec![
-                        ("ok", JsonValue::Bool(false)),
-                        ("tool_version", jstr(FOS_TOOL_VERSION)),
-                        ("data", JsonValue::Null),
-                        (
-                            "meta",
-                            jobj(vec![
-                                ("schema", jstr("fos.wait.child.v1")),
-                                ("anchor", jstr("hosted-live-cut-1")),
-                                ("embedding", jstr("Hosted")),
-                                ("child_pid", jstr(&pid.to_string())),
-                            ]),
-                        ),
-                        ("warnings", JsonValue::Array(Vec::new())),
-                        ("commands", JsonValue::Array(Vec::new())),
-                        (
-                            "error",
-                            jobj(vec![
-                                ("code", jstr("WAIT_INTERRUPTED_DEADLINE")),
-                                ("class", jstr("deadline")),
-                                (
-                                    "message",
-                                    jstr(
-                                        "wait exceeded deadline without re-launching child; wait again on its handle",
-                                    ),
-                                ),
-                                ("wrote", jstr("none")),
-                                ("retryable", JsonValue::Bool(true)),
-                                ("fix", JsonValue::Array(vec![])),
-                            ]),
-                        ),
-                    ]);
-                    return emit_env(8, env);
+                    return emit_env(8, make_deadline_env(pid));
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -2039,9 +2150,36 @@ fn cmd_wait_child(args: &[String]) -> ExitCode {
         }
     };
 
-    let Ok(Ok(out_bytes)) = reader.join() else {
-        eprintln!("wait-child: the output of the child cannot be read");
-        return ExitCode::from(16);
+    let out_bytes = if let Some(limit_ms) = timeout_ms {
+        let rem = Duration::from_millis(limit_ms).saturating_sub(started.elapsed());
+        match stdout_rx.recv_timeout(rem) {
+            Ok(Ok(bytes)) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "reader thread already sent its final buffer before exiting"
+                )]
+                let _ = reader.join();
+                bytes
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return emit_env(8, make_deadline_env(child.id()));
+            }
+            _ => {
+                eprintln!("wait-child: the output of the child cannot be read");
+                return ExitCode::from(16);
+            }
+        }
+    } else {
+        let Ok(Ok(bytes)) = stdout_rx.recv() else {
+            eprintln!("wait-child: the output of the child cannot be read");
+            return ExitCode::from(16);
+        };
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "reader thread already sent its final buffer before exiting"
+        )]
+        let _ = reader.join();
+        bytes
     };
     let out_text = String::from_utf8_lossy(&out_bytes).into_owned();
     let child_exit = status
@@ -2126,6 +2264,7 @@ fn run_fos_workspace_self_test(
     hosted_plane_override: Option<PathBuf>,
     with_agt03: bool,
 ) -> Result<JsonValue, String> {
+    use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -2142,16 +2281,11 @@ fn run_fos_workspace_self_test(
         "fos-nervec-workspace-self-test-{}-{stamp}",
         std::process::id()
     ));
-    fs::create_dir_all(&tmp_root).map_err(|e| format!("mkdir tmp failed: {e}"))?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&tmp_root)
+        .map_err(|e| format!("mkdir tmp failed: {e}"))?;
 
-    struct CleanupDir(PathBuf);
-    impl Drop for CleanupDir {
-        fn drop(&mut self) {
-            if let Err(e) = fs::remove_dir_all(&self.0) {
-                eprintln!("{} is left over: {e}", self.0.display());
-            }
-        }
-    }
     let _cleanup = CleanupDir(tmp_root.clone());
 
     // -------------------------------------------------------------------------
@@ -2395,8 +2529,11 @@ service Telemetry {
         while !srv_stop.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let limited = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let Ok(cloned) = limited.and_then(|()| stream.try_clone()) else {
+                    let ready_io = stream
+                        .set_nonblocking(false)
+                        .and_then(|()| stream.set_read_timeout(Some(Duration::from_secs(2))))
+                        .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(2))));
+                    let Ok(cloned) = ready_io.and_then(|()| stream.try_clone()) else {
                         continue;
                     };
                     let mut line = String::new();
@@ -2456,10 +2593,29 @@ service Telemetry {
         }
     });
 
-    // Ends the peer. The report of a failed step says if the peer had failed as well.
-    let stop_peer = |peer: std::thread::JoinHandle<()>| {
-        stop_flag.store(true, Ordering::SeqCst);
-        peer.join().map_or("; the mock peer panicked", |()| "")
+    // RAII guard declared after `_cleanup` so any early `?` stops and joins the peer
+    // thread before `tmp_root` is removed.
+    struct PeerGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl PeerGuard {
+        fn stop_and_join(&mut self) -> &'static str {
+            self.stop.store(true, Ordering::SeqCst);
+            match self.handle.take() {
+                Some(peer) => peer.join().map_or("; the mock peer panicked", |()| ""),
+                None => "",
+            }
+        }
+    }
+    impl Drop for PeerGuard {
+        fn drop(&mut self) {
+            self.stop_and_join();
+        }
+    }
+    let mut peer_guard = PeerGuard {
+        stop: Arc::clone(&stop_flag),
+        handle: Some(srv_thread),
     };
 
     let mock_sock_str = mock_sock.to_string_lossy().into_owned();
@@ -2482,7 +2638,7 @@ service Telemetry {
         ],
     )?;
     if rc != 0 {
-        let peer = stop_peer(srv_thread);
+        let peer = peer_guard.stop_and_join();
         return Err(format!(
             "Suite A telemetry snapshot live failed rc={rc}: {out}{peer}"
         ));
@@ -2507,7 +2663,7 @@ service Telemetry {
             .and_then(JsonValue::as_bool)
             != Some(true)
     {
-        let peer = stop_peer(srv_thread);
+        let peer = peer_guard.stop_and_join();
         return Err(format!(
             "Suite A telemetry snapshot wire mismatch: {out}{peer}"
         ));
@@ -2535,7 +2691,7 @@ service Telemetry {
         ],
     )?;
     if rc != 0 {
-        let peer = stop_peer(srv_thread);
+        let peer = peer_guard.stop_and_join();
         return Err(format!(
             "Suite A telemetry reset dry-run TOON failed rc={rc}: {out}{peer}"
         ));
@@ -2565,7 +2721,7 @@ service Telemetry {
         ],
     )?;
     if rc != 11 {
-        let peer = stop_peer(srv_thread);
+        let peer = peer_guard.stop_and_join();
         return Err(format!(
             "Suite A ignored dry run expected exit 11, got {rc}: {out}{peer}"
         ));
@@ -2594,7 +2750,7 @@ service Telemetry {
         ],
     )?;
     if rc != 11 {
-        let peer = stop_peer(srv_thread);
+        let peer = peer_guard.stop_and_join();
         return Err(format!(
             "Suite A dropped live mutation expected exit 11, got {rc}: {out}{peer}"
         ));
@@ -2622,7 +2778,7 @@ service Telemetry {
         ],
     )?;
     if rc_old != 2 {
-        let peer = stop_peer(srv_thread);
+        let peer = peer_guard.stop_and_join();
         return Err(format!(
             "Suite A v4 evolution: removed v3 method should exit 2, got {rc_old}{peer}"
         ));
@@ -2647,7 +2803,7 @@ service Telemetry {
             "json",
         ],
     )?;
-    let peer = stop_peer(srv_thread);
+    let peer = peer_guard.stop_and_join();
     if !peer.is_empty() {
         return Err(format!("Suite A is over{peer}"));
     }
@@ -2751,6 +2907,8 @@ service Telemetry {
         ));
     }
 
+    let stderr_log = fs::File::create(tmp_root.join("hosted-plane.stderr"))
+        .map_err(|e| format!("create hosted-plane stderr log: {e}"))?;
     let mut serve_child = Command::new(&hosted_plane_bin)
         .args([
             "workspace-serve",
@@ -2762,19 +2920,25 @@ service Telemetry {
             "60",
         ])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::from(stderr_log))
         .spawn()
         .map_err(|e| format!("spawn hosted-plane workspace-serve failed: {e}"))?;
 
-    struct KillChild(std::process::Child);
+    struct KillChild {
+        child: std::process::Child,
+        drainer: Option<std::thread::JoinHandle<()>>,
+    }
     impl Drop for KillChild {
         #[expect(
             clippy::let_underscore_must_use,
             reason = "both fail only if somebody has waited for the process already"
         )]
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(handle) = self.drainer.take() {
+                let _ = handle.join();
+            }
         }
     }
 
@@ -2782,15 +2946,39 @@ service Telemetry {
         .stdout
         .take()
         .ok_or_else(|| "hosted-plane stdout missing".to_string())?;
-    let _serve_guard = KillChild(serve_child);
-    let mut ready_line = String::new();
-    let mut ready_reader = BufReader::new(stdout_pipe);
-    let ready_n = ready_reader
-        .read_line(&mut ready_line)
-        .map_err(|e| format!("read workspace.serve.ready failed: {e}"))?;
-    if ready_n == 0 {
-        return Err("hosted-plane exited before printing workspace.serve.ready".into());
-    }
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let stdout_drainer = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout_pipe);
+        let mut first = String::new();
+        let res = reader
+            .read_line(&mut first)
+            .map_err(|e| format!("read workspace.serve.ready failed: {e}"))
+            .and_then(|n| {
+                if n == 0 {
+                    Err("hosted-plane exited before printing workspace.serve.ready".into())
+                } else {
+                    Ok(first)
+                }
+            });
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "receiver may already have timed out waiting for readiness"
+        )]
+        let _ = ready_tx.send(res);
+        let mut sink = std::io::sink();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "drain remaining server stdout until EOF on shutdown"
+        )]
+        let _ = std::io::copy(&mut reader, &mut sink);
+    });
+    let _serve_guard = KillChild {
+        child: serve_child,
+        drainer: Some(stdout_drainer),
+    };
+    let ready_line = ready_rx
+        .recv_timeout(Duration::from_secs(15))
+        .map_err(|e| format!("timed out waiting for workspace.serve.ready: {e}"))??;
     let ready_json =
         parse_json(ready_line.trim()).map_err(|e| format!("parse ready json: {e:?}"))?;
     if ready_json.get("event").and_then(JsonValue::as_str) != Some("workspace.serve.ready") {
@@ -3303,7 +3491,16 @@ fn cmd_fos_workspace_self_test(args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args = Vec::new();
+    for raw in env::args_os().skip(1) {
+        match raw.into_string() {
+            Ok(s) => args.push(s),
+            Err(_) => {
+                eprintln!("nervec: non-UTF-8 command-line argument");
+                return ExitCode::from(2);
+            }
+        }
+    }
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
             "usage: nervec <parse|generate|check|method-table|validate-binding|verify-wire|verify-bundle|verify-parity|contract-kit|judge-replies|retry-matrix|fos|fos-scenario|fos-workspace-self-test|fos-verify-stream|hosted-sample|mcp-call|approve-challenge|wait-child> ..."

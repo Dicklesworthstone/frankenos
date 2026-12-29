@@ -1049,6 +1049,15 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
                 m.name
             )));
         }
+        if m.params
+            .iter()
+            .any(|p| holds_secret(&p.ty) && p.default_value.is_some())
+        {
+            diags.push(of(format!(
+                "`{}` cannot give a secret parameter a default value",
+                m.name
+            )));
+        }
     }
 
     for r in &iface.records {
@@ -1081,6 +1090,11 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
         }
     }
 
+    let enum_map: BTreeMap<&str, &EnumDef> = iface
+        .enums
+        .iter()
+        .map(|e| (e.name.as_str(), e))
+        .collect();
     let record_map: BTreeMap<&str, &RecordDef> = iface
         .records
         .iter()
@@ -1150,7 +1164,7 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
                 }
                 check_type(&p.ty, p.span, Some(&m.name), &mut diags);
                 if let Some(ref def_val) = p.default_value
-                    && let Err(msg) = validate_default_value(&p.ty, def_val)
+                    && let Err(msg) = validate_default_value(&p.ty, def_val, &enum_map, &record_map)
                 {
                     diags.push(Diagnostic {
                         code: "InvalidDefaultValue",
@@ -1223,14 +1237,40 @@ fn is_canonical_signed(s: &str) -> bool {
     is_canonical_unsigned(digits)
 }
 
-fn validate_default_value(ty: &TypeExpr, val: &str) -> Result<(), String> {
+fn validate_default_value(
+    ty: &TypeExpr,
+    val: &str,
+    enums: &BTreeMap<&str, &EnumDef>,
+    records: &BTreeMap<&str, &RecordDef>,
+) -> Result<(), String> {
     let base = match ty {
         TypeExpr::Option(inner) => inner.as_ref(),
         other => other,
     };
     let TypeExpr::Named(name) = base else {
-        return Ok(());
+        return Err(format!(
+            "default values are not supported for `{}`",
+            ty.canonical_name()
+        ));
     };
+    if name.ends_with("Handle") {
+        return Err(format!(
+            "capability handle `{name}` cannot declare a literal default value"
+        ));
+    }
+    if records.contains_key(name.as_str()) {
+        return Err(format!(
+            "record `{name}` cannot declare a scalar literal default value"
+        ));
+    }
+    if let Some(enum_def) = enums.get(name.as_str()) {
+        if enum_def.variants.iter().any(|v| v == val) {
+            return Ok(());
+        }
+        return Err(format!(
+            "default `{val}` is not a declared variant of enum `{name}`"
+        ));
+    }
     let valid = match name.as_str() {
         "u8" => is_canonical_unsigned(val) && val.parse::<u8>().is_ok(),
         "u16" => is_canonical_unsigned(val) && val.parse::<u16>().is_ok(),

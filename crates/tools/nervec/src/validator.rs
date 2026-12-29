@@ -190,6 +190,7 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
                 || advice_text.contains("fos_lease_revoke")
                 || advice_text.contains("resend");
             if exit_code != Some(11)
+                || (!class.is_empty() && class != "unknown_outcome")
                 || wrote != "unknown"
                 || retryable == Some(true)
                 || advises_resend
@@ -198,9 +199,22 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
                     code: "ResendAfterUnknownOutcome",
                     step: idx,
                     invariant: "FOS-INV-21",
-                    message: "unknown dispatch outcome must exit 11 with wrote=unknown, retryable=false, and status/probe advice only".to_string(),
+                    message: "unknown dispatch outcome must exit 11 with class=unknown_outcome, wrote=unknown, retryable=false, and status/probe advice only".to_string(),
                 });
             }
+        }
+        if (kind == "challenge" || exit_code == Some(91) || class == "challenge")
+            && (exit_code != Some(91)
+                || class != "challenge"
+                || wrote != "none"
+                || retryable != Some(false))
+        {
+            violations.push(BindingViolation {
+                code: "InvalidChallengeDisposition",
+                step: idx,
+                invariant: "FOS-INV-21",
+                message: "real approval challenge must return exit 91, class=challenge, wrote=none, retryable=false".to_string(),
+            });
         }
         if exit_code == Some(6) {
             let cause = map
@@ -555,20 +569,7 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
                 }
             }
 
-            "challenge" => {
-                if exit_code != Some(91)
-                    || class != "challenge"
-                    || wrote != "none"
-                    || retryable != Some(false)
-                {
-                    violations.push(BindingViolation {
-                        code: "InvalidChallengeDisposition",
-                        step: idx,
-                        invariant: "FOS-INV-21",
-                        message: "real approval challenge must return exit 91, class=challenge, wrote=none, retryable=false".to_string(),
-                    });
-                }
-            }
+            "challenge" => {}
 
             "child_wait" => {
                 let completed =

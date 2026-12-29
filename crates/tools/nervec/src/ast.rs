@@ -80,7 +80,9 @@ impl TypeExpr {
     pub fn is_secret(&self) -> bool {
         match self {
             Self::Named(name) => name == "SecretText",
-            Self::Option(inner) => inner.is_secret(),
+            Self::Option(inner) => {
+                matches!(inner.as_ref(), Self::Named(name) if name == "SecretText")
+            }
             _ => false,
         }
     }

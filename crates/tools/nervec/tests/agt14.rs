@@ -629,4 +629,351 @@ fn fos_ipel_missing_intent_cannot_authorize_retry() {
         );
         assert_eq!(resume(&mut lab, &file, 5), Action::Abstain);
     }
+
+    nervec_wave2_regressions();
+}
+
+fn jstr(s: &str) -> JsonValue {
+    JsonValue::Str(s.to_string())
+}
+
+fn jobj(entries: Vec<(&str, JsonValue)>) -> JsonValue {
+    let mut map = std::collections::BTreeMap::new();
+    for (k, v) in entries {
+        map.insert(k.to_string(), v);
+    }
+    JsonValue::Object(map)
+}
+
+fn nervec_wave2_regressions() {
+    exit_11_catches_mixed_status_and_mutator_or_safe_alt_or_commands();
+    fos_inv_38_and_degradation_and_pagination_hardening();
+    parser_rejects_secret_defaults_and_invalid_typed_defaults();
+    validator_catches_exit11_class_mismatch_and_non_challenge_kind_exit91();
+}
+
+fn ok_envelope() -> JsonValue {
+    jobj(vec![
+        ("ok", JsonValue::Bool(true)),
+        ("tool_version", jstr("fos 1.0.0")),
+        ("data", jobj(vec![])),
+        (
+            "meta",
+            jobj(vec![
+                ("schema", jstr("fos.lease.list.v1")),
+                ("anchor", jstr("cut-1")),
+            ]),
+        ),
+        ("warnings", JsonValue::Array(vec![])),
+        ("commands", JsonValue::Array(vec![])),
+    ])
+}
+
+fn unknown_outcome_envelope(
+    fix: Vec<JsonValue>,
+    safe_alt: Option<JsonValue>,
+    commands: Vec<JsonValue>,
+) -> JsonValue {
+    let mut err_fields = vec![
+        ("code", jstr("REPLY_LOST_UNKNOWN")),
+        ("class", jstr("unknown_outcome")),
+        ("message", jstr("lost reply; do not resend")),
+        ("wrote", jstr("unknown")),
+        ("retryable", JsonValue::Bool(false)),
+        ("fix", JsonValue::Array(fix)),
+    ];
+    if let Some(alt) = safe_alt {
+        err_fields.push(("safe_alternative", alt));
+    }
+    jobj(vec![
+        ("ok", JsonValue::Bool(false)),
+        ("tool_version", jstr("fos 1.0.0")),
+        ("data", JsonValue::Null),
+        (
+            "meta",
+            jobj(vec![
+                ("schema", jstr("fos.lease.acquire.v1")),
+                ("anchor", jstr("cut-1")),
+            ]),
+        ),
+        ("warnings", JsonValue::Array(vec![])),
+        ("commands", JsonValue::Array(commands)),
+        ("error", jobj(err_fields)),
+    ])
+}
+
+fn r0_cmd(cmd: &str, rationale: &str) -> JsonValue {
+    jobj(vec![
+        ("command", jstr(cmd)),
+        ("rationale", jstr(rationale)),
+        ("effect", jstr("R0")),
+        ("destructive", JsonValue::Bool(false)),
+    ])
+}
+
+fn exit_11_catches_mixed_status_and_mutator_or_safe_alt_or_commands() {
+    let good = unknown_outcome_envelope(
+        vec![r0_cmd(
+            "fos lease status --operation acquire --idempotency-key <key>",
+            "Do not resend; query status first",
+        )],
+        None,
+        vec![],
+    );
+    nervec::contract_kit::validate_agent_envelope(&good, &[])
+        .expect("status-only exit 11 must pass");
+
+    let mixed_fix = unknown_outcome_envelope(
+        vec![
+            r0_cmd("fos lease status --idempotency-key <key>", "Check"),
+            r0_cmd("fos lease acquire src/a", "Retry if missing"),
+        ],
+        None,
+        vec![],
+    );
+    assert_eq!(
+        nervec::contract_kit::validate_agent_envelope(&mixed_fix, &[])
+            .unwrap_err()
+            .code,
+        "RESEND_ADVICE_FORBIDDEN"
+    );
+
+    let via_alt = unknown_outcome_envelope(
+        vec![r0_cmd("fos lease status --idempotency-key <key>", "Check")],
+        Some(r0_cmd("fos lease revoke lease-1", "Retry revoke")),
+        vec![],
+    );
+    assert_eq!(
+        nervec::contract_kit::validate_agent_envelope(&via_alt, &[])
+            .unwrap_err()
+            .code,
+        "RESEND_ADVICE_FORBIDDEN"
+    );
+
+    let via_cmds = unknown_outcome_envelope(
+        vec![r0_cmd("fos lease status --idempotency-key <key>", "Check")],
+        None,
+        vec![r0_cmd("fos_lease_acquire src/a", "Retry acquire")],
+    );
+    assert_eq!(
+        nervec::contract_kit::validate_agent_envelope(&via_cmds, &[])
+            .unwrap_err()
+            .code,
+        "RESEND_ADVICE_FORBIDDEN"
+    );
+}
+
+fn fos_inv_38_and_degradation_and_pagination_hardening() {
+    let canary = "CANARY_SECRET_771";
+
+    let mut leak_tv = ok_envelope();
+    if let JsonValue::Object(ref mut m) = leak_tv {
+        m.insert("tool_version".into(), jstr(&format!("fos {canary}")));
+    }
+    assert_eq!(
+        nervec::contract_kit::validate_agent_envelope(&leak_tv, &[canary])
+            .unwrap_err()
+            .code,
+        "FOS_INV_38_SURFACE_LEAK"
+    );
+
+    let mut leak_meta = ok_envelope();
+    if let JsonValue::Object(ref mut m) = leak_meta
+        && let Some(JsonValue::Object(meta)) = m.get_mut("meta")
+    {
+        meta.insert("note".into(), jstr(canary));
+    }
+    assert_eq!(
+        nervec::contract_kit::validate_agent_envelope(&leak_meta, &[canary])
+            .unwrap_err()
+            .code,
+        "FOS_INV_38_SURFACE_LEAK"
+    );
+
+    let mut leak_code = unknown_outcome_envelope(vec![], None, vec![]);
+    if let JsonValue::Object(ref mut m) = leak_code
+        && let Some(JsonValue::Object(err)) = m.get_mut("error")
+    {
+        err.insert("code".into(), jstr(&format!("ERR_{canary}")));
+    }
+    assert_eq!(
+        nervec::contract_kit::validate_agent_envelope(&leak_code, &[canary])
+            .unwrap_err()
+            .code,
+        "FOS_INV_38_ERROR_LEAK"
+    );
+
+    let mut blank_deg = ok_envelope();
+    if let JsonValue::Object(ref mut m) = blank_deg
+        && let Some(JsonValue::Object(meta)) = m.get_mut("meta")
+    {
+        meta.insert("requested_mode".into(), jstr("toon"));
+        meta.insert("realized_mode".into(), jstr("json"));
+        meta.insert("degradation_reason".into(), jstr("   "));
+    }
+    assert_eq!(
+        nervec::contract_kit::validate_agent_envelope(&blank_deg, &[])
+            .unwrap_err()
+            .code,
+        "MISSING_DEGRADATION_REASON"
+    );
+
+    let mut good_meta_page = ok_envelope();
+    if let JsonValue::Object(ref mut m) = good_meta_page
+        && let Some(JsonValue::Object(meta)) = m.get_mut("meta")
+    {
+        meta.insert(
+            "page".into(),
+            jobj(vec![
+                ("returned", JsonValue::Int(2)),
+                ("total", JsonValue::Int(5)),
+                ("truncated", JsonValue::Bool(true)),
+            ]),
+        );
+    }
+    nervec::contract_kit::validate_agent_envelope(&good_meta_page, &[])
+        .expect("valid meta.page passes");
+
+    for bad_page in [
+        jobj(vec![
+            ("returned", JsonValue::Int(-1)),
+            ("total", JsonValue::Int(5)),
+            ("truncated", JsonValue::Bool(false)),
+        ]),
+        jobj(vec![
+            ("returned", JsonValue::Int(3)),
+            ("total", JsonValue::Int(2)),
+            ("truncated", JsonValue::Bool(false)),
+        ]),
+        jobj(vec![
+            ("returned", JsonValue::Int(1)),
+            ("total", JsonValue::Int(-2)),
+            ("truncated", JsonValue::Bool(false)),
+        ]),
+        jobj(vec![
+            ("returned", JsonValue::Int(1)),
+            (
+                "total",
+                nervec::contract_kit::EpistemicValue::Known(jstr("not-a-number")).to_json(),
+            ),
+            ("truncated", JsonValue::Bool(false)),
+        ]),
+    ] {
+        let mut env_meta = ok_envelope();
+        if let JsonValue::Object(ref mut m) = env_meta
+            && let Some(JsonValue::Object(meta)) = m.get_mut("meta")
+        {
+            meta.insert("page".into(), bad_page.clone());
+        }
+        assert_eq!(
+            nervec::contract_kit::validate_agent_envelope(&env_meta, &[])
+                .unwrap_err()
+                .code,
+            "INVALID_PAGINATION_TOTAL"
+        );
+
+        let mut env_data = ok_envelope();
+        if let JsonValue::Object(ref mut m) = env_data
+            && let Some(JsonValue::Object(data)) = m.get_mut("data")
+        {
+            data.insert("page".into(), bad_page);
+        }
+        assert_eq!(
+            nervec::contract_kit::validate_agent_envelope(&env_data, &[])
+                .unwrap_err()
+                .code,
+            "INVALID_PAGINATION_TOTAL"
+        );
+    }
+}
+
+fn parser_rejects_secret_defaults_and_invalid_typed_defaults() {
+    let valid_src = r#"
+interface fos.defs@1;
+enum Mode { Fast, Safe }
+service S {
+  method run(mode: Mode = Safe, key: Option<SecretText>, limit: u32 = 10) -> bool {
+    effect R0;
+  }
+}
+"#;
+    nervec::parser::parse_and_validate(valid_src)
+        .expect("valid enum default and optional secret pass");
+
+    for secret_def in [
+        r#"interface fos.s@1; service S { method unlock(p: SecretText = "leaked") -> bool { effect R0; } }"#,
+        r#"interface fos.s@1; service S { method unlock(p: Option<SecretText> = "leaked") -> bool { effect R0; } }"#,
+    ] {
+        let diags =
+            nervec::parser::parse_and_validate(secret_def).expect_err("secret default must fail");
+        assert!(
+            diags.iter().any(|d| d.code == "MisplacedSecret"),
+            "expected MisplacedSecret, got {diags:?}"
+        );
+    }
+
+    for bad_def in [
+        r#"interface fos.d@1; enum Mode { Fast, Safe } service S { method m(x: Mode = Typo) -> bool { effect R0; } }"#,
+        r#"interface fos.d@1; service S { method m(x: [u32] = 1) -> bool { effect R0; } }"#,
+        r#"interface fos.d@1; service S { method m(x: DirHandle = "root") -> bool { effect R0; } }"#,
+        r#"interface fos.d@1; record Box { n: u32 } service S { method m(x: Box = "1") -> bool { effect R0; } }"#,
+    ] {
+        let diags =
+            nervec::parser::parse_and_validate(bad_def).expect_err("invalid default must fail");
+        assert!(
+            diags.iter().any(|d| d.code == "InvalidDefaultValue"),
+            "expected InvalidDefaultValue for `{bad_def}`, got {diags:?}"
+        );
+    }
+}
+
+fn validator_catches_exit11_class_mismatch_and_non_challenge_kind_exit91() {
+    let clean = r#"{
+      "events": [
+        {"kind":"challenge","exit_code":91,"class":"challenge","wrote":"none","retryable":false},
+        {"kind":"operation","exit_code":91,"class":"challenge","wrote":"none","retryable":false},
+        {"kind":"operation","exit_code":11,"class":"unknown_outcome","wrote":"unknown","retryable":false}
+      ]
+    }"#;
+    assert!(
+        nervec::validator::validate_binding_trace_json(clean)
+            .expect("parse")
+            .is_empty()
+    );
+
+    let mismatched_11 = r#"{
+      "events": [
+        {"kind":"operation","exit_code":11,"class":"budget","wrote":"unknown","retryable":false}
+      ]
+    }"#;
+    assert!(
+        nervec::validator::validate_binding_trace_json(mismatched_11)
+            .expect("parse")
+            .iter()
+            .any(|v| v.code == "ResendAfterUnknownOutcome")
+    );
+
+    let bad_op_91 = r#"{
+      "events": [
+        {"kind":"operation","exit_code":91,"class":"challenge","wrote":"partial","retryable":true}
+      ]
+    }"#;
+    assert!(
+        nervec::validator::validate_binding_trace_json(bad_op_91)
+            .expect("parse")
+            .iter()
+            .any(|v| v.code == "InvalidChallengeDisposition")
+    );
+
+    let bad_op_challenge_class = r#"{
+      "events": [
+        {"kind":"operation","exit_code":0,"class":"challenge","wrote":"none","retryable":false}
+      ]
+    }"#;
+    assert!(
+        nervec::validator::validate_binding_trace_json(bad_op_challenge_class)
+            .expect("parse")
+            .iter()
+            .any(|v| v.code == "InvalidChallengeDisposition")
+    );
 }

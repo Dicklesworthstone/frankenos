@@ -816,23 +816,6 @@ def verify_installed_bundle_offline(installed_bin: Path, install_root: Path) -> 
         if bdir_resolved.parent != ref_root_resolved:
             drifts.append({"code": "UnsafePath", "interface": entry.get("interface"), "stem": stem})
             continue
-        vb = subprocess.run(
-            [str(installed_bin.resolve()), "verify-bundle", "--dir", str(bdir_resolved)],
-            cwd=str(install_root.resolve()),
-            env=offline_env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=20,
-            check=False,
-        )
-        try:
-            vb_obj = _strict_json_loads(vb.stdout) if vb.returncode == 0 else None
-        except ValueError:
-            vb_obj = None
-        if vb.returncode != 0 or not isinstance(vb_obj, dict) or vb_obj.get("status") != "passed":
-            drifts.append({"code": "InvalidBundle", "interface": entry.get("interface"), "exit_code": vb.returncode})
-            continue
-
         files_map = entry.get("files")
         if not isinstance(files_map, dict) or not files_map:
             drifts.append({"code": "EmptyBundleFiles", "interface": entry.get("interface"), "stem": stem})
@@ -841,7 +824,7 @@ def verify_installed_bundle_offline(installed_bin: Path, install_root: Path) -> 
         if missing_core:
             drifts.append({"code": "MissingBundleArtifact", "interface": entry.get("interface"), "files": missing_core})
 
-        entry_bad = False
+        entry_bad = bool(missing_core)
         for fname, exp_sha in files_map.items():
             if not _is_safe_single_name(fname):
                 drifts.append({"code": "UnsafePath", "interface": entry.get("interface"), "file": fname})
@@ -872,6 +855,24 @@ def verify_installed_bundle_offline(installed_bin: Path, install_root: Path) -> 
             elif not disk_entry.is_file() or disk_entry.name not in files_map:
                 drifts.append({"code": "UnexpectedBundleArtifact", "interface": entry.get("interface"), "file": disk_entry.name})
                 entry_bad = True
+
+        if not entry_bad:
+            vb = subprocess.run(
+                [str(installed_bin.resolve()), "verify-bundle", "--dir", str(bdir_resolved)],
+                cwd=str(install_root.resolve()),
+                env=offline_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+            try:
+                vb_obj = _strict_json_loads(vb.stdout) if vb.returncode == 0 else None
+            except ValueError:
+                vb_obj = None
+            if vb.returncode != 0 or not isinstance(vb_obj, dict) or vb_obj.get("status") != "passed":
+                drifts.append({"code": "InvalidBundle", "interface": entry.get("interface"), "exit_code": vb.returncode})
+                continue
 
         mc = entry.get("method_count")
         if type(mc) is not int or mc <= 0:

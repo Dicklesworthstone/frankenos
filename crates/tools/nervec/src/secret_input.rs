@@ -23,10 +23,16 @@ pub fn not_an_option(option: &str) -> String {
 }
 
 /// The secret in a file that an option names. `/dev/stdin` and `/dev/fd/N` are files, too.
+/// Interactive terminals are refused so a secret is never typed or echoed there.
 pub fn from_file(path: &str) -> io::Result<String> {
+    let file = File::open(path)?;
+    if file.is_terminal() {
+        let why = "a secret file cannot be a terminal";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    }
     let mut given = Vec::new();
-    let most = MOST_BYTES as u64 + 1;
-    File::open(path)?.take(most).read_to_end(&mut given)?;
+    let most = MOST_BYTES as u64 + 3;
+    file.take(most).read_to_end(&mut given)?;
     one_line(given)
 }
 
@@ -38,30 +44,30 @@ pub fn from_stdin() -> io::Result<String> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
     }
     let mut given = Vec::new();
-    let most = MOST_BYTES as u64 + 1;
+    let most = MOST_BYTES as u64 + 3;
     stdin.lock().take(most).read_to_end(&mut given)?;
     one_line(given)
 }
 
 /// A secret without the line end that an editor adds. The refusal of another text says only
 /// what is wrong with it.
-pub fn one_line(given: Vec<u8>) -> io::Result<String> {
+pub fn one_line(mut given: Vec<u8>) -> io::Result<String> {
     let no = |why: &str| {
         let why = format!("a secret is one line of text, and this one {why}");
         Err(io::Error::new(io::ErrorKind::InvalidInput, why))
     };
+    if given.ends_with(b"\n") {
+        given.pop();
+        if given.ends_with(b"\r") {
+            given.pop();
+        }
+    }
     if given.len() > MOST_BYTES {
         return no("has more than 64 KiB");
     }
-    let Ok(mut text) = String::from_utf8(given) else {
+    let Ok(text) = String::from_utf8(given) else {
         return no("is not UTF-8");
     };
-    if text.ends_with('\n') {
-        text.pop();
-        if text.ends_with('\r') {
-            text.pop();
-        }
-    }
     match text.as_str() {
         "" => no("is empty"),
         line if line.contains(['\n', '\r']) => no("has a line break"),

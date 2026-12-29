@@ -242,6 +242,91 @@ fn names_an_effect(commands: Option<&JsonValue>) -> bool {
     })
 }
 
+fn mentions_mutator_command(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("lease acquire")
+        || lower.contains("lease revoke")
+        || lower.contains("fos_lease_acquire")
+        || lower.contains("fos_lease_revoke")
+        || lower.contains("resend")
+}
+
+fn advises_resend_value(val: Option<&JsonValue>) -> bool {
+    let Some(v) = val else {
+        return false;
+    };
+    match v {
+        JsonValue::Array(items) => items.iter().any(|item| advises_resend_value(Some(item))),
+        JsonValue::Object(map) => {
+            if let Some(cmd) = map.get("command").and_then(JsonValue::as_str) {
+                mentions_mutator_command(cmd)
+            } else {
+                mentions_mutator_command(&v.to_canonical_string())
+            }
+        }
+        other => mentions_mutator_command(&other.to_canonical_string()),
+    }
+}
+
+fn validate_page_object(page: &BTreeMap<String, JsonValue>) -> Result<(), ContractViolation> {
+    let Some(returned) = page.get("returned").and_then(JsonValue::as_i64) else {
+        return Err(ContractViolation {
+            row: "Pagination",
+            code: "INCOMPLETE_PAGINATION",
+            detail: "`page` requires `returned`, `total` (or Unknown), and `truncated`".into(),
+        });
+    };
+    if page.get("truncated").and_then(JsonValue::as_bool).is_none() || !page.contains_key("total") {
+        return Err(ContractViolation {
+            row: "Pagination",
+            code: "INCOMPLETE_PAGINATION",
+            detail: "`page` requires `returned`, `total` (or Unknown), and `truncated`".into(),
+        });
+    }
+    if returned < 0 {
+        return Err(ContractViolation {
+            row: "Pagination",
+            code: "INVALID_PAGINATION_TOTAL",
+            detail: "`page.returned` must be non-negative".into(),
+        });
+    }
+    if let Some(total) = page.get("total") {
+        if let Some(total_i) = total.as_i64() {
+            if total_i < 0 || returned > total_i {
+                return Err(ContractViolation {
+                    row: "Pagination",
+                    code: "INVALID_PAGINATION_TOTAL",
+                    detail: "`page.total` must be non-negative and >= `page.returned`".into(),
+                });
+            }
+        } else {
+            match EpistemicValue::from_json(total) {
+                Ok(EpistemicValue::Known(inner)) => {
+                    if inner
+                        .as_i64()
+                        .is_none_or(|total_i| total_i < 0 || returned > total_i)
+                    {
+                        return Err(ContractViolation {
+                            row: "Pagination",
+                            code: "INVALID_PAGINATION_TOTAL",
+                            detail: "`page.total` Known value must be a non-negative integer >= `page.returned`".into(),
+                        });
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    return Err(ContractViolation {
+                        row: "Pagination",
+                        code: "INVALID_PAGINATION_TOTAL",
+                        detail: "`page.total` must be an integer or epistemic Unknown".into(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn valid_disposition(
     code: i64,
     class: &str,
@@ -434,13 +519,16 @@ pub fn validate_agent_envelope(
         && meta
             .get("degradation_reason")
             .and_then(JsonValue::as_str)
-            .is_none()
+            .is_none_or(|s| s.trim().is_empty())
     {
         return Err(ContractViolation {
             row: "Degradation",
             code: "MISSING_DEGRADATION_REASON",
             detail: "requested_mode != realized_mode requires degradation_reason".into(),
         });
+    }
+    if let Some(page) = meta.get("page").and_then(JsonValue::as_object) {
+        validate_page_object(page)?;
     }
 
     // 3. Error taxonomy + retry vs escalate separation + no bypass hints. The class gives the exit code.
@@ -500,25 +588,14 @@ pub fn validate_agent_envelope(
             });
         }
         if exit_code == 11 {
-            let fix_lower = err
-                .get("fix")
-                .map(JsonValue::to_canonical_string)
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let mentions_mutator = fix_lower.contains("lease acquire")
-                || fix_lower.contains("lease revoke")
-                || fix_lower.contains("fos_lease_acquire")
-                || fix_lower.contains("fos_lease_revoke")
-                || fix_lower.contains("resend");
-            let mentions_status = fix_lower.contains("status");
-            let effect = [
+            let surfaces = [
                 err.get("fix"),
                 err.get("safe_alternative"),
                 obj.get("commands"),
-            ]
-            .into_iter()
-            .any(names_an_effect);
-            if effect || (mentions_mutator && !mentions_status) {
+            ];
+            let effect = surfaces.into_iter().any(names_an_effect);
+            let mentions_mutator = surfaces.into_iter().any(advises_resend_value);
+            if effect || mentions_mutator {
                 return Err(ContractViolation {
                     row: "ExitCodes",
                     code: "RESEND_ADVICE_FORBIDDEN",
@@ -560,8 +637,8 @@ pub fn validate_agent_envelope(
                 }
             }
         }
-        // FOS-INV-38: no foreign text in error message, fix, or safe_alternative!
-        for field in ["message", "fix", "safe_alternative", "did_you_mean"] {
+        // FOS-INV-38: no foreign text in error code, message, fix, or safe_alternative!
+        for field in ["code", "message", "fix", "safe_alternative", "did_you_mean"] {
             if let Some(v) = err.get(field) {
                 for c in foreign_canaries {
                     if json_contains_substring(v, c) {
@@ -576,9 +653,9 @@ pub fn validate_agent_envelope(
         }
     }
 
-    // 4. FOS-INV-38: no foreign text in `warnings` or `commands`, and foreign text in `data` or
-    //    `error.evidence` must be inside an Appendix D.3 `{untrusted, origin, label}` wrapper!
-    for field in ["warnings", "commands"] {
+    // 4. FOS-INV-38: no foreign text in `tool_version`, `meta`, `warnings`, or `commands`, and
+    //    foreign text in `data` or `error.evidence` must be inside an Appendix D.3 wrapper!
+    for field in ["tool_version", "meta", "warnings", "commands"] {
         if let Some(v) = obj.get(field) {
             for c in foreign_canaries {
                 if json_contains_substring(v, c) {
@@ -644,27 +721,7 @@ pub fn validate_agent_envelope(
             }
             // 6. Pagination check when `page` metadata is present.
             if let Some(page) = dobj.get("page").and_then(JsonValue::as_object) {
-                if page.get("returned").and_then(JsonValue::as_i64).is_none()
-                    || page.get("truncated").and_then(JsonValue::as_bool).is_none()
-                    || !page.contains_key("total")
-                {
-                    return Err(ContractViolation {
-                        row: "Pagination",
-                        code: "INCOMPLETE_PAGINATION",
-                        detail: "`page` requires `returned`, `total` (or Unknown), and `truncated`"
-                            .into(),
-                    });
-                }
-                if let Some(total) = page.get("total")
-                    && total.as_i64().is_none()
-                    && EpistemicValue::from_json(total).is_err()
-                {
-                    return Err(ContractViolation {
-                        row: "Pagination",
-                        code: "INVALID_PAGINATION_TOTAL",
-                        detail: "`page.total` must be an integer or epistemic Unknown".into(),
-                    });
-                }
+                validate_page_object(page)?;
             }
         }
     }
