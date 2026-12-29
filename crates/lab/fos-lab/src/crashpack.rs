@@ -1367,7 +1367,7 @@ pub fn reduce_executable_replay(
         code: "unrelated_exit_1".to_string(),
     }];
     let decoy_verdict = judge_exec_replay(&capture.arch, &decoy);
-    let rejected_unrelated_same_exit_code = matches!(
+    let decoy_rejected = matches!(
         decoy_verdict,
         ExecOracleVerdict::Failed {
             exit_code,
@@ -1387,7 +1387,7 @@ pub fn reduce_executable_replay(
             reproduced_twice: true,
             checkpoint_reproduced,
             violated_transition: target_transition,
-            rejected_unrelated_same_exit_code,
+            rejected_unrelated_same_exit_code: decoy_rejected,
             oracle_version: capture.oracle_version.clone(),
             oracle_coverage_limit: capture.oracle_coverage_limit.clone(),
             lab_regression_extracted: false,
@@ -1409,7 +1409,13 @@ pub fn reduce_executable_replay(
         )
     });
 
-    // Independent verification that the minimized replay reproduces the exact same transition!
+    // Independent verification that the minimized replay reproduces the exact same transition
+    // and retains zero UnrelatedFault decoys when minimizing a non-UnrelatedFault failure!
+    let decoys_eliminated = target_transition.starts_with("UnrelatedFault:")
+        || !minimized_inputs
+            .iter()
+            .any(|ev| matches!(ev, ExecInputEvent::UnrelatedFault { .. }));
+    let rejected_unrelated_same_exit_code = decoy_rejected && decoys_eliminated;
     match judge_exec_replay(&capture.arch, &minimized_inputs) {
         ExecOracleVerdict::Failed {
             exit_code,
