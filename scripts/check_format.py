@@ -34,7 +34,6 @@ crates/lab/fos-mir-gate/src/genmc.rs
 crates/lab/fos-mir-gate/src/lib.rs
 crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs
 crates/lab/fos-oracle-readiness/tests/lab04_lab11_e2e.rs
-crates/lab/fos-refine/src/lib.rs
 crates/lab/fos-simdev/src/clock.rs
 crates/lab/fos-simdev/src/devices_g1.rs
 crates/lab/fos-simdev/src/faults.rs

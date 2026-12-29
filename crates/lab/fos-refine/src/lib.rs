@@ -24,20 +24,18 @@ use fos_nucleus_region::ring::{
 use fos_nucleus_region::{
     Budget as NucBudget, CancelKind as NucCancel, CancelRequest as NucCancelRequest,
     CancelSubReason as NucSubReason, CleanupState as NucCleanup, GuestId as NucGuestId,
-    ObligationDecision as NucDecision, ObligationHolder as NucHolder,
-    ObligationKind as NucObKind, PLAN_7_7_CANCEL_TABLE as NUC_CANCEL_TABLE, Payer as NucPayer,
-    RegionError, RegionOp, RegionOutcome, RegionReply, RegionRuntime, SUPPORTED_PAGE_SIZES,
-    Traffic as NucTraffic, grace_cap as nuc_grace_cap,
+    ObligationDecision as NucDecision, ObligationHolder as NucHolder, ObligationKind as NucObKind,
+    PLAN_7_7_CANCEL_TABLE as NUC_CANCEL_TABLE, Payer as NucPayer, RegionError, RegionOp,
+    RegionOutcome, RegionReply, RegionRuntime, SUPPORTED_PAGE_SIZES, Traffic as NucTraffic,
 };
 use fos_reference::{
     Account as RefAccount, Budget as RefBudget, CancelKind as RefCancel,
-    CancelRequest as RefCancelRequest, CancelSubReason as RefSubReason, Cleanup as RefCleanup,
-    Decision as RefDecision, Entry as RefEntry, Guest as RefGuest, GuestId as RefGuestId,
-    Handle as RefHandle, Holder as RefHolder, Model as RefModel, Object as RefObject,
-    ObligationKind as RefObKind, Op as RefOp, PLAN_7_7_CANCEL_TABLE as REF_CANCEL_TABLE,
-    Payer as RefPayer, Phase as RefPhase, ROOT, Refusal, Reply as RefReply,
-    Reservation as RefReservation, Rights as RefRights, State as RefState, Traffic as RefTraffic,
-    grace_cap as ref_grace_cap,
+    CancelSubReason as RefSubReason, Cleanup as RefCleanup, Decision as RefDecision,
+    Entry as RefEntry, Guest as RefGuest, GuestId as RefGuestId, Handle as RefHandle,
+    Holder as RefHolder, Model as RefModel, Object as RefObject, ObligationKind as RefObKind,
+    Op as RefOp, PLAN_7_7_CANCEL_TABLE as REF_CANCEL_TABLE, Payer as RefPayer, Phase as RefPhase,
+    ROOT, Refusal, Reply as RefReply, Reservation as RefReservation, Rights as RefRights,
+    State as RefState, Traffic as RefTraffic,
 };
 
 pub const OBJECTS_V1_SEEDS: u64 = 16_384;
@@ -1312,6 +1310,25 @@ fn fault_discriminant(observed: &str) -> &str {
     &inner[..end]
 }
 
+fn is_subsequence(needle: &[RefOp], haystack: &[RefOp]) -> bool {
+    let mut hi = 0usize;
+    for op in needle {
+        let mut found = false;
+        while hi < haystack.len() {
+            let cur = haystack[hi];
+            hi += 1;
+            if cur == *op {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
 fn same_divergence_cause(orig: &Divergence, cand: &Divergence) -> bool {
     if cand.kind != orig.kind || cand.page_size != orig.page_size || cand.op != orig.op {
         return false;
@@ -1322,6 +1339,16 @@ fn same_divergence_cause(orig: &Divergence, cand: &Divergence) -> bool {
         | DivergenceKind::InvariantViolation => {
             fault_discriminant(&orig.observed_transition)
                 == fault_discriminant(&cand.observed_transition)
+        }
+        DivergenceKind::ReplyMismatch => {
+            orig.expected_transition == cand.expected_transition
+                && orig.observed_transition == cand.observed_transition
+        }
+        DivergenceKind::PreProjection | DivergenceKind::PostProjection => {
+            fault_discriminant(&orig.expected_transition)
+                == fault_discriminant(&cand.expected_transition)
+                && fault_discriminant(&orig.observed_transition)
+                    == fault_discriminant(&cand.observed_transition)
         }
         _ => true,
     }
@@ -1379,9 +1406,21 @@ where
     F: Fn(&[RefOp]) -> Result<(), Box<Divergence>>,
 {
     let orig = eval(original_ops).err()?;
+    let is_valid_shrink =
+        reduced_ops.len() < original_ops.len() && is_subsequence(reduced_ops, original_ops);
+    if !is_valid_shrink {
+        return Some(MinimizedReport {
+            minimized: false,
+            unminimized_retained: true,
+            cause_preserved: false,
+            ops: original_ops.to_vec(),
+            divergence: orig,
+            reduced_cause: None,
+        });
+    }
     match eval(reduced_ops) {
         Err(div) if same_divergence_cause(&orig, &div) => Some(MinimizedReport {
-            minimized: reduced_ops.len() < original_ops.len(),
+            minimized: true,
             unminimized_retained: false,
             cause_preserved: true,
             ops: reduced_ops.to_vec(),
@@ -2862,21 +2901,80 @@ pub fn run_cancel_severity_differential(seeds: u64) -> Result<CancelSeverityStat
         }
     }
 
-    // 4. Negative control: first-request-wins MUST fail the commutativity/severity property!
-    let a = NucCancelRequest::of(NucCancel::User);
-    let b = NucCancelRequest::new(NucCancel::Shutdown, Some(NucSubReason::OutOfMemory));
-    let first_wins_ab = a;
-    let first_wins_ba = b;
-    let severity_ab = a.strengthen(b);
-    let severity_ba = b.strengthen(a);
-    let first_wins_grace_ab = nuc_grace_cap(16, first_wins_ab);
-    let first_wins_grace_ba = nuc_grace_cap(16, first_wins_ba);
-    let ref_cap_match = ref_grace_cap(16, RefCancelRequest::of(RefCancel::Shutdown))
-        == nuc_grace_cap(16, NucCancelRequest::of(NucCancel::Shutdown));
+    // 4. Negative control: execute [User, Shutdown] through DifferentialPair and construct
+    //    a mutated first-request-wins post-step state (keeping User + untrimmed grace); verify
+    //    that BOTH differential state equality AND the live lab oracle reject it.
+    let ctrl_root_b = RefBudget {
+        cost: 10,
+        cpu: 32,
+        traffic: RefTraffic::ZERO,
+        memory_guarantee: 4,
+        memory_limit: 8,
+        priority_ceiling: 4,
+        deadline: 100,
+    };
+    let ctrl_child_b = RefBudget {
+        cost: 4,
+        cpu: 20,
+        traffic: RefTraffic::ZERO,
+        memory_guarantee: 2,
+        memory_limit: 4,
+        priority_ceiling: 4,
+        deadline: 80,
+    };
+    let mut ctrl_pair = DifferentialPair::with_budget(ctrl_root_b, true, 4096)?;
+    ctrl_pair
+        .step_checked(0, 1, RefOp::CarveWithGrace(ROOT, ctrl_child_b, 16), false)
+        .map_err(|d| format!("{d:?}"))?
+        .map_err(|r| format!("unexpected refusal carving negative-control child: {r:?}"))?;
+    ctrl_pair
+        .step_checked(
+            0,
+            2,
+            RefOp::CancelWith {
+                region: 1,
+                kind: RefCancel::User,
+                sub_reason: None,
+            },
+            false,
+        )
+        .map_err(|d| format!("{d:?}"))?
+        .map_err(|r| format!("unexpected refusal on initial user cancel: {r:?}"))?;
+    let user_grace = ctrl_pair.reference.state().accounts[1].cpu_grace;
+    let before_shutdown = ctrl_pair.reference.state().clone();
+    let shutdown_op = RefOp::CancelWith {
+        region: 1,
+        kind: RefCancel::Shutdown,
+        sub_reason: Some(RefSubReason::OutOfMemory),
+    };
+    let shutdown_reply = ctrl_pair
+        .step_checked(0, 3, shutdown_op, false)
+        .map_err(|d| format!("{d:?}"))?;
+    let mut first_wins_state = ctrl_pair.reference.state().clone();
+    first_wins_state.accounts[1].first_cancel = Some(RefCancel::User);
+    first_wins_state.accounts[1].cancel_sub_reason = None;
+    first_wins_state.accounts[1].cpu_grace = user_grace;
+    let projected = try_project_state(&ctrl_pair.nucleus)
+        .map_err(|e| format!("projection failed during negative control: {e:?}"))?;
+    if first_wins_state == *ctrl_pair.reference.state() || first_wins_state == projected {
+        return Err("first-request-wins negative control matched live state".into());
+    }
+    let oracle_rejected = oracle::check(
+        &before_shutdown,
+        shutdown_op,
+        shutdown_reply,
+        &first_wins_state,
+    )
+    .is_err();
+    let severity_ab = NucCancelRequest::of(NucCancel::User).strengthen(NucCancelRequest::new(
+        NucCancel::Shutdown,
+        Some(NucSubReason::OutOfMemory),
+    ));
+    let severity_ba = NucCancelRequest::new(NucCancel::Shutdown, Some(NucSubReason::OutOfMemory))
+        .strengthen(NucCancelRequest::of(NucCancel::User));
     if severity_ab != severity_ba
-        || first_wins_ab == first_wins_ba
-        || first_wins_grace_ab == first_wins_grace_ba
-        || !ref_cap_match
+        || first_wins_state.accounts[1].cpu_grace == projected.accounts[1].cpu_grace
+        || !oracle_rejected
     {
         return Err("first-request-wins negative control did not diverge as required".into());
     }
@@ -2889,4 +2987,52 @@ pub fn run_cancel_severity_differential(seeds: u64) -> Result<CancelSeverityStat
         table_kinds_verified: CANONICAL_PLAN_7_7_SPEC.len(),
         first_wins_control_rejected: true,
     })
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn same_divergence_cause_distinguishes_reply_mismatches_and_rejects_non_shrinking_candidates() {
+        let orig_ops = vec![RefOp::AdvanceTo(1), RefOp::AdvanceTo(2)];
+        let eval = |ops: &[RefOp]| -> Result<(), Box<Divergence>> {
+            if ops.len() == 2 {
+                Err(Box::new(Divergence {
+                    kind: DivergenceKind::ReplyMismatch,
+                    page_size: 4096,
+                    seed: 1,
+                    step: 1,
+                    op: RefOp::AdvanceTo(2),
+                    expected_transition: "Ok(Done)".into(),
+                    observed_transition: "Err(Exhausted)".into(),
+                    detail: "orig".into(),
+                }))
+            } else {
+                Err(Box::new(Divergence {
+                    kind: DivergenceKind::ReplyMismatch,
+                    page_size: 4096,
+                    seed: 1,
+                    step: 1,
+                    op: RefOp::AdvanceTo(2),
+                    expected_transition: "Err(NoRegion)".into(),
+                    observed_transition: "Err(WrongPhase)".into(),
+                    detail: "different cause".into(),
+                }))
+            }
+        };
+        let reduced = vec![RefOp::AdvanceTo(2)];
+        let rep = verify_reduced_or_retain_unminimized(&orig_ops, &reduced, eval).unwrap();
+        assert!(!rep.minimized);
+        assert!(rep.unminimized_retained);
+        assert!(!rep.cause_preserved);
+        assert_eq!(rep.ops, orig_ops);
+
+        // Non-shrinking (same-length or longer) candidate must retain original with consistent flags.
+        let same_len_rep =
+            verify_reduced_or_retain_unminimized(&orig_ops, &orig_ops, eval).unwrap();
+        assert!(!same_len_rep.minimized);
+        assert!(same_len_rep.unminimized_retained);
+        assert_eq!(same_len_rep.ops, orig_ops);
+    }
 }
