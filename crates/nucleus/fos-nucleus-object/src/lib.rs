@@ -2676,6 +2676,7 @@ impl ObjectManager {
             .ok_or(ObjectError::StaleHandle)?;
 
         if obj.revoked
+            && obj.active_consumers > 0
             && obj.kind != ObjectKind::Revoker
             && entry.object_generation.0.checked_add(1) == Some(obj.generation.0)
             && entry.revocation_chain.is_empty()
