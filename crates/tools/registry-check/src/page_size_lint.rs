@@ -205,8 +205,8 @@ pub fn classify_audited_source_path(rel_path: &str) -> Option<(AuditedLayer, Str
     if parts.len() < 5 || parts[0] != "crates" || !norm.ends_with(".rs") {
         return None;
     }
-    // Exclude tests/, benches/, examples/, target/ directories anywhere in the path.
-    if parts
+    // Exclude tests/, benches/, examples/, target/ directories before `src/`.
+    if parts[..4]
         .iter()
         .any(|p| matches!(*p, "tests" | "benches" | "examples" | "target"))
     {
@@ -476,17 +476,24 @@ fn tokenize_rust(source: &str) -> Vec<Token> {
         }
         // Char literal vs lifetime ('a)
         if b == b'\'' {
-            // If escaped char literal `'\\...'` or single char `'x'`
+            // Escaped char literal (`'\\'`, `'\''`, `'\x7f'`, `'\u{...}'`): step past the opening
+            // `'` and consume escape pairs identically to `b'...'` so `'\\'` and `'\''` never
+            // jump over their closing quote.
             if i + 1 < n && bytes[i + 1] == b'\\' {
-                i += 2;
-                while i < n && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                i += 1;
+                while i < n {
                     if bytes[i] == b'\\' {
                         i = (i + 2).min(n);
-                    } else {
-                        i += 1;
+                        continue;
                     }
-                }
-                if i < n && bytes[i] == b'\'' {
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                        break;
+                    }
                     i += 1;
                 }
                 continue;
@@ -695,7 +702,7 @@ const BEFORE_A_BODY: [&str; 20] = [
 /// An item or a statement ends with its `;` or its closing brace. Anything else, such as a parameter, an argument, a
 /// field or a match arm, ends at its comma or where the list around it ends. It also ends before a `{`: in
 /// `|#[cfg(test)] rounds| { ... }` the braces belong to code that ships. To end too early only refuses too much.
-fn skip_marked(tokens: &[Token], start: usize) -> usize {
+fn skip_marked(tokens: &[Token], start: usize, in_list: bool, in_angles: bool) -> usize {
     let is = |at: usize, wanted: char| matches!(tokens.get(at), Some(Token { kind: TokKind::Punct(c), .. }) if *c == wanted);
     let mut first = start;
     // `pub` and `pub(crate)` stand before items and before fields.
@@ -710,17 +717,27 @@ fn skip_marked(tokens: &[Token], start: usize) -> usize {
         }
     }
     let has_body = is(first, '{')
-        || matches!(tokens.get(first), Some(Token { kind: TokKind::Ident(word), .. }) if BEFORE_A_BODY.contains(&word.as_str()));
+        || (!in_list
+            && !in_angles
+            && matches!(tokens.get(first), Some(Token { kind: TokKind::Ident(word), .. }) if BEFORE_A_BODY.contains(&word.as_str())));
 
     let mut depth = 0usize;
+    let mut angle_depth = 0usize;
     let mut i = first;
     while i < tokens.len() {
         match tokens[i].kind {
             TokKind::Punct('(' | '[') => depth += 1,
             TokKind::Punct(')' | ']') if depth > 0 => depth -= 1,
+            TokKind::Punct('<') if in_angles && depth == 0 => angle_depth += 1,
+            TokKind::Punct('>') if in_angles && depth == 0 => {
+                if angle_depth == 0 {
+                    return i;
+                }
+                angle_depth -= 1;
+            }
             // The list or the block around it ends here.
             TokKind::Punct(')' | ']' | '}') if depth == 0 => return i,
-            TokKind::Punct(',') if depth == 0 && !has_body => return i + 1,
+            TokKind::Punct(',') if depth == 0 && angle_depth == 0 && !has_body => return i + 1,
             TokKind::Punct('{') if depth == 0 && !has_body => return i,
             TokKind::Punct('{') if depth == 0 => {
                 let mut brace_depth = 1usize;
@@ -743,23 +760,51 @@ fn skip_marked(tokens: &[Token], start: usize) -> usize {
     i
 }
 
+fn is_rust_int_type_ident(ident: &str) -> bool {
+    matches!(
+        ident,
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+    )
+}
+
+fn consume_optional_int_cast(tokens: &[Token], next: usize, raw: String) -> (usize, String) {
+    if matches!(tokens.get(next).map(|t| &t.kind), Some(TokKind::Ident(kw)) if kw == "as")
+        && let Some(TokKind::Ident(ty)) = tokens.get(next + 1).map(|t| &t.kind)
+        && is_rust_int_type_ident(ty)
+    {
+        return (next + 2, format!("{raw} as {ty}"));
+    }
+    (next, raw)
+}
+
 fn parse_operand_int(tokens: &[Token], i: usize) -> Option<(usize, String, u128)> {
     match tokens.get(i).map(|t| &t.kind) {
         Some(TokKind::Int {
             raw,
             value: Some(v),
-        }) => Some((i + 1, raw.clone(), *v)),
+        }) => {
+            let (after, rendered) = consume_optional_int_cast(tokens, i + 1, raw.clone());
+            Some((after, rendered, *v))
+        }
         Some(TokKind::Punct('(')) => {
-            if let Some(TokKind::Int {
-                raw,
-                value: Some(v),
-            }) = tokens.get(i + 1).map(|t| &t.kind)
-                && matches!(
-                    tokens.get(i + 2).map(|t| &t.kind),
-                    Some(TokKind::Punct(')'))
-                )
-            {
-                return Some((i + 3, format!("({raw})"), *v));
+            let (after_inner, inner_raw, v) = parse_operand_int(tokens, i + 1)?;
+            if matches!(
+                tokens.get(after_inner).map(|t| &t.kind),
+                Some(TokKind::Punct(')'))
+            ) {
+                let (after, rendered) =
+                    consume_optional_int_cast(tokens, after_inner + 1, format!("({inner_raw})"));
+                return Some((after, rendered, v));
             }
             None
         }
@@ -867,6 +912,9 @@ fn scan_audited_file(
     let tokens = tokenize_rust(source);
     let mut accepted_non_page_consts = 0usize;
     let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut last_non_attr: Option<TokKind> = None;
 
     while i < tokens.len() {
         // Handle consecutive attributes (`#[cfg(test)]`, `#[allow(...)]`, etc.).
@@ -885,7 +933,10 @@ fn scan_audited_file(
                 }
             }
             if skip_next_item {
-                i = skip_marked(&tokens, cursor);
+                let in_list = paren_depth > 0 || bracket_depth > 0;
+                let in_angles =
+                    !in_list && matches!(last_non_attr, Some(TokKind::Punct('<' | ',')));
+                i = skip_marked(&tokens, cursor, in_list, in_angles);
                 continue;
             }
             i = cursor;
@@ -893,14 +944,14 @@ fn scan_audited_file(
         }
 
         // Detect a named `const NAME: Type = <rhs>;` declaration (NOT `const fn`, NOT `const _:`). A generic parameter
-        // `<const N: usize>` reads alike, but no declaration comes after a `<` or a comma.
-        let may_declare = i
-            .checked_sub(1)
-            .is_none_or(|before| match &tokens[before].kind {
-                TokKind::Punct(c) => matches!(c, ';' | '{' | '}' | ']' | ')'),
-                TokKind::Ident(word) => word == "pub",
-                _ => false,
-            });
+        // `<const N: usize>` reads alike, even with leading attributes like `<#[allow(unused)] const N: usize>`,
+        // so base `may_declare` on the token before any attribute group.
+        let may_declare = match last_non_attr.as_ref() {
+            None => true,
+            Some(TokKind::Punct(c)) => matches!(c, ';' | '{' | '}' | ')'),
+            Some(TokKind::Ident(word)) => word == "pub",
+            _ => false,
+        };
         if may_declare
             && matches!(&tokens[i].kind, TokKind::Ident(k) if k == "const")
             && let Some(TokKind::Ident(name)) = tokens.get(i + 1).map(|t| &t.kind)
@@ -917,6 +968,7 @@ fn scan_audited_file(
             let mut paren = 0usize;
             let mut bracket = 0usize;
             let mut brace = 0usize;
+            let mut angle = 0usize;
             let mut eq_idx = None;
             let mut semi_idx = None;
             while j < tokens.len() {
@@ -925,8 +977,33 @@ fn scan_audited_file(
                     TokKind::Punct(')') => paren = paren.saturating_sub(1),
                     TokKind::Punct('[') => bracket += 1,
                     TokKind::Punct(']') => bracket = bracket.saturating_sub(1),
-                    TokKind::Punct('{') => brace += 1,
+                    TokKind::Punct('{') => {
+                        if paren == 0 && bracket == 0 && brace == 0 && eq_idx.is_none() {
+                            break;
+                        }
+                        brace += 1;
+                    }
                     TokKind::Punct('}') => brace = brace.saturating_sub(1),
+                    TokKind::Punct('<')
+                        if paren == 0 && bracket == 0 && brace == 0 && eq_idx.is_none() =>
+                    {
+                        angle += 1;
+                    }
+                    TokKind::Punct('>')
+                        if paren == 0
+                            && bracket == 0
+                            && brace == 0
+                            && eq_idx.is_none()
+                            && !matches!(
+                                tokens.get(j.wrapping_sub(1)).map(|t| &t.kind),
+                                Some(TokKind::Punct('-'))
+                            ) =>
+                    {
+                        if angle == 0 {
+                            break;
+                        }
+                        angle -= 1;
+                    }
                     TokKind::Punct('=')
                         if paren == 0 && bracket == 0 && brace == 0 && eq_idx.is_none() =>
                     {
@@ -940,10 +1017,11 @@ fn scan_audited_file(
                 }
                 j += 1;
             }
-            if let (Some(eq), Some(semi)) = (eq_idx, semi_idx) {
+            if let (Some(_eq), Some(semi)) = (eq_idx, semi_idx) {
                 let page_const = is_page_size_const_name(name);
-                // Do not exempt block-expression bodies (`const X: usize = { let p = 4096; p };`).
-                let has_block = tokens[eq + 1..semi]
+                // Do not exempt block-expression bodies in either type or initializer
+                // (`const BUF: [u8; { fn f() { 4096 } 1 }] = [0; 1];` or `const X: usize = { 4096 };`).
+                let has_block = tokens[i + 3..semi]
                     .iter()
                     .any(|t| matches!(t.kind, TokKind::Punct('{')));
                 let mut had_4k = false;
@@ -976,6 +1054,7 @@ fn scan_audited_file(
                 if had_4k && !page_const && !has_block {
                     accepted_non_page_consts += 1;
                 }
+                last_non_attr = Some(TokKind::Punct(';'));
                 i = semi + 1;
                 continue;
             }
@@ -993,10 +1072,30 @@ fn scan_audited_file(
                 const_name: None,
                 reason: PageSizeLintReason::BarePageSizeLiteral,
             });
+            for tok in &tokens[i..next_i] {
+                match tok.kind {
+                    TokKind::Punct('(') => paren_depth += 1,
+                    TokKind::Punct(')') => paren_depth = paren_depth.saturating_sub(1),
+                    TokKind::Punct('[') => bracket_depth += 1,
+                    TokKind::Punct(']') => bracket_depth = bracket_depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            if next_i > i {
+                last_non_attr = Some(tokens[next_i - 1].kind.clone());
+            }
             i = next_i;
             continue;
         }
 
+        match tokens[i].kind {
+            TokKind::Punct('(') => paren_depth += 1,
+            TokKind::Punct(')') => paren_depth = paren_depth.saturating_sub(1),
+            TokKind::Punct('[') => bracket_depth += 1,
+            TokKind::Punct(']') => bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {}
+        }
+        last_non_attr = Some(tokens[i].kind.clone());
         i += 1;
     }
 
@@ -1027,5 +1126,72 @@ pub fn check_page_size_literals(files: &BTreeMap<String, String>) -> PageSizeLin
         crates_scanned: crates.len(),
         named_non_page_consts_accepted,
         findings,
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    fn lint_one(rel_path: &str, src: &str) -> PageSizeLintReport {
+        let mut files = BTreeMap::new();
+        files.insert(rel_path.to_owned(), src.to_owned());
+        check_page_size_literals(&files)
+    }
+
+    #[test]
+    fn escaped_char_literals_do_not_swallow_following_4k_literals() {
+        let rep = lint_one(
+            "crates/nucleus/fos-nucleus-region/src/example.rs",
+            r#"
+pub fn f(c: char, n: u64) -> u64 {
+    if matches!(c, '\\' | '"') || matches!(c, '\'' | '"') {
+        return n * 4096;
+    }
+    n * 0x1000
+}
+"#,
+        );
+        assert_eq!(rep.findings.len(), 2, "{:?}", rep.findings);
+    }
+
+    #[test]
+    fn cfg_test_on_const_generic_and_tuple_fn_ptr_cannot_hide_production_4k() {
+        let rep1 = lint_one(
+            "crates/nucleus/fos-nucleus-region/src/generic.rs",
+            r#"
+pub fn f<#[cfg(all(test, feature = "never"))] const N: usize>() -> usize {
+    4096
+}
+"#,
+        );
+        assert_eq!(rep1.findings.len(), 1, "{:?}", rep1.findings);
+
+        let rep2 = lint_one(
+            "crates/nucleus/fos-nucleus-region/src/layout.rs",
+            r#"
+pub struct Layout(#[cfg(test)] fn(), pub [u8; 4096]);
+"#,
+        );
+        assert_eq!(rep2.findings.len(), 1, "{:?}", rep2.findings);
+    }
+
+    #[test]
+    fn attr_on_const_generic_and_type_block_do_not_exempt_4k_and_casts_are_caught() {
+        let rep = lint_one(
+            "crates/nucleus/fos-nucleus-region/src/target/mod.rs",
+            r#"
+pub fn copies<#[allow(unused)] const N: usize>(x: &[u8; N]) -> u64 {
+    x.len() as u64 * 4096
+}
+const DUMMY: usize = 1;
+const BUF: [u8; { fn h(n: u64) -> u64 { n * 4096 } 1 }] = [0; 1];
+pub fn shift() -> u64 {
+    (1 as u64) << 12
+}
+"#,
+        );
+        assert_eq!(rep.files_scanned, 1, "src/target/mod.rs must be scanned");
+        assert_eq!(rep.findings.len(), 3, "{:?}", rep.findings);
     }
 }

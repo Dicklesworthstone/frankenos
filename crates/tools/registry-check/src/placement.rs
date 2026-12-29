@@ -918,24 +918,35 @@ pub(crate) fn tokenize_rust(source: &str) -> Vec<Token> {
             i += 1;
             continue;
         }
-        // Raw identifier `r#ident`
-        if b == b'r'
-            && i + 2 < len
-            && bytes[i + 1] == b'#'
-            && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
-        {
-            let tok_line = line;
-            i += 2;
-            let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+        // Raw identifier `r#ident` (supporting RFC 2457 non-ASCII identifiers).
+        if b == b'r' && i + 2 < len && bytes[i + 1] == b'#' {
+            let next_starts = bytes[i + 2].is_ascii_alphabetic()
+                || bytes[i + 2] == b'_'
+                || (bytes[i + 2] >= 0x80
+                    && source
+                        .get(i + 2..)
+                        .and_then(|s| s.chars().next())
+                        .is_some_and(char::is_alphabetic));
+            if next_starts {
+                let tok_line = line;
+                i += 2;
+                let start = i;
+                if let Some(rest) = source.get(i..) {
+                    for ch in rest.chars() {
+                        if ch.is_alphanumeric() || ch == '_' {
+                            i += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let ident = source[start..i].to_owned();
+                tokens.push(Token {
+                    kind: TokKind::Ident(ident),
+                    line: tok_line,
+                });
+                continue;
             }
-            let ident = String::from_utf8_lossy(&bytes[start..i]).into_owned();
-            tokens.push(Token {
-                kind: TokKind::Ident(ident),
-                line: tok_line,
-            });
-            continue;
         }
         // Raw string literal
         if (b == b'r' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r'))
@@ -1014,29 +1025,56 @@ pub(crate) fn tokenize_rust(source: &str) -> Vec<Token> {
             }
             continue;
         }
-        // Char literal (avoiding lifetimes like `'a`)
+        // Char literal (avoiding lifetimes like `'a`, handling escapes and UTF-8 scalars).
         if b == b'\'' {
-            if i + 3 < len && bytes[i + 1] == b'\\' {
-                i += 3;
-                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                if i < len && bytes[i] == b'\'' {
+            if i + 2 < len && bytes[i + 1] == b'\\' {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        break;
+                    }
                     i += 1;
                 }
                 continue;
-            } else if i + 2 < len && bytes[i + 2] == b'\'' && bytes[i + 1] != b'\n' {
-                i += 3;
-                continue;
+            } else if let Some(rest) = source.get(i + 1..) {
+                let mut chars = rest.chars();
+                if let Some(ch) = chars.next()
+                    && ch != '\n'
+                    && chars.next() == Some('\'')
+                {
+                    i += 1 + ch.len_utf8() + 1;
+                    continue;
+                }
             }
         }
-        if b.is_ascii_alphabetic() || b == b'_' {
+        let starts_ident = b.is_ascii_alphabetic()
+            || b == b'_'
+            || (b >= 0x80
+                && source
+                    .get(i..)
+                    .and_then(|s| s.chars().next())
+                    .is_some_and(char::is_alphabetic));
+        if starts_ident {
             let tok_line = line;
             let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+            if let Some(rest) = source.get(i..) {
+                for ch in rest.chars() {
+                    if ch.is_alphanumeric() || ch == '_' {
+                        i += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
             }
-            let ident = String::from_utf8_lossy(&bytes[start..i]).into_owned();
+            let ident = source[start..i].to_owned();
             tokens.push(Token {
                 kind: TokKind::Ident(ident),
                 line: tok_line,
@@ -1198,7 +1236,13 @@ pub(crate) fn render_attr_tokens(tokens: &[Token]) -> String {
             }
             TokKind::StrLit(s) => {
                 out.push('"');
-                out.push_str(s);
+                for ch in s.chars() {
+                    match ch {
+                        '\\' => out.push_str("\\\\"),
+                        '"' => out.push_str("\\\""),
+                        _ => out.push(ch),
+                    }
+                }
                 out.push('"');
             }
             TokKind::ColonColon => out.push_str("::"),
@@ -1510,7 +1554,9 @@ struct PendingCfg {
     brace_depth: usize,
     paren_depth: usize,
     bracket_depth: usize,
+    angle_depth: usize,
     in_item_header: bool,
+    subpart_only: bool,
 }
 
 fn active_cfg(
@@ -1820,18 +1866,23 @@ fn extract_tokens_facts(
     let mut pending_vis = ItemVis::Private;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
+    let mut angle_depth = 0usize;
+    let mut in_header = false;
 
-    let pop_local_cfg =
-        |pending_cfgs: &mut Vec<PendingCfg>, b: usize, p: usize, k: usize| -> Option<String> {
-            if pending_cfgs
-                .last()
-                .is_some_and(|c| c.brace_depth == b && c.paren_depth == p && c.bracket_depth == k)
-            {
-                pending_cfgs.pop().map(|c| c.expr)
-            } else {
-                None
-            }
-        };
+    let pop_local_cfg = |pending_cfgs: &mut Vec<PendingCfg>,
+                         b: usize,
+                         p: usize,
+                         k: usize,
+                         a: usize|
+     -> Option<String> {
+        if pending_cfgs.last().is_some_and(|c| {
+            c.brace_depth == b && c.paren_depth == p && c.bracket_depth == k && c.angle_depth == a
+        }) {
+            pending_cfgs.pop().map(|c| c.expr)
+        } else {
+            None
+        }
+    };
 
     let mut i = 0usize;
     let n = tokens.len();
@@ -1879,11 +1930,14 @@ fn extract_tokens_facts(
                             }
                         } else {
                             let cur_brace = scopes.len();
+                            let subpart = in_header || angle_depth > 0;
                             if let Some(last) = pending_cfgs.last_mut().filter(|c| {
                                 !c.in_item_header
+                                    && c.subpart_only == subpart
                                     && c.brace_depth == cur_brace
                                     && c.paren_depth == paren_depth
                                     && c.bracket_depth == bracket_depth
+                                    && c.angle_depth == angle_depth
                             }) {
                                 let prev = std::mem::take(&mut last.expr);
                                 last.expr = combine_cfg_expr(Some(prev), expr);
@@ -1893,7 +1947,9 @@ fn extract_tokens_facts(
                                     brace_depth: cur_brace,
                                     paren_depth,
                                     bracket_depth,
+                                    angle_depth,
                                     in_item_header: false,
+                                    subpart_only: subpart,
                                 });
                             }
                         }
@@ -1921,11 +1977,28 @@ fn extract_tokens_facts(
             }
         }
 
-        // Track brace, paren, and bracket scopes so parameter/field `#[cfg(...)]`
-        // attributes cannot leak across `,`, `)`, `]`, or `}` into subsequent code.
+        // Track brace, paren, bracket, and generic-header angle scopes so
+        // parameter/field/generic `#[cfg(...)]` attributes cannot leak into item bodies.
         if matches!(tokens[i].kind, TokKind::LBrace) {
-            let consumed =
-                pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
+            // Discard any subpart-only cfg (e.g. `where #[cfg(test)] T: Copy` or unclosed
+            // `<#[cfg(test)] T>`) before attaching the item's own outer cfg to `{`.
+            while pending_cfgs.last().is_some_and(|c| {
+                c.brace_depth == scopes.len()
+                    && c.paren_depth == paren_depth
+                    && c.bracket_depth == bracket_depth
+                    && (c.subpart_only || c.angle_depth > 0)
+            }) {
+                let _ = pending_cfgs.pop();
+            }
+            let consumed = pop_local_cfg(
+                &mut pending_cfgs,
+                scopes.len(),
+                paren_depth,
+                bracket_depth,
+                0,
+            );
+            in_header = false;
+            angle_depth = 0;
             let is_test = consumed.as_deref().is_some_and(is_cfg_test_expr);
             let gate = consumed.filter(|c| !is_cfg_test_expr(c));
             let parent_sid = current_scope_id(root_scope_id, &scopes);
@@ -1949,6 +2022,8 @@ fn extract_tokens_facts(
         if matches!(tokens[i].kind, TokKind::RBrace) {
             let popped_depth = scopes.len();
             let _ = scopes.pop();
+            in_header = false;
+            angle_depth = 0;
             while pending_cfgs.last().is_some_and(|c| {
                 c.brace_depth >= popped_depth
                     || (c.brace_depth == scopes.len()
@@ -1959,6 +2034,35 @@ fn extract_tokens_facts(
             }
             pending_paths.clear();
             pending_vis = ItemVis::Private;
+            i += 1;
+            continue;
+        }
+        if in_header
+            && paren_depth == 0
+            && bracket_depth == 0
+            && matches!(tokens[i].kind, TokKind::Other('<'))
+        {
+            angle_depth += 1;
+            i += 1;
+            continue;
+        }
+        if in_header
+            && paren_depth == 0
+            && bracket_depth == 0
+            && angle_depth > 0
+            && matches!(tokens[i].kind, TokKind::Other('>'))
+            && !matches!(
+                tokens.get(i.wrapping_sub(1)).map(|t| &t.kind),
+                Some(TokKind::Other('-'))
+            )
+        {
+            angle_depth -= 1;
+            while pending_cfgs
+                .last()
+                .is_some_and(|c| c.angle_depth > angle_depth)
+            {
+                let _ = pending_cfgs.pop();
+            }
             i += 1;
             continue;
         }
@@ -2012,6 +2116,7 @@ fn extract_tokens_facts(
                     && c.brace_depth == scopes.len()
                     && c.paren_depth == paren_depth
                     && c.bracket_depth == bracket_depth
+                    && c.angle_depth == angle_depth
             }) {
                 let _ = pending_cfgs.pop();
                 pending_paths.clear();
@@ -2132,7 +2237,13 @@ fn extract_tokens_facts(
                 in_cfg_test,
                 line,
             });
-            let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
+            let _ = pop_local_cfg(
+                &mut pending_cfgs,
+                scopes.len(),
+                paren_depth,
+                bracket_depth,
+                angle_depth,
+            );
             pending_paths.clear();
             pending_vis = ItemVis::Private;
             i = end_idx;
@@ -2187,8 +2298,13 @@ fn extract_tokens_facts(
                 inline_mod_path,
             });
             pending_vis = ItemVis::Private;
-            let consumed =
-                pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
+            let consumed = pop_local_cfg(
+                &mut pending_cfgs,
+                scopes.len(),
+                paren_depth,
+                bracket_depth,
+                angle_depth,
+            );
             if is_inline {
                 let is_test = consumed.as_deref().is_some_and(is_cfg_test_expr);
                 let gate = consumed.filter(|c| !is_cfg_test_expr(c));
@@ -2253,7 +2369,13 @@ fn extract_tokens_facts(
                 in_block_scope: is_in_block_scope(root_in_block, &scopes),
                 scope_id: current_scope_id(root_scope_id, &scopes),
             });
-            let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
+            let _ = pop_local_cfg(
+                &mut pending_cfgs,
+                scopes.len(),
+                paren_depth,
+                bracket_depth,
+                angle_depth,
+            );
             pending_paths.clear();
             pending_vis = ItemVis::Private;
             if matches!(
@@ -2290,7 +2412,13 @@ fn extract_tokens_facts(
                 cur_sid,
                 &mut facts.uses,
             );
-            let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
+            let _ = pop_local_cfg(
+                &mut pending_cfgs,
+                scopes.len(),
+                paren_depth,
+                bracket_depth,
+                angle_depth,
+            );
             pending_paths.clear();
             pending_vis = ItemVis::Private;
             i = if matches!(
@@ -2334,6 +2462,7 @@ fn extract_tokens_facts(
             let cur_sid = current_scope_id(root_scope_id, &scopes);
             record_macro_invocation(
                 mname,
+                false,
                 inner,
                 cfg_gate,
                 in_cfg_test,
@@ -2345,7 +2474,13 @@ fn extract_tokens_facts(
                 line,
                 facts,
             );
-            let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
+            let _ = pop_local_cfg(
+                &mut pending_cfgs,
+                scopes.len(),
+                paren_depth,
+                bracket_depth,
+                angle_depth,
+            );
             pending_paths.clear();
             pending_vis = ItemVis::Private;
             i = close + 1;
@@ -2396,6 +2531,7 @@ fn extract_tokens_facts(
                     break;
                 }
             }
+            let first_seg_root = segs.first().cloned();
             let last_seg = segs.last().cloned();
             let cur_mod_path = current_inline_mod_path(base_mod_path, &scopes);
             let cur_in_block = is_in_block_scope(root_in_block, &scopes);
@@ -2430,8 +2566,11 @@ fn extract_tokens_facts(
                 && let Some(close) = find_matching_delim(tokens, k + 1)
             {
                 let inner = &tokens[k + 2..close];
+                let qualified_non_std =
+                    !matches!(first_seg_root.as_deref(), Some("core" | "std" | "alloc"));
                 record_macro_invocation(
                     mname,
+                    qualified_non_std,
                     inner,
                     cfg_gate,
                     in_cfg_test,
@@ -2443,7 +2582,13 @@ fn extract_tokens_facts(
                     line,
                     facts,
                 );
-                let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
+                let _ = pop_local_cfg(
+                    &mut pending_cfgs,
+                    scopes.len(),
+                    paren_depth,
+                    bracket_depth,
+                    angle_depth,
+                );
                 pending_paths.clear();
                 pending_vis = ItemVis::Private;
                 i = close + 1;
@@ -2474,7 +2619,25 @@ fn extract_tokens_facts(
 
         // Reset item-level pending modifiers on non-prefix boundaries.
         if matches!(tokens[i].kind, TokKind::Semi) {
-            let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
+            if paren_depth == 0 && bracket_depth == 0 {
+                in_header = false;
+                angle_depth = 0;
+            }
+            while pending_cfgs.last().is_some_and(|c| {
+                c.brace_depth == scopes.len()
+                    && c.paren_depth == paren_depth
+                    && c.bracket_depth == bracket_depth
+                    && (c.subpart_only || c.angle_depth > 0)
+            }) {
+                let _ = pending_cfgs.pop();
+            }
+            let _ = pop_local_cfg(
+                &mut pending_cfgs,
+                scopes.len(),
+                paren_depth,
+                bracket_depth,
+                angle_depth,
+            );
             pending_paths.clear();
             pending_vis = ItemVis::Private;
         } else if matches!(tokens[i].kind, TokKind::Ident(ref s) if matches!(s.as_str(), "fn" | "struct" | "enum" | "union" | "trait" | "impl" | "const" | "static" | "type"))
@@ -2486,10 +2649,15 @@ fn extract_tokens_facts(
                 })
             )
         {
+            if paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 {
+                in_header = true;
+            }
             if let Some(last) = pending_cfgs.last_mut().filter(|c| {
-                c.brace_depth == scopes.len()
+                !c.subpart_only
+                    && c.brace_depth == scopes.len()
                     && c.paren_depth == paren_depth
                     && c.bracket_depth == bracket_depth
+                    && c.angle_depth == angle_depth
             }) {
                 last.in_item_header = true;
             }
@@ -2504,6 +2672,7 @@ fn extract_tokens_facts(
 #[allow(clippy::too_many_arguments)]
 fn record_macro_invocation(
     mname: String,
+    qualified_non_std: bool,
     inner: &[Token],
     cfg_gate: Option<String>,
     in_cfg_test: bool,
@@ -2515,7 +2684,7 @@ fn record_macro_invocation(
     line: u64,
     facts: &mut FileFacts,
 ) {
-    if mname == "include" {
+    if mname == "include" && !qualified_non_std {
         let inc_path = inner.iter().find_map(|t| match &t.kind {
             TokKind::StrLit(s) => Some(s.clone()),
             _ => None,
@@ -2531,10 +2700,10 @@ fn record_macro_invocation(
         });
         return;
     }
-    if is_scannable_expr_macro(&mname) && macro_depth < MAX_MACRO_SCAN_DEPTH {
+    if !qualified_non_std && is_scannable_expr_macro(&mname) && macro_depth < MAX_MACRO_SCAN_DEPTH {
         extract_tokens_facts(
             inner,
-            cfg_gate,
+            cfg_gate.clone(),
             in_cfg_test,
             cur_mod_path,
             cur_scope_id,
@@ -2544,7 +2713,9 @@ fn record_macro_invocation(
             next_scope_id,
             facts,
         );
-        return;
+        if mname == "cfg_if" {
+            return;
+        }
     }
     let idents: Vec<String> = inner
         .iter()
@@ -2555,7 +2726,11 @@ fn record_macro_invocation(
         .collect();
     if !idents.is_empty() {
         facts.macros.push(ParsedMacroFact {
-            kind: "macro_call".to_owned(),
+            kind: if qualified_non_std {
+                "qualified_macro_call".to_owned()
+            } else {
+                "macro_call".to_owned()
+            },
             name: mname,
             referenced_idents: idents,
             included_path: None,
@@ -4858,6 +5033,12 @@ pub fn check_workspace_placement(
             }
 
             // 5. Macro definitions, macro calls, and unexpanded `include!` smuggling checks
+            let local_macro_rules: BTreeSet<&str> = facts
+                .macros
+                .iter()
+                .filter(|mf| mf.kind == "macro_rules")
+                .map(|mf| mf.name.as_str())
+                .collect();
             let import_generating_macros: BTreeSet<&str> = facts
                 .macros
                 .iter()
@@ -4877,7 +5058,11 @@ pub fn check_workspace_placement(
                 {
                     continue;
                 }
-                if mf.kind == "macro_call" && is_standard_non_import_macro(&mf.name) {
+                if mf.kind == "macro_call"
+                    && is_standard_non_import_macro(&mf.name)
+                    && !local_macro_rules.contains(mf.name.as_str())
+                    && !import_generating_macros.contains(mf.name.as_str())
+                {
                     continue;
                 }
                 if mf.kind == "include" && !target.expanded {
@@ -4888,6 +5073,8 @@ pub fn check_workspace_placement(
                     if is_production_kernel
                         || layer == PlacementLayer::Graft
                         || layer == PlacementLayer::ServiceOrTool
+                        || layer == PlacementLayer::Driver
+                        || layer == PlacementLayer::SysOrSeam
                     {
                         push_record(
                             file,
@@ -4905,7 +5092,8 @@ pub fn check_workspace_placement(
                     continue;
                 }
                 let is_import_macro_call =
-                    mf.kind == "macro_call" && import_generating_macros.contains(mf.name.as_str());
+                    matches!(mf.kind.as_str(), "macro_call" | "qualified_macro_call")
+                        && import_generating_macros.contains(mf.name.as_str());
                 for ident in &mf.referenced_idents {
                     if ident == &own_ident {
                         continue;
@@ -4998,4 +5186,88 @@ pub fn check_workspace_placement(
     }
 
     report
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    fn check_graft_src(src: &str) -> PlacementReport {
+        let unit = TargetPlacementUnit {
+            package: "fos-graft-core".to_owned(),
+            target_name: "fos-graft-core".to_owned(),
+            target_kind: "lib".to_owned(),
+            embedding: "native".to_owned(),
+            target_triple: "x86_64-unknown-none".to_owned(),
+            declared_deps: BTreeSet::from(["fos_nucleus_cap_api".to_owned()]),
+            files: vec![SourceFileUnit {
+                rel_path: "crates/graft/fos-graft-core/src/lib.rs".to_owned(),
+                module_path: "crate".to_owned(),
+                source: src.to_owned(),
+            }],
+            expanded: false,
+        };
+        let manifest = PlacementBoundaryManifest::canonical_g1();
+        check_workspace_placement(&manifest, &[unit])
+    }
+
+    #[test]
+    fn escaped_cfg_string_utf8_char_non_ascii_mod_generic_cfg_and_shadowed_macros_fail_closed() {
+        // C4: escaped quotes in #![cfg(...)] must not forge in_cfg_test = true.
+        let r4 = check_graft_src(
+            r#"
+#![cfg(all(not(feature = "x\"), test, not(feature = \"y")))]
+use fos_nucleus_object::ObjectManager;
+"#,
+        );
+        assert!(!r4.passed(), "C4 bypass must be caught");
+
+        // C5: multi-byte UTF-8 char literal must not desync into string mode.
+        let r5 = check_graft_src(
+            r#"
+pub fn f(c: char) -> bool {
+    let _ = matches!(c, '§' | '"');
+    let _ = fos_nucleus_object::ObjectManager::new();
+    true
+}
+"#,
+        );
+        assert!(!r5.passed(), "C5 bypass must be caught");
+
+        // C6: non-ASCII module identifier must be lexed as Ident so #[path] escape is caught.
+        let r6 = check_graft_src(
+            r#"
+#[path = "../../nucleus/fos-nucleus-object/src/lib.rs"]
+pub mod α;
+"#,
+        );
+        assert!(!r6.passed(), "C6 bypass must be caught");
+
+        // C7: #[cfg(test)] on a generic parameter must not mark the production fn body as test.
+        let r7 = check_graft_src(
+            r#"
+pub fn steal<#[cfg(all(test, feature = "never"))] T>() {
+    use fos_nucleus_object::ObjectManager;
+}
+"#,
+        );
+        assert!(!r7.passed(), "C7 bypass must be caught");
+
+        // C8: shadowing standard macros (`concat!`, `vec!`) must not bypass macro smuggling checks.
+        let r8a = check_graft_src(
+            r#"
+macro_rules! concat { ($c:ident, $t:ident) => { use $c::$t; }; }
+concat!(fos_nucleus_object, ObjectManager);
+"#,
+        );
+        assert!(!r8a.passed(), "C8 concat! shadow must be caught");
+
+        let r8b = check_graft_src(
+            r#"
+macro_rules! vec { ($c:ident, $t:ident) => { use $c::$t; }; }
+vec!(fos_nucleus_object, ObjectManager);
+"#,
+        );
+        assert!(!r8b.passed(), "C8 vec! shadow must be caught");
+    }
 }

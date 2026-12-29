@@ -182,49 +182,76 @@ fn extract_script_paths_from_str(
 }
 
 /// Extract non-comment script references from a shell script (`.sh`).
+/// Maintains single- and double-quote state across newlines so multi-line quoted
+/// strings never invert comment parsing on subsequent lines.
 pub fn scan_shell_script_refs(source: &str, known_scripts: &BTreeSet<String>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    for line in source.lines() {
-        let bytes = line.as_bytes();
-        let mut in_sq = false;
-        let mut in_dq = false;
-        let mut code_end = bytes.len();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_sq {
-                if b == b'\'' {
-                    in_sq = false;
-                }
-            } else if in_dq {
-                if b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if b == b'"' {
-                    in_dq = false;
-                }
-            } else if b == b'\\' && i + 1 < bytes.len() {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = 0usize;
+    let mut code = String::with_capacity(len);
+
+    while i < len {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            code.push(b as char);
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < len {
+                code.push(b as char);
+                code.push(bytes[i + 1] as char);
                 i += 2;
                 continue;
-            } else if b == b'\'' {
-                in_sq = true;
-            } else if b == b'"' {
-                in_dq = true;
-            } else if b == b'#'
-                && (i == 0
-                    || matches!(
-                        bytes[i - 1],
-                        b' ' | b'\t' | b'\r' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
-                    ))
-            {
-                code_end = i;
-                break;
             }
+            if b == b'"' {
+                in_dq = false;
+            }
+            code.push(b as char);
             i += 1;
+            continue;
         }
-        extract_script_paths_from_str(&line[..code_end], known_scripts, &mut out);
+        if b == b'\\' && i + 1 < len {
+            code.push(b as char);
+            code.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if b == b'\'' {
+            in_sq = true;
+            code.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = true;
+            code.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'#'
+            && (i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b'\n' | b' ' | b'\t' | b'\r' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+                ))
+        {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        code.push(b as char);
+        i += 1;
     }
+
+    extract_script_paths_from_str(&code, known_scripts, &mut out);
     out
 }
 
@@ -331,20 +358,34 @@ pub fn scan_rust_script_refs(source: &str, known_scripts: &BTreeSet<String>) -> 
             i = j;
             continue;
         }
-        // Char literal
+        // Char literal (escaped or UTF-8 scalar).
         if b == b'\'' {
-            if i + 3 < len && bytes[i + 1] == b'\\' {
-                i += 3;
-                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                if i < len && bytes[i] == b'\'' {
+            if i + 2 < len && bytes[i + 1] == b'\\' {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        break;
+                    }
                     i += 1;
                 }
                 continue;
-            } else if i + 2 < len && bytes[i + 2] == b'\'' && bytes[i + 1] != b'\n' {
-                i += 3;
-                continue;
+            } else if let Some(rest) = source.get(i + 1..) {
+                let mut chars = rest.chars();
+                if let Some(ch) = chars.next()
+                    && ch != '\n'
+                    && chars.next() == Some('\'')
+                {
+                    i += 1 + ch.len_utf8() + 1;
+                    continue;
+                }
             }
         }
         i += 1;
@@ -424,6 +465,107 @@ fn record_script_module(
     }
 }
 
+fn scan_python_single_string(bytes: &[u8], i: usize) -> Option<(usize, usize, usize)> {
+    let len = bytes.len();
+    let prefix_len = python_string_prefix_len(bytes, i)?;
+    let p = i + prefix_len;
+    let quote = bytes[p];
+    let triple = p + 2 < len && bytes[p + 1] == quote && bytes[p + 2] == quote;
+    let content_start = p + if triple { 3 } else { 1 };
+    let mut j = content_start;
+    let content_end;
+    if triple {
+        loop {
+            if j >= len {
+                content_end = len;
+                break;
+            }
+            if bytes[j] == b'\\' && j + 1 < len {
+                j += 2;
+                continue;
+            }
+            if j + 2 < len && bytes[j] == quote && bytes[j + 1] == quote && bytes[j + 2] == quote {
+                content_end = j;
+                j += 3;
+                break;
+            }
+            j += 1;
+        }
+    } else {
+        loop {
+            if j >= len || bytes[j] == b'\n' {
+                content_end = j;
+                break;
+            }
+            if bytes[j] == b'\\' && j + 1 < len {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == quote {
+                content_end = j;
+                j += 1;
+                break;
+            }
+            j += 1;
+        }
+    }
+    Some((content_start, content_end, j))
+}
+
+/// If `bytes[open_idx] == b'('` opens a standalone parenthesized string-literal statement
+/// (e.g. `("note: " "scripts/test_orphan.py")`), return the index just after the matching `)`
+/// so docstring filtering skips it cleanly.
+fn match_standalone_paren_docstring(bytes: &[u8], open_idx: usize) -> Option<usize> {
+    let len = bytes.len();
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut k = open_idx + 1;
+    let mut depth = 1usize;
+    let mut saw_string = false;
+    while k < len && depth > 0 {
+        let b = bytes[k];
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            k += 1;
+            continue;
+        }
+        if b == b'#' {
+            while k < len && bytes[k] != b'\n' {
+                k += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+            k += 1;
+            continue;
+        }
+        if b == b')' {
+            depth -= 1;
+            k += 1;
+            continue;
+        }
+        if let Some((_, _, next_k)) = scan_python_single_string(bytes, k) {
+            saw_string = true;
+            k = next_k;
+            continue;
+        }
+        return None;
+    }
+    if depth != 0 || !saw_string {
+        return None;
+    }
+    let mut tail = k;
+    while tail < len && matches!(bytes[tail], b' ' | b'\t' | b'\r') {
+        tail += 1;
+    }
+    if tail >= len || matches!(bytes[tail], b'\n' | b'#' | b';') {
+        Some(k)
+    } else {
+        None
+    }
+}
+
 /// Extract `(exec_refs, import_refs)` from Python source, skipping `#` comments and standalone
 /// string-literal statements (module/class/function docstrings).
 pub fn scan_python_script_refs(
@@ -435,9 +577,9 @@ pub fn scan_python_script_refs(
     let mut exec_refs = BTreeSet::new();
     let mut import_refs = BTreeSet::new();
 
-    // Pass 1: Lex strings & comments, tracking whether a string literal is a standalone
-    // statement (only whitespace precedes it on its starting line and only whitespace / comment /
-    // `;` follows it on its ending line) — which filters out module/class/function docstrings!
+    // Pass 1: Lex strings & comments, tracking whether a string literal (including implicitly
+    // concatenated strings, parenthesized standalone strings, and single-line suite docstrings
+    // after `:`) is a standalone statement.
     let mut i = 0usize;
     let mut line_start = true;
     let mut code_buf = String::with_capacity(len);
@@ -466,57 +608,50 @@ pub fn scan_python_script_refs(
             }
             continue;
         }
-        if b == b';' && paren_depth == 0 {
-            code_buf.push(';');
+        if (b == b';' || b == b':') && paren_depth == 0 {
+            code_buf.push(b as char);
             line_start = true;
             i += 1;
             continue;
         }
+        // Parenthesized standalone string-literal statement at statement start.
+        if b == b'('
+            && line_start
+            && paren_depth == 0
+            && let Some(after_paren) = match_standalone_paren_docstring(bytes, i)
+        {
+            code_buf.push(' ');
+            line_start = false;
+            i = after_paren;
+            continue;
+        }
         // Check optional string prefix (r, f, b, u, rf, fr, br, rb) followed by ' or "
-        if let Some(prefix_len) = python_string_prefix_len(bytes, i) {
-            let p = i + prefix_len;
-            let quote = bytes[p];
-            let triple = p + 2 < len && bytes[p + 1] == quote && bytes[p + 2] == quote;
-            let content_start = p + if triple { 3 } else { 1 };
-            let mut j = content_start;
-            let content_end;
-            if triple {
+        if let Some((content_start, content_end, mut j)) = scan_python_single_string(bytes, i) {
+            let mut spans = vec![(content_start, content_end)];
+            if line_start && paren_depth == 0 {
+                // Coalesce implicitly concatenated adjacent string literals on the same statement.
                 loop {
-                    if j >= len {
-                        content_end = len;
+                    let mut look = j;
+                    while look < len {
+                        if matches!(bytes[look], b' ' | b'\t' | b'\r') {
+                            look += 1;
+                        } else if bytes[look] == b'\\' && bytes.get(look + 1) == Some(&b'\n') {
+                            look += 2;
+                        } else if bytes[look] == b'\\'
+                            && bytes.get(look + 1) == Some(&b'\r')
+                            && bytes.get(look + 2) == Some(&b'\n')
+                        {
+                            look += 3;
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some((cs, ce, next_j)) = scan_python_single_string(bytes, look) {
+                        spans.push((cs, ce));
+                        j = next_j;
+                    } else {
                         break;
                     }
-                    if bytes[j] == b'\\' && j + 1 < len {
-                        j += 2;
-                        continue;
-                    }
-                    if j + 2 < len
-                        && bytes[j] == quote
-                        && bytes[j + 1] == quote
-                        && bytes[j + 2] == quote
-                    {
-                        content_end = j;
-                        j += 3;
-                        break;
-                    }
-                    j += 1;
-                }
-            } else {
-                loop {
-                    if j >= len || bytes[j] == b'\n' {
-                        content_end = j;
-                        break;
-                    }
-                    if bytes[j] == b'\\' && j + 1 < len {
-                        j += 2;
-                        continue;
-                    }
-                    if bytes[j] == quote {
-                        content_end = j;
-                        j += 1;
-                        break;
-                    }
-                    j += 1;
                 }
             }
             // Standalone docstring check: at start of statement outside parens/brackets,
@@ -527,9 +662,12 @@ pub fn scan_python_script_refs(
             }
             let at_stmt_end = k >= len || matches!(bytes[k], b'\n' | b'#' | b';');
             let is_docstring = line_start && paren_depth == 0 && at_stmt_end;
-            if !is_docstring && let Ok(s) = std::str::from_utf8(&bytes[content_start..content_end])
-            {
-                extract_script_paths_from_str(s, known_scripts, &mut exec_refs);
+            if !is_docstring {
+                for (cs, ce) in spans {
+                    if let Ok(s) = std::str::from_utf8(&bytes[cs..ce]) {
+                        extract_script_paths_from_str(s, known_scripts, &mut exec_refs);
+                    }
+                }
             }
             code_buf.push(' ');
             line_start = false;
@@ -589,6 +727,14 @@ pub fn compute_script_reachability(
     script_files: &BTreeMap<String, String>,
     rust_files: &BTreeMap<String, String>,
 ) -> BTreeMap<String, ReachOrigin> {
+    compute_script_reachability_with_blocked(script_files, rust_files, &BTreeSet::new())
+}
+
+fn compute_script_reachability_with_blocked(
+    script_files: &BTreeMap<String, String>,
+    rust_files: &BTreeMap<String, String>,
+    non_expanding: &BTreeSet<String>,
+) -> BTreeMap<String, ReachOrigin> {
     let known: BTreeSet<String> = script_files.keys().cloned().collect();
     let mut reached: BTreeMap<String, ReachOrigin> = BTreeMap::new();
     let mut queue: VecDeque<String> = VecDeque::new();
@@ -596,7 +742,9 @@ pub fn compute_script_reachability(
     for root in ["scripts/check.sh", "scripts/landing_gate.py"] {
         if known.contains(root) {
             reached.insert(root.to_owned(), ReachOrigin::Root);
-            queue.push_back(root.to_owned());
+            if !non_expanding.contains(root) {
+                queue.push_back(root.to_owned());
+            }
         }
     }
 
@@ -604,12 +752,17 @@ pub fn compute_script_reachability(
         for target in scan_rust_script_refs(rs_src, &known) {
             if !reached.contains_key(&target) {
                 reached.insert(target.clone(), ReachOrigin::RustCode(rs_path.clone()));
-                queue.push_back(target);
+                if !non_expanding.contains(&target) {
+                    queue.push_back(target);
+                }
             }
         }
     }
 
     while let Some(cur) = queue.pop_front() {
+        if non_expanding.contains(&cur) {
+            continue;
+        }
         let Some(src) = script_files.get(&cur) else {
             continue;
         };
@@ -618,20 +771,26 @@ pub fn compute_script_reachability(
             for target in execs {
                 if target != cur && !reached.contains_key(&target) {
                     reached.insert(target.clone(), ReachOrigin::Exec(cur.clone()));
-                    queue.push_back(target);
+                    if !non_expanding.contains(&target) {
+                        queue.push_back(target);
+                    }
                 }
             }
             for target in imports {
                 if target != cur && !reached.contains_key(&target) {
                     reached.insert(target.clone(), ReachOrigin::Import(cur.clone()));
-                    queue.push_back(target);
+                    if !non_expanding.contains(&target) {
+                        queue.push_back(target);
+                    }
                 }
             }
         } else if cur.ends_with(".sh") {
             for target in scan_shell_script_refs(src, &known) {
                 if target != cur && !reached.contains_key(&target) {
                     reached.insert(target.clone(), ReachOrigin::Shell(cur.clone()));
-                    queue.push_back(target);
+                    if !non_expanding.contains(&target) {
+                        queue.push_back(target);
+                    }
                 }
             }
         }
@@ -683,7 +842,22 @@ pub fn check_script_dispositions(
         ));
     }
 
-    let reached = compute_script_reachability(script_files, rust_files);
+    // Collect non-gated (`scheduled` / `superseded`) scripts first so BFS reachability never
+    // traverses outgoing edges from retired or scheduled-only scripts to keep dead scripts alive.
+    let non_expanding: BTreeSet<String> = rows
+        .iter()
+        .filter_map(|table| {
+            let path = table.get_str("path")?;
+            let disp = table.get_str("disposition")?;
+            if matches!(disp, "scheduled" | "superseded") {
+                Some(path.to_owned())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let reached =
+        compute_script_reachability_with_blocked(script_files, rust_files, &non_expanding);
     let target_scripts: BTreeSet<&str> = script_files
         .keys()
         .map(String::as_str)
@@ -841,7 +1015,10 @@ pub fn check_script_dispositions(
     }
 
     for (row, path, replaced_by) in superseded_refs {
-        if dispositions.get(&replaced_by).copied() == Some("superseded") {
+        if matches!(
+            dispositions.get(&replaced_by).copied(),
+            Some("superseded" | "scheduled")
+        ) {
             return Err(finding(row, path, RegistryReason::InvalidScriptDisposition));
         }
     }
@@ -864,4 +1041,106 @@ pub fn check_script_dispositions(
         superseded,
         overdue_scheduled,
     })
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn multiline_shell_quotes_python_docstrings_utf8_rust_char_and_retired_bfs_do_not_forge_reachability()
+     {
+        let known = BTreeSet::from(["scripts/test_orphan.py".to_owned()]);
+
+        // Multi-line shell double-quoted string must not flip comment `#` into quoted text.
+        let sh_refs = scan_shell_script_refs("MSG=\"line 1\n\" # scripts/test_orphan.py\n", &known);
+        assert!(sh_refs.is_empty(), "shell comment leaked: {sh_refs:?}");
+
+        // Python single-line suite docstring, implicit concat docstring, and paren docstring.
+        let (py_exec, _) = scan_python_script_refs(
+            "def doc(): \"\"\"scripts/test_orphan.py\"\"\"\n\
+             \"note: \" \"scripts/test_orphan.py\"\n\
+             (\"scripts/test_orphan.py\")\n",
+            &known,
+        );
+        assert!(py_exec.is_empty(), "python docstring leaked: {py_exec:?}");
+
+        // Rust multi-byte UTF-8 char literal must not desync into string mode over a comment.
+        let rs_refs = scan_rust_script_refs(
+            "fn f(c: char) -> bool { matches!(c, '§' | '\"') } // scripts/test_orphan.py\n",
+            &known,
+        );
+        assert!(rs_refs.is_empty(), "rust comment leaked: {rs_refs:?}");
+
+        // BFS must not expand outgoing refs from a `superseded` script to keep a dead `gated`
+        // script alive, and `superseded.replaced_by` must reject a `scheduled` target.
+        let mut scripts = BTreeMap::new();
+        scripts.insert(
+            "scripts/check.sh".to_owned(),
+            "echo scripts/test_old.py\n".to_owned(),
+        );
+        scripts.insert(
+            "scripts/test_old.py".to_owned(),
+            "run('scripts/test_dead_gated.py')\n".to_owned(),
+        );
+        scripts.insert("scripts/test_dead_gated.py".to_owned(), "pass\n".to_owned());
+        scripts.insert("scripts/test_sched.py".to_owned(), "pass\n".to_owned());
+        let toml_bfs = r#"
+schema = 1
+[[scripts]]
+path = "scripts/test_old.py"
+disposition = "superseded"
+owner = "GOV.03"
+replaced_by = "scripts/check.sh"
+reason = "retired"
+
+[[scripts]]
+path = "scripts/test_dead_gated.py"
+disposition = "gated"
+owner = "GOV.03"
+entry = "check.sh"
+
+[[scripts]]
+path = "scripts/test_sched.py"
+disposition = "scheduled"
+owner = "GOV.03"
+cadence_days = 7
+last_pass_commit = "0123456789abcdef0123456789abcdef01234567"
+last_pass_date = "2026-12-28"
+reason = "scheduled"
+"#;
+        let err = check_script_dispositions(toml_bfs, &scripts, &BTreeMap::new(), "2026-12-29")
+            .expect_err("retired script must not keep dead gated script reachable");
+        assert_eq!(err.reason, RegistryReason::UnreachableGatedScript);
+
+        let mut scripts2 = BTreeMap::new();
+        scripts2.insert(
+            "scripts/check.sh".to_owned(),
+            "echo scripts/test_sched.py\n".to_owned(),
+        );
+        scripts2.insert("scripts/test_old.py".to_owned(), "pass\n".to_owned());
+        scripts2.insert("scripts/test_sched.py".to_owned(), "pass\n".to_owned());
+        let toml_sched_rep = r#"
+schema = 1
+[[scripts]]
+path = "scripts/test_old.py"
+disposition = "superseded"
+owner = "GOV.03"
+replaced_by = "scripts/test_sched.py"
+reason = "retired"
+
+[[scripts]]
+path = "scripts/test_sched.py"
+disposition = "scheduled"
+owner = "GOV.03"
+cadence_days = 7
+last_pass_commit = "0123456789abcdef0123456789abcdef01234567"
+last_pass_date = "2026-12-28"
+reason = "scheduled"
+"#;
+        let err2 =
+            check_script_dispositions(toml_sched_rep, &scripts2, &BTreeMap::new(), "2026-12-29")
+                .expect_err("superseded replaced_by must reject scheduled scripts");
+        assert_eq!(err2.reason, RegistryReason::InvalidScriptDisposition);
+    }
 }

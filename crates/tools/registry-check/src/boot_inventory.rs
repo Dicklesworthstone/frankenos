@@ -562,6 +562,9 @@ struct ItemScope {
     in_cfg_test: bool,
     mod_name: Option<String>,
     is_block: bool,
+    is_anon_const: bool,
+    enter_paren_depth: usize,
+    enter_bracket_depth: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -865,6 +868,7 @@ fn extract_items_from_tokens(
     via_macro: bool,
     macro_depth: usize,
     item_macros: &mut BTreeSet<String>,
+    local_macros: &mut BTreeSet<String>,
     out: &mut Vec<ObservedBootItem>,
 ) {
     let mut file_scope = ItemScope {
@@ -872,13 +876,17 @@ fn extract_items_from_tokens(
         in_cfg_test: base_in_test,
         mod_name: None,
         is_block: false,
+        is_anon_const: false,
+        enter_paren_depth: 0,
+        enter_bracket_depth: 0,
     };
     let mut scopes: Vec<ItemScope> = Vec::new();
     let mut pending_cfgs: Vec<PendingAttrCfg> = Vec::new();
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut in_item_rhs = false;
-    let mut anon_const_header = false;
+    let mut anon_const_depth: Option<usize> = None;
+    let mut pending_item_body = false;
 
     let pop_local_cfg =
         |pending_cfgs: &mut Vec<PendingAttrCfg>, b: usize, p: usize, k: usize| -> Option<String> {
@@ -977,15 +985,14 @@ fn extract_items_from_tokens(
         }
 
         if matches!(tokens[i].kind, TokKind::LBrace) {
-            let enter_anon_const_block = !scopes.iter().any(|s| s.is_block)
-                && anon_const_header
-                && in_item_rhs
-                && paren_depth == 0
-                && bracket_depth == 0;
-            if enter_anon_const_block {
-                anon_const_header = false;
+            let in_anon_const_context = !scopes.iter().any(|s| s.is_block)
+                && !pending_item_body
+                && (scopes.last().is_some_and(|s| s.is_anon_const)
+                    || (anon_const_depth.is_some() && in_item_rhs));
+            if pending_item_body {
+                pending_item_body = false;
             }
-            if !scopes.iter().any(|s| s.is_block) {
+            if !scopes.iter().any(|s| s.is_block) && anon_const_depth.is_none() {
                 in_item_rhs = false;
             }
             let consumed =
@@ -996,7 +1003,10 @@ fn extract_items_from_tokens(
                 cfg_gate: gate,
                 in_cfg_test: is_test,
                 mod_name: None,
-                is_block: !enter_anon_const_block,
+                is_block: !in_anon_const_context,
+                is_anon_const: in_anon_const_context,
+                enter_paren_depth: paren_depth,
+                enter_bracket_depth: bracket_depth,
             });
             i += 1;
             continue;
@@ -1004,7 +1014,7 @@ fn extract_items_from_tokens(
         if matches!(tokens[i].kind, TokKind::RBrace) {
             let popped_depth = scopes.len();
             let _ = scopes.pop();
-            if !scopes.iter().any(|s| s.is_block) {
+            if !scopes.iter().any(|s| s.is_block) && anon_const_depth.is_none() {
                 in_item_rhs = false;
             }
             while pending_cfgs.last().is_some_and(|c| {
@@ -1052,11 +1062,16 @@ fn extract_items_from_tokens(
         }
 
         let in_block = scopes.iter().any(|s| s.is_block);
+        let at_item_depth = (paren_depth == 0 && bracket_depth == 0)
+            || scopes.last().is_some_and(|s| {
+                s.is_anon_const
+                    && s.enter_paren_depth == paren_depth
+                    && s.enter_bracket_depth == bracket_depth
+            });
 
         // `mod foo { ... }` or `mod foo;`
         if !in_block
-            && paren_depth == 0
-            && bracket_depth == 0
+            && at_item_depth
             && is_ident(tokens.get(i), "mod")
             && let Some(Token {
                 kind: TokKind::Ident(mname),
@@ -1081,8 +1096,13 @@ fn extract_items_from_tokens(
                     in_cfg_test: is_test,
                     mod_name: Some(mname),
                     is_block: false,
+                    is_anon_const: false,
+                    enter_paren_depth: paren_depth,
+                    enter_bracket_depth: bracket_depth,
                 });
-                in_item_rhs = false;
+                if anon_const_depth.is_none() {
+                    in_item_rhs = false;
+                }
                 i += 3;
             } else {
                 i += 2;
@@ -1095,8 +1115,7 @@ fn extract_items_from_tokens(
 
         // Module-level `extern { ... }` or `extern "C" { ... }` foreign item block
         // (including `unsafe extern "C" { ... }`, where `unsafe` is skipped before `extern`).
-        if !in_block && paren_depth == 0 && bracket_depth == 0 && is_ident(tokens.get(i), "extern")
-        {
+        if !in_block && at_item_depth && is_ident(tokens.get(i), "extern") {
             let brace_offset =
                 if matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokKind::LBrace)) {
                     Some(1)
@@ -1117,8 +1136,13 @@ fn extract_items_from_tokens(
                     in_cfg_test: is_test,
                     mod_name: None,
                     is_block: false,
+                    is_anon_const: false,
+                    enter_paren_depth: paren_depth,
+                    enter_bracket_depth: bracket_depth,
                 });
-                in_item_rhs = false;
+                if anon_const_depth.is_none() {
+                    in_item_rhs = false;
+                }
                 i += off + 1;
                 continue;
             }
@@ -1126,8 +1150,7 @@ fn extract_items_from_tokens(
 
         // `macro_rules! name { ... }` at module scope
         if !in_block
-            && paren_depth == 0
-            && bracket_depth == 0
+            && at_item_depth
             && is_ident(tokens.get(i), "macro_rules")
             && matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokKind::Bang))
             && let Some(Token {
@@ -1147,6 +1170,7 @@ fn extract_items_from_tokens(
             {
                 let body = &tokens[i + 4..close];
                 if !in_cfg_test {
+                    local_macros.insert(mname.clone());
                     let body_idents: Vec<&str> = body
                         .iter()
                         .filter_map(|t| match &t.kind {
@@ -1195,6 +1219,7 @@ fn extract_items_from_tokens(
                                     true,
                                     macro_depth + 1,
                                     item_macros,
+                                    local_macros,
                                     out,
                                 );
                                 bi = arm_close + 1;
@@ -1236,8 +1261,7 @@ fn extract_items_from_tokens(
 
         // Module-level macro invocation `some_macro!(...)`
         if !in_block
-            && paren_depth == 0
-            && bracket_depth == 0
+            && at_item_depth
             && let TokKind::Ident(mname) = &tokens[i].kind
             && matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokKind::Bang))
             && matches!(
@@ -1248,12 +1272,49 @@ fn extract_items_from_tokens(
         {
             let mname = mname.clone();
             let line = tokens[i].line;
+            // Detect whether this macro is path-qualified by a non-core/std/alloc prefix
+            // (e.g. `helper_crate::vec!(...)`), which must never be exempted as a standard macro.
+            let qualified_non_std = if i > 0
+                && matches!(
+                    tokens.get(i - 1).map(|t| &t.kind),
+                    Some(TokKind::ColonColon)
+                ) {
+                let mut p = i - 1;
+                let mut root: Option<&str> = None;
+                while p > 0 && matches!(tokens.get(p).map(|t| &t.kind), Some(TokKind::ColonColon)) {
+                    if let Some(TokKind::Ident(seg)) = tokens.get(p - 1).map(|t| &t.kind) {
+                        root = Some(seg.as_str());
+                        if p >= 2
+                            && matches!(
+                                tokens.get(p - 2).map(|t| &t.kind),
+                                Some(TokKind::ColonColon)
+                            )
+                        {
+                            p -= 2;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                !matches!(root, Some("core" | "std" | "alloc"))
+            } else {
+                false
+            };
+            let is_exempt_std = !qualified_non_std
+                && !local_macros.contains(&mname)
+                && !item_macros.contains(&mname)
+                && is_standard_non_import_macro(&mname);
             let (cfg_gate, in_cfg_test) = active_item_cfg(&file_scope, &scopes, &pending_cfgs);
             let module = current_module(&scopes);
             let inner = &tokens[i + 3..close];
-            if !in_cfg_test && !is_standard_non_import_macro(&mname) {
+            if !in_cfg_test && !is_exempt_std {
                 if macro_depth >= MAX_ITEM_MACRO_DEPTH {
-                    if mname == "cfg_if" || item_macros.contains(&mname) || !in_item_rhs {
+                    if mname == "cfg_if"
+                        || mname == "include"
+                        || item_macros.contains(&mname)
+                        || qualified_non_std
+                        || !in_item_rhs
+                    {
                         let arg_idents: Vec<&str> = inner
                             .iter()
                             .filter_map(|t| match &t.kind {
@@ -1277,7 +1338,7 @@ fn extract_items_from_tokens(
                             suspected_owner: suspected,
                         });
                     }
-                } else if mname == "cfg_if" {
+                } else if mname == "cfg_if" && !qualified_non_std {
                     // Scan each `{ ... }` branch inside `cfg_if! { ... }` as module scope.
                     let mut ci = 0usize;
                     while ci < inner.len() {
@@ -1293,6 +1354,7 @@ fn extract_items_from_tokens(
                                 true,
                                 macro_depth + 1,
                                 item_macros,
+                                local_macros,
                                 out,
                             );
                             ci = br_close + 1;
@@ -1311,13 +1373,18 @@ fn extract_items_from_tokens(
                         true,
                         macro_depth + 1,
                         item_macros,
+                        local_macros,
                         out,
                     );
-                    // If this macro synthesizes an item from a metavar identifier
-                    // (e.g. `define_policy!(sneaky_http)`) or is an opaque/external
-                    // module-level item macro (e.g. `include!(...)`, `ext::emit!(...)`),
-                    // record the invocation fail-closed!
-                    if out.len() == before && (item_macros.contains(&mname) || !in_item_rhs) {
+                    // Record fail-closed when:
+                    // - `item_macros` synthesizes an item from metavar args (even if a decoy item
+                    //   also appeared inside `inner`), OR
+                    // - `include!` appears anywhere (including on an item/const RHS), OR
+                    // - an opaque/external module-level macro produced no scanned literal items.
+                    let force_record = item_macros.contains(&mname)
+                        || mname == "include"
+                        || (out.len() == before && (qualified_non_std || !in_item_rhs));
+                    if force_record {
                         let arg_idents: Vec<&str> = inner
                             .iter()
                             .filter_map(|t| match &t.kind {
@@ -1358,8 +1425,7 @@ fn extract_items_from_tokens(
 
         // Module-level `fn`, `struct`, `enum`, `union`, `trait`, `const`, `static`, `type`
         if !in_block
-            && paren_depth == 0
-            && bracket_depth == 0
+            && at_item_depth
             && let Some((kind, name, after_idx)) = detect_module_item(tokens, i)
         {
             let line = tokens[i].line;
@@ -1384,6 +1450,9 @@ fn extract_items_from_tokens(
                     suspected_owner: suspected,
                 });
             }
+            if matches!(kind, "fn" | "struct" | "enum" | "union" | "trait") {
+                pending_item_body = true;
+            }
             if let Some(last) = pending_cfgs.last_mut().filter(|c| {
                 c.brace_depth == scopes.len()
                     && c.paren_depth == paren_depth
@@ -1396,8 +1465,7 @@ fn extract_items_from_tokens(
         }
 
         if !in_block
-            && paren_depth == 0
-            && bracket_depth == 0
+            && at_item_depth
             && is_ident(tokens.get(i), "const")
             && is_ident(tokens.get(i + 1), "_")
             && matches!(
@@ -1405,15 +1473,22 @@ fn extract_items_from_tokens(
                 Some(TokKind::Other(':'))
             )
         {
-            anon_const_header = true;
+            if anon_const_depth.is_none() {
+                anon_const_depth = Some(scopes.len());
+            }
             i += 1;
             continue;
         }
 
         if matches!(tokens[i].kind, TokKind::Semi) {
+            pending_item_body = false;
             if !in_block && paren_depth == 0 && bracket_depth == 0 {
-                in_item_rhs = false;
-                anon_const_header = false;
+                if anon_const_depth == Some(scopes.len()) {
+                    anon_const_depth = None;
+                    in_item_rhs = false;
+                } else if anon_const_depth.is_none() {
+                    in_item_rhs = false;
+                }
             }
             let _ = pop_local_cfg(&mut pending_cfgs, scopes.len(), paren_depth, bracket_depth);
         } else if matches!(tokens[i].kind, TokKind::Eq)
@@ -1422,21 +1497,28 @@ fn extract_items_from_tokens(
             && bracket_depth == 0
         {
             in_item_rhs = true;
-        } else if matches!(tokens[i].kind, TokKind::Ident(ref s) if s == "impl")
-            && let Some(last) = pending_cfgs.last_mut().filter(|c| {
+        } else if matches!(tokens[i].kind, TokKind::Ident(ref s) if s == "impl") {
+            if !in_block && at_item_depth {
+                pending_item_body = true;
+            }
+            if let Some(last) = pending_cfgs.last_mut().filter(|c| {
                 c.brace_depth == scopes.len()
                     && c.paren_depth == paren_depth
                     && c.bracket_depth == bracket_depth
-            })
-        {
-            last.in_item_header = true;
+            }) {
+                last.in_item_header = true;
+            }
         }
 
         i += 1;
     }
 }
 
-fn collect_item_macro_names(tokens: &[Token], item_macros: &mut BTreeSet<String>) {
+fn collect_item_macro_names(
+    tokens: &[Token],
+    item_macros: &mut BTreeSet<String>,
+    local_macros: &mut BTreeSet<String>,
+) {
     let mut i = 0usize;
     let n = tokens.len();
     while i < n {
@@ -1452,6 +1534,7 @@ fn collect_item_macro_names(tokens: &[Token], item_macros: &mut BTreeSet<String>
             )
             && let Some(close) = find_matching_delim(tokens, i + 3)
         {
+            local_macros.insert(mname.clone());
             if macro_body_synthesizes_metavar_item(&tokens[i + 4..close]) {
                 item_macros.insert(mname.clone());
             }
@@ -1466,12 +1549,13 @@ fn collect_item_macro_names(tokens: &[Token], item_macros: &mut BTreeSet<String>
 pub fn extract_fos_boot_items(files: &[SourceFileUnit]) -> Vec<ObservedBootItem> {
     let mut out = Vec::new();
     let mut item_macros = BTreeSet::new();
+    let mut local_macros = BTreeSet::new();
     let tokenized: Vec<(&SourceFileUnit, Vec<Token>)> = files
         .iter()
         .map(|file| (file, tokenize_rust(&file.source)))
         .collect();
     for (_, tokens) in &tokenized {
-        collect_item_macro_names(tokens, &mut item_macros);
+        collect_item_macro_names(tokens, &mut item_macros, &mut local_macros);
     }
     for (file, tokens) in &tokenized {
         extract_items_from_tokens(
@@ -1483,6 +1567,7 @@ pub fn extract_fos_boot_items(files: &[SourceFileUnit]) -> Vec<ObservedBootItem>
             false,
             0,
             &mut item_macros,
+            &mut local_macros,
             &mut out,
         );
     }
@@ -1765,4 +1850,53 @@ pub fn check_placement_units_boot_items(
     let files: Vec<SourceFileUnit> = files_by_rel.into_values().collect();
     let triple_vec: Vec<String> = triples.into_iter().collect();
     Some(check_fos_boot_items(&files, inventory, &triple_vec))
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    fn observed_names(src: &str) -> BTreeSet<String> {
+        let files = vec![SourceFileUnit {
+            rel_path: "crates/frame/fos-boot/src/boot.rs".to_owned(),
+            module_path: "crate::boot".to_owned(),
+            source: src.to_owned(),
+        }];
+        extract_fos_boot_items(&files)
+            .into_iter()
+            .map(|item| item.key.name)
+            .collect()
+    }
+
+    #[test]
+    fn wrapped_nested_anon_const_qualified_macro_rhs_include_and_non_ascii_mod_are_observed() {
+        let names = observed_names(
+            r#"
+pub mod α { pub fn plain_ascii_http_server() {} }
+const _: () = ({ pub extern "C" fn smuggled_paren() {} });
+const _: () = { { pub extern "C" fn smuggled_nested() {} } };
+const _: [(); 1] = [{ pub fn smuggled_array() {} }];
+const _: () = if true {} else { pub fn smuggled_else() {} };
+const _: () = include!("hidden.rs");
+helper_crate::vec!(fn smuggled_qual_macro() {});
+"#,
+        );
+        for want in [
+            "plain_ascii_http_server",
+            "smuggled_paren",
+            "smuggled_nested",
+            "smuggled_array",
+            "smuggled_else",
+            "smuggled_qual_macro",
+        ] {
+            assert!(
+                names.contains(want),
+                "expected {want} in observed items: {names:?}"
+            );
+        }
+        assert!(
+            names.iter().any(|n| n.starts_with("include!")),
+            "expected include! macro_item in observed items: {names:?}"
+        );
+    }
 }
