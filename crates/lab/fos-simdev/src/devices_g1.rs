@@ -831,6 +831,18 @@ pub fn run_net_scenario(plan: &NetScenarioPlan) -> Result<NetScenarioReport, Str
         )
         .collect();
 
+    let format_obs = |rows: &[NetObservationRow]| -> Vec<String> {
+        rows.iter()
+            .map(|o| {
+                format!(
+                    "{}:{}:{}:{}:{}:{:016x}",
+                    o.delivery_order, o.seq, o.deliver_tick, o.irq_tick, o.accepted, o.payload_crc
+                )
+            })
+            .collect()
+    };
+    let unperturbed_obs_lines = format_obs(&observations);
+
     if plan.perturb_swap && observations.len() >= 2 {
         observations.swap(0, 1);
     }
@@ -849,20 +861,17 @@ pub fn run_net_scenario(plan: &NetScenarioPlan) -> Result<NetScenarioReport, Str
             (false, false)
         };
 
-    let obs_lines: Vec<String> = observations
-        .iter()
-        .map(|o| {
-            format!(
-                "{}:{}:{}:{}:{}:{:016x}",
-                o.delivery_order, o.seq, o.deliver_tick, o.irq_tick, o.accepted, o.payload_crc
-            )
-        })
-        .collect();
+    let obs_lines = format_obs(&observations);
     let observations_sha256 = sha256_hex(obs_lines.join("\n").as_bytes());
-    let status = if plan.perturb_swap {
-        "faulted"
-    } else {
+    let parity_ok = obs_lines == unperturbed_obs_lines;
+    let reorder_ok = plan.reorder_pair.is_none() || wire_reordered;
+    let corrupt_ok = plan
+        .corrupt_seq
+        .is_none_or(|(cseq, _, _)| observations.iter().any(|o| o.seq == cseq && !o.accepted));
+    let status = if parity_ok && reorder_ok && corrupt_ok {
         "passed"
+    } else {
+        "faulted"
     };
 
     Ok(NetScenarioReport {
