@@ -838,12 +838,17 @@ impl CommittedSelection {
         };
         let mut expected_payload = [0u8; 32];
         expected_payload.copy_from_slice(&sector[32..64]);
-        self.verify_slot_bytes(
+        let sector_floor = read_u64(sector, 16);
+        let verified = self.verify_slot_bytes(
             raw,
             slot,
             &self.envelope_digest,
             &expected_payload,
-            read_u64(sector, 16),
-        )
+            sector_floor,
+        )?;
+        if verified.security_release && verified.rollback_counter > sector_floor {
+            return Err("slot_selection");
+        }
+        Ok(verified)
     }
 }

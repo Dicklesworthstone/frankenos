@@ -106,11 +106,13 @@ pub fn free_frames_into(
         return Err("invalid_live_range");
     }
     let here = 0u8;
-    let stack = core::ptr::from_ref(&here).addr() as u64;
+    let stack = core::ptr::from_ref(core::hint::black_box(&here)).addr() as u64;
+    let stack_start = stack & !4095u64;
+    let stack_end = stack_start.saturating_add(4096);
     for (i, row) in map.chunks_exact(stride).enumerate() {
         let span = descriptor(row).ok_or("invalid_map_descriptor")?;
         if span.usable
-            && ((span.start..span.end).contains(&stack)
+            && ((span.start < stack_end && stack_start < span.end)
                 || live
                     .iter()
                     .any(|range| span.start < range.end && range.start < span.end))

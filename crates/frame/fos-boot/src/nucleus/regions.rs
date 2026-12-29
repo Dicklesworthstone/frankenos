@@ -259,29 +259,44 @@ impl Regions {
         budget: &mut AllocBudget,
         lend: impl FnOnce(&mut AllocBudget) -> Result<HandleValue, RegionError>,
     ) -> Result<UserHandles, RegionError> {
-        let (tree, at) = (&self.tree, &self.at());
-        let child = tree.open(at, user(self.own), thread, grant, None, budget)?;
-        let table = self.table(child, entries, budget)?;
-        let source = lend(budget)?;
-        let value = self.read(self.own, source)?;
-        let issued = self.transfer(self.own, source, (table, rights), budget)?;
-        let found = self.find(table, issued, None, Rights::READ)?;
-        if (found.owner, found.home) != (child, RegionKey::ROOT)
-            || (found.rights, found.value) != (rights, value)
-            || self.write(table, issued, 0) != Err(RegionError::Denied)
-            || self.read(self.own, source) != Err(RegionError::Stale)
-            || self.look(child)?.owns != 1
-        {
+        if !rights.contains(Rights::READ) || rights.contains(Rights::WRITE) {
             return Err(RegionError::Denied);
         }
-        let number = self.programs.get() + 1;
-        self.programs.set(number);
-        Ok(UserHandles {
-            table,
-            child,
-            number,
-            issued,
-        })
+        let (tree, at) = (&self.tree, &self.at());
+        let child = tree.open(at, user(self.own), thread, grant, None, budget)?;
+        let finish = || -> Result<UserHandles, RegionError> {
+            let table = self.table(child, entries, budget)?;
+            let source = lend(budget)?;
+            let value = self.read(self.own, source)?;
+            let issued = self.transfer(self.own, source, (table, rights), budget)?;
+            let found = self.find(table, issued, None, Rights::READ)?;
+            if (found.owner, found.home) != (child, RegionKey::ROOT)
+                || (found.rights, found.value) != (rights, value)
+                || self.write(table, issued, 0) != Err(RegionError::Denied)
+                || self.read(self.own, source) != Err(RegionError::Stale)
+                || self.look(child)?.owns != 1
+            {
+                return Err(RegionError::Denied);
+            }
+            let number = self.programs.get() + 1;
+            self.programs.set(number);
+            Ok(UserHandles {
+                table,
+                child,
+                number,
+                issued,
+            })
+        };
+        match finish() {
+            Ok(handles) => Ok(handles),
+            Err(error) => {
+                let _cleaned = self
+                    .close(child, &mut NoSpaces)
+                    .and_then(|_| tree.give_up(at, child))
+                    .is_ok();
+                Err(error)
+            }
+        }
     }
 
     /// The program has made one more call.

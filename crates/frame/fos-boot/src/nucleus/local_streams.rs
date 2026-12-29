@@ -280,7 +280,10 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
             loopback: None,
         };
         match self.proc.alloc_fd(child) {
-            Ok(number) => Ok(number as i64),
+            Ok(number) => {
+                self.proc.flag_fd(number, flags);
+                Ok(number as i64)
+            }
             Err(errno) => {
                 self.proc.let_go((receive, send), true, true);
                 Ok(errno)
@@ -295,10 +298,13 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
 
     fn local_socket(&mut self, kind: u32, protocol: u32) -> i64 {
         match local::Request::parse(kind).and_then(|request| request.kind(protocol)) {
-            Ok(LINUX_SOCK_STREAM) => self
-                .proc
-                .alloc_fd(LinuxFd::Local(Socket::default()))
-                .map_or_else(|errno| errno, |n| n as i64),
+            Ok(LINUX_SOCK_STREAM) => match self.proc.alloc_fd(LinuxFd::Local(Socket::default())) {
+                Ok(number) => {
+                    self.proc.flag_fd(number, u64::from(kind));
+                    number as i64
+                }
+                Err(errno) => errno,
+            },
             Ok(_) => self.local_gap(LinuxGap::LocalMessage, "unix:message"),
             Err(errno) => errno,
         }
@@ -394,6 +400,9 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
                 };
                 match open.shutdown(a) {
                     Ok(()) => {
+                        if open.events() & LINUX_POLLRDHUP != 0 {
+                            self.proc.wake_connects(file, Wake::All);
+                        }
                         self.proc.sets.news(file as u64, ANY_NEWS);
                         0
                     }
