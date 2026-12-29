@@ -650,14 +650,26 @@ fn block_request<const N: usize>(
     let request = Session::<N>::more(0);
     let head = device_read(request, HEADER_AT, 16);
     let tail = device_write(request, STATUS_AT, 1);
-    match data {
+    let expected_written: u64 = match data {
+        Some(d) if d.direction == DmaDirection::DeviceWrite => d.len.saturating_add(1),
+        _ => 1,
+    };
+    let done = match data {
         Some(data) => s.exchange(regs, mem, lane, &[head, data, tail], polls)?,
         None => s.exchange(regs, mem, lane, &[head, tail], polls)?,
     };
+    if done.written < 1 {
+        return Err(ProbeError::BlockStatus(STATUS_UNSET));
+    }
     let mut status = [STATUS_UNSET];
     mem.read(pa + STATUS_AT, &mut status);
     match status {
-        [BLK_S_OK] => Ok(()),
+        [BLK_S_OK] => {
+            if u64::from(done.written) != expected_written {
+                return Err(ProbeError::BlockStatus(STATUS_UNSET));
+            }
+            Ok(())
+        }
         [other] => Err(ProbeError::BlockStatus(other)),
     }
 }

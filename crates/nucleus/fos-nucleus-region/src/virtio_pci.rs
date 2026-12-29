@@ -533,7 +533,13 @@ impl Layout {
         status |= STATUS_FEATURES_OK;
         regs.write(status_reg, Width::B1, u32::from(status));
         let latched = regs.read(status_reg, Width::B1) as u8;
-        if latched & STATUS_FEATURES_OK == 0 {
+        if latched & STATUS_FAILED != 0 {
+            return Err(failed(regs, self, status, PciError::Failed));
+        }
+        if latched & STATUS_NEEDS_RESET != 0 {
+            return Err(failed(regs, self, status, PciError::NeedsReset));
+        }
+        if latched & status != status {
             let status = status & !STATUS_FEATURES_OK;
             return Err(failed(regs, self, status, PciError::FeaturesRejected));
         }
@@ -698,6 +704,9 @@ impl Started {
         }
         if read & STATUS_NEEDS_RESET != 0 {
             return Err(self.fail(regs, PciError::NeedsReset));
+        }
+        if read & self.status != self.status {
+            return Err(self.fail(regs, PciError::Failed));
         }
         Ok(())
     }

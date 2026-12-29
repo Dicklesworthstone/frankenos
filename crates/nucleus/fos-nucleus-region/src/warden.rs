@@ -1811,7 +1811,11 @@ impl WardenEngine {
             .receipts
             .as_slice()
             .iter()
-            .position(|r| r.receipt_id == ticket.receipt_id)
+            .position(|r| {
+                r.receipt_id == ticket.receipt_id
+                    && r.intent_id == ticket.seen.intent_id
+                    && r.result_digest == ticket.seen.dispatch_hash
+            })
             .ok_or(WardenError::InvalidIntent)?;
         let intent_id = ticket.seen.intent_id;
         let ended = |r: &EffectReceipt| r.intent_id == intent_id && r.outcome.is_final();

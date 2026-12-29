@@ -272,8 +272,14 @@ impl HybridRuntime {
         if w.persona == ProcessPersona::PureLinux {
             return Err(HybridError::PureLinuxGatewayDenied);
         }
+        if w.suspended_for_vfork {
+            return Err(HybridError::ParentSuspendedInVfork);
+        }
         let cpos = self.control_pos(w.control_page_id)?;
         let cp = self.control_pages.as_slice()[cpos];
+        if (w.vfork_parent_pid.is_some() && !w.vfork_exec_completed) || cp.gateway_fenced {
+            return Err(HybridError::VforkGatewayFencedBeforeExec);
+        }
         if cp.retired || cp.generation != expected_gen || w.control_gen != expected_gen {
             return Err(HybridError::StaleControlGeneration);
         }
@@ -300,6 +306,9 @@ impl HybridRuntime {
         budget: &mut AllocBudget,
     ) -> Result<HybridWorker, HybridError> {
         let parent = self.worker(pid, parent_tid)?;
+        if parent.parked_on_native {
+            return Err(HybridError::InvalidTransition);
+        }
         if parent.suspended_for_vfork {
             return Err(HybridError::ParentSuspendedInVfork);
         }
@@ -373,6 +382,9 @@ impl HybridRuntime {
     ) -> Result<HybridWorker, HybridError> {
         let ppos = self.worker_pos(parent_pid, parent_tid)?;
         let parent = self.workers.as_slice()[ppos];
+        if parent.parked_on_native {
+            return Err(HybridError::InvalidTransition);
+        }
         if parent.suspended_for_vfork {
             return Err(HybridError::ParentSuspendedInVfork);
         }
@@ -461,13 +473,16 @@ impl HybridRuntime {
             wm.tls_tp = new_tp;
             wm.first_tls_read_gen = None;
         }
-        // Resume ONLY the exact suspended vfork parent thread `(parent_pid, parent_tid)`!
+        // Resume ONLY the exact suspended vfork parent thread `(parent_pid, parent_tid)`
+        // and remove the consumed waiter entry!
         let parent_tid = self
             .vfork_waiters
             .as_slice()
             .iter()
             .find(|&&(cp, ct, pp, _)| cp == child_pid && ct == child_tid && pp == parent_pid)
             .map(|&(_, _, _, pt)| pt);
+        self.vfork_waiters
+            .retain(|&(cp, ct, pp, _)| !(cp == child_pid && ct == child_tid && pp == parent_pid));
         for i in 0..self.workers.len() {
             let w = self.workers.as_slice()[i];
             let tid_matches = parent_tid.is_none_or(|pt| w.tid == pt);
@@ -482,9 +497,54 @@ impl HybridRuntime {
         Ok(self.workers.as_slice()[wpos])
     }
 
+    /// Exit or abort a pre-exec `vfork` child without calling `exec`, retiring its
+    /// fenced control page and resuming the suspended parent thread so it never deadlocks.
+    pub fn abort_vfork(&mut self, child_pid: u64, child_tid: u64) -> Result<(), HybridError> {
+        let wpos = self.worker_pos(child_pid, child_tid)?;
+        let child = self.workers.as_slice()[wpos];
+        let Some(parent_pid) = child.vfork_parent_pid else {
+            return Err(HybridError::InvalidTransition);
+        };
+        if child.vfork_exec_completed {
+            return Err(HybridError::InvalidTransition);
+        }
+        if let Ok(old_cpos) = self.control_pos(child.control_page_id)
+            && let Some(old_cp) = self.control_pages.get_mut(old_cpos)
+        {
+            old_cp.retired = true;
+        }
+        let parent_tid = self
+            .vfork_waiters
+            .as_slice()
+            .iter()
+            .find(|&&(cp, ct, pp, _)| cp == child_pid && ct == child_tid && pp == parent_pid)
+            .map(|&(_, _, _, pt)| pt);
+        self.vfork_waiters
+            .retain(|&(cp, ct, pp, _)| !(cp == child_pid && ct == child_tid && pp == parent_pid));
+        self.workers
+            .retain(|w| !(w.pid == child_pid && w.tid == child_tid));
+        for i in 0..self.workers.len() {
+            let w = self.workers.as_slice()[i];
+            let tid_matches = parent_tid.is_none_or(|pt| w.tid == pt);
+            if w.pid == parent_pid
+                && tid_matches
+                && w.suspended_for_vfork
+                && let Some(pm) = self.workers.get_mut(i)
+            {
+                pm.suspended_for_vfork = false;
+            }
+        }
+        Ok(())
+    }
+
     pub fn verify_invariants(&self) -> Result<(), HybridError> {
         let ws = self.workers.as_slice();
         for (i, w) in ws.iter().enumerate() {
+            if w.parked_on_native && w.suspended_for_vfork {
+                return Err(HybridError::InvariantViolation(
+                    "worker simultaneously parked on native work and suspended for vfork",
+                ));
+            }
             let cp = self.control_page(w.control_page_id)?;
             if cp.retired || cp.generation != w.control_gen {
                 return Err(HybridError::InvariantViolation(

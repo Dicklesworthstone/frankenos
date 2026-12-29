@@ -162,6 +162,17 @@ impl ModelProviderAdapter {
                 available: avail,
             });
         }
+        let cur_res = self
+            .scope_reserved_tokens
+            .get(&req.scope_id)
+            .copied()
+            .unwrap_or(0);
+        let Some(new_res) = cur_res.checked_add(req.max_reserve_tokens) else {
+            return Err(ModelAdapterError::InsufficientTokenBudget {
+                requested: req.max_reserve_tokens,
+                available: avail,
+            });
+        };
         for hint in req
             .prompt_cache_hint
             .as_deref()
@@ -174,11 +185,8 @@ impl ModelProviderAdapter {
         }
         self.scope_available_tokens
             .insert(req.scope_id.clone(), avail - req.max_reserve_tokens);
-        let res = self
-            .scope_reserved_tokens
-            .entry(req.scope_id.clone())
-            .or_insert(0);
-        *res = res.saturating_add(req.max_reserve_tokens);
+        self.scope_reserved_tokens
+            .insert(req.scope_id.clone(), new_res);
         self.streams.insert(
             req.stream_id.clone(),
             (
@@ -236,13 +244,32 @@ impl ModelProviderAdapter {
         } else {
             (0, reserved - total)
         };
+        let cur_spent = self
+            .scope_spent_tokens
+            .get(&scope_id)
+            .copied()
+            .unwrap_or(0);
+        let Some(new_spent) = cur_spent.checked_add(total) else {
+            return Err(ModelAdapterError::InsufficientTokenBudget {
+                requested: total,
+                available: reserved.saturating_add(avail_before),
+            });
+        };
+        let Some(new_avail) = avail_before
+            .checked_sub(overrun)
+            .and_then(|v| v.checked_add(refund))
+        else {
+            return Err(ModelAdapterError::InsufficientTokenBudget {
+                requested: total,
+                available: reserved.saturating_add(avail_before),
+            });
+        };
         if let Some(res) = self.scope_reserved_tokens.get_mut(&scope_id) {
             *res = res.saturating_sub(reserved);
         }
-        let spent = self.scope_spent_tokens.entry(scope_id.clone()).or_insert(0);
-        *spent = spent.saturating_add(total);
-        let avail = self.scope_available_tokens.entry(scope_id.clone()).or_insert(0);
-        *avail = avail.saturating_sub(overrun).saturating_add(refund);
+        self.scope_spent_tokens.insert(scope_id.clone(), new_spent);
+        self.scope_available_tokens
+            .insert(scope_id.clone(), new_avail);
         self.streams.insert(
             stream_id.to_string(),
             (

@@ -647,7 +647,9 @@ impl CxManager {
     }
 
     pub fn advance_policy_epoch(&mut self, new_epoch: u64) {
-        self.live_policy_epoch = new_epoch;
+        if new_epoch > self.live_policy_epoch {
+            self.live_policy_epoch = new_epoch;
+        }
     }
 
     pub fn create_principal(
@@ -978,7 +980,8 @@ impl CxManager {
     ) -> Result<DelegationTokenId, CxError> {
         let rec = self.get_cx(caller_cx)?.clone();
         self.verify_chain_live(&rec.principal_chain)?;
-        let _ = self.verify_principal_live(server_principal)?;
+        let srv_chain = self.verify_principal_live(server_principal)?.chain;
+        self.verify_chain_live(&srv_chain)?;
         if rec.policy_epoch != self.live_policy_epoch {
             return Err(CxError::PolicyEpochMismatch);
         }
@@ -1028,7 +1031,8 @@ impl CxManager {
         }
         let caller = self.get_cx(tok_copy.caller_cx)?.clone();
         self.verify_chain_live(&caller.principal_chain)?;
-        let _ = self.verify_principal_live(server_principal)?;
+        let srv_chain = self.verify_principal_live(server_principal)?.chain;
+        self.verify_chain_live(&srv_chain)?;
         let combined_chain = caller.principal_chain.with_appended(server_principal)?;
         let delegating_region = caller
             .adopted_from
@@ -1431,5 +1435,186 @@ impl CxManager {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod batch4_audit_tests {
+    use super::*;
+    use crate::drv_framework::{DmaDir, DriverFramework, DrvError, SlotOwner};
+    use crate::graft_tier0::ProcessPersona;
+    use crate::hybrid_rtm::{HybridError, HybridRuntime};
+    use crate::labels::{
+        CAT_PUBLIC, Integrity, LabelError, LabelPolicyEngine, SinkPolicy, TAINT_NONE,
+    };
+    use crate::net_config::{ZoneDnsResolver, ZoneNetworkPolicy, is_forbidden_or_metadata_ip};
+    use crate::netd_shards::{FlowTuple, NetdCluster, NetdError};
+    use crate::seccomp_landlock::{SECCOMP_RET_ERRNO, SECCOMP_RET_TRAP, compose_seccomp_actions};
+
+    #[test]
+    fn seccomp_equal_action_prefers_newer_filter_and_prevents_errno_zero_bypass() {
+        assert_eq!(
+            compose_seccomp_actions(SECCOMP_RET_ERRNO, SECCOMP_RET_ERRNO | 1),
+            SECCOMP_RET_ERRNO | 1
+        );
+        assert_eq!(
+            compose_seccomp_actions(SECCOMP_RET_ERRNO | 13, SECCOMP_RET_ERRNO | 1),
+            SECCOMP_RET_ERRNO | 1
+        );
+        assert_eq!(
+            compose_seccomp_actions(SECCOMP_RET_TRAP | 7, SECCOMP_RET_ERRNO | 1),
+            SECCOMP_RET_TRAP | 7
+        );
+    }
+
+    #[test]
+    fn cx_policy_epoch_monotonic_and_delegation_rejects_retired_server_parent() {
+        let mut alloc = AllocBudget::unlimited();
+        let mut mgr = CxManager::try_new(10);
+        mgr.advance_policy_epoch(7);
+        assert_eq!(mgr.live_policy_epoch(), 10);
+        mgr.advance_policy_epoch(12);
+        assert_eq!(mgr.live_policy_epoch(), 12);
+
+        let caller_p = mgr
+            .create_principal(PrincipalKind::Human, 1, 0xA, None, &mut alloc)
+            .unwrap();
+        let srv_parent = mgr
+            .create_principal(PrincipalKind::Service, 2, 0xB, None, &mut alloc)
+            .unwrap();
+        let srv_child = mgr
+            .create_principal(PrincipalKind::Service, 3, 0xC, Some(srv_parent), &mut alloc)
+            .unwrap();
+        let caller_cx = mgr
+            .create_root_cx(
+                caller_p,
+                1,
+                1,
+                1,
+                1000,
+                1,
+                100,
+                100,
+                LabelSet::new(0, 0, 0, 0),
+                EffectMask::ALL,
+                EnforcementMode::Strict,
+                &mut alloc,
+            )
+            .unwrap();
+        let tok = mgr
+            .mint_delegation(caller_cx, srv_child, 1, &mut alloc)
+            .unwrap();
+        mgr.retire_principal(srv_parent).unwrap();
+        assert_eq!(
+            mgr.mint_delegation(caller_cx, srv_child, 2, &mut alloc),
+            Err(CxError::StalePrincipalGeneration)
+        );
+        assert_eq!(
+            mgr.cx_adopt(tok, srv_child, 2, LabelSet::new(0, 0, 0, 0), &mut alloc),
+            Err(CxError::StalePrincipalGeneration)
+        );
+    }
+
+    #[test]
+    fn hybrid_rtm_fences_vfork_cancel_and_abort_resumes_parent() {
+        let mut alloc = AllocBudget::unlimited();
+        let mut rt = HybridRuntime::new();
+        let p = rt
+            .spawn_worker(10, 1, ProcessPersona::Hybrid, 0x1111, &mut alloc)
+            .unwrap();
+        let c = rt.vfork_hybrid(10, 1, 12, 1, &mut alloc).unwrap();
+        assert_eq!(
+            rt.cancel_hybrid_worker(10, 1, p.control_gen),
+            Err(HybridError::ParentSuspendedInVfork)
+        );
+        assert_eq!(
+            rt.cancel_hybrid_worker(12, 1, c.control_gen),
+            Err(HybridError::VforkGatewayFencedBeforeExec)
+        );
+        rt.abort_vfork(12, 1).unwrap();
+        assert!(!rt.worker(10, 1).unwrap().suspended_for_vfork);
+        rt.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn net_config_cgnat_blocked_and_unpin_revoked_wildcard_evicts() {
+        assert!(is_forbidden_or_metadata_ip([100, 64, 0, 1]));
+        assert!(is_forbidden_or_metadata_ip([100, 127, 255, 254]));
+        assert!(!is_forbidden_or_metadata_ip([93, 184, 216, 34]));
+
+        let mut dns = ZoneDnsResolver::new(ZoneNetworkPolicy::BrokerOnlySynthetic, 1, 60_000);
+        dns.admit_wildcard_suffix(".wild.example");
+        let b1 = dns.resolve("a.wild.example", 1_000, 10_000).unwrap();
+        let conn = dns.pin_connection(1, "a.wild.example", None).unwrap();
+        assert!(dns.revoke_binding("a.wild.example", 1_500));
+        let b2 = dns.resolve("b.wild.example", 2_000, 10_000).unwrap();
+        assert_ne!(b1.synthetic_ip, b2.synthetic_ip);
+        assert!(!dns.unpin_connection(&conn));
+        let conn2 = dns.pin_connection(2, "b.wild.example", None).unwrap();
+        assert!(dns.unpin_connection(&conn2));
+    }
+
+    #[test]
+    fn netd_restart_retires_snat_and_undelivered_rx_and_labels_rejects_sink_zero() {
+        let mut alloc = AllocBudget::unlimited();
+        let mut cl = NetdCluster::try_new([7u8; 16], 2, 10_000, &mut alloc).unwrap();
+        let tuple = FlowTuple {
+            proto: 6,
+            local_ip: [10, 0, 0, 1],
+            local_port: 1234,
+            remote_ip: [10, 0, 0, 2],
+            remote_port: 443,
+        };
+        let b = cl.allocate_snat_binding(0, tuple, &mut alloc).unwrap();
+        cl.inject_rx_completion(0, 99, &mut alloc).unwrap();
+        cl.stop_and_restart_shard(0).unwrap();
+        assert_eq!(
+            cl.route_snat_ingress(b.nat_port, false),
+            Err(NetdError::NoMatchingBinding)
+        );
+        assert_eq!(cl.poll_shard_rx(0).unwrap().1, 0);
+
+        let mut pe = LabelPolicyEngine::new(1);
+        assert_eq!(
+            pe.add_sink(
+                SinkPolicy {
+                    sink_id: 0,
+                    max_conf: CAT_PUBLIC,
+                    min_integrity: Integrity::Untrusted,
+                    forbidden_taint: TAINT_NONE,
+                    allows_endorsement: false,
+                },
+                &mut alloc
+            ),
+            Err(LabelError::InvalidNode)
+        );
+    }
+
+    #[test]
+    fn drv_framework_quarantine_topology_change_recovers_independent_domain_peers() {
+        let mut alloc = AllocBudget::unlimited();
+        let mut fw = DriverFramework::new();
+        fw.discover_function(1, 10, 1, 1, true, 3, &mut alloc)
+            .unwrap();
+        fw.discover_function(2, 20, 2, 2, true, 3, &mut alloc)
+            .unwrap();
+        let tg = fw.topology_gen();
+        fw.admit_isolation_group(&[1, 2], tg).unwrap();
+        fw.alloc_dma_slot(1, 1, 0x100, &mut alloc).unwrap();
+        fw.alloc_dma_slot(2, 2, 0x200, &mut alloc).unwrap();
+        fw.cpu_write_slot(1, 1, *b"peerone!").unwrap();
+        fw.sync_for_device(1, 1, DmaDir::ToDevice).unwrap();
+        fw.crash_and_quarantine(1, &mut alloc).unwrap();
+        assert!(fw.function(2).unwrap().quarantined);
+        fw.on_topology_change();
+        assert_eq!(
+            fw.trusted_reset_and_restore_routing(1, true, true, true, true, true, &mut alloc),
+            Err(DrvError::TopologyStale)
+        );
+        assert!(!fw.function(1).unwrap().quarantined);
+        assert!(!fw.function(2).unwrap().quarantined);
+        fw.release_quarantined_slot(1).unwrap();
+        fw.release_quarantined_slot(2).unwrap();
+        assert_eq!(fw.dma_slot(2).unwrap().owner, SlotOwner::Allocator);
     }
 }

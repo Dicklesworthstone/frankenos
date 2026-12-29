@@ -181,11 +181,11 @@ impl VerifiedBpfProgram {
     }
 }
 
-/// Action precedence matching Linux seccomp: lower precedence rank wins!
-fn action_rank(raw: u32) -> (u8, u16) {
+/// Action precedence matching Linux seccomp: lower precedence rank wins,
+/// and equal-precedence actions tie-break in favor of the newer filter (`b`).
+fn action_rank(raw: u32) -> u8 {
     let action = raw & SECCOMP_RET_ACTION_FULL;
-    let data = (raw & SECCOMP_RET_DATA) as u16;
-    let rank = match action {
+    match action {
         SECCOMP_RET_KILL_PROCESS => 0,
         SECCOMP_RET_KILL_THREAD => 1,
         SECCOMP_RET_TRAP => 2,
@@ -195,12 +195,11 @@ fn action_rank(raw: u32) -> (u8, u16) {
         SECCOMP_RET_LOG => 6,
         SECCOMP_RET_ALLOW => 7,
         _ => 0, // unknown action fails closed as KILL_PROCESS
-    };
-    (rank, data)
+    }
 }
 
 pub fn compose_seccomp_actions(a: u32, b: u32) -> u32 {
-    if action_rank(a) <= action_rank(b) {
+    if action_rank(a) < action_rank(b) {
         a
     } else {
         b

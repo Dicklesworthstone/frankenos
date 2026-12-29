@@ -362,11 +362,12 @@ impl LabelPolicyEngine {
         sink: SinkPolicy,
         budget: &mut AllocBudget,
     ) -> Result<(), LabelError> {
-        if self
-            .sinks
-            .as_slice()
-            .iter()
-            .any(|s| s.sink_id == sink.sink_id)
+        if sink.sink_id == 0
+            || self
+                .sinks
+                .as_slice()
+                .iter()
+                .any(|s| s.sink_id == sink.sink_id)
         {
             return Err(LabelError::InvalidNode);
         }

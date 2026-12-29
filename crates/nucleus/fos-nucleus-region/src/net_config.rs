@@ -261,9 +261,14 @@ impl RouteTable {
 
 pub fn is_forbidden_or_metadata_ip(ip: [u8; 4]) -> bool {
     // 169.254.0.0/16 link-local / cloud metadata (incl. 169.254.169.254),
+    // 100.64.0.0/10 RFC 6598 CGNAT (zone synthetic DNS pool),
     // 127.0.0.0/8 loopback, 0.0.0.0/8 unspecified, 224.0.0.0/4 multicast,
     // and 255.255.255.255 broadcast (224..=255).
-    (ip[0] == 169 && ip[1] == 254) || ip[0] == 127 || ip[0] == 0 || ip[0] >= 224
+    (ip[0] == 169 && ip[1] == 254)
+        || (ip[0] == 100 && (ip[1] & 0xC0) == 64)
+        || ip[0] == 127
+        || ip[0] == 0
+        || ip[0] >= 224
 }
 
 pub fn is_forbidden_hostname(name: &str) -> bool {
@@ -503,14 +508,14 @@ impl ZoneDnsResolver {
         // Enforce constrained wildcard pool without EVER recycling a live or
         // uncooled synthetic IP to a different name (`fos-m469`)!
         if self.wildcard_bindings.len() >= self.wildcard_pool_limit {
-            // Try to evict ONLY an unpinned, expired (or revoked) entry whose
-            // IP enters cooldown — NEVER evict a pinned entry, NEVER assign
+            // Try to evict ONLY a revoked entry OR an unpinned expired entry whose
+            // IP enters cooldown — NEVER evict a live pinned entry, NEVER assign
             // that IP to the new name until cooldown expires!
             let evict_key = self
                 .wildcard_bindings
                 .iter()
                 .find(|(_, b)| {
-                    b.pinned_active_conns == 0 && (b.revoked || now_ms >= b.ttl_expires_ms)
+                    b.revoked || (b.pinned_active_conns == 0 && now_ms >= b.ttl_expires_ms)
                 })
                 .map(|(k, _)| k.clone());
             let Some(k) = evict_key else {
@@ -586,6 +591,20 @@ impl ZoneDnsResolver {
             binding_generation: binding.generation,
             mediated_sni_host: mediated_sni_host.map(ToString::to_string),
         })
+    }
+
+    pub fn unpin_connection(&mut self, conn: &PooledConnection) -> bool {
+        if let Some(binding) = self
+            .exact_bindings
+            .get_mut(&conn.bound_name)
+            .or_else(|| self.wildcard_bindings.get_mut(&conn.bound_name))
+            && binding.generation == conn.binding_generation
+            && binding.pinned_active_conns > 0
+        {
+            binding.pinned_active_conns -= 1;
+            return true;
+        }
+        false
     }
 
     /// Revoke a binding immediately — even while its DNS answer is still within

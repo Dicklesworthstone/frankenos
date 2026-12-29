@@ -492,12 +492,17 @@ impl NetdCluster {
                 stm.reset = true;
             }
         }
-        // 2. Bump shard generation and bring shard back online!
+        // 2. Bump shard generation, reclaim shard SNAT port allocator, and bring shard back online!
         if let Some(sm) = self.shards.get_mut(shard_id) {
             sm.control_gen = new_gen;
             sm.alive = true;
             sm.interrupt_armed = false;
+            sm.next_port = sm.port_start;
         }
+        // 2b. Retire stale pre-restart SNAT bindings and drop undelivered RX completions for `shard_id`.
+        self.snat_bindings.retain(|b| b.owner_shard != shard_id);
+        self.rx_completions
+            .retain(|c| !(c.shard_id == shard_id && c.delivered_count == 0));
         // 3. Recreate persistent listeners & UDP sockets owned by `shard_id`!
         for i in 0..self.listeners.len() {
             if self.listeners.as_slice()[i].shard_id == shard_id
