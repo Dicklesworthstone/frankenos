@@ -686,6 +686,16 @@ pub fn check_cancel_bound_trace(events: &[CancelEvent]) -> Result<(), OracleViol
             }
         }
     }
+    if cancel_active {
+        return Err(OracleViolation {
+            step: events.len(),
+            fault: "CancelBound",
+            expected_state: "cancellation finalized by CleanFinalize or ForcedFinalize".to_string(),
+            observed_state: format!(
+                "trace ended with cancel_active=true (cleanup_spent={cleanup_spent}, closed={closed})"
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -1202,5 +1212,27 @@ pub fn run_g1_case(case_id: &str) -> Result<G1OracleReport, String> {
             ))
         }
         other => Err(format!("unknown LAB.04 G1 readiness case `{other}`")),
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn check_cancel_bound_rejects_unfinalized_active_cancellation() {
+        let hung = [
+            CancelEvent::RequestCancel {
+                cleanup_budget: 5,
+                starvation_bound: 2,
+            },
+            CancelEvent::DispatchLane {
+                is_cancel_lane: true,
+                cleanup_cost: 2,
+            },
+        ];
+        let err = check_cancel_bound_trace(&hung).expect_err("hung cancel must fail FOS-INV-08");
+        assert_eq!(err.fault, "CancelBound");
+        assert_eq!(err.step, hung.len());
     }
 }
