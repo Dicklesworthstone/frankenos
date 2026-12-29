@@ -7894,7 +7894,8 @@ fn verify_agt06_unit_suite() {
     assert_eq!(MailLeaseError::AdmissionStoreFull.exit_code(), 6);
     rt.set_max_admission_entries(None);
 
-    // 7. Principal revocation blocks subsequent replay and fresh sends!
+    // 7. Principal revocation blocks subsequent replay, fresh sends, and lease acquisition!
+    rt.bind_path_alias(0x5555, 55, &mut alloc).unwrap();
     rt.revoke_principal(1, &mut alloc).unwrap();
     assert_eq!(
         rt.query_admission_by_key(live_key, 1, 3),
@@ -7904,21 +7905,24 @@ fn verify_agt06_unit_suite() {
         rt.submit_mail_d2(fresh_key, 1, 3, args_a, false, false, &mut alloc),
         Err(MailLeaseError::PrincipalRevoked)
     );
+    assert_eq!(
+        rt.acquire_lease(1, 1, 0x5555, 0x1, 10, &mut alloc),
+        Err(MailLeaseError::PrincipalRevoked)
+    );
 
     // `acquire_lease` on OOM must NOT leak `next_lease_id` or `next_fence_token`, and
     // overflowing `now_tick + ttl_ticks` must fail closed instead of minting an expired lease!
-    rt.bind_path_alias(0x5555, 55, &mut alloc).unwrap();
     let mut empty_budget = AllocBudget::fail_on(1);
     assert_eq!(
-        rt.acquire_lease(1, 1, 0x5555, 0x1, 10, &mut empty_budget),
+        rt.acquire_lease(2, 1, 0x5555, 0x1, 10, &mut empty_budget),
         Err(MailLeaseError::OutOfMemory)
     );
-    let tok = rt.acquire_lease(1, 1, 0x5555, 0x1, 10, &mut alloc).unwrap();
+    let tok = rt.acquire_lease(2, 1, 0x5555, 0x1, 10, &mut alloc).unwrap();
     assert_eq!(tok.lease_id, 1);
     assert_eq!(tok.fence_token, 1);
     rt.advance_tick(u64::MAX);
     assert_eq!(
-        rt.acquire_lease(1, 1, 0x5555, 0x1, 1, &mut alloc),
+        rt.acquire_lease(2, 1, 0x5555, 0x1, 1, &mut alloc),
         Err(MailLeaseError::InvalidConfig)
     );
     rt.verify_invariants().unwrap();

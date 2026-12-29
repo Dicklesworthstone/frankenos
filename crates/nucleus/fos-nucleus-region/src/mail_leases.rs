@@ -450,6 +450,19 @@ impl MailLeaseRuntime {
                 .try_push(principal_id, budget)
                 .map_err(|_| MailLeaseError::OutOfMemory)?;
         }
+        let mut deactivated = false;
+        for i in 0..self.leases.len() {
+            if self.leases.as_slice()[i].active
+                && self.leases.as_slice()[i].holder_principal == principal_id
+                && let Some(l) = self.leases.get_mut(i)
+            {
+                l.active = false;
+                deactivated = true;
+            }
+        }
+        if deactivated {
+            self.next_fence_token = self.next_fence_token.saturating_add(1);
+        }
         Ok(())
     }
 
@@ -1068,6 +1081,9 @@ impl MailLeaseRuntime {
         if holder_principal == 0 || ttl_ticks == 0 {
             return Err(MailLeaseError::InvalidConfig);
         }
+        if self.is_principal_revoked(holder_principal) {
+            return Err(MailLeaseError::PrincipalRevoked);
+        }
         let object_id = self.resolve_object(path_hash)?;
         // Check for any live, non-expired lease in current `boot_gen` on `object_id`!
         for l in self.leases.as_slice() {
@@ -1144,6 +1160,7 @@ impl MailLeaseRuntime {
                 && l.boot_gen == self.boot_gen
                 && l.object_id == object_id
                 && self.now_tick < l.expiry_tick
+                && !self.is_principal_revoked(l.holder_principal)
         }) {
             let Some(tok) = presented else {
                 return Err(MailLeaseError::LeaseHeld(Self::build_conflict(
@@ -1572,5 +1589,23 @@ mod tests {
             rt.verify_invariants(),
             Err(MailLeaseError::InvariantViolation(_))
         ));
+    }
+
+    #[test]
+    fn revoked_principal_cannot_acquire_or_use_prior_lease() {
+        let mut rt = mailboxes();
+        let mut budget = AllocBudget::unlimited();
+        rt.bind_path_alias(100, 1, &mut budget).unwrap();
+        let tok = rt.acquire_lease(1, 0, 100, 7, 100, &mut budget).unwrap();
+        rt.validate_mutation(0, 100, Some(tok)).unwrap();
+        rt.revoke_principal(1, &mut budget).unwrap();
+        assert_eq!(
+            rt.acquire_lease(1, 0, 100, 7, 100, &mut budget),
+            Err(MailLeaseError::PrincipalRevoked)
+        );
+        assert_eq!(
+            rt.validate_mutation(0, 100, Some(tok)),
+            Err(MailLeaseError::StaleLeaseToken)
+        );
     }
 }

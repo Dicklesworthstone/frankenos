@@ -1377,7 +1377,7 @@ impl PageCacheRuntime {
             .find_live_frame(vmo_id, page_index)
             .ok_or(CacheError::PageNotPresent)?;
         let f = self.frames.as_slice()[fid];
-        if !f.dirty {
+        if !f.dirty || f.under_writeback {
             return Err(CacheError::InvalidWriteback);
         }
         let wb_id = WritebackId(self.writebacks.len());

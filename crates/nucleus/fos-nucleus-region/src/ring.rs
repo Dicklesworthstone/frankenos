@@ -303,6 +303,7 @@ struct OpRecord {
     user_data: u64,
     op: SqeOp,
     effective_region: RegionId,
+    explicit_cx: Option<(usize, u64, u64)>,
     is_multishot: bool,
     credits_granted: u32,
     credits_remaining: u32,
@@ -1268,6 +1269,13 @@ impl CompletionRing {
                         user_data: plan.sqe.user_data,
                         op: plan.sqe.op,
                         effective_region: plan.effective_region,
+                        explicit_cx: if (plan.sqe.flags & SQE_FLAG_EXPLICIT_CX) != 0 {
+                            plan.sqe
+                                .explicit_cx
+                                .map(|r| (r.slot_index, r.channel_gen, r.slot_gen))
+                        } else {
+                            None
+                        },
                         is_multishot: is_ms,
                         credits_granted: init_credits,
                         credits_remaining: init_credits,
@@ -1306,6 +1314,25 @@ impl CompletionRing {
         slot_idx: usize,
         cpu_id: u32,
     ) -> Result<Option<(CqeStatus, Option<CqeError>, u64)>, RingError> {
+        let explicit_cx_revoked = {
+            let rec = self
+                .op_slots
+                .as_slice()
+                .get(slot_idx)
+                .and_then(|s| s.live.as_ref())
+                .ok_or(RingError::StaleOperation)?;
+            if let Some((cx_idx, chan_gen, slot_gen)) = rec.explicit_cx {
+                !matches!(
+                    self.delegated_slots.as_slice().get(cx_idx),
+                    Some(slot)
+                        if !slot.revoked
+                            && slot.channel_gen == chan_gen
+                            && slot.slot_gen == slot_gen
+                )
+            } else {
+                false
+            }
+        };
         let (op_id, is_pre_cancelled, admission_error, own_sq_seq, op_kind) = {
             let rec = self
                 .op_slots
@@ -1319,6 +1346,14 @@ impl CompletionRing {
                 (rec.id, true, None, rec.sq_seq, rec.op)
             } else if let Some(err) = rec.admission_error {
                 (rec.id, false, Some(err), rec.sq_seq, rec.op)
+            } else if explicit_cx_revoked {
+                (
+                    rec.id,
+                    false,
+                    Some((CqeStatus::FaultDenied, CqeError::RevokedDelegationSlot)),
+                    rec.sq_seq,
+                    rec.op,
+                )
             } else {
                 rec.lifecycle = OpLifecycle::Active;
                 rec.dispatched = true;
@@ -1473,7 +1508,7 @@ impl CompletionRing {
                 .live
                 .as_ref()
                 .ok_or(RingError::StaleOperation)?;
-            if !op.is_multishot {
+            if !op.is_multishot || !matches!(op.lifecycle, OpLifecycle::Active) {
                 return Err(RingError::StaleOperation);
             }
             if op.credits_remaining == 0 {
@@ -1615,6 +1650,13 @@ impl CompletionRing {
         _budget: &mut AllocBudget,
     ) -> Result<(), RingError> {
         if let Some(slot_idx) = self.find_live_op_slot(op_id) {
+            let is_active = self.op_slots.as_slice()[slot_idx]
+                .live
+                .as_ref()
+                .is_some_and(|op| matches!(op.lifecycle, OpLifecycle::Active));
+            if !is_active {
+                return Err(RingError::StaleOperation);
+            }
             let _ = self.complete_op_slot(slot_idx, cpu_id, status, None, value)?;
             return Ok(());
         }
@@ -1680,6 +1722,12 @@ impl CompletionRing {
         my_label: LabelSet,
         peer_label: LabelSet,
     ) -> Result<bool, RingError> {
+        if self.closed {
+            return Err(RingError::RingClosed);
+        }
+        if self.shared_upgrade_installed || req.max_messages == 0 || req.max_bytes == 0 {
+            return Err(RingError::UpgradeParameterMismatch);
+        }
         if !req.peer_named_in_manifest {
             return Err(RingError::ManifestPeerDenied);
         }

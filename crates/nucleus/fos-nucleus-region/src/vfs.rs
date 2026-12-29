@@ -658,9 +658,22 @@ impl VfsRuntime {
         Ok(root_key)
     }
 
+    /// Validate that `key` belongs to a live mount generation and has not been recycled.
+    fn validate_live_node(&self, key: NodeKey) -> Result<VfsNode, VfsError> {
+        let m = self.mount(key.mount_id)?;
+        if !m.server_alive || m.mount_gen != key.mount_gen {
+            return Err(VfsError::StaleMountGeneration);
+        }
+        let n = self.node(key)?;
+        if n.unlinked && self.is_recycled(key) {
+            return Err(VfsError::StaleHandle);
+        }
+        Ok(n)
+    }
+
     /// Give the live node `key` another owner in its zone.
     pub fn set_owner(&mut self, key: NodeKey, owner: PosixCred) -> Result<(), VfsError> {
-        self.node(key)?;
+        self.validate_live_node(key)?;
         let at = self.node_pos(key)?;
         let node = self.nodes.get_mut(at).ok_or(VfsError::InvalidNode)?;
         (node.uid, node.gid) = (owner.uid, owner.gid);
@@ -674,7 +687,7 @@ impl VfsRuntime {
         key: NodeKey,
         [read, modified]: [Option<Moment>; 2],
     ) -> Result<(), VfsError> {
-        self.node(key)?;
+        self.validate_live_node(key)?;
         let at = self.node_pos(key)?;
         let node = self.nodes.get_mut(at).ok_or(VfsError::InvalidNode)?;
         node.times.read = read.unwrap_or(node.times.read);
@@ -685,10 +698,17 @@ impl VfsRuntime {
 
     /// Give the live node `key` another mode. What is open already stays open.
     pub fn set_mode(&mut self, key: NodeKey, mode: u16) -> Result<(), VfsError> {
-        self.node(key)?;
+        self.validate_live_node(key)?;
         let at = self.node_pos(key)?;
-        let node = self.nodes.get_mut(at).ok_or(VfsError::InvalidNode)?;
-        node.mode = mode;
+        let changed = {
+            let node = self.nodes.get_mut(at).ok_or(VfsError::InvalidNode)?;
+            let prev = node.mode;
+            node.mode = mode;
+            prev != mode
+        };
+        if changed {
+            self.invalidate_leases_for_node(key);
+        }
         self.touch(key, false);
         Ok(())
     }
@@ -696,6 +716,7 @@ impl VfsRuntime {
     /// Let a file that was made without a name refuse what `seals` says from now on. No other
     /// node can. Its times stay as they are.
     pub fn set_seals(&mut self, key: NodeKey, seals: u64) -> Result<(), VfsError> {
+        self.validate_live_node(key)?;
         let at = self.node_pos(key)?;
         let node = self.nodes.get_mut(at).ok_or(VfsError::InvalidNode)?;
         *node.seals.as_mut().ok_or(VfsError::InvalidNode)? = seals;
@@ -1482,6 +1503,9 @@ impl VfsRuntime {
         if n.kind != NodeKind::File {
             return Err(VfsError::InvalidNode);
         }
+        if src.is_empty() {
+            return Ok(0);
+        }
         let end = offset.checked_add(src.len()).ok_or(VfsError::InvalidName)?;
         if end > VFS_FILE_MAX_BYTES {
             return Err(VfsError::InvalidName);
@@ -1629,6 +1653,14 @@ impl VfsRuntime {
         budget: &mut AllocBudget,
     ) -> Result<u64, VfsError> {
         let (h, _) = self.validate_live_handle(handle_id)?;
+        let required_right = if exclusive {
+            Rights::WRITE
+        } else {
+            Rights::READ
+        };
+        if !h.rights.contains(required_right) {
+            return Err(VfsError::PermissionDenied);
+        }
         let kind = if is_ofd {
             FileLockKind::OpenFileDescription { ofd_id: h.ofd_id }
         } else {
@@ -1915,6 +1947,16 @@ impl VfsRuntime {
                     "valid lease survived server loss or remount (fos-fr1d)",
                 ));
             }
+            let Ok(node) = self.node(l.node_key) else {
+                return Err(VfsError::InvariantViolation(
+                    "valid lease references missing node",
+                ));
+            };
+            if node.mode != l.cached_mode || node.size_bytes != l.cached_size {
+                return Err(VfsError::InvariantViolation(
+                    "valid attribute lease diverged from live node metadata",
+                ));
+            }
         }
         for lk in self.locks.as_slice() {
             if !lk.active {
@@ -1984,5 +2026,59 @@ mod tests {
         let opened = vfs.open_node(PID, ZONE, root, Rights::READ, 0, None, budget);
         vfs.close_handle(opened.unwrap()).unwrap();
         assert!(vfs.node(root).is_ok());
+    }
+
+    #[test]
+    fn zero_byte_write_past_eof_lock_rights_and_set_mode_lease_invalidation() {
+        let mut budget = AllocBudget::unlimited();
+        let mut vfs = VfsRuntime::new();
+        let root = vfs.mount_zone_root(1, 1, &mut budget).unwrap();
+        let file = vfs
+            .create_entry(
+                root,
+                "f.txt",
+                2,
+                NodeKind::File,
+                None,
+                0,
+                0,
+                0o644,
+                0,
+                &mut budget,
+            )
+            .unwrap();
+        let rw = vfs
+            .open_node(
+                1,
+                1,
+                file,
+                Rights::READ.union(Rights::WRITE),
+                0,
+                None,
+                &mut budget,
+            )
+            .unwrap();
+        let ro = vfs
+            .open_node(2, 1, file, Rights::READ, 0, None, &mut budget)
+            .unwrap();
+        let none = vfs
+            .open_node(3, 1, file, Rights::NONE, 0, None, &mut budget)
+            .unwrap();
+        assert_eq!(vfs.write_file(rw, VFS_FILE_MAX_BYTES + 128, &[]), Ok(0));
+        assert_eq!(vfs.node(file).unwrap().size_bytes, 0);
+        assert_eq!(
+            vfs.acquire_lock(ro, true, true, &mut budget),
+            Err(VfsError::PermissionDenied)
+        );
+        assert_eq!(
+            vfs.acquire_lock(none, true, false, &mut budget),
+            Err(VfsError::PermissionDenied)
+        );
+        let lease = vfs
+            .grant_attribute_lease(file, file.mount_gen, &mut budget)
+            .unwrap();
+        vfs.set_mode(file, 0o600).unwrap();
+        assert_eq!(vfs.read_leased_attr(lease), Err(VfsError::LeaseInvalidated));
+        vfs.verify_invariants().unwrap();
     }
 }

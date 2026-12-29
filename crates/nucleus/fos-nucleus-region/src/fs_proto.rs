@@ -286,6 +286,7 @@ pub struct WriteTicket {
     pub range_len: u64,
     pub staged_epoch: u64,
     pub settled: bool,
+    pub failed: bool,
 }
 
 /// `STO.04 G1` Filesystem-Server Protocol Mount State (`DEC-77`, `FOS-INV-16/31/50`).
@@ -1054,6 +1055,9 @@ impl FsProtoMount {
         if self.server_fenced {
             return Err(FsProtoError::ServerFenced);
         }
+        if range_start.checked_add(range_len).is_none() {
+            return Err(FsProtoError::InvalidConfig);
+        }
         let Some(node) = self.node_state(node_id) else {
             return Err(FsProtoError::NodeNotFound);
         };
@@ -1068,6 +1072,7 @@ impl FsProtoMount {
             range_len,
             staged_epoch: node.staged_epoch,
             settled: false,
+            failed: false,
         };
         self.tickets
             .try_push(ticket, budget)
@@ -1129,14 +1134,24 @@ impl FsProtoMount {
         }
         if let Some(tm) = self.tickets.get_mut(tpos) {
             tm.settled = true;
+            tm.failed = io_error.is_some();
         }
+        let all_epoch_siblings_ok = self.tickets.as_slice().iter().all(|t| {
+            t.mount_gen != ticket.mount_gen
+                || t.server_gen != ticket.server_gen
+                || t.node_id != ticket.node_id
+                || t.node_gen != ticket.node_gen
+                || t.frame_gen != ticket.frame_gen
+                || t.staged_epoch != ticket.staged_epoch
+                || (t.settled && !t.failed)
+        });
         let nm = self.nodes.get_mut(npos).ok_or(FsProtoError::NodeNotFound)?;
         if let Some(err_code) = io_error {
             // Sticky write-back error: NEVER drop dirty page as clean (`FOS-INV-31`)!
             nm.sticky_error = Some(err_code);
             nm.holders_pending_err = nm.open_holders.max(1);
             nm.dirty = true;
-        } else {
+        } else if all_epoch_siblings_ok {
             if ticket.staged_epoch > nm.visible_epoch {
                 nm.visible_epoch = ticket.staged_epoch;
             }

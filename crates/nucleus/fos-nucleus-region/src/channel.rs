@@ -1460,10 +1460,12 @@ impl IpcRuntime {
             reply_token: Some(reply_token),
         };
 
-        // Push message + call atomically; roll back queue entry if call table OOMs!
-        self.endpoint_mut(server_ep)?
-            .queue
-            .try_push(msg, budget)
+        // Push message + call atomically; preserve reserved send permits and roll back if call table OOMs!
+        let peer = self.endpoint_mut(server_ep)?;
+        let places = peer.reserved_permits + 1;
+        peer.queue
+            .try_reserve(places, budget)
+            .and_then(|()| peer.queue.try_push(msg, budget))
             .map_err(|_| ChannelError::OutOfMemory)?;
         if self
             .calls
@@ -2453,7 +2455,7 @@ impl IpcRuntime {
     /// Fence one activation record into a `DetachedCancelled` tombstone. Returns `true` iff it
     /// transitioned from unfenced to detached in this call.
     fn fence_single_activation(&mut self, idx: usize) -> bool {
-        let (server_tid, donor_reg, already_detached) = {
+        let (server_tid, donor_reg, skip_fence) = {
             let Some(act) = self.activations.as_slice().get(idx) else {
                 return false;
             };
@@ -2464,10 +2466,14 @@ impl IpcRuntime {
                 } else {
                     None
                 },
-                act.detached_once,
+                act.detached_once
+                    || matches!(
+                        act.phase,
+                        ActivationPhase::Finished | ActivationPhase::Quarantined
+                    ),
             )
         };
-        if already_detached {
+        if skip_fence {
             return false;
         }
         let disp = self
