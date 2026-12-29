@@ -210,7 +210,7 @@ pub struct Nic {
     info: NicInfo,
     header: Buffer,
     rx: Slots<Data>,
-    tx: Slots<TxId>,
+    tx: Slots<(TxId, Data)>,
     next: u64,
     stopped: Option<NetAnomaly>,
 }
@@ -285,6 +285,10 @@ impl Nic {
             || buffer.len < self.info.rx_buffer()
             || buffer.offset.checked_add(u64::from(buffer.len)).is_none()
             || self.rx.values().any(|live| data_overlaps(live, buffer))
+            || self
+                .tx
+                .values()
+                .any(|(_, frame)| data_overlaps(frame, buffer))
         {
             return Err(NetError::Range);
         }
@@ -313,8 +317,10 @@ impl Nic {
         frame: Data,
     ) -> Result<TxId, NetError> {
         self.running()?;
-        if !(ETH_HDR_LEN..=self.info.max_frame()).contains(&frame.len)
+        if frame.buffer == self.header
+            || !(ETH_HDR_LEN..=self.info.max_frame()).contains(&frame.len)
             || frame.offset.checked_add(u64::from(frame.len)).is_none()
+            || self.rx.values().any(|live| data_overlaps(live, frame))
         {
             return Err(NetError::Range);
         }
@@ -346,7 +352,7 @@ impl Nic {
         }
         let id = TxId(self.next);
         self.next = next_tx;
-        self.tx.fill(slot, token, id);
+        self.tx.fill(slot, token, (id, frame));
         Ok(id)
     }
 
@@ -404,7 +410,7 @@ impl Nic {
     /// Validate one transmit completion: the device writes nothing.
     pub fn complete_tx(&mut self, done: Completion) -> Result<TxId, NetError> {
         self.running()?;
-        let Some((slot, id)) = self.tx.find(done.token) else {
+        let Some((slot, (id, _))) = self.tx.find(done.token) else {
             return Err(self.stop(NetAnomaly::UnknownToken(done.token)));
         };
         if done.written != 0 {
@@ -416,9 +422,9 @@ impl Nic {
 
     /// After a proven device reset: every posted buffer comes back unused,
     /// and every frame in flight is reported with unknown outcome.
-    pub fn reset(&mut self, buffer: impl FnMut(Data), frame: impl FnMut(TxId)) {
+    pub fn reset(&mut self, buffer: impl FnMut(Data), mut frame: impl FnMut(TxId)) {
         self.rx.drain(buffer);
-        self.tx.drain(frame);
+        self.tx.drain(|(id, _)| frame(id));
         self.stopped = None;
     }
 
@@ -540,5 +546,96 @@ impl Control {
         self.active = 1;
         self.stopped = None;
         self.pending.take().map(|(_, pairs)| pairs)
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    struct StubQueue(u64);
+    impl Queue for StubQueue {
+        fn submit(&mut self, _chain: &[Segment]) -> Result<Token, QueueError> {
+            let tok = Token(self.0);
+            self.0 += 1;
+            Ok(tok)
+        }
+    }
+    struct StubMem;
+    impl Memory for StubMem {
+        fn read(&self, _: Buffer, _: u64, dst: &mut [u8]) -> Result<(), MemError> {
+            dst.fill(0);
+            Ok(())
+        }
+        fn write(&mut self, _: Buffer, _: u64, _: &[u8]) -> Result<(), MemError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn nic_rejects_tx_header_alias_and_cross_queue_rx_tx_overlap() {
+        let info = NicInfo {
+            mac: Some([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]),
+            mtu: 1500,
+            max_pairs: 1,
+            link_up: true,
+            status: true,
+            control: false,
+        };
+        let hdr = Buffer(1);
+        let buf = Buffer(2);
+        let mut nic = Nic::new(info, hdr, 4, 4).unwrap();
+        let mut rx_q = StubQueue(1);
+        let mut tx_q = StubQueue(10);
+        let mut mem = StubMem;
+
+        assert_eq!(
+            nic.transmit(
+                &mut tx_q,
+                &mut mem,
+                Data {
+                    buffer: hdr,
+                    offset: 0,
+                    len: 64
+                }
+            ),
+            Err(NetError::Range)
+        );
+        let tx_frame = Data {
+            buffer: buf,
+            offset: 0,
+            len: 64,
+        };
+        assert!(nic.transmit(&mut tx_q, &mut mem, tx_frame).is_ok());
+        assert_eq!(
+            nic.post_rx(
+                &mut rx_q,
+                &mut mem,
+                Data {
+                    buffer: buf,
+                    offset: 0,
+                    len: info.rx_buffer(),
+                },
+            ),
+            Err(NetError::Range)
+        );
+        let rx_buf = Data {
+            buffer: buf,
+            offset: 4096,
+            len: info.rx_buffer(),
+        };
+        assert!(nic.post_rx(&mut rx_q, &mut mem, rx_buf).is_ok());
+        assert_eq!(
+            nic.transmit(
+                &mut tx_q,
+                &mut mem,
+                Data {
+                    buffer: buf,
+                    offset: 4096,
+                    len: 64,
+                },
+            ),
+            Err(NetError::Range)
+        );
     }
 }

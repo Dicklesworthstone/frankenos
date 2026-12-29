@@ -461,9 +461,16 @@ impl<D: Dma, F: Fn(Buffer) -> Option<u64>> Queue for RingQueue<'_, D, F> {
             writable: false,
         }; MAX_CHAIN];
         for (desc, seg) in descs.iter_mut().zip(chain) {
-            let addr = (self.iova)(seg.buffer).and_then(|base| base.checked_add(seg.offset));
+            let base = (self.iova)(seg.buffer).ok_or(QueueError::Refused)?;
+            if base == 0 {
+                return Err(QueueError::Refused);
+            }
+            let addr = base.checked_add(seg.offset).ok_or(QueueError::Refused)?;
+            if addr.checked_add(u64::from(seg.len)).is_none() {
+                return Err(QueueError::Refused);
+            }
             *desc = Desc {
-                addr: addr.ok_or(QueueError::Refused)?,
+                addr,
                 len: seg.len,
                 writable: seg.direction == Direction::DeviceWrite,
             };
@@ -526,5 +533,46 @@ impl<D: Dma, F: Fn(Buffer) -> Option<BufferRegion>> Queue for BoundedRingQueue<'
             };
         }
         self.ring.submit(self.dma, &descs[..chain.len()])
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::MemError;
+
+    struct ZeroDma;
+    impl Dma for ZeroDma {
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), MemError> {
+            Ok(())
+        }
+        fn read(&self, _: u64, out: &mut [u8]) -> Result<(), MemError> {
+            out.fill(0);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ring_queue_refuses_null_base_iova_even_with_nonzero_offset() {
+        let layout = Layout {
+            size: 4,
+            desc: 0x1000,
+            avail: 0x2000,
+            used: 0x3000,
+        };
+        let mut dma = ZeroDma;
+        let mut ring = SplitRing::new(&mut dma, layout).unwrap();
+        let mut rq = RingQueue {
+            ring: &mut ring,
+            dma: &mut dma,
+            iova: |_| Some(0),
+        };
+        let seg = Segment {
+            buffer: Buffer(1),
+            offset: 4096,
+            len: 64,
+            direction: Direction::DeviceRead,
+        };
+        assert_eq!(rq.submit(&[seg]), Err(QueueError::Refused));
     }
 }

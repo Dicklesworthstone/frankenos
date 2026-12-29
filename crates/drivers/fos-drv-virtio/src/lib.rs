@@ -208,8 +208,16 @@ enum Slot {
         kind: Kind,
         /// Bytes the device may write: data for reads and identity, plus status.
         writable: u32,
+        /// Number of caller DMA ranges stored in `Disk::slot_data[slot]`.
+        data_len: u8,
     },
 }
+
+const EMPTY_DATA: Data = Data {
+    buffer: Buffer(0),
+    offset: 0,
+    len: 0,
+};
 
 /// Requests in flight on one queue: each slot is free or holds the token the
 /// queue gave and the caller's value for it.
@@ -366,6 +374,7 @@ pub struct Disk {
     info: DiskInfo,
     header: Buffer,
     slots: [Slot; MAX_SLOTS],
+    slot_data: [[Data; MAX_CHAIN - 2]; MAX_SLOTS],
     count: usize,
     next: u64,
     stopped: Option<Anomaly>,
@@ -388,6 +397,7 @@ impl Disk {
             info,
             header,
             slots: [Slot::Free; MAX_SLOTS],
+            slot_data: [[EMPTY_DATA; MAX_CHAIN - 2]; MAX_SLOTS],
             count: slots,
             next: 1,
             stopped: None,
@@ -463,6 +473,7 @@ impl Disk {
         self.running()?;
         if id.buffer == self.header
             || id.len != ID_LEN
+            || self.info.size_max.is_some_and(|max| id.len > max)
             || id.offset.checked_add(u64::from(id.len)).is_none()
         {
             return Err(DiskError::Range);
@@ -489,13 +500,13 @@ impl Disk {
                     && d.offset.checked_add(u64::from(d.len)).is_some()
                     && self.info.size_max.is_none_or(|max| d.len <= max)
             });
+        let header_alias = data.iter().any(|d| d.buffer == self.header);
         let write_alias = kind == Kind::Read
-            && (data.iter().any(|d| d.buffer == self.header)
-                || data
-                    .iter()
-                    .enumerate()
-                    .any(|(i, &a)| data[i + 1..].iter().any(|&b| data_overlaps(a, b))));
-        if !segments_ok || write_alias {
+            && data
+                .iter()
+                .enumerate()
+                .any(|(i, &a)| data[i + 1..].iter().any(|&b| data_overlaps(a, b)));
+        if !segments_ok || header_alias || write_alias {
             return Err(DiskError::Range);
         }
         let bytes: u64 = data.iter().map(|d| u64::from(d.len)).sum();
@@ -519,6 +530,29 @@ impl Disk {
     ) -> Result<ReqId, DiskError> {
         if let Some(anomaly) = self.stopped {
             return Err(DiskError::Stopped(anomaly));
+        }
+        // Reject cross-request DMA aliasing whenever either the incoming request or an
+        // in-flight request performs a device write into an overlapping caller range.
+        let incoming_writes = matches!(kind, Kind::Read | Kind::Id);
+        let cross_alias = self.slots[..self.count]
+            .iter()
+            .enumerate()
+            .any(|(idx, s)| match s {
+                Slot::Busy {
+                    kind: live_kind,
+                    data_len,
+                    ..
+                } => {
+                    let live_writes = matches!(live_kind, Kind::Read | Kind::Id);
+                    (incoming_writes || live_writes)
+                        && self.slot_data[idx][..usize::from(*data_len)]
+                            .iter()
+                            .any(|&live| data.iter().any(|&req| data_overlaps(live, req)))
+                }
+                Slot::Free => false,
+            });
+        if cross_alias {
+            return Err(DiskError::Range);
         }
         let slot = self.slots[..self.count]
             .iter()
@@ -572,6 +606,10 @@ impl Disk {
             Direction::DeviceWrite => data.iter().map(|d| d.len).sum(),
             Direction::DeviceRead => 0,
         };
+        self.slot_data[slot] = [EMPTY_DATA; MAX_CHAIN - 2];
+        for (dst, &src) in self.slot_data[slot].iter_mut().zip(data.iter()) {
+            *dst = src;
+        }
         let req = ReqId(self.next);
         self.next = next_req;
         self.slots[slot] = Slot::Busy {
@@ -579,6 +617,7 @@ impl Disk {
             token,
             kind,
             writable: device_data + 1,
+            data_len: data.len() as u8,
         };
         Ok(req)
     }
@@ -693,5 +732,105 @@ mod tests {
         assert!(!slots.census(), "a stray slot past the count");
         assert_eq!(slots.busy(), 2, "strays are outside the table");
         assert!(Slots::<u8>::new(0).is_none() && Slots::<u8>::new(super::MAX_SLOTS + 1).is_none());
+    }
+
+    struct StubQueue(u64);
+    impl super::Queue for StubQueue {
+        fn submit(&mut self, _chain: &[super::Segment]) -> Result<Token, super::QueueError> {
+            let tok = Token(self.0);
+            self.0 += 1;
+            Ok(tok)
+        }
+    }
+    struct StubMem;
+    impl super::Memory for StubMem {
+        fn read(&self, _: super::Buffer, _: u64, dst: &mut [u8]) -> Result<(), super::MemError> {
+            dst.fill(0);
+            Ok(())
+        }
+        fn write(&mut self, _: super::Buffer, _: u64, _: &[u8]) -> Result<(), super::MemError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn disk_rejects_cross_request_dma_aliasing_header_write_and_identify_size_max() {
+        use super::{Buffer, CacheMode, Data, Disk, DiskError, DiskInfo};
+        let info = DiskInfo {
+            capacity: 16,
+            block: 512,
+            read_only: false,
+            cache: CacheMode::WriteThrough,
+            flush: false,
+            fua: false,
+            atomic_unit: None,
+            size_max: Some(16),
+            seg_max: Some(8),
+        };
+        let hdr = Buffer(1);
+        let buf = Buffer(2);
+        let mut disk = Disk::new(info, hdr, 4).unwrap();
+        let mut q = StubQueue(1);
+        let mut mem = StubMem;
+
+        // identify must enforce BLK_F_SIZE_MAX when size_max < 20.
+        assert_eq!(
+            disk.identify(
+                &mut q,
+                &mut mem,
+                Data {
+                    buffer: buf,
+                    offset: 0,
+                    len: 20
+                }
+            ),
+            Err(DiskError::Range)
+        );
+
+        let info_ok = DiskInfo {
+            size_max: Some(4096),
+            ..info
+        };
+        let mut disk = Disk::new(info_ok, hdr, 4).unwrap();
+        // Disk::write must reject self.header aliasing.
+        assert_eq!(
+            disk.write(
+                &mut q,
+                &mut mem,
+                0,
+                &[Data {
+                    buffer: hdr,
+                    offset: 0,
+                    len: 512
+                }]
+            ),
+            Err(DiskError::Range)
+        );
+        // Concurrent Read+Read and Read+Write on overlapping range must be rejected.
+        let seg = Data {
+            buffer: buf,
+            offset: 0,
+            len: 512,
+        };
+        assert!(disk.read(&mut q, &mut mem, 0, &[seg]).is_ok());
+        assert_eq!(
+            disk.read(&mut q, &mut mem, 1, &[seg]),
+            Err(DiskError::Range)
+        );
+        assert_eq!(
+            disk.write(&mut q, &mut mem, 1, &[seg]),
+            Err(DiskError::Range)
+        );
+        // Write+Read on overlapping range must also be rejected, while disjoint Write+Write works.
+        let seg2 = Data {
+            buffer: buf,
+            offset: 512,
+            len: 512,
+        };
+        assert!(disk.write(&mut q, &mut mem, 2, &[seg2]).is_ok());
+        assert_eq!(
+            disk.read(&mut q, &mut mem, 3, &[seg2]),
+            Err(DiskError::Range)
+        );
     }
 }

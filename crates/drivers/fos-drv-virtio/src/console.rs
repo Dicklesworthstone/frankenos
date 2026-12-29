@@ -142,7 +142,7 @@ pub struct WriteId(pub u64);
 pub struct Console {
     size: Option<(u16, u16)>,
     inbound: Inbound,
-    tx: Slots<WriteId>,
+    tx: Slots<(WriteId, Data)>,
     next: u64,
 }
 
@@ -191,6 +191,13 @@ impl Console {
 
     /// Post one buffer for input.
     pub fn post(&mut self, queue: &mut impl Queue, buffer: Data) -> Result<(), StreamError> {
+        if self
+            .tx
+            .values()
+            .any(|(_, live_tx)| data_overlaps(live_tx, buffer))
+        {
+            return Err(StreamError::Range);
+        }
         self.inbound.post(queue, buffer)
     }
 
@@ -198,6 +205,14 @@ impl Console {
     pub fn write(&mut self, queue: &mut impl Queue, bytes: Data) -> Result<WriteId, StreamError> {
         self.inbound.running()?;
         whole(bytes)?;
+        if self
+            .inbound
+            .rx
+            .values()
+            .any(|live_rx| data_overlaps(live_rx, bytes))
+        {
+            return Err(StreamError::Range);
+        }
         let slot = self.tx.free().ok_or(StreamError::Busy)?;
         let chain = [Segment {
             buffer: bytes.buffer,
@@ -212,7 +227,7 @@ impl Console {
         }
         let id = WriteId(self.next);
         self.next = next_write;
-        self.tx.fill(slot, token, id);
+        self.tx.fill(slot, token, (id, bytes));
         Ok(id)
     }
 
@@ -224,7 +239,7 @@ impl Console {
     /// A finished write: the device writes nothing back.
     pub fn complete_tx(&mut self, done: Completion) -> Result<WriteId, StreamError> {
         self.inbound.running()?;
-        let Some((slot, id)) = self.tx.find(done.token) else {
+        let Some((slot, (id, _))) = self.tx.find(done.token) else {
             return Err(self.inbound.stop(StreamAnomaly::UnknownToken(done.token)));
         };
         if done.written != 0 {
@@ -236,9 +251,9 @@ impl Console {
 
     /// After a proven device reset: posted buffers come back unused, and
     /// writes in flight have unknown outcome.
-    pub fn reset(&mut self, buffer: impl FnMut(Data), write: impl FnMut(WriteId)) {
+    pub fn reset(&mut self, buffer: impl FnMut(Data), mut write: impl FnMut(WriteId)) {
         self.inbound.reset(buffer);
-        self.tx.drain(write);
+        self.tx.drain(|(id, _)| write(id));
     }
 
     pub fn census(&self) -> bool {
@@ -289,5 +304,42 @@ impl Entropy {
 
     pub fn census(&self) -> bool {
         self.inbound.rx.census()
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::Buffer;
+
+    struct StubQueue(u64);
+    impl Queue for StubQueue {
+        fn submit(&mut self, _chain: &[Segment]) -> Result<Token, QueueError> {
+            let tok = Token(self.0);
+            self.0 += 1;
+            Ok(tok)
+        }
+    }
+
+    #[test]
+    fn console_rejects_cross_queue_rx_tx_dma_aliasing() {
+        let mut con = Console::new(F_VERSION_1, &[], 4, 4).unwrap();
+        let mut rx_q = StubQueue(1);
+        let mut tx_q = StubQueue(10);
+        let range = Data {
+            buffer: Buffer(7),
+            offset: 0,
+            len: 64,
+        };
+        assert!(con.write(&mut tx_q, range).is_ok());
+        assert_eq!(con.post(&mut rx_q, range), Err(StreamError::Range));
+
+        let range2 = Data {
+            buffer: Buffer(7),
+            offset: 128,
+            len: 64,
+        };
+        assert!(con.post(&mut rx_q, range2).is_ok());
+        assert_eq!(con.write(&mut tx_q, range2), Err(StreamError::Range));
     }
 }
