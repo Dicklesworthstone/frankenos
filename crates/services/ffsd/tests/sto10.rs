@@ -2301,10 +2301,10 @@ fn fos_7tr81_fsck_validate_accepts_hard_linked_files_and_rejects_bad_link_counts
         .arg(&valid_img)
         .output()
         .expect("run e2fsck -fn on valid hard-linked image");
+    let chk_stdout = String::from_utf8_lossy(&chk.stdout);
     assert!(
-        chk.status.success(),
-        "e2fsck -fn must accept debugfs hard-linked volume:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&chk.stdout),
+        chk.status.success() && !chk_stdout.contains("Fix? no"),
+        "e2fsck -fn must accept debugfs hard-linked volume:\nstdout:\n{chk_stdout}\nstderr:\n{}",
         String::from_utf8_lossy(&chk.stderr)
     );
 
@@ -2331,10 +2331,10 @@ fn fos_7tr81_fsck_validate_accepts_hard_linked_files_and_rejects_bad_link_counts
         .arg(&valid_img)
         .output()
         .expect("run e2fsck -fn after unlinking one hard link");
+    let post_chk_stdout = String::from_utf8_lossy(&post_chk.stdout);
     assert!(
-        post_chk.status.success(),
-        "e2fsck -fn failed after unlinking one hard link:\n{}",
-        String::from_utf8_lossy(&post_chk.stdout)
+        post_chk.status.success() && !post_chk_stdout.contains("Fix? no"),
+        "e2fsck -fn failed after unlinking one hard link:\n{post_chk_stdout}"
     );
 
     // 2. Wrong-by-one link counts (3 instead of 2, and 1 instead of 2) MUST be rejected!
@@ -2730,10 +2730,10 @@ fn fsck_validate_refuses_e2fsck_rejected_corruptions_and_accepts_linux_deleted_i
         .arg(&linux_img)
         .output()
         .expect("e2fsck after debugfs rm");
+    let chk_del_stdout = String::from_utf8_lossy(&chk_del.stdout);
     assert!(
-        chk_del.status.success(),
-        "e2fsck failed after debugfs rm:\n{}",
-        String::from_utf8_lossy(&chk_del.stdout)
+        chk_del.status.success() && !chk_del_stdout.contains("Fix? no"),
+        "e2fsck failed after debugfs rm:\n{chk_del_stdout}"
     );
     let reopened_del = Ext4Volume::open_file_for_write(&linux_img)
         .expect("stricter fsck_validate must accept Linux/debugfs deleted inode (dtime != 0)");

@@ -25,7 +25,7 @@ use ffsd::device::BLOCK_SIZE;
 use ffsd::ext4_fs::EntryKind;
 use ffsd::ffs_core_volume::{Change, FfsCoreVolume};
 use ffsd::server::ServedVolume;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
@@ -1827,12 +1827,15 @@ struct CampaignCfg<'a> {
     workers: usize,
 }
 
+type ReplayPathKey = ([u8; 32], [u8; 32]);
+
 /// Shared digest-only cache across worker threads: NEVER stores images or block overlays.
 #[derive(Default)]
 struct SharedDigestCache {
     seen_pre: HashMap<[u8; 32], [u8; 32]>,
     seen_recovered: HashMap<[u8; 32], ObservedTree>,
-    seen_replay_paths: HashSet<([u8; 32], [u8; 32])>,
+    seen_replay_paths: HashMap<ReplayPathKey, Vec<[u8; 32]>>,
+    double_trees_by_pre: HashMap<[u8; 32], Vec<[u8; 32]>>,
     seen_double: HashMap<[u8; 32], [u8; 32]>,
     replay_cuts_generated: usize,
 }
@@ -1881,18 +1884,19 @@ impl WorkerCtx<'_> {
         tag: &str,
         synced_op_idx: usize,
         issued_op_idx: usize,
-    ) -> Result<(), String> {
+    ) -> Result<[u8; 32], String> {
         let pre_dig = c2_overlay.canonical_digest();
         let cached = {
             let mut c = self.cache.lock().expect("cache");
             c.replay_cuts_generated += 1;
             c.seen_double
                 .get(&pre_dig)
-                .and_then(|rd| c.seen_recovered.get(rd).cloned())
+                .copied()
+                .and_then(|rd| c.seen_recovered.get(&rd).cloned().map(|t| (rd, t)))
         };
-        let dbg_tree = if let Some(tree) = cached {
+        let (rec_dig, dbg_tree) = if let Some((rd, tree)) = cached {
             drop(c2_overlay);
-            tree
+            (rd, tree)
         } else {
             let d3 = RecordingDisk::from_overlay(c2_overlay, Arc::clone(&self.journal_blocks));
             let vol = FfsCoreVolume::open(Box::new(d3.clone()), 3).map_err(|e| {
@@ -1919,7 +1923,7 @@ impl WorkerCtx<'_> {
                 .expect("cache")
                 .seen_double
                 .insert(pre_dig, rec_dig);
-            tree
+            (rec_dig, tree)
         };
         self.model
             .verify_cut(synced_op_idx, issued_op_idx, &dbg_tree)
@@ -1929,6 +1933,36 @@ impl WorkerCtx<'_> {
                     self.workload_name
                 )
             })?;
+        Ok(rec_dig)
+    }
+
+    fn verify_cached_double_trees(
+        &self,
+        tag: &str,
+        synced_op_idx: usize,
+        issued_op_idx: usize,
+        rec_digs: &[[u8; 32]],
+    ) -> Result<(), String> {
+        if rec_digs.is_empty() {
+            return Ok(());
+        }
+        let trees: Vec<ObservedTree> = {
+            let c = self.cache.lock().expect("cache");
+            rec_digs
+                .iter()
+                .filter_map(|rd| c.seen_recovered.get(rd).cloned())
+                .collect()
+        };
+        for tree in &trees {
+            self.model
+                .verify_cut(synced_op_idx, issued_op_idx, tree)
+                .map_err(|e| {
+                    format!(
+                        "FOS_STO10_REPLAY={}:{tag}+cached-double (synced={synced_op_idx}, issued={issued_op_idx}): {e}",
+                        self.workload_name
+                    )
+                })?;
+        }
         Ok(())
     }
 
@@ -1942,15 +1976,26 @@ impl WorkerCtx<'_> {
         let pre_overlay = job.materialize(events, groups, windows);
         let pre_dig = pre_overlay.canonical_digest();
 
-        let cached_tree = {
+        let (cached_tree, cached_doubles) = {
             let c = self.cache.lock().expect("cache");
-            c.seen_pre
+            let tree = c
+                .seen_pre
                 .get(&pre_dig)
-                .and_then(|rd| c.seen_recovered.get(rd).cloned())
+                .and_then(|rd| c.seen_recovered.get(rd).cloned());
+            let doubles = c.double_trees_by_pre.get(&pre_dig).cloned();
+            (tree, doubles)
         };
 
         let dbg_tree = if let Some(tree) = cached_tree {
             drop(pre_overlay);
+            if let Some(doubles) = cached_doubles {
+                self.verify_cached_double_trees(
+                    &job.tag,
+                    job.synced_op_idx,
+                    job.issued_op_idx,
+                    &doubles,
+                )?;
+            }
             tree
         } else {
             let rd =
@@ -1987,15 +2032,32 @@ impl WorkerCtx<'_> {
                 ));
             }
 
-            let expand_replay = {
+            let replay_key = (home_dig, replay_trace_digest(&replay_events));
+            let cached_replay_doubles = if has_replay_writes {
                 let mut c = self.cache.lock().expect("cache");
                 c.seen_pre.insert(pre_dig, rec_dig);
-                has_replay_writes
-                    && c.seen_replay_paths
-                        .insert((home_dig, replay_trace_digest(&replay_events)))
+                if let Some(existing) = c.seen_replay_paths.get(&replay_key).cloned() {
+                    c.double_trees_by_pre.insert(pre_dig, existing.clone());
+                    Some(existing)
+                } else {
+                    c.seen_replay_paths.insert(replay_key, Vec::new());
+                    None
+                }
+            } else {
+                let mut c = self.cache.lock().expect("cache");
+                c.seen_pre.insert(pre_dig, rec_dig);
+                None
             };
 
-            if expand_replay {
+            if let Some(existing_doubles) = cached_replay_doubles {
+                self.verify_cached_double_trees(
+                    &job.tag,
+                    job.synced_op_idx,
+                    job.issued_op_idx,
+                    &existing_doubles,
+                )?;
+            } else if has_replay_writes {
+                let mut double_rec_set: BTreeSet<[u8; 32]> = BTreeSet::new();
                 let mut replay_durable = pre_overlay.clone();
                 let mut replay_pending: Vec<&DiskEvent> = Vec::new();
                 for (ridx, rev) in replay_events.iter().enumerate() {
@@ -2007,12 +2069,13 @@ impl WorkerCtx<'_> {
                             for w in &replay_pending {
                                 apply_event_write(&mut c2, w);
                             }
-                            self.evaluate_double_crash_cut(
+                            let d_rec = self.evaluate_double_crash_cut(
                                 c2,
                                 &format!("{}+replay-w{rseq}", job.tag),
                                 job.synced_op_idx,
                                 job.issued_op_idx,
                             )?;
+                            double_rec_set.insert(d_rec);
 
                             let mut base_before_r = replay_durable.clone();
                             for w in &replay_pending[..replay_pending.len() - 1] {
@@ -2021,12 +2084,13 @@ impl WorkerCtx<'_> {
                             for sectors in 1..=INNER_SECTOR_BOUNDARIES {
                                 let mut torn = base_before_r.clone();
                                 apply_torn_event_write(&mut torn, rev, sectors);
-                                self.evaluate_double_crash_cut(
+                                let t_rec = self.evaluate_double_crash_cut(
                                     torn,
                                     &format!("{}+replay-w{rseq}-s{sectors}", job.tag),
                                     job.synced_op_idx,
                                     job.issued_op_idx,
                                 )?;
+                                double_rec_set.insert(t_rec);
                             }
                         }
                         DiskEvent::Sync { .. } => {
@@ -2036,6 +2100,10 @@ impl WorkerCtx<'_> {
                         }
                     }
                 }
+                let double_vec: Vec<[u8; 32]> = double_rec_set.into_iter().collect();
+                let mut c = self.cache.lock().expect("cache");
+                c.seen_replay_paths.insert(replay_key, double_vec.clone());
+                c.double_trees_by_pre.insert(pre_dig, double_vec);
             }
             drop(pre_overlay);
             tree

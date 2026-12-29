@@ -89,8 +89,16 @@ pub const MAX_WATCH_CAPACITY: usize = 4096;
 pub const DEFAULT_WATCH_CAPACITY: usize = 64;
 /// Maximum simultaneous watches owned by a single client activation (`FOS-INV-50`).
 pub const MAX_WATCHES_PER_CLIENT: usize = 64;
+/// Maximum simultaneous watches across all clients on one daemon instance.
+pub const MAX_TOTAL_WATCHES: usize = 2048;
 /// Maximum simultaneous exclusive path leases owned by a single client activation (`STO.14`).
 pub const MAX_LEASES_PER_CLIENT: usize = 64;
+/// Maximum simultaneous exclusive path leases across all clients on one daemon instance.
+pub const MAX_TOTAL_LEASES: usize = 2048;
+/// Maximum tracked distinct client activations per daemon instance.
+pub const MAX_ACTIVATIONS: usize = 4096;
+/// Maximum retained idempotency dedup entries per daemon instance.
+pub const MAX_APPLIED_OPS: usize = 4096;
 /// Default maximum number of concurrent client connections served simultaneously.
 pub const DEFAULT_MAX_CONCURRENT_CLIENTS: usize = 16;
 /// Hard upper bound on configured concurrent client connections.
@@ -164,7 +172,10 @@ impl SocketWatch {
             | ChangeKind::Removed { path }
             | ChangeKind::ServerChanged { path, .. } => self.matches_path(path),
             ChangeKind::Renamed { old_path, new_path } => {
-                self.matches_path(old_path) || self.matches_path(new_path)
+                self.matches_path(old_path)
+                    || self.matches_path(new_path)
+                    || is_strict_ancestor(old_path, &self.prefix)
+                    || is_strict_ancestor(new_path, &self.prefix)
             }
         }
     }
@@ -184,6 +195,34 @@ impl SocketWatch {
         }
         self.queue.push_back(ev);
     }
+}
+
+fn is_known_op(op: &str) -> bool {
+    matches!(
+        op,
+        "ping"
+            | "mkdir"
+            | "write"
+            | "append"
+            | "cat"
+            | "ls"
+            | "stat"
+            | "rm"
+            | "rmdir"
+            | "mv"
+            | "fsync"
+            | "check"
+            | "trace_summary"
+            | "watch_register"
+            | "watch_poll"
+            | "watch_close"
+            | "lease_acquire"
+            | "lease_release"
+            | "lease_list"
+            | "cancel_client"
+            | "activations"
+            | "shutdown"
+    )
 }
 
 fn canonicalize_watch_path(raw: &str) -> Result<String, String> {
@@ -472,7 +511,9 @@ pub struct Ext4SocketServer<V: ServedVolume = Ext4Volume> {
     next_watch_id: u64,
     next_lease_id: u64,
     activations: BTreeMap<String, ClientActivation>,
+    cancelled_scopes: std::collections::BTreeSet<String>,
     applied_ops: BTreeMap<String, AppliedOp>,
+    applied_ops_order: VecDeque<String>,
     watches: BTreeMap<u64, SocketWatch>,
     leases: BTreeMap<u64, SocketLease>,
     shutdown_requested: bool,
@@ -538,7 +579,9 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
             next_watch_id: 1,
             next_lease_id: 1,
             activations: BTreeMap::new(),
+            cancelled_scopes: std::collections::BTreeSet::new(),
             applied_ops: BTreeMap::new(),
+            applied_ops_order: VecDeque::new(),
             watches: BTreeMap::new(),
             leases: BTreeMap::new(),
             shutdown_requested: false,
@@ -720,10 +763,15 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
 
         // Check caller activation cancellation (`FOS-INV-50`): cancelled clients — AND any
         // child scope derived from a cancelled parent scope — cannot execute any op.
-        let is_cancelled = self
-            .activations
-            .get(&req.client_id)
-            .is_some_and(|a| a.cancelled)
+        let is_cancelled = self.cancelled_scopes.contains(&req.client_id)
+            || self
+                .cancelled_scopes
+                .iter()
+                .any(|cid| is_child_scope(cid, &req.client_id))
+            || self
+                .activations
+                .get(&req.client_id)
+                .is_some_and(|a| a.cancelled)
             || self
                 .activations
                 .iter()
@@ -732,6 +780,26 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
             return error_json(
                 "ACTIVATION_CANCELLED",
                 &format!("client activation `{}` is cancelled", req.client_id),
+                self.mount_gen,
+                self.durable_seq,
+            );
+        }
+
+        if !is_known_op(&req.op) {
+            return error_json(
+                "UNKNOWN_OP",
+                &format!("unknown ffsd socket operation `{}`", req.op),
+                self.mount_gen,
+                self.durable_seq,
+            );
+        }
+
+        if !self.activations.contains_key(&req.client_id)
+            && self.activations.len() >= MAX_ACTIVATIONS
+        {
+            return error_json(
+                "ACTIVATION_LIMIT_EXCEEDED",
+                &format!("server reached maximum of {MAX_ACTIVATIONS} tracked activations"),
                 self.mount_gen,
                 self.durable_seq,
             );
@@ -751,14 +819,16 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
             req.op.as_str(),
             "mkdir" | "write" | "append" | "rm" | "rmdir" | "mv" | "lease_acquire"
         );
-        let req_fp = request_fingerprint(&req);
-        if is_mutating
-            && let Some(op_id) = req.op_id.as_deref()
-            && !op_id.is_empty()
-        {
+        let dedup_op_id = if is_mutating {
+            req.op_id.as_deref().filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let req_fp = dedup_op_id.map(|_| request_fingerprint(&req));
+        if let (Some(op_id), Some(fp)) = (dedup_op_id, req_fp.as_deref()) {
             let dedup_key = format!("{}:{}:{op_id}", req.client_id.len(), req.client_id);
             if let Some(saved) = self.applied_ops.get(&dedup_key) {
-                if saved.fingerprint == req_fp {
+                if saved.fingerprint == fp {
                     let replayed = mark_replayed(&saved.response);
                     if let Some(lid) = saved.lease_id {
                         let still_live = self
@@ -794,10 +864,8 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
 
         self.vol.clear_active_op();
 
-        if is_mutating
-            && response.starts_with("{\"ok\":true,")
-            && let Some(op_id) = req.op_id.as_deref()
-            && !op_id.is_empty()
+        if response.starts_with("{\"ok\":true,")
+            && let (Some(op_id), Some(fp)) = (dedup_op_id, req_fp)
         {
             let dedup_key = format!("{}:{}:{op_id}", req.client_id.len(), req.client_id);
             let lease_id = if req.op == "lease_acquire" {
@@ -810,10 +878,20 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
             } else {
                 None
             };
+            if !self.applied_ops.contains_key(&dedup_key) {
+                while self.applied_ops.len() >= MAX_APPLIED_OPS {
+                    if let Some(oldest) = self.applied_ops_order.pop_front() {
+                        self.applied_ops.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+                self.applied_ops_order.push_back(dedup_key.clone());
+            }
             self.applied_ops.insert(
                 dedup_key,
                 AppliedOp {
-                    fingerprint: req_fp,
+                    fingerprint: fp,
                     response: response.clone(),
                     lease_id,
                 },
@@ -1184,6 +1262,17 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
                 Err(e) => self.volume_error_json(&e),
             },
             "trace_summary" => {
+                if is_scoped_client(&req.client_id) {
+                    return error_json(
+                        "PERMISSION_DENIED",
+                        &format!(
+                            "scoped activation `{}` cannot read global daemon trace summary",
+                            req.client_id
+                        ),
+                        self.mount_gen,
+                        self.durable_seq,
+                    );
+                }
                 if let Some(rec) = self.vol.trace_recorder() {
                     let s = rec.stream();
                     format!(
@@ -1254,11 +1343,12 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
                     .values()
                     .filter(|w| w.client_id == req.client_id)
                     .count();
-                if owned_count >= MAX_WATCHES_PER_CLIENT {
+                if owned_count >= MAX_WATCHES_PER_CLIENT || self.watches.len() >= MAX_TOTAL_WATCHES
+                {
                     return error_json(
                         "WATCH_LIMIT_EXCEEDED",
                         &format!(
-                            "client `{}` reached maximum of {MAX_WATCHES_PER_CLIENT} active watches",
+                            "watch limit reached for client `{}` (per-client={MAX_WATCHES_PER_CLIENT}, global={MAX_TOTAL_WATCHES})",
                             req.client_id
                         ),
                         self.mount_gen,
@@ -1461,11 +1551,11 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
                     .values()
                     .filter(|l| l.client_id == req.client_id)
                     .count();
-                if owned_count >= MAX_LEASES_PER_CLIENT {
+                if owned_count >= MAX_LEASES_PER_CLIENT || self.leases.len() >= MAX_TOTAL_LEASES {
                     return error_json(
                         "LEASE_LIMIT_EXCEEDED",
                         &format!(
-                            "client `{}` reached maximum of {MAX_LEASES_PER_CLIENT} active leases",
+                            "lease limit reached for client `{}` (per-client={MAX_LEASES_PER_CLIENT}, global={MAX_TOTAL_LEASES})",
                             req.client_id
                         ),
                         self.mount_gen,
@@ -1599,14 +1689,35 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
                         self.durable_seq,
                     );
                 }
-                let entry = self
-                    .activations
-                    .entry(target.to_owned())
-                    .or_insert_with(|| ClientActivation {
-                        client_id: target.to_owned(),
-                        ..ClientActivation::default()
-                    });
-                entry.cancelled = true;
+                if !self.activations.contains_key(target)
+                    && self.activations.len() >= MAX_ACTIVATIONS
+                {
+                    if self.cancelled_scopes.len() >= MAX_ACTIVATIONS
+                        && !self.cancelled_scopes.contains(target)
+                    {
+                        return error_json(
+                            "ACTIVATION_LIMIT_EXCEEDED",
+                            &format!(
+                                "server reached maximum of {MAX_ACTIVATIONS} cancelled scopes"
+                            ),
+                            self.mount_gen,
+                            self.durable_seq,
+                        );
+                    }
+                    self.cancelled_scopes.insert(target.to_owned());
+                } else {
+                    let entry = self
+                        .activations
+                        .entry(target.to_owned())
+                        .or_insert_with(|| ClientActivation {
+                            client_id: target.to_owned(),
+                            ..ClientActivation::default()
+                        });
+                    entry.cancelled = true;
+                }
+                if self.cancelled_scopes.len() < MAX_ACTIVATIONS {
+                    self.cancelled_scopes.insert(target.to_owned());
+                }
                 for (cid, act) in &mut self.activations {
                     if is_child_scope(target, cid) {
                         act.cancelled = true;
@@ -1715,7 +1826,7 @@ fn request_fingerprint(req: &SocketRequest) -> String {
     push_len_prefixed(&mut out, if req.parents { "1" } else { "0" });
     push_len_prefixed(&mut out, req.data_hex.as_deref().unwrap_or(""));
     push_len_prefixed(&mut out, req.reason.as_deref().unwrap_or(""));
-    out
+    blake3_hex(out.as_bytes())
 }
 
 /// Run the live blocking `ffsd serve` Unix-socket daemon until a client requests `shutdown`.

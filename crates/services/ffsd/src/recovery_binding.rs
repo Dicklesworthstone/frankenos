@@ -625,10 +625,14 @@ impl ObservedBlockStream {
                             bytes.len()
                         )));
                     }
-                    let start = (lba as usize)
-                        .checked_mul(BLOCK_SIZE)
+                    let start = usize::try_from(lba)
+                        .ok()
+                        .and_then(|b| b.checked_mul(BLOCK_SIZE))
                         .ok_or(FfsdError::OutOfBounds(lba))?;
-                    if start + BLOCK_SIZE > durable.len() {
+                    let end = start
+                        .checked_add(BLOCK_SIZE)
+                        .ok_or(FfsdError::OutOfBounds(lba))?;
+                    if end > durable.len() {
                         return Err(FfsdError::OutOfBounds(lba));
                     }
                     let expected_pre = blake3_hex(&volatile[start..start + BLOCK_SIZE]);
@@ -711,10 +715,14 @@ impl ObservedBlockStream {
                             bytes.len()
                         )));
                     }
-                    let start = (lba as usize)
-                        .checked_mul(BLOCK_SIZE)
+                    let start = usize::try_from(lba)
+                        .ok()
+                        .and_then(|b| b.checked_mul(BLOCK_SIZE))
                         .ok_or(FfsdError::OutOfBounds(lba))?;
-                    if start + BLOCK_SIZE > durable.len() {
+                    let end = start
+                        .checked_add(BLOCK_SIZE)
+                        .ok_or(FfsdError::OutOfBounds(lba))?;
+                    if end > durable.len() {
                         return Err(FfsdError::OutOfBounds(lba));
                     }
                     let expected_pre = blake3_hex(&volatile[start..start + BLOCK_SIZE]);
@@ -2207,10 +2215,29 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
     let mut future_spans: BTreeMap<(u64, String, String), TraceOpSpan> = BTreeMap::new();
     let mut last_durable_flush_seq: usize = 0;
 
+    let mut actual_pending_writes: usize = 0;
+    let mut actual_cut_sync_debt: usize = 0;
     for (idx, ev) in bundle.stream.events.iter().enumerate() {
         if ev.seq != idx + 1 {
             rejections.push(RejectionReason::StreamDigestTampered);
             break;
+        }
+        match ev.kind {
+            TraceEventKind::WriteBlock => {
+                actual_pending_writes = actual_pending_writes.saturating_add(1);
+            }
+            TraceEventKind::Flush => {
+                if ev.flushed_durably {
+                    actual_pending_writes = 0;
+                }
+            }
+        }
+        if ev.sync_debt != actual_pending_writes {
+            rejections.push(RejectionReason::StreamDigestTampered);
+            break;
+        }
+        if ev.seq == effective_cut {
+            actual_cut_sync_debt = actual_pending_writes;
         }
         if ev.mount_gen != bundle.declared_mount_gen {
             rejections.push(RejectionReason::MountGenerationMismatch {
@@ -2966,18 +2993,27 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
     }
 
     // 7. Verify persistence profile, sync debt, and replica failure-domain rules (`fos-8het`).
-    let cut_sync_debt = if bundle.cut_index == 0 {
+    if bundle.cut_index > total_events {
+        actual_cut_sync_debt = actual_pending_writes;
+    }
+    let reported_cut_sync_debt = if bundle.cut_index == 0 {
         0
     } else if bundle.cut_index <= total_events {
         bundle.stream.events[bundle.cut_index - 1].sync_debt
     } else {
         bundle.stream.current_sync_debt()
     };
+    let cut_sync_debt = reported_cut_sync_debt.max(actual_cut_sync_debt);
+    let any_sync_acknowledged = bundle.acknowledged_ops.iter().any(|a| a.sync_acknowledged)
+        || bundle
+            .independent_client_log
+            .as_ref()
+            .is_some_and(|l| l.calls.iter().any(|c| c.sync_acknowledged));
 
     let mut replica_covered_dishonest_primary = false;
     if let Some(ref replica) = bundle.replica {
         if replica.device_id.trim().is_empty()
-            || replica.device_id == bundle.stream.block_owner_device_id
+            || replica.device_id.trim() == bundle.stream.block_owner_device_id.trim()
         {
             rejections.push(RejectionReason::SameDomainReplicaForbidden {
                 device_id: replica.device_id.clone(),
@@ -3012,7 +3048,7 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
 
     match bundle.stream.persistence_profile {
         PersistenceProfile::HonestSyncAll => {
-            if cut_sync_debt > 0 && bundle.acknowledged_ops.iter().any(|a| a.sync_acknowledged) {
+            if cut_sync_debt > 0 && any_sync_acknowledged {
                 rejections.push(RejectionReason::SkippedFlushDebtOutstanding {
                     sync_debt: cut_sync_debt,
                 });

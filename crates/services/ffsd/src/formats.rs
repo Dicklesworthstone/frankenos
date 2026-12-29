@@ -81,14 +81,18 @@ impl fmt::Display for FormatError {
 /// Format a minimal valid FAT32 boot sector / ESP image in memory (`§18.11`).
 pub fn make_valid_fat32_esp(label: &[u8; 11], stub_payload: &[u8]) -> Vec<u8> {
     let mut img = vec![0u8; ESP_SIZE_BYTES];
+    let total_sectors = (ESP_SIZE_BYTES / FAT_SECTOR_BYTES) as u32;
     img[0] = 0xEB;
     img[1] = 0x58;
     img[2] = 0x90;
     img[3..11].copy_from_slice(b"FOSFAT32");
     img[11..13].copy_from_slice(&(FAT_SECTOR_BYTES as u16).to_le_bytes());
     img[13] = 1; // sectors per cluster
-    img[14..16].copy_from_slice(&32u16.to_le_bytes()); // reserved sectors
+    img[14..16].copy_from_slice(&1u16.to_le_bytes()); // reserved sectors (fits in 8-sector ESP)
     img[16] = 2; // FAT copies
+    img[32..36].copy_from_slice(&total_sectors.to_le_bytes()); // BPB_TotSec32
+    img[36..40].copy_from_slice(&1u32.to_le_bytes()); // BPB_FATSz32
+    img[44..48].copy_from_slice(&2u32.to_le_bytes()); // BPB_RootClus (>= 2)
     img[71..82].copy_from_slice(label);
     img[82..90].copy_from_slice(b"FAT32   ");
     img[510] = 0x55;
@@ -114,6 +118,22 @@ pub fn validate_fat32_esp(img: &[u8]) -> Result<(), FormatError> {
     let root_entries = u16::from_le_bytes([img[17], img[18]]);
     let tot_sec_16 = u16::from_le_bytes([img[19], img[20]]);
     let fat_size_16 = u16::from_le_bytes([img[22], img[23]]);
+    let tot_sec_32 = u32::from_le_bytes([img[32], img[33], img[34], img[35]]);
+    let fat_size_32 = u32::from_le_bytes([img[36], img[37], img[38], img[39]]);
+    let root_clus = u32::from_le_bytes([img[44], img[45], img[46], img[47]]);
+    let img_sectors = (img.len() / FAT_SECTOR_BYTES) as u64;
+    let meta_sectors = u64::from(fat_copies)
+        .checked_mul(u64::from(fat_size_32))
+        .and_then(|fats| u64::from(reserved_sectors).checked_add(fats));
+    let cluster_ok = meta_sectors.is_some_and(|meta| {
+        let tot = u64::from(tot_sec_32);
+        if meta >= tot || tot > img_sectors {
+            return false;
+        }
+        let data_sectors = tot - meta;
+        let clusters = data_sectors / u64::from(spc);
+        clusters > 0 && root_clus >= 2 && u64::from(root_clus) < 2u64.saturating_add(clusters)
+    });
     if !matches!(img[0], 0xEB | 0xE9)
         || bps != 512
         || spc == 0
@@ -123,6 +143,9 @@ pub fn validate_fat32_esp(img: &[u8]) -> Result<(), FormatError> {
         || root_entries != 0
         || tot_sec_16 != 0
         || fat_size_16 != 0
+        || tot_sec_32 == 0
+        || fat_size_32 == 0
+        || !cluster_ok
     {
         return Err(FormatError::InvalidFatVolume(
             "invalid FAT BPB geometry".into(),
@@ -267,7 +290,7 @@ impl DualEspController {
                     op: "fat_write_cut".into(),
                     target: target.name().into(),
                     authorized: true,
-                    bytes_written: (idx * chunk_len).min(new_esp_image.len()),
+                    bytes_written: idx.saturating_mul(chunk_len).min(new_esp_image.len()),
                     reason: format!("power cut at chunk {idx}/{total}"),
                 });
                 return Err(FormatError::EspWriteInterrupted {
@@ -275,9 +298,12 @@ impl DualEspController {
                     total_chunks: total,
                 });
             }
-            let start = idx * chunk_len;
-            let end = ((idx + 1) * chunk_len).min(new_esp_image.len());
-            if start < new_esp_image.len() {
+            let start = idx.saturating_mul(chunk_len);
+            let end = idx
+                .saturating_add(1)
+                .saturating_mul(chunk_len)
+                .min(new_esp_image.len());
+            if start < end {
                 staged[start..end].copy_from_slice(&new_esp_image[start..end]);
             }
         }
@@ -770,11 +796,35 @@ mod tests {
             validate_fat32_esp(&bad_jmp).is_err(),
             "FAT32 with invalid boot jump opcode must be rejected"
         );
-        let mut nonzero_tot16 = base_fat;
+        let mut nonzero_tot16 = base_fat.clone();
         nonzero_tot16[19..21].copy_from_slice(&1024u16.to_le_bytes());
         assert!(
             validate_fat32_esp(&nonzero_tot16).is_err(),
             "FAT32 with non-zero tot_sec_16 must be rejected"
+        );
+        let mut zero_tot32 = base_fat.clone();
+        zero_tot32[32..36].copy_from_slice(&0u32.to_le_bytes());
+        assert!(
+            validate_fat32_esp(&zero_tot32).is_err(),
+            "FAT32 with tot_sec_32=0 must be rejected"
+        );
+        let mut zero_fatsz32 = base_fat.clone();
+        zero_fatsz32[36..40].copy_from_slice(&0u32.to_le_bytes());
+        assert!(
+            validate_fat32_esp(&zero_fatsz32).is_err(),
+            "FAT32 with fat_size_32=0 must be rejected"
+        );
+        let mut bad_root_clus = base_fat.clone();
+        bad_root_clus[44..48].copy_from_slice(&1u32.to_le_bytes());
+        assert!(
+            validate_fat32_esp(&bad_root_clus).is_err(),
+            "FAT32 with root_clus < 2 must be rejected"
+        );
+        let mut huge_tot32 = base_fat;
+        huge_tot32[32..36].copy_from_slice(&999u32.to_le_bytes());
+        assert!(
+            validate_fat32_esp(&huge_tot32).is_err(),
+            "FAT32 with tot_sec_32 exceeding image length must be rejected"
         );
 
         // Hostile NTFS with FAT32 BPB fields (reserved_sectors/fat_copies) must be rejected.

@@ -643,23 +643,29 @@ fn verify_standard_ext4_volume_and_reboot_persistence(ffsd_bin: &str) {
         big_payload
     );
 
-    // Run real Linux `e2fsck -fn` if installed on the execution host (e.g. RCH Linux workers)!
+    // Run real Linux `e2fsck -fn` (fail closed if missing so CI/RCH never silently skips).
+    let mut ran_e2fsck = false;
     for e2fsck_path in ["/sbin/e2fsck", "/usr/sbin/e2fsck", "e2fsck"] {
         if let Ok(check) = Command::new(e2fsck_path)
             .args(["-f", "-n"])
             .arg(&ext4_img.0)
             .output()
         {
+            let stdout = String::from_utf8_lossy(&check.stdout);
             assert!(
-                check.status.success(),
-                "{e2fsck_path} -fn rejected ffsd ext4 image (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+                check.status.success() && !stdout.contains("Fix? no"),
+                "{e2fsck_path} -fn rejected ffsd ext4 image (exit {:?}):\nstdout:\n{stdout}\nstderr:\n{}",
                 check.status.code(),
-                String::from_utf8_lossy(&check.stdout),
                 String::from_utf8_lossy(&check.stderr)
             );
+            ran_e2fsck = true;
             break;
         }
     }
+    assert!(
+        ran_e2fsck,
+        "DID NOT RUN: `e2fsck` binary is required on PATH or /sbin:/usr/sbin to validate ext4 image"
+    );
 
     // Exercise append, cross-directory rename, overwrite, unlink, rmdir, and exact reclamation!
     rebooted
