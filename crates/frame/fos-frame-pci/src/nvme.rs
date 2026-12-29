@@ -906,7 +906,7 @@ fn inspect_gpt_readonly<P: Port>(
     let mut esp: Option<(u64, u64)> = None;
     let mut data: Option<(u64, u64)> = None;
     let mut linux: Option<(u64, u64)> = None;
-    let mut seen_spans: [(u64, u64); 16] = [(0, 0); 16];
+    let mut seen_spans: [(u64, u64); 128] = [(0, 0); 128];
     let mut seen_count = 0usize;
     let mut bounds_err: Option<&'static str> = None;
     let entries_per_block = lba_bytes / entry_size;
@@ -977,6 +977,11 @@ fn inspect_gpt_readonly<P: Port>(
             if seen_count < seen_spans.len() {
                 seen_spans[seen_count] = (first, last);
                 seen_count += 1;
+            } else {
+                // Fail closed rather than silently skipping overlap checks once the bounded
+                // stack table is full (Doctrine C8).
+                bounds_err.get_or_insert("gpt_bounds");
+                continue;
             }
             parts = parts.saturating_add(1);
             if type_guid == GPT_TYPE_ESP && esp.is_none() {

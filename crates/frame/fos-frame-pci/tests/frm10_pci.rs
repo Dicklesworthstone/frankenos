@@ -5772,6 +5772,24 @@ fn verify_nvme_audit_regressions(ecam: Ecam, pages: [u64; fos_frame_pci::nvme::N
             ],
             "gpt_bounds",
         ),
+        (
+            "overlapping_partitions_past_16",
+            34u64,
+            10000u64,
+            10239u64,
+            {
+                let mut parts = Vec::new();
+                for i in 0u64..16 {
+                    let start = 100 + i * 20;
+                    parts.push(([0xAA; 16], start, start + 9));
+                }
+                // Partitions #17 and #18 overlap outside the first 16 entries.
+                parts.push(([0xBB; 16], 2000, 2100));
+                parts.push(([0xCC; 16], 2050, 2150));
+                parts
+            },
+            "gpt_bounds",
+        ),
     ] {
         let (cell, nvme_fn, nc) = build_nvme(false);
         let disk = make_gpt(first_usable, last_usable, alt_lba, &entries);
