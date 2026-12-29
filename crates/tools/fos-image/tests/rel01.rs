@@ -2515,6 +2515,19 @@ fn fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials() {
         ),
         Err(JournalError::RecoveryEnvironmentRequired)
     );
+
+    // decode_segment must accept exact 512-byte segments and reject trailing bytes.
+    let exact_seg = j.encode_segment(&TEST_JOURNAL_KEY);
+    assert_eq!(
+        ColdUpdateJournal::decode_segment(&exact_seg, &TEST_JOURNAL_KEY),
+        Ok(j)
+    );
+    let mut oversized_seg = exact_seg.to_vec();
+    oversized_seg.push(0);
+    assert!(matches!(
+        ColdUpdateJournal::decode_segment(&oversized_seg, &TEST_JOURNAL_KEY),
+        Err(JournalError::CorruptSegment(_))
+    ));
 }
 
 fn armed_engine() -> UpdateEngine {

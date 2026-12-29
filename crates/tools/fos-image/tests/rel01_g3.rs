@@ -313,7 +313,169 @@ fn fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build() {
         "unexpected conflict stderr: {}",
         String::from_utf8_lossy(&conflict_out.stderr)
     );
+    assert_wave10_cli_and_installer_regressions(&bin, &reg_root, &spec_cmp);
     let _ = fs::remove_dir_all(&reg_root);
+}
+
+fn assert_wave10_cli_and_installer_regressions(bin: &str, root: &Path, base_spec: &ImageBuildSpec) {
+    use fos_image::installer::{compare_image_files, compare_independent_builds};
+
+    // 1. compare_independent_builds must attribute SlotLimits diffs to "slot_limits".
+    let mut lim_spec = base_spec.clone();
+    lim_spec.limits.net_uses = Some(7);
+    let built_base = build_guest_image(base_spec).expect("build base");
+    let built_lim = build_guest_image(&lim_spec).expect("build lim");
+    let cmp_same = compare_independent_builds(
+        &built_base.image_bytes,
+        base_spec,
+        &built_base.image_bytes,
+        base_spec,
+    );
+    assert!(cmp_same.identical && cmp_same.attributed_input.is_none());
+    let cmp_lim = compare_independent_builds(
+        &built_base.image_bytes,
+        base_spec,
+        &built_lim.image_bytes,
+        &lim_spec,
+    );
+    assert!(!cmp_lim.identical);
+    assert_eq!(cmp_lim.attributed_input.as_deref(), Some("slot_limits"));
+
+    // 2. compare_image_files must fail closed on non-regular files (directories).
+    let img_ok = root.join("w10-ok.img");
+    fs::write(&img_ok, &built_base.image_bytes).expect("write w10-ok.img");
+    assert!(
+        compare_image_files(&img_ok, &img_ok)
+            .expect("compare identical")
+            .identical
+    );
+    assert!(compare_image_files(root, &img_ok).is_err());
+
+    // 3. Duplicate single-valued flags across build / verify / stage-trial / inspect-journal
+    //    must fail closed instead of silently overriding earlier values.
+    let dup_out = root.join("w10-dup.img");
+    let dup_out_s = dup_out.display().to_string();
+    let img_ok_s = img_ok.display().to_string();
+    let dup_cases: &[&[&str]] = &[
+        &[
+            "build", "--arch", "x86_64", "--arch", "aarch64", "--out", &dup_out_s,
+        ],
+        &[
+            "verify",
+            "--image",
+            &img_ok_s,
+            "--arch",
+            "x86_64",
+            "--min-floor",
+            "5",
+            "--min-floor",
+            "1",
+        ],
+        &[
+            "stage-trial",
+            "--image",
+            &img_ok_s,
+            "--arch",
+            "x86_64",
+            "--trial-id",
+            "10",
+            "--trial-id",
+            "20",
+        ],
+        &[
+            "inspect-journal",
+            "--image",
+            &img_ok_s,
+            "--expected-gen",
+            "9",
+            "--expected-gen",
+            "1",
+        ],
+    ];
+    for args in dup_cases {
+        let out = Command::new(bin)
+            .args(*args)
+            .output()
+            .expect("run duplicate flag case");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "duplicate flag case unexpectedly succeeded: {args:?}"
+        );
+    }
+    assert!(
+        !dup_out.exists(),
+        "duplicate-flag build must not write output"
+    );
+
+    // 4. inspect-journal must reject an authenticated wrong-parity stale segment (odd gen 1 in
+    //    seg0 beside valid higher odd gen 3 in seg1).
+    let parity_img = root.join("w10-parity.img");
+    let build_p = Command::new(bin)
+        .args([
+            "build",
+            "--arch",
+            "x86_64",
+            "--out",
+            &parity_img.display().to_string(),
+        ])
+        .output()
+        .expect("build parity img");
+    assert!(build_p.status.success());
+    let fresh_bytes = fs::read(&parity_img).expect("read fresh parity img");
+    let fresh_gpt = fos_image::gpt::validate_gpt_image(&fresh_bytes).expect("gpt");
+    let cold_off = fresh_gpt
+        .partition("COLD-JOURNAL")
+        .expect("COLD-JOURNAL")
+        .byte_offset();
+    let gen1_seg = fresh_bytes
+        [cold_off + JOURNAL_SEG1_OFFSET..cold_off + JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES]
+        .to_vec();
+
+    let stage_p = Command::new(bin)
+        .args([
+            "stage-trial",
+            "--image",
+            &parity_img.display().to_string(),
+            "--arch",
+            "x86_64",
+            "--remaining-attempts",
+            "2",
+        ])
+        .output()
+        .expect("stage-trial for gen 3");
+    assert!(stage_p.status.success());
+    let clean_inspect = Command::new(bin)
+        .args([
+            "inspect-journal",
+            "--image",
+            &parity_img.display().to_string(),
+            "--expected-gen",
+            "3",
+        ])
+        .output()
+        .expect("clean inspect-journal");
+    assert!(clean_inspect.status.success());
+
+    let mut bad_parity = fs::read(&parity_img).expect("read staged parity img");
+    bad_parity[cold_off..cold_off + JOURNAL_SEGMENT_BYTES].copy_from_slice(&gen1_seg);
+    let bad_parity_path = root.join("w10-bad-parity.img");
+    fs::write(&bad_parity_path, &bad_parity).expect("write bad parity img");
+    let bad_inspect = Command::new(bin)
+        .args([
+            "inspect-journal",
+            "--image",
+            &bad_parity_path.display().to_string(),
+        ])
+        .output()
+        .expect("inspect bad parity img");
+    assert_eq!(bad_inspect.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_inspect.stderr)
+            .contains("generation 1 placed in wrong segment 0"),
+        "unexpected bad-parity stderr: {}",
+        String::from_utf8_lossy(&bad_inspect.stderr)
+    );
 }
 
 #[test]

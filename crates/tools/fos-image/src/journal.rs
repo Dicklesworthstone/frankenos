@@ -445,6 +445,11 @@ impl ColdUpdateJournal {
         if raw.len() < JOURNAL_SEGMENT_BYTES {
             return Err(JournalError::CorruptSegment("truncated segment".into()));
         }
+        if raw.len() > JOURNAL_SEGMENT_BYTES {
+            return Err(JournalError::CorruptSegment(
+                "trailing bytes in segment".into(),
+            ));
+        }
         if raw[0..8] != JOURNAL_MAGIC {
             return Err(JournalError::CorruptSegment("bad magic".into()));
         }

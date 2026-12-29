@@ -658,13 +658,45 @@ pub fn compare_raw_images(img_a: &[u8], img_b: &[u8]) -> RawImageComparison {
     }
 }
 
-/// Read two image files from disk and compare them byte for byte (`fos-image compare-images`).
-pub fn compare_image_files(path_a: &Path, path_b: &Path) -> Result<RawImageComparison, String> {
-    let img_a = fs::read(path_a).map_err(|e| format!("read {}: {e}", path_a.display()))?;
-    let img_b = fs::read(path_b).map_err(|e| format!("read {}: {e}", path_b.display()))?;
-    if img_a.is_empty() || img_b.is_empty() {
+const MAX_COMPARE_IMAGE_BYTES: usize = 128 << 20;
+
+fn read_bounded_image(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() == 0 {
         return Err("image inputs must be non-empty".to_string());
     }
+    if meta.len() > MAX_COMPARE_IMAGE_BYTES as u64 {
+        return Err(format!(
+            "{} exceeds maximum image size ({} bytes)",
+            path.display(),
+            MAX_COMPARE_IMAGE_BYTES
+        ));
+    }
+    let file = fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_COMPARE_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err("image inputs must be non-empty".to_string());
+    }
+    if bytes.len() > MAX_COMPARE_IMAGE_BYTES {
+        return Err(format!(
+            "{} exceeds maximum image size ({} bytes)",
+            path.display(),
+            MAX_COMPARE_IMAGE_BYTES
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Read two image files from disk and compare them byte for byte (`fos-image compare-images`).
+pub fn compare_image_files(path_a: &Path, path_b: &Path) -> Result<RawImageComparison, String> {
+    let img_a = read_bounded_image(path_a)?;
+    let img_b = read_bounded_image(path_b)?;
     Ok(compare_raw_images(&img_a, &img_b))
 }
 
@@ -702,6 +734,8 @@ pub fn compare_independent_builds(
         Some("service_elf".to_string())
     } else if spec_a.program != spec_b.program {
         Some("program".to_string())
+    } else if spec_a.limits != spec_b.limits {
+        Some("slot_limits".to_string())
     } else if spec_a.format_table_sha256 != spec_b.format_table_sha256 {
         Some("format_table".to_string())
     } else if spec_a.signing_seed != spec_b.signing_seed {
@@ -945,9 +979,21 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
             }
 
             // 2. Disposable image installation with cuts after each write stage!
-            let tmp_dir =
-                std::env::temp_dir().join(format!("fos-rel01-g3-dv1w-{}", std::process::id()));
+            struct TempDirGuard(PathBuf);
+            impl Drop for TempDirGuard {
+                fn drop(&mut self) {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort cleanup of scenario-owned temporary directory"
+                    )]
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("fos-rel01-g3-dv1w-{}-{seq}", std::process::id()));
             fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+            let cleanup = TempDirGuard(tmp_dir.clone());
             let img_path = tmp_dir.join("disposable-guest.img");
             let prov_path = tmp_dir.join("host-provisioning.json");
 
@@ -1100,21 +1146,7 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
                 .any(|w| w == prov.host_id.as_bytes())
                 && prov_text.contains("host-disposable-1");
 
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "the folder is this scenario's own, and the results were read above"
-            )]
-            let _ = fs::remove_file(&img_path);
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "the folder is this scenario's own, and the results were read above"
-            )]
-            let _ = fs::remove_file(&prov_path);
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "the folder is this scenario's own, and the results were read above"
-            )]
-            let _ = fs::remove_dir(&tmp_dir);
+            drop(cleanup);
 
             if v1_verified.payload_sha256 != built_v1.payload_sha256
                 || v2_verified.payload_sha256 != built_v2.payload_sha256

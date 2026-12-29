@@ -1259,4 +1259,118 @@ fn assert_authenticated_recover_dual_corrupt_journal_refuses_ambiguous_dual_comm
         Err(UpdateError::SlotSelectionMismatch)
     );
     assert_eq!(ambiguous.cold_selector(), sel_before);
+    assert_floor_transition_refuses_drifted_cold_floor();
+}
+
+fn assert_floor_transition_refuses_drifted_cold_floor() {
+    let root_seed = [0x61u8; 32];
+    let admin_seed = [0x62u8; 32];
+    let pay_d = b"DRIFT-FLOOR-D".to_vec();
+    let man_d = SignedSlotManifest::create_signed(
+        "1.0.2",
+        "df-d",
+        &pay_d,
+        6,
+        false,
+        FormatTable::v1(),
+        &root_seed,
+    );
+    let mut eng_d = UpdateEngine::bootstrap(
+        "host-drift-floor",
+        public_key_from_seed(&root_seed),
+        public_key_from_seed(&admin_seed),
+        [0x63; 32],
+        [0x64; 32],
+        man_d.clone(),
+        pay_d,
+    )
+    .expect("bootstrap d");
+
+    // Set hardware NV floor to 4, then test aligned cold floor == 4 (positive control)
+    // vs drifted cold floor == 5 (planted negative).
+    eng_d.nv_floor = fos_image::update::MonotonicNvCounter::new(4);
+    let mut aligned = eng_d.clone();
+    let mut aligned_cold = aligned.recover_cold().expect("recover aligned");
+    aligned_cold.anti_rollback_floor = 4;
+    aligned_cold.generation += 1;
+    aligned_cold
+        .write_to_partition(&mut aligned.cold_partition, &aligned.cold_key)
+        .expect("write aligned cold");
+    aligned.cold_selector_generation = aligned_cold.generation;
+    aligned.cold_selector_digest = aligned_cold.sector_digest(&aligned.cold_key);
+    let auth_ok = FloorTransitionAuth::create_signed(
+        701,
+        "host-drift-floor",
+        4,
+        6,
+        &man_d,
+        None,
+        FallbackPolicy::AllowLoss,
+        2500,
+        &admin_seed,
+    );
+    assert_eq!(aligned.initiate_floor_raise(auth_ok, 1500), Ok(()));
+    assert!(aligned.floor_pending().is_some());
+
+    // Planted negative 1: cold floor drifted to 5 while nv_floor == 4; initiate_floor_raise
+    // must fail closed without consuming auth_id or installing a stuck floor_pending fence.
+    let mut drifted_d = eng_d.recover_cold().expect("recover d");
+    drifted_d.anti_rollback_floor = 5;
+    drifted_d.generation += 1;
+    drifted_d
+        .write_to_partition(&mut eng_d.cold_partition, &eng_d.cold_key)
+        .expect("write drifted d");
+    eng_d.cold_selector_generation = drifted_d.generation;
+    eng_d.cold_selector_digest = drifted_d.sector_digest(&eng_d.cold_key);
+    let auth_d = FloorTransitionAuth::create_signed(
+        703,
+        "host-drift-floor",
+        4,
+        6,
+        &man_d,
+        None,
+        FallbackPolicy::AllowLoss,
+        2500,
+        &admin_seed,
+    );
+    assert_eq!(
+        eng_d.initiate_floor_raise(auth_d, 1500),
+        Err(UpdateError::SlotSelectionMismatch)
+    );
+    assert!(eng_d.floor_pending().is_none());
+    assert!(!eng_d.consumed_floor_auths.contains(&703));
+
+    // Planted negative 2: arm_trial on a security release must also refuse drifted cold floor
+    // atomically without mutating the selector or pending_security_floor_auth.
+    let man_v6 = SignedSlotManifest::create_signed(
+        "1.2.0",
+        "df-v6",
+        b"DRIFT-FLOOR-V6",
+        6,
+        true,
+        FormatTable::v1(),
+        &root_seed,
+    );
+    let idx_v6 = SignedChannelIndex::create_signed("stable", &man_v6, 1000, 2000, &root_seed);
+    eng_d
+        .stage_inactive_slot(&idx_v6, man_v6.clone(), b"DRIFT-FLOOR-V6", 1500, 1, None)
+        .expect("stage v6");
+    let auth_trial = FloorTransitionAuth::create_signed(
+        704,
+        "host-drift-floor",
+        4,
+        6,
+        &man_v6,
+        Some(88),
+        FallbackPolicy::AllowLoss,
+        2500,
+        &admin_seed,
+    );
+    let sel_before = eng_d.cold_selector();
+    assert_eq!(
+        eng_d.arm_trial(88, 1, BTreeMap::new(), Some(auth_trial), 1500),
+        Err(UpdateError::SlotSelectionMismatch)
+    );
+    assert_eq!(eng_d.cold_selector(), sel_before);
+    assert!(eng_d.pending_security_floor_auth.is_none());
 }

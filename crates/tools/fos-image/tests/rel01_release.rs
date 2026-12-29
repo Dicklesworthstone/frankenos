@@ -1514,4 +1514,98 @@ fn assert_release_esp_loader_and_build_log_reject_hidden_fat_dir_and_conflicting
         matches!(err, ReleaseError::InvalidBuildLog(_)),
         "expected InvalidBuildLog, got {err:?}"
     );
+
+    // 7. Conflicting CARGO_MANIFEST_DIR vs `Compiling fos-boot`, invalid relative CARGO_MANIFEST_DIR,
+    //    and conflicting or empty `--crate-name` on one rustc line must fail closed.
+    let aligned_env = format!(
+        "   Compiling fos-boot v0.1.0 (/work/crates/frame/fos-boot)\n\
+              Running `CARGO_MANIFEST_DIR=/work/crates/frame/./fos-boot rustc --crate-name fos_boot --crate-type bin src/main.rs --target {target} -C opt-level=3`\n"
+    );
+    assert_eq!(
+        parse_cargo_build_log(aligned_env.as_bytes(), Arch::X86_64)
+            .expect("matching CARGO_MANIFEST_DIR and Compiling dir")
+            .source_dir,
+        "/work/crates/frame/fos-boot"
+    );
+    let conflict_env = format!(
+        "   Compiling fos-boot v0.1.0 (/other/crates/frame/fos-boot)\n\
+              Running `CARGO_MANIFEST_DIR=/work/crates/frame/fos-boot rustc --crate-name fos_boot --crate-type bin src/main.rs --target {target} -C opt-level=3`\n"
+    );
+    assert!(matches!(
+        parse_cargo_build_log(conflict_env.as_bytes(), Arch::X86_64),
+        Err(ReleaseError::InvalidBuildLog(_))
+    ));
+    let relative_env = format!(
+        "   Compiling fos-boot v0.1.0 (/work/crates/frame/fos-boot)\n\
+              Running `CARGO_MANIFEST_DIR=relative/fos-boot rustc --crate-name fos_boot --crate-type bin src/main.rs --target {target} -C opt-level=3`\n"
+    );
+    assert!(matches!(
+        parse_cargo_build_log(relative_env.as_bytes(), Arch::X86_64),
+        Err(ReleaseError::InvalidBuildLog(_))
+    ));
+    for bad_crate_flag in [
+        format!(
+            "   Compiling fos-boot v0.1.0 (/work/crates/frame/fos-boot)\n\
+                  Running `rustc --crate-name other --crate-name fos_boot --crate-type bin crates/frame/fos-boot/src/main.rs --target {target}`\n"
+        ),
+        format!(
+            "   Compiling fos-boot v0.1.0 (/work/crates/frame/fos-boot)\n\
+                  Running `rustc --crate-name= --crate-type bin crates/frame/fos-boot/src/main.rs --target {target}`\n"
+        ),
+    ] {
+        assert!(
+            matches!(
+                parse_cargo_build_log(bad_crate_flag.as_bytes(), Arch::X86_64),
+                Err(ReleaseError::InvalidBuildLog(_))
+            ),
+            "bad crate-name log was accepted: {bad_crate_flag}"
+        );
+    }
+
+    // 8. `--source` pointing to a subdirectory of a clean git checkout must fail closed,
+    //    while the repository root passes.
+    let sub_tmp = TempDir::new("source-subdir");
+    let repo_root = sub_tmp.path().join("repo");
+    let sub_dir = repo_root.join("crates/sub");
+    fs::create_dir_all(&sub_dir).expect("mkdir sub");
+    let _ = init_clean_git_repo(&repo_root);
+    fs::write(sub_dir.join("keep.txt"), b"ok\n").expect("write keep");
+    let add_out = Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["-c", "commit.gpgsign=false", "add", "crates/sub/keep.txt"])
+        .stdin(Stdio::null())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .expect("git add");
+    assert!(add_out.status.success());
+    let commit_out = Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "add subdir",
+        ])
+        .stdin(Stdio::null())
+        .env("GIT_AUTHOR_NAME", "Release Test")
+        .env("GIT_AUTHOR_EMAIL", "test@frankenos.invalid")
+        .env("GIT_COMMITTER_NAME", "Release Test")
+        .env("GIT_COMMITTER_EMAIL", "test@frankenos.invalid")
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .expect("git commit");
+    assert!(commit_out.status.success());
+    assert!(inspect_clean_git_source(&repo_root).is_ok());
+    assert!(matches!(
+        inspect_clean_git_source(&sub_dir),
+        Err(ReleaseError::SourceGitFailed(_))
+    ));
 }

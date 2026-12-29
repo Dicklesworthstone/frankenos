@@ -2,7 +2,17 @@
 //! signing backed by `fos_kernel_crypto::sha512`, cross-verified against
 //! `fos_kernel_crypto::ed25519::verify`.
 
+use fos_kernel_crypto::sha256::wipe_bytes;
 use fos_kernel_crypto::sha512::{Sha512, sha512};
+
+#[inline(never)]
+fn wipe_u64s(buf: &mut [u64]) {
+    for w in buf.iter_mut() {
+        *w = 0;
+    }
+    core::hint::black_box(&mut *buf);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
 
 /// The G0 probe/fixture public test key embedded in `fos-boot/src/boot_info.rs`.
 /// Per `AGENTS.md` and `§21.3`, this key confers ZERO authority for candidate
@@ -343,6 +353,7 @@ fn reduce_mod_l(hash: &[u8; 64]) -> [u8; 32] {
     for i in 0..4 {
         out[i * 8..(i + 1) * 8].copy_from_slice(&rem[i].to_le_bytes());
     }
+    wipe_u64s(&mut rem);
     out
 }
 
@@ -358,9 +369,9 @@ fn bytes_to_u64x4(b: &[u8; 32]) -> [u64; 4] {
 
 /// Compute `(r + k * a) mod L` using exact 512-bit schoolbook arithmetic.
 fn scalar_mul_add_mod_l(r: &[u8; 32], k: &[u8; 32], a: &[u8; 32]) -> [u8; 32] {
-    let rl = bytes_to_u64x4(r);
+    let mut rl = bytes_to_u64x4(r);
     let kl = bytes_to_u64x4(k);
-    let al = bytes_to_u64x4(a);
+    let mut al = bytes_to_u64x4(a);
 
     let mut prod = [0u64; 8];
     for i in 0..4 {
@@ -389,7 +400,12 @@ fn scalar_mul_add_mod_l(r: &[u8; 32], k: &[u8; 32], a: &[u8; 32]) -> [u8; 32] {
     for (i, limb) in prod.iter().enumerate() {
         sum_bytes[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_le_bytes());
     }
-    reduce_mod_l(&sum_bytes)
+    let out = reduce_mod_l(&sum_bytes);
+    wipe_bytes(&mut sum_bytes);
+    wipe_u64s(&mut prod);
+    wipe_u64s(&mut rl);
+    wipe_u64s(&mut al);
+    out
 }
 
 fn clamp_scalar(seed_hash: &[u8; 64]) -> [u8; 32] {
@@ -403,22 +419,26 @@ fn clamp_scalar(seed_hash: &[u8; 64]) -> [u8; 32] {
 
 /// Derive the 32-byte compressed Ed25519 public key from a 32-byte RFC 8032 seed.
 pub fn public_key_from_seed(seed: &[u8; 32]) -> [u8; 32] {
-    let h = sha512(seed);
-    let a = clamp_scalar(&h);
-    ExtPoint::base().scalar_mul(&a).compress()
+    let mut h = sha512(seed);
+    let mut a = clamp_scalar(&h);
+    let pub_key = ExtPoint::base().scalar_mul(&a).compress();
+    wipe_bytes(&mut a);
+    wipe_bytes(&mut h);
+    pub_key
 }
 
 /// Compute a deterministic RFC 8032 Ed25519 signature (`R || S`, 64 bytes).
 pub fn sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
-    let h = sha512(seed);
-    let a = clamp_scalar(&h);
-    let prefix = &h[32..64];
+    let mut h = sha512(seed);
+    let mut a = clamp_scalar(&h);
     let pub_key = ExtPoint::base().scalar_mul(&a).compress();
 
     let mut r_hasher = Sha512::new();
-    r_hasher.update(prefix);
+    r_hasher.update(&h[32..64]);
     r_hasher.update(message);
-    let r = reduce_mod_l(&r_hasher.finalize());
+    let mut r_digest = r_hasher.finalize();
+    let mut r = reduce_mod_l(&r_digest);
+    wipe_bytes(&mut r_digest);
 
     let r_enc = ExtPoint::base().scalar_mul(&r).compress();
 
@@ -429,6 +449,9 @@ pub fn sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
     let k = reduce_mod_l(&k_hasher.finalize());
 
     let s = scalar_mul_add_mod_l(&r, &k, &a);
+    wipe_bytes(&mut r);
+    wipe_bytes(&mut a);
+    wipe_bytes(&mut h);
 
     let mut sig = [0u8; 64];
     sig[..32].copy_from_slice(&r_enc);

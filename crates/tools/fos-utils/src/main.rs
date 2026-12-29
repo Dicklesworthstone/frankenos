@@ -8,7 +8,22 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args = Vec::new();
+    for raw in env::args_os().skip(1) {
+        match raw.into_string() {
+            Ok(s) => args.push(s),
+            Err(_) => {
+                let mut err = io::stderr().lock();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "usage error already exits with code 2 even if stderr is closed"
+                )]
+                let _ = writeln!(err, "fos-utils: non-UTF-8 command-line argument")
+                    .and_then(|()| err.flush());
+                return ExitCode::from(2);
+            }
+        }
+    }
     let Some((cmd, rest)) = args.split_first() else {
         let mut err = io::stderr().lock();
         #[expect(

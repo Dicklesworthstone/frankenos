@@ -1182,6 +1182,11 @@ impl UpdateEngine {
             return Err(UpdateError::IncompatibleFormatTable);
         }
         self.check_trial_decision(staged, trial_id, security_floor_auth.as_ref(), now_secs)?;
+        if let Some(ref auth) = security_floor_auth
+            && cold.anti_rollback_floor != auth.old_floor
+        {
+            return Err(UpdateError::SlotSelectionMismatch);
+        }
 
         let cand_digest = staged.manifest.payload_digest;
         let cand_rollback = staged.manifest.rollback_counter;
@@ -1572,6 +1577,9 @@ impl UpdateEngine {
         }
         let committed = self.verify_slot_bootable(cold.committed_slot, &cold)?;
         self.check_floor_decision(&auth, committed, None, now_secs)?;
+        if cold.anti_rollback_floor != auth.old_floor {
+            return Err(UpdateError::SlotSelectionMismatch);
+        }
         cold.next_generation()?;
         self.reconcile_commit_witness(&cold)?;
         self.advance_authorization_time(now_secs);

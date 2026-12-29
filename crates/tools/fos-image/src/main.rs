@@ -200,6 +200,7 @@ fn program_json(pin: Option<&ProgramPin>) -> String {
 
 const MAX_LOCK_BYTES: usize = 4 << 20;
 const MAX_BUILD_LOG_BYTES: usize = 16 << 20;
+const MAX_IMAGE_BYTES: usize = 128 << 20;
 
 fn release_fail(err: ReleaseError) -> (u8, String) {
     let status = if err.is_did_not_run() {
@@ -249,10 +250,11 @@ fn cmd_build(args: &[String]) -> Result<(), (u8, String)> {
                 release_mode = true;
                 i += 1;
             }
-            "--arch" if i + 1 < args.len() => {
+            "--arch" if i + 1 < args.len() && arch_s.is_none() => {
                 arch_s = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--arch" => return Err(fail("provide --arch once".into())),
             "--net-sink" if i + 1 < args.len() => {
                 limits.net_sinks.push(args[i + 1].clone());
                 i += 2;
@@ -279,10 +281,11 @@ fn cmd_build(args: &[String]) -> Result<(), (u8, String)> {
                     "provide --release-seed once with a 32-byte seed file".into(),
                 ));
             }
-            "--out" if i + 1 < args.len() => {
+            "--out" if i + 1 < args.len() && out_path.is_none() => {
                 out_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--out" => return Err(fail("provide --out once with a file path".into())),
             "--record-out" if i + 1 < args.len() && record_out_path.is_none() => {
                 record_out_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -587,9 +590,7 @@ fn cmd_build(args: &[String]) -> Result<(), (u8, String)> {
     let out = out_path.ok_or_else(|| fail("missing --out".into()))?;
     validate_disposable_target(&out).map_err(|e| fail(e.to_string()))?;
     let lock_hash = match lock_path {
-        Some(p) => {
-            sha256(&fs::read(&p).map_err(|e| fail(format!("read lock {}: {e}", p.display())))?)
-        }
+        Some(p) => sha256(&read_artifact(&p, "--lock", MAX_LOCK_BYTES).map_err(fail)?),
         None => sha256(include_bytes!("../../../../constellation.lock")),
     };
     let mut spec = default_spec(arch, lock_hash, 0x10);
@@ -671,7 +672,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let mut expected_service = None;
     let mut expected_esp = None;
     let mut expected_efi = None;
-    let mut min_floor = 1u64;
+    let mut min_floor: Option<u64> = None;
     let mut release_key = None;
     let mut i = 0usize;
     while i < args.len() {
@@ -681,18 +682,21 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--release-key" => return Err("provide --release-key once".into()),
-            "--image" if i + 1 < args.len() => {
+            "--image" if i + 1 < args.len() && img_path.is_none() => {
                 img_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--arch" if i + 1 < args.len() => {
+            "--image" => return Err("provide --image once".into()),
+            "--arch" if i + 1 < args.len() && arch_s.is_none() => {
                 arch_s = Some(args[i + 1].clone());
                 i += 2;
             }
-            "--expected-layout" if i + 1 < args.len() => {
+            "--arch" => return Err("provide --arch once".into()),
+            "--expected-layout" if i + 1 < args.len() && expected_layout.is_none() => {
                 expected_layout = Some(parse_hex32(&args[i + 1])?);
                 i += 2;
             }
+            "--expected-layout" => return Err("provide --expected-layout once".into()),
             "--expected-init" if i + 1 < args.len() && expected_init.is_none() => {
                 expected_init = Some(parse_hex32(&args[i + 1])?);
                 i += 2;
@@ -714,19 +718,23 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--expected-efi" => return Err("provide --expected-efi once with a SHA-256".into()),
-            "--min-floor" if i + 1 < args.len() => {
-                min_floor = args[i + 1]
-                    .parse::<u64>()
-                    .map_err(|_| "invalid --min-floor".to_string())?;
+            "--min-floor" if i + 1 < args.len() && min_floor.is_none() => {
+                min_floor = Some(
+                    args[i + 1]
+                        .parse::<u64>()
+                        .map_err(|_| "invalid --min-floor".to_string())?,
+                );
                 i += 2;
             }
+            "--min-floor" => return Err("provide --min-floor once".into()),
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+    let min_floor = min_floor.unwrap_or(1);
     let path = img_path.ok_or("missing --image")?;
     let arch =
         Arch::from_name(arch_s.as_deref().ok_or("missing --arch")?).ok_or("invalid --arch")?;
-    let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let bytes = read_artifact(&path, "--image", MAX_IMAGE_BYTES)?;
     // The key the caller certified for this run, or the public fixture.
     let pk = release_key.unwrap_or_else(|| public_key_from_seed(&DEFAULT_CHANNEL_SEED));
     let verified = verify_candidate_image(
@@ -1139,11 +1147,10 @@ fn encode_ab_selector(
 fn cmd_stage_trial(args: &[String]) -> Result<(), String> {
     let mut img_path: Option<PathBuf> = None;
     let mut arch_s: Option<String> = None;
-    let mut trial_id: u64 = 42;
-    let mut required_boots: u8 = 1;
-    let mut remaining_attempts: u8 = 3;
-    let mut remaining_attempts_set = false;
-    let mut version = "0.2.0-trial".to_string();
+    let mut trial_id: Option<u64> = None;
+    let mut required_boots: Option<u8> = None;
+    let mut remaining_attempts: Option<u8> = None;
+    let mut version: Option<String> = None;
     let mut init_path: Option<PathBuf> = None;
     let mut seed_path: Option<PathBuf> = None;
     let mut corrupt_candidate = false;
@@ -1151,37 +1158,48 @@ fn cmd_stage_trial(args: &[String]) -> Result<(), String> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--image" if i + 1 < args.len() => {
+            "--image" if i + 1 < args.len() && img_path.is_none() => {
                 img_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--arch" if i + 1 < args.len() => {
+            "--image" => return Err("provide --image once".into()),
+            "--arch" if i + 1 < args.len() && arch_s.is_none() => {
                 arch_s = Some(args[i + 1].clone());
                 i += 2;
             }
-            "--trial-id" if i + 1 < args.len() => {
-                trial_id = args[i + 1]
-                    .parse::<u64>()
-                    .map_err(|_| "invalid --trial-id".to_string())?;
+            "--arch" => return Err("provide --arch once".into()),
+            "--trial-id" if i + 1 < args.len() && trial_id.is_none() => {
+                trial_id = Some(
+                    args[i + 1]
+                        .parse::<u64>()
+                        .map_err(|_| "invalid --trial-id".to_string())?,
+                );
                 i += 2;
             }
-            "--required-boots" if i + 1 < args.len() => {
-                required_boots = args[i + 1]
-                    .parse::<u8>()
-                    .map_err(|_| "invalid --required-boots".to_string())?;
+            "--trial-id" => return Err("provide --trial-id once".into()),
+            "--required-boots" if i + 1 < args.len() && required_boots.is_none() => {
+                required_boots = Some(
+                    args[i + 1]
+                        .parse::<u8>()
+                        .map_err(|_| "invalid --required-boots".to_string())?,
+                );
                 i += 2;
             }
-            "--remaining-attempts" if i + 1 < args.len() => {
-                remaining_attempts = args[i + 1]
-                    .parse::<u8>()
-                    .map_err(|_| "invalid --remaining-attempts".to_string())?;
-                remaining_attempts_set = true;
+            "--required-boots" => return Err("provide --required-boots once".into()),
+            "--remaining-attempts" if i + 1 < args.len() && remaining_attempts.is_none() => {
+                remaining_attempts = Some(
+                    args[i + 1]
+                        .parse::<u8>()
+                        .map_err(|_| "invalid --remaining-attempts".to_string())?,
+                );
                 i += 2;
             }
-            "--version" if i + 1 < args.len() => {
-                version = args[i + 1].clone();
+            "--remaining-attempts" => return Err("provide --remaining-attempts once".into()),
+            "--version" if i + 1 < args.len() && version.is_none() => {
+                version = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--version" => return Err("provide --version once".into()),
             "--init" if i + 1 < args.len() && init_path.is_none() => {
                 init_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -1201,6 +1219,11 @@ fn cmd_stage_trial(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+    let remaining_attempts_set = remaining_attempts.is_some();
+    let trial_id = trial_id.unwrap_or(42);
+    let required_boots = required_boots.unwrap_or(1);
+    let remaining_attempts = remaining_attempts.unwrap_or(3);
+    let version = version.unwrap_or_else(|| "0.2.0-trial".to_string());
     if remaining_attempts > 3 {
         return Err("--remaining-attempts must be 0..=3".into());
     }
@@ -1418,11 +1441,12 @@ fn cmd_inspect_journal(args: &[String]) -> Result<(), String> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--image" if i + 1 < args.len() => {
+            "--image" if i + 1 < args.len() && img_path.is_none() => {
                 img_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--expected-gen" if i + 1 < args.len() => {
+            "--image" => return Err("provide --image once".into()),
+            "--expected-gen" if i + 1 < args.len() && expected_gen.is_none() => {
                 expected_gen = Some(
                     args[i + 1]
                         .parse::<u64>()
@@ -1430,7 +1454,8 @@ fn cmd_inspect_journal(args: &[String]) -> Result<(), String> {
                 );
                 i += 2;
             }
-            "--expected-slot" if i + 1 < args.len() => {
+            "--expected-gen" => return Err("provide --expected-gen once".into()),
+            "--expected-slot" if i + 1 < args.len() && expected_slot.is_none() => {
                 expected_slot = Some(
                     args[i + 1]
                         .parse::<u8>()
@@ -1438,11 +1463,13 @@ fn cmd_inspect_journal(args: &[String]) -> Result<(), String> {
                 );
                 i += 2;
             }
-            "--expected-state" if i + 1 < args.len() => {
+            "--expected-slot" => return Err("provide --expected-slot once".into()),
+            "--expected-state" if i + 1 < args.len() && expected_state.is_none() => {
                 expected_state = Some(args[i + 1].clone());
                 i += 2;
             }
-            "--expected-remaining" if i + 1 < args.len() => {
+            "--expected-state" => return Err("provide --expected-state once".into()),
+            "--expected-remaining" if i + 1 < args.len() && expected_remaining.is_none() => {
                 expected_remaining = Some(
                     args[i + 1]
                         .parse::<u8>()
@@ -1450,7 +1477,8 @@ fn cmd_inspect_journal(args: &[String]) -> Result<(), String> {
                 );
                 i += 2;
             }
-            "--expected-excluded" if i + 1 < args.len() => {
+            "--expected-remaining" => return Err("provide --expected-remaining once".into()),
+            "--expected-excluded" if i + 1 < args.len() && expected_excluded.is_none() => {
                 expected_excluded = Some(
                     args[i + 1]
                         .parse::<u64>()
@@ -1458,11 +1486,12 @@ fn cmd_inspect_journal(args: &[String]) -> Result<(), String> {
                 );
                 i += 2;
             }
+            "--expected-excluded" => return Err("provide --expected-excluded once".into()),
             other => return Err(format!("unknown argument: {other}")),
         }
     }
     let path = img_path.ok_or("missing --image")?;
-    let disk = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let disk = read_artifact(&path, "--image", MAX_IMAGE_BYTES)?;
     let gpt = validate_gpt_image(&disk).map_err(|e| e.to_string())?;
     let cold = gpt
         .partition("COLD-JOURNAL")
@@ -1489,6 +1518,18 @@ fn cmd_inspect_journal(args: &[String]) -> Result<(), String> {
                 return Err(format!(
                     "conflicting journal segments both claim generation {}",
                     a.generation
+                ));
+            }
+            if !a.generation.is_multiple_of(2) {
+                return Err(format!(
+                    "generation {} placed in wrong segment 0 (expected 1)",
+                    a.generation
+                ));
+            }
+            if b.generation.is_multiple_of(2) {
+                return Err(format!(
+                    "generation {} placed in wrong segment 1 (expected 0)",
+                    b.generation
                 ));
             }
             if a.generation > b.generation {

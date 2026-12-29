@@ -1137,8 +1137,11 @@ fn assemble_guest_image(
     let payload_offset = DEFAULT_PAYLOAD_OFFSET;
     let payload_len = payload.len() as u64;
     // A payload that would run into the usual place moves the sidecar along.
-    let sidecar_offset =
-        DEFAULT_SIDECAR_OFFSET.max((payload_offset + payload_len).next_multiple_of(4096));
+    let sidecar_offset = payload_offset
+        .checked_add(payload_len)
+        .and_then(|end| end.checked_next_multiple_of(4096))
+        .map(|aligned| DEFAULT_SIDECAR_OFFSET.max(aligned))
+        .ok_or_else(|| VerifyError::BuildError("payload offset overflow".into()))?;
     let sidecar_len = sidecar_bytes.len() as u64;
 
     let mut env_buf = [0u8; ENVELOPE_TOTAL_BYTES];
@@ -1170,7 +1173,11 @@ fn assemble_guest_image(
     ))?;
     let slot_off = slot_a.byte_offset();
     let slot_len = slot_a.byte_len();
-    if (sidecar_offset + sidecar_len) as usize > slot_len.min(GUEST_SLOT_BYTES) {
+    let sidecar_end = sidecar_offset
+        .checked_add(sidecar_len)
+        .and_then(|end| usize::try_from(end).ok())
+        .ok_or_else(|| VerifyError::BuildError("sidecar end overflow".into()))?;
+    if sidecar_end > slot_len.min(GUEST_SLOT_BYTES) {
         return Err(VerifyError::BuildError(
             "payload or sidecar exceeds SLOT-A capacity".into(),
         ));
@@ -1620,9 +1627,12 @@ fn verify_signed_slot(
             // The second volume differs from the first only in the sector where it begins.
             let begins = (place.start / SECTOR_SIZE) as u32;
             let second = &image[place];
+            if first.len() < 32 || second.len() < 32 || binding.bytes.len() != 64 {
+                return Err(VerifyError::EspMismatch);
+            }
             let pin = sha256(first);
-            if binding.bytes.get(..32) != Some(pin.as_slice())
-                || binding.bytes.get(32..) != Some(sha256(second).as_slice())
+            if !ct_eq(&binding.bytes[..32], &pin)
+                || !ct_eq(&binding.bytes[32..64], &sha256(second))
                 || first[..28] != second[..28]
                 || second[28..32] != begins.to_le_bytes()
                 || first[32..] != second[32..]

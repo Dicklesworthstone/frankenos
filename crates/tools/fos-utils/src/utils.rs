@@ -150,6 +150,9 @@ pub fn run_utility(cmd: &str, args: &[String], stdin_override: Option<&str>) -> 
             continue;
         }
         if a == "--limit" {
+            if limit.is_some() {
+                return CmdOutput::err(cmd, json, 2, "USAGE_ERROR", "duplicate --limit option");
+            }
             let Some(raw) = args.get(i + 1) else {
                 return CmdOutput::err(cmd, json, 2, "USAGE_ERROR", "--limit requires an integer");
             };
@@ -333,6 +336,15 @@ fn cmd_ls(args: &[String], json: bool, limit: Option<usize>) -> CmdOutput {
         } else {
             targets.push(PathBuf::from(a));
         }
+    }
+    if in_branch && quarantine_dir.is_some() {
+        return CmdOutput::err(
+            "rm",
+            json,
+            2,
+            "USAGE_ERROR",
+            "rm cannot combine --branch and --quarantine",
+        );
     }
     if targets.is_empty() {
         targets.push(PathBuf::from("."));
@@ -932,6 +944,15 @@ fn cmd_rm(args: &[String], json: bool, dry_run: bool, limit: Option<usize>) -> C
                     continue;
                 }
                 "--quarantine" => {
+                    if quarantine_dir.is_some() {
+                        return CmdOutput::err(
+                            "rm",
+                            json,
+                            2,
+                            "USAGE_ERROR",
+                            "duplicate --quarantine option",
+                        );
+                    }
                     i += 1;
                     let Some(q) = args.get(i) else {
                         return CmdOutput::err("rm", json, 2, "USAGE_ERROR", "--quarantine needs a dir");
@@ -964,6 +985,15 @@ fn cmd_rm(args: &[String], json: bool, dry_run: bool, limit: Option<usize>) -> C
         }
         targets.push(PathBuf::from(a));
         i += 1;
+    }
+    if in_branch && quarantine_dir.is_some() {
+        return CmdOutput::err(
+            "rm",
+            json,
+            2,
+            "USAGE_ERROR",
+            "rm cannot combine --branch and --quarantine",
+        );
     }
     if targets.is_empty() {
         return CmdOutput::err("rm", json, 2, "USAGE_ERROR", "rm requires at least one path");
@@ -2265,7 +2295,9 @@ fn cmd_env(args: &[String], json: bool, limit: Option<usize>) -> CmdOutput {
     if !rest.is_empty() {
         return CmdOutput::err("env", json, 2, "USAGE_ERROR", "env accepts no positional arguments here");
     }
-    let mut rows: Vec<String> = env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+    let mut rows: Vec<String> = env::vars_os()
+        .map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy()))
+        .collect();
     rows.sort();
     format_rows("env", json, false, limit, rows)
 }
@@ -2296,6 +2328,15 @@ fn cmd_du(args: &[String], json: bool, limit: Option<usize>) -> CmdOutput {
         } else {
             targets.push(PathBuf::from(a));
         }
+    }
+    if in_branch && quarantine_dir.is_some() {
+        return CmdOutput::err(
+            "rm",
+            json,
+            2,
+            "USAGE_ERROR",
+            "rm cannot combine --branch and --quarantine",
+        );
     }
     if targets.is_empty() {
         targets.push(PathBuf::from("."));

@@ -267,6 +267,20 @@ pub fn inspect_clean_git_source(source_dir: &Path) -> Result<SourceProvenance, R
     let root_path = fs::canonicalize(source_dir).map_err(|e| {
         ReleaseError::SourceGitFailed(format!("canonicalize {}: {e}", source_dir.display()))
     })?;
+    let toplevel_raw = run_git(&["rev-parse", "--show-toplevel"])?;
+    let toplevel_path = fs::canonicalize(toplevel_raw.trim()).map_err(|e| {
+        ReleaseError::SourceGitFailed(format!(
+            "canonicalize git toplevel {}: {e}",
+            toplevel_raw.trim()
+        ))
+    })?;
+    if toplevel_path != root_path {
+        return Err(ReleaseError::SourceGitFailed(format!(
+            "--source {} must be the git repository root {}",
+            root_path.display(),
+            toplevel_path.display()
+        )));
+    }
     let root_dir = root_path
         .to_str()
         .ok_or_else(|| {
@@ -448,9 +462,30 @@ fn resolve_source_dir(
         })
     };
 
-    let manifest = env_manifest_dir
-        .and_then(normalize_abs_posix)
-        .or_else(|| compiling_dir.and_then(normalize_abs_posix));
+    let env_manifest = match env_manifest_dir {
+        Some(raw) => Some(normalize_abs_posix(raw).ok_or_else(|| {
+            ReleaseError::InvalidBuildLog(format!(
+                "invalid CARGO_MANIFEST_DIR `{raw}` in --build-log"
+            ))
+        })?),
+        None => None,
+    };
+    let comp_manifest = match compiling_dir {
+        Some(raw) => Some(normalize_abs_posix(raw).ok_or_else(|| {
+            ReleaseError::InvalidBuildLog(format!(
+                "invalid `Compiling fos-boot` directory `{raw}` in --build-log"
+            ))
+        })?),
+        None => None,
+    };
+    if let (Some(em), Some(cm)) = (&env_manifest, &comp_manifest)
+        && em != cm
+    {
+        return Err(ReleaseError::InvalidBuildLog(format!(
+            "conflicting fos_boot source folder in --build-log: CARGO_MANIFEST_DIR={em} vs Compiling={cm}"
+        )));
+    }
+    let manifest = env_manifest.or(comp_manifest);
 
     let from_file = match source_file {
         Some(sf) if sf.starts_with('/') => strip_src_entry(sf),
@@ -730,13 +765,30 @@ fn find_rustc_args_start(tokens: &[String]) -> Option<(usize, Option<String>, Op
     None
 }
 
+fn set_crate_name(slot: &mut Option<String>, val: &str) -> Result<(), ReleaseError> {
+    if val.is_empty() {
+        return Err(ReleaseError::InvalidBuildLog(
+            "empty --crate-name value".into(),
+        ));
+    }
+    if let Some(prev) = slot.as_deref()
+        && prev != val
+    {
+        return Err(ReleaseError::InvalidBuildLog(format!(
+            "conflicting --crate-name flags on one rustc line: {prev} vs {val}"
+        )));
+    }
+    *slot = Some(val.to_string());
+    Ok(())
+}
+
 fn parse_rustc_args(
     args: &[String],
     env_manifest_dir: Option<&str>,
     env_pwd: Option<&str>,
     compiling_dir: Option<&str>,
 ) -> Result<ParsedRustcUnit, ReleaseError> {
-    let mut crate_name = String::new();
+    let mut crate_name: Option<String> = None;
     let mut crate_types: Vec<String> = Vec::new();
     let mut target: Option<String> = None;
     let mut opt_level: Option<String> = None;
@@ -825,10 +877,10 @@ fn parse_rustc_args(
                     "missing value after --crate-name".into(),
                 ));
             }
-            crate_name = args[i + 1].clone();
+            set_crate_name(&mut crate_name, &args[i + 1])?;
             i += 2;
         } else if let Some(val) = arg.strip_prefix("--crate-name=") {
-            crate_name = val.to_string();
+            set_crate_name(&mut crate_name, val)?;
             i += 1;
         } else if arg == "--crate-type" {
             if i + 1 >= args.len() {
@@ -915,6 +967,7 @@ fn parse_rustc_args(
         }
     }
 
+    let crate_name = crate_name.unwrap_or_default();
     let source_dir = if crate_name == "fos_boot" {
         resolve_source_dir(
             source_file.as_deref(),

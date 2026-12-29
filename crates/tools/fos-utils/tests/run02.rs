@@ -1492,5 +1492,50 @@ fn run02_ykkdu_point7_refuses_unused_dry_run_and_limit() {
         bogus.stdout
     );
 
+    // 6. Duplicate `--limit`, duplicate `--quarantine`, and contradictory `--branch --quarantine`
+    //    must fail closed (exit 2) with zero filesystem mutation.
+    let dup_limit = run_utility(
+        "ls",
+        &["--limit".into(), "1".into(), "--limit".into(), "2".into(), root_s.clone()],
+        None,
+    );
+    assert_eq!(dup_limit.exit_code, 2, "duplicate --limit must exit 2");
+    assert!(dup_limit.stderr.contains("duplicate --limit"));
+
+    let qdir_a = root.join("q_a");
+    let qdir_b = root.join("q_b");
+    let dup_q = run_utility(
+        "rm",
+        &[
+            "--quarantine".into(),
+            qdir_a.display().to_string(),
+            "--quarantine".into(),
+            qdir_b.display().to_string(),
+            f2.display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(dup_q.exit_code, 2, "duplicate --quarantine must exit 2");
+    assert!(f2.exists(), "duplicate --quarantine must not move or delete file");
+
+    let conflict_rm = run_utility(
+        "rm",
+        &[
+            "--branch".into(),
+            "--quarantine".into(),
+            qdir_a.display().to_string(),
+            f2.display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(
+        conflict_rm.exit_code, 2,
+        "combining --branch and --quarantine must exit 2 instead of unlinking"
+    );
+    assert!(
+        f2.exists(),
+        "combining --branch and --quarantine must leave target file intact"
+    );
+
     let _ = fs::remove_dir_all(&root);
 }
