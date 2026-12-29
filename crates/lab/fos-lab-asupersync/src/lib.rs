@@ -27,12 +27,13 @@ use std::fmt;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use asupersync::cx::Cx;
 use asupersync::lab::{LabConfig, LabRuntime};
+use asupersync::record::region::RegionState;
 use asupersync::runtime::reactor::{Event, Interest, LabReactor, Token};
 use asupersync::trace::{TraceData, TraceEventKind};
 use asupersync::types::{Budget, CancelReason, RegionId, TaskId, Time};
@@ -84,19 +85,29 @@ impl Runtime {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        let mut lab = self.0.lab.try_lock().map_err(|_| Stop::Incomplete)?;
         let number = self.0.next_task.fetch_add(1, Ordering::Relaxed);
+        let queue = Arc::clone(&lab.scheduler);
+        let task_slot: Arc<OnceLock<TaskId>> = Arc::new(OnceLock::new());
+        let wake_slot = Arc::clone(&task_slot);
+        self.0.may_run(number, move || {
+            if let Some(&task) = wake_slot.get() {
+                queue.lock().schedule(task, 0);
+            }
+        })?;
         let bound = Bound {
             shared: Arc::downgrade(&self.0),
             number,
             future: Box::pin(future),
         };
-        let mut lab = self.0.lab.try_lock().map_err(|_| Stop::Incomplete)?;
         // The handle could cancel the task from any thread, without a turn. It stays here, and dropping it cancels nothing.
         let (task, _handle) = lab
             .state
             .create_task(self.0.root, Budget::INFINITE, bound)
             .map_err(|_| Stop::SpawnFailed)?;
-        let queue = Arc::clone(&lab.scheduler);
+        if task_slot.set(task).is_err() {
+            return Err(Stop::SpawnFailed.into());
+        }
         drop(lab);
         self.0
             .started
@@ -108,8 +119,7 @@ impl Runtime {
             .lock()
             .map_err(|_| Stop::Disconnected)?
             .insert(number);
-        self.0
-            .may_run(number, move || queue.lock().schedule(task, 0))
+        Ok(())
     }
 
     /// Lets something happen to the runtime's I/O at `tick`, for example `LabReactor::inject_event`.
@@ -133,7 +143,20 @@ impl Runtime {
     /// refused from within a task, and while a task has not ended.
     pub fn close(&self) -> Result<(), SchedulerStop> {
         let mut lab = self.0.lab.try_lock().map_err(|_| Stop::Incomplete)?;
-        if lab.state.live_task_count() > 0 {
+        let running_empty = self
+            .0
+            .running
+            .lock()
+            .map_err(|_| Stop::Disconnected)?
+            .is_empty();
+        if lab.state.live_task_count() > 0 || !lab.is_quiescent() || !running_empty {
+            return Err(Stop::Incomplete.into());
+        }
+        if lab
+            .state
+            .region(self.0.root)
+            .is_none_or(|region| region.state() != RegionState::Open)
+        {
             return Err(Stop::Incomplete.into());
         }
         let over = CancelReason::user("the run is over");
@@ -212,25 +235,37 @@ impl Shared {
         }
     }
 
-    /// One turn of the runtime. Afterwards its next timer is an entry in the ready set.
+    /// One turn of the runtime. Afterwards its next timer or reactor deadline is an entry in the ready set.
     fn turn(
         self: &Arc<Self>,
         tick: u64,
         what: impl FnOnce(&mut LabRuntime),
     ) -> Result<(), SchedulerStop> {
         let mut lab = self.lab.lock().map_err(|_| Stop::Disconnected)?;
-        let before_timer = lab
-            .next_timer_deadline()
-            .map_or(u64::MAX, |due| due.as_nanos().saturating_sub(1));
-        let now = tick.saturating_mul(NANOS_PER_TICK).min(before_timer);
+        let next_deadline = [
+            lab.next_timer_deadline(),
+            lab.lab_reactor().next_event_time(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let before_deadline =
+            next_deadline.map_or(u64::MAX, |due| due.as_nanos().saturating_sub(1));
+        let now = tick.saturating_mul(NANOS_PER_TICK).min(before_deadline);
         if now > lab.now().as_nanos() {
             lab.advance_time_to(Time::from_nanos(now));
         }
         what(&mut lab);
-        let timer = lab.next_timer_deadline();
+        let next_due = [
+            lab.next_timer_deadline(),
+            lab.lab_reactor().next_event_time(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let more = !lab.scheduler.lock().is_empty() || !lab.spawn_mailbox().is_empty();
         drop(lab);
-        if let Some(due) = timer {
+        if let Some(due) = next_due {
             self.await_timer(due)?;
         }
         if more {
@@ -247,9 +282,18 @@ impl Shared {
             .turns
             .schedule_timer(due.as_nanos(), tick, move |tick, _| {
                 shared.turn(tick, |lab| {
-                    // It may have been cancelled since, and another one may be next.
-                    if lab.next_timer_deadline().is_some_and(|next| next <= due) {
+                    // Only fire the exact deadline this turn represents; an earlier timer or
+                    // reactor event has its own turn, and a cancelled timer must not fire another.
+                    let timer_due = lab.next_timer_deadline() == Some(due);
+                    let reactor_due = lab.lab_reactor().next_event_time() == Some(due);
+                    if timer_due {
                         lab.advance_to_next_timer();
+                    }
+                    if reactor_due {
+                        if due > lab.now() {
+                            lab.advance_time_to(due);
+                        }
+                        lab.step_for_test();
                     }
                 })
             });
@@ -547,4 +591,116 @@ async fn read_once(named: Arc<Mutex<Option<Token>>>) {
         Poll::Pending
     })
     .await;
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn delayed_reactor_event_delivers_without_task_leak() {
+        let delivered = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&delivered);
+        let runtime = Mutex::new(None);
+        let run = explore_unified(
+            1,
+            7,
+            1_000,
+            |turns| {
+                let lab = Runtime::new(turns, 7);
+                let token = Arc::new(Mutex::new(None));
+                let ready = Arc::clone(&token);
+                let seen_task = Arc::clone(&seen);
+                lab.spawn(async move {
+                    read_once(token).await;
+                    seen_task.store(true, Ordering::SeqCst);
+                })?;
+                lab.io(1, 50, move |reactor| {
+                    if let Some(tok) = ready.lock().ok().and_then(|t| *t) {
+                        reactor.inject_event(tok, Event::readable(tok), Duration::from_millis(10));
+                    }
+                })?;
+                *runtime.lock().map_err(|_| Stop::Disconnected)? = Some(lab);
+                Ok(())
+            },
+            |_cpu| Ok(()),
+        )
+        .expect("delayed reactor injection should run cleanly");
+        assert!(!run.decisions.is_empty());
+        assert!(delivered.load(Ordering::SeqCst));
+        let rt = runtime.into_inner().unwrap().unwrap();
+        assert!(rt.faults().unwrap().is_empty());
+        rt.close()
+            .expect("first close succeeds on quiescent runtime");
+        assert!(
+            rt.close().is_err(),
+            "second close on already-closed root must fail"
+        );
+        // Spawn after explore_unified must fail without leaking a task into faults().
+        assert!(rt.spawn(async {}).is_err());
+        assert!(rt.faults().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancelled_later_subms_timer_does_not_fire_earlier_live_timer() {
+        for seed in 0..32u64 {
+            let run = explore_unified(
+                1,
+                seed,
+                1_000,
+                |turns| {
+                    let lab = Runtime::new(turns, seed);
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    let cancel_ref = Arc::clone(&cancel_flag);
+                    lab.spawn(async move {
+                        let mut sleep =
+                            Box::pin(asupersync::time::sleep_until(Time::from_millis(50)));
+                        poll_fn(|cx| {
+                            if cancel_ref.load(Ordering::SeqCst) {
+                                return Poll::Ready(());
+                            }
+                            assert!(sleep.as_mut().poll(cx).is_pending());
+                            cancel_ref.store(true, Ordering::SeqCst);
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        })
+                        .await;
+                    })?;
+                    let turns_inner = turns.clone();
+                    lab.spawn(async move {
+                        asupersync::time::sleep_until(Time::from_nanos(49_500_000)).await;
+                        turns_inner.note("live-awake").expect("active turn");
+                    })?;
+                    Ok(())
+                },
+                |_cpu| Ok(()),
+            )
+            .expect("sub-ms timer scenario should complete");
+            let live_timer_positions: Vec<usize> = run
+                .decisions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| {
+                    (d.chosen == fos_lab::cpu::scheduler::EventKind::RuntimeTimer(49_500_000))
+                        .then_some(i)
+                })
+                .collect();
+            assert_eq!(
+                live_timer_positions.len(),
+                1,
+                "seed {seed}: live timer must fire exactly once"
+            );
+            let awake_pos = run
+                .decisions
+                .iter()
+                .position(|d| d.notes.iter().any(|n| n == "live-awake"))
+                .expect("live timer task must wake");
+            assert!(
+                awake_pos > live_timer_positions[0],
+                "seed {seed}: cancelled 50ms timer woke 49.5ms live timer early (awake={awake_pos}, live_timer={})",
+                live_timer_positions[0]
+            );
+        }
+    }
 }
