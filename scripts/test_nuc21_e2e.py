@@ -31,6 +31,8 @@ from typing import Any, Callable
 ROOT = Path(__file__).resolve().parent.parent
 CRATE_DIR = ROOT / "crates" / "nucleus" / "fos-nucleus-collections"
 LIB_RS = CRATE_DIR / "src" / "lib.rs"
+SLOTS_RS = CRATE_DIR / "src" / "slots.rs"
+LIB_MODULES: tuple[Path, ...] = (LIB_RS, SLOTS_RS)
 
 FORBIDDEN_INFALLIBLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("vec_macro", re.compile(r"\bvec!")),
@@ -244,17 +246,26 @@ def strip_comments_and_strings(text: str) -> str:
     return "".join(out)
 
 
-def check_infallible_alloc_lint(path: Path) -> tuple[bool, list[str]]:
+def check_infallible_alloc_lint(path: Path, *, require_crate_attrs: bool = True) -> tuple[bool, list[str]]:
     raw = path.read_text(encoding="utf-8")
     code = strip_comments_and_strings(raw)
     violations: list[str] = []
-    if "#![no_std]" not in code:
-        violations.append("missing #![no_std]")
-    if "#![forbid(unsafe_code)]" not in code:
-        violations.append("missing #![forbid(unsafe_code)]")
+    if require_crate_attrs:
+        if "#![no_std]" not in code:
+            violations.append(f"missing #![no_std] in {path.name}")
+        if "#![forbid(unsafe_code)]" not in code:
+            violations.append(f"missing #![forbid(unsafe_code)] in {path.name}")
     for label, pat in FORBIDDEN_INFALLIBLE_PATTERNS:
         if pat.search(code):
             violations.append(f"forbidden pattern `{label}` in {path.name}")
+    return not violations, violations
+
+
+def check_library_infallible_alloc_lint(paths: tuple[Path, ...] = LIB_MODULES) -> tuple[bool, list[str]]:
+    violations: list[str] = []
+    for idx, mod_path in enumerate(paths):
+        _, mod_violations = check_infallible_alloc_lint(mod_path, require_crate_attrs=(idx == 0))
+        violations.extend(mod_violations)
     return not violations, violations
 
 
@@ -366,7 +377,7 @@ def validate_cli(case_id: str, payload: dict[str, object]) -> str | None:
 
 MIRI_TIMEOUT_S = 180
 # Every test in tests/nuc21.rs; a run with fewer passing never counts.
-NUC21_TESTS = 4
+NUC21_TESTS = 6
 
 
 def miri_available() -> bool:
@@ -424,9 +435,13 @@ def run_miri_seed(seed: int, target_dir: Path) -> tuple[bool, int | None, str]:
 
 class Nuc21UnitTests(unittest.TestCase):
     def test_real_lib_rs_passes_infallible_alloc_lint(self) -> None:
-        ok, violations = check_infallible_alloc_lint(LIB_RS)
+        ok, violations = check_library_infallible_alloc_lint(LIB_MODULES)
         self.assertTrue(ok, f"unexpected lint violations: {violations}")
         self.assertEqual(violations, [])
+        # Guard against NUC21_TESTS drifting behind tests/nuc21.rs again.
+        nuc21_rs = (CRATE_DIR / "tests" / "nuc21.rs").read_text(encoding="utf-8")
+        actual_tests = len(re.findall(r"(?m)^\s*#\[test\]\s*$", nuc21_rs))
+        self.assertEqual(NUC21_TESTS, actual_tests)
 
     def test_planted_raw_string_and_char_escape_bypasses_are_caught(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nuc21-unit-", dir=os.getenv("BIG_SCRATCH") or None) as td:
@@ -589,10 +604,10 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
 
-    # Static infallible-allocation lint check over lib.rs (`fos-4sup2`).
+    # Static infallible-allocation lint check over lib.rs and submodules (`fos-4sup2`).
     step += 1
     t0 = time.monotonic()
-    lint_ok, lint_violations = check_infallible_alloc_lint(LIB_RS)
+    lint_ok, lint_violations = check_library_infallible_alloc_lint(LIB_MODULES)
     lint_div = None if lint_ok else f"infallible-allocation lint violations: {lint_violations}"
     if lint_div:
         failures.append(f"fos-4sup2-infallible-alloc-lint: {lint_div}")

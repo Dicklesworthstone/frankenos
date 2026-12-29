@@ -3105,8 +3105,27 @@ def verify_model_receipt(receipt, *, models_dir=None):
             "recorded_cfg_sha256": rec_cfg,
             "current_cfg_sha256": cur_cfg,
         }
+    cfg_directives = parse_cfg_directives(cfg_path.read_text(encoding="utf-8"))
+    for inv in spec["invariants"]:
+        if inv not in cfg_directives["invariants"]:
+            return {
+                "status": "failed",
+                "reason": f"weakened_cfg_missing_invariant:{inv}",
+                "model": model_id,
+            }
+    for prop in tuple(spec.get("properties", ())):
+        if prop not in cfg_directives["properties"]:
+            return {
+                "status": "failed",
+                "reason": f"weakened_cfg_missing_property:{prop}",
+                "model": model_id,
+            }
     if receipt.get("status") != "passed":
         return {"status": "failed", "reason": "receipt_not_passed", "model": model_id}
+    if receipt.get("first_divergence") is not None:
+        return {"status": "failed", "reason": "receipt_has_divergence", "model": model_id}
+    if "qualifies_gate_credit" in receipt and receipt.get("qualifies_gate_credit") is not True:
+        return {"status": "failed", "reason": "receipt_disqualified", "model": model_id}
     obs = receipt.get("observed")
     if (
         not isinstance(obs, dict)
@@ -3116,6 +3135,33 @@ def verify_model_receipt(receipt, *, models_dir=None):
         or obs["distinct"] < 1
     ):
         return {"status": "failed", "reason": "incomplete_search_receipt", "model": model_id}
+    if "clean_status" in obs and obs.get("clean_status") != "passed":
+        return {"status": "failed", "reason": "clean_status_not_passed", "model": model_id}
+    if "unreachable_actions" in obs and (
+        not isinstance(obs["unreachable_actions"], list) or len(obs["unreachable_actions"]) > 0
+    ):
+        return {"status": "failed", "reason": "unreachable_actions_present", "model": model_id}
+    if "python_agreed" in obs and obs["python_agreed"] is False:
+        return {"status": "failed", "reason": "python_tlc_divergence", "model": model_id}
+    if "mutants_passed" in obs:
+        mp = obs["mutants_passed"]
+        expected = receipt.get("expected")
+        if type(mp) is not int or mp < 0:
+            return {"status": "failed", "reason": "malformed_mutants_passed", "model": model_id}
+        if isinstance(expected, dict) and "mutants_expected" in expected:
+            me = expected["mutants_expected"]
+            if type(me) is not int or mp != me:
+                return {"status": "failed", "reason": "mutants_count_mismatch", "model": model_id}
+    if "counts" in receipt:
+        counts = receipt["counts"]
+        if (
+            not isinstance(counts, dict)
+            or type(counts.get("failed")) is not int
+            or counts["failed"] != 0
+            or type(counts.get("unrun")) is not int
+            or counts["unrun"] != 0
+        ):
+            return {"status": "failed", "reason": "nonzero_failed_or_unrun_counts", "model": model_id}
     return {
         "status": "passed",
         "model": model_id,

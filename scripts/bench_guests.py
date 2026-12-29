@@ -211,11 +211,20 @@ def spread(values: list[float]) -> float:
 def judge(plan: dict[str, Any], boots: list[dict[str, Any]]) -> dict[str, Any]:
     """What the boots say, held to what `plan` declared. The value of a boot is the median of a cell's samples, in
     nanoseconds for one operation, and that of a system in a block the geometric mean of its two boots."""
-    wanted = [(number, system) for number, system in enumerate(tuple(plan["order"]) * plan["blocks"])]
+    order = tuple(plan["order"])
+    wanted = [(number, system) for number, system in enumerate(order * plan["blocks"])]
     finished = f"bench done cells={len(plan['cells'])} failed=0"
     wrong = [f"boot {row['boot']} {row['system']}: {line}" for row in boots for line in row["said"]
              if line.startswith("bench failed")]
     missing = [] if [(row["boot"], row["system"]) for row in boots] == wanted else ["the boots are not those declared"]
+    if order != ORDER:
+        missing.append(f"boot order {list(order)} is not {list(ORDER)}")
+    if type(plan["samples"]) is not int or plan["samples"] < 1:
+        missing.append(f"samples {plan['samples']!r} must be a positive integer")
+    if not plan["cells"]:
+        missing.append("no benchmark cells were declared")
+    elif CONTROL not in plan["cells"]:
+        missing.append(f"{CONTROL}: control cell was not declared")
     missing += [f"boot {row['boot']} {row['system']}: stop={row['stop']} said={row['said']}" for row in boots
                 if row["stop"] != 0 or row["said"] != [finished]]
     if plan["accel"] == "tcg":
@@ -264,7 +273,10 @@ def judge(plan: dict[str, Any], boots: list[dict[str, Any]]) -> dict[str, Any]:
                                                       for name, count, took in row["samples"] if name == cell))
     low, high = plan["control_band"]
     control = cells.get(CONTROL)
-    if control and not low <= control["low"] <= control["high"] <= high:
+    if control is None:
+        if CONTROL in plan["cells"]:
+            missing.append(f"{CONTROL}: control cell produced no measured result")
+    elif not low <= control["low"] <= control["high"] <= high:
         missing.append(f"{CONTROL}: {control['low']} to {control['high']} is not within {low} to {high}")
     if plan["blocks"] < lab08.MIN_ABBA_BLOCKS:
         missing.append(f"{plan['blocks']} blocks were declared, a result needs {lab08.MIN_ABBA_BLOCKS}")

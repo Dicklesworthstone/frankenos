@@ -472,7 +472,13 @@ def complete_g1(log, manifest, decode, interrupted):
         s_step, s_diag = stale_receipt_diag
         if "detail=" in s_diag:
             m = re.search(r"detail=expected=([a-f0-9]{64}) observed=([a-f0-9]{64})\b", s_diag)
-            if not m or m.group(1) == m.group(2) or (clean_receipt is not None and m.group(1) != clean_receipt):
+            if (
+                not m
+                or m.group(1) == "0" * 64
+                or m.group(2) == "0" * 64
+                or m.group(1) == m.group(2)
+                or (clean_receipt is not None and m.group(1) != clean_receipt)
+            ):
                 raise ValueError(f"G1 stale receipt detail mismatch at step {s_step}")
     if summary is not None and (
             not exact

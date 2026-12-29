@@ -773,7 +773,7 @@ def _arm64_code(efi, roots=()):
         if start not in words:
             continue
         end = ordered[n + 1] if n + 1 < len(ordered) else 1 << 64
-        size, x15, prologue, fp, targets, farthest, table = 0, 0, True, False, set(), start, False
+        cur, peak, x15, fp, targets, farthest, table = 0, 0, 0, False, set(), start, False
         pages, taken, near = {}, set(), set()
         i = bisect.bisect_left(addrs, start)
         while i < len(addrs) and addrs[i] < end:
@@ -791,33 +791,37 @@ def _arm64_code(efi, roots=()):
             elif w & 0xFF80001F == 0xF280000F:  # MOVK X15
                 x15 |= ((w >> 5) & 0xFFFF) << (16 * ((w >> 21) & 3))
             # A BL is the __chkstk probe only when X15 is loaded and the next word subtracts it.
-            chkstk = prologue and is_bl(w) and x15 != 0 and words.get(pc + 4) == 0xCB2F73FF
-            if prologue and (w >> 5) & 31 == 31:
+            chkstk = is_bl(w) and x15 != 0 and words.get(pc + 4) == 0xCB2F73FF
+            if (w >> 5) & 31 == 31:
                 if w & 0xFF8003FF == 0x910003FD:  # ADD X29, SP, #imm / MOV X29, SP
                     fp = True
                 elif w & 0x3BC00000 == 0x29800000:  # STP pre-index: imm7 scaled by the pair size
                     scale = 4 << (w >> 30) if (w >> 26) & 1 else 4 << (w >> 31)
-                    size += max(0, -_sext((w >> 15) & 0x7F, 7) * scale)
+                    cur += max(0, -_sext((w >> 15) & 0x7F, 7) * scale)
+                elif w & 0x3BC00000 == 0x28C00000:  # LDP post-index: pop pair
+                    scale = 4 << (w >> 30) if (w >> 26) & 1 else 4 << (w >> 31)
+                    cur = max(0, cur - max(0, _sext((w >> 15) & 0x7F, 7) * scale))
                 elif w & 0x3B200C00 == 0x38000C00 and ((w >> 22) & 3 == 0 or w & 0x04C00000 == 0x04800000):
-                    size += max(0, -_sext((w >> 12) & 0x1FF, 9))  # STR pre-index: imm9 in bytes
+                    cur += max(0, -_sext((w >> 12) & 0x1FF, 9))  # STR pre-index: imm9 in bytes
+                elif w & 0x3B200C00 == 0x38400400 and (w >> 22) & 3 != 0:
+                    cur = max(0, cur - max(0, _sext((w >> 12) & 0x1FF, 9)))  # LDR post-index: pop
                 elif w & 0xFF80001F == 0xD100001F:  # SUB SP, SP, #imm{, LSL #12}
-                    size += ((w >> 10) & 0xFFF) << (12 * ((w >> 22) & 1))
+                    cur += ((w >> 10) & 0xFFF) << (12 * ((w >> 22) & 1))
+                elif w & 0xFF80001F == 0x9100001F:  # ADD SP, SP, #imm{, LSL #12}
+                    cur = max(0, cur - (((w >> 10) & 0xFFF) << (12 * ((w >> 22) & 1))))
                 elif w == 0xCB2F73FF:  # SUB SP, SP, X15, UXTX #4
-                    size += x15 * 16
+                    cur += x15 * 16
                     x15 = 0
                 elif w & 0x7F20001F in (0x4B20001F, 0x0B20001F):
                     odd.setdefault(start, f"register-sized stack adjustment at {pc:#x}")  # SP +/- another register
-            if prologue and w & 0x7F80001F in (0x1100001F, 0x5100001F):
+            if w & 0x7F80001F in (0x1100001F, 0x5100001F):
                 rn = (w >> 5) & 31
                 if rn != 31 and not (fp and rn == 29 and (w >> 31) == 1):
                     # MOV/ADD/SUB SP, Xn (except frame-pointer restore)
                     odd.setdefault(start, f"register-sized stack adjustment at {pc:#x}")
+            peak = max(peak, cur)
             if (is_bl(w) and not chkstk) or (is_b(w) and branch(pc, w) in starts and branch(pc, w) != start):
                 targets.add(branch(pc, w))
-            if is_bl(w) and not chkstk:
-                prologue = False
-            elif (w & 0xFFFFFC1F == 0xD65F0000 or is_b(w)) and (size > 0 or pc >= farthest):
-                prologue = False
             table |= w & 0xFFFFFC1F == 0xD61F0000  # BR
             if w & 0xFFDFFC1F == 0xD61F0000:  # BR, BLR
                 jumps.add(start)
@@ -834,10 +838,12 @@ def _arm64_code(efi, roots=()):
                     pages[w & 31] = (pc & ~0xFFF) + (far << 12)
                 else:  # ADR
                     near.add(pc + far)
-            if _arm64_ends_block(w) and not table and pc >= farthest:
-                break
+            if _arm64_ends_block(w):
+                if not table and pc >= farthest:
+                    break
+                cur = peak
         # In front of a BR, an ADR is where a jump table counts from.
-        frames[start], calls[start], takes[start] = size, targets, taken if table else taken | near
+        frames[start], calls[start], takes[start] = peak, targets, taken if table else taken | near
     return entry, frames, calls, odd, jumps, takes
 
 

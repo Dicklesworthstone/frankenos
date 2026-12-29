@@ -68,6 +68,33 @@ class Judged(unittest.TestCase):
             result = bench.judge(*comparison(control=control))
             self.assertEqual(result["status"], "did_not_run")
             self.assertIn("compute", result["missing"][0])
+        # Empty cell list, omitted compute control, non-ABBA order, and zero samples never measure green.
+        empty_plan, empty_boots = comparison()
+        empty_plan["cells"] = {}
+        for row in empty_boots:
+            row["said"] = ["bench done cells=0 failed=0"]
+            row["samples"] = []
+        self.assertEqual(bench.judge(empty_plan, empty_boots)["status"], "did_not_run")
+
+        no_ctrl_plan, no_ctrl_boots = comparison()
+        no_ctrl_plan["cells"].pop(bench.CONTROL)
+        done_no_ctrl = f"bench done cells={len(no_ctrl_plan['cells'])} failed=0"
+        for row in no_ctrl_boots:
+            row["said"] = [done_no_ctrl]
+            row["samples"] = [s for s in row["samples"] if s[0] != bench.CONTROL]
+        self.assertEqual(bench.judge(no_ctrl_plan, no_ctrl_boots)["status"], "did_not_run")
+
+        bad_order_plan, bad_order_boots = comparison()
+        bad_order_plan["order"] = ["linux", "linux", "fos", "fos"]
+        for i, row in enumerate(bad_order_boots):
+            row["system"] = bad_order_plan["order"][i % 4]
+        self.assertEqual(bench.judge(bad_order_plan, bad_order_boots)["status"], "did_not_run")
+
+        zero_samples_plan, zero_samples_boots = comparison()
+        zero_samples_plan["samples"] = 0
+        for row in zero_samples_boots:
+            row["samples"] = []
+        self.assertEqual(bench.judge(zero_samples_plan, zero_samples_boots)["status"], "did_not_run")
 
     def test_a_wrong_answer_fails_whatever_else_holds(self):
         plan, boots = comparison()

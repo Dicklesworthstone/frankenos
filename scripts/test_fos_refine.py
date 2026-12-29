@@ -600,6 +600,33 @@ Finished in 718ms at (2026-12-28 01:55:24)
         stale_m13["inputs"]["tla_sha256"] = "1" * 64
         self.assertEqual(refine.verify_model_receipt(stale_m13)["reason"], "stale_model_digest")
 
+        # Weakened .cfg (commented-out invariant) MUST fail even when cfg_sha256 matches.
+        with tempfile.TemporaryDirectory(prefix="fos-refine-cfg-") as td:
+            td_path = Path(td)
+            (td_path / "M2_handles.tla").write_bytes(m2_tla)
+            weak_cfg = m2_cfg.decode("utf-8").replace("InvRightsNeverGrow", "\\* InvRightsNeverGrow").encode("utf-8")
+            (td_path / "M2_handles.cfg").write_bytes(weak_cfg)
+            weak_rcpt = deepcopy(valid_receipt)
+            weak_rcpt["inputs"]["cfg_sha256"] = refine.digest(weak_cfg)
+            weak_res = refine.verify_model_receipt(weak_rcpt, models_dir=td_path)
+            self.assertEqual(weak_res["status"], "failed")
+            self.assertIn("weakened_cfg_missing_invariant", weak_res["reason"])
+
+        # Contradictory full-receipt fields MUST be rejected even if status == "passed".
+        for mutate, expected_reason in (
+            (lambda r: r.update(first_divergence="mutant_failed:x"), "receipt_has_divergence"),
+            (lambda r: r.update(qualifies_gate_credit=False), "receipt_disqualified"),
+            (lambda r: r["observed"].update(clean_status="violated"), "clean_status_not_passed"),
+            (lambda r: r["observed"].update(unreachable_actions=["Create"]), "unreachable_actions_present"),
+            (lambda r: r["observed"].update(python_agreed=False), "python_tlc_divergence"),
+            (lambda r: r.update(counts={"expected": 2, "passed": 1, "failed": 1, "unrun": 0}), "nonzero_failed_or_unrun_counts"),
+        ):
+            bad = deepcopy(valid_receipt)
+            mutate(bad)
+            res = refine.verify_model_receipt(bad)
+            self.assertEqual(res["status"], "failed", bad)
+            self.assertEqual(res["reason"], expected_reason)
+
     def test_catalog_covers_all_models_cfgs_and_invariants(self):
         self.assertEqual(len(refine.G0_STANDALONE_MODELS), 2)
         self.assertEqual(len(refine.G1_STANDALONE_MODELS), 8)

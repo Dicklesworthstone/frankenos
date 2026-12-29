@@ -443,6 +443,8 @@ def _read_dir_entries(raw: bytes, inode: dict[str, Any]) -> list[tuple[int, int,
                     if name_len == 0 or 8 + name_len > rec_len:
                         raise ValueError("invalid dir name_len")
                     name = blk[off + 8 : off + 8 + name_len].decode("utf-8")
+                    if "/" in name or "\x00" in name:
+                        raise ValueError(f"invalid dir entry name {name!r}")
                     entries.append((ino, file_type, name))
                 off += rec_len
     return entries
@@ -487,6 +489,7 @@ def parse_ext4_readonly(raw: bytes) -> dict[str, Any]:
     expected_links: dict[int, int] = {}
     visited_dirs: set[int] = set()
     files_bytes: dict[str, bytes] = {}
+    file_inodes: dict[str, int] = {}
     dirs: list[str] = []
 
     try:
@@ -550,6 +553,7 @@ def parse_ext4_readonly(raw: bytes) -> dict[str, Any]:
                                 raise ValueError(f"bad or double-allocated file block {b}")
                             claimed_blocks.add(b)
                         files_bytes[child_path] = _read_file_bytes(raw, finode, block_count)
+                        file_inodes[child_path] = child_ino
                     else:
                         raise ValueError(f"unsupported dir entry file_type={ftype} for {child_path}")
             if not (saw_dot and saw_dotdot):
@@ -595,12 +599,17 @@ def parse_ext4_readonly(raw: bytes) -> dict[str, Any]:
         "volume_name": det.get("volume_name", ""),
         "uuid_hex": det.get("uuid_hex", ""),
         "files_hex": {k: v.hex() for k, v in sorted(files_bytes.items())},
+        "file_inodes": {k: v for k, v in sorted(file_inodes.items())},
         "dirs": sorted(dirs),
         "namespace_digest": ns_digest,
     }
 
 
-def run_external_e2fsprogs_ro(image_path: Path, expected_files: dict[str, bytes]) -> dict[str, Any]:
+def run_external_e2fsprogs_ro(
+    image_path: Path,
+    expected_files: dict[str, bytes],
+    file_inodes: dict[str, int] | None = None,
+) -> dict[str, Any]:
     """Run external read-only `e2fsck -fn` and `debugfs -R cat` when installed."""
     e2fsck_bin = find_e2fsprogs_tool("e2fsck")
     debugfs_bin = find_e2fsprogs_tool("debugfs")
@@ -629,10 +638,32 @@ def run_external_e2fsprogs_ro(image_path: Path, expected_files: dict[str, bytes]
         }
     verified = 0
     with tempfile.TemporaryDirectory(prefix="fos-dbg-", dir=os.getenv("BIG_SCRATCH") or None) as dump_dir:
+        resolved_image = str(Path(image_path).resolve())
         for idx, (fpath, expected) in enumerate(sorted(expected_files.items())):
-            dump_path = Path(dump_dir) / f"f{idx}.bin"
+            out_name = f"f{idx}.bin"
+            dump_path = Path(dump_dir) / out_name
+            ino = file_inodes.get(fpath) if file_inodes is not None else None
+            if ino is not None:
+                if type(ino) is not int or ino < 1:
+                    return {
+                        "status": "failed",
+                        "e2fsck_bin": e2fsck_bin,
+                        "debugfs_bin": debugfs_bin,
+                        "reason": f"invalid inode {ino!r} for {fpath}",
+                    }
+                dump_cmd = f"dump <{ino}> {out_name}"
+            else:
+                if any(ch.isspace() or ch in ';\"\'\\<>|`$' or ord(ch) < 0x20 for ch in fpath):
+                    return {
+                        "status": "failed",
+                        "e2fsck_bin": e2fsck_bin,
+                        "debugfs_bin": debugfs_bin,
+                        "reason": f"unsafe debugfs path without inode: {fpath!r}",
+                    }
+                dump_cmd = f"dump {fpath} {out_name}"
             dbg = subprocess.run(
-                [debugfs_bin, "-R", f"dump {fpath} {dump_path}", str(image_path)],
+                [debugfs_bin, "-R", dump_cmd, resolved_image],
+                cwd=dump_dir,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=30,
@@ -666,14 +697,20 @@ def observe_image_readonly_inprocess(image_path: Path, source_revision: str) -> 
     raw = image_path.read_bytes()
     parsed = parse_ext4_readonly(raw)
     files_bytes = {k: bytes.fromhex(v) for k, v in parsed["files_hex"].items()}
+    file_inodes = parsed.get("file_inodes") or {}
     ext_e2 = (
-        run_external_e2fsprogs_ro(image_path, files_bytes)
+        run_external_e2fsprogs_ro(image_path, files_bytes, file_inodes=file_inodes)
         if parsed["structural_valid"]
         else {
             "status": "did_not_run",
             "reason": "image_not_valid_ext4",
         }
     )
+    ext_failed = ext_e2.get("status") == "failed"
+    overall_valid = bool(parsed["structural_valid"]) and not ext_failed
+    reason = parsed.get("reason")
+    if ext_failed and not reason:
+        reason = ext_e2.get("reason") or "external_e2fsprogs_failed"
     return {
         "observer_pid": os.getpid(),
         "reader_kind": (
@@ -692,13 +729,13 @@ def observe_image_readonly_inprocess(image_path: Path, source_revision: str) -> 
         "detected_format": parsed["detected_format"],
         "geometry": parsed["geometry"],
         "features": parsed["features"],
-        "structural_valid": parsed["structural_valid"],
-        "reason": parsed.get("reason"),
+        "structural_valid": overall_valid,
+        "reason": reason,
         "files_hex": parsed["files_hex"],
         "dirs": parsed["dirs"],
         "namespace_digest": parsed["namespace_digest"],
         "external_e2fsprogs": ext_e2,
-        "status": "passed" if parsed["structural_valid"] else "failed",
+        "status": "passed" if overall_valid else "failed",
     }
 
 
@@ -1967,6 +2004,9 @@ def evaluate_bound_evidence(
                 rejections.append("reader_image_digest_mismatch")
             if reader_obs.get("detected_format") != declared_format:
                 rejections.append("reader_format_mismatch")
+            ext_e2_top = reader_obs.get("external_e2fsprogs")
+            if isinstance(ext_e2_top, dict) and ext_e2_top.get("status") == "failed":
+                rejections.append("external_e2fsprogs_failed")
             if reader_obs.get("status") != "passed" or reader_obs.get("structural_valid") is not True:
                 rejections.append("reader_structural_failure")
             else:
@@ -3732,6 +3772,7 @@ def parse_ext4_files_lenient(raw: bytes) -> dict[str, Any]:
                         if not finode["is_reg"]:
                             raise ValueError(f"non-regular file inode {child_ino}")
                         files_bytes[child_path] = _read_file_bytes(raw, finode, block_count)
+                        file_inodes[child_path] = child_ino
                     else:
                         raise ValueError(f"unsupported file_type {ftype}")
             if not (saw_dot and saw_dotdot):
