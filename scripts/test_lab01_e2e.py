@@ -121,8 +121,9 @@ READINESS_BEADS = frozenset({"fos-orevf", "fos-ga2"})
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 TREE_RE = re.compile(r"^[0-9a-f]{40}$")
 SENSITIVE_RE = re.compile(
-    r"(CANARY[-_A-Z0-9]+|sk-[A-Za-z0-9]{12,}|[A-Za-z0-9+/]{32,}={0,2}|0x[0-9a-fA-F]{16,})"
+    r"((?i:CANARY[-_A-Z0-9]+)|sk-[A-Za-z0-9]{12,}|[A-Za-z0-9+/]{32,}={0,2}|0x[0-9a-fA-F]{16,})"
 )
+_UNICODE_ESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -152,7 +153,8 @@ def safe_scratch_base() -> Path:
 
 def redact_text(text: str, *, max_len: int = 160) -> str:
     """Keep only bounded ASCII summary tokens; strip any secret-like or raw byte material."""
-    cleaned = SENSITIVE_RE.sub("<redacted>", text)
+    unescaped = _UNICODE_ESC_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    cleaned = SENSITIVE_RE.sub("<redacted>", unescaped)
     cleaned = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in cleaned)
     cleaned = " ".join(cleaned.split())
     if len(cleaned) > max_len:
@@ -203,6 +205,7 @@ def extract_service_origin_observations(
     ordered_rows: list[str] = []
     status = PASS
     first_mismatch: str | None = None
+    out_of_order = False
     valid_steps = {str(step): step for _, _, step in wanted}
 
     for line in log.splitlines():
@@ -239,8 +242,7 @@ def extract_service_origin_observations(
             first_mismatch = first_mismatch or f"duplicate_step:{case}/{step}"
             continue
         if step > 0 and (row_origin, case, step - 1) not in seen:
-            if status != FAIL:
-                status = MISSING
+            out_of_order = True
             first_mismatch = first_mismatch or f"out_of_order:{case}/{step}"
         seen[key] = obs
         ordered_rows.append(line)
@@ -251,10 +253,13 @@ def extract_service_origin_observations(
             status = FAIL
             first_mismatch = first_mismatch or f"unexpected_observation:{case}/{step}"
 
-    if status == PASS and set(seen.keys()) != set(wanted.keys()):
-        missing_keys = sorted(set(wanted.keys()) - set(seen.keys()))
-        status = MISSING
-        first_mismatch = f"missing_step:{missing_keys[0][1]}/{missing_keys[0][2]}"
+    if status == PASS:
+        if set(seen.keys()) != set(wanted.keys()):
+            missing_keys = sorted(set(wanted.keys()) - set(seen.keys()))
+            status = MISSING
+            first_mismatch = first_mismatch or f"missing_step:{missing_keys[0][1]}/{missing_keys[0][2]}"
+        elif out_of_order:
+            status = FAIL
     return status, ordered_rows, first_mismatch
 
 
@@ -282,6 +287,8 @@ def extract_compile_fail_observations(log: str) -> tuple[str, list[str], str | N
         return FAIL, obs, failed
     seam_count = sum(1 for item in obs if "crates/lab/fos-seam/src/lib.rs" in item)
     hosted_count = sum(1 for item in obs if "crates/lab/fos-seam-hosted/src/lib.rs" in item)
+    if seam_count > 7 or hosted_count > 4:
+        return FAIL, obs, f"compile_fail_count:{seam_count}+{hosted_count}"
     if seam_count != 7 or hosted_count != 4:
         return MISSING, obs, f"compile_fail_count:{seam_count}+{hosted_count}"
     return PASS, obs, None
@@ -305,8 +312,10 @@ def reconcile_inventory(
       - cross-embedding (`Simulated` vs `Hosted`) or cross-OS (`linux` vs `macos`) substitutions
       - zero or insufficient observations or failed cell verdicts
     """
-    if not TREE_RE.fullmatch(expected_tree):
+    if not isinstance(expected_tree, str) or not TREE_RE.fullmatch(expected_tree):
         raise ValueError("invalid expected_tree")
+    if not isinstance(expected_run, str):
+        raise ValueError("non-canonical expected_run")
     canonical_run = str(uuid.UUID(expected_run))
     if canonical_run != expected_run:
         raise ValueError("non-canonical expected_run")
@@ -355,10 +364,11 @@ def reconcile_inventory(
         has_seam_row = isinstance(obs, list) and any(
             isinstance(item, str) and item.startswith("row=seam ") for item in obs
         )
+        bead = rec.get("bead")
         if spec["role"] == "product":
             is_readiness_sub = (
                 rec.get("role") == "readiness"
-                or rec.get("bead") in READINESS_BEADS
+                or (isinstance(bead, str) and bead in READINESS_BEADS)
                 or rec.get("embedding") == "Contract"
                 or has_seam_row
             )
@@ -367,12 +377,12 @@ def reconcile_inventory(
                 first_mismatch = first_mismatch or f"readiness_substitution:{sid}"
                 continue
         else:
-            if rec.get("role") != "readiness" or rec.get("bead") != spec["bead"]:
+            if rec.get("role") != "readiness" or bead != spec["bead"]:
                 failed_cells.append(sid)
                 first_mismatch = first_mismatch or f"role_mismatch:{sid}"
                 continue
 
-        # 3. Embedding, OS, and bead provenance checks.
+        # 3. Embedding, OS, bead, and target provenance checks.
         if rec.get("embedding") != spec["embedding"]:
             failed_cells.append(sid)
             first_mismatch = first_mismatch or f"embedding_mismatch:{sid}"
@@ -381,9 +391,13 @@ def reconcile_inventory(
             failed_cells.append(sid)
             first_mismatch = first_mismatch or f"os_mismatch:{sid}"
             continue
-        if rec.get("bead") != spec["bead"]:
+        if bead != spec["bead"]:
             failed_cells.append(sid)
             first_mismatch = first_mismatch or f"bead_mismatch:{sid}"
+            continue
+        if rec.get("target") != spec["target"]:
+            failed_cells.append(sid)
+            first_mismatch = first_mismatch or f"target_mismatch:{sid}"
             continue
 
         # 4. Terminal cell status (honestly distinguish unrun vs failed).
@@ -423,6 +437,10 @@ def reconcile_inventory(
         if not all(item.startswith(prefix) for item in obs_list):
             failed_cells.append(sid)
             first_mismatch = first_mismatch or f"foreign_observation_prefix:{sid}"
+            continue
+        if len(set(obs_list)) != len(obs_list):
+            failed_cells.append(sid)
+            first_mismatch = first_mismatch or f"duplicate_observations:{sid}"
             continue
         obs_count = rec.get("observed_count")
         if type(obs_count) is not int or obs_count != len(obs_list):
@@ -639,8 +657,10 @@ def run_rch(
 
 def verify_and_copy_macho(binary: Path, dest: Path) -> str:
     """Verify 64-bit arm64 Mach-O header and codesign, then copy to a private executable."""
-    if not binary.is_file():
-        raise ValueError(f"missing Mach-O artifact {binary.name}")
+    if binary.is_symlink() or not binary.is_file():
+        raise ValueError(f"missing or symlinked Mach-O artifact {binary.name}")
+    if dest.is_symlink():
+        raise ValueError(f"refusing symlink destination {dest.name}")
     data = binary.read_bytes()
     if not data.startswith(bytes.fromhex("cffaedfe0c000001")):
         raise ValueError(f"wrong Mach-O architecture for {binary.name}")
@@ -746,7 +766,7 @@ def run_lab02_fresh_process_replay(
         replay_cmd=replay_cmd,
     )
     repro_path = scratch / f"minimized-reproducer-{run_id[:8]}.json"
-    repro_path.write_text(json.dumps(reproducer, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    repro_path.write_text(json.dumps(reproducer, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     observations.append(
         f"row=lab02 profile=budgets perturbation=rejected first_line={expected_line}"
     )
@@ -815,7 +835,11 @@ def run_live_substitution_probes(
     expected_digests: dict[str, str],
 ) -> tuple[bool, list[dict[str, Any]]]:
     """Substitute the real `LAB.01-ready` receipt for product cells and verify rejection."""
-    by_id = {r["subject_id"]: r for r in receipts if isinstance(r, dict) and "subject_id" in r}
+    by_id = {
+        r["subject_id"]: r
+        for r in receipts
+        if isinstance(r, dict) and isinstance(r.get("subject_id"), str)
+    }
     ready = by_id.get("LAB.01-ready")
     sim_rec = by_id.get("LAB.01-seam-simulated")
     probes: list[dict[str, Any]] = []
@@ -825,7 +849,7 @@ def run_live_substitution_probes(
     # Probe 1: Substitute raw `LAB.01-ready` receipt into `HST.01-G0-linux`.
     sub1 = dict(ready)
     sub1["subject_id"] = "HST.01-G0-linux"
-    inv1 = [sub1 if r["subject_id"] == "HST.01-G0-linux" else r for r in receipts]
+    inv1 = [sub1 if (isinstance(r, dict) and r.get("subject_id") == "HST.01-G0-linux") else r for r in receipts]
     rc1, res1 = reconcile_inventory(
         inv1, expected_tree=tree, expected_run=run_id, expected_digests=expected_digests
     )
@@ -843,7 +867,7 @@ def run_live_substitution_probes(
     # Probe 2: Substitute raw `LAB.01-ready` receipt into `LAB.02-G0`.
     sub2 = dict(ready)
     sub2["subject_id"] = "LAB.02-G0"
-    inv2 = [sub2 if r["subject_id"] == "LAB.02-G0" else r for r in receipts]
+    inv2 = [sub2 if (isinstance(r, dict) and r.get("subject_id") == "LAB.02-G0") else r for r in receipts]
     rc2, res2 = reconcile_inventory(
         inv2, expected_tree=tree, expected_run=run_id, expected_digests=expected_digests
     )
@@ -867,7 +891,7 @@ def run_live_substitution_probes(
         embedding="Hosted",
         os="linux",
     )
-    inv3 = [sub3 if r["subject_id"] == "HST.01-G0-linux" else r for r in receipts]
+    inv3 = [sub3 if (isinstance(r, dict) and r.get("subject_id") == "HST.01-G0-linux") else r for r in receipts]
     rc3, res3 = reconcile_inventory(
         inv3, expected_tree=tree, expected_run=run_id, expected_digests=expected_digests
     )
@@ -886,7 +910,7 @@ def run_live_substitution_probes(
     sub4 = dict(sim_rec)
     sub4["subject_id"] = "HST.01-G0-linux"
     sub4["bead"] = "fos-ch2"
-    inv4 = [sub4 if r["subject_id"] == "HST.01-G0-linux" else r for r in receipts]
+    inv4 = [sub4 if (isinstance(r, dict) and r.get("subject_id") == "HST.01-G0-linux") else r for r in receipts]
     rc4, res4 = reconcile_inventory(
         inv4, expected_tree=tree, expected_run=run_id, expected_digests=expected_digests
     )
@@ -1091,6 +1115,15 @@ class Lab01UnitTests(unittest.TestCase):
         self.assertEqual(st_dup, FAIL)
         self.assertIn("duplicate_step:", mm_dup or "")
 
+        # Complete stream with reordered steps (step=1 before step=0, both present) -> FAIL, not MISSING.
+        idx0 = next(i for i, line in enumerate(good_lines) if "origin=Hosted case=storage step=0 " in line)
+        idx1 = next(i for i, line in enumerate(good_lines) if "origin=Hosted case=storage step=1 " in line)
+        swapped = list(good_lines)
+        swapped[idx0], swapped[idx1] = swapped[idx1], swapped[idx0]
+        st_swap, _, mm_swap = extract_service_origin_observations("\n".join(swapped), "linux", "Hosted")
+        self.assertEqual(st_swap, FAIL)
+        self.assertEqual(mm_swap, "out_of_order:storage/1")
+
     def test_redaction_strips_private_canary_and_hex_secrets(self) -> None:
         raw = "budget replay diverged at line 99 token=CANARY-SECRET-DO-NOT-LEAK-42 key=0x0123456789abcdef0123456789abcdef"
         repro = build_minimized_reproducer(
@@ -1108,6 +1141,9 @@ class Lab01UnitTests(unittest.TestCase):
         self.assertNotIn("CANARY-SECRET-DO-NOT-LEAK-42", rendered)
         self.assertNotIn("0123456789abcdef0123456789abcdef", rendered)
         self.assertIn("budget replay diverged at line 99", repro["diagnostic"])
+        # Lowercase and Unicode-escaped canaries are also stripped.
+        self.assertNotIn("canary_lower_99", redact_text("err canary_lower_99 ok"))
+        self.assertNotIn("CANARY_ESC_77", redact_text(r"err \u0043ANARY_ESC_77 ok"))
 
     def test_malformed_observations_and_readiness_smuggling_fail_closed(self) -> None:
         # Malformed observations on a PASS receipt must fail (exit 1), never downgrade to unrun (exit 2).
@@ -1134,6 +1170,50 @@ class Lab01UnitTests(unittest.TestCase):
         )
         self.assertEqual(code2, 1)
         self.assertEqual(summary2["first_mismatch"], "readiness_substitution:HST.01-G0-linux")
+
+        # Unhashable bead (list/dict) must fail closed, never raise TypeError.
+        bad_bead = [
+            dict(r, bead=["fos-orevf"]) if r["subject_id"] == "LAB.02-G0" else r
+            for r in self.receipts
+        ]
+        code3, summary3 = reconcile_inventory(
+            bad_bead, expected_tree=self.tree, expected_run=self.run_id
+        )
+        self.assertEqual(code3, 1)
+        self.assertEqual(summary3["first_mismatch"], "bead_mismatch:LAB.02-G0")
+
+        # Duplicate observation inflation and mismatched target must fail closed.
+        dup_obs = [
+            dict(r, observations=["row=lab02 step=0"] * 5, observed_count=5)
+            if r["subject_id"] == "LAB.02-G0"
+            else r
+            for r in self.receipts
+        ]
+        code4, summary4 = reconcile_inventory(
+            dup_obs, expected_tree=self.tree, expected_run=self.run_id
+        )
+        self.assertEqual(code4, 1)
+        self.assertEqual(summary4["first_mismatch"], "duplicate_observations:LAB.02-G0")
+
+        bad_target = [
+            dict(r, target="spoofed-target") if r["subject_id"] == "LAB.02-G0" else r
+            for r in self.receipts
+        ]
+        code5, summary5 = reconcile_inventory(
+            bad_target, expected_tree=self.tree, expected_run=self.run_id
+        )
+        self.assertEqual(code5, 1)
+        self.assertEqual(summary5["first_mismatch"], "target_mismatch:LAB.02-G0")
+
+        # Malformed entries in receipts must not crash live substitution probes.
+        ok_probes, probes = run_live_substitution_probes(
+            [{"bad": "no-subject-id"}, {"subject_id": ["unhashable"]}, *self.receipts],
+            tree=self.tree,
+            run_id=self.run_id,
+            expected_digests=self.digests,
+        )
+        self.assertFalse(ok_probes)
+        self.assertEqual(len(probes), 4)
 
     def test_empty_passing_receipt_and_non_int_observed_count_fail_closed(self) -> None:
         empty_pass = [
@@ -1170,6 +1250,12 @@ class Lab01UnitTests(unittest.TestCase):
                 scratch=Path(tmp),
                 replay_cmd="replay",
             )
+            real_bin = Path(tmp) / "real.bin"
+            real_bin.write_bytes(bytes.fromhex("cffaedfe0c000001") + b"\x00" * 16)
+            sym_bin = Path(tmp) / "sym.bin"
+            sym_bin.symlink_to(real_bin)
+            with self.assertRaises(ValueError):
+                verify_and_copy_macho(sym_bin, Path(tmp) / "out.bin")
         self.assertEqual(st, MISSING)
         self.assertEqual(obs, [])
         self.assertEqual(reason, "fos-lab_unavailable")
@@ -1187,6 +1273,8 @@ def execute_e2e(mode: str, events_out: Path | None) -> int:
     scratch = Path(
         tempfile.mkdtemp(prefix=f"fos-lab01-{run_id[:8]}-", dir=str(safe_scratch_base()))
     ).resolve()
+    if events_out is not None and events_out.is_symlink():
+        raise ValueError("refusing symlink events path")
     events_path = events_out.resolve() if events_out else (scratch / "events.jsonl")
     events_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1521,11 +1609,11 @@ def execute_e2e(mode: str, events_out: Path | None) -> int:
 
     with events_path.open("w", encoding="utf-8") as fh:
         for rec in receipts:
-            fh.write(json.dumps(rec, sort_keys=True) + "\n")
+            fh.write(json.dumps(rec, sort_keys=True, allow_nan=False) + "\n")
         for probe in sub_probes:
-            fh.write(json.dumps({"kind": "substitution_probe", "run": run_id, **probe}, sort_keys=True) + "\n")
+            fh.write(json.dumps({"kind": "substitution_probe", "run": run_id, **probe}, sort_keys=True, allow_nan=False) + "\n")
         if reproducer is not None:
-            fh.write(json.dumps({"kind": "minimized_reproducer", "run": run_id, **reproducer}, sort_keys=True) + "\n")
+            fh.write(json.dumps({"kind": "minimized_reproducer", "run": run_id, **reproducer}, sort_keys=True, allow_nan=False) + "\n")
         fh.write(
             json.dumps(
                 {
@@ -1542,6 +1630,7 @@ def execute_e2e(mode: str, events_out: Path | None) -> int:
                     **inv_summary,
                 },
                 sort_keys=True,
+                allow_nan=False,
             )
             + "\n"
         )
@@ -1558,7 +1647,7 @@ def execute_e2e(mode: str, events_out: Path | None) -> int:
         "minimized_reproducer": reproducer,
         **inv_summary,
     }
-    print(json.dumps(out_summary, indent=2, sort_keys=True))
+    print(json.dumps(out_summary, indent=2, sort_keys=True, allow_nan=False))
     return final_rc
 
 

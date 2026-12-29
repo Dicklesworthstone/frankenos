@@ -217,7 +217,10 @@ export default async function rig(root: HTMLElement) {
     const rest = text.slice(cut);
     if (rest) tail!.data = text.slice(0, cut);
     prompt.textContent = rest.trim() || shelf[name]!.prompt;
-    if (tail && !tail.data) tail.parentElement!.remove();
+    if (tail && !tail.data) {
+      tail.parentElement?.remove();
+      tail = undefined;
+    }
     publish(name, [...log]);
     for (const go of waiters.splice(0)) go();
   }

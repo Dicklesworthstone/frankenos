@@ -19,6 +19,10 @@ export type News = ({ is: "report" } & Report) | { is: "waiting" } | { is: "ende
 const tell = (news: News) => postMessage(news);
 
 onmessage = async ({ data: { module, disk, image, setup, input, shared } }: MessageEvent<Order>) => {
+  if (shared && shared.byteLength < 8) {
+    tell({ is: "failed", why: "Shared input buffer is too small" });
+    return;
+  }
   const known = supply(input);
   const length = shared && new Int32Array(shared, 0, 1);
   const typed = shared && new Uint8Array(shared, 4);
@@ -30,16 +34,23 @@ onmessage = async ({ data: { module, disk, image, setup, input, shared } }: Mess
       image,
       setup,
       (into) => {
+        if (!into.length) return 0;
         const n = known(into);
         if (n || !length || !typed) return n;
-        if (!Atomics.load(length, 0)) {
+        let available = Atomics.load(length, 0);
+        while (available === 0) {
           tell({ is: "waiting" });
           Atomics.wait(length, 0, 0);
+          available = Atomics.load(length, 0);
         }
-        const from = typed.subarray(taken, Math.min(Atomics.load(length, 0), taken + into.length));
+        if (available < 0) return 0;
+        if (available > typed.byteLength) {
+          throw new RangeError(`Shared input length ${available} exceeds ${typed.byteLength}`);
+        }
+        const from = typed.subarray(taken, Math.min(available, taken + into.length));
         into.set(from);
         taken += from.length;
-        if (taken === Atomics.load(length, 0)) {
+        if (taken >= available) {
           taken = 0;
           Atomics.store(length, 0, 0);
         }

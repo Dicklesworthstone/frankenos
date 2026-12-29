@@ -122,10 +122,23 @@ def diagnostic(code, fields):
     return f"registry-check status={('passed', 'failed', 'unavailable')[code]} {fields}"
 
 
+def _contains_canary(obj, canary):
+    if not canary:
+        return False
+    if isinstance(obj, str):
+        return canary in obj
+    if isinstance(obj, dict):
+        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_canary(item, canary) for item in obj)
+    return False
+
+
 def complete(log, manifest, decode, interrupted):
     """Return False for incomplete coverage. Reject contradictions even on timeout."""
     run, base = manifest["run"], manifest["base"]
-    if hashlib.sha256(run.encode()).hexdigest() in log:
+    canary = hashlib.sha256(run.encode()).hexdigest()
+    if canary in log:
         raise ValueError("unredacted GOV.02 evidence")
     overlay = manifest["mode"] == "staged" and "--overlay-path" in manifest["commands"][LANE]
     source = re.escape(base) + (r"-overlay-[a-f0-9]{64}" if overlay else "")
@@ -136,6 +149,10 @@ def complete(log, manifest, decode, interrupted):
     summary = None
     if lines and lines[-1].startswith("row=gov02-summary "):
         summary = decode(lines.pop().partition(" ")[2])
+        if not isinstance(summary, dict):
+            raise ValueError("malformed GOV.02 summary")
+        if _contains_canary(summary, canary):
+            raise ValueError("unredacted GOV.02 canary in summary")
     count = len(CASES)
     if not lines or not count:
         return False
@@ -146,6 +163,10 @@ def complete(log, manifest, decode, interrupted):
         if not line.startswith("row=gov02 "):
             raise ValueError("unexpected GOV.02 row")
         row = decode(line.partition(" ")[2])
+        if not isinstance(row, dict):
+            raise ValueError("malformed GOV.02 row")
+        if _contains_canary(row, canary):
+            raise ValueError("unredacted GOV.02 canary in row")
         step = row["step"]
         if type(step) is not int or not 1 <= step <= count or step in seen:
             raise ValueError("duplicate or unknown GOV.02 step")
@@ -155,7 +176,8 @@ def complete(log, manifest, decode, interrupted):
         want_compiled = case in COMPILED_CASES
         if identity is None:
             identity = row["attempt"], row["tree"]
-        if ((row["attempt"], row["tree"]) != identity or row["run"] != run
+        if (not isinstance(row["attempt"], str) or not isinstance(row["tree"], str)
+                or (row["attempt"], row["tree"]) != identity or row["run"] != run
                 or not re.fullmatch(r"fos-gov02-e2e-[\w-]+", row["attempt"])
                 or not re.fullmatch(source, row["tree"]) or row["case"] != case
                 or row["embedding"] != "Static" or row["target"] != "registry-check"

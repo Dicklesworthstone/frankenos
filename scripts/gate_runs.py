@@ -53,13 +53,58 @@ COUNTS = re.compile(rf"{PASS}=(\d+)  {FAIL}=(\d+)  {MISSING}=(\d+)")
 BUILT = re.compile(r"\{([^{}]+)\}")
 # `nightly` calls this file with this word for its builds. One of them may take so long on its worker.
 BUILD, BUILD_LIMIT_S = "build", 1800
+SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+LOG_NAME = re.compile(r"log-([1-9][0-9]*)\.txt")
+
+
+def _strict_json_loads(raw):
+    def _unique(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_constant(token):
+        raise ValueError(f"non-finite JSON constant {token!r}")
+
+    try:
+        return json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"malformed JSON: {exc}") from exc
+
+
+def _parse_times(output):
+    times = {}
+    for line in output.splitlines():
+        if not line.startswith("times="):
+            continue
+        try:
+            row = _strict_json_loads(line.removeprefix("times="))
+        except ValueError:
+            continue
+        if isinstance(row, dict) and isinstance(row.get("lane"), str) and row["lane"]:
+            lane = row.pop("lane")
+            times[lane] = row
+    return times
 
 
 def judged(code, output):
     """The verdict, its reason and the lanes of one gate run. Lines and exit code have to agree, or it did not run."""
     lines = [line for line in output.splitlines() if line.strip()]
     last = lines[-1] if lines else "no output"
-    lanes = {name: verdict for verdict, name in (m.groups() for m in map(LANE.fullmatch, lines) if m)}
+    if type(code) is not int:
+        return MISSING, f"no verdict, exit {code}: {last[:300]}", {}
+    lanes = {}
+    for line in lines:
+        m = LANE.fullmatch(line)
+        if not m:
+            continue
+        state, name = m.groups()
+        if name in lanes:
+            return MISSING, f"duplicate lane {name!r}: {last[:300]}", {}
+        lanes[name] = state
     counts = COUNTS.fullmatch(last)
     states = list(lanes.values())
     if lanes and counts and [int(n) for n in counts.groups()] == [states.count(s) for s in (PASS, FAIL, MISSING)]:
@@ -147,10 +192,25 @@ class Job:
     def runs_of(self, tree):
         """The runs of a tree, oldest first. A log without a result is a try as well."""
         place, runs = self.state / "trees" / tree, []
-        for number in range(1, 1 + len(list(place.glob("log-*.txt")))):
+        numbers = sorted(int(m.group(1)) for p in place.glob("log-*.txt") if (m := LOG_NAME.fullmatch(p.name)))
+        for number in range(1, 1 + (numbers[-1] if numbers else 0)):
             path = place / f"run-{number}.json"
-            runs.append(json.loads(path.read_text()) if path.exists() else dict(
-                tree=tree, verdict=MISSING, why="no result: it still runs, or the job was killed", lanes={}, times={}))
+            if not path.exists():
+                runs.append(dict(tree=tree, verdict=MISSING,
+                                 why="no result: it still runs, or the job was killed", lanes={}, times={}))
+                continue
+            try:
+                parsed = _strict_json_loads(path.read_text(encoding="utf-8"))
+                if (
+                    not isinstance(parsed, dict)
+                    or parsed.get("verdict") not in (PASS, FAIL, MISSING)
+                    or not isinstance(parsed.get("lanes"), dict)
+                ):
+                    raise ValueError("malformed run record")
+            except (OSError, UnicodeDecodeError, ValueError):
+                runs.append(dict(tree=tree, verdict=MISSING, why="corrupt result", lanes={}, times={}))
+            else:
+                runs.append(parsed)
         return runs
 
     def judge(self, commit, lock, limit_s, min_free_gib, gate_args):
@@ -164,7 +224,8 @@ class Job:
         if free < min_free_gib:
             print(f"did not start: {free} GiB free, and a run needs {min_free_gib}", file=sys.stderr)
             return
-        number = 1 + len(list(place.glob("log-*.txt")))
+        number = 1 + max((int(m.group(1)) for p in place.glob("log-*.txt") if (m := LOG_NAME.fullmatch(p.name))),
+                         default=0)
         log, began = place / f"log-{number}.txt", time.time()
         command = ["bash", str(Path(__file__).with_name("check.sh")), "--commit", commit, *gate_args]
         code = watched(command, self.repo, log, lock, limit_s)
@@ -172,15 +233,22 @@ class Job:
         how, why, lanes = judged(code, output)
         if code is None:
             how, why, lanes = MISSING, f"it took longer than {limit_s} s", {}
-        told = [json.loads(line.removeprefix("times=")) for line in output.splitlines() if line.startswith("times=")]
+        times = _parse_times(output)
         report = re.findall(r"(?m)^report=(.+)$", output)
-        if report and Path(report[-1]).is_file():
-            kept = place / f"report-{number}.json"
-            shutil.copyfile(report[-1], kept)
-            if lanes and not gate_args and commit == self.history[-1]:
-                print(f"status page: python3 -IB scripts/render_status.py --render --gate-report {kept}")
+        if report:
+            rp = Path(report[-1])
+            if not rp.is_symlink() and rp.is_file():
+                try:
+                    _strict_json_loads(rp.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, ValueError):
+                    pass
+                else:
+                    kept = place / f"report-{number}.json"
+                    shutil.copyfile(rp, kept)
+                    if lanes and not gate_args and commit == self.history[-1]:
+                        print(f"status page: python3 -IB scripts/render_status.py --render --gate-report {kept}")
         run = dict(commit=commit, tree=tree, began=stamp(began), ended=stamp(time.time()), verdict=how, why=why,
-                   lanes=lanes, times={row.pop("lane"): row for row in told})
+                   lanes=lanes, times=times)
         write(place / f"run-{number}.json", run)
         self.runs[commit].append(run)
 
@@ -241,8 +309,18 @@ class Job:
             place = self.state / "nightly" / f"{today}-{commit[:12]}"
         rows = []
         place.mkdir(parents=True, exist_ok=True)
+        export_root = export.resolve()
         for row in (row for row in table if row["disposition"] == "scheduled"):
-            name = Path(row["path"]).stem
+            raw_path = row.get("path")
+            if not isinstance(raw_path, str) or not raw_path or raw_path.startswith("/") or ".." in Path(raw_path).parts:
+                raise ValueError(f"invalid scheduled script path: {raw_path!r}")
+            resolved_script = (export_root / raw_path).resolve()
+            if not resolved_script.is_relative_to(export_root):
+                raise ValueError(f"scheduled script escapes export root: {raw_path!r}")
+            cadence = row.get("cadence_days")
+            if type(cadence) is not int or cadence <= 0:
+                raise ValueError(f"invalid cadence_days for {raw_path!r}: {cadence!r}")
+            name = Path(raw_path).stem
             for run in row.get("runs") or [""]:
                 mark = "-" + hashlib.sha256(run.encode()).hexdigest()[:12] if run else ""
                 kept = self.state / "scripts" / f"{name}{mark}.json"
@@ -250,12 +328,18 @@ class Job:
                 # this job knows a pass.
                 last = [] if "runs" in row else [dict(commit=row["last_pass_commit"], date=row["last_pass_date"])]
                 if kept.exists():
-                    last.append(json.loads(kept.read_text()))
+                    try:
+                        cached = _strict_json_loads(kept.read_text(encoding="utf-8"))
+                        if isinstance(cached, dict) and isinstance(cached.get("commit"), str) and isinstance(cached.get("date"), str):
+                            datetime.date.fromisoformat(cached["date"])
+                            last.append(cached)
+                    except (OSError, UnicodeDecodeError, ValueError):
+                        pass
                 last = max(last, key=lambda each: each["date"], default=None)
-                due = last and datetime.date.fromisoformat(last["date"]) + datetime.timedelta(days=row["cadence_days"])
+                due = last and datetime.date.fromisoformat(last["date"]) + datetime.timedelta(days=cadence)
                 # A library `check_x.py` passes when the script that uses it does. It has nothing to run by itself.
                 goes = name.startswith("test_") and (not due or due <= today)
-                rows.append(dict(script=row["path"], run=run, ran=None if goes else "not due", why="", last_pass=last,
+                rows.append(dict(script=raw_path, run=run, ran=None if goes else "not due", why="", last_pass=last,
                                  overdue=not due or today > due, kept=kept))
         going = [row for row in rows if not row["ran"]]
         built = self.build(export, commit, sorted({name for row in going for name in BUILT.findall(row["run"])}), place,
@@ -275,9 +359,13 @@ class Job:
         for row in rows:
             del row["kept"]
             test = row["script"].replace("/check_", "/test_").replace(".py", "_e2e.py")
-            user = next((each for each in rows if each["script"] == test), None)
-            if row["ran"] == "not due" and user:
-                row.update(ran=f"with {test}", last_pass=user["last_pass"], overdue=user["overdue"])
+            users = [each for each in rows if each["script"] == test]
+            if row["ran"] == "not due" and users:
+                overdue = any(u["overdue"] for u in users)
+                last_pass = None if any(u["last_pass"] is None for u in users) else min(
+                    (u["last_pass"] for u in users), key=lambda each: each["date"]
+                )
+                row.update(ran=f"with {test}", last_pass=last_pass, overdue=overdue)
         return rows
 
     def build(self, export, commit, names, place, lock, limit_s):
@@ -291,7 +379,18 @@ class Job:
         command = [sys.executable, "-B", str(Path(__file__).resolve()), BUILD, commit, str(export), str(told), *names]
         code = watched(command, self.repo, log, lock, limit_s)
         why = f"the build had no answer after {limit_s} s" if code is None else f"the builds broke off with exit {code}"
-        return {name: dict(file=None, why=why) for name in names} | (json.loads(told.read_text()) if told.exists() else {})
+        parsed = {}
+        if told.exists():
+            try:
+                raw = _strict_json_loads(told.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    parsed = {
+                        k: v for k, v in raw.items()
+                        if isinstance(v, dict) and "file" in v and "why" in v
+                    }
+            except (OSError, UnicodeDecodeError, ValueError):
+                parsed = {}
+        return {name: dict(file=None, why=why) for name in names} | parsed
 
     def file_beads(self):
         """One bead for each commit that broke something, once nothing is left to test before it."""
@@ -347,11 +446,33 @@ class Job:
 def recipe(name, host, efi_build):
     """How to build what a run of a scheduled script names, and where it then lies: `efi:ARCH[:FEATURE]` is the boot
     image, `bin:CRATE:NAME` a program for this machine and `test:CRATE:NAME` one of the crate's test programs."""
+    if not isinstance(name, str) or ":" not in name:
+        raise ValueError(f"malformed build recipe {name!r}")
     kind, what, *more = name.split(":")
     if kind == "efi":
+        if what not in ("x86_64", "aarch64"):
+            raise ValueError(f"unsupported efi arch {what!r}")
+        for feature in more:
+            if not SAFE_TOKEN.fullmatch(feature):
+                raise ValueError(f"invalid efi feature {feature!r}")
         return [*efi_build(what), *(word for feature in more for word in ("--features", feature))], \
             f"{what}-unknown-uefi/release/fos-boot.efi"
-    option, (file,) = {"bin": "--bin", "test": "--test"}[kind], more
+    if kind not in ("bin", "test"):
+        raise ValueError(f"unsupported build recipe kind {kind!r}")
+    if len(more) != 1:
+        raise ValueError(f"build recipe {name!r} requires exactly one target name")
+    if (
+        not what
+        or what.startswith("/")
+        or what.endswith("/")
+        or "\\" in what
+        or not all(part not in ("", ".", "..") and SAFE_TOKEN.fullmatch(part) for part in what.split("/"))
+    ):
+        raise ValueError(f"invalid crate path {what!r}")
+    file = more[0]
+    if file in (".", "..") or not SAFE_TOKEN.fullmatch(file):
+        raise ValueError(f"invalid target name {file!r}")
+    option = {"bin": "--bin", "test": "--test"}[kind]
     words = ["zigbuild" if host.endswith("-darwin") else "build", "-j", "1", "--locked", "--target", host,
              "--manifest-path", f"{what}/Cargo.toml", "--config", "unstable.build-dir-new-layout=false", option, file]
     return words, f"{host}/debug/{file}" if kind == "bin" else f"{host}/debug/deps/{file}-{'[0-9a-f]' * 16}"
@@ -372,7 +493,10 @@ def build(commit, export, told, *names):
              for name, path in paths.items()}
 
     def one(name):
-        words, file = recipe(name, gate.this_host(), gate.frame.efi_build)
+        try:
+            words, file = recipe(name, gate.this_host(), gate.frame.efi_build)
+        except (ValueError, KeyError) as error:
+            return dict(file=None, why=f"invalid build recipe: {error}")
         into = Path(export) / ("target-" + re.sub(r"[^A-Za-z0-9_]+", "-", name))
         try:
             log, code, ended = gate.offload(name, remote + words, {}, [], BUILD_LIMIT_S, into=into)
@@ -431,7 +555,10 @@ def end(gate):
     for sign in (signal.SIGTERM, signal.SIGKILL):
         until = time.monotonic() + GRACE_S
         if alive():
-            os.killpg(gate.pid, sign)
+            try:
+                os.killpg(gate.pid, sign)
+            except ProcessLookupError:
+                pass
         while alive() and time.monotonic() < until:
             time.sleep(0.05)
 
@@ -443,9 +570,18 @@ def stamp(seconds):
 def write(path, value):
     """Whole or not at all, so that a pass that is killed leaves nothing half done."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    part = path.with_suffix(".part")
-    part.write_text(json.dumps(value, indent=1, sort_keys=True) + "\n")
-    os.replace(part, path)
+    payload = json.dumps(value, indent=1, sort_keys=True, allow_nan=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".part")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def main(argv=None):
@@ -470,6 +606,16 @@ def main(argv=None):
                         help="nightly: inspect --advisory-db without fetching")
     parser.add_argument("--cargo-audit", default=None, help="nightly: explicit cargo-audit executable")
     args = parser.parse_args(argv)
+    if args.limit_s <= 0:
+        print(f"--limit-s must be positive, got {args.limit_s}", file=sys.stderr)
+        return 2
+    if args.min_free_gib < 0:
+        print(f"--min-free-gib must be non-negative, got {args.min_free_gib}", file=sys.stderr)
+        return 2
+    for label, value in (("--since", args.since), ("--branch", args.branch), ("rev", args.rev)):
+        if value is not None and value.startswith("-"):
+            print(f"{label} must not start with '-': {value!r}", file=sys.stderr)
+            return 2
     args.state.mkdir(parents=True, exist_ok=True)
     # So that a pass that is stopped ends its gate too.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(2))
@@ -482,7 +628,10 @@ def main(argv=None):
             return EXIT[verdict(job.runs[job.history[-1]])]
         found = [commit for commit, tree in job.tree.items() if args.rev in (commit, tree)]
         if not found:
-            named = git(job.repo, "rev-parse", "--verify", f"{args.rev}^{{commit}}")
+            try:
+                named = git(job.repo, "rev-parse", "--verify", f"{args.rev}^{{commit}}")
+            except subprocess.CalledProcessError:
+                named = None
             found = [commit for commit in job.history if commit == named]
         if not found:
             print(f"{args.rev} is not on {args.branch} since {args.since}", file=sys.stderr)

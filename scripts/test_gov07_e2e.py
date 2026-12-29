@@ -162,13 +162,27 @@ CASES = {
 
 def sha_tree(directory: Path) -> str:
     hasher = hashlib.sha256()
-    for path in sorted(p for p in directory.rglob("*") if p.is_file()):
+    for path in sorted(directory.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"symlink forbidden in fixture tree: {path}")
+        if not path.is_file():
+            continue
         rel = path.relative_to(directory).as_posix()
         hasher.update(rel.encode())
         hasher.update(b"\0")
         hasher.update(path.read_bytes())
         hasher.update(b"\0")
     return hasher.hexdigest()
+
+
+def _require_mutation(mutated: str, original: str, label: str) -> str:
+    if mutated == original:
+        raise RuntimeError(f"mutation anchor did not match for {label}")
+    return mutated
+
+
+def _dir_has_files(directory: Path) -> bool:
+    return directory.exists() and any(directory.rglob("*"))
 
 
 def _coerce_text(value: str | bytes | None) -> str:
@@ -180,47 +194,50 @@ def _coerce_text(value: str | bytes | None) -> str:
 
 
 def compile_generated(out_dir: Path, arch: str) -> tuple[bool, str]:
+    triple = RUST_TARGETS.get(arch)
+    if triple is None:
+        return False, f"unsupported target {arch}"
     src = out_dir / f"{arch}.rs"
     if not src.is_file():
         return False, f"missing generated {arch}.rs"
-    triple = RUST_TARGETS[arch]
     # Keep compiler temporaries in a private build directory, separate from
     # the generator outputs used to identify the fixture, and always clean up.
     scratch_base = os.getenv("RCH_TARGET_BASE") or os.getenv("BIG_SCRATCH") or None
-    with tempfile.TemporaryDirectory(prefix="fos-abi-", dir=scratch_base) as build_dir:
-        build = Path(build_dir)
-        out_rlib = build / f"libfos_abi_{arch}.rlib"
-        try:
-            proc = subprocess.run(
-                [
-                    "rustc",
-                    "--edition",
-                    "2024",
-                    "--target",
-                    triple,
-                    "--crate-type",
-                    "lib",
-                    "--crate-name",
-                    f"fos_abi_{arch}",
-                    "-D",
-                    "warnings",
-                    str(src),
-                    "-o",
-                    str(out_rlib),
-                ],
-                cwd=ROOT,
-                env={**os.environ, "TMPDIR": str(build)},
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-        except subprocess.TimeoutExpired:
-            return False, f"rustc({triple}) timed out"
-        except OSError as exc:
-            return False, f"rustc({triple}) unavailable: {exc}"
-        if proc.returncode != 0:
-            return False, f"rustc({triple}) failed with exit {proc.returncode}"
-        return True, f"compiled {arch}.rs for {triple}"
+    try:
+        with tempfile.TemporaryDirectory(prefix="fos-abi-", dir=scratch_base) as build_dir:
+            build = Path(build_dir)
+            out_rlib = build / f"libfos_abi_{arch}.rlib"
+            try:
+                proc = subprocess.run(
+                    [
+                        "rustc",
+                        "--edition",
+                        "2024",
+                        "--target",
+                        triple,
+                        "--crate-type",
+                        "lib",
+                        "--crate-name",
+                        f"fos_abi_{arch}",
+                        "-D",
+                        "warnings",
+                        str(src),
+                        "-o",
+                        str(out_rlib),
+                    ],
+                    cwd=ROOT,
+                    env={**os.environ, "TMPDIR": str(build)},
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+            except subprocess.TimeoutExpired:
+                return False, f"rustc({triple}) timed out"
+            if proc.returncode != 0:
+                return False, f"rustc({triple}) failed with exit {proc.returncode}"
+            return True, f"compiled {arch}.rs for {triple}"
+    except OSError as exc:
+        return False, f"rustc({triple}) unavailable: {exc}"
 
 
 class Gov07UnitControls(unittest.TestCase):
@@ -374,10 +391,31 @@ class Gov07UnitControls(unittest.TestCase):
                 self.assertIn("unavailable", note)
                 self.assertEqual(list(scratch.iterdir()), [])
 
-                # Missing source fails closed without spawning rustc.
+                # Missing source, unsupported arch, and missing scratch dir fail closed without spawning rustc.
                 ok, note = compile_generated(out_dir, "aarch64")
                 self.assertFalse(ok)
                 self.assertIn("missing generated aarch64.rs", note)
+
+                ok_arch, note_arch = compile_generated(out_dir, "riscv64")
+                self.assertFalse(ok_arch)
+                self.assertIn("unsupported target riscv64", note_arch)
+
+            with mock.patch.dict(os.environ, {"RCH_TARGET_BASE": str(Path(td) / "no-such-dir"), "BIG_SCRATCH": ""}, clear=False):
+                ok_bad_tmp, note_bad_tmp = compile_generated(out_dir, "x86_64")
+            self.assertFalse(ok_bad_tmp)
+            self.assertIn("unavailable", note_bad_tmp)
+
+            _require_mutation("b", "a", "ok")
+            with self.assertRaises(RuntimeError):
+                _require_mutation("same", "same", "noop")
+
+            sym_dir = Path(td) / "sym"
+            sym_dir.mkdir()
+            (sym_dir / "escape").symlink_to(out_dir / "x86_64.rs")
+            with self.assertRaises(ValueError):
+                sha_tree(sym_dir)
+            self.assertTrue(_dir_has_files(out_dir))
+            self.assertFalse(_dir_has_files(Path(td) / "absent_dir"))
 
 
 def run_e2e() -> int:
@@ -419,35 +457,59 @@ def run_e2e() -> int:
             elif case == "permitted-observations-both-arches":
                 reg_path.write_text(PERMITTED_FIXTURE, encoding="utf-8")
             elif case == "missing-offset-provenance-x86_64":
-                mutated = PERMITTED_FIXTURE.replace(
-                    'x86_64_source = "probe:sentinel-epoll-x86_64-v1"\n', f"# canary {canary}\n", 1
+                mutated = _require_mutation(
+                    PERMITTED_FIXTURE.replace(
+                        'x86_64_source = "probe:sentinel-epoll-x86_64-v1"\n', f"# canary {canary}\n", 1
+                    ),
+                    PERMITTED_FIXTURE,
+                    case,
                 )
                 reg_path.write_text(mutated, encoding="utf-8")
             elif case == "control-aarch64-still-passes-when-x86_64-missing":
-                mutated = PERMITTED_FIXTURE.replace('x86_64_source = "probe:sentinel-epoll-x86_64-v1"\n', "", 1)
+                mutated = _require_mutation(
+                    PERMITTED_FIXTURE.replace('x86_64_source = "probe:sentinel-epoll-x86_64-v1"\n', "", 1),
+                    PERMITTED_FIXTURE,
+                    case,
+                )
                 reg_path.write_text(mutated, encoding="utf-8")
                 target_arg = "aarch64"
             elif case == "missing-offset-provenance-aarch64":
-                mutated = PERMITTED_FIXTURE.replace(
-                    'aarch64_source = "probe:sentinel-epoll-aarch64-v1"\n', f"# canary {canary}\n", 1
+                mutated = _require_mutation(
+                    PERMITTED_FIXTURE.replace(
+                        'aarch64_source = "probe:sentinel-epoll-aarch64-v1"\n', f"# canary {canary}\n", 1
+                    ),
+                    PERMITTED_FIXTURE,
+                    case,
                 )
                 reg_path.write_text(mutated, encoding="utf-8")
             elif case == "control-x86_64-still-passes-when-aarch64-missing":
-                mutated = PERMITTED_FIXTURE.replace('aarch64_source = "probe:sentinel-epoll-aarch64-v1"\n', "", 1)
+                mutated = _require_mutation(
+                    PERMITTED_FIXTURE.replace('aarch64_source = "probe:sentinel-epoll-aarch64-v1"\n', "", 1),
+                    PERMITTED_FIXTURE,
+                    case,
+                )
                 reg_path.write_text(mutated, encoding="utf-8")
                 target_arg = "x86_64"
             elif case == "forbidden-kernel-header-source":
-                mutated = PERMITTED_FIXTURE.replace(
-                    'x86_64_source = "probe:sentinel-epoll-x86_64-v1"',
-                    f'x86_64_source = "linux/include/uapi/linux/eventpoll.h#{canary}"',
-                    1,
+                mutated = _require_mutation(
+                    PERMITTED_FIXTURE.replace(
+                        'x86_64_source = "probe:sentinel-epoll-x86_64-v1"',
+                        f'x86_64_source = "linux/include/uapi/linux/eventpoll.h#{canary}"',
+                        1,
+                    ),
+                    PERMITTED_FIXTURE,
+                    case,
                 )
                 reg_path.write_text(mutated, encoding="utf-8")
             elif case == "proc-path-cannot-establish-layout":
-                mutated = PERMITTED_FIXTURE.replace(
-                    'aarch64_source = "probe:sentinel-epoll-aarch64-v1"',
-                    'aarch64_source = "crates/tools/registry-check/tests/graft.rs#proc_status"',
-                    1,
+                mutated = _require_mutation(
+                    PERMITTED_FIXTURE.replace(
+                        'aarch64_source = "probe:sentinel-epoll-aarch64-v1"',
+                        'aarch64_source = "crates/tools/registry-check/tests/graft.rs#proc_status"',
+                        1,
+                    ),
+                    PERMITTED_FIXTURE,
+                    case,
                 )
                 reg_path.write_text(mutated, encoding="utf-8")
             elif case == "missing-registry-input":
@@ -483,7 +545,8 @@ def run_e2e() -> int:
             except OSError as exc:
                 observed_rc = -1
                 combined = f"generator unavailable: {exc}\n"
-            leaked_canary = canary in combined
+            canary_low = canary.lower()
+            leaked_canary = canary_low in combined.lower()
             tokens_ok = all(tok in combined for tok in required_tokens)
             compile_ok = True
             compile_notes = []
@@ -496,18 +559,31 @@ def run_e2e() -> int:
                         compiled.append(arch)
                     else:
                         compile_ok = False
-            if any(canary in note for note in compile_notes):
+            if out_dir.exists():
+                for generated_file in sorted(p for p in out_dir.rglob("*") if p.is_file()):
+                    if canary_low in generated_file.read_text(encoding="utf-8", errors="replace").lower():
+                        leaked_canary = True
+            if any(canary_low in note.lower() for note in compile_notes):
                 leaked_canary = True
-            matched = (observed_rc == expected_rc) and tokens_ok and compile_ok and not leaked_canary
+            no_stale_output = (expected_rc == 0) or not _dir_has_files(out_dir)
+            matched = (
+                (observed_rc == expected_rc)
+                and tokens_ok
+                and compile_ok
+                and no_stale_output
+                and not leaked_canary
+            )
             if not matched:
                 failed.append(case)
             if case in seen:
                 raise RuntimeError(f"duplicate case {case}")
             seen.add(case)
             safe_diag = combined.strip().splitlines()[0] if combined.strip() else ""
+            if not no_stale_output:
+                safe_diag = f"{safe_diag} [stale output in gen/]".strip()
             if compile_notes:
                 safe_diag = f"{safe_diag} [{', '.join(compile_notes)}]"
-            if leaked_canary or canary in safe_diag:
+            if leaked_canary or canary_low in safe_diag.lower():
                 safe_diag = "<redacted-canary-leak>"
             event = {
                 "run": run_id,
@@ -556,4 +632,7 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--unit"]:
         sys.argv.pop(1)
         unittest.main()
+    if sys.argv[1:]:
+        print(json.dumps(dict(status="unavailable", error=f"unexpected arguments: {sys.argv[1:]}")), file=sys.stderr)
+        sys.exit(2)
     sys.exit(run_e2e())

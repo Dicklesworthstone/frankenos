@@ -51,12 +51,24 @@ T_CRIT_95: dict[int, float] = {
 }
 
 
+def _to_finite_float(val: Any) -> float | None:
+    if type(val) not in (int, float):
+        return None
+    try:
+        num = float(val)
+    except OverflowError:
+        return None
+    return num if math.isfinite(num) else None
+
+
 def sha256_json(obj: Any) -> str:
     raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
 def t_critical_95(df: int) -> float:
+    if type(df) is not int:
+        raise TypeError("df must be an integer")
     if df in T_CRIT_95:
         return T_CRIT_95[df]
     if df <= 0:
@@ -181,7 +193,7 @@ def validate_abba_blocks(bundle: dict[str, Any]) -> dict[str, Any]:
                 mismatch = f"duplicate or missing boot_id at pos {pos}"
                 break
             block_boot_ids.add(bid)
-            if not bid.startswith(expected_prefix):
+            if not bid.startswith(expected_prefix) or not bid[len(expected_prefix):].strip():
                 mismatch = f"boot_id {bid!r} assigned to role {role!r} at pos {pos}"
                 break
             if b.get("invocation_id") != inv_id:
@@ -319,7 +331,7 @@ def check_incumbent_contract(pair: dict[str, Any]) -> dict[str, Any]:
         }
 
     # Self-speedup without live external incumbent is MAINTENANCE, never a comparative win.
-    if cand_os == inc_os and pair.get("allow_maintenance_self_compare") is not True:
+    if cand_os.strip().casefold() == inc_os.strip().casefold() and pair.get("allow_maintenance_self_compare") is not True:
         return {
             "status": "failed",
             "embedding": "FixtureReadiness",
@@ -452,7 +464,8 @@ def evaluate_paired_series(spec: dict[str, Any]) -> dict[str, Any]:
         }
     pairs = spec.get("block_pairs", [])
     raw_sd = spec.get("max_log_sd", 0.25)
-    if type(raw_sd) not in (int, float) or not math.isfinite(raw_sd) or raw_sd < 0.0:
+    max_log_sd_opt = _to_finite_float(raw_sd)
+    if max_log_sd_opt is None or max_log_sd_opt < 0.0:
         return {
             "status": "failed",
             "embedding": "FixtureReadiness",
@@ -460,7 +473,7 @@ def evaluate_paired_series(spec: dict[str, Any]) -> dict[str, Any]:
             "code": "INVALID_VARIANCE_THRESHOLD",
             "detail": f"max_log_sd must be a finite non-negative number, got {raw_sd!r}",
         }
-    max_log_sd = float(raw_sd)
+    max_log_sd = max_log_sd_opt
 
     if not isinstance(pairs, list) or not pairs:
         return {
@@ -500,9 +513,9 @@ def evaluate_paired_series(spec: dict[str, Any]) -> dict[str, Any]:
                 "code": "NON_POSITIVE_SAMPLE",
                 "detail": f"block {idx} has non-numeric measurement",
             }
-        inc = float(raw_inc)
-        cand = float(raw_cand)
-        if not (math.isfinite(inc) and math.isfinite(cand)) or inc <= 0.0 or cand <= 0.0:
+        inc = _to_finite_float(raw_inc)
+        cand = _to_finite_float(raw_cand)
+        if inc is None or cand is None or inc <= 0.0 or cand <= 0.0:
             return {
                 "status": "failed",
                 "embedding": "FixtureReadiness",
@@ -645,8 +658,13 @@ def evaluate_scaling_and_ledger(report: dict[str, Any]) -> dict[str, Any]:
             return malformed("MALFORMED_SCALING_CELL", f"cell {cores} has invalid status {cell_status!r}")
         ratio = cell.get("ratio")
         if cell_status == "passed":
-            if type(ratio) not in (int, float) or not math.isfinite(ratio) or float(ratio) <= 0.0:
+            ratio_f = _to_finite_float(ratio)
+            if ratio_f is None or ratio_f <= 0.0:
                 return malformed("MALFORMED_SCALING_CELL", f"passed cell {cores} must have a finite positive ratio")
+        elif ratio is not None:
+            ratio_f = _to_finite_float(ratio)
+            if ratio_f is None or ratio_f <= 0.0:
+                return malformed("MALFORMED_SCALING_CELL", f"non-passed cell {cores} ratio must be null or finite positive")
         preserved_cells.append({
             "cores": cores,
             "status": cell_status,
@@ -785,7 +803,7 @@ def run_cli_case(group: str, case: str) -> tuple[int, dict[str, Any]]:
         if case == "invalid-instrumentation":
             bundle["instrumentation_valid"] = False
             res = validate_abba_blocks(bundle)
-            return 2, res
+            return (2 if res["status"] == "unavailable" else 0), res
 
     if group == "incumbent":
         pair = make_valid_incumbent_pair()
@@ -804,7 +822,7 @@ def run_cli_case(group: str, case: str) -> tuple[int, dict[str, Any]]:
             pair["destructive_precondition"] = True
             pair["hardware_authorized"] = False
             res = check_incumbent_contract(pair)
-            return 2, res
+            return (2 if res["status"] == "unavailable" else 0), res
 
     if group == "interval":
         # Known ratio series with ONE outlier (blocks 0..4 ~ 0.80, block 5 outlier = 0.95).
@@ -900,7 +918,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--case", required=True)
     args = parser.parse_args(argv)
     code, payload = run_cli_case(args.group, args.case)
-    print(json.dumps(payload, sort_keys=True))
+    print(json.dumps(payload, sort_keys=True, allow_nan=False))
     return code
 
 

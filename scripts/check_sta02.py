@@ -113,6 +113,50 @@ class GraphMissingError(RuntimeError):
     """Cargo could not say what it would build, so nothing was checked."""
 
 
+MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(root: Any, max_depth: int = MAX_JSON_DEPTH) -> None:
+    stack: list[tuple[Any, int]] = [(root, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        if isinstance(node, dict):
+            for val in node.values():
+                if isinstance(val, (dict, list)):
+                    stack.append((val, depth + 1))
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, depth + 1))
+
+
+def _strict_json_loads(raw: str | bytes) -> Any:
+    """Parse JSON strictly, rejecting duplicate keys, non-finite constants, and excessive nesting."""
+    def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant: {token!r}")
+
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, TypeError) as exc:
+        raise ValueError(f"malformed JSON: {exc}") from exc
+    _check_json_depth(parsed)
+    return parsed
+
+
+def _is_cut(obj: Any) -> bool:
+    return isinstance(obj, list) and len(obj) == 2 and type(obj[0]) is int and isinstance(obj[1], str)
+
+
 # --- The pin ------------------------------------------------------------------------------------
 
 
@@ -140,6 +184,10 @@ def load_frankensqlite_pin(lock_path: Path = CONSTELLATION_LOCK) -> dict[str, An
             state = u.get("state")
             if not isinstance(state, str) or state not in ALLOWED_UCR_STATES:
                 raise ValueError(f"invalid state {state!r} for {uid} in constellation.lock")
+            for key in ("producer_commit", "producer_lock_sha256", "producer_evidence"):
+                field_val = u.get(key, "")
+                if not isinstance(field_val, str):
+                    raise ValueError(f"invalid {key} {field_val!r} for {uid} in constellation.lock")
             ucr_states[uid] = state
             ucr_details[uid] = {
                 "state": state,
@@ -150,10 +198,14 @@ def load_frankensqlite_pin(lock_path: Path = CONSTELLATION_LOCK) -> dict[str, An
     missing_ucrs = [uid for uid in REQUIRED_STA02_UCRS if uid not in ucr_states]
     if missing_ucrs:
         raise ValueError(f"missing required frankensqlite UCR rows in constellation.lock: {missing_ucrs}")
+    observed_commit = proj.get("observed_commit", "")
+    observed_lock = proj.get("observed_lock_sha256", "")
+    if not isinstance(observed_commit, str) or not isinstance(observed_lock, str):
+        raise ValueError("frankensqlite observed_commit and observed_lock_sha256 must be strings")
     return {
         "id": proj["id"],
-        "observed_commit": proj.get("observed_commit", ""),
-        "observed_lock_sha256": proj.get("observed_lock_sha256", ""),
+        "observed_commit": observed_commit,
+        "observed_lock_sha256": observed_lock,
         "asupersync_line": proj.get("asupersync_line", ""),
         "open_ucrs": list(proj.get("open_ucrs", [])),
         "ucr_states": ucr_states,
@@ -164,16 +216,43 @@ def load_frankensqlite_pin(lock_path: Path = CONSTELLATION_LOCK) -> dict[str, An
 
 def linked_revisions(manifest: str, lock: str) -> dict[str, set[str]]:
     """The FrankenSQLite revisions that `atlasd` names, and those that Cargo resolved."""
-    named = {
-        spec.get("rev", "")
-        for name, spec in tomllib.loads(manifest)["dependencies"].items()
-        if name.startswith("fsqlite")
-    }
-    resolved = {
-        package.get("source", "").rpartition("#")[2]
-        for package in tomllib.loads(lock)["package"]
-        if package["name"].startswith("fsqlite")
-    }
+    manifest_doc = tomllib.loads(manifest)
+    dep_tables: list[dict[str, Any]] = []
+    for section in ("dependencies", "build-dependencies", "dev-dependencies"):
+        tbl = manifest_doc.get(section)
+        if isinstance(tbl, dict):
+            dep_tables.append(tbl)
+    target_tbl = manifest_doc.get("target")
+    if isinstance(target_tbl, dict):
+        for cfg_val in target_tbl.values():
+            if not isinstance(cfg_val, dict):
+                continue
+            for section in ("dependencies", "build-dependencies", "dev-dependencies"):
+                tbl = cfg_val.get(section)
+                if isinstance(tbl, dict):
+                    dep_tables.append(tbl)
+
+    named: set[str] = set()
+    for tbl in dep_tables:
+        for name, spec in tbl.items():
+            pkg_name = spec.get("package", name) if isinstance(spec, dict) and isinstance(spec.get("package"), str) else name
+            if name.startswith("fsqlite") or pkg_name.startswith("fsqlite"):
+                rev = spec.get("rev", "") if isinstance(spec, dict) and isinstance(spec.get("rev"), str) else ""
+                named.add(rev)
+
+    lock_doc = tomllib.loads(lock)
+    packages = lock_doc.get("package", [])
+    if not isinstance(packages, list):
+        raise ValueError("Cargo.lock [[package]] must be a list")
+    resolved: set[str] = set()
+    for package in packages:
+        if not isinstance(package, dict):
+            continue
+        pname = package.get("name")
+        if isinstance(pname, str) and pname.startswith("fsqlite"):
+            src = package.get("source")
+            rev = src.rpartition("#")[2] if isinstance(src, str) and "#" in src else ""
+            resolved.add(rev)
     return {"named": named, "resolved": resolved}
 
 
@@ -261,6 +340,8 @@ def judge_graph(metadata: dict[str, Any], commit: str) -> tuple[list[str], dict[
 def resolved_graphs(atlasd: Path = ATLASD) -> dict[str, Any]:
     """The graph for each target. Raises if one is refused, and names the way to each crate that is to blame."""
     commit = load_frankensqlite_pin(CONSTELLATION_LOCK)["observed_commit"]
+    if re.fullmatch(r"[0-9a-f]{40}", commit) is None:
+        raise ValueError(f"invalid frankensqlite commit in constellation.lock: {commit!r}")
 
     def graph(target: str) -> tuple[list[str], dict[str, Any]]:
         command = ["cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", target]
@@ -275,7 +356,10 @@ def resolved_graphs(atlasd: Path = ATLASD) -> dict[str, Any]:
             if "because --locked was passed" in why:
                 raise ValueError(f"Cargo.lock does not fit the manifests: {why}")
             raise GraphMissingError(f"cargo metadata for {target} ended with {done.returncode}: {why}")
-        return judge_graph(json.loads(done.stdout), commit)
+        metadata = _strict_json_loads(done.stdout)
+        if not isinstance(metadata, dict):
+            raise ValueError(f"cargo metadata for {target} emitted non-object JSON")
+        return judge_graph(metadata, commit)
 
     with ThreadPoolExecutor(max_workers=len(TARGETS)) as pool:
         judged = dict(zip(TARGETS, pool.map(graph, TARGETS)))
@@ -294,7 +378,7 @@ def durable_ucr_check_verdict(ucr_state: str, consumer_linked_passed: bool = Fal
     if ucr_state == "open":
         return "blocked_upstream_ucr"
     if ucr_state == "verified":
-        return "passed" if consumer_linked_passed else "did_not_run"
+        return "passed" if consumer_linked_passed is True else "did_not_run"
     return "did_not_run"
 
 
@@ -317,7 +401,10 @@ def engine(run: str, **payload: Any) -> dict[str, Any]:
     if done.returncode != 0:
         why = done.stderr.decode("utf-8", errors="replace")[-600:]
         raise ValueError(f"atlasd sta02 {run} ended with {done.returncode}: {why}")
-    return json.loads(done.stdout)
+    parsed = _strict_json_loads(done.stdout)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"atlasd sta02 {run} emitted non-object JSON: {type(parsed).__name__}")
+    return parsed
 
 
 def compute_witness_chain_hash(events: list[Record] | tuple[Record, ...]) -> str:
@@ -344,17 +431,29 @@ def stock(statements: list[Any], upto: int | None = None) -> sqlite3.Connection:
 def value(cell: Any) -> Any:
     """A value of a report: fractions and bytes come as hexadecimal."""
     if isinstance(cell, dict):
-        if set(cell) == {"real"}:
-            return struct.unpack(">d", bytes.fromhex(cell["real"]))[0]
-        return bytes.fromhex(cell["blob"])
+        if set(cell) == {"real"} and isinstance(cell["real"], str):
+            raw = bytes.fromhex(cell["real"])
+            if len(raw) != 8:
+                raise ValueError(f"malformed real hex cell length {len(raw)}")
+            return struct.unpack(">d", raw)[0]
+        if set(cell) == {"blob"} and isinstance(cell["blob"], str):
+            return bytes.fromhex(cell["blob"])
+        raise ValueError(f"malformed typed cell: {cell!r}")
     return cell
 
 
 def table(answer: Any) -> Rows:
     """The rows of an answer. An error becomes a row that no query gives."""
     if isinstance(answer, dict):
-        return [("engine error", answer["error"])]
-    return [tuple(value(cell) for cell in row) for row in answer]
+        return [("engine error", answer.get("error", answer))]
+    if not isinstance(answer, list):
+        return [("engine error", f"malformed answer: {answer!r}")]
+    rows: Rows = []
+    for row in answer:
+        if not isinstance(row, (list, tuple)):
+            return [("engine error", f"malformed row: {row!r}")]
+        rows.append(tuple(value(cell) for cell in row))
+    return rows
 
 
 def typed(rows: Rows) -> list[Any]:
@@ -587,23 +686,37 @@ def select_storage_profile(verdicts: dict[str, str], memory_profile_passed: bool
 
 
 def judge_settings(report: dict[str, Any]) -> str | None:
-    wrong = {name: pair for name, pair in report["settings"].items() if pair[0] != pair[1]}
-    if wrong or not report["settings"]:
+    settings = report.get("settings")
+    if not isinstance(settings, dict) or not settings:
+        return f"settings missing or empty: {settings!r}"
+    wrong = {
+        name: pair
+        for name, pair in settings.items()
+        if not (
+            isinstance(pair, list)
+            and len(pair) == 2
+            and type(pair[0]) is type(pair[1])
+            and pair[0] == pair[1]
+        )
+    }
+    if wrong:
         return f"settings do not read back: {wrong}"
-    if "nonexistent_magic_pragma" not in (report["unknown"] or ""):
-        return f"an unknown PRAGMA was not refused: {report['unknown']!r}"
+    unknown = report.get("unknown")
+    if not isinstance(unknown, str) or "nonexistent_magic_pragma" not in unknown:
+        return f"an unknown PRAGMA was not refused: {unknown!r}"
     return None
 
 
 def judge_replay(events: list[Record] | tuple[Record, ...], queries: list[str], report: dict[str, Any]) -> str | None:
-    if report["cut"] != [len(events), compute_witness_chain_hash(events)]:
-        return f"the copy ends at {report['cut']}"
-    if report["integrity"] != "ok":
-        return f"FrankenSQLite's integrity check: {report['integrity']}"
+    cut = report.get("cut")
+    if not _is_cut(cut) or cut != [len(events), compute_witness_chain_hash(events)]:
+        return f"the copy ends at {cut}"
+    if report.get("integrity") != "ok":
+        return f"FrankenSQLite's integrity check: {report.get('integrity')}"
     conn = stock(report["statements"])
     try:
-        if report["digest"] != digest(conn):
-            return f"digest {report['digest']}, stock SQLite has {digest(conn)}"
+        if report.get("digest") != digest(conn):
+            return f"digest {report.get('digest')}, stock SQLite has {digest(conn)}"
         return first_difference(queries, conn, report["answers"])
     finally:
         conn.close()
@@ -611,13 +724,17 @@ def judge_replay(events: list[Record] | tuple[Record, ...], queries: list[str], 
 
 def judge_writers(prefix: list[Record], rivals: list[list[Record]], report: dict[str, Any], wanted: list[str]) -> str | None:
     """Only the first writer takes effect; the others are told, and change nothing."""
-    if [o["outcome"] for o in report["outcomes"]] != ["applied"] + ["gap"] * (len(rivals) - 1):
-        return f"outcomes {[o['outcome'] for o in report['outcomes']]}"
+    outcomes = report.get("outcomes")
+    if not isinstance(outcomes, list) or not all(isinstance(o, dict) for o in outcomes):
+        return f"malformed outcomes: {outcomes!r}"
+    if [o.get("outcome") for o in outcomes] != ["applied"] + ["gap"] * (len(rivals) - 1):
+        return f"outcomes {[o.get('outcome') for o in outcomes]}"
     first = prefix + rivals[0]
     head = [len(first), compute_witness_chain_hash(first)]
-    for outcome in report["outcomes"]:
-        if outcome["cut"] != head or outcome["digest"] != wanted[0]:
-            return f"after the first writer the copy changed to {outcome['cut']}"
+    for outcome in outcomes:
+        cut = outcome.get("cut")
+        if not _is_cut(cut) or cut != head or outcome.get("digest") != wanted[0]:
+            return f"after the first writer the copy changed to {cut}"
     return None
 
 
@@ -631,18 +748,34 @@ def judge_crashes(statements: list[Any], cuts: dict[int, str], report: dict[str,
     head = max(cuts)
 
     def fault(found: dict[str, Any]) -> str | None:
-        if found["failures"]:
-            return f"{len(found['failures'])} copies could not be used, first after {found['failures'][0]}"
-        for (seq, chain), content, _ in found["copies"] + found["ends"]:
+        if not isinstance(found, dict):
+            return f"malformed crash run: {found!r}"
+        failures = found.get("failures")
+        copies = found.get("copies")
+        ends_list = found.get("ends")
+        if not isinstance(failures, list) or not isinstance(copies, list) or not isinstance(ends_list, list):
+            return "malformed crash run arrays"
+        if failures:
+            return f"{len(failures)} copies could not be used, first after {failures[0]}"
+        for entry in copies + ends_list:
+            if not isinstance(entry, list) or len(entry) != 3:
+                return f"malformed crash copy entry: {entry!r}"
+            cut_pair, content, times = entry
+            if not _is_cut(cut_pair) or type(times) is not int or times < 1:
+                return f"a copy has malformed cut or count: {entry!r}"
+            seq, chain = cut_pair
             if cuts.get(seq) != chain or wanted[seq] != content:
                 return f"a copy says it holds {seq} and does not"
-        if any(seq != head for (seq, _), _, _ in found["ends"]) or not found["ends"]:
+        if not ends_list or any(
+            not (isinstance(entry, list) and len(entry) == 3 and _is_cut(entry[0]) and entry[0][0] == head)
+            for entry in ends_list
+        ):
             return "a copy did not get to the end from where it was"
         return None
 
-    runs = report["runs"]
-    if set(runs) != {"lost", "kept", "torn", "lying", "failing"}:
-        return f"runs {sorted(runs)}"
+    runs = report.get("runs")
+    if not isinstance(runs, dict) or set(runs) != {"lost", "kept", "torn", "lying", "failing"}:
+        return f"runs {sorted(runs) if isinstance(runs, dict) else runs!r}"
     for name in ("lost", "kept", "torn", "failing"):
         if problem := fault(runs[name]):
             return f"{name}: {problem}"
@@ -650,9 +783,11 @@ def judge_crashes(statements: list[Any], cuts: dict[int, str], report: dict[str,
             return f"{name}: only {len(runs[name]['copies'])} different prefixes were left, too few to say anything"
     # Without a power cut, or if everything reached the disk, no batch may be missing.
     for name in ("kept", "failing"):
-        if runs[name]["short"]:
-            return f"{name}: {runs[name]['short']} copies lack a batch that was reported as applied"
-    if not runs["failing"]["refused"]:
+        short = runs[name].get("short")
+        if type(short) is not int or short != 0:
+            return f"{name}: {short!r} copies lack a batch that was reported as applied"
+    refused = runs["failing"].get("refused")
+    if type(refused) is not int or refused <= 0:
         return "no failed disk operation was reported to the projector"
     if fault(runs["lying"]) is None:
         return "a disk that ignores syncs went unnoticed, so this campaign finds nothing"
@@ -667,29 +802,45 @@ def judge_interrupt(statements: list[Any], events: list[Record], batch: int, rep
     want_old, want_new = digest(old), digest(new)
     old.close()
     new.close()
-    if report["from"] != cut or report["before"] != want_old:
-        return f"the last batch starts at {report['from']}, not {cut}"
+    if not _is_cut(report.get("from")) or report["from"] != cut or report.get("before") != want_old:
+        return f"the last batch starts at {report.get('from')}, not {cut}"
     # The statements after the record of the prefix before it, and BEGIN and COMMIT.
     records = [n for n, (sql, _) in enumerate(statements) if "witness_meta" in sql]
     due = len(statements) - (records[-2] + 1 if before else 0) + 2
-    if len(report["stops"]) != due:
-        return f"{len(report['stops'])} statements of {due} were interrupted"
-    for n, stop in enumerate(report["stops"]):
-        if stop != {"sent": True, "outcome": "cancelled", "cut": cut, "digest": want_old, "head": "behind"}:
+    stops = report.get("stops")
+    if not isinstance(stops, list) or len(stops) != due:
+        return f"{len(stops) if isinstance(stops, list) else stops!r} statements of {due} were interrupted"
+    expected_stop = {"sent": True, "outcome": "cancelled", "cut": cut, "digest": want_old, "head": "behind"}
+    for n, stop in enumerate(stops):
+        if (
+            not isinstance(stop, dict)
+            or stop.get("sent") is not True
+            or not _is_cut(stop.get("cut"))
+            or stop != expected_stop
+        ):
             return f"cancelled at statement {n}: {stop}"
-    if report["cut"] != [len(events), compute_witness_chain_hash(events)] or report["digest"] != want_new:
-        return f"the finished copy holds {report['cut']}"
+    if (
+        not _is_cut(report.get("cut"))
+        or report["cut"] != [len(events), compute_witness_chain_hash(events)]
+        or report.get("digest") != want_new
+    ):
+        return f"the finished copy holds {report.get('cut')}"
     return None
 
 
 def judge_readers(statements: list[Any], cuts: dict[int, str], report: dict[str, Any]) -> str | None:
     """Every answer is that of the prefix the reader asked for, or an error."""
+    seen_list = report.get("seen")
+    if not isinstance(seen_list, list):
+        return f"malformed readers report: {seen_list!r}"
     answered = set()
-    for seen in report["seen"]:
+    for seen in seen_list:
+        if not isinstance(seen, dict) or not _is_cut(seen.get("cut")):
+            return f"malformed reader entry: {seen!r}"
         seq, chain = seen["cut"]
         if cuts.get(seq) != chain:
             return f"a reader was offered the prefix {seq}, which does not end a batch"
-        if seen["answer"] is None:
+        if seen.get("answer") is None:
             continue
         conn = stock(statements, upto=seq)
         want = conn.execute(SUMMARY).fetchall()
@@ -937,10 +1088,20 @@ def main() -> int:
         os.environ["FOS_ATLASD"] = args.atlasd
     try:
         out = run_frozen_case(args.case)
-    except (UnknownCaseError, EngineMissingError, FileNotFoundError) as exc:
+    except (UnknownCaseError, EngineMissingError, GraphMissingError, FileNotFoundError) as exc:
         print(json.dumps({"verdict": "did_not_run", "reason": str(exc)}))
         return 2
-    except (ValueError, KeyError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+    except (
+        ValueError,
+        KeyError,
+        TypeError,
+        IndexError,
+        AttributeError,
+        RecursionError,
+        sqlite3.Error,
+        subprocess.TimeoutExpired,
+        OSError,
+    ) as exc:
         print(json.dumps({"verdict": "failed", "reason": f"{type(exc).__name__}: {exc}"}))
         return 1
     print(json.dumps(out, sort_keys=True))

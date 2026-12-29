@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -72,6 +73,7 @@ ALLOWED_PROSE_DEPS = frozenset({
     ("GOV.08", "review rounds (§36)"),
     ("REL.07", "all underlying G3 evidence before qualification roll-up (§33.1)"),
 })
+VALID_DEP_TYPES = frozenset({"blocks", "parent-child", "related", "discovered-from"})
 
 # Reviewed legacy G0 readiness bead that serves as the sole canonical `GOV.01 G0 readiness` node
 # (no newer `readiness`-labeled replacement exists for `(GOV.01, 0)`).
@@ -97,7 +99,34 @@ def _reject_json_constant(token: str) -> object:
     raise ValueError(f"non-finite JSON constant: {token}")
 
 
+def _enforce_json_depth(raw: str, max_depth: int = 128) -> None:
+    if raw.count("{") + raw.count("[") <= max_depth:
+        return
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in raw:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeded {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
 def _strict_json_loads(raw: str) -> object:
+    _enforce_json_depth(raw)
+
     def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
         out: dict[str, object] = {}
         for k, v in pairs:
@@ -108,7 +137,7 @@ def _strict_json_loads(raw: str) -> object:
 
     try:
         return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"invalid JSON: {exc}") from exc
 
 
@@ -172,8 +201,12 @@ def parse_plan_tasks(plan_text: str) -> dict[str, dict[str, Any]]:
                 if TASK_ID_RE.match(token):
                     if token == tid:
                         raise GraphParseError(f"self-dependency on {tid}")
+                    if token in deps:
+                        raise GraphParseError(f"duplicate dependency {token!r} on {tid}")
                     deps.append(token)
                 elif UCR_ID_RE.match(token):
+                    if token in ucr_deps:
+                        raise GraphParseError(f"duplicate UCR dependency {token!r} on {tid}")
                     ucr_deps.append(token)
                 elif (tid, token) in ALLOWED_PROSE_DEPS:
                     prose_deps.append(token)
@@ -715,6 +748,13 @@ def build_typed_bead_graph(
         raw_title = row.get("title")
         if raw_title is not None and not isinstance(raw_title, str):
             raise GraphParseError(f"bead {bid!r} title must be a string")
+        for text_field in ("status", "notes", "acceptance_criteria", "description"):
+            raw_val = row.get(text_field)
+            if raw_val is not None and not isinstance(raw_val, str):
+                raise GraphParseError(f"bead {bid!r} {text_field} must be a string")
+        raw_comments = row.get("comments")
+        if raw_comments is not None and not isinstance(raw_comments, list):
+            raise GraphParseError(f"bead {bid!r} comments must be a list")
         by_id[bid] = row
 
     blocks_adj: dict[str, list[str]] = {bid: [] for bid in by_id}
@@ -729,11 +769,13 @@ def build_typed_bead_graph(
         for dep in row.get("dependencies") or []:
             if not isinstance(dep, dict):
                 raise GraphParseError(f"bead {bid!r} dependency entry must be a JSON object")
+            dtype = dep.get("type")
+            if not isinstance(dtype, str) or dtype not in VALID_DEP_TYPES:
+                raise GraphParseError(f"bead {bid!r} has unknown or malformed dependency type: {dtype!r}")
             target = dep.get("depends_on_id")
             if not isinstance(target, str) or target not in by_id:
                 dangling.append((bid, str(target)))
                 continue
-            dtype = dep.get("type")
             if dtype == "blocks":
                 b_set.add(target)
             elif dtype == "parent-child":
@@ -927,6 +969,16 @@ def verify_plan_vs_beads(
         lbls = set(row.get("labels") or []) if isinstance(row.get("labels"), list) else set()
         title = row.get("title") if isinstance(row.get("title"), str) else ""
         gi = _single_gate_label(row)
+
+        if (
+            ("gate-exit" in lbls and bool(lbls & {"plan-task", "gate-increment", "readiness", "work-unit"}))
+            or (bool(lbls & {"plan-task", "gate-increment"}) and "readiness" in lbls)
+            or ("readiness" in lbls and "integration" in lbls)
+        ):
+            malformed_canonical_nodes.append(
+                dict(id=bid, labels=sorted(lbls), reason="conflicting_canonical_role_labels")
+            )
+            continue
 
         if "gate-exit" in lbls:
             if gi is None:
@@ -1626,9 +1678,10 @@ def check_waits_on_prerequisites(
                 if isinstance(entry, str) and entry:
                     sources.append(entry)
                 elif isinstance(entry, dict):
-                    txt = entry.get("text") or entry.get("body")
-                    if isinstance(txt, str) and txt:
-                        sources.append(txt)
+                    for key in ("text", "body"):
+                        txt = entry.get(key)
+                        if isinstance(txt, str) and txt:
+                            sources.append(txt)
         if not sources:
             continue
         gate_nums = [
@@ -1711,7 +1764,6 @@ def verify_ucr_reciprocal_links(
         if repo == "fastmcp_rust":
             repo_names.append("fastmcp_rust-relwave")
         saw_unsafe = False
-        first_err: str | None = None
         for rname in repo_names:
             jp = _safe_beads_path(rname)
             if jp is None:
@@ -1729,41 +1781,50 @@ def verify_ucr_reciprocal_links(
                             obj = _strict_json_loads(line)
                             if not isinstance(obj, dict):
                                 raise ValueError(f"line {line_no} is not a JSON object")
-                            if isinstance(obj.get("id"), str):
-                                idx[obj["id"]] = line
+                            oid = obj.get("id")
+                            if isinstance(oid, str) and oid:
+                                if oid in idx:
+                                    raise ValueError(f"duplicate producer bead id {oid!r} at line {line_no}")
+                                idx[oid] = line
                     cache[jp] = idx
                 except (OSError, UnicodeError, ValueError) as exc:
                     cache[jp] = f"corrupt_or_unreadable_producer:{rname}:{exc}"
             cached = cache[jp]
             if isinstance(cached, str):
-                first_err = first_err or cached
-                continue
+                return None, cached
             if pid in cached:
                 return cached[pid], None
-        if first_err is not None:
-            return None, first_err
         if saw_unsafe:
             return None, f"unsafe_producer_path:{repo}/{pid}"
         return None, None
 
     for row in sorted(ucrs, key=lambda r: r["title"]):
         ucr_id = TITLE_UCR_RE.match(row["title"]).group(1)
+        bid = row.get("id")
+        if not isinstance(bid, str) or not bid:
+            failures.append(f"malformed_ucr_row:{ucr_id}")
+            continue
         desc = row.get("description")
         matches = UPSTREAM_RE.findall(desc) if isinstance(desc, str) else []
         if not matches:
-            failures.append(f"no_upstream_links:{row['id']}:{ucr_id}")
+            failures.append(f"no_upstream_links:{bid}:{ucr_id}")
             continue
+        seen_links: set[tuple[str, str]] = set()
         for repo, pid in matches:
+            if (repo, pid) in seen_links:
+                failures.append(f"duplicate_upstream_link:{bid}:{ucr_id}:{repo}/{pid}")
+                continue
+            seen_links.add((repo, pid))
             links_checked += 1
             raw, err = lookup(repo, pid)
             if err is not None:
-                failures.append(f"{err}:{row['id']}:{ucr_id}")
+                failures.append(f"{err}:{bid}:{ucr_id}")
             elif raw is None:
-                failures.append(f"missing_producer:{row['id']}:{ucr_id}:{repo}/{pid}")
-            elif _has_exact_token(raw, row["id"]) or _has_exact_token(raw, ucr_id):
+                failures.append(f"missing_producer:{bid}:{ucr_id}:{repo}/{pid}")
+            elif _has_exact_token(raw, bid) or _has_exact_token(raw, ucr_id):
                 verified += 1
             else:
-                failures.append(f"missing_reciprocal_ref:{row['id']}:{ucr_id}:{repo}/{pid}")
+                failures.append(f"missing_reciprocal_ref:{bid}:{ucr_id}:{repo}/{pid}")
 
     return dict(
         ok=not failures and len(ucrs) > 0 and verified == links_checked,
@@ -2726,7 +2787,7 @@ def main(argv: list[str] | None = None) -> int:
         beads_bytes = args.beads.read_bytes()
         beads_sha = hashlib.sha256(beads_bytes).hexdigest()
         beads_text = beads_bytes.decode("utf-8")
-        for line_no, line in enumerate(beads_text.splitlines(), start=1):
+        for line_no, line in enumerate(io.StringIO(beads_text), start=1):
             if not line.strip():
                 continue
             try:
@@ -2992,6 +3053,40 @@ class Gov08GraphUnitTests(unittest.TestCase):
             _strict_json_loads('{"id":"b1","id":"b2"}')
         with self.assertRaises(ValueError):
             _strict_json_loads('{"id":"b1","x":NaN}')
+        with self.assertRaises(ValueError):
+            _strict_json_loads('{"a":' * 200 + '1' + '}' * 200)
+        # Positive controls: wide shallow list (>128 objects) and braces inside strings pass cleanly.
+        self.assertEqual(len(_strict_json_loads("[" + ",".join("{}" for _ in range(150)) + "]")), 150)  # type: ignore[arg-type]
+        self.assertEqual(_strict_json_loads('{"s":"' + "{" * 200 + '"}'), {"s": "{" * 200})
+
+        dup_dep = self.SAMPLE_PLAN.replace("| GOV.02 | Registries | GOV.01 |", "| GOV.02 | Registries | GOV.01, GOV.01 |")
+        with self.assertRaises(GraphParseError):
+            parse_plan_tasks(dup_dep)
+        dup_ucr = self.SAMPLE_PLAN.replace("GOV.01, UCR-19", "GOV.01, UCR-19, UCR-19")
+        with self.assertRaises(GraphParseError):
+            parse_plan_tasks(dup_ucr)
+
+        for bad_dep_type in ("block", "", None, 123, True):
+            with self.assertRaises(GraphParseError):
+                build_typed_bead_graph([
+                    dict(id="b1", dependencies=[]),
+                    dict(id="b2", dependencies=[dict(depends_on_id="b1", type=bad_dep_type)]),
+                ])
+        # Legitimate discovered-from edge is accepted without failing.
+        _, blk_ok, _, _, dang_ok = build_typed_bead_graph([
+            dict(id="b1", dependencies=[]),
+            dict(id="b2", dependencies=[dict(depends_on_id="b1", type="discovered-from")]),
+        ])
+        self.assertEqual((blk_ok["b2"], dang_ok), ([], []))
+        for bad_field_row in (
+            dict(id="b1", status=True, dependencies=[]),
+            dict(id="b1", notes=["waits-on: b2"], dependencies=[]),
+            dict(id="b1", acceptance_criteria=123, dependencies=[]),
+            dict(id="b1", description=456, dependencies=[]),
+            dict(id="b1", comments="not-a-list", dependencies=[]),
+        ):
+            with self.assertRaises(GraphParseError):
+                build_typed_bead_graph([bad_field_row])
 
     def test_rejects_disconnected_readiness_split(self) -> None:
         tasks = parse_plan_tasks(self.SAMPLE_PLAN)
@@ -3411,6 +3506,98 @@ class Gov08GraphUnitTests(unittest.TestCase):
                 any("corrupt_or_unreadable_producer" in f for f in r_corrupt["failures"]),
                 r_corrupt["failures"],
             )
+
+            # 9. Duplicate producer bead ID and primary fastmcp_rust corruption cannot be masked!
+            dup_dir = root / "duprepo" / ".beads"
+            dup_dir.mkdir(parents=True)
+            (dup_dir / "issues.jsonl").write_text(
+                '{"id":"p-1","notes":"unrelated"}\n{"id":"p-1","notes":"refs fos-12"}\n',
+                encoding="utf-8",
+            )
+            r_dup_prod = verify_ucr_reciprocal_links(
+                [dict(id="fos-12", title="UCR-01 upstream", description="• duprepo/p-1")], root
+            )
+            self.assertFalse(r_dup_prod["ok"])
+            self.assertTrue(
+                any("corrupt_or_unreadable_producer" in f for f in r_dup_prod["failures"]),
+                r_dup_prod["failures"],
+            )
+
+            fm_primary = root / "fastmcp_rust" / ".beads"
+            fm_fallback = root / "fastmcp_rust-relwave" / ".beads"
+            fm_primary.mkdir(parents=True)
+            fm_fallback.mkdir(parents=True)
+            (fm_primary / "issues.jsonl").write_text('{"id":"p-1","k":1,"k":2}\n', encoding="utf-8")
+            (fm_fallback / "issues.jsonl").write_text('{"id":"p-1","notes":"refs fos-12"}\n', encoding="utf-8")
+            r_fm_mask = verify_ucr_reciprocal_links(
+                [dict(id="fos-12", title="UCR-16 upstream", description="• fastmcp_rust/p-1")], root
+            )
+            self.assertFalse(r_fm_mask["ok"])
+            self.assertTrue(
+                any("corrupt_or_unreadable_producer:fastmcp_rust" in f for f in r_fm_mask["failures"]),
+                r_fm_mask["failures"],
+            )
+
+            # 10. Duplicate upstream links in one UCR bead and missing UCR id fail closed.
+            r_dup_link = verify_ucr_reciprocal_links(
+                [dict(id="fos-12", title="UCR-01 upstream", description="• demo/p-1\n• demo/p-1")],
+                root,
+                override_producers={("demo", "p-1"): '{"id":"p-1","notes":"refs fos-12"}'},
+            )
+            self.assertFalse(r_dup_link["ok"])
+            self.assertTrue(any("duplicate_upstream_link" in f for f in r_dup_link["failures"]))
+            r_missing_id = verify_ucr_reciprocal_links(
+                [dict(title="UCR-01 upstream", description="• demo/p-1")],
+                root,
+                override_producers={("demo", "p-1"): '{"id":"p-1","notes":"refs UCR-01"}'},
+            )
+            self.assertFalse(r_missing_id["ok"])
+            self.assertTrue(any("malformed_ucr_row" in f for f in r_missing_id["failures"]))
+
+            # 11. Comment dict with both text and body (or non-str text + body) must inspect body for waits-on!
+            for comment_entry in (
+                dict(text="harmless note", body="waits-on: fos-902ae"),
+                dict(text=123, body="waits-on: fos-902ae"),
+            ):
+                mut_cb = _clone_beads(beads)
+                frm06_rdy = next(b for b in mut_cb if b["id"] == "fos-5530c")
+                frm06_rdy["status"] = "open"
+                frm06_rdy["comments"] = [comment_entry]
+                r_cb = verify_plan_vs_beads(plan_tasks, mut_cb, plan_text=plan_text)
+                self.assertFalse(r_cb["ok"])
+                self.assertTrue(r_cb["waits_on_failures"], r_cb)
+
+            # 12. Conflicting canonical role labels fail closed instead of silent misclassification.
+            for conflict_labels in (
+                ["G0", "plan-task", "readiness"],
+                ["G0", "gate-exit", "plan-task"],
+                ["G0", "readiness", "integration"],
+            ):
+                mut_role = _clone_beads(beads)
+                mut_role.append(
+                    dict(id="fos-conflict-role", title="GOV.01 G0 conflict", labels=conflict_labels, dependencies=[])
+                )
+                r_role = verify_plan_vs_beads(plan_tasks, mut_role, plan_text=plan_text)
+                self.assertFalse(r_role["ok"])
+                self.assertIn("conflicting_canonical_role_labels", str(r_role["first_failing_path"]))
+
+            # 13. Valid JSONL containing Unicode line separator U+2028 inside a string must not split the record.
+            u2028_plan = root / "plan.md"
+            u2028_plan.write_text(self.SAMPLE_PLAN, encoding="utf-8")
+            u2028_beads = root / "issues.jsonl"
+            sample_rows = self._valid_beads()
+            sample_rows[0]["notes"] = "line-a\u2028line-b"
+            u2028_beads.write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in sample_rows) + "\n",
+                encoding="utf-8",
+            )
+            parsed_u2028 = [
+                _strict_json_loads(ln)
+                for ln in io.StringIO(u2028_beads.read_text(encoding="utf-8"))
+                if ln.strip()
+            ]
+            self.assertEqual(len(parsed_u2028), len(sample_rows))
+            self.assertEqual(parsed_u2028[0]["notes"], "line-a\u2028line-b")
 
 
 if __name__ == "__main__":

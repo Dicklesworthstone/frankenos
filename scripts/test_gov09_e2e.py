@@ -420,11 +420,28 @@ def _loads_strict_dict(raw: str) -> dict[str, object]:
 
     try:
         data = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"invalid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"expected JSON object, got {type(data).__name__}")
     return data
+
+
+_UNICODE_ESC_RE = re.compile(r"\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+
+
+def _canary_leaked(text: str, canary: str) -> bool:
+    if not canary or not text:
+        return False
+    needle = canary.lower()
+    if needle in text.lower():
+        return True
+
+    def _repl(match: re.Match[str]) -> str:
+        code = int(match.group(1) or match.group(2) or match.group(3), 16)
+        return chr(code) if 0 <= code <= 0x10FFFF else match.group(0)
+
+    return needle in _UNICODE_ESC_RE.sub(_repl, text).lower()
 
 
 def _select_scratch_dir() -> str | None:
@@ -454,7 +471,12 @@ def extract_receipt(output: str) -> str:
 
 
 def contains_diagnostics(output: str, required: tuple[str, ...]) -> bool:
+    if not isinstance(output, str):
+        return False
     fields = set(output.replace(" detail=", " ").split())
+    status_tokens = {tok for tok in fields if tok.startswith("status=")}
+    if len(status_tokens) > 1:
+        return False
     for token in required:
         if token == "receipt=":
             if not extract_receipt(output):
@@ -753,6 +775,17 @@ def _run_unit_tests() -> int:
             self.assertEqual(extract_receipt(f"receipt={valid} receipt={valid}"), "")
             self.assertEqual(extract_receipt("receipt=" + "g" * 64), "")
             self.assertEqual(extract_receipt("receipt=" + "a" * 63), "")
+            # Contradictory status tokens must fail closed in contains_diagnostics.
+            self.assertTrue(contains_diagnostics("fos-mir-gate status=failed rule=HIDDEN_UNSAFE", ("status=failed", "rule=HIDDEN_UNSAFE")))
+            self.assertFalse(contains_diagnostics("fos-mir-gate status=passed status=failed rule=HIDDEN_UNSAFE", ("status=failed", "rule=HIDDEN_UNSAFE")))
+            # Canary detector catches exact, uppercase, JSON \uXXXX, Rust \u{XX}, and \xXX escapes.
+            sample = "deadbeef" * 8
+            self.assertTrue(_canary_leaked(f"msg {sample}", sample))
+            self.assertTrue(_canary_leaked(f"msg {sample.upper()}", sample))
+            self.assertTrue(_canary_leaked(r"msg \u0064eadbeef" + "deadbeef" * 7, sample))
+            self.assertTrue(_canary_leaked(r"msg \u{64}eadbeef" + "deadbeef" * 7, sample))
+            self.assertTrue(_canary_leaked(r"msg \x64eadbeef" + "deadbeef" * 7, sample))
+            self.assertFalse(_canary_leaked("clean diagnostic line", sample))
 
         def test_stream_ok_enforces_clean_stderr_on_success(self) -> None:
             self.assertTrue(_stream_ok("fos-mir-gate status=passed\n", "", 0))
@@ -766,6 +799,10 @@ def _run_unit_tests() -> int:
             for bad in ('{"a": 1, "a": 2}', '{"a": NaN}', "[]", "null"):
                 with self.assertRaises(ValueError):
                     _loads_strict_dict(bad)
+            import unittest.mock as _mock
+            with _mock.patch.object(json, "loads", side_effect=RecursionError("depth")):
+                with self.assertRaises(ValueError):
+                    _loads_strict_dict("{}")
             old = os.environ.get("BIG_SCRATCH")
             try:
                 os.environ["BIG_SCRATCH"] = str(ROOT)
@@ -802,7 +839,11 @@ def main() -> int:
 
     tree = tree_identity()
     env_run = os.environ.get("FOS_MIR_RUN")
-    run_id = str(uuid.UUID(env_run)) if env_run else str(uuid.uuid4())
+    try:
+        run_id = str(uuid.UUID(env_run)) if env_run else str(uuid.uuid4())
+    except ValueError:
+        print(json.dumps(dict(status="unavailable", error="invalid FOS_MIR_RUN UUID")), file=sys.stderr)
+        return 2
     canary = hashlib.sha256(run_id.encode()).hexdigest()
     scratch_base = _select_scratch_dir()
     work_dir = Path(tempfile.mkdtemp(prefix="fos-gov09-e2e-", dir=scratch_base))
@@ -834,11 +875,19 @@ def main() -> int:
                     )
                     return 1 if failed else 2
                 combined = (proc.stdout + "\n" + proc.stderr).strip()
-                leaked_canary = canary in combined
+                leaked_canary = _canary_leaked(combined, canary)
                 joined_lines = " ; ".join(line.strip() for line in combined.splitlines() if line.strip())
                 tokens_ok = contains_diagnostics(joined_lines, required_tokens)
+                expected_status = {0: "status=passed", 1: "status=failed", 2: "status=unavailable"}[expected_rc]
+                status_ok = expected_status in set(joined_lines.split())
                 stream_ok = _stream_ok(proc.stdout, proc.stderr, expected_rc)
-                matched = (proc.returncode == expected_rc) and tokens_ok and stream_ok and not leaked_canary
+                matched = (
+                    (proc.returncode == expected_rc)
+                    and tokens_ok
+                    and status_ok
+                    and stream_ok
+                    and not leaked_canary
+                )
                 if proc.returncode == 0:
                     rcpt = extract_receipt(proc.stdout)
                     matched &= bool(rcpt)
@@ -848,13 +897,18 @@ def main() -> int:
                         saved_receipts[case] = rcpt
                 if "--expected-receipt" in cli_args:
                     prior = cli_args[cli_args.index("--expected-receipt") + 1]
-                    matched &= bool(prior)
+                    matched &= bool(prior) and prior != "0" * 64
                     if expected_rc == 1:
                         mismatch = re.fullmatch(
                             r"fos-mir-gate status=failed rule=STALE_RECEIPT target=\S+ "
                             r"owner=<crate> span=receipt detail=expected=([a-f0-9]{64}) "
                             r"observed=([a-f0-9]{64})", joined_lines)
-                        matched &= bool(mismatch and mismatch[1] == prior and mismatch[2] != prior)
+                        matched &= bool(
+                            mismatch
+                            and mismatch[1] == prior
+                            and mismatch[2] != prior
+                            and mismatch[2] != "0" * 64
+                        )
                 if not matched:
                     failed.append(case)
                 safe_diag = "<redacted-canary-leak>" if leaked_canary else joined_lines
@@ -908,13 +962,13 @@ def main() -> int:
         passed_count = 0
         for ev in recorded:
             c = ev.get("case")
-            if c not in CASES:
+            if c not in CASES or ev.get("run") != run_id or ev.get("attempt") != work_dir.name:
                 foreign.append(str(c))
             elif c in seen:
                 duplicates.append(str(c))
             else:
                 seen.add(c)
-                if ev.get("matched") is True:
+                if ev.get("matched") is True and ev.get("leaked_canary") is False:
                     passed_count += 1
 
         missing = [c for c in CASES if c not in seen]

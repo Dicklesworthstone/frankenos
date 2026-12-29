@@ -98,13 +98,17 @@ def reconcile_events(
     first_divergence: str | None = None
 
     for ev in events:
+        if not isinstance(ev, dict):
+            foreign.append("malformed_event")
+            first_divergence = first_divergence or "foreign_event:malformed_event"
+            continue
         cid = ev.get("case")
         att = ev.get("attempt")
         if ev.get("run") != expected_run or ev.get("tree") != expected_tree:
             mixed_binding.append(f"{cid}:run={ev.get('run')}:tree={ev.get('tree')}")
             first_divergence = first_divergence or f"mixed_binding:{cid}"
             continue
-        if cid not in expected_ids or att not in required_attempts:
+        if cid not in expected_ids or type(att) is not int or att not in required_attempts:
             foreign.append(f"{cid}@attempt={att}")
             first_divergence = first_divergence or f"foreign_event:{cid}@attempt={att}"
             continue
@@ -339,6 +343,11 @@ class Lab13UnitTests(unittest.TestCase):
         self.assertFalse(
             reconcile_events(mixed, expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"]
         )
+        bool_att = list(valid)
+        bool_att[0] = dict(bool_att[0], attempt=True)
+        res_bool = reconcile_events(bool_att, expected_cases=sample_cases, expected_run="r1", expected_tree="t1")
+        self.assertFalse(res_bool["ok"])
+        self.assertTrue(res_bool["foreign"])
 
     def test_literal_symbol_string_cannot_spoof_normalized_symbol_and_malformed_types_rejected(self) -> None:
         reg = lab13.load_divergence_registry()

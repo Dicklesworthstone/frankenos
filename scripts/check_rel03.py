@@ -303,6 +303,38 @@ def _has_debug_none_link_arg(link_args: str) -> bool:
     return any(tok.strip().upper() == "/DEBUG:NONE" for tok in link_args.split(";"))
 
 
+def _is_valid_remap_prefix(remap: Any) -> bool:
+    if not isinstance(remap, str) or _is_not_set(remap):
+        return False
+    entries = [seg.strip() for seg in remap.split(";")]
+    if not entries or any(not seg for seg in entries):
+        return False
+    for seg in entries:
+        if "=" not in seg:
+            return False
+        lhs, rhs = seg.split("=", 1)
+        if not lhs.strip() or not rhs.strip():
+            return False
+    return True
+
+
+def _is_safe_identity_token(val: Any) -> bool:
+    return (
+        type(val) is str
+        and bool(val.strip())
+        and "\n" not in val
+        and "\r" not in val
+        and "\x00" not in val
+    )
+
+
+def _is_normalized_abs_posix(val: Any) -> bool:
+    if not isinstance(val, str) or _is_not_set(val) or not val.startswith("/") or "\x00" in val or "\\" in val:
+        return False
+    parts = val.split("/")
+    return ".." not in parts and "." not in parts
+
+
 def check_reproducible_compiler_settings(
     observed_map: dict[str, dict[str, Any]],
 ) -> tuple[bool, list[dict[str, str]]]:
@@ -327,8 +359,7 @@ def check_reproducible_compiler_settings(
                 "expected": "1",
             })
         remap = entry["remap_path_prefix"]
-        remap_parts = remap.split("=", 1) if isinstance(remap, str) and "=" in remap else []
-        if _is_not_set(remap) or len(remap_parts) != 2 or not remap_parts[0].strip() or not remap_parts[1].strip():
+        if not _is_valid_remap_prefix(remap):
             findings.append({
                 "role": role,
                 "field": "remap_path_prefix",
@@ -360,6 +391,11 @@ def _parse_pe32_plus_sections(data: bytes) -> tuple[int, int, list[tuple[str, in
     if pe < 0x40 or pe + 24 > len(data) or data[pe:pe + 4] != b"PE\0\0":
         raise ValueError("missing PE signature")
     _machine, count, stamp, _, _, optional, _ = struct.unpack_from("<HHIIIHH", data, pe + 4)
+    if optional < 2 or pe + 24 + optional > len(data):
+        raise ValueError("truncated PE optional header")
+    opt_magic = struct.unpack_from("<H", data, pe + 24)[0]
+    if opt_magic != 0x020B:
+        raise ValueError(f"expected PE32+ optional magic 0x020B, got {opt_magic:#x}")
     sec_table = pe + 24 + optional
     if count == 0 or sec_table + 40 * count > len(data):
         raise ValueError("truncated PE section table")
@@ -482,12 +518,7 @@ def compare_release_records(
     # Two release records can only be compared if both have absolute equal source folders.
     src_a = cs_a["source_dir"]
     src_b = cs_b["source_dir"]
-    if (
-        _is_not_set(src_a)
-        or _is_not_set(src_b)
-        or not Path(src_a).is_absolute()
-        or not Path(src_b).is_absolute()
-    ):
+    if not _is_normalized_abs_posix(src_a) or not _is_normalized_abs_posix(src_b):
         return {
             "status": "failed",
             "error_code": "MissingSourceFolder",
@@ -522,6 +553,8 @@ def compare_release_records(
         if efi_a is None or efi_b is None:
             return {"status": "failed", "error_code": "IncompleteEfiPair", "detail": "provide both efi_a and efi_b"}
         for label, item in (("efi_a", efi_a), ("efi_b", efi_b)):
+            if not isinstance(item, (Path, bytes)):
+                return {"status": "failed", "error_code": "InvalidEfiBinary", "detail": f"{label} must be Path or bytes"}
             if isinstance(item, Path) and item.is_symlink():
                 return {"status": "failed", "error_code": "SymlinkNotPermitted", "detail": f"{label} symlink not permitted"}
         try:
@@ -718,6 +751,36 @@ def assemble_dsr_release(
     settings. When `omit_artifacts` is non-empty, blocks publication (`published: false`)
     and records each omitted artifact's exact missing status in `qualification_table.json` (`fos-fyhu`).
     """
+    if not _is_safe_identity_token(build_id) or not _is_safe_identity_token(source_commit):
+        return {
+            "status": "failed",
+            "error_code": "InvalidSourceIdentity",
+            "detail": "build_id and source_commit must be non-empty single-line strings",
+            "fixture_complete": False,
+            "evidence_class": "Hosted",
+            "qualified_g2": False,
+            "qualifies_production_release": False,
+            "published": False,
+            "build_id": build_id if isinstance(build_id, str) else "",
+            "missing_artifacts": list(omit_artifacts),
+            "compiler_settings": None,
+            "reason": "InvalidSourceIdentity",
+        }
+    if out_dir.is_symlink():
+        return {
+            "status": "failed",
+            "error_code": "SymlinkNotPermitted",
+            "detail": f"symlink output directory not permitted: {out_dir}",
+            "fixture_complete": False,
+            "evidence_class": "Hosted",
+            "qualified_g2": False,
+            "qualifies_production_release": False,
+            "published": False,
+            "build_id": build_id,
+            "missing_artifacts": list(omit_artifacts),
+            "compiler_settings": None,
+            "reason": "SymlinkNotPermitted",
+        }
     cs_valid, compiler_settings, cs_err = extract_compiler_settings_from_records(release_records)
     if not cs_valid:
         return {
@@ -1000,7 +1063,7 @@ def _load_json_value(path: Path) -> tuple[Any, str | None]:
             object_pairs_hook=_unique,
             parse_constant=_reject_constant,
         )
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         return None, f"{path.name}: {exc}"
     return parsed, None
 
@@ -1154,7 +1217,7 @@ def verify_dsr_release(
 
     for field in ("build_id", "source_commit", "candidate_digest", "build_witness_root"):
         val = env_body.get(field)
-        if not isinstance(val, str) or not val:
+        if not _is_safe_identity_token(val):
             return fail("MalformedManifest", f"missing or invalid {field}", "manifest")
     build_id = env_body["build_id"]
     source_commit = env_body["source_commit"]
@@ -1400,7 +1463,7 @@ def verify_dsr_release(
         recomputed_leaves.append((f"artifact:{name}", actual_sha))
 
     expected_leaves = [{"label": k, "sha256": v} for k, v in sorted(recomputed_leaves)]
-    if bw_doc.get("leaves") != expected_leaves:
+    if not _same_json(bw_doc.get("leaves"), expected_leaves):
         return fail("BuildWitnessLeavesMismatch", "build_witness.json leaves disagree with verified inputs", "witness")
 
     recomputed_root = compute_merkle_root(recomputed_leaves)
@@ -1694,13 +1757,23 @@ def sdk_sources(archive: Path) -> tuple[dict[str, list[Any]], dict[str, str]]:
     if not ok:
         raise ValueError(reason)
     with tarfile.open(archive) as tar:
-        files = {
-            m.name: [sha256_bytes(tar.extractfile(m).read()), m.size, bool(m.mode & 0o111)]
-            for m in tar if m.isfile()
-        }
+        files = {}
+        for m in tar:
+            if not m.isfile():
+                continue
+            extracted = tar.extractfile(m)
+            if extracted is None:
+                raise ValueError(f"unreadable SDK entry {m.name!r}")
+            files[m.name] = [sha256_bytes(extracted.read()), m.size, bool(m.mode & 0o111)]
         if "sdk-manifest.json" not in files:
             raise ValueError("missing SDK source identity")
-        manifest = gate.decode(tar.extractfile("sdk-manifest.json").read().decode())
+        manifest_stream = tar.extractfile("sdk-manifest.json")
+        if manifest_stream is None:
+            raise ValueError("unreadable sdk-manifest.json")
+        try:
+            manifest = gate.decode(manifest_stream.read().decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"invalid UTF-8 sdk-manifest.json: {exc}") from exc
     _require_fields(manifest, {"schema": "fos.sdk.manifest.v1", "abi": "abi/native.toml",
                                "crates": ["fos-seam", "fos-seam-hosted"], "sample": "sdk/sample"})
     source = {k: manifest.get(k) for k in ("source_commit", "source_tree")}
@@ -1735,7 +1808,20 @@ def verify_sdk_run(archive: Path, observed: dict[str, Any]) -> dict[str, Any]:
     if gate.RCH_UNCONFIRMED.search(log) or not gate.verify_source(log, SDK_RUN, files):
         raise ValueError("unconfirmed SDK worker sources")
     marker = "[RCH] source content receipt: "
-    receipt = gate.decode(next(line[len(marker):] for line in log.splitlines() if line.startswith(marker)))
+    receipt_lines = [line[len(marker):] for line in log.splitlines() if line.startswith(marker)]
+    if len(receipt_lines) != 1:
+        raise ValueError("missing or duplicate SDK source content receipt")
+    receipt = gate.decode(receipt_lines[0])
+    if (
+        not isinstance(receipt, dict)
+        or not isinstance(receipt.get("roots"), list)
+        or not receipt["roots"]
+        or not isinstance(receipt["roots"][0], dict)
+        or type(receipt.get("worker_id")) is not str
+        or type(receipt.get("build_id")) is not int
+        or type(receipt.get("receipt_root")) is not str
+    ):
+        raise ValueError("malformed SDK source content receipt")
     remote = receipt["roots"][0].get("remote_root")
     if not isinstance(remote, str) or not Path(remote).is_absolute() or ".." in Path(remote).parts:
         raise ValueError("missing SDK worker root")
@@ -1757,7 +1843,9 @@ def verify_sdk_run(archive: Path, observed: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("missing or failed SDK build")
             finished = True
         elif event["reason"] == "compiler-artifact":
-            target = event["target"]
+            target = event.get("target")
+            if not isinstance(target, dict) or type(target.get("name")) is not str:
+                raise ValueError("malformed SDK compiler-artifact target")
             name = target["name"]
             folder = expected.pop(name, None)
             if folder is None or event.get("fresh") is not False:
@@ -1784,8 +1872,12 @@ def verify_sdk_run(archive: Path, observed: dict[str, Any]) -> dict[str, Any]:
                     raise ValueError("unexpected SDK executable")
             elif exe is not None:
                 raise ValueError("unexpected SDK executable")
-        elif event["reason"] != "compiler-message" or event["message"]["level"] == "error":
+        elif event["reason"] != "compiler-message":
             raise ValueError("unexpected SDK build event")
+        else:
+            msg = event.get("message")
+            if not isinstance(msg, dict) or type(msg.get("level")) is not str or msg["level"] == "error":
+                raise ValueError("unexpected SDK build event")
     if not finished:
         raise ValueError("incomplete SDK build")
     lines = [line for line in log.splitlines() if line.startswith("fos-sdk-sample")]
@@ -1810,15 +1902,21 @@ def _validate_sdk_tar(path: Path) -> tuple[bool, dict[str, Any], str]:
     if not members:
         return False, {}, "fos-sdk.tar: archive is empty"
     names: set[str] = set()
+    seen_all: set[str] = set()
     for m in members:
         if not (m.isfile() or m.isdir()):
             return False, {}, f"fos-sdk.tar: forbidden link or special entry {m.name!r}"
-        parts = Path(m.name).parts
-        if not parts or m.name.startswith("/") or ".." in parts or "\\" in m.name:
-            return False, {}, f"fos-sdk.tar: unsafe path traversal entry {m.name!r}"
-        norm = "/".join(parts)
-        if norm in names:
-            return False, {}, f"fos-sdk.tar: duplicate entry {m.name!r}"
+        raw_name = m.name
+        if not raw_name or raw_name.startswith("/") or "\\" in raw_name or "\x00" in raw_name:
+            return False, {}, f"fos-sdk.tar: unsafe path traversal entry {raw_name!r}"
+        check_name = raw_name[:-1] if m.isdir() and raw_name.endswith("/") else raw_name
+        raw_segs = check_name.split("/")
+        if not raw_segs or any(seg in ("", ".", "..") for seg in raw_segs):
+            return False, {}, f"fos-sdk.tar: unsafe path traversal entry {raw_name!r}"
+        norm = "/".join(raw_segs)
+        if norm in seen_all:
+            return False, {}, f"fos-sdk.tar: duplicate entry {raw_name!r}"
+        seen_all.add(norm)
         if m.isfile():
             names.add(norm)
     has_manifest = any(n in ("sdk-manifest.json", "Cargo.toml") or n.endswith("/Cargo.toml") for n in names)
@@ -1914,7 +2012,10 @@ def validate_candidate_ledgers(
 
 def _same_json(left: Any, right: Any) -> bool:
     # In particular an exit status of false is not an integer zero.
-    return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+    try:
+        return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return False
 
 
 def _valid_toolchain(value: Any) -> bool:
@@ -1997,7 +2098,7 @@ def assemble_candidate_release(
     `did not run` (exit 2), and never claims `published=true`, `signed=true` without an
     authorized non-fixture signer, or `qualified_production_release=true`.
     """
-    if not all(_is_nonzero_hex40(v) for v in (source_commit, source_tree)) or not isinstance(build_id, str) or not build_id.strip():
+    if not all(_is_nonzero_hex40(v) for v in (source_commit, source_tree)) or not _is_safe_identity_token(build_id):
         return {
             "status": "failed",
             "error_code": "InvalidSourceIdentity",
@@ -2114,6 +2215,17 @@ def assemble_candidate_release(
         if lname in ("constellation.lock", "Cargo.lock", "unsafe_ledger.toml", "unsafe-crates.toml", "c_census.toml"):
             (out_dir / lname).write_bytes(lpath.read_bytes())
 
+    if not isinstance(artifact_inputs, dict):
+        return {
+            "status": "failed",
+            "error_code": "MalformedArtifactInputs",
+            "detail": "artifact_inputs must be a dict",
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
     extra_inputs = sorted(set(artifact_inputs.keys()) - set(REQUIRED_ARTIFACTS))
     failures: list[dict[str, str]] = []
     unrun_producers: list[str] = []
@@ -2126,7 +2238,13 @@ def assemble_candidate_release(
 
     for name in REQUIRED_ARTIFACTS:
         spec = artifact_inputs.get(name)
-        if spec is None or spec.get("available") is False:
+        if spec is None:
+            unrun_producers.append(name)
+            continue
+        if not isinstance(spec, dict):
+            failures.append({"artifact": name, "error_code": "MalformedArtifactInputs", "detail": f"{name} spec must be an object"})
+            continue
+        if spec.get("available") is False:
             unrun_producers.append(name)
             continue
         src_path = Path(spec["path"]) if spec.get("path") else None
@@ -2439,7 +2557,7 @@ def verify_candidate_release(
     c_doc, c_err = _load_json_object(manifest_path)
     if c_doc is None:
         return fail("MalformedCandidateManifest", c_err or "invalid json", "manifest")
-    if c_doc.get("schema") != CANDIDATE_SCHEMA:
+    if type(c_doc.get("schema")) is not int or c_doc["schema"] != CANDIDATE_SCHEMA:
         return fail("MalformedCandidateManifest", f"unexpected schema {c_doc.get('schema')!r}", "manifest")
     if any(c_doc.get(k) is not False for k in (
         "published", "qualified_production_release", "qualified_g2", "qualified_g3_reproducible",
@@ -2481,7 +2599,7 @@ def verify_candidate_release(
     source_commit = pc_doc.get("source_commit", "")
     source_tree = pc_doc.get("source_tree", "")
     build_id = pc_doc.get("build_id", "")
-    if not all(_is_nonzero_hex40(v) for v in (source_commit, source_tree)) or not isinstance(build_id, str) or not build_id.strip():
+    if not all(_is_nonzero_hex40(v) for v in (source_commit, source_tree)) or not _is_safe_identity_token(build_id):
         return fail("InvalidSourceIdentity", "invalid source_commit/source_tree/build_id", "commitment")
     if not _valid_toolchain(pc_doc.get("toolchain")) or not _valid_configuration(pc_doc.get("targets"), pc_doc.get("features")):
         return fail("InvalidConfiguration", "invalid tools, features or targets", "commitment")
@@ -2546,8 +2664,11 @@ def verify_candidate_release(
             return fail("ChecksumMismatch", f"{name}.sha256 mismatch", "checksum")
 
     # Verify Build Witness Merkle DAG, observed compiler_settings, leaves, and ensure attestation never leaks.
-    pc_text = (bundle_dir / "payload_commitment.json").read_text(encoding="utf-8")
-    bw_text = (bundle_dir / "build_witness.json").read_text(encoding="utf-8")
+    try:
+        pc_text = (bundle_dir / "payload_commitment.json").read_text(encoding="utf-8")
+        bw_text = (bundle_dir / "build_witness.json").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return fail("MalformedEvidence", f"unreadable witness or commitment: {exc}", "witness")
     env_sig_val = att_doc.get("envelope_signature")
     if isinstance(env_sig_val, str) and env_sig_val and (env_sig_val in pc_text or env_sig_val in bw_text):
         return fail("SelfReferentialBuildWitness", "attestation signature leaked into payload_commitment or build_witness", "witness")
@@ -2615,7 +2736,7 @@ def verify_candidate_release(
     for aname in sorted(committed.keys()):
         recomputed_leaves.append((f"artifact:{aname}", committed[aname]["sha256"]))
     expected_leaves = [{"label": k, "sha256": v} for k, v in sorted(recomputed_leaves)]
-    if bw_doc.get("leaves") != expected_leaves:
+    if not _same_json(bw_doc.get("leaves"), expected_leaves):
         return fail("BuildWitnessLeavesMismatch", "build_witness.json leaves disagree with verified inputs", "witness")
     recomputed_root = compute_merkle_root(recomputed_leaves)
     if not _const_eq(bw_doc.get("build_witness_root"), recomputed_root):
@@ -2777,9 +2898,11 @@ def _dsr_outputs(manifest: dict[str, Any], commitment: dict[str, Any]) -> dict[s
         raise ValueError("expected a clean DSR build of frankenos")
     _require_fields(manifest, {"schema_version": "1.0.0", "tool": "frankenos", "status": "success",
                                "run_id": commitment["build_id"], "build_purpose": "release"})
-    _require_fields(manifest["source"], {"git_sha": commitment["source_commit"]})
-    summary = manifest["summary"]
-    total = summary["total"]
+    _require_fields(manifest.get("source"), {"git_sha": commitment["source_commit"]})
+    summary = manifest.get("summary")
+    if not isinstance(summary, dict):
+        raise ValueError("missing DSR summary")
+    total = summary.get("total")
     if type(total) is not int or total <= 0:
         raise ValueError("empty DSR run")
     _require_fields(summary, {"success": total, "failed": 0})
@@ -2788,23 +2911,34 @@ def _dsr_outputs(manifest: dict[str, Any], commitment: dict[str, Any]) -> dict[s
         raise ValueError("missing DSR build environments")
     platforms = set()
     for env in envs:
-        target = env["target"]
+        if not isinstance(env, dict):
+            raise ValueError("ambiguous or malformed DSR build environment")
+        target = env.get("target")
         triple = env.get("target_triple")
-        if (not isinstance(target, str) or not target or env["method"] not in ("act", "native")
-                or not isinstance(env["host"], str) or not env["host"].strip()
-                or not isinstance(env["build_influence_env"], dict)
+        if (not isinstance(target, str) or not target or env.get("method") not in ("act", "native")
+                or not isinstance(env.get("host"), str) or not env["host"].strip()
+                or not isinstance(env.get("build_influence_env"), dict)
                 or not all(isinstance(v, str) for v in env["build_influence_env"].values())
                 or (triple is not None and (not isinstance(triple, str) or not triple))
                 or (target, triple) in platforms):
             raise ValueError("ambiguous or malformed DSR build environment")
         platforms.add((target, triple))
+    raw_artifacts = manifest.get("artifacts")
+    if not isinstance(raw_artifacts, list):
+        raise ValueError("malformed DSR artifacts list")
     outputs = {}
-    for item in manifest["artifacts"]:
-        name = item["name"]
+    for item in raw_artifacts:
+        if not isinstance(item, dict):
+            raise ValueError("invalid DSR artifact entry")
+        name = item.get("name")
+        item_target = item.get("target")
+        item_triple = item.get("target_triple")
         if (not isinstance(name, str) or name in ("", ".", "..") or Path(name).name != name
-                or "\\" in name or name in outputs):
+                or "\\" in name or name in outputs
+                or not isinstance(item_target, str) or not item_target
+                or not isinstance(item_triple, str) or not item_triple):
             raise ValueError("invalid or duplicate DSR artifact")
-        if sum(platform == item["target"] and triple in (None, item.get("target_triple"))
+        if sum(platform == item_target and triple in (None, item_triple)
                for platform, triple in platforms) != 1:
             raise ValueError("artifact has no unique DSR build environment")
         outputs[name] = item
@@ -3315,10 +3449,11 @@ def verify_candidate_consumers(
         if not isinstance(rcpt, dict):
             mismatches.append({"code": "MalformedConsumerReceipt", "index": idx, "detail": "receipt must be an object"})
             continue
-        role = str(rcpt.get("role") or "")
-        if role not in CANDIDATE_CONSUMER_SPECS:
-            mismatches.append({"code": "UnexpectedConsumerRole", "role": role, "detail": f"unknown role {role!r}"})
+        raw_role = rcpt.get("role")
+        if type(raw_role) is not str or raw_role not in CANDIDATE_CONSUMER_SPECS:
+            mismatches.append({"code": "UnexpectedConsumerRole", "role": raw_role if type(raw_role) is str else "", "detail": f"unknown role {raw_role!r}"})
             continue
+        role = raw_role
         if role in receipts_by_role:
             mismatches.append({"code": "DuplicateConsumerRole", "role": role, "detail": f"duplicate consumer receipt for {role}"})
             continue
@@ -3333,7 +3468,13 @@ def verify_candidate_consumers(
             deliverable_rows.append({"role": role, "platform": spec["platform"], "status": "did-not-run", "reason": "missing_consumer_receipt"})
             continue
 
-        r_status = str(rcpt.get("status") or "")
+        raw_r_status = rcpt.get("status")
+        if type(raw_r_status) is not str:
+            mismatches.append({"code": "InvalidConsumerStatus", "role": role, "observed_status": repr(raw_r_status)})
+            failed_consumers.append(role)
+            deliverable_rows.append({"role": role, "platform": spec["platform"], "status": "failed", "reason": "invalid_status"})
+            continue
+        r_status = raw_r_status
         if r_status == "did-not-run":
             unavailable_consumers.append(role)
             deliverable_rows.append({
@@ -3392,7 +3533,12 @@ def verify_candidate_consumers(
             consumed_resolved = raw_path_obj.resolve()
         except (OSError, RuntimeError, ValueError):
             consumed_resolved = Path("/__invalid__")
-        if consumed_resolved != expected_file or raw_path_obj.is_symlink():
+        if (
+            not raw_path_obj.is_absolute()
+            or ".." in raw_path_obj.parts
+            or consumed_resolved != expected_file
+            or raw_path_obj.is_symlink()
+        ):
             mismatches.append({
                 "code": "ConsumerPathOutsideBundle",
                 "role": role,
@@ -3549,7 +3695,7 @@ def main() -> int:
             res = {"status": "failed", "error_code": "InvalidReleaseRecord", "detail": err_a or err_b or "invalid json"}
         else:
             res = compare_release_records(rec_a, rec_b, efi_a=args.efi_a, efi_b=args.efi_b)
-        print(json.dumps(res, indent=2, sort_keys=True))
+        print(json.dumps(res, indent=2, sort_keys=True, allow_nan=False))
         return 0 if res["status"] == "passed" else 1
     if args.cmd in ("assemble-candidate", "collect-candidate"):
         try:
@@ -3563,7 +3709,7 @@ def main() -> int:
             result = {"status": "did-not-run" if missing else "failed",
                       "first_mismatch": str(exc)[:240], "qualified_g2": False, "published": False,
                       "qualified_production_release": False}
-        print(json.dumps(result, indent=2, sort_keys=True))
+        print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
         return {"passed": 0, "failed": 1, "did-not-run": 2}[result["status"]]
     if args.cmd == "pack-sdk":
         try:
@@ -3573,92 +3719,122 @@ def main() -> int:
             result = {"status": "did-not-run" if missing else "failed",
                       "error_code": "SdkPackagingUnavailable" if missing else "SdkPackagingFailed", "detail": str(exc),
                       "qualified_g2": False, "published": False}
-        print(json.dumps(result, indent=2, sort_keys=True))
+        print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
         return {"passed": 0, "failed": 1, "did-not-run": 2}[result["status"]]
     if args.cmd == "assemble":
         try:
             rel_records = _parse_release_record_args(args.release_record)
         except ValueError as exc:
-            print(json.dumps({"status": "failed", "error_code": "InvalidReleaseRecordArg", "detail": str(exc)}, indent=2, sort_keys=True))
+            print(json.dumps({"status": "failed", "error_code": "InvalidReleaseRecordArg", "detail": str(exc)}, indent=2, sort_keys=True, allow_nan=False))
             return 1
-        res = assemble_dsr_release(
-            Path(args.out),
-            build_id=args.build_id,
-            source_commit=args.source_commit or _default_source_commit(),
-            fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
-            omit_artifacts=tuple(args.omit),
-            provenance_tool=args.provenance,
-            release_records=rel_records,
-        )
-        print(json.dumps(res, indent=2, sort_keys=True))
+        try:
+            res = assemble_dsr_release(
+                Path(args.out),
+                build_id=args.build_id,
+                source_commit=args.source_commit or _default_source_commit(),
+                fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
+                omit_artifacts=tuple(args.omit),
+                provenance_tool=args.provenance,
+                release_records=rel_records,
+            )
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+            res = {
+                "status": "failed",
+                "error_code": "AssemblyFailed",
+                "detail": str(exc)[:240],
+                "published": False,
+                "qualified_g2": False,
+                "qualifies_production_release": False,
+            }
+        print(json.dumps(res, indent=2, sort_keys=True, allow_nan=False))
         return 0 if res["status"] == "passed" else 1
 
     if args.cmd == "verify-candidate":
         try:
             rel_records = _parse_release_record_args(args.release_record)
         except ValueError as exc:
-            print(json.dumps({"status": "failed", "error_code": "InvalidReleaseRecordArg", "detail": str(exc)}, indent=2, sort_keys=True))
+            print(json.dumps({"status": "failed", "error_code": "InvalidReleaseRecordArg", "detail": str(exc)}, indent=2, sort_keys=True, allow_nan=False))
             return 1
-        if args.evidence is not None:
-            if args.fos_image_bin:
-                parser.error("portable replay cannot invoke a supplied image tool")
-            res = verify_candidate_execution(
-                Path(args.bundle),
-                args.evidence,
-                trusted_public_key=args.trusted_public_key,
-                release_records=rel_records,
-            )
-        elif args.trusted_public_key:
-            parser.error("--trusted-public-key requires --evidence")
-        elif args.consumers:
-            cpath = Path(args.consumers)
-            if cpath.is_symlink():
-                res = {
-                    "status": "failed",
-                    "error_code": "SymlinkNotPermitted",
-                    "detail": f"{cpath.name}: symlink not permitted",
-                    "published": False,
-                    "qualified_production_release": False,
-                }
-            elif not cpath.is_file():
-                res = {"status": "did-not-run", "error_code": "MissingConsumerReceiptsFile", "published": False, "qualified_production_release": False}
-            else:
-                c_payload, cerr = _load_json_value(cpath)
-                if cerr is not None:
+        try:
+            if args.evidence is not None:
+                if args.fos_image_bin:
+                    parser.error("portable replay cannot invoke a supplied image tool")
+                res = verify_candidate_execution(
+                    Path(args.bundle),
+                    args.evidence,
+                    trusted_public_key=args.trusted_public_key,
+                    release_records=rel_records,
+                )
+            elif args.trusted_public_key:
+                parser.error("--trusted-public-key requires --evidence")
+            elif args.consumers:
+                cpath = Path(args.consumers)
+                if cpath.is_symlink():
                     res = {
                         "status": "failed",
-                        "error_code": "MalformedConsumerReceipts",
-                        "detail": cerr,
+                        "error_code": "SymlinkNotPermitted",
+                        "detail": f"{cpath.name}: symlink not permitted",
                         "published": False,
                         "qualified_production_release": False,
                     }
+                elif not cpath.is_file():
+                    res = {"status": "did-not-run", "error_code": "MissingConsumerReceiptsFile", "published": False, "qualified_production_release": False}
                 else:
-                    res = verify_candidate_consumers(
-                        Path(args.bundle),
-                        c_payload,
-                        fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
-                        release_records=rel_records,
-                    )
-        else:
-            res = verify_candidate_release(
-                Path(args.bundle),
-                fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
-                release_records=rel_records,
-            )
-        print(json.dumps(res, indent=2, sort_keys=True))
+                    c_payload, cerr = _load_json_value(cpath)
+                    if cerr is not None:
+                        res = {
+                            "status": "failed",
+                            "error_code": "MalformedConsumerReceipts",
+                            "detail": cerr,
+                            "published": False,
+                            "qualified_production_release": False,
+                        }
+                    else:
+                        res = verify_candidate_consumers(
+                            Path(args.bundle),
+                            c_payload,
+                            fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
+                            release_records=rel_records,
+                        )
+            else:
+                res = verify_candidate_release(
+                    Path(args.bundle),
+                    fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
+                    release_records=rel_records,
+                )
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+            res = {
+                "status": "failed",
+                "error_code": "CandidateVerificationError",
+                "detail": str(exc)[:240],
+                "published": False,
+                "qualified_g2": False,
+                "qualified_production_release": False,
+            }
+        print(json.dumps(res, indent=2, sort_keys=True, allow_nan=False))
         return 0 if res["status"] == "passed" else (2 if res["status"] == "did-not-run" else 1)
 
     try:
         rel_records = _parse_release_record_args(args.release_record)
     except ValueError as exc:
-        print(json.dumps({"status": "failed", "error_code": "InvalidReleaseRecordArg", "detail": str(exc)}, indent=2, sort_keys=True))
+        print(json.dumps({"status": "failed", "error_code": "InvalidReleaseRecordArg", "detail": str(exc)}, indent=2, sort_keys=True, allow_nan=False))
         return 1
-    res = verify_dsr_release(
-        Path(args.bundle),
-        fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
-        release_records=rel_records,
-    )
-    print(json.dumps(res, indent=2, sort_keys=True))
+    try:
+        res = verify_dsr_release(
+            Path(args.bundle),
+            fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
+            release_records=rel_records,
+        )
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+        res = {
+            "status": "failed",
+            "error_code": "ReleaseVerificationError",
+            "detail": str(exc)[:240],
+            "published": False,
+            "qualified_g2": False,
+            "qualifies_production_release": False,
+        }
+    print(json.dumps(res, indent=2, sort_keys=True, allow_nan=False))
     if res["status"] == "passed":
         return 0
     if res["status"] == "did-not-run":

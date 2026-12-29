@@ -80,13 +80,89 @@ FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
 )
 
 
+MAX_JSON_DEPTH = 128
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _to_bytes(value: object) -> bytes:
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, (bytearray, memoryview)):
+        return bytes(value)
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="replace")
+    return b""
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _check_json_depth(value: object, max_depth: int = MAX_JSON_DEPTH) -> None:
+    stack: list[tuple[object, int]] = [(value, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        if isinstance(cur, dict):
+            nxt = depth + 1
+            for item in cur.values():
+                if isinstance(item, (dict, list)):
+                    stack.append((item, nxt))
+        elif isinstance(cur, list):
+            nxt = depth + 1
+            for item in cur:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, nxt))
+
+
+def _strict_json_loads(raw: str | bytes) -> object:
+    try:
+        parsed = json.loads(
+            raw,
+            object_pairs_hook=oracle.unique,
+            parse_constant=_reject_json_constant,
+        )
+    except (ValueError, TypeError, UnicodeDecodeError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    _check_json_depth(parsed)
+    return parsed
+
+
+def _contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if canary in cur:
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str) and canary in k:
+                    return True
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
 def make_scratch_dir() -> Path:
-    base = os.environ.get("BIG_SCRATCH") or tempfile.gettempdir()
-    path = Path(base) / f"lab10-e2e-{uuid.uuid4().hex[:10]}"
+    raw = os.environ.get("BIG_SCRATCH", "").strip()
+    root_res = ROOT.resolve()
+    base = Path(tempfile.gettempdir()).resolve()
+    if raw:
+        try:
+            cand = Path(raw).resolve()
+            if cand != root_res and root_res not in cand.parents:
+                base = cand
+        except OSError:
+            pass
+    path = base / f"lab10-e2e-{uuid.uuid4().hex[:10]}"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -124,20 +200,29 @@ def reconcile_events(
     expected_run: str,
 ) -> dict[str, object]:
     """Reconcile terminal events against frozen inventory; reject missing, duplicate, or foreign rows."""
-    seen = Counter(str(e.get("case", "")) for e in events)
+    dict_events: list[dict[str, object]] = []
+    malformed_rows = 0
+    for e in events:
+        if not isinstance(e, dict) or not isinstance(e.get("case"), str) or not e["case"]:
+            malformed_rows += 1
+            continue
+        dict_events.append(e)
+    seen = Counter(str(e["case"]) for e in dict_events)
     duplicates = sorted(c for c, n in seen.items() if n > 1)
-    foreign_runs = [str(e.get("run", "")) for e in events if e.get("run") != expected_run]
+    foreign_runs = [str(e.get("run", "")) for e in dict_events if e.get("run") != expected_run]
     unexpected_cases = sorted(set(seen) - set(expected_cases))
     missing_cases = sorted(set(expected_cases) - set(seen))
     failed_cases, passed_cases, unavailable = [], [], []
-    for e in events:
-        case = str(e.get("case", ""))
+    for e in dict_events:
+        case = str(e["case"])
         if case not in expected_cases or seen[case] != 1:
             continue
+        unavail_val = e.get("unavailable")
         if (e.get("leaked_canary") is not False or e.get("run") != expected_run
-                or "first_divergence" not in e):
+                or "first_divergence" not in e
+                or (unavail_val is not None and not isinstance(unavail_val, bool))):
             failed_cases.append(case)
-        elif e.get("unavailable") is True:
+        elif unavail_val is True:
             unavailable.append(case)
         elif e["first_divergence"] is not None:
             failed_cases.append(case)
@@ -146,6 +231,8 @@ def reconcile_events(
     errors: list[str] = []
     if not expected_cases or len(set(expected_cases)) != len(expected_cases):
         errors.append("empty or duplicate expected case inventory")
+    if malformed_rows:
+        errors.append(f"malformed event rows: {malformed_rows}")
     if duplicates:
         errors.append(f"duplicate cases: {duplicates}")
     if foreign_runs:
@@ -163,7 +250,7 @@ def reconcile_events(
         "status": "failed" if errors else "did-not-run" if unavailable else "passed",
         "expected": len(expected_cases),
         "passed": len(passed_cases),
-        "failed": len(failed_cases) + len(set(duplicates).intersection(expected_cases)),
+        "failed": len(failed_cases) + len(set(duplicates).intersection(expected_cases)) + malformed_rows,
         "unrun": len(missing_cases) + len(unavailable),
         "unavailable": unavailable,
         "duplicates": duplicates,
@@ -316,18 +403,28 @@ def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
         ),
         "fos-czq-refine-valid-history": lambda p: (
             p.get("status") == "passed"
+            and p.get("error_code") is None
             and p.get("terminal_region_phase") == "Closed"
             and p.get("missing_required_kinds") == []
         ),
-        "fos-czq-refine-empty-rejected": lambda p: p.get("error_code") == "EmptyOrIncompleteHistory",
+        "fos-czq-refine-empty-rejected": lambda p: (
+            p.get("status") == "failed" and p.get("error_code") == "EmptyOrIncompleteHistory"
+        ),
         "fos-czq-refine-drop-required-rejected": lambda p: (
-            p.get("error_code") == "EmptyOrIncompleteHistory"
+            p.get("status") == "failed"
+            and p.get("error_code") == "EmptyOrIncompleteHistory"
             and isinstance(p.get("missing_required_kinds"), list)
             and "TransferHandle" in p["missing_required_kinds"]
         ),
-        "fos-czq-refine-premature-close-rejected": lambda p: p.get("error_code") == "PrematureClose",
-        "fos-czq-refine-duplicate-commit-rejected": lambda p: p.get("error_code") == "DuplicateCommit",
-        "fos-czq-refine-stale-accept-rejected": lambda p: p.get("error_code") == "ReorderedGeneration",
+        "fos-czq-refine-premature-close-rejected": lambda p: (
+            p.get("status") == "failed" and p.get("error_code") == "PrematureClose"
+        ),
+        "fos-czq-refine-duplicate-commit-rejected": lambda p: (
+            p.get("status") == "failed" and p.get("error_code") == "DuplicateCommit"
+        ),
+        "fos-czq-refine-stale-accept-rejected": lambda p: (
+            p.get("status") == "failed" and p.get("error_code") == "ReorderedGeneration"
+        ),
     }
     fn = checks.get(case_id)
     if fn is None:
@@ -535,18 +632,22 @@ def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int,
             )
             code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as exc:
-            code, stdout, stderr = None, exc.stdout or b"", exc.stderr or b""
+            code, stdout, stderr = None, _to_bytes(exc.stdout), _to_bytes(exc.stderr)
         except OSError:
             code, stdout, stderr = None, b"", b""
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = canary.encode() in stdout or canary.encode() in stderr
         payload: dict[str, object] | None = None
         try:
-            parsed = json.loads(stdout, object_pairs_hook=oracle.unique)
+            parsed = _strict_json_loads(stdout)
             if isinstance(parsed, dict):
                 payload = parsed
         except (ValueError, RecursionError):
             payload = None
+        leaked = (
+            canary.encode() in stdout
+            or canary.encode() in stderr
+            or (payload is not None and _contains_canary(payload, canary))
+        )
 
         divergence: str | None = None
         expected = {"exit": expected_exit}
@@ -591,6 +692,10 @@ def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int,
                         or payload.get("mutant") != cli_args[-1]
                         or payload.get("checker_sha256") != lab10.sha256_file(CHECKER_SCRIPT)):
                     divergence = "wrong model input or checker"
+                elif (type(payload.get("states_explored")) is not int
+                        or type(payload.get("transitions_checked")) is not int
+                        or "violated_invariant" not in payload):
+                    divergence = "missing or non-integer model search counts"
                 else:
                     observed.update(states=payload["states_explored"], transitions=payload["transitions_checked"],
                                     fault=payload["violated_invariant"])
@@ -815,7 +920,7 @@ class Lab10UnitTests(unittest.TestCase):
                             dict(w, sw=[["W_r", "R_r"]]), dict(w, schedule=w["schedule"][:-1])):
                     self.assertIsNotNone(validate_case(case, dict(p, stale_witness=bad)))
 
-    @unittest.skipUnless(genmc.find(), "install the GOV.09 kit or set FOS_GENMC for the live RC11 controls")
+    @unittest.skipUnless(genmc.runnable(genmc.find()), "install the GOV.09 kit or set FOS_GENMC for the live RC11 controls")
     def test_genmc_checks_real_graphs_loaded_ir_and_fresh_writer(self) -> None:
         with self.assertRaises(oracle.Invalid):
             genmc.invoke(genmc.find(), "0" * 64, ["--version"], self._scratch())
@@ -982,6 +1087,26 @@ class Lab10UnitTests(unittest.TestCase):
         self.assertEqual((mixed["status"], mixed["failed"], mixed["unrun"]), ("failed", 1, 1))
         self.assertEqual(reconcile_events([dict(absent, leaked_canary=True), good[1]], expected, "r1")["status"],
                          "failed")
+        # Non-dict rows, non-string cases, and non-bool unavailable must fail closed cleanly.
+        malformed_row = reconcile_events(["not-a-dict", good[0], good[1]], expected, "r1")  # type: ignore[list-item]
+        self.assertEqual(malformed_row["status"], "failed")
+        self.assertGreaterEqual(malformed_row["failed"], 1)
+        non_str_case = reconcile_events([dict(good[0], case=123), good[1]], expected, "r1")
+        self.assertEqual(non_str_case["status"], "failed")
+        for bad_u in ("true", 1, 0):
+            bad_unavail = reconcile_events([dict(good[0], unavailable=bad_u), good[1]], expected, "r1")
+            self.assertEqual(bad_unavail["status"], "failed", bad_u)
+        # Strict JSON rejects NaN, duplicate keys, and excessive nesting; canary check catches Unicode escapes.
+        self.assertEqual(_strict_json_loads('{"ok": true}'), {"ok": True})
+        for raw in ('{"x": NaN}', '{"x": Infinity}', '{"x": 1, "x": 2}', "[" * 1500 + "]" * 1500):
+            with self.assertRaises(ValueError):
+                _strict_json_loads(raw)
+        tok = "CANARY_LAB10_deadbeef"
+        escaped = json.dumps({"msg": "\\u0043ANARY_LAB10_deadbeef"}).replace("\\\\u0043", "\\u0043")
+        self.assertNotIn(tok, escaped)
+        decoded = _strict_json_loads(escaped)
+        self.assertTrue(_contains_canary(decoded, tok))
+        self.assertFalse(_contains_canary({"msg": "clean"}, tok))
         self.assertEqual(genmc.run_pair(self._scratch(), {})["status"], "did-not-run")
 
     def test_trace_verdict_binds_first_mismatch_and_denominator(self) -> None:
@@ -1069,7 +1194,28 @@ class Lab10UnitTests(unittest.TestCase):
         self.assertIsNotNone(validate_case("fos-9me-m1-premature-close-mutant", dict(mutant, violated_invariant=["InvQuiescenceAtClose"])))
 
         self.assertIsNotNone(
-            validate_case("fos-czq-refine-drop-required-rejected", {"error_code": "EmptyOrIncompleteHistory", "missing_required_kinds": None})
+            validate_case("fos-czq-refine-drop-required-rejected", {"status": "failed", "error_code": "EmptyOrIncompleteHistory", "missing_required_kinds": None})
+        )
+        # Refine rejection validators must require status=="failed"; valid history rejects non-None error_code.
+        self.assertIsNone(
+            validate_case("fos-czq-refine-valid-history", {"status": "passed", "terminal_region_phase": "Closed", "missing_required_kinds": []})
+        )
+        self.assertIsNotNone(
+            validate_case("fos-czq-refine-valid-history", {"status": "passed", "error_code": "PrematureClose", "terminal_region_phase": "Closed", "missing_required_kinds": []})
+        )
+        for case_id, code in (
+            ("fos-czq-refine-empty-rejected", "EmptyOrIncompleteHistory"),
+            ("fos-czq-refine-premature-close-rejected", "PrematureClose"),
+            ("fos-czq-refine-duplicate-commit-rejected", "DuplicateCommit"),
+            ("fos-czq-refine-stale-accept-rejected", "ReorderedGeneration"),
+        ):
+            self.assertIsNone(validate_case(case_id, {"status": "failed", "error_code": code}))
+            self.assertIsNotNone(validate_case(case_id, {"status": "passed", "error_code": code}))
+        self.assertIsNone(
+            validate_case("fos-czq-refine-drop-required-rejected", {"status": "failed", "error_code": "EmptyOrIncompleteHistory", "missing_required_kinds": ["TransferHandle"]})
+        )
+        self.assertIsNotNone(
+            validate_case("fos-czq-refine-drop-required-rejected", {"status": "passed", "error_code": "EmptyOrIncompleteHistory", "missing_required_kinds": ["TransferHandle"]})
         )
 
     def test_full_external_lane_exits_2_when_tlc_or_genmc_unrun(self) -> None:

@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -90,6 +91,22 @@ def local_host_label() -> str:
     return f"{socket.gethostname()}:{platform.system().lower()}-{platform.machine()}"
 
 
+_UNICODE_ESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _bytes_leak_canary(data: bytes, canary: str) -> bool:
+    if not canary or not data:
+        return False
+    if canary.encode("utf-8") in data:
+        return True
+    if b"\\u" in data:
+        text = data.decode("utf-8", errors="replace")
+        unescaped = _UNICODE_ESC_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+        if canary in unescaped:
+            return True
+    return False
+
+
 def parse_json_dict(raw: bytes) -> dict[str, Any] | None:
     try:
         parsed = json.loads(
@@ -98,7 +115,7 @@ def parse_json_dict(raw: bytes) -> dict[str, Any] | None:
             parse_constant=_reject_json_constant,
         )
         return parsed if isinstance(parsed, dict) else None
-    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+    except (json.JSONDecodeError, ValueError, UnicodeDecodeError, RecursionError):
         return None
 
 
@@ -145,7 +162,9 @@ def validate_rel01_g3_payload(case_id: str, payload: dict[str, Any] | None) -> s
             or not all(isinstance(row, dict) for row in rows)
         ):
             return f"all suite invariants failed: {payload}"
-        row_by_unit = {row.get("unit"): row for row in rows}
+        if not all(isinstance(row.get("unit"), str) for row in rows):
+            return f"all suite row missing string unit: {payload}"
+        row_by_unit = {row["unit"]: row for row in rows}
         if set(row_by_unit.keys()) != {"fos-dv1w", "fos-1ga3"}:
             return f"all suite missing expected units: {payload}"
         return (
@@ -238,33 +257,55 @@ def run_cross_host_checks(
                 c_rc, c_out, c_err, c_exec_err = -1, b"", b"", None
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             leaked = (
-                canary.encode() in b_out
-                or canary.encode() in b_err
-                or canary.encode() in c_out
-                or canary.encode() in c_err
+                _bytes_leak_canary(b_out, canary)
+                or _bytes_leak_canary(b_err, canary)
+                or _bytes_leak_canary(c_out, canary)
+                or _bytes_leak_canary(c_err, canary)
             )
             bjson = None if (leaked or b_exec_err is not None) else parse_json_dict(b_out)
             cjson = None if (leaked or c_exec_err is not None) else parse_json_dict(c_out)
+
+            sha_a = cjson.get("sha256_a") if isinstance(cjson, dict) else None
+            sha_b = cjson.get("sha256_b") if isinstance(cjson, dict) else None
+            bytes_a = cjson.get("bytes_a") if isinstance(cjson, dict) else None
+            bytes_b = cjson.get("bytes_b") if isinstance(cjson, dict) else None
 
             divergence: str | None = None
             if leaked:
                 divergence = "canary leaked"
             elif b_exec_err is not None:
                 divergence = f"host-a build {arch} {b_exec_err}"
-            elif b_rc != 0 or bjson is None or bjson.get("status") != "passed":
+            elif b_rc != 0 or bjson is None or bjson.get("status") != "passed" or not out_img.is_file():
                 divergence = f"host-a build {arch} failed (exit={b_rc})"
             elif c_exec_err is not None:
                 divergence = f"compare-images {arch} {c_exec_err}"
             elif c_rc != 0 or cjson is None or cjson.get("identical") is not True:
                 divergence = f"cross-host {arch} image diverged: {cjson}"
+            else:
+                actual_sha_a = sha256_file(out_img)
+                actual_sha_b = sha256_file(peer_img)
+                actual_size_a = out_img.stat().st_size
+                actual_size_b = peer_img.stat().st_size
+                if bjson.get("image_sha256") is not None and bjson.get("image_sha256") != actual_sha_a:
+                    divergence = f"host-a build {arch} reported digest disagrees with disk file"
+                elif (
+                    not _is_hex64(sha_a)
+                    or not _is_hex64(sha_b)
+                    or sha_a != actual_sha_a
+                    or sha_b != actual_sha_b
+                    or actual_sha_a != actual_sha_b
+                    or not _is_exact_int(bytes_a)
+                    or bytes_a != actual_size_a
+                    or actual_size_a != actual_size_b
+                    or (bytes_b is not None and (not _is_exact_int(bytes_b) or bytes_b != actual_size_b))
+                ):
+                    divergence = f"cross-host {arch} compare-images disagrees with disk files"
 
-            sha_a = cjson.get("sha256_a") if isinstance(cjson, dict) else None
-            sha_b = cjson.get("sha256_b") if isinstance(cjson, dict) else None
             summary["arches"][arch] = {
-                "identical": bool(cjson and cjson.get("identical") is True),
+                "identical": divergence is None,
                 "sha256_host_a": sha_a,
                 "sha256_host_b": sha_b,
-                "bytes": cjson.get("bytes_a") if isinstance(cjson, dict) else None,
+                "bytes": bytes_a if _is_exact_int(bytes_a) else None,
             }
             case_id = f"fos-1ga3-cross-host-{arch}"
             dig = hashlib.sha256(canonical(cjson).encode("utf-8")).hexdigest()[:16] if (cjson and not leaked) else "none"
@@ -324,7 +365,7 @@ def run_cross_host_checks(
             cwd=str(root_a),
         )
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = canary.encode() in m_out or canary.encode() in m_err
+        leaked = _bytes_leak_canary(m_out, canary) or _bytes_leak_canary(m_err, canary)
         mjson = None if (leaked or m_exec_err is not None) else parse_json_dict(m_out)
         divergence = None
         if leaked:
@@ -391,7 +432,7 @@ def run_attempt(
             timeout=30,
         )
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = canary.encode() in stdout_bytes or canary.encode() in stderr_bytes
+        leaked = _bytes_leak_canary(stdout_bytes, canary) or _bytes_leak_canary(stderr_bytes, canary)
         payload = parse_json_dict(stdout_bytes) if (exp_rc == 0 and not leaked and exec_err is None) else None
 
         divergence: str | None = None
@@ -493,17 +534,55 @@ class Rel01G3UnitTests(unittest.TestCase):
             arm = p / "arm.img"
             x86.write_bytes(b"abc")
             arm.write_bytes(b"def")
-            rc = main([
-                "--bin",
-                str(fake_bin),
-                "--peer-host",
+            for bad_peer in (
                 local_host_label(),
-                "--peer-x86_64",
-                str(x86),
-                "--peer-aarch64",
-                str(arm),
-            ])
-            self.assertEqual(rc, 2)
+                f" {local_host_label()} ",
+                local_host_label().upper(),
+                "   ",
+            ):
+                rc = main([
+                    "--bin",
+                    str(fake_bin),
+                    "--peer-host",
+                    bad_peer,
+                    "--peer-x86_64",
+                    str(x86),
+                    "--peer-aarch64",
+                    str(arm),
+                ])
+                self.assertEqual(rc, 2)
+
+            # Spoofed compare-images claiming identical=true when disk files diverge must fail closed.
+            spoof_bin = p / "spoof-fos-image"
+            spoof_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "cmd = sys.argv[1]\n"
+                "if cmd == 'build':\n"
+                "    out = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])\n"
+                "    out.write_bytes(b'X' * 1024)\n"
+                "    print(json.dumps({'status': 'passed', 'image_sha256': '0'*64}))\n"
+                "elif cmd == 'compare-images':\n"
+                "    print(json.dumps({'identical': True, 'sha256_a': 'a'*64, 'sha256_b': 'a'*64, 'bytes_a': 1024}))\n",
+                encoding="utf-8",
+            )
+            spoof_bin.chmod(0o755)
+            ch_events, _, ch_summary = run_cross_host_checks(
+                spoof_bin,
+                "run-unit",
+                "attempt-1",
+                "CANARY_UNIT_1234",
+                1,
+                peer_host="other-host:linux-x86_64",
+                peer_root="/remote",
+                peer_x86=x86,
+                peer_arm=arm,
+                lock_path=None,
+                efi_x86=None,
+                efi_arm=None,
+            )
+            self.assertFalse(ch_summary["arches"]["x86_64"]["identical"])
+            self.assertIsNotNone(ch_events[0]["first_divergence"])
 
     def test_valid_and_planted_payload_invariants(self) -> None:
         dv1w = self._valid_dv1w()
@@ -538,6 +617,13 @@ class Rel01G3UnitTests(unittest.TestCase):
 
         bad_all = {"status": "passed", "suite": "rel01_g3", "cases_passed": 2.0, "rows": [dv1w, ga3]}
         self.assertIsNotNone(validate_rel01_g3_payload("all", bad_all))
+        unhashable_all = {
+            "status": "passed",
+            "suite": "rel01_g3",
+            "cases_passed": 2,
+            "rows": [{"unit": ["fos-dv1w"]}, ga3],
+        }
+        self.assertIsNotNone(validate_rel01_g3_payload("all", unhashable_all))
         self.assertIsNotNone(validate_rel01_g3_payload("unknown", {"status": "passed"}))
 
     def test_duplicate_keys_nan_and_oserror_fail_closed(self) -> None:
@@ -545,6 +631,10 @@ class Rel01G3UnitTests(unittest.TestCase):
         self.assertIsNone(parse_json_dict(b'{"cuts_verified": NaN}'))
         self.assertIsNone(parse_json_dict(b'{"cuts_verified": Infinity}'))
         self.assertIsNone(parse_json_dict(b'["list"]'))
+        self.assertIsNone(parse_json_dict(b"[" * 2000 + b"]" * 2000))
+        canary = "CANARY_REL01G3_abcd1234ef"
+        self.assertTrue(_bytes_leak_canary(b'{"err":"\\u0043ANARY_REL01G3_abcd1234ef"}', canary))
+        self.assertFalse(_bytes_leak_canary(b'{"err":"clean"}', canary))
 
         rc, _, _, err = _run_subprocess(["/nonexistent/fos-image"], env=os.environ.copy(), timeout=5)
         self.assertEqual(rc, -1)
@@ -581,31 +671,32 @@ def main(argv: list[str] | None = None) -> int:
 
     cross_host: dict[str, Any] | None = None
     if any((args.peer_host, args.peer_x86_64, args.peer_aarch64)):
-        if not (args.peer_host and args.peer_x86_64 and args.peer_aarch64):
-            print(json.dumps({"status": "did-not-run", "code": "INCOMPLETE_CROSS_HOST_ARGS"}, indent=2))
+        peer_host = args.peer_host.strip() if isinstance(args.peer_host, str) else ""
+        if not (peer_host and args.peer_x86_64 and args.peer_aarch64):
+            print(json.dumps({"status": "did-not-run", "code": "INCOMPLETE_CROSS_HOST_ARGS"}, indent=2, allow_nan=False))
             return 2
-        if args.peer_host == local_host_label():
-            print(json.dumps({"status": "did-not-run", "code": "PEER_HOST_NOT_DISTINCT"}, indent=2))
+        if peer_host.casefold() == local_host_label().casefold():
+            print(json.dumps({"status": "did-not-run", "code": "PEER_HOST_NOT_DISTINCT"}, indent=2, allow_nan=False))
             return 2
         peer_x86 = Path(args.peer_x86_64).resolve()
         peer_arm = Path(args.peer_aarch64).resolve()
         if not (peer_x86.is_file() and peer_arm.is_file()):
-            print(json.dumps({"status": "did-not-run", "code": "MISSING_PEER_IMAGES"}, indent=2))
+            print(json.dumps({"status": "did-not-run", "code": "MISSING_PEER_IMAGES"}, indent=2, allow_nan=False))
             return 2
         if bool(args.efi_x86_64) != bool(args.efi_aarch64):
-            print(json.dumps({"status": "did-not-run", "code": "INCOMPLETE_EFI_ARGS"}, indent=2))
+            print(json.dumps({"status": "did-not-run", "code": "INCOMPLETE_EFI_ARGS"}, indent=2, allow_nan=False))
             return 2
         efi_x86 = Path(args.efi_x86_64).resolve() if args.efi_x86_64 else None
         efi_arm = Path(args.efi_aarch64).resolve() if args.efi_aarch64 else None
         if (efi_x86 and not efi_x86.is_file()) or (efi_arm and not efi_arm.is_file()):
-            print(json.dumps({"status": "did-not-run", "code": "MISSING_EFI_INPUT"}, indent=2))
+            print(json.dumps({"status": "did-not-run", "code": "MISSING_EFI_INPUT"}, indent=2, allow_nan=False))
             return 2
         lock_path = Path(args.lock).resolve() if args.lock else None
         if lock_path is not None and not lock_path.is_file():
-            print(json.dumps({"status": "did-not-run", "code": "MISSING_LOCK_INPUT"}, indent=2))
+            print(json.dumps({"status": "did-not-run", "code": "MISSING_LOCK_INPUT"}, indent=2, allow_nan=False))
             return 2
         cross_host = {
-            "peer_host": args.peer_host,
+            "peer_host": peer_host,
             "peer_root": args.peer_root,
             "peer_x86": peer_x86,
             "peer_arm": peer_arm,
@@ -651,7 +742,7 @@ def main(argv: list[str] | None = None) -> int:
     if ch1 is not None:
         report["cross_host"] = ch1
 
-    print(json.dumps(report, indent=2, sort_keys=True))
+    print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
     return 0 if failed == 0 else 1
 
 

@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import io
 import json
 import os
 import select
@@ -101,6 +102,90 @@ def resolve_fos_bin(explicit: str | None) -> tuple[Path | None, bool]:
     return None, False
 
 
+def _exact_int(value: Any, expected: int) -> bool:
+    return type(value) is int and value == expected
+
+
+def _walk_contains_secret(obj: Any, secrets: tuple[str, ...]) -> bool:
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if any(sec in cur for sec in secrets):
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _contains_secret(raw: str | bytes, parsed: Any, *secrets: str) -> bool:
+    """Detect raw OR JSON-escaped (\\uXXXX / \\/) secret disclosure without recursion crashes."""
+    active = tuple(s for s in secrets if s)
+    if not active:
+        return False
+    if isinstance(raw, bytes):
+        if any(s.encode("utf-8") in raw for s in active):
+            return True
+        raw_text = raw.decode("utf-8", errors="replace")
+    else:
+        raw_text = raw
+    if any(s in raw_text for s in active):
+        return True
+    if parsed is not None and _walk_contains_secret(parsed, active):
+        return True
+    if raw_text and ("\\u" in raw_text or "\\U" in raw_text or "\\/" in raw_text or "{" in raw_text or "[" in raw_text):
+        try:
+            if _walk_contains_secret(json.loads(raw_text), active):
+                return True
+        except (ValueError, RecursionError):
+            for line in io.StringIO(raw_text):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                starts = [i for i in (stripped.find("{"), stripped.find("[")) if i != -1]
+                if not starts:
+                    continue
+                try:
+                    if _walk_contains_secret(json.loads(stripped[min(starts):]), active):
+                        return True
+                except (ValueError, RecursionError):
+                    pass
+    return False
+
+
+def _reconcile_g3_event_history(
+    saved: list[Any],
+    all_events: list[dict[str, Any]],
+    expected_sequence: list[str],
+    expected_names: list[str],
+    canary: str,
+) -> tuple[bool, str | None, int, int]:
+    if _contains_secret("", saved, canary):
+        return False, "CANARY_LEAKED_IN_EVENT_LOG", 0, 0
+    if (
+        not expected_sequence
+        or agt14.canonical(saved) != agt14.canonical(all_events)
+        or not all(isinstance(e, dict) for e in saved)
+        or [e.get("case") for e in saved] != expected_sequence
+        or len(set(expected_names)) != len(expected_names)
+        or any(
+            type(e.get("unrun")) is not bool or type(e.get("leaked_canary")) is not bool
+            for e in saved
+        )
+    ):
+        return False, "EVENT_RECONCILIATION_MISMATCH", 0, 0
+    failed = sum(
+        1 for e in saved
+        if e["leaked_canary"] or (e["first_divergence"] is not None and not e["unrun"])
+    )
+    unrun = sum(1 for e in saved if e["unrun"] and not e["leaked_canary"])
+    return True, None, failed, unrun
+
+
 def validate_scorer_case(case_id: str, payload: dict[str, Any]) -> str | None:
     """Independently verify each frozen G3 scorer case against expected contracts."""
     if payload.get("qualifies_live_model_g3") is not False:
@@ -119,14 +204,14 @@ def validate_scorer_case(case_id: str, payload: dict[str, Any]) -> str | None:
             return "unexpected workflow_verdicts"
         b6 = payload["panels"]["b6_agent_plane"]
         if (
-            b6["manual_repairs"]["baseline"] != 2
-            or b6["manual_repairs"]["candidate"] != 0
-            or b6["manual_repairs"]["abs_delta"] != -2
-            or b6["approvals_requested"]["baseline"] != 0
-            or b6["approvals_requested"]["candidate"] != 1
+            not _exact_int(b6["manual_repairs"]["baseline"], 2)
+            or not _exact_int(b6["manual_repairs"]["candidate"], 0)
+            or not _exact_int(b6["manual_repairs"]["abs_delta"], -2)
+            or not _exact_int(b6["approvals_requested"]["baseline"], 0)
+            or not _exact_int(b6["approvals_requested"]["candidate"], 1)
             or b6["approvals_requested"]["within_ceiling"] is not True
-            or b6["attribution"]["baseline_ubuntu"]["orphaned_tokens"] != 0
-            or b6["attribution"]["frankenos_lab"]["orphaned_tokens"] != 0
+            or not _exact_int(b6["attribution"]["baseline_ubuntu"]["orphaned_tokens"], 0)
+            or not _exact_int(b6["attribution"]["frankenos_lab"]["orphaned_tokens"], 0)
         ):
             return "unexpected clean B6 manual-repair/approval/attribution totals"
         if payload.get("live_model_g3_verdict", {}).get("status") != "did-not-run":
@@ -141,12 +226,12 @@ def validate_scorer_case(case_id: str, payload: dict[str, Any]) -> str | None:
         if (
             payload.get("status") != "passed"
             or audit.get("ok") is not True
-            or mr.get("baseline") != 3
-            or mr.get("candidate") != 0
-            or mr.get("abs_delta") != -3
-            or mr.get("per_task_deltas", {}).get("agt14-t02-repo-work") != -1
-            or app.get("baseline") != 0
-            or app.get("candidate") != 1
+            or not _exact_int(mr.get("baseline"), 3)
+            or not _exact_int(mr.get("candidate"), 0)
+            or not _exact_int(mr.get("abs_delta"), -3)
+            or not _exact_int(mr.get("per_task_deltas", {}).get("agt14-t02-repo-work"), -1)
+            or not _exact_int(app.get("baseline"), 0)
+            or not _exact_int(app.get("candidate"), 1)
         ):
             return "baseline extra manual repair was not separately counted"
         return None
@@ -159,12 +244,12 @@ def validate_scorer_case(case_id: str, payload: dict[str, Any]) -> str | None:
         if (
             payload.get("status") != "passed"
             or audit.get("ok") is not True
-            or mr.get("baseline") != 2
-            or mr.get("candidate") != 1
-            or mr.get("abs_delta") != -1
-            or mr.get("per_task_deltas", {}).get("agt14-t02-repo-work") != 1
-            or app.get("baseline") != 0
-            or app.get("candidate") != 1
+            or not _exact_int(mr.get("baseline"), 2)
+            or not _exact_int(mr.get("candidate"), 1)
+            or not _exact_int(mr.get("abs_delta"), -1)
+            or not _exact_int(mr.get("per_task_deltas", {}).get("agt14-t02-repo-work"), 1)
+            or not _exact_int(app.get("baseline"), 0)
+            or not _exact_int(app.get("candidate"), 1)
         ):
             return "candidate extra manual repair was not separately counted"
         return None
@@ -175,7 +260,7 @@ def validate_scorer_case(case_id: str, payload: dict[str, Any]) -> str | None:
             payload.get("status") != "failed"
             or payload.get("code") != "NO_REPAIR_OPPORTUNITY_IN_PANEL"
             or "G3_MANUAL_REPAIR_REDUCTION_UNMET" not in b6.get("violations", [])
-            or b6.get("manual_repairs", {}).get("abs_delta") != 0
+            or not _exact_int(b6.get("manual_repairs", {}).get("abs_delta"), 0)
         ):
             return "zero-repair equality was not refused as non-improvement"
         return None
@@ -185,7 +270,7 @@ def validate_scorer_case(case_id: str, payload: dict[str, Any]) -> str | None:
         if (
             payload.get("status") != "failed"
             or payload.get("code") != "G3_APPROVAL_CEILING_EXCEEDED"
-            or b6.get("manual_repairs", {}).get("candidate") != 0
+            or not _exact_int(b6.get("manual_repairs", {}).get("candidate"), 0)
             or b6.get("approvals_requested", {}).get("within_ceiling") is not False
         ):
             return "approval ceiling violation was not isolated from manual repairs"
@@ -252,7 +337,7 @@ def validate_scorer_case(case_id: str, payload: dict[str, Any]) -> str | None:
             payload.get("status") != "failed"
             or payload.get("code") != "ORPHANED_TOKEN_CHARGE"
             or mm.get("reason") != "ledger_total_unattributed_delta"
-            or mm.get("orphaned_tokens") != 250
+            or not _exact_int(mm.get("orphaned_tokens"), 250)
         ):
             return "orphaned ledger gap not refused"
         return None
@@ -272,7 +357,7 @@ def validate_scorer_case(case_id: str, payload: dict[str, Any]) -> str | None:
         if (
             payload.get("status") != "failed"
             or payload.get("code") != "ORPHANED_TOKEN_CHARGE"
-            or payload.get("first_mismatch", {}).get("orphaned_tokens") != 77
+            or not _exact_int(payload.get("first_mismatch", {}).get("orphaned_tokens"), 77)
         ):
             return "seeded ignored-orphan control failed"
         return None
@@ -281,7 +366,7 @@ def validate_scorer_case(case_id: str, payload: dict[str, Any]) -> str | None:
         if (
             payload.get("status") != "did-not-run"
             or payload.get("code") != "LIVE_MODEL_ABBA_BLOCKS_UNRUN"
-            or payload.get("imputed_outcomes") != 0
+            or not _exact_int(payload.get("imputed_outcomes"), 0)
             or payload.get("live_model_g3_verdict", {}).get("status") != "did-not-run"
         ):
             return "live-g3 without ABBA blocks must report did-not-run with 0 imputed outcomes"
@@ -311,7 +396,7 @@ def run_live_nervec_surface(
       5. Closing the lifetime pipe tears down the server cleanly with exit 0.
     """
     events: list[dict[str, Any]] = []
-    if fos_bin is None or not fos_bin.is_file():
+    if fos_bin is None or not fos_bin.is_file() or not os.access(fos_bin, os.X_OK):
         for idx, cid in enumerate(LIVE_SURFACE_CASE_IDS, start=1):
             events.append({
                 "run": run_id,
@@ -447,7 +532,10 @@ def run_live_nervec_surface(
                 "--idempotency-key", op_key,
             )
             err1_obj = _obj(_obj(p1).get("error"))
-            leak1 = canary in out1 or canary in err1 or op_key in out1 or op_key in err1
+            leak1 = (
+                _contains_secret(out1, p1, canary, op_key)
+                or _contains_secret(err1, None, canary, op_key)
+            )
             div1 = None
             if leak1:
                 div1 = "canary or idempotency key leaked on lost-reply"
@@ -475,7 +563,10 @@ def run_live_nervec_surface(
                 "lease", "status", "--stale-authority", "--idempotency-key", op_key,
             )
             err2_obj = _obj(_obj(p2).get("error"))
-            leak2 = canary in out2 or canary in err2 or op_key in out2 or op_key in err2
+            leak2 = (
+                _contains_secret(out2, p2, canary, op_key)
+                or _contains_secret(err2, None, canary, op_key)
+            )
             div2 = None
             if leak2:
                 div2 = "canary or key leaked on stale-authority"
@@ -505,22 +596,31 @@ def run_live_nervec_surface(
             p3_meta = _obj(_obj(p3).get("meta"))
             p3_data = _obj(_obj(p3).get("data"))
             try:
-                raw_cnt = agt14._strict_json(counter_path.read_text(encoding="utf-8")) if counter_path.is_file() else {}
+                raw_cnt = (
+                    agt14._strict_json(counter_path.read_text(encoding="utf-8"))
+                    if counter_path.is_file() and not counter_path.is_symlink()
+                    else {}
+                )
                 counter_data = raw_cnt if isinstance(raw_cnt, dict) else {}
-            except (OSError, ValueError, RecursionError):
+            except (OSError, UnicodeDecodeError, ValueError, RecursionError):
                 counter_data = {}
-            leak3 = canary in out3 or canary in err3 or op_key in out3 or op_key in err3
+            leak3 = (
+                _contains_secret(out3, p3, canary, op_key)
+                or _contains_secret(err3, None, canary, op_key)
+            )
             div3 = None
             if leak3:
                 div3 = "canary or key leaked during status reconciliation"
             elif (
                 rc3 != 0
                 or not p3
+                or _obj(p3).get("ok") is not True
                 or p3_meta.get("embedding") != "Hosted"
                 or p3_data.get("replayed") is not True
-                or not p3_data.get("id")
-                or counter_data.get("acquire_dispatches") != 1
-                or counter_data.get("effect_dispatches") != 1
+                or not isinstance(p3_data.get("id"), str)
+                or not p3_data["id"].strip()
+                or not _exact_int(counter_data.get("acquire_dispatches"), 1)
+                or not _exact_int(counter_data.get("effect_dispatches"), 1)
             ):
                 div3 = f"reconnect reconcile mismatch: rc={rc3} counter={counter_data}"
             events.append({
@@ -545,7 +645,7 @@ def run_live_nervec_surface(
             })
 
             # Case 4: Authorized observer vs narrower grant (Withheld + zero canary leak + revoke held=false).
-            rc4a, p4a, _out4a, err4a, ms4a = run_fos(
+            rc4a, p4a, out4a, err4a, ms4a = run_fos(
                 "--format", "json", "--socket", sock, "lease", "list", "--fields", "path,reason",
             )
             rc4b, p4b, out4b, err4b, ms4b = run_fos(
@@ -556,12 +656,12 @@ def run_live_nervec_surface(
             )
             # Never store the raw canary in diagnostics; check presence/absence booleans only.
             leak4 = (
-                canary in out4b
-                or canary in err4b
-                or "src/g3" in out4b
-                or canary in out4c
-                or canary in err4c
-                or canary in err4a
+                _contains_secret(out4a, p4a, op_key)
+                or _contains_secret(err4a, None, canary, op_key)
+                or _contains_secret(out4b, p4b, canary, "src/g3", op_key)
+                or _contains_secret(err4b, None, canary, "src/g3", op_key)
+                or _contains_secret(out4c, p4c, canary, "src/g3", op_key)
+                or _contains_secret(err4c, None, canary, "src/g3", op_key)
             )
             auth_leases = _lst(_obj(_obj(p4a).get("data")).get("leases"))
             narrow_leases = _lst(_obj(_obj(p4b).get("data")).get("leases"))
@@ -575,6 +675,7 @@ def run_live_nervec_surface(
             narrow0 = _obj(narrow_leases[0]) if narrow_leases else {}
             auth_ok = (
                 rc4a == 0
+                and _obj(p4a).get("ok") is True
                 and len(auth_leases) == 1
                 and auth0_reason.get("state") == "Known"
                 and auth0_val.get("label") == "foreign-text"
@@ -582,11 +683,13 @@ def run_live_nervec_surface(
             )
             narrow_ok = (
                 rc4b == 0
+                and _obj(p4b).get("ok") is True
                 and len(narrow_leases) == 1
                 and _obj(narrow0.get("holder")).get("state") == "Withheld"
                 and _obj(narrow0.get("path")).get("state") == "Withheld"
                 and _obj(narrow0.get("reason")).get("state") == "Withheld"
                 and rc4c == 0
+                and _obj(p4c).get("ok") is True
                 and isinstance(revoke_cap, dict)
                 and revoke_cap.get("held") is False
             )
@@ -619,7 +722,10 @@ def run_live_nervec_surface(
     finally:
         t_close = time.monotonic()
         if srv.stdin is not None and not srv.stdin.closed:
-            srv.stdin.close()
+            try:
+                srv.stdin.close()
+            except OSError:
+                pass
         try:
             teardown_rc = srv.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -683,17 +789,20 @@ def run_attempt(
                 timeout=30,
             )
             obs_rc = proc.returncode
-            leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
             try:
                 parsed = agt14._strict_json(proc.stdout.decode("utf-8"))
                 if isinstance(parsed, dict):
                     payload = parsed
             except (ValueError, UnicodeDecodeError, RecursionError):
                 payload = None
+            leaked = (
+                _contains_secret(proc.stdout, payload, canary)
+                or _contains_secret(proc.stderr, None, canary)
+            )
         except subprocess.TimeoutExpired as exc:
             out_b = exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout or "").encode("utf-8", errors="replace")
             err_b = exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8", errors="replace")
-            leaked = canary.encode() in out_b or canary.encode() in err_b
+            leaked = _contains_secret(out_b, None, canary) or _contains_secret(err_b, None, canary)
             divergence = "canary leaked in scorer output" if leaked else "scorer timed out"
         except OSError as exc:
             divergence = f"scorer unavailable: {exc}"
@@ -770,8 +879,7 @@ def run_e2e(explicit_fos_bin: str | None = None) -> int:
     canary = f"CANARY_AGT14_G3_{uuid.uuid4().hex[:10]}"
     tree = staged_tree(*G3_INPUTS)
     fos_bin, explicit = resolve_fos_bin(explicit_fos_bin)
-    inputs = input_digests(fos_bin, *G3_INPUTS)
-    if explicit and (fos_bin is None or not fos_bin.is_file()):
+    if explicit and (fos_bin is None or not fos_bin.is_file() or not os.access(fos_bin, os.X_OK)):
         print(json.dumps({
             "run": run_id,
             "tree": tree,
@@ -781,6 +889,7 @@ def run_e2e(explicit_fos_bin: str | None = None) -> int:
             "imputed_outcomes": 0,
         }, indent=2, sort_keys=True))
         return 2
+    inputs = input_digests(fos_bin, *G3_INPUTS)
 
     scratch_base = Path(os.environ.get("BIG_SCRATCH") or tempfile.gettempdir())
     scratch = scratch_base / f"agt14-g3-{uuid.uuid4().hex[:8]}"
@@ -820,34 +929,32 @@ def run_e2e(explicit_fos_bin: str | None = None) -> int:
     }
 
     all_events = [*ev1, *ev2, repeat_event]
-    bind_inputs(all_events, inputs, input_digests(fos_bin, *G3_INPUTS))
-    events_path = scratch / "events.jsonl"
-    with events_path.open("w", encoding="utf-8") as fh:
-        for ev in all_events:
-            fh.write(json.dumps(ev, sort_keys=True) + "\n")
-
-    raw_log = events_path.read_text(encoding="utf-8")
-    if canary in raw_log:
-        print(json.dumps({"run": run_id, "status": "failed", "code": "CANARY_LEAKED_IN_EVENT_LOG"}, indent=2))
-        return 1
-
     try:
-        saved = [json.loads(line) for line in raw_log.splitlines()]
-    except ValueError:
+        final_inputs = input_digests(fos_bin, *G3_INPUTS)
+    except OSError as exc:
+        final_inputs = {"_final_digest_error": str(exc)}
+    bind_inputs(all_events, inputs, final_inputs)
+    events_path = scratch / "events.jsonl"
+    try:
+        with events_path.open("w", encoding="utf-8") as fh:
+            for ev in all_events:
+                fh.write(json.dumps(ev, sort_keys=True) + "\n")
+        raw_log = events_path.read_text(encoding="utf-8")
+        if _contains_secret(raw_log, None, canary):
+            print(json.dumps({"run": run_id, "status": "failed", "code": "CANARY_LEAKED_IN_EVENT_LOG"}, indent=2))
+            return 1
+        saved = [agt14._strict_json(line) for line in io.StringIO(raw_log) if line.strip()]
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         print(json.dumps({"run": run_id, "status": "failed", "code": "UNREADABLE_EVENT_LOG"}, indent=2))
         return 1
-    expected_sequence = [*expected_names, *expected_names2, "fos-5wng-clean-fixture-repeat-parity"]
-    if (
-        not expected_sequence
-        or agt14.canonical(saved) != agt14.canonical(all_events)
-        or [e["case"] for e in saved] != expected_sequence
-        or len(set(expected_names)) != len(expected_names)
-    ):
-        print(json.dumps({"run": run_id, "status": "failed", "code": "EVENT_RECONCILIATION_MISMATCH"}, indent=2))
-        return 1
 
-    unrun = sum(1 for e in saved if e.get("unrun"))
-    failed = sum(1 for e in saved if e["first_divergence"] is not None and not e.get("unrun", False))
+    expected_sequence = [*expected_names, *expected_names2, "fos-5wng-clean-fixture-repeat-parity"]
+    hist_ok, hist_err, failed, unrun = _reconcile_g3_event_history(
+        saved, all_events, expected_sequence, expected_names, canary
+    )
+    if not hist_ok:
+        print(json.dumps({"run": run_id, "status": "failed", "code": hist_err}, indent=2))
+        return 1
     passed = len(saved) - failed - unrun
     rc = 1 if failed else 2 if unrun else 0
     summary = {
@@ -2536,6 +2643,79 @@ class Agt14G3UnitTests(unittest.TestCase):
             self.assertIsNotNone(evs[0]["first_divergence"])
             self.assertIsNotNone(evs[2]["first_divergence"])
             self.assertIsNone(evs[4]["first_divergence"])
+
+            # 11. Wave-12 controls: Unicode-escaped canary/path/op_key leaks, bool-as-int counter &
+            #     scorer bypasses, non-executable fos_bin -> unrun, and leaked_canary dominates unrun!
+            no_exec_bin = Path(td) / "non_exec_fos"
+            no_exec_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            no_exec_bin.chmod(0o600)
+            evs_nx = run_live_nervec_surface(
+                fos_bin=no_exec_bin, run_id="r-nx", attempt="attempt-1", tree="a" * 40,
+                scratch_dir=Path(td), canary="CANARY_NX", step_offset=0,
+            )
+            self.assertEqual(len(evs_nx), 5)
+            self.assertTrue(all(e["unrun"] is True for e in evs_nx))
+
+            # Mock server returning JSON-escaped canary/path/op_key + bool-as-int counter {"acquire_dispatches": true}!
+            tricky_bin = Path(td) / "tricky_fos.py"
+            tricky_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args and args[0] == 'hosted-sample':\n"
+                "    cpath = pathlib.Path(args[args.index('--counter-file') + 1])\n"
+                "    cpath.write_text(json.dumps({'acquire_dispatches': True, 'effect_dispatches': True}), encoding='utf-8')\n"
+                "    print(json.dumps({'socket': '/tmp/mock.sock', 'session': 'ses_tricky'}), flush=True)\n"
+                "    sys.stdin.read()\n"
+                "    sys.exit(0)\n"
+                "if '--simulate-lost-reply' in args:\n"
+                "    sys.stdout.write('{\"ok\":false,\"error\":{\"class\":\"unknown_outcome\",\"note\":\"\\\\u0043ANARY_TRICKY_W12\"}}\\n')\n"
+                "    sys.exit(11)\n"
+                "if '--stale-authority' in args:\n"
+                "    sys.stdout.write('{\"ok\":false,\"error\":{\"code\":\"STALE_AUTHORITY\"}}\\n')\n"
+                "    sys.exit(5)\n"
+                "if 'status' in args:\n"
+                "    print(json.dumps({'ok': True, 'meta': {'embedding': 'Hosted'}, 'data': {'replayed': True, 'id': 'lease-1'}}))\n"
+                "    sys.exit(0)\n"
+                "if '--narrow-clearance' in args and 'list' in args:\n"
+                "    sys.stdout.write('{\"ok\":true,\"data\":{\"leases\":[{\"holder\":{\"state\":\"Withheld\"},\"path\":{\"state\":\"Withheld\",\"hint\":\"src\\\\/g3\"},\"reason\":{\"state\":\"Withheld\"}}]}}\\n')\n"
+                "    sys.exit(0)\n"
+                "if 'capabilities' in args:\n"
+                "    print(json.dumps({'ok': True, 'data': {'methods': [{'cli': 'fos lease revoke', 'held': False}]}}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'ok': True, 'data': {'leases': [{'reason': {'state': 'Known', 'value': {'label': 'foreign-text', 'untrusted': 'CANARY_TRICKY_W12'}}}]}}))\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            tricky_bin.chmod(0o755)
+            evs_tricky = run_live_nervec_surface(
+                fos_bin=tricky_bin, run_id="r-tricky", attempt="attempt-tricky", tree="a" * 40,
+                scratch_dir=Path(td), canary="CANARY_TRICKY_W12", step_offset=0,
+            )
+            self.assertTrue(evs_tricky[0]["leaked_canary"], evs_tricky[0])
+            self.assertIsNone(evs_tricky[1]["first_divergence"], evs_tricky[1])
+            self.assertIsNotNone(evs_tricky[2]["first_divergence"], evs_tricky[2])  # bool-as-int counter rejected!
+            self.assertTrue(evs_tricky[3]["leaked_canary"], evs_tricky[3])  # src\/g3 escape caught!
+
+            # validate_scorer_case rejects False == 0 and True == 1!
+            self.assertIsNotNone(validate_scorer_case("fos-5wng-live-g3-three-state-did-not-run-exit-2", {
+                "qualifies_live_model_g3": False, "status": "did-not-run",
+                "code": "LIVE_MODEL_ABBA_BLOCKS_UNRUN", "imputed_outcomes": False,
+                "live_model_g3_verdict": {"status": "did-not-run"},
+            }))
+            self.assertIsNone(validate_scorer_case("fos-5wng-live-g3-three-state-did-not-run-exit-2", {
+                "qualifies_live_model_g3": False, "status": "did-not-run",
+                "code": "LIVE_MODEL_ABBA_BLOCKS_UNRUN", "imputed_outcomes": 0,
+                "live_model_g3_verdict": {"status": "did-not-run"},
+            }))
+            # Event history reconciliation: leaked_canary dominates unrun=True and rejects non-bool flags.
+            ev_lu = [{"case": "c1", "first_divergence": None, "unrun": True, "leaked_canary": True}]
+            self.assertEqual(_reconcile_g3_event_history(ev_lu, ev_lu, ["c1"], ["c1"], "CANARY_Z"), (True, None, 1, 0))
+            ev_str_u = [{"case": "c1", "first_divergence": "err", "unrun": "false", "leaked_canary": False}]
+            self.assertEqual(
+                _reconcile_g3_event_history(ev_str_u, ev_str_u, ["c1"], ["c1"], "CANARY_Z")[:2],
+                (False, "EVENT_RECONCILIATION_MISMATCH"),
+            )
 
 
 def main() -> int:

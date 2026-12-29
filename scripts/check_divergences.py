@@ -190,6 +190,8 @@ def check_fos_reference_independence(crate_dir: Path = REF_CRATE) -> list[dict[s
     """Enforce plan §29.3: `fos-reference` has zero dependencies and zero Nucleus imports."""
     findings: list[dict[str, str]] = []
     cargo_toml = crate_dir / "Cargo.toml"
+    if cargo_toml.is_symlink():
+        return [dict(code="ForbiddenSymlink", detail=f"symlink Cargo.toml forbidden: {cargo_toml}")]
     if not cargo_toml.is_file():
         return [dict(code="MissingCargoToml", detail=str(cargo_toml))]
     try:
@@ -219,10 +221,51 @@ def check_fos_reference_independence(crate_dir: Path = REF_CRATE) -> list[dict[s
                             detail=f"target.{cfg_name}.{section} must be empty in fos-reference, found {sorted(deps)}",
                         )
                     )
+    # Reject manifest path smuggling (e.g. [lib] path = "../../nucleus/...", build = "...").
+    pkg = manifest.get("package")
+    if isinstance(pkg, dict) and isinstance(pkg.get("build"), str):
+        build_path = pkg["build"]
+        if ".." in Path(build_path).parts or "nucleus" in build_path.lower():
+            findings.append(
+                dict(
+                    code="ForbiddenNucleusImport",
+                    detail=f"Cargo.toml package.build escapes crate or names nucleus: {build_path!r}",
+                )
+            )
+    for sec_name in ("lib", "bin", "test", "bench", "example"):
+        sec = manifest.get(sec_name)
+        entries = sec if isinstance(sec, list) else ([sec] if isinstance(sec, dict) else [])
+        for entry in entries:
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                p_str = entry["path"]
+                if ".." in Path(p_str).parts or "nucleus" in p_str.lower():
+                    findings.append(
+                        dict(
+                            code="ForbiddenNucleusImport",
+                            detail=f"Cargo.toml {sec_name}.path escapes crate or names nucleus: {p_str!r}",
+                        )
+                    )
+
+    path_smuggle_re = re.compile(
+        r"""(?:#\s*\[\s*path\s*=\s*(?:r#*)?"([^"]+)"|include(?:_str|_bytes)?!\s*\(\s*(?:r#*)?"([^"]+)")"""
+    )
     for rs_path in sorted(crate_dir.rglob("*.rs")):
         if "target" in rs_path.parts:
             continue
-        cleaned = strip_rust_comments_and_strings(rs_path.read_text(encoding="utf-8"))
+        if rs_path.is_symlink():
+            findings.append(
+                dict(
+                    code="ForbiddenSymlink",
+                    detail=f"fos-reference contains symlinked Rust source: {rs_path}",
+                )
+            )
+            continue
+        try:
+            raw_rs = rs_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            findings.append(dict(code="UnreadableSource", detail=f"{rs_path}: {exc}"))
+            continue
+        cleaned = strip_rust_comments_and_strings(raw_rs)
         if re.search(r"\bfos_nucleus\w*\b", cleaned):
             findings.append(
                 dict(
@@ -230,6 +273,18 @@ def check_fos_reference_independence(crate_dir: Path = REF_CRATE) -> list[dict[s
                     detail=f"fos-reference file references Nucleus code: {rs_path}",
                 )
             )
+        # Strip only comments (preserving string literals) so #[path = "..."] / include!("...") cannot smuggle Nucleus!
+        no_line_comments = re.sub(r"//[^\n]*", "", raw_rs)
+        no_comments = re.sub(r"/\*.*?\*/", "", no_line_comments, flags=re.DOTALL)
+        for m in path_smuggle_re.finditer(no_comments):
+            target_path = m.group(1) or m.group(2) or ""
+            if ".." in Path(target_path).parts or "nucleus" in target_path.lower():
+                findings.append(
+                    dict(
+                        code="ForbiddenNucleusImport",
+                        detail=f"fos-reference file smuggles external path {target_path!r}: {rs_path}",
+                    )
+                )
     return findings
 
 
@@ -239,7 +294,7 @@ def parse_cargo_test_log(log_text: str, target_stem: str = "divergences") -> dic
     Cargo runs test harnesses serially, while RCH may emit stdout result blocks separately from
     stderr `Running ...` / `Doc-tests ...` banners. Pairing banners with `running N tests` blocks
     by ordinal handles both interleaved local logs and split-stream RCH logs cleanly and fails
-    closed on malformed, missing, failed, or ignored runs.
+    closed on malformed, missing, failed, filtered, or ignored runs.
     """
     banner_re = re.compile(r"^\s*Running (.+) \(.*/([\w-]+)-[0-9a-f]+\)\s*$")
     doctest_re = re.compile(r"^\s*Doc-tests\s+\S+")
@@ -247,6 +302,7 @@ def parse_cargo_test_log(log_text: str, target_stem: str = "divergences") -> dic
     case_re = re.compile(r"^test ([A-Za-z0-9_:]+) \.\.\. (ok|FAILED|ignored.*)$")
     result_re = re.compile(
         r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;"
+        r"(?:\s*\d+ measured;\s*(\d+) filtered out;)?"
     )
 
     banners: list[str] = []
@@ -271,6 +327,7 @@ def parse_cargo_test_log(log_text: str, target_stem: str = "divergences") -> dic
                 summary_passed=None,
                 summary_failed=0,
                 summary_ignored=0,
+                summary_filtered=0,
             )
         elif m := case_re.match(line):
             if current is None:
@@ -287,12 +344,14 @@ def parse_cargo_test_log(log_text: str, target_stem: str = "divergences") -> dic
                 current["summary_passed"] = int(m.group(2))
                 current["summary_failed"] = int(m.group(3))
                 current["summary_ignored"] = int(m.group(4))
+                current["summary_filtered"] = int(m.group(5)) if m.group(5) is not None else 0
                 if (
                     current["declared_tests"]
                     != current["summary_passed"] + current["summary_failed"] + current["summary_ignored"]
                     or len(current["passed_tests"]) != current["summary_passed"]
                     or len(current["failed_or_ignored"])
                     != current["summary_failed"] + current["summary_ignored"]
+                    or current["summary_filtered"] != 0
                 ):
                     malformed = True
                 blocks.append(current)
@@ -678,6 +737,15 @@ def validate_differential_campaign(
                 dict(code="InvalidStepsPerSeed", detail=f"page={page}: steps_per_seed={payload['steps_per_seed']!r}")
             )
             continue
+        if "target" in payload and payload["target"] != "fos-nucleus-object+fos-nucleus-region":
+            granule_verdicts[page] = "failed"
+            errors.append(
+                dict(
+                    code="UnexpectedTarget",
+                    detail=f"page={page}: unexpected target={payload['target']!r}",
+                )
+            )
+            continue
         if "permitted_divergences" in payload and payload["permitted_divergences"] != []:
             granule_verdicts[page] = "failed"
             errors.append(
@@ -1003,6 +1071,15 @@ subject_gate = "G1 (FRM.06)"
         self.assertTrue(r_mismatch["log_summary"]["malformed"])
         self.assertIn("ZeroOrFailedTestSummary", {e["code"] for e in r_mismatch["errors"]})
 
+        # Filtered test runs (`1 filtered out`) must fail closed as malformed!
+        filtered_log = self.full_log.replace("0 filtered out", "1 filtered out", 1)
+        r_filt = validate_registry(
+            self.registry_toml, {"divergences": self.div_tests}, cargo_test_log=filtered_log
+        )
+        self.assertEqual(r_filt["status"], "failed")
+        self.assertTrue(r_filt["log_summary"]["malformed"])
+        self.assertIn("ZeroOrFailedTestSummary", {e["code"] for e in r_filt["errors"]})
+
     def test_seeded_control_unregistered_differential_divergence_fails(self) -> None:
         p4k = _sample_campaign_payload(4096)
         p16k = _sample_campaign_payload(16384)
@@ -1144,6 +1221,47 @@ subject_gate = "G1 (FRM.06)"
                 ])
             self.assertEqual(rc_clean, 2)
 
+            # Swapped --refine-4k-json (16384) and --refine-16k-json (4096) must fail with exit 1!
+            p16_clean = Path(td) / "r16k_clean.json"
+            p16_clean.write_text(json.dumps(p16k), encoding="utf-8")
+            buf_swap = io.StringIO()
+            with contextlib.redirect_stdout(buf_swap):
+                rc_swap = main([
+                    "--registry", str(REGISTRY_PATH),
+                    "--test-file", str(DIVERGENCE_TEST_FILE),
+                    "--refine-4k-json", str(p16_clean),
+                    "--refine-16k-json", str(p4_clean),
+                ])
+            self.assertEqual(rc_swap, 1)
+
+            # Deeply nested JSON (RecursionError) must fail cleanly with exit 1 (no crash).
+            deep_path = Path(td) / "deep.json"
+            deep_path.write_text("[" * 1500 + "]" * 1500, encoding="utf-8")
+            buf_deep = io.StringIO()
+            with contextlib.redirect_stdout(buf_deep):
+                rc_deep = main([
+                    "--registry", str(REGISTRY_PATH),
+                    "--test-file", str(DIVERGENCE_TEST_FILE),
+                    "--refine-4k-json", str(deep_path),
+                    "--refine-16k-json", str(p16_clean),
+                ])
+            self.assertEqual(rc_deep, 1)
+
+            # Smuggled #[path = "../../nucleus/..."] and symlinked .rs files fail independence check!
+            fake_crate = Path(td) / "fake-ref"
+            (fake_crate / "src").mkdir(parents=True)
+            (fake_crate / "Cargo.toml").write_text('[package]\nname = "fos-reference"\nversion = "0.1.0"\n', encoding="utf-8")
+            (fake_crate / "src" / "lib.rs").write_text('#[path = "../../nucleus/fos-nucleus-object/src/lib.rs"] mod stolen;\n', encoding="utf-8")
+            smuggle_codes = {f["code"] for f in check_fos_reference_independence(fake_crate)}
+            self.assertIn("ForbiddenNucleusImport", smuggle_codes)
+
+            sym_crate = Path(td) / "sym-ref"
+            (sym_crate / "src").mkdir(parents=True)
+            (sym_crate / "Cargo.toml").write_text('[package]\nname = "fos-reference"\nversion = "0.1.0"\n', encoding="utf-8")
+            (sym_crate / "src" / "link.rs").symlink_to(fake_crate / "src" / "lib.rs")
+            sym_codes = {f["code"] for f in check_fos_reference_independence(sym_crate)}
+            self.assertIn("ForbiddenSymlink", sym_codes)
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1195,8 +1313,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    registry_toml = args.registry.read_text(encoding="utf-8")
-    div_source = args.test_file.read_text(encoding="utf-8")
+    try:
+        registry_toml = args.registry.read_text(encoding="utf-8")
+        div_source = args.test_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(json.dumps(dict(status="failed", error=f"failed to read registry or test file: {exc}"), indent=2))
+        return 1
     div_tests = discover_rust_tests(div_source)
 
     missing_inputs: list[str] = []
@@ -1205,7 +1327,11 @@ def main(argv: list[str] | None = None) -> int:
         if not args.test_log.is_file():
             missing_inputs.append(f"missing test log {args.test_log}")
         else:
-            test_log_text = args.test_log.read_text(encoding="utf-8")
+            try:
+                test_log_text = args.test_log.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                print(json.dumps(dict(status="failed", error=f"failed to read test log: {exc}"), indent=2))
+                return 1
 
     reg_report = validate_registry(
         registry_toml, {"divergences": div_tests}, cargo_test_log=test_log_text
@@ -1229,13 +1355,27 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(f"non-finite JSON constant {token!r}")
 
             try:
-                return json.loads(
+                parsed = json.loads(
                     path.read_text(encoding="utf-8"),
                     object_pairs_hook=_unique,
                     parse_constant=_reject_const,
                 )
-            except json.JSONDecodeError as exc:
+            except (json.JSONDecodeError, RecursionError) as exc:
                 raise ValueError(f"malformed JSON: {exc}") from exc
+            stack: list[tuple[object, int]] = [(parsed, 0)]
+            while stack:
+                node, depth = stack.pop()
+                if depth > 128:
+                    raise ValueError("JSON nesting depth exceeds 128")
+                if isinstance(node, dict):
+                    for val in node.values():
+                        if isinstance(val, (dict, list)):
+                            stack.append((val, depth + 1))
+                elif isinstance(node, list):
+                    for item in node:
+                        if isinstance(item, (dict, list)):
+                            stack.append((item, depth + 1))
+            return parsed
 
         loaded_partials: list[tuple[int, dict[str, object]]] = []
         for label, expected_page, p in (
@@ -1249,9 +1389,14 @@ def main(argv: list[str] | None = None) -> int:
                     loaded = _load_strict(p)
                     if not isinstance(loaded, dict):
                         raise ValueError("campaign payload must be a JSON object")
+                    if type(loaded.get("page_size")) is not int or loaded["page_size"] != expected_page:
+                        raise ValueError(
+                            f"--refine-{label}-json declared page_size={loaded.get('page_size')!r}, expected {expected_page}"
+                        )
                     loaded_partials.append((expected_page, loaded))
                 except (OSError, UnicodeDecodeError, ValueError) as exc:
-                    campaign_invalid_error = f"invalid refine campaign JSON ({label}): {exc}"
+                    if campaign_invalid_error is None:
+                        campaign_invalid_error = f"invalid refine campaign JSON ({label}): {exc}"
 
         if campaign_invalid_error is None and len(loaded_partials) == 2:
             campaign_payloads = [payload for _, payload in loaded_partials]

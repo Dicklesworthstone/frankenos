@@ -1,6 +1,7 @@
 """Independent LAB.11/LAB.04 expectations and runner for fos-oracle-readiness."""
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -62,13 +63,40 @@ def _reject_constant(token):
     raise Invalid(f"non-finite JSON constant {token!r}")
 
 
+def _enforce_json_depth(raw: str, max_depth: int = 128) -> None:
+    if raw.count("{") + raw.count("[") <= max_depth:
+        return
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in raw:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise Invalid(f"JSON nesting depth exceeded {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
 def decode(raw):
     if len(raw) > 65536:
         raise Invalid("report exceeds 64 KiB")
     if not raw.strip():
         raise Unavailable("no observations")
     try:
-        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=_reject_constant)
+        text = raw.decode("utf-8")
+        _enforce_json_depth(text)
+        return json.loads(text, object_pairs_hook=unique, parse_constant=_reject_constant)
     except Invalid:
         raise
     except (ValueError, RecursionError) as exc:
@@ -149,6 +177,8 @@ CONTROLS = {
 
 
 def validate_controls(report, unit, page):
+    if type(page) is not int or page not in PAGES or not isinstance(report, dict):
+        raise Invalid("invalid LAB.04 report or page")
     base = dict(status="passed", evidence_class="Simulated", unit=unit, page_size=page)
     if unit == "fos-vfw-pos":
         check_fields(report, dict(base, unit="fos-vfw", control="foreign-reference-survival"))
@@ -177,17 +207,59 @@ def validate_controls(report, unit, page):
 
 
 def _contains_canary_obj(obj, needles):
-    if isinstance(obj, str):
-        return any(n in obj for n in needles)
-    if isinstance(obj, dict):
-        return any(_contains_canary_obj(k, needles) or _contains_canary_obj(v, needles) for k, v in obj.items())
-    if isinstance(obj, (list, tuple)):
-        return any(_contains_canary_obj(item, needles) for item in obj)
+    active = tuple(n for n in needles if n)
+    if not active:
+        return False
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if any(n in cur for n in active):
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _blob_contains_canary(blob, str_needles):
+    active = tuple(n for n in str_needles if n)
+    if not blob or not active:
+        return False
+    if isinstance(blob, bytes):
+        if any(n.encode("utf-8") in blob for n in active):
+            return True
+        text = blob.decode("utf-8", errors="replace")
+    else:
+        text = blob
+    if any(n in text for n in active):
+        return True
+    if "\\u" in text or "\\U" in text or "\\/" in text:
+        try:
+            if _contains_canary_obj(json.loads(text), active):
+                return True
+        except (ValueError, RecursionError):
+            for line in io.StringIO(text):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                starts = [i for i in (stripped.find("{"), stripped.find("[")) if i != -1]
+                if not starts:
+                    continue
+                try:
+                    if _contains_canary_obj(json.loads(stripped[min(starts):]), active):
+                        return True
+                except (ValueError, RecursionError):
+                    pass
     return False
 
 
 def inspect_output(rc, stdout, stderr, canary, unit, page, replays, extra_canaries=()):
-    if canary in stdout or canary in stderr:
+    str_needles = tuple(n for n in (canary.decode("utf-8", errors="replace"), *extra_canaries) if n)
+    if _blob_contains_canary(stdout, str_needles) or _blob_contains_canary(stderr, str_needles):
         raise Invalid("canary leaked")
     expected_exit = 2 if page == 8192 else 0
     if rc == 2 and expected_exit == 0:
@@ -195,13 +267,14 @@ def inspect_output(rc, stdout, stderr, canary, unit, page, replays, extra_canari
     if rc != expected_exit:
         if rc == 1 and unit == "lab11-trace" and stdout.strip():
             failure = decode(stdout)
+            if _contains_canary_obj(failure, str_needles):
+                raise Invalid("canary leaked")
             if isinstance(failure, dict) and isinstance(failure.get("message"), str):
                 step = re.match(r"step ([1-9]|1[0-5])[: ]", failure["message"])
                 if step:
                     raise Invalid("reporter rejected transition", int(step[1]))
         raise Invalid("unexpected exit")
     report = decode(stdout)
-    str_needles = [canary.decode("utf-8", errors="replace"), *extra_canaries]
     if _contains_canary_obj(report, str_needles):
         raise Invalid("canary leaked")
     if page == 8192:
@@ -228,9 +301,7 @@ def execute_case(binary, unit, page, replays, event, gate_canary=None):
     args = [unit] if unit == "lab11-trace" else ["lab04-row", unit]
     command = [str(binary), *args, "--page-size", str(page)]
     canary = f"CANARY_{uuid.uuid4().hex}"
-    needles = [canary.encode("utf-8")]
-    if gate_canary:
-        needles.append(gate_canary.encode("utf-8"))
+    str_needles = (canary, gate_canary) if gate_canary else (canary,)
     child_env = dict(os.environ)
     child_env.pop("FOS_LAB04_RUN", None)
     child_env["FOS_LAB11_CANARY_TOKEN"] = canary
@@ -247,7 +318,7 @@ def execute_case(binary, unit, page, replays, event, gate_canary=None):
     start = time.monotonic()
     try:
         result = subprocess.run(command, capture_output=True, timeout=30, env=child_env, check=False)
-        leaked = any(_raw_contains(s, n) for s in (result.stdout, result.stderr) for n in needles)
+        leaked = _blob_contains_canary(result.stdout, str_needles) or _blob_contains_canary(result.stderr, str_needles)
         event["leaked_canary"] = leaked
         event["observed"].update(exit=result.returncode, stdout_sha256=digest(result.stdout))
         if leaked:
@@ -259,11 +330,13 @@ def execute_case(binary, unit, page, replays, event, gate_canary=None):
         event["observed"].update(report)
         event["status"] = "passed"
     except Invalid as exc:
+        if str(exc) == "canary leaked":
+            event["leaked_canary"] = True
         event.update(status="failed", first_divergence=str(exc), first_mismatch_step=exc.step or None)
     except Unavailable as exc:
         event.update(status="did-not-run", first_divergence=str(exc))
     except subprocess.TimeoutExpired as exc:
-        leaked = any(_raw_contains(s, n) for s in (exc.stdout, exc.stderr) for n in needles)
+        leaked = _blob_contains_canary(exc.stdout, str_needles) or _blob_contains_canary(exc.stderr, str_needles)
         event["leaked_canary"] = leaked
         if leaked:
             event.update(status="failed", first_divergence="canary leaked")
@@ -279,7 +352,10 @@ def run_suite(lab, cases, args):
     binary = args.bin.resolve()
     binary_hash = digest(binary.read_bytes()) if binary.is_file() else None
     raw_lab04_run = os.getenv("FOS_LAB04_RUN") if lab == "lab04" else None
-    gate_run = str(uuid.UUID(raw_lab04_run)) if raw_lab04_run else None
+    try:
+        gate_run = str(uuid.UUID(raw_lab04_run)) if raw_lab04_run else None
+    except ValueError as exc:
+        raise Invalid("invalid FOS_LAB04_RUN") from exc
     gate_canary = hashlib.sha256(gate_run.encode("utf-8")).hexdigest() if gate_run else None
     events, replays = [], {}
     for i, (name, unit, page) in enumerate(cases, 1):
@@ -306,7 +382,7 @@ def run_suite(lab, cases, args):
             raise Invalid("reporter changed during run")
     if gate_canary:
         for ev in events:
-            if gate_canary in json.dumps(ev):
+            if _contains_canary_obj(ev, (gate_canary,)) or _blob_contains_canary(json.dumps(ev), (gate_canary,)):
                 ev["leaked_canary"] = True
                 ev["status"] = "failed"
                 if not ev.get("first_divergence"):

@@ -236,16 +236,13 @@ def tracked_lockfiles(repo: Path, timeout_s: int = 60) -> tuple[list[str] | None
         detail = proc.stderr.decode(errors="replace").strip()[:300]
         return None, f"git ls-files failed for {repo} (exit {proc.returncode}): {detail}"
     raw_items = [item.decode("utf-8", errors="surrogateescape") for item in proc.stdout.split(b"\0") if item]
-    locks = sorted(
-        {
-            rel
-            for rel in raw_items
-            if Path(rel).name == "Cargo.lock" and (repo / rel).is_file()
-        }
-    )
-    if not locks:
+    tracked = sorted({rel for rel in raw_items if Path(rel).name == "Cargo.lock"})
+    if not tracked:
         return None, "zero tracked Cargo.lock files found in repository"
-    return locks, None
+    missing = [rel for rel in tracked if not (repo / rel).is_file()]
+    if missing:
+        return None, f"tracked Cargo.lock file(s) missing on disk: {', '.join(missing)}"
+    return tracked, None
 
 
 def _is_placeholder_reason(reason: str) -> bool:
@@ -394,7 +391,8 @@ def load_exceptions(
     seen_keys: set[tuple[str, str | None, str, str | None, str | None]] = set()
 
     def register(exc: dict[str, Any]) -> None:
-        key = (exc["source"], exc["project"], exc["id"], exc["crate"], exc["lock"])
+        norm_crate = _norm_crate(exc["crate"]) if exc["crate"] is not None else None
+        key = (exc["source"], exc["project"], exc["id"], norm_crate, exc["lock"])
         if key in seen_keys:
             invalid.append(
                 {
@@ -458,9 +456,26 @@ def load_exceptions(
             )
         else:
             raw_projects = const_data.get("project", [])
-            if isinstance(raw_projects, list):
-                for proj in raw_projects:
+            if not isinstance(raw_projects, list):
+                invalid.append(
+                    {
+                        "code": "InvalidException",
+                        "source": "constellation.lock",
+                        "location": "constellation.lock:project",
+                        "message": "project must be an array of tables",
+                    }
+                )
+            else:
+                for p_idx, proj in enumerate(raw_projects, 1):
                     if not isinstance(proj, dict):
+                        invalid.append(
+                            {
+                                "code": "InvalidException",
+                                "source": "constellation.lock",
+                                "location": f"constellation.lock:project[{p_idx}]",
+                                "message": f"project[{p_idx}] must be a table",
+                            }
+                        )
                         continue
                     raw_exc = proj.get("advisory_exceptions")
                     if raw_exc is None:
@@ -555,10 +570,35 @@ def run_cargo_audit_on_lock(
     except ValueError as exc:
         detail = proc.stderr.strip()[:300]
         return None, f"invalid JSON from cargo-audit on {lock_path}: {exc} (stderr={detail!r})"
-    if not isinstance(data.get("vulnerabilities"), dict) or not isinstance(
-        data["vulnerabilities"].get("list"), list
-    ):
+    vuln_tbl = data.get("vulnerabilities")
+    if not isinstance(vuln_tbl, dict) or not isinstance(vuln_tbl.get("list"), list):
         return None, f"cargo-audit JSON missing vulnerabilities.list on {lock_path}"
+    vuln_list = vuln_tbl["list"]
+    if not all(isinstance(item, dict) for item in vuln_list):
+        return None, f"cargo-audit JSON has non-object entry in vulnerabilities.list on {lock_path}"
+    if "found" in vuln_tbl and (
+        not isinstance(vuln_tbl["found"], bool) or vuln_tbl["found"] != bool(vuln_list)
+    ):
+        return None, f"cargo-audit JSON vulnerabilities.found disagrees with list on {lock_path}"
+    if "count" in vuln_tbl and (
+        type(vuln_tbl["count"]) is not int or vuln_tbl["count"] != len(vuln_list)
+    ):
+        return None, f"cargo-audit JSON vulnerabilities.count disagrees with list on {lock_path}"
+    raw_warnings = data.get("warnings")
+    if raw_warnings is not None:
+        if not isinstance(raw_warnings, dict):
+            return None, f"cargo-audit JSON warnings must be an object on {lock_path}"
+        for kind, entries in raw_warnings.items():
+            if entries is not None and (
+                not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries)
+            ):
+                return None, f"cargo-audit JSON warnings.{kind} must be a list of objects on {lock_path}"
+    has_unsound = isinstance(raw_warnings, dict) and any(
+        isinstance(e.get("advisory"), dict) and e["advisory"].get("id")
+        for e in (raw_warnings.get("unsound") or [])
+    )
+    if proc.returncode == 1 and not vuln_list and not has_unsound:
+        return None, f"cargo-audit exited 1 with zero reported findings on {lock_path}"
     return data, None
 
 
@@ -686,7 +726,9 @@ def audit_repository(
             base_report["why"] = audit_err or f"cargo-audit failed on {rel_lock}"
             return base_report
 
-        dep_count = int(raw.get("lockfile", {}).get("dependency-count", len(lock_pkgs)))
+        lockfile_tbl = raw.get("lockfile")
+        raw_dep_count = lockfile_tbl.get("dependency-count") if isinstance(lockfile_tbl, dict) else None
+        dep_count = raw_dep_count if type(raw_dep_count) is int else len(lock_pkgs)
         lock_findings: list[dict[str, Any]] = []
         for vuln in raw["vulnerabilities"]["list"]:
             adv = vuln.get("advisory") or {}
@@ -1154,6 +1196,26 @@ class AdvisoryAuditUnitTests(unittest.TestCase):
         self.assertEqual([e["code"] for e in r_expired["invalid_exceptions"]], ["ExpiredException"])
         self.assertEqual([f["id"] for f in r_expired["unexcused_findings"]], ["RUSTSEC-2026-0620"])
 
+        # Crate-name dash/underscore normalization catches duplicate exceptions, and non-list constellation project fails.
+        self._commit_files(
+            {
+                "Cargo.lock": VULNERABLE_CURVE_LOCK,
+                "registries/deps.toml": (
+                    'schema = 1\n\n'
+                    '[[advisory_exceptions]]\nid = "RUSTSEC-2026-0620"\ncrate = "curve25519-dalek"\n'
+                    'reason = "first copy"\nbead = "fos-h114l"\n\n'
+                    '[[advisory_exceptions]]\nid = "RUSTSEC-2026-0620"\ncrate = "curve25519_dalek"\n'
+                    'reason = "underscore duplicate"\nbead = "fos-h114l"\n'
+                ),
+                "constellation.lock": 'project = "not-a-list"\n',
+            }
+        )
+        r_dup_norm = audit_repository(self.repo, db, today)
+        self.assertEqual(r_dup_norm["verdict"], FAIL, r_dup_norm)
+        inv_codes = {e["code"] for e in r_dup_norm["invalid_exceptions"]}
+        self.assertIn("DuplicateException", inv_codes)
+        self.assertIn("InvalidException", inv_codes)
+
     def test_missing_old_unfetched_db_zero_locks_and_missing_tool_return_did_not_run(self) -> None:
         today = datetime.date(2026, 12, 28)
         fresh_db = self.at / "fresh-db"
@@ -1197,6 +1259,32 @@ class AdvisoryAuditUnitTests(unittest.TestCase):
             db_url=str(self.at / "nonexistent-origin.git"),
         )
         self.assertEqual(r_fetch_fail["verdict"], MISSING, r_fetch_fail)
+
+        # 6. Tracked Cargo.lock missing on disk must NOT be silently skipped when another lockfile exists.
+        self._commit_files({"Cargo.lock": CLEAN_LOCK, "sub/Cargo.lock": CLEAN_LOCK})
+        (self.repo / "sub/Cargo.lock").unlink()
+        r_missing_lock = audit_repository(self.repo, fresh_db, today)
+        self.assertEqual(r_missing_lock["verdict"], MISSING, r_missing_lock)
+        self.assertIn("missing on disk", r_missing_lock["why"])
+        self._commit_files({"sub/Cargo.lock": CLEAN_LOCK})
+
+        # 7. Exit 1 with zero findings, inconsistent found/count, or malformed warnings must fail closed (did not run).
+        for idx, (rc_val, payload) in enumerate(
+            (
+                (1, {"vulnerabilities": {"found": False, "count": 0, "list": []}, "warnings": {}}),
+                (0, {"vulnerabilities": {"found": True, "count": 0, "list": []}, "warnings": {}}),
+                (0, {"vulnerabilities": {"found": False, "count": 1, "list": []}, "warnings": {}}),
+                (0, {"vulnerabilities": {"found": False, "count": 0, "list": []}, "warnings": "bad"}),
+            )
+        ):
+            bad_bin = self.at / f"bad-audit-{idx}"
+            bad_bin.write_text(
+                f"#!{sys.executable}\nimport json, sys\nprint(json.dumps({payload!r}))\nsys.exit({rc_val})\n",
+                encoding="utf-8",
+            )
+            bad_bin.chmod(0o755)
+            r_bad_tool = audit_repository(self.repo, fresh_db, today, cargo_audit=str(bad_bin))
+            self.assertEqual(r_bad_tool["verdict"], MISSING, (idx, r_bad_tool))
 
     def test_fetch_runs_once_per_night_and_yanked_warnings_are_shown_without_failing(self) -> None:
         origin = self.at / "origin-db"

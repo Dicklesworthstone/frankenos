@@ -1044,8 +1044,12 @@ def check_linked_closure(
         ], {}
     name = own.get("package", {}).get("name")
     blake3 = own.get("dependencies", {}).get("blake3")
-    # With `pure`, which holds for the whole build, its build script links nothing that it compiled.
-    blake3_features = blake3.get("features", []) if isinstance(blake3, dict) else []
+    # With `pure` on an unconditional normal dependency, its build script links nothing that it compiled.
+    blake3_features = (
+        blake3.get("features", [])
+        if isinstance(blake3, dict) and not blake3.get("optional") and isinstance(blake3.get("features"), list)
+        else []
+    )
     folder = manifest.parent
     while not (folder / "Cargo.lock").is_file() and folder != workspace_root:
         folder = folder.parent
@@ -1095,11 +1099,16 @@ def check_linked_closure(
         proj.get("id"): proj.get("admitted_commit") for proj in lock_data.get("project", []) if isinstance(proj, dict)
     }
     for project, found in sorted(revisions.items()):
-        if found != {admitted.get(project)}:
+        expected_rev = admitted.get(project)
+        if (
+            not isinstance(expected_rev, str)
+            or not HEX_COMMIT_RE.fullmatch(expected_rev)
+            or found != {expected_rev}
+        ):
             errors.append(
                 make_error(
                     "LinkedRevisionMismatch",
-                    f"{rel_manifest} resolves {project} to {sorted(found)}, constellation.lock admits {admitted.get(project)!r}",
+                    f"{rel_manifest} resolves {project} to {sorted(found)}, constellation.lock admits {expected_rev!r}",
                     manifest=rel_manifest,
                     project=project,
                 )
@@ -2045,20 +2054,21 @@ def check_c_census_probe(
             continue
 
         row = None
-        if isinstance(cid, str) and cid in census_by_id:
-            row = census_by_id[cid]
-            if inst_name and inst_name != row.get("instance"):
-                errors.append(
-                    make_error(
-                        "CCensusInstanceMismatch",
-                        f"C/C++ probe id {cid!r} refers to {row.get('instance')!r}, not {inst_name!r}",
-                        attribution="c_census",
-                        id=cid,
-                        expected_instance=row.get("instance"),
-                        observed_instance=inst_name,
+        if cid is not None:
+            if isinstance(cid, str) and cid in census_by_id:
+                row = census_by_id[cid]
+                if inst_name and inst_name != row.get("instance"):
+                    errors.append(
+                        make_error(
+                            "CCensusInstanceMismatch",
+                            f"C/C++ probe id {cid!r} refers to {row.get('instance')!r}, not {inst_name!r}",
+                            attribution="c_census",
+                            id=cid,
+                            expected_instance=row.get("instance"),
+                            observed_instance=inst_name,
+                        )
                     )
-                )
-                continue
+                    continue
         elif inst_name in census_by_instance:
             row = census_by_instance[inst_name]
 

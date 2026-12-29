@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -561,7 +562,7 @@ RFC9180_A21_HPKE = (
 
 def sha_tree(directory: Path) -> str:
     h = hashlib.sha256()
-    for p in sorted(f for f in directory.rglob("*") if f.is_file()):
+    for p in sorted(f for f in directory.rglob("*") if f.is_file() and not f.is_symlink()):
         h.update(p.relative_to(directory).as_posix().encode())
         h.update(b"\0")
         h.update(p.read_bytes())
@@ -1037,6 +1038,9 @@ def prepare_case(
     return cmd
 
 
+_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})")
+
+
 def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     out: dict[str, object] = {}
     for key, value in pairs:
@@ -1044,6 +1048,64 @@ def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
             raise ValueError(f"duplicate JSON key: {key}")
         out[key] = value
     return out
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _unescape_unicode_sequences(text: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        hex_code = match.group(1) or match.group(2)
+        codepoint = int(hex_code, 16)
+        if 0 <= codepoint <= 0x10FFFF:
+            return chr(codepoint)
+        return match.group(0)
+
+    return _UNICODE_ESCAPE_RE.sub(_repl, text)
+
+
+def _contains_canary(text: str, canary: str) -> bool:
+    if not canary or not text:
+        return False
+    needle = canary.casefold()
+    if needle in text.casefold():
+        return True
+    if "\\u" in text or "\\U" in text:
+        decoded = _unescape_unicode_sequences(text)
+        if needle in decoded.casefold():
+            return True
+    return False
+
+
+def _obj_contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if _contains_canary(cur, canary):
+                return True
+        elif isinstance(cur, dict):
+            stack.extend(cur.keys())
+            stack.extend(cur.values())
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _output_matches_case(
+    expected_rc: int,
+    required_tokens: tuple[str, ...],
+    stdout: str,
+    stderr: str,
+) -> bool:
+    if bool(stdout.strip()) != (expected_rc == 0):
+        return False
+    primary_stream = stdout if expected_rc == 0 else stderr
+    output_tokens = set(primary_stream.split())
+    return all(tok in output_tokens for tok in required_tokens)
 
 
 def _coerce_output_text(value: str | bytes | None) -> str:
@@ -1074,9 +1136,24 @@ def reconcile_events(
     run_id: str,
     attempt_id: str,
     tree: str,
+    *,
+    canary: str | None = None,
 ) -> dict[str, object]:
     """Reconcile planned cases against terminal JSONL events, rejecting duplicates,
     foreign cases, mixed runs/attempts, malformed steps, or missing coverage."""
+    if events_path.is_symlink():
+        return {
+            "run": run_id,
+            "attempt": attempt_id,
+            "tree": tree,
+            "embedding": "Static",
+            "expected": len(expected_cases),
+            "passed": 0,
+            "failed": [],
+            "unrun": list(expected_cases),
+            "duplicates": [],
+            "foreign": ["symlink-events-path"],
+        }
     raw_lines = [
         line
         for line in events_path.read_text(encoding="utf-8").splitlines()
@@ -1090,8 +1167,12 @@ def reconcile_events(
 
     for idx, line in enumerate(raw_lines, 1):
         try:
-            row = json.loads(line, object_pairs_hook=_unique_json_object)
-        except (json.JSONDecodeError, ValueError):
+            row = json.loads(
+                line,
+                object_pairs_hook=_unique_json_object,
+                parse_constant=_reject_json_constant,
+            )
+        except (json.JSONDecodeError, ValueError, RecursionError):
             foreign.append(f"malformed-event:{idx}")
             continue
         if not isinstance(row, dict):
@@ -1114,6 +1195,12 @@ def reconcile_events(
         step = row.get("step")
         expected = row.get("expected")
         observed = row.get("observed")
+        elapsed_ok = ("elapsed_ms" not in row) or (
+            type(row["elapsed_ms"]) is int and row["elapsed_ms"] >= 0
+        )
+        canary_clean = (not canary) or (
+            not _contains_canary(line, canary) and not _obj_contains_canary(row, canary)
+        )
         if (
             type(step) is int
             and step == idx
@@ -1121,6 +1208,8 @@ def reconcile_events(
             and row.get("embedding") == "Static"
             and row.get("matched") is True
             and row.get("leaked_canary") is False
+            and canary_clean
+            and elapsed_ok
             and type(expected) is int
             and expected == exp_rc
             and type(observed) is int
@@ -1221,6 +1310,39 @@ class Gov06ReconcileUnitTests(unittest.TestCase):
             rep_leak = reconcile_events(ev, subset, "r1", "a1", "t1")
             self.assertEqual(rep_leak["failed"], ["c2"])
 
+            # Case-insensitive and Unicode-escaped canary leaks caught even if leaked_canary=False.
+            sample_canary = "a1b2c3d4" * 8
+            self.assertFalse(_contains_canary("status=passed clean output", sample_canary))
+            self.assertTrue(_contains_canary(sample_canary.upper(), sample_canary))
+            escaped_canary = f"\\u0061{sample_canary[1:]}"
+            self.assertTrue(_contains_canary(escaped_canary, sample_canary))
+            wide_escaped = f"\\U00000061{sample_canary[1:]}"
+            self.assertTrue(_contains_canary(wide_escaped, sample_canary))
+
+            ev.write_text("\n".join(json.dumps(r) for r in good_rows) + "\n", encoding="utf-8")
+            rep_clean_c = reconcile_events(ev, subset, "r1", "a1", "t1", canary=sample_canary)
+            self.assertEqual(rep_clean_c["passed"], 2)
+
+            hidden_upper = [good_rows[0], {**good_rows[1], "diagnostic": f"leak={sample_canary.upper()}"}]
+            ev.write_text("\n".join(json.dumps(r) for r in hidden_upper) + "\n", encoding="utf-8")
+            rep_upper = reconcile_events(ev, subset, "r1", "a1", "t1", canary=sample_canary)
+            self.assertEqual(rep_upper["failed"], ["c2"])
+
+            hidden_uni = json.dumps(good_rows[0]) + "\n" + json.dumps(
+                {**good_rows[1], "diagnostic": "placeholder"}
+            ).replace('"placeholder"', f'"leak={escaped_canary}"') + "\n"
+            ev.write_text(hidden_uni, encoding="utf-8")
+            rep_uni = reconcile_events(ev, subset, "r1", "a1", "t1", canary=sample_canary)
+            self.assertEqual(rep_uni["failed"], ["c2"])
+
+            # Symlinked events path refused cleanly.
+            sym = Path(td) / "events-link.jsonl"
+            sym.symlink_to(ev)
+            rep_sym = reconcile_events(sym, subset, "r1", "a1", "t1")
+            self.assertEqual(rep_sym["passed"], 0)
+            self.assertEqual(rep_sym["foreign"], ["symlink-events-path"])
+            self.assertEqual(rep_sym["unrun"], ["c1", "c2"])
+
     def test_reconcile_rejects_bool_float_nonhex_duplicate_key_and_malformed_rows(self) -> None:
         subset, good_rows = self._sample_subset_and_rows()
         with tempfile.TemporaryDirectory(prefix="fos-gov06-unit-", dir=os.getenv("BIG_SCRATCH") or None) as td:
@@ -1265,6 +1387,33 @@ class Gov06ReconcileUnitTests(unittest.TestCase):
             self.assertEqual(rep_unhash["foreign"], ["['c1']"])
             self.assertEqual(rep_unhash["unrun"], ["c1"])
 
+            # Non-finite JSON constants (NaN/Infinity), RecursionError, and invalid elapsed_ms fail closed.
+            from unittest import mock
+
+            for bad_const in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(bad_const=bad_const):
+                    bad_line = json.dumps(good_rows[0])[:-1] + f', "elapsed_ms": {bad_const}}}'
+                    ev.write_text(bad_line + "\n" + json.dumps(good_rows[1]) + "\n", encoding="utf-8")
+                    rep_const = reconcile_events(ev, subset, "r1", "a1", "t1")
+                    self.assertEqual(rep_const["foreign"], ["malformed-event:1"])
+                    self.assertEqual(rep_const["unrun"], ["c1"])
+
+            ev.write_text(json.dumps(good_rows[0]) + "\n" + json.dumps(good_rows[1]) + "\n", encoding="utf-8")
+            with mock.patch.object(json, "loads", side_effect=RecursionError("maximum recursion depth exceeded")):
+                rep_rec = reconcile_events(ev, subset, "r1", "a1", "t1")
+            self.assertEqual(rep_rec["foreign"], ["malformed-event:1", "malformed-event:2"])
+            self.assertEqual(rep_rec["unrun"], ["c1", "c2"])
+
+            for bad_elapsed in (True, -1, 1.5, "5"):
+                with self.subTest(bad_elapsed=bad_elapsed):
+                    bad_el_rows = [{**good_rows[0], "elapsed_ms": bad_elapsed}, good_rows[1]]
+                    ev.write_text("\n".join(json.dumps(r) for r in bad_el_rows) + "\n", encoding="utf-8")
+                    rep_el = reconcile_events(ev, subset, "r1", "a1", "t1")
+                    self.assertEqual(rep_el["failed"], ["c1"])
+            ok_el_rows = [{**good_rows[0], "elapsed_ms": 12}, {**good_rows[1], "elapsed_ms": 0}]
+            ev.write_text("\n".join(json.dumps(r) for r in ok_el_rows) + "\n", encoding="utf-8")
+            self.assertEqual(reconcile_events(ev, subset, "r1", "a1", "t1")["passed"], 2)
+
     def test_run_case_command_handles_timeout_and_oserror_cleanly(self) -> None:
         from unittest import mock
 
@@ -1284,6 +1433,14 @@ class Gov06ReconcileUnitTests(unittest.TestCase):
             self.assertEqual(out, "")
             self.assertIn("failed to execute command", err)
 
+        # Exact stream + whitespace-delimited token matching prevents substring and wrong-stream bypasses.
+        self.assertTrue(_output_matches_case(0, ("status=passed", "deps_open=6"), "registry-check status=passed deps_open=6\n", ""))
+        self.assertTrue(_output_matches_case(1, ("status=failed", "row=1"), "", "registry-check status=failed row=1\n"))
+        self.assertFalse(_output_matches_case(0, ("status=passed", "deps_open=6"), "registry-check status=passed deps_open=60\n", ""))
+        self.assertFalse(_output_matches_case(1, ("status=failed", "row=1"), "", "registry-check status=failed row=10\n"))
+        self.assertFalse(_output_matches_case(0, ("status=passed",), "ok\n", "status=passed\n"))
+        self.assertFalse(_output_matches_case(1, ("status=failed",), "status=failed\n", "status=failed\n"))
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="GOV.06 G1 integrated E2E verifier (fos-oiv1l)")
@@ -1298,6 +1455,9 @@ def main() -> int:
         runner = unittest.TextTestRunner(verbosity=2 if "-v" in extra else 1)
         return 0 if runner.run(suite).wasSuccessful() else 1
 
+    if extra:
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")
+
     if not args.registry_check_bin or not args.crypto_bin:
         print(
             json.dumps({"status": "unavailable", "error": "both --registry-check-bin and --crypto-bin are required"}),
@@ -1307,9 +1467,14 @@ def main() -> int:
 
     reg_bin = args.registry_check_bin.resolve()
     crypto_bin = args.crypto_bin.resolve()
-    if not reg_bin.is_file() or not crypto_bin.is_file():
+    if (
+        not reg_bin.is_file()
+        or not os.access(reg_bin, os.X_OK)
+        or not crypto_bin.is_file()
+        or not os.access(crypto_bin, os.X_OK)
+    ):
         print(
-            json.dumps({"status": "unavailable", "error": "verifier binary not found"}),
+            json.dumps({"status": "unavailable", "error": "verifier binary not found or not executable"}),
             file=sys.stderr,
         )
         return 2
@@ -1339,14 +1504,16 @@ def main() -> int:
                 fixture_digest = sha_tree(case_dir)
                 returncode, stdout, stderr = _run_case_command(cmd, timeout=60)
                 combined = (stdout + "\n" + stderr).strip()
-                leaked_canary = (canary in combined) or (canary in replay_cmd)
+                leaked_canary = (
+                    _contains_canary(stdout, canary)
+                    or _contains_canary(stderr, canary)
+                    or _contains_canary(replay_cmd, canary)
+                )
                 joined = " ; ".join(ln.strip() for ln in combined.splitlines() if ln.strip())
-                tokens_ok = all(tok in joined for tok in required_tokens)
-                stream_ok = bool(stdout.strip()) == (expected_rc == 0)
+                output_ok = _output_matches_case(expected_rc, required_tokens, stdout, stderr)
                 matched = (
                     (returncode == expected_rc)
-                    and tokens_ok
-                    and stream_ok
+                    and output_ok
                     and not leaked_canary
                 )
                 if not matched and first_divergence is None:
@@ -1371,14 +1538,22 @@ def main() -> int:
                     "diagnostic": safe_diag,
                     "replay_cmd": replay_cmd,
                 }
-                encoded = json.dumps(event, sort_keys=True)
+                encoded = json.dumps(event, sort_keys=True, allow_nan=False)
+                if _contains_canary(encoded, canary):
+                    if first_divergence is None:
+                        first_divergence = case
+                    event["leaked_canary"] = True
+                    event["matched"] = False
+                    event["first_divergence"] = first_divergence
+                    event["diagnostic"] = "<redacted-canary-leak>"
+                    encoded = json.dumps(event, sort_keys=True, allow_nan=False)
                 events.write(encoded + "\n")
                 print(f"row=gov06 {encoded}", flush=True)
 
-        summary = reconcile_events(events_path, CASES, run_id, attempt_id, tree)
+        summary = reconcile_events(events_path, CASES, run_id, attempt_id, tree, canary=canary)
         summary["events"] = events_path.name
         summary["replay_cmd"] = replay_cmd
-        print(f"row=gov06-summary {json.dumps(summary, sort_keys=True)}", flush=True)
+        print(f"row=gov06-summary {json.dumps(summary, sort_keys=True, allow_nan=False)}", flush=True)
 
         ok = (
             summary["passed"] == len(CASES)

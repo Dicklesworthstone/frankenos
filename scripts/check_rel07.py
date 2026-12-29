@@ -175,7 +175,7 @@ DEFAULT_FIXTURE_HMAC_KEY_ID = "rel07-public-inventory-hmac-v2"
 
 
 def canonical(obj: Any) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
 
 
 def sha256_text(text: str) -> str:
@@ -227,7 +227,7 @@ def fixture_signer(key_id: Any, keys: dict[str, str]) -> bool:
 def _valid_prereq_list(raw: Any) -> list[str] | None:
     if raw is None:
         return []
-    if not isinstance(raw, list) or not all(type(item) is str and item.strip() for item in raw):
+    if not isinstance(raw, list) or not all(type(item) is str and bool(item) and item == item.strip() for item in raw):
         return None
     return list(raw)
 
@@ -258,13 +258,21 @@ def sign_evidence_row(row: dict[str, Any], *, secret: str, key_id: str = DEFAULT
 
 
 def verify_evidence_signature(row: dict[str, Any], *, keyring: dict[str, str]) -> bool:
+    if not isinstance(row, dict) or not isinstance(keyring, dict):
+        return False
     key_id = row.get("signer_key_id")
     sig = row.get("signature_hex")
     if type(key_id) is not str or key_id not in keyring or not is_hex64(sig):
         return False
+    secret = keyring[key_id]
+    if type(secret) is not str or not secret:
+        return False
     if _valid_prereq_list(row.get("prerequisites")) is None:
         return False
-    expected = sign_evidence_row(row, secret=keyring[key_id], key_id=key_id)
+    try:
+        expected = sign_evidence_row(row, secret=secret, key_id=key_id)
+    except (TypeError, ValueError, RecursionError):
+        return False
     return hmac.compare_digest(expected, sig)
 
 
@@ -279,6 +287,20 @@ def _detect_prerequisite_cycles(
     raw_edges: list[tuple[str, list[str]]] = []
     findings: list[dict[str, Any]] = []
 
+    all_canons: set[str] = set()
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        rkind = row.get("row_kind")
+        subj = row.get("subject_id")
+        target = row.get("target")
+        canon = (
+            f"{rkind}:{subj}:{target}"
+            if isinstance(rkind, str) and isinstance(subj, str) and isinstance(target, str)
+            else f"row[{idx}]"
+        )
+        all_canons.add(canon)
+
     for idx, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
@@ -291,19 +313,27 @@ def _detect_prerequisite_cycles(
             else f"row[{idx}]"
         )
         raw_row_id = row.get("row_id")
-        if raw_row_id is not None and (not isinstance(raw_row_id, str) or not raw_row_id.strip()):
+        if raw_row_id is not None and (type(raw_row_id) is not str or not raw_row_id or raw_row_id != raw_row_id.strip()):
             findings.append({
                 "code": "INVALID_ROW_ID",
                 "subject": canon,
-                "detail": "row_id must be a non-empty string when present",
+                "detail": "row_id must be a non-empty trimmed string when present",
             })
             continue
         node = canon
-        if isinstance(raw_row_id, str):
+        if type(raw_row_id) is str:
+            existing = alias_to_canon.get(raw_row_id)
+            if (existing is not None and existing != canon) or (raw_row_id != canon and raw_row_id in all_canons):
+                findings.append({
+                    "code": "DUPLICATE_ROW_ID",
+                    "subject": canon,
+                    "detail": f"row_id {raw_row_id!r} collides with another evidence row",
+                })
+                continue
             alias_to_canon[raw_row_id] = canon
-        alias_to_canon[canon] = canon
-        if node in self_tokens or (isinstance(raw_row_id, str) and raw_row_id in self_tokens):
-            bad_id = raw_row_id if isinstance(raw_row_id, str) and raw_row_id in self_tokens else node
+        alias_to_canon.setdefault(canon, canon)
+        if node in self_tokens or (type(raw_row_id) is str and raw_row_id.strip() in self_tokens):
+            bad_id = raw_row_id if type(raw_row_id) is str and raw_row_id.strip() in self_tokens else node
             findings.append({
                 "code": "CIRCULAR_VERDICT_PREREQUISITE",
                 "subject": node,
@@ -316,7 +346,7 @@ def _detect_prerequisite_cycles(
             findings.append({
                 "code": "INVALID_PREREQUISITE_LIST",
                 "subject": node,
-                "detail": "prerequisites must be a list of non-empty strings",
+                "detail": "prerequisites must be a list of non-empty trimmed strings",
             })
             continue
         raw_edges.append((node, clean_p))
@@ -327,7 +357,7 @@ def _detect_prerequisite_cycles(
         # REL.07 report itself depends on every evidence row.
         graph.setdefault(report_id, []).append(node)
         for orig_p, res_p in zip(clean_p, resolved):
-            if orig_p in self_tokens or res_p in self_tokens or res_p == node:
+            if orig_p in self_tokens or orig_p.strip() in self_tokens or res_p in self_tokens or res_p == node:
                 findings.append({
                     "code": "CIRCULAR_VERDICT_PREREQUISITE",
                     "subject": node,
@@ -415,7 +445,12 @@ def evaluate_g3_qualification(
             "evidence_class": "Simulated",
         }
 
-    active_keys = dict(keyring) if keyring is not None else {DEFAULT_FIXTURE_HMAC_KEY_ID: PUBLIC_FIXTURE_KEY}
+    if keyring is not None and not isinstance(keyring, dict):
+        active_keys: dict[str, str] = {}
+        invalid_keyring = True
+    else:
+        active_keys = dict(keyring) if keyring is not None else {DEFAULT_FIXTURE_HMAC_KEY_ID: PUBLIC_FIXTURE_KEY}
+        invalid_keyring = False
     candidate_tree = bundle["candidate_tree"] if is_hex40(bundle.get("candidate_tree")) else ""
     report_id = bundle["report_id"] if agt14.public_id(bundle.get("report_id")) else ""
     evidence_class = bundle.get("evidence_class", "Simulated")
@@ -439,6 +474,8 @@ def evaluate_g3_qualification(
         item.update(extra)
         violations.append(item)
 
+    if invalid_keyring:
+        add_violation("INVALID_KEYRING", "bundle", "keyring must be a dict")
     if not is_hex40(candidate_tree):
         add_violation("INVALID_CANDIDATE_TREE", "bundle", "expected a 40-hex candidate tree")
     if not report_id.strip():
@@ -511,6 +548,12 @@ def evaluate_g3_qualification(
         if row_key in seen_row_keys:
             add_violation("DUPLICATE_EVIDENCE_ROW", row_label, f"duplicate evidence row for {row_key}")
             continue
+        if rkind == "terminal_task" and subj in task_seen:
+            add_violation("DUPLICATE_EVIDENCE_ROW", row_label, f"duplicate evidence row for terminal task {subj!r}")
+            continue
+        if rkind == "invariant" and subj in inv_seen:
+            add_violation("DUPLICATE_EVIDENCE_ROW", row_label, f"duplicate evidence row for invariant {subj!r}")
+            continue
         seen_row_keys.add(row_key)
 
         if rkind == "criterion":
@@ -536,8 +579,16 @@ def evaluate_g3_qualification(
 
         if not is_hex64(art_sha):
             add_violation("INVALID_ARTIFACT_DIGEST", row_label, f"invalid 64-hex artifact_sha256 {art_sha!r}")
+        if not target.strip():
+            add_violation("MISSING_TARGET", row_label, "target is required")
         if not platform.strip() or not stage.strip():
             add_violation("MISSING_PLATFORM_OR_STAGE", row_label, "platform and verification_stage are required")
+        raw_reason = row.get("reason")
+        if raw_reason is not None and type(raw_reason) is not str:
+            add_violation("INVALID_ROW_REASON", row_label, "reason must be a string or null")
+            clean_reason: str | None = None
+        else:
+            clean_reason = raw_reason
         if embedding not in ALLOWED_EMBEDDINGS:
             add_violation("INVALID_EMBEDDING", row_label, f"unknown embedding {embedding!r}")
         elif rkind == "criterion" and crit_spec[subj]["requires_hardware"] and verdict == "passed" and embedding not in HARDWARE_ELIGIBLE_EMBEDDINGS:
@@ -591,7 +642,7 @@ def evaluate_g3_qualification(
             "unrun_count": u_cnt,
             "denominator": denom,
             "decision": decision,
-            "reason": row.get("reason"),
+            "reason": clean_reason,
         }
         table_rows.append(entry)
         if verdict == "passed":
@@ -689,18 +740,27 @@ def evaluate_g3_qualification(
             add_violation("INCONSISTENT_AGT14_G3_HANDOFF", "AGT.14",
                           "negative handoff contradicts its eligibility, loss or recorded failures")
         if source is not None:
-            if not replay or canonical(replay) != canonical(handoff):
+            try:
+                handoff_canon = canonical(handoff)
+            except (TypeError, ValueError, RecursionError):
+                handoff_canon = None
+            if not replay or handoff_canon is None or canonical(replay) != handoff_canon:
                 add_violation("AGT14_G3_REPLAY_MISMATCH", "AGT.14", "recomputed handoff differs from reported result")
             if replay:
                 # Preserve a failed rerun and its actual counts even if the export claimed a win.
                 handoff = replay
             profile = handoff.get("profile")
-            if replay and isinstance(profile, list) and tuple(profile) in agt14.G3_PROFILES:
+            if replay and isinstance(profile, list) and all(type(p) is str for p in profile) and tuple(profile) in agt14.G3_PROFILES:
                 key = tuple(profile)
-                if key in seen_profiles or handoff["run_id"] in seen_run_ids:
+                rid = handoff.get("run_id")
+                rid_valid = type(rid) is str and bool(rid)
+                if key in seen_profiles or (rid_valid and rid in seen_run_ids):
                     add_violation("DUPLICATE_AGT14_PROFILE", "AGT.14", "repeated profile or shared run identity")
                 seen_profiles[key] = agt14.fixture_digest(handoff)
-                seen_run_ids.add(handoff["run_id"])
+                if rid_valid:
+                    seen_run_ids.add(rid)
+                elif handoff["overall_verdict"] == "passed":
+                    add_violation("INVALID_AGT14_G3_HANDOFF", "AGT.14", "passed replay missing valid run_id")
                 if handoff["overall_verdict"] == "passed":
                     plan = source["registration_receipt"]
                     common = agt14.fixture_digest([plan[k] for k in (
@@ -897,11 +957,35 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.cmd == "inventory":
-        print(json.dumps(build_inventory(), indent=2, sort_keys=True))
+        print(json.dumps(build_inventory(), indent=2, sort_keys=True, allow_nan=False))
         return 0
 
     if args.bundle is not None:
         bpath = Path(args.bundle)
+        if bpath.is_symlink():
+            out = {
+                "schema": "fos.rel07.qualification_report.v1",
+                "status": "failed",
+                "code": "SYMLINK_NOT_PERMITTED",
+                "detail": "symlink qualification bundle not permitted",
+                "promotion_eligible": False,
+                "qualifies_v1_0_release": False,
+                "evidence_class": "Simulated",
+            }
+            print(json.dumps(out, indent=2, sort_keys=True, allow_nan=False))
+            return 1
+        if bpath.exists() and not bpath.is_file():
+            out = {
+                "schema": "fos.rel07.qualification_report.v1",
+                "status": "failed",
+                "code": "MALFORMED_QUALIFICATION_BUNDLE",
+                "detail": "qualification bundle path is not a regular file",
+                "promotion_eligible": False,
+                "qualifies_v1_0_release": False,
+                "evidence_class": "Simulated",
+            }
+            print(json.dumps(out, indent=2, sort_keys=True, allow_nan=False))
+            return 1
         if not bpath.is_file():
             out = {
                 "schema": "fos.rel07.qualification_report.v1",
@@ -911,7 +995,7 @@ def main(argv: list[str] | None = None) -> int:
                 "qualifies_v1_0_release": False,
                 "evidence_class": "Simulated",
             }
-            print(json.dumps(out, indent=2, sort_keys=True))
+            print(json.dumps(out, indent=2, sort_keys=True, allow_nan=False))
             return 2
         try:
             bundle = agt14._strict_json(bpath.read_text(encoding="utf-8"))
@@ -925,7 +1009,7 @@ def main(argv: list[str] | None = None) -> int:
                 "qualifies_v1_0_release": False,
                 "evidence_class": "Simulated",
             }
-            print(json.dumps(out, indent=2, sort_keys=True))
+            print(json.dumps(out, indent=2, sort_keys=True, allow_nan=False))
             return 1
     else:
         bundle = build_clean_fixture_bundle()
@@ -976,7 +1060,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     res = evaluate_g3_qualification(bundle, require_production_release=args.production)
-    print(json.dumps(res, indent=2, sort_keys=True))
+    print(json.dumps(res, indent=2, sort_keys=True, allow_nan=False))
     return 0 if res["status"] == "passed" else (2 if res["status"] == "did-not-run" else 1)
 
 

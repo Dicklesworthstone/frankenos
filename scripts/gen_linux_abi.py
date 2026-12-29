@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -331,8 +332,12 @@ FORBIDDEN_SOURCE_FRAGMENTS = (
     "arch/x86",
     "arch/arm64",
     "/usr/include/",
+    "usr/include/",
+    "include/linux",
     "glibc/",
     "%2f",
+    "%5c",
+    "%2e",
     "..",
 )
 RUST_KEYWORDS = frozenset({
@@ -533,6 +538,9 @@ def _validate_layout_record(
                 raise ValueError("wrong field")
             widths.append(nat)
         parsed[name] = (offset, width, stride, align)
+    spans = sorted((offset, offset + width) for offset, width, _, _ in parsed.values())
+    if any(prev_end > next_start for (_, prev_end), (next_start, _) in zip(spans, spans[1:])):
+        raise ValueError("overlapping fields")
     if mode == "shared" and end != stride:
         raise ValueError("wrong shared stride")
     if mode == "byte_array":
@@ -619,7 +627,7 @@ def reference_layouts(target: str) -> tuple[dict[tuple[str, str], tuple[int, int
             traced_call, traced_nr = layout_probe.call_from_events(
                 cc["events"], expected_count=layout_probe.EVENTS,
             )
-            if traced_call != cc["call"]:
+            if traced_call != cc["call"] or census.get(traced_call) != traced_nr:
                 raise ValueError(f"mismatched call {libc_name}")
             compilers = cc["compilers"]
             if not isinstance(compilers, dict) or set(compilers) != set(layout_probe.REQUIRED_COMPILERS):
@@ -670,7 +678,8 @@ def reference_constants(target: str) -> dict[tuple[str, str], int]:
                 if any(type(v) is not int or not -(2**31) <= v < 2**31 for v in values.values()):
                     raise ValueError(f"wrong signed group {group}")
             else:
-                if any(type(v) is not int or not 0 <= v < 2**64 for v in values.values()):
+                lo, hi = (0, 2**64) if group == "syscalls" else CONSUMER_TYPE_BOUNDS[CONSUMER_TYPES.get(group, "u64")]
+                if any(type(v) is not int or not lo <= v < hi for v in values.values()):
                     raise ValueError(f"wrong group {group}")
             if group == "dirent" and any(not 0 < v < 256 for v in values.values()):
                 raise ValueError("missing or out-of-range directory type")
@@ -779,7 +788,10 @@ def validate_and_extract(data: dict, target: str) -> dict:
         if not isinstance(row, dict) or set(row) - allowed_syscall_fields:
             raise ValidationError(target, f"syscalls[{idx}]", "InvalidRow")
         name = row.get("name")
-        if not isinstance(name, str) or not IDENT_RE.fullmatch(name):
+        if not isinstance(name, str) or not IDENT_RE.fullmatch(name) or name == "_":
+            raise ValidationError(target, f"syscalls[{idx}]", "InvalidName")
+        variant_name = variant(name)
+        if not variant_name or not IDENT_RE.fullmatch(variant_name) or variant_name in RUST_KEYWORDS:
             raise ValidationError(target, f"syscalls[{idx}]", "InvalidName")
         if name in seen_syscalls:
             raise ValidationError(target, f"syscalls.{name}", "DuplicateSyscall")
@@ -811,6 +823,10 @@ def validate_and_extract(data: dict, target: str) -> dict:
                 if refusal_errno not in VALID_REFUSAL_ERRNOS:
                     raise ValidationError(target, f"syscalls.{name}", "InvalidRefusalErrno")
             else:
+                if group != "refused_by_design":
+                    raise ValidationError(target, f"syscalls.{name}", "InvalidGroup")
+                if target_tier is not None and target_tier != 4:
+                    raise ValidationError(target, f"syscalls.{name}", "InvalidTargetTier")
                 if refusal_errno is not None and refusal_errno not in VALID_REFUSAL_ERRNOS:
                     raise ValidationError(target, f"syscalls.{name}", "InvalidRefusalErrno")
                 refusal_errno = refusal_errno or "ENOSYS"
@@ -837,6 +853,8 @@ def validate_and_extract(data: dict, target: str) -> dict:
             args_tuple = tuple(raw_args)
         src = fact_source(row, target, f"syscalls.{name}")
         nr = row.get(f"{target}_nr")
+        if nr is not None and (type(nr) is not int or not 0 <= nr < 2**64):
+            raise ValidationError(target, f"syscalls.{name}", "InvalidSyscallNumber")
         if name in required:
             if src != f"probe:graft-v1-{target}":
                 raise ValidationError(target, f"syscalls.{name}", "WrongObservation")
@@ -907,10 +925,11 @@ def validate_and_extract(data: dict, target: str) -> dict:
         if not (
             isinstance(group, str)
             and IDENT_RE.fullmatch(group)
-            and group != "layout"
+            and group not in ("layout", "Syscall", "_")
             and group not in RUST_KEYWORDS
             and isinstance(name, str)
             and IDENT_RE.fullmatch(name)
+            and name != "_"
             and name not in RUST_KEYWORDS
         ):
             raise ValidationError(target, f"flags[{idx}]", "InvalidName")
@@ -946,6 +965,7 @@ def validate_and_extract(data: dict, target: str) -> dict:
     # A registry with observed facts admits a layout only as its own ISA's retained observation.
     layout_rows: list[tuple[str, str, int, int, int, str]] = []
     seen_layouts: set[tuple[str, str]] = set()
+    seen_layout_offsets: dict[str, set[int]] = {}
     records: dict[str, tuple[int, int]] = {}
     observed_layouts, initial = reference_layouts(target) if "reference" in data else (None, {})
     console: dict[int, str] = {}
@@ -962,9 +982,12 @@ def validate_and_extract(data: dict, target: str) -> dict:
         if not (
             isinstance(name, str)
             and IDENT_RE.fullmatch(name)
+            and name not in ("_", "Field")
             and name not in RUST_KEYWORDS
             and isinstance(field, str)
             and IDENT_RE.fullmatch(field)
+            and field != "_"
+            and field.lower() not in ("stride", "align")
             and field not in RUST_KEYWORDS
         ):
             raise ValidationError(target, f"layouts[{idx}]", "InvalidName")
@@ -999,6 +1022,10 @@ def validate_and_extract(data: dict, target: str) -> dict:
                 console[offset] = value
         elif src.startswith("probe:sentinel-v1-"):
             raise ValidationError(target, f"layouts.{name}.{field}", "UntraceableLayout")
+        if name in layout_probe.SHARED_FIELDS or name == "kernel_termios":
+            if offset in seen_layout_offsets.setdefault(name, set()):
+                raise ValidationError(target, f"layouts.{name}.{field}", "InvalidLayoutMetrics")
+            seen_layout_offsets[name].add(offset)
         layout_rows.append((name, field, offset, stride, align, src.strip()))
 
     for name, field in sorted(observed_layouts or {}):
@@ -1645,9 +1672,13 @@ def render_consumer_module(extracted: dict[str, dict], registry_sha256: str) -> 
         "            }",
         "        }",
     ]
-    for name in layout_probe.SHARED_FIELDS:
+    for name, expected_fields in layout_probe.SHARED_FIELDS.items():
         fields = shape(ARCHES[0], name)
-        if not fields or any(shape(target, name) != fields for target in ARCHES[1:]):
+        if (not fields or len(fields) != len(expected_fields)
+                or {field for _, field, _, _ in fields} != set(expected_fields)
+                or fields[0][0] != 0
+                or any(a[0] >= b[0] for a, b in zip(fields, fields[1:]))
+                or any(shape(target, name) != fields for target in ARCHES[1:])):
             continue
         lines += [
             "",
@@ -1662,6 +1693,33 @@ def render_consumer_module(extracted: dict[str, dict], registry_sha256: str) -> 
     lines.append("    }")
     lines += ["}", ""]
     return "\n".join(lines)
+
+
+def _atomic_write_text(dest: Path, content: str) -> None:
+    """Write `content` to a private sibling temp file and atomically replace `dest`, cleaning up on error."""
+    if dest.is_symlink():
+        raise OSError(f"refusing to overwrite symlink {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=dest.parent,
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(content)
+        os.replace(tmp_path, dest)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def main() -> int:
@@ -1687,10 +1745,13 @@ def main() -> int:
             extracted = validate_and_extract(data, target)
             rendered.append((target, render_rust_module(extracted, digest), extracted))
     except OSError as error:
-        row = "AGENTS.md" if error.filename == str(args.check_agents) else "registry"
-        if error.filename in (
+        err_name = str(error.filename) if error.filename is not None else ""
+        row = "AGENTS.md" if args.check_agents is not None and err_name == str(args.check_agents) else "registry"
+        if err_name in (
             str(OBSERVATIONS), str(LAYOUT_OBSERVATIONS), str(CONSTANT_OBSERVATIONS),
             str(CENSUS_OBSERVATIONS), str(layout_probe.PROBE_C),
+            str(probe.__file__), str(layout_probe.__file__),
+            str(constant_probe.__file__), str(census_probe.__file__),
         ):
             row = "reference"
         print(f"gen-linux-abi status=unavailable target=all row={row} reason=MissingFile", file=sys.stderr)
@@ -1706,10 +1767,7 @@ def main() -> int:
             return 2
         consumer = render_consumer_module({t: extracted for t, _, extracted in rendered}, digest)
         try:
-            args.consumer.parent.mkdir(parents=True, exist_ok=True)
-            tmp = args.consumer.with_name(f".{args.consumer.name}.{os.getpid()}.tmp")
-            tmp.write_text(consumer, encoding="utf-8")
-            os.replace(tmp, args.consumer)
+            _atomic_write_text(args.consumer, consumer)
         except OSError:
             print("gen-linux-abi status=unavailable target=all row=consumer reason=OutputUnavailable",
                   file=sys.stderr)
@@ -1718,10 +1776,7 @@ def main() -> int:
     try:
         args.out_dir.mkdir(parents=True, exist_ok=True)
         for target, code, extracted in rendered:
-            dest = args.out_dir / f"{target}.rs"
-            tmp = args.out_dir / f".{target}.rs.{os.getpid()}.tmp"
-            tmp.write_text(code, encoding="utf-8")
-            os.replace(tmp, dest)
+            _atomic_write_text(args.out_dir / f"{target}.rs", code)
             counts.append(
                 f"{target}(paths={len(extracted['paths'])},syscalls={len(extracted['syscalls'])},"
                 f"flags={len(extracted['flags'])},layouts={len(extracted['layouts'])})"

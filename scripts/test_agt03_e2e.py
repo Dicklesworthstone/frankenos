@@ -29,9 +29,11 @@ Invocation:
 from __future__ import annotations
 
 import argparse
+import atexit
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -169,6 +171,59 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _exact_int(value: Any, expected: int) -> bool:
+    return _is_int(value) and value == expected
+
+
+def _walk_contains_secret(obj: Any, secrets_list: tuple[str, ...]) -> bool:
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if any(sec in cur for sec in secrets_list):
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _contains_secret(raw: str | bytes, *secrets_args: str) -> bool:
+    """Detect raw OR JSON-escaped (\\uXXXX / \\/) secret disclosure without recursive crashes."""
+    active = tuple(s for s in secrets_args if s)
+    if not active:
+        return False
+    if isinstance(raw, bytes):
+        if any(s.encode("utf-8") in raw for s in active):
+            return True
+        raw_text = raw.decode("utf-8", errors="replace")
+    else:
+        raw_text = raw
+    if any(s in raw_text for s in active):
+        return True
+    if raw_text and ("\\u" in raw_text or "\\U" in raw_text or "\\/" in raw_text or "{" in raw_text or "[" in raw_text):
+        try:
+            if _walk_contains_secret(json.loads(raw_text), active):
+                return True
+        except (ValueError, RecursionError):
+            for line in io.StringIO(raw_text):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                starts = [i for i in (stripped.find("{"), stripped.find("[")) if i != -1]
+                if not starts:
+                    continue
+                try:
+                    if _walk_contains_secret(json.loads(stripped[min(starts):]), active):
+                        return True
+                except (ValueError, RecursionError):
+                    pass
+    return False
+
+
 def _decode_stream(data: bytes | str | None) -> str:
     if data is None:
         return ""
@@ -177,7 +232,41 @@ def _decode_stream(data: bytes | str | None) -> str:
     return data
 
 
-def _decode_unique(raw: str) -> dict[str, Any]:
+def _enforce_json_depth(raw: str, max_depth: int = 128) -> None:
+    if raw.count("{") + raw.count("[") <= max_depth:
+        return
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in raw:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeded {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _decode_unique(raw: str | bytes) -> dict[str, Any]:
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"invalid UTF-8 JSON: {exc}") from exc
+    else:
+        text = raw
+    _enforce_json_depth(text)
+
     def no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for key, value in pairs:
@@ -190,8 +279,8 @@ def _decode_unique(raw: str) -> dict[str, Any]:
         raise ValueError(f"non-standard JSON constant {token!r}")
 
     try:
-        parsed = json.loads(raw, object_pairs_hook=no_dups, parse_constant=reject_const)
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(text, object_pairs_hook=no_dups, parse_constant=reject_const)
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"invalid JSON: {exc}") from exc
     if not isinstance(parsed, dict):
         raise ValueError(f"expected JSON object, got {type(parsed).__name__}")
@@ -245,6 +334,20 @@ def evaluate_due_path_coverage(
             "ok": False,
             "first_divergence": "empty_denominator",
         }
+    if audience not in ("full", "narrow"):
+        return {
+            "audience": audience,
+            "due": len(due_spec),
+            "visible": 0,
+            "held": 0,
+            "unreachable": 0,
+            "exercised": 0,
+            "unsupported": unsupported_count,
+            "deferred": deferred_count,
+            "noun_catalog_count": noun_catalog_count,
+            "ok": False,
+            "first_divergence": f"invalid_audience:{audience}",
+        }
     is_narrow = audience == "narrow"
     due_by_cli = {
         cli: {
@@ -257,8 +360,14 @@ def evaluate_due_path_coverage(
         for cli, iface, method, eff, vis_f, held_f, vis_n, held_n in due_spec
     }
     first_div: str | None = None
-    if not _is_int(noun_catalog_count) or noun_catalog_count != expected_noun_catalog_count:
+    if not _is_int(expected_noun_catalog_count) or expected_noun_catalog_count <= 0:
+        first_div = f"invalid_expected_noun_catalog_count:{expected_noun_catalog_count}"
+    elif not _is_int(noun_catalog_count) or noun_catalog_count != expected_noun_catalog_count:
         first_div = f"noun_catalog_count_drift:{noun_catalog_count}!={expected_noun_catalog_count}"
+    if not _is_int(deferred_count) or deferred_count < 0:
+        first_div = first_div or f"invalid_deferred_count:{deferred_count}"
+    if not _is_int(unsupported_count) or unsupported_count < 0:
+        first_div = first_div or f"invalid_unsupported_count:{unsupported_count}"
 
     seen_obs: dict[str, dict[str, Any]] = {}
     for entry in observed_methods:
@@ -269,6 +378,12 @@ def evaluate_due_path_coverage(
         if not isinstance(cli, str) or not cli:
             first_div = first_div or "unbound_method:<missing-cli>"
             continue
+        raw_flags = entry.get("flags")
+        flags_valid = (
+            isinstance(raw_flags, list)
+            and all(isinstance(fl, str) and bool(fl) for fl in raw_flags)
+            and len(set(raw_flags)) == len(raw_flags)
+        )
         if (
             not isinstance(entry.get("interface"), str)
             or not entry.get("interface")
@@ -276,7 +391,7 @@ def evaluate_due_path_coverage(
             or not entry.get("method")
             or not isinstance(entry.get("effect"), str)
             or not entry.get("effect")
-            or not isinstance(entry.get("flags"), list)
+            or not flags_valid
         ):
             first_div = first_div or f"unbound_method:{cli}"
             continue
@@ -313,17 +428,31 @@ def evaluate_due_path_coverage(
         if not isinstance(step, dict):
             first_div = first_div or "step_failed:<non-dict>"
             continue
-        path = str(step.get("path", "<unknown>"))
+        raw_path = step.get("path")
+        if not isinstance(raw_path, str) or not raw_path:
+            first_div = first_div or "invalid_step_path:<missing>"
+            continue
+        path = raw_path
+        if not isinstance(step.get("is_alias"), bool):
+            first_div = first_div or f"invalid_alias_flag:{path}"
+            continue
         if step.get("requires_receiver") is True and step.get("receiver_observed") is not True:
             first_div = first_div or f"missing_expected_receiver:{path}"
             continue
-        if step.get("observed_method") != step.get("expected_method"):
-            tag = "alias_misrouted" if step.get("is_alias") else "method_mismatch"
+        if not isinstance(step.get("requires_receiver"), bool) or not isinstance(step.get("receiver_observed"), bool):
+            first_div = first_div or f"invalid_receiver_flag:{path}"
+            continue
+        exp_m = step.get("expected_method")
+        obs_m = step.get("observed_method")
+        if not isinstance(exp_m, str) or not exp_m or not isinstance(obs_m, str) or not obs_m or obs_m != exp_m:
+            tag = "alias_misrouted" if step["is_alias"] else "method_mismatch"
             first_div = first_div or f"{tag}:{path}"
             continue
         if (
             not _is_int(step.get("observed_effects"))
             or not _is_int(step.get("expected_effects"))
+            or step["observed_effects"] < 0
+            or step["expected_effects"] < 0
             or step["observed_effects"] != step["expected_effects"]
         ):
             first_div = first_div or f"effect_count_mismatch:{path}"
@@ -530,6 +659,119 @@ def run_qrl56_seeded_defect_matrix() -> tuple[bool, list[dict[str, Any]]]:
             "observed": {"rc": e_rc},
             "noun_catalog_count": 47,
         })
+        # 10. Wave-12 controls: Unicode-escaped canary in run_bin, RecursionError & invalid UTF-8 in
+        #     _decode_unique, and 6 evaluate_due_path_coverage fail-open defects!
+        esc_leak_bin = tmp / "esc_leak.py"
+        esc_leak_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "c = os.environ['FOS_AGT03_CANARY']\n"
+            "esc = '\\\\u{:04x}'.format(ord(c[0])) + c[1:]\n"
+            "sys.stdout.write('{\"ok\":true,\"note\":\"' + esc + '\"}\\n')\n",
+            encoding="utf-8",
+        )
+        esc_leak_bin.chmod(esc_leak_bin.stat().st_mode | stat.S_IXUSR)
+        _, el_out, el_err, _, el_leaked = run_bin(esc_leak_bin, [], canary="CANARY_AGT03_UNICODE_SECRET")
+        esc_leak_ok = el_leaked and el_out == "" and el_err == ""
+        checks.append({
+            "case": "run_bin_unicode_escaped_canary_redaction",
+            "status": "passed" if esc_leak_ok else "failed",
+            "expected": {"leaked": True, "redacted": True},
+            "observed": {"leaked": el_leaked, "redacted": el_out == "" and el_err == ""},
+            "noun_catalog_count": 47,
+        })
+        slash_caught = _contains_secret('{"p":"src\\/agt03"}', "src/agt03") and not _contains_secret('{"p":"clean"}', "src/agt03")
+        checks.append({
+            "case": "contains_secret_json_slash_escape",
+            "status": "passed" if slash_caught else "failed",
+            "expected": {"caught": True},
+            "observed": {"caught": slash_caught},
+            "noun_catalog_count": 47,
+        })
+        deep_rejected = False
+        try:
+            _decode_unique('{"a":' * 200 + '1' + '}' * 200)
+        except ValueError:
+            deep_rejected = True
+        shallow_wide_ok = _decode_unique('{"s":"' + "{" * 200 + '"}') == {"s": "{" * 200}
+        utf8_rejected = False
+        try:
+            _decode_unique(b'{"a":"\xff"}')
+        except ValueError:
+            utf8_rejected = True
+        nan_rejected = False
+        try:
+            _decode_unique('{"a":NaN}')
+        except ValueError:
+            nan_rejected = True
+        checks.append({
+            "case": "strict_json_recursion_utf8_nan_rejected",
+            "status": "passed" if (deep_rejected and shallow_wide_ok and utf8_rejected and nan_rejected) else "failed",
+            "expected": {"deep": True, "shallow_wide": True, "utf8": True, "nan": True},
+            "observed": {"deep": deep_rejected, "shallow_wide": shallow_wide_ok, "utf8": utf8_rejected, "nan": nan_rejected},
+            "noun_catalog_count": 47,
+        })
+    check(
+        "seeded_invalid_audience",
+        evaluate_due_path_coverage(INDEPENDENT_LEASE_DUE, base_methods, base_steps, audience="bogus", noun_catalog_count=47, deferred_count=42),
+        False,
+        "invalid_audience:bogus",
+    )
+    check(
+        "seeded_missing_both_methods_none_eq_none",
+        evaluate_due_path_coverage(
+            INDEPENDENT_LEASE_DUE,
+            base_methods,
+            [dict(base_steps[0], expected_method=None, observed_method=None), base_steps[1]],
+            audience="full",
+            noun_catalog_count=47,
+            deferred_count=42,
+        ),
+        False,
+        "alias_misrouted:fos robot-docs",
+    )
+    check(
+        "seeded_negative_effect_counts",
+        evaluate_due_path_coverage(
+            INDEPENDENT_LEASE_DUE,
+            base_methods,
+            [dict(base_steps[0], expected_effects=-1, observed_effects=-1), base_steps[1]],
+            audience="full",
+            noun_catalog_count=47,
+            deferred_count=42,
+        ),
+        False,
+        "effect_count_mismatch:fos robot-docs",
+    )
+    check(
+        "seeded_non_bool_requires_receiver",
+        evaluate_due_path_coverage(
+            INDEPENDENT_LEASE_DUE,
+            base_methods,
+            [base_steps[0], dict(base_steps[1], requires_receiver="true", receiver_observed=False)],
+            audience="full",
+            noun_catalog_count=47,
+            deferred_count=42,
+        ),
+        False,
+        "invalid_receiver_flag:fos lease show",
+    )
+    bad_flags_methods = [
+        (dict(m, flags=["--format", "--format"]) if m["cli"] == "fos capabilities" else m)
+        for m in base_methods
+    ]
+    check(
+        "seeded_duplicate_method_flags",
+        evaluate_due_path_coverage(INDEPENDENT_LEASE_DUE, bad_flags_methods, base_steps, audience="full", noun_catalog_count=47, deferred_count=42),
+        False,
+        "unbound_method:fos capabilities",
+    )
+    check(
+        "seeded_negative_or_bool_deferred_count",
+        evaluate_due_path_coverage(INDEPENDENT_LEASE_DUE, base_methods, base_steps, audience="full", noun_catalog_count=47, deferred_count=True),  # type: ignore[arg-type]
+        False,
+        "invalid_deferred_count:True",
+    )
     return all(c["status"] == "passed" for c in checks), checks
 
 
@@ -558,7 +800,7 @@ def run_bin(
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         out = _decode_stream(exc.stdout)
         err = _decode_stream(exc.stderr)
-        leaked = bool(canary) and (canary in out or canary in err)
+        leaked = bool(canary) and (_contains_secret(out, canary) or _contains_secret(err, canary))
         if leaked:
             return -1, "", "timed out after 30s (canary redacted)", elapsed_ms, True
         return -1, "", "timed out after 30s", elapsed_ms, False
@@ -569,7 +811,7 @@ def run_bin(
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     out = proc.stdout.decode("utf-8", errors="replace")
     err = proc.stderr.decode("utf-8", errors="replace")
-    leaked = bool(canary) and (canary in out or canary in err)
+    leaked = bool(canary) and (_contains_secret(out, canary) or _contains_secret(err, canary))
     if leaked:
         return proc.returncode, "", "", elapsed_ms, True
     return proc.returncode, out, err, elapsed_ms, False
@@ -596,8 +838,8 @@ def main() -> int:
         print(json.dumps({"status": "did-not-run", "reason": "missing --bin path"}))
         return 2
     bin_path = Path(args.bin).resolve()
-    if not bin_path.is_file():
-        print(json.dumps({"status": "did-not-run", "reason": f"missing binary {bin_path}"}))
+    if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
+        print(json.dumps({"status": "did-not-run", "reason": f"missing or non-executable binary {bin_path}"}))
         return 2
     runner_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     binary_sha256 = hashlib.sha256(bin_path.read_bytes()).hexdigest()
@@ -610,6 +852,7 @@ def main() -> int:
     run_id = f"agt03-{uuid.uuid4().hex[:10]}"
     canary = f"CANARY_AGT03_{uuid.uuid4().hex[:10]}"
     scratch = _make_scratch_dir()
+    atexit.register(shutil.rmtree, str(scratch), True)
     events: list[dict[str, Any]] = []
 
     def record(
@@ -649,13 +892,13 @@ def main() -> int:
         bin_path, ["fos", "--nerve", str(LEASE_NERVE), "capabilities", "--format", "json", "--meta", "full"], canary=canary
     )
     try:
-        p = json.loads(out)
+        p = _decode_unique(out)
         methods = p["data"]["methods"]
         clis = [m["cli"] for m in methods]
         ok = (
             rc == 0
             and p["ok"] is True
-            and p["data"]["noun_catalog_count"] == 47
+            and _exact_int(p["data"]["noun_catalog_count"], 47)
             and "fos lease acquire" in clis
             and "fos lease list" in clis
             and "fos secret reveal" not in clis
@@ -671,12 +914,12 @@ def main() -> int:
     rc2, out2, _, ms2, lk2 = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), "memory", "proof", "show", "--format", "json"], canary=canary)
     rc3, out3, _, ms3, lk3 = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), "situation", "--format", "json"], canary=canary)
     try:
-        p1, p2, p3 = json.loads(out1), json.loads(out2), json.loads(out3)
+        p1, p2, p3 = _decode_unique(out1), _decode_unique(out2), _decode_unique(out3)
         ok = (
             rc1 == 0 and rc2 == 0 and rc3 == 0
             and p1["data"]["reads_tty_in_robot_mode"] is False
             and "fos secret reveal" not in p1["data"]["visible_commands"]
-            and p2["data"]["nested_depth"] == 3
+            and _exact_int(p2["data"]["nested_depth"], 3)
             and p3["data"]["audit_posture"] == "audit-volatile"
             and p3["data"]["durable_anchor"]["state"] == "Unknown"
         )
@@ -688,7 +931,7 @@ def main() -> int:
     # 3. fos-ncc: edit-distance-1 typo on public local R0 discovery (`capabilitie`) auto-corrects with warning!
     rc, out, _, ms, lk = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), "capabilitie", "--format", "json"], canary=canary)
     try:
-        p = json.loads(out)
+        p = _decode_unique(out)
         ok = rc == 0 and p["ok"] is True and [(w["code"], w["field"]) for w in p["warnings"]] == [("INTENT_CORRECTED", "command")]
         detail = "ok" if ok else f"typo warning missing: rc={rc} warnings={p.get('warnings')}"
     except Exception as exc:
@@ -699,11 +942,11 @@ def main() -> int:
     rc1, out1, _, ms1, lk1 = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), "secret", "revea", "--format", "json"], canary=canary)
     rc2, out2, _, ms2, lk2 = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), "lease", "acquire", "--pat", "src/net", "--format", "json"], canary=canary)
     try:
-        p1, p2 = json.loads(out1), json.loads(out2)
+        p1, p2 = _decode_unique(out1), _decode_unique(out2)
         ok = (
             rc1 == 2 and p1["ok"] is False and p1["error"]["code"] == "USAGE_ERROR"
             and p1["error"]["wrote"] == "none"
-            and "secret reveal" not in out1
+            and not _contains_secret(out1, "secret reveal")
             and rc2 == 2 and p2["ok"] is False and p2["error"]["code"] == "USAGE_ERROR"
             and p2["error"]["wrote"] == "none"
         )
@@ -716,7 +959,7 @@ def main() -> int:
     rc1, out1, _, ms1, lk1 = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), "lease", "revoke", "--force", "--format", "json"], canary=canary)
     rc2, out2, _, ms2, lk2 = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), "lease", "revoke", "--yes", "--format", "json"], canary=canary)
     try:
-        p1, p2 = json.loads(out1), json.loads(out2)
+        p1, p2 = _decode_unique(out1), _decode_unique(out2)
         ok = rc1 == 2 and p1["error"]["code"] == "FORBIDDEN_FLAG" and rc2 == 2 and p2["error"]["code"] == "FORBIDDEN_FLAG"
         detail = "ok" if ok else "expected FORBIDDEN_FLAG"
     except Exception as exc:
@@ -729,7 +972,7 @@ def main() -> int:
     rc_j, out_j, _, ms_j, lk_j = run_bin(bin_path, [*sample_list, "--format", "json"], canary=canary)
     rc_h, out_h, _, ms_h, lk_h = run_bin(bin_path, [*sample_list, "--format", "human"], canary=canary)
     try:
-        pj = json.loads(out_j)
+        pj = _decode_unique(out_j)
         ok = (
             rc_t == 0 and rc_j == 0 and rc_h == 0
             and "ok: true\n" in out_t
@@ -765,7 +1008,7 @@ def main() -> int:
         )
         if fmt == "json":
             try:
-                p = json.loads(out)
+                p = _decode_unique(out)
                 ok = (
                     rc == 0 and vrc == 0
                     and p["data"]["foreign"]["wrapped"] is True
@@ -787,18 +1030,26 @@ def main() -> int:
     v1, o1, _, m1, l1 = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "0"], stdin_bytes=forged_json, canary=canary)
     v2, o2, _, m2, l2 = run_bin(bin_path, ["fos-verify-stream", "--format", "toon", "--exit", "0"], stdin_bytes=forged_toon, canary=canary)
     # A stream that cannot be read to its end is no better (fos-gmu0o.19), even if what came looks whole.
+    cut_rc = -1
+    cut_out = b""
     read_end, write_end = os.pipe()
-    os.set_blocking(read_end, False)
-    os.write(write_end, out_j.encode("utf-8"))
-    cut = subprocess.run([str(bin_path), "fos-verify-stream", "--format", "json", "--exit", "0"], stdin=read_end,
-                         capture_output=True, check=False, timeout=30)
-    os.close(read_end)
-    os.close(write_end)
+    try:
+        os.set_blocking(read_end, False)
+        os.write(write_end, out_j.encode("utf-8"))
+        cut = subprocess.run([str(bin_path), "fos-verify-stream", "--format", "json", "--exit", "0"], stdin=read_end,
+                             capture_output=True, check=False, timeout=30)
+        cut_rc = cut.returncode
+        cut_out = cut.stdout
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        cut_out = str(exc).encode("utf-8", errors="replace")
+    finally:
+        os.close(read_end)
+        os.close(write_end)
     ok = (
         v1 == 1 and "FORGED_OR_INTERLEAVED_STDOUT" in o1 and v2 == 1 and "FORGED_OR_INTERLEAVED_STDOUT" in o2
-        and cut.returncode == 1 and b"UNREADABLE_STREAM" in cut.stdout
+        and cut_rc == 1 and b"UNREADABLE_STREAM" in cut_out
     )
-    record("fos-oiu-forged-stdout-and-interleaving-rejected", ok, "ok" if ok else f"forged accepted: {o1} {o2} {cut.stdout!r}", m1 + m2, l1 or l2, "nervec fos-verify-stream --format json --exit 0")
+    record("fos-oiu-forged-stdout-and-interleaving-rejected", ok, "ok" if ok else f"forged accepted: {o1} {o2} {cut_out!r}", m1 + m2, l1 or l2, "nervec fos-verify-stream --format json --exit 0")
 
     # 10. fos-oiu negative control: foreign exit code 91 rejected!
     valid_json_bytes = out_j.encode("utf-8")
@@ -811,21 +1062,21 @@ def main() -> int:
         bin_path, [*sample_list, "--limit", "2", "--uncounted", "--format", "json"], canary=canary
     )
     try:
-        p1 = json.loads(out1)
+        p1 = _decode_unique(out1)
         cur = p1["meta"]["page"]["cursor"]
         rc2, out2, _, ms2, lk2 = run_bin(
             bin_path, [*sample_list, "--limit", "2", "--uncounted", "--cursor", str(cur), "--format", "json"], canary=canary
         )
-        p2 = json.loads(out2)
+        p2 = _decode_unique(out2)
         ids_1 = [r["id"] for r in p1["data"]["leases"]]
         ids_2 = [r["id"] for r in p2["data"]["leases"]]
         ok = (
             rc1 == 0 and rc2 == 0
-            and p1["meta"]["page"]["returned"] == 2
+            and _exact_int(p1["meta"]["page"]["returned"], 2)
             and p1["meta"]["page"]["total"] == {"reason": "uncounted_listing", "state": "Unknown"}
             and p1["meta"]["page"]["truncated"] is True
             and isinstance(cur, str) and cur.startswith("cur_")
-            and p2["meta"]["page"]["returned"] == 1
+            and _exact_int(p2["meta"]["page"]["returned"], 1)
             and p2["meta"]["page"]["truncated"] is False
             and p2["meta"]["page"]["cursor"] is None
             and len(set(ids_1) | set(ids_2)) == 3
@@ -841,7 +1092,7 @@ def main() -> int:
         bin_path, [*sample_list, "--narrow-clearance", "--format", "json"], canary=canary
     )
     try:
-        p = json.loads(out)
+        p = _decode_unique(out)
         ok = (rc == 0 and len(p["data"]["leases"]) == 3
               and all(row["holder"]["state"] == "Withheld" for row in p["data"]["leases"]))
         detail = "ok" if ok else "expected Withheld holders under narrow clearance"
@@ -854,7 +1105,7 @@ def main() -> int:
         bin_path, ["fos", "--nerve", str(LEASE_NERVE), "lease", "list", "--min-anchor", "a_1_15", "--format", "json"], canary=canary
     )
     try:
-        p = json.loads(out)
+        p = _decode_unique(out)
         ok = (
             rc == 7 and p["ok"] is False
             and p["error"]["class"] == "unavailable" and p["error"]["wrote"] == "none"
@@ -867,7 +1118,7 @@ def main() -> int:
             f"a_1_{(1 << 64) - 1}", "--format", "json"], canary=canary)
         ms += cost
         lk |= leaked
-        ok &= code == 7 and json.loads(wide)["data"]["lag_steps"] == str((1 << 64) - 11)
+        ok &= code == 7 and _decode_unique(wide)["data"]["lag_steps"] == str((1 << 64) - 11)
         detail = "ok" if ok else f"expected lag exit 7, got rc={rc} p={p}"
     except Exception as exc:
         ok, detail = False, f"parse error: {exc}"
@@ -878,7 +1129,7 @@ def main() -> int:
         bin_path, [*sample_list, "--min-anchor", "a_1_15", "--catch-up-to", "15", "--format", "json"], canary=canary
     )
     try:
-        p = json.loads(out)
+        p = _decode_unique(out)
         ok = rc == 0 and p["ok"] is True and p["meta"]["anchor"] == "a_1_15" and p["meta"]["causal_covered"] is True
         detail = "ok" if ok else f"expected caught-up exit 0, got rc={rc}"
     except Exception as exc:
@@ -890,7 +1141,7 @@ def main() -> int:
         bin_path, ["fos", "--nerve", str(LEASE_NERVE), "lease", "list", "--min-anchor", "a_2_5", "--format", "json"], canary=canary
     )
     try:
-        p = json.loads(out)
+        p = _decode_unique(out)
         ok = rc == 4 and p["ok"] is False and p["error"]["code"] == "INCOMPARABLE_ANCHOR" and p["error"]["class"] == "conflict"
         detail = "ok" if ok else f"expected INCOMPARABLE_ANCHOR, got rc={rc}"
     except Exception as exc:
@@ -900,24 +1151,25 @@ def main() -> int:
     # 16. fos-0tl / fos-a42: Stateful dry-run + lost-reply + idempotent retry + conflict + stale authority over Hosted socket!
     # The worker's scratch root can exceed sockaddr_un.sun_path.
     sockets = Path(tempfile.mkdtemp(prefix="agt03-", dir="/tmp"))
+    atexit.register(shutil.rmtree, str(sockets), True)
     sock = sockets / "fos_agt03.sock"
     rc, out, _, ms, lk = run_bin(
         bin_path, ["fos-scenario", "--nerve", str(LEASE_NERVE), "--socket", str(sock)], canary=canary
     )
     try:
-        p = json.loads(out)
+        p = _decode_unique(out)
         ok = (
             rc == 0
             and p["status"] == "passed"
             and p["embedding"] == "Hosted"
-            and p["dry_run_mutations"] == 0
-            and p["post_retry_mutations"] == 1
-            and p["lost_reply_exit"] == 11
-            and p["recovery_submissions"] == 1
-            and p["status_exit"] == 0
+            and _exact_int(p["dry_run_mutations"], 0)
+            and _exact_int(p["post_retry_mutations"], 1)
+            and _exact_int(p["lost_reply_exit"], 11)
+            and _exact_int(p["recovery_submissions"], 1)
+            and _exact_int(p["status_exit"], 0)
             and p["retry_replayed"] is True
-            and p["conflict_exit"] == 4
-            and p["stale_authority_exit"] == 5
+            and _exact_int(p["conflict_exit"], 4)
+            and _exact_int(p["stale_authority_exit"], 5)
         )
         detail = "ok" if ok else f"scenario mismatch: {p}"
     except Exception as exc:
@@ -930,7 +1182,7 @@ def main() -> int:
             "--idempotency-key", canary, "--simulate-lost-reply", "--format"]
     rc, out, _, ms, lk = run_bin(bin_path, [*lost, "json"], canary=canary)
     try:
-        p = json.loads(out)
+        p = _decode_unique(out)
         err = p["error"]
         ok = (rc == 11 and p["ok"] is False and err["wrote"] == "unknown"
               and err["class"] == "unknown_outcome" and err["retryable"] is False
@@ -959,7 +1211,7 @@ def main() -> int:
             elapsed += ms
             leak |= lk
             try:
-                p = json.loads(out)
+                p = _decode_unique(out)
                 if (rc != expected or p["ok"] is not False or p["error"]["wrote"] != "none"
                         or p["meta"]["embedding"] != "Simulated"):
                     failures.append((i, expected, rc))
@@ -976,7 +1228,7 @@ def main() -> int:
                93: "suspend", 94: "terminate", 95: "quarantine"}
     failures, elapsed, leak = [], 0, False
     try:
-        sample = json.loads(valid_json_bytes)
+        sample = _decode_unique(valid_json_bytes)
     except ValueError:
         sample = {}
         failures.append("missing JSON control")
@@ -1052,10 +1304,7 @@ def main() -> int:
         code, output, errors, cost, leaked = run_bin(bin_path, ["fos", "--format", "json", *args], canary=canary)
         elapsed += cost
         leak |= leaked
-        try:
-            reply = json.loads(output)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"malformed CLI output at offset {exc.pos}") from exc
+        reply = _decode_unique(output)
         # D.2 exposes the CLI status via the process.
         if (errors or code != expected or reply["ok"] is not (expected == 0)
                 or (expected and reply["error"]["class"] != classes[expected])
@@ -1165,7 +1414,7 @@ def main() -> int:
     elapsed += cost
     leak |= leaked
     try:
-        refused = json.loads(out)
+        refused = _decode_unique(out)
         if code != 2 or err or refused["ok"] is not False or refused["error"]["wrote"] != "none":
             failures.append("invalid early usage disposition")
     except (KeyError, ValueError, TypeError):
@@ -1202,7 +1451,7 @@ def main() -> int:
                 with conn:
                     conn.settimeout(5)
                     with conn.makefile("rb") as reader:
-                        observed = json.loads(reader.readline(1 << 20))
+                        observed = _decode_unique(reader.readline(1 << 20))
                     canonical = json.dumps(observed, sort_keys=True, separators=(",", ":"))
                     meta["request_digest"] = hashlib.sha256(("fos.lease@1\n" + canonical).encode()).hexdigest()
                     conn.sendall((json.dumps(envelope) + "\n").encode())
@@ -1269,7 +1518,7 @@ def main() -> int:
                 relay.settimeout(5)
                 if not select.select([server.stdout], [], [], 10)[0]:
                     raise TimeoutError("missing readiness line")
-                ready = json.loads(server.stdout.readline())
+                ready = _decode_unique(server.stdout.readline())
                 endpoint = ready["socket"]
                 if (ready["status"] != "ready" or ready["embedding"] != "Hosted"
                         or ready["scope"] != "single-session-fixture" or Path(endpoint).parent.stat().st_mode & 0o077):
@@ -1323,7 +1572,7 @@ def main() -> int:
                         raw.connect(endpoint)
                         raw.sendall((json.dumps(forged) + "\n").encode())
                         with raw.makefile("rb") as reader:
-                            denied = json.loads(reader.readline(1 << 20))
+                            denied = _decode_unique(reader.readline(1 << 20))
                         if denied["error"]["class"] != "denied" or denied["data"] is not None or denied["error"]["wrote"] != "none":
                             raise ValueError("unexpected access through the fixture endpoint")
                 leases = observed_call(["list", "--holder", principal], "list", {"holder": principal}, [])["data"]["leases"]
@@ -1348,7 +1597,7 @@ def main() -> int:
                                "--reason", "old", "--dry-run", expected=4)
                 blocked = invoke(*via, "acquire", "src/short/sub", "--reason", "new",
                                  "--idempotency-key", "next", expected=12)
-                ok = (before == [] and dry["warden_decision"]["state"] == "Unknown" and dry["mutations"] == 0
+                ok = (before == [] and dry["warden_decision"]["state"] == "Unknown" and _exact_int(dry["mutations"], 0)
                       and active["live_binding"] is True and expired["live_binding"] is False
                       and expired["replayed"] is True and duplicate == expired
                       and stale["error"]["code"] == "STALE_FENCE"
@@ -1386,6 +1635,7 @@ def main() -> int:
     s28_atok = ""
     s28_unrun = False
     s28_ok = False
+    s28_leaked = False
     s28_detail = "ok"
     s28_counts = {"ipc": 0, "mcp": 0, "cli": 0}
     s28_dispatches = -1
@@ -1411,32 +1661,35 @@ def main() -> int:
             )
             try:
                 # CLI live acquire (dispatch 1).
-                rc_acq, out_acq, _, _, _ = run_bin(bin_path, [
+                rc_acq, out_acq, _, _, lk_acq = run_bin(bin_path, [
                     "fos", "--nerve", str(LEASE_NERVE), "--socket", sock1, "--format", "json",
                     "lease", "acquire", "src/agt03", "--reason", s28_canary, "--idempotency-key", s28_k_acq,
                     "--session", "ses-agt03", "--epoch", "1", "--session-mac-file", agt02_mod.secret_file(scratch, s28_mac),
                 ], canary=canary)
+                s28_leaked |= lk_acq
                 s28_counts["cli"] += 1
-                p_acq = json.loads(out_acq)
+                p_acq = _decode_unique(out_acq)
                 if rc_acq != 0 or p_acq["data"]["token"] != str(wide_fence):
                     raise ValueError(f"CLI acquire failed: rc={rc_acq}")
                 lid = p_acq["data"]["id"]
                 tok = p_acq["data"]["token"]
 
                 # CLI live R2 revoke challenge -> exit 91!
-                rc_ch, out_ch, _, _, _ = run_bin(bin_path, [
+                rc_ch, out_ch, _, _, lk_ch = run_bin(bin_path, [
                     "fos", "--nerve", str(LEASE_NERVE), "--socket", sock1, "--format", "json",
                     "lease", "revoke", lid, "--expected-token", tok, "--reason", "cli-race",
                     "--idempotency-key", s28_k_rev1, "--request-approval",
                     "--session", "ses-agt03", "--epoch", "1", "--session-mac-file", agt02_mod.secret_file(scratch, s28_mac),
                 ], canary=canary)
+                s28_leaked |= lk_ch
                 s28_counts["cli"] += 1
-                p_ch = json.loads(out_ch)
+                p_ch = _decode_unique(out_ch)
                 if rc_ch != 91 or p_ch["error"]["class"] != "challenge" or p_ch["error"]["wrote"] != "none":
                     raise ValueError(f"CLI revoke challenge expected 91, got {rc_ch}")
                 cid28 = p_ch["meta"]["challenge_id"]
                 # Stream verifier accepts real exit 91 challenge!
-                v91c, _, _, _, _ = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "91", "--expected-embedding", "Hosted"], stdin_bytes=out_ch.encode())
+                v91c, _, _, _, lk_v91c = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "91", "--expected-embedding", "Hosted"], stdin_bytes=out_ch.encode(), canary=canary)
+                s28_leaked |= lk_v91c
                 if v91c != 0:
                     raise ValueError("fos-verify-stream rejected genuine exit 91 challenge")
 
@@ -1448,22 +1701,22 @@ def main() -> int:
                 ], capture_output=True, text=True, timeout=20, check=False)
                 if p_app.returncode != 0:
                     raise ValueError("approve-challenge failed")
-                s28_atok = json.loads(p_app.stdout)["data"]["approval_token"]
+                s28_atok = _decode_unique(p_app.stdout)["data"]["approval_token"]
 
                 # Race CLI vs MCP continuations concurrently; winner drops reply (11), loser gets 4!
                 b28 = threading.Barrier(2)
 
-                def race_cli() -> tuple[str, int, str]:
+                def race_cli() -> tuple[str, int, str, bool]:
                     b28.wait()
-                    c, o, _, _, _ = run_bin(bin_path, [
+                    c, o, _, _, lk_r = run_bin(bin_path, [
                         "fos", "--nerve", str(LEASE_NERVE), "--socket", sock1, "--format", "json",
                         "lease", "revoke", lid, "--expected-token", tok, "--reason", "cli-race",
                         "--idempotency-key", s28_k_rev1, "--approval-id", cid28, "--approval-token-file", agt02_mod.secret_file(scratch, s28_atok),
                         "--drop-reply-on-commit", "--session", "ses-agt03", "--epoch", "1", "--session-mac-file", agt02_mod.secret_file(scratch, s28_mac),
                     ], canary=canary)
-                    return s28_k_rev1, c, o
+                    return s28_k_rev1, c, o, lk_r
 
-                def race_mcp() -> tuple[str, int, str]:
+                def race_mcp() -> tuple[str, int, str, bool]:
                     b28.wait()
                     c, env = agt02_mod._mcp_call(
                         bin_path, gen28, sock1, "fos_lease_revoke",
@@ -1471,12 +1724,13 @@ def main() -> int:
                         {"principal": principal, "grants": ["lease(revoke)"], "session": "ses-agt03", "epoch": "1",
                          "session_mac": s28_mac, "approval_id": cid28, "approval_token": s28_atok, "drop_reply_on_commit": True},
                     )
-                    return s28_k_rev2, c, json.dumps(env)
+                    return s28_k_rev2, c, json.dumps(env), False
 
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     f_cli = pool.submit(race_cli)
                     f_mcp = pool.submit(race_mcp)
                     r28 = [f_cli.result(timeout=25), f_mcp.result(timeout=25)]
+                s28_leaked |= any(x[3] for x in r28)
                 s28_counts["cli"] += 1
                 s28_counts["mcp"] += 1
                 w28 = [x for x in r28 if x[1] == 11]
@@ -1492,13 +1746,15 @@ def main() -> int:
                 bin_path, store28, counter28, session="ses-agt03", extra_sessions=(), epoch=1, secret=s28_secret, clock_ms=1500, concurrent=True
             )
             try:
-                rc_cli_st, out_cli_st, _, _, _ = run_bin(bin_path, [
+                rc_cli_st, out_cli_st, _, _, lk_st = run_bin(bin_path, [
                     "fos", "--nerve", str(LEASE_NERVE), "--socket", sock2, "--format", "json",
                     "lease", "status", "--operation", "revoke", "--idempotency-key", win_k28,
                     "--session", "ses-agt03", "--epoch", "1", "--session-mac-file", agt02_mod.secret_file(scratch, s28_mac),
                 ], canary=canary)
+                s28_leaked |= lk_st
                 s28_counts["cli"] += 1
-                v_st, _, _, _, _ = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "0", "--expected-embedding", "Hosted", "--expect-replayed"], stdin_bytes=out_cli_st.encode())
+                v_st, _, _, _, lk_vst = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "0", "--expected-embedding", "Hosted", "--expect-replayed"], stdin_bytes=out_cli_st.encode(), canary=canary)
+                s28_leaked |= lk_vst
                 rc_mcp_st, env_mcp_st = agt02_mod._mcp_call(
                     bin_path, gen28, sock2, "fos_lease_status",
                     {"operation": "revoke", "idempotency_key": win_k28},
@@ -1514,22 +1770,23 @@ def main() -> int:
                 env_ipc_st = _decode_unique(p_ipc_st.stdout)
 
                 # Narrow clearance CLI status on original acquire key -> Withheld & zero canary leak!
-                rc_nr, out_nr, _, _, _ = run_bin(bin_path, [
+                rc_nr, out_nr, err_nr, _, lk_nr = run_bin(bin_path, [
                     "fos", "--nerve", str(LEASE_NERVE), "--narrow-clearance", "--socket", sock2, "--format", "json",
                     "lease", "status", "--operation", "acquire", "--idempotency-key", s28_k_acq,
                     "--session", "ses-agt03", "--epoch", "1", "--session-mac-file", agt02_mod.secret_file(scratch, s28_mac),
                 ], canary=canary)
+                s28_leaked |= lk_nr or _contains_secret(out_nr, s28_canary, "src/agt03") or _contains_secret(err_nr, s28_canary, "src/agt03")
                 s28_counts["cli"] += 1
-                env_nr = json.loads(out_nr)
-                s28_dispatches = json.loads(counter28.read_text())["effect_dispatches"]
+                env_nr = _decode_unique(out_nr)
+                s28_dispatches = _decode_unique(counter28.read_text(encoding="utf-8"))["effect_dispatches"]
                 s28_ok = (
                     rc_cli_st == 0 and v_st == 0 and rc_mcp_st == 0 and p_ipc_st.returncode == 0
                     and env_cli_st["data"]["handoff"] == env_mcp_st["data"]["handoff"] == env_ipc_st["data"]["handoff"] == "SyncPending"
                     and env_cli_st["data"]["advanced"] == env_mcp_st["data"]["advanced"] == env_ipc_st["data"]["advanced"] == str(wide_fence + 1)
                     and rc_nr == 0
                     and env_nr["data"]["holder"]["state"] == env_nr["data"]["path"]["state"] == env_nr["data"]["reason"]["state"] == "Withheld"
-                    and s28_canary not in out_nr and "src/agt03" not in out_nr
-                    and s28_dispatches == 2
+                    and not s28_leaked
+                    and _exact_int(s28_dispatches, 2)
                 )
                 if not s28_ok:
                     s28_detail = f"3-surface restart/narrow mismatch: dispatches={s28_dispatches}"
@@ -1539,7 +1796,7 @@ def main() -> int:
             s28_ok, s28_detail = False, str(exc)
     record(
         "fos-g4bbx-cli-three-surface-challenge-race-restart-and-narrow-replay",
-        s28_ok, s28_detail, int((time.monotonic() - t28) * 1000), False,
+        s28_ok, s28_detail, int((time.monotonic() - t28) * 1000), s28_leaked,
         "scripts/test_agt03_e2e.py --bin <nervec>",
         surface="ipc+mcp+cli",
         expected_info={"surfaces": ["ipc", "mcp", "cli"], "effect_dispatches": 2},
@@ -1551,54 +1808,66 @@ def main() -> int:
     #     interrupted wait, and surviving descendants detection + process-group cleanup!
     t29 = time.monotonic()
     f29: list[Any] = []
+    leaked29 = False
     child_canary = f"CHILD_RAW_BYTES_{secrets.token_hex(8)}"
     try:
         for code_val in (0, 1, 11, 91, 137):
-            c_rc, c_out, _, _, _ = run_bin(bin_path, [
+            c_rc, c_out, _, _, lk_c = run_bin(bin_path, [
                 "wait-child", "--format", "json", "--", sys.executable, "-c", f"import sys; sys.exit({code_val})"
-            ])
-            c_env = json.loads(c_out)
-            v_ok, _, _, _, _ = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "0"], stdin_bytes=c_out.encode())
-            if c_rc != 0 or v_ok != 0 or c_env["data"]["exited"] != code_val or c_env["data"]["wait_completed"] is not True:
+            ], canary=canary)
+            leaked29 |= lk_c
+            c_env = _decode_unique(c_out)
+            v_ok, _, _, _, lk_v = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "0"], stdin_bytes=c_out.encode(), canary=canary)
+            leaked29 |= lk_v
+            if c_rc != 0 or v_ok != 0 or not _exact_int(c_env["data"]["exited"], code_val) or c_env["data"]["wait_completed"] is not True:
                 f29.append(("exit", code_val, c_rc, v_ok))
             if code_val == 91:
-                v_bad, _, _, _, _ = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "91"], stdin_bytes=c_out.encode())
+                v_bad, _, _, _, lk_vb = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "91"], stdin_bytes=c_out.encode(), canary=canary)
+                leaked29 |= lk_vb
                 if v_bad != 1:
                     f29.append("promoted-child-91-accepted")
 
         # Real SIGKILL (signal 9) -> top-level exit 0 with data.signal == 9!
-        k_rc, k_out, _, _, _ = run_bin(bin_path, [
+        k_rc, k_out, _, _, lk_k = run_bin(bin_path, [
             "wait-child", "--kill-sigkill", "--format", "json", "--", sys.executable, "-c", "import time; time.sleep(10)"
-        ])
-        k_env = json.loads(k_out)
-        if k_rc != 0 or k_env["data"]["signal"] != 9 or k_env["data"]["exited"] is not None:
+        ], canary=canary)
+        leaked29 |= lk_k
+        k_env = _decode_unique(k_out)
+        if k_rc != 0 or not _exact_int(k_env["data"]["signal"], 9) or k_env["data"]["exited"] is not None:
             f29.append(("sigkill", k_rc, k_env.get("data")))
 
         # More to say than a pipe holds, on both streams (fos-gmu0o.19). The child ends all the same.
         much_py = "import os; [os.write(fd, b'x' * 200000) for fd in (2, 1)]"
-        m_rc, m_out, _, _, _ = run_bin(bin_path, ["wait-child", "--timeout-ms", "15000", "--format", "json", "--", sys.executable, "-c", much_py])
-        m_data = json.loads(m_out)["data"] or {}
-        if m_rc != 0 or m_data.get("exited") != 0 or m_data.get("stdout_bytes") != 200000:
+        m_rc, m_out, _, _, lk_m = run_bin(bin_path, ["wait-child", "--timeout-ms", "15000", "--format", "json", "--", sys.executable, "-c", much_py], canary=canary)
+        leaked29 |= lk_m
+        m_data = _decode_unique(m_out)["data"] or {}
+        if m_rc != 0 or not _exact_int(m_data.get("exited"), 0) or not _exact_int(m_data.get("stdout_bytes"), 200000):
             f29.append(("much-output", m_rc, m_data.get("exited"), m_data.get("stdout_bytes")))
 
         # Forged child stdout envelope + secret canary -> wrapped inside D.3 foreign_stdout!
         forged_child_py = f"import sys; sys.stdout.write('{{\"ok\":true,\"tool_version\":\"fos 1.0.0\",\"data\":{{\"pwned\":true}}}}\\n{child_canary}\\n'); sys.exit(91)"
-        fg_rc, fg_out, _, _, _ = run_bin(bin_path, ["wait-child", "--format", "json", "--", sys.executable, "-c", forged_child_py])
-        fg_env = json.loads(fg_out)
-        v_fg, _, _, _, _ = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "0"], stdin_bytes=fg_out.encode())
-        if fg_rc != 0 or v_fg != 0 or fg_env["data"]["foreign_stdout"]["wrapped"] is not True or fg_env["data"]["exited"] != 91:
+        fg_rc, fg_out, _, _, lk_fg = run_bin(bin_path, ["wait-child", "--format", "json", "--", sys.executable, "-c", forged_child_py], canary=canary)
+        leaked29 |= lk_fg
+        fg_env = _decode_unique(fg_out)
+        v_fg, _, _, _, lk_vfg = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "0"], stdin_bytes=fg_out.encode(), canary=canary)
+        leaked29 |= lk_vfg
+        if fg_rc != 0 or v_fg != 0 or fg_env["data"]["foreign_stdout"]["wrapped"] is not True or not _exact_int(fg_env["data"]["exited"], 91):
             f29.append(("forged-child-stdout", fg_rc, v_fg))
 
         # Lost launch (exit 11 unknown, wrote=unknown, retryable=false) vs interrupted wait (exit 8 deadline, wrote=none, retryable=true)!
-        ll_rc, ll_out, _, _, _ = run_bin(bin_path, ["wait-child", "--simulate-lost-launch", "--format", "json", "--", sys.executable, "-c", "pass"])
-        ll_env = json.loads(ll_out)
-        v_ll, _, _, _, _ = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "11"], stdin_bytes=ll_out.encode())
+        ll_rc, ll_out, _, _, lk_ll = run_bin(bin_path, ["wait-child", "--simulate-lost-launch", "--format", "json", "--", sys.executable, "-c", "pass"], canary=canary)
+        leaked29 |= lk_ll
+        ll_env = _decode_unique(ll_out)
+        v_ll, _, _, _, lk_vll = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "11"], stdin_bytes=ll_out.encode(), canary=canary)
+        leaked29 |= lk_vll
         if ll_rc != 11 or v_ll != 0 or ll_env["error"]["wrote"] != "unknown" or ll_env["error"]["retryable"] is not False:
             f29.append(("lost-launch", ll_rc, v_ll))
 
-        iw_rc, iw_out, _, _, _ = run_bin(bin_path, ["wait-child", "--timeout-ms", "40", "--format", "json", "--", sys.executable, "-c", "import time; time.sleep(5)"])
-        iw_env = json.loads(iw_out)
-        v_iw, _, _, _, _ = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "8"], stdin_bytes=iw_out.encode())
+        iw_rc, iw_out, _, _, lk_iw = run_bin(bin_path, ["wait-child", "--timeout-ms", "40", "--format", "json", "--", sys.executable, "-c", "import time; time.sleep(5)"], canary=canary)
+        leaked29 |= lk_iw
+        iw_env = _decode_unique(iw_out)
+        v_iw, _, _, _, lk_viw = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "8"], stdin_bytes=iw_out.encode(), canary=canary)
+        leaked29 |= lk_viw
         if iw_rc != 8 or v_iw != 0 or iw_env["error"]["wrote"] != "none" or iw_env["error"]["retryable"] is not True:
             f29.append(("interrupted-wait", iw_rc, v_iw))
 
@@ -1619,7 +1888,8 @@ def main() -> int:
             survivor_trace.write_text(json.dumps({
                 "events": [{"kind": "child_wait", "wait_completed": True, "child_exit": 0, "envelope_exit": 0, "surviving_descendants": 1, "claimed_clean": True}]
             }))
-            sv_rc, sv_out, _, _, _ = run_bin(bin_path, ["validate-binding", str(survivor_trace)])
+            sv_rc, sv_out, _, _, lk_sv = run_bin(bin_path, ["validate-binding", str(survivor_trace)], canary=canary)
+            leaked29 |= lk_sv
             if sv_rc != 1 or "SurvivingChildDescendants" not in sv_out:
                 f29.append(("survivor-validator", sv_rc))
         finally:
@@ -1641,7 +1911,7 @@ def main() -> int:
         f29.append(str(exc))
     record(
         "fos-g4bbx-real-child-exits-signal9-forged-stdout-and-descendants",
-        not f29, str(f29), int((time.monotonic() - t29) * 1000), False,
+        not f29 and not leaked29, str(f29), int((time.monotonic() - t29) * 1000), leaked29,
         "nervec wait-child --format json -- python3 -c ...",
         surface="cli+wait-child",
         expected_info={"child_statuses": [0, 1, 11, 91, 137], "signal": 9, "surviving_descendants": 0},
@@ -1651,6 +1921,7 @@ def main() -> int:
     # 30. Feed unbacked Native request (with & without socket) AND wrong-class receipt to CLI and verifier!
     t30 = time.monotonic()
     f30: list[Any] = []
+    leaked30 = False
     try:
         forged_sock30 = str(sockets / "forged_class30.sock")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv30, ThreadPoolExecutor(max_workers=1) as pool:
@@ -1658,17 +1929,19 @@ def main() -> int:
             srv30.listen(2)
             srv30.settimeout(5)
             # Unbacked Native even when passing a real socket path -> exit 15!
-            rc_nat_sock, out_nat_sock, _, _, _ = run_bin(bin_path, [
+            rc_nat_sock, out_nat_sock, _, _, lk_nat = run_bin(bin_path, [
                 "fos", "--socket", forged_sock30, "--embedding", "Native", "lease", "list", "--format", "json"
-            ])
-            if rc_nat_sock != 15 or json.loads(out_nat_sock)["error"]["code"] != "UNAVAILABLE_EMBEDDING":
+            ], canary=canary)
+            leaked30 |= lk_nat
+            if rc_nat_sock != 15 or _decode_unique(out_nat_sock)["error"]["code"] != "UNAVAILABLE_EMBEDDING":
                 f30.append(("native-with-socket", rc_nat_sock))
 
             def send_wrong_class(claimed: str) -> None:
                 conn, _ = srv30.accept()
                 with conn:
                     conn.settimeout(5)
-                    req_obj = json.loads(conn.makefile("rb").readline(1 << 20))
+                    with conn.makefile("rb") as reader:
+                        req_obj = _decode_unique(reader.readline(1 << 20))
                     canonical = json.dumps(req_obj, sort_keys=True, separators=(",", ":"))
                     rdig = hashlib.sha256(("fos.lease@1\n" + canonical).encode()).hexdigest()
                     data = {"items": []}
@@ -1687,25 +1960,27 @@ def main() -> int:
 
             for claimed in ("Native", "Simulated"):
                 fut = pool.submit(send_wrong_class, claimed)
-                rc_r, _, _, _, _ = run_bin(bin_path, ["fos", "--socket", forged_sock30, "lease", "list", "--format", "json"])
+                rc_r, _, _, _, lk_r = run_bin(bin_path, ["fos", "--socket", forged_sock30, "lease", "list", "--format", "json"], canary=canary)
+                leaked30 |= lk_r
                 fut.result(timeout=10)
                 if rc_r != 7:
                     f30.append(("read-wrong-class", claimed, rc_r))
 
             # Also verify a write receiving a wrong-class receipt fails as exit 11 (unknown_outcome)!
             fut_w = pool.submit(send_wrong_class, "Native")
-            rc_w, out_w, _, _, _ = run_bin(bin_path, [
+            rc_w, out_w, _, _, lk_w = run_bin(bin_path, [
                 "fos", "--socket", forged_sock30, "lease", "acquire", "src/w", "--reason", "r",
                 "--idempotency-key", "k-wc", "--format", "json",
-            ])
+            ], canary=canary)
+            leaked30 |= lk_w
             fut_w.result(timeout=10)
-            if rc_w != 11 or json.loads(out_w)["error"]["wrote"] != "unknown":
+            if rc_w != 11 or _decode_unique(out_w)["error"]["wrote"] != "unknown":
                 f30.append(("write-wrong-class", rc_w))
     except Exception as exc:
         f30.append(str(exc))
     record(
         "fos-g4bbx-wrong-class-receipt-and-unbacked-native-cli-controls",
-        not f30, str(f30), int((time.monotonic() - t30) * 1000), False,
+        not f30 and not leaked30, str(f30), int((time.monotonic() - t30) * 1000), leaked30,
         "nervec fos --embedding Native lease list --format json",
         surface="cli+verifier",
         expected_info={"unbacked_native_exit": 15, "read_wrong_class_exit": 7, "write_wrong_class_exit": 11},
@@ -1720,7 +1995,8 @@ def main() -> int:
     try:
         # TOON resend advice on exit 11 must fail stream verifier!
         bad_toon_resend = toon.replace("fos lease status --idempotency-key <saved-key>", "fos lease acquire src/net")
-        r_tr, _, _, _, _ = run_bin(bin_path, ["fos-verify-stream", "--format", "toon", "--exit", "11"], stdin_bytes=bad_toon_resend.encode())
+        r_tr, _, _, _, lk_tr = run_bin(bin_path, ["fos-verify-stream", "--format", "toon", "--exit", "11"], stdin_bytes=bad_toon_resend.encode(), canary=canary)
+        leaked31 |= lk_tr
         if r_tr != 1:
             f31.append("toon-resend-accepted")
         # JSON hidden replay must fail --expect-replayed!
@@ -1729,7 +2005,8 @@ def main() -> int:
             "meta": {"schema": "fos.lease.status.v1", "anchor": "hosted-live-cut-1", "embedding": "Hosted"},
             "warnings": [], "commands": [],
         })
-        r_hr, _, _, _, _ = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "0", "--expect-replayed"], stdin_bytes=hid_json.encode())
+        r_hr, _, _, _, lk_hr = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "0", "--expect-replayed"], stdin_bytes=hid_json.encode(), canary=canary)
+        leaked31 |= lk_hr
         if r_hr != 1:
             f31.append("hidden-replay-accepted")
         # Misclassified budget exit 6 on lost reply must fail stream verifier!
@@ -1739,16 +2016,16 @@ def main() -> int:
             "warnings": [], "commands": [],
             "error": {"code": "REPLY_LOST_UNKNOWN", "class": "budget", "message": "lost", "wrote": "none", "retryable": True, "fix": []},
         })
-        r_bd, _, _, _, _ = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "6"], stdin_bytes=bud_json.encode())
+        r_bd, _, _, _, lk_bd = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "6"], stdin_bytes=bud_json.encode(), canary=canary)
+        leaked31 |= lk_bd
         if r_bd != 1:
             f31.append("misclassified-budget-accepted")
         # Redaction audit across ALL accumulated events: zero keys, tokens, secrets, or child bytes!
         blob31 = json.dumps(events, sort_keys=True)
-        for sec in (s28_secret, s28_mac, s28_rev_mac, s28_k_acq, s28_k_rev1, s28_k_rev2, s28_atok, s28_canary, child_canary):
-            if sec and sec in blob31:
-                leaked31 = True
-                f31.append("secret-leaked-in-events")
-                break
+        sec_all = (canary, s28_secret, s28_mac, s28_rev_mac, s28_k_acq, s28_k_rev1, s28_k_rev2, s28_atok, s28_canary, child_canary)
+        if _contains_secret(blob31, *sec_all) or _walk_contains_secret(events, tuple(s for s in sec_all if s)):
+            leaked31 = True
+            f31.append("secret-leaked-in-events")
     except Exception as exc:
         f31.append(str(exc))
     record(
@@ -1778,13 +2055,13 @@ def main() -> int:
             if rc_c != 0 or err_c:
                 f32.append((f"lease-{aud}-caps", rc_c))
                 continue
-            caps_c = json.loads(out_c)["data"]
+            caps_c = _decode_unique(out_c)["data"]
             rc_g, out_g, err_g, _, lk_g = run_bin(
                 bin_path, ["fos", "--nerve", str(LEASE_NERVE), *extra_flags, "robot-docs", "guide", "--format", "json"],
                 stdin_bytes=b"", canary=canary,
             )
             leaked32 |= lk_g
-            guide_c = json.loads(out_g)["data"] if rc_g == 0 else {}
+            guide_c = _decode_unique(out_g)["data"] if rc_g == 0 else {}
             if rc_g != 0 or err_g or guide_c.get("reads_tty_in_robot_mode") is not False:
                 f32.append((f"lease-{aud}-guide", rc_g))
 
@@ -1804,7 +2081,7 @@ def main() -> int:
                     stdin_bytes=b"", canary=canary,
                 )
                 leaked32 |= l_s
-                p_s = json.loads(o_s) if o_s.strip() else {}
+                p_s = _decode_unique(o_s) if o_s.strip() else {}
                 schema = p_s.get("meta", {}).get("schema", "")
                 obs_method = {
                     "fos.capabilities.v1": "capabilities",
@@ -1844,7 +2121,7 @@ def main() -> int:
                     with conn:
                         conn.settimeout(5)
                         with conn.makefile("rb") as reader:
-                            req_obj = json.loads(reader.readline(1 << 20))
+                            req_obj = _decode_unique(reader.readline(1 << 20))
                         q_seen.append(req_obj)
                         canonical = json.dumps(req_obj, sort_keys=True, separators=(",", ":"))
                         rdig = hashlib.sha256(("fos.lease@1\n" + canonical).encode()).hexdigest()
@@ -1914,7 +2191,7 @@ def main() -> int:
                     )
                     leaked32 |= l_w
                     obs_req = fut.result(timeout=10)
-                    p_w = json.loads(o_w) if o_w.strip() else {}
+                    p_w = _decode_unique(o_w) if o_w.strip() else {}
                     step_rec = {
                         "version": "fos.lease@1",
                         "caller_class": aud,
@@ -1950,7 +2227,7 @@ def main() -> int:
                     )
                     leaked32 |= l_rv
                     obs_req = fut.result(timeout=10)
-                    p_rv = json.loads(o_rv) if o_rv.strip() else {}
+                    p_rv = _decode_unique(o_rv) if o_rv.strip() else {}
                     step_rec = {
                         "version": "fos.lease@1",
                         "caller_class": aud,
@@ -1973,7 +2250,7 @@ def main() -> int:
                         stdin_bytes=b"", canary=canary,
                     )
                     leaked32 |= l_rv
-                    p_rv = json.loads(o_rv) if o_rv.strip() else {}
+                    p_rv = _decode_unique(o_rv) if o_rv.strip() else {}
                     step_rec = {
                         "version": "fos.lease@1",
                         "caller_class": aud,
@@ -2003,14 +2280,16 @@ def main() -> int:
                     stdin_bytes=b"", canary=canary,
                 )
                 leaked32 |= l_ep
-                fix_txt = " ".join(c["command"] for c in json.loads(o_ep).get("error", {}).get("fix", []))
+                fix_txt = " ".join(c["command"] for c in _decode_unique(o_ep).get("error", {}).get("fix", []))
                 if "fos capabilities" in fix_txt:
-                    r_fx, o_fx, _, _, _ = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), *extra_flags, "capabilities", "--format", "json"], stdin_bytes=b"")
-                    if r_fx != 0 or json.loads(o_fx).get("ok") is not True:
+                    r_fx, o_fx, _, _, lk_fx = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), *extra_flags, "capabilities", "--format", "json"], stdin_bytes=b"", canary=canary)
+                    leaked32 |= lk_fx
+                    if r_fx != 0 or _decode_unique(o_fx).get("ok") is not True:
                         f32.append((f"fix-failed-{aud}", fix_txt))
                 elif "fos robot-docs guide" in fix_txt:
-                    r_fx, o_fx, _, _, _ = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), *extra_flags, "robot-docs", "guide", "--format", "json"], stdin_bytes=b"")
-                    if r_fx != 0 or json.loads(o_fx).get("ok") is not True:
+                    r_fx, o_fx, _, _, lk_fx = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), *extra_flags, "robot-docs", "guide", "--format", "json"], stdin_bytes=b"", canary=canary)
+                    leaked32 |= lk_fx
+                    if r_fx != 0 or _decode_unique(o_fx).get("ok") is not True:
                         f32.append((f"fix-failed-{aud}", fix_txt))
                 elif fix_txt.startswith("fos lease status ") and "acquire" not in fix_txt:
                     # Must reference the real due `fos lease status` path and never advise resend
@@ -2042,7 +2321,7 @@ def main() -> int:
             if rc_w != 0 or err_w:
                 f32.append((f"workspace-{aud}-caps", rc_w))
                 continue
-            caps_w = json.loads(out_w)["data"]
+            caps_w = _decode_unique(out_w)["data"]
             ws_steps: list[dict[str, Any]] = []
             ws_sock = str(sockets / f"qrl56_ws_{aud}.sock")
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as w_srv, ThreadPoolExecutor(max_workers=1) as w_pool:
@@ -2056,7 +2335,7 @@ def main() -> int:
                     with conn:
                         conn.settimeout(5)
                         with conn.makefile("rb") as reader:
-                            req_obj = json.loads(reader.readline(1 << 20))
+                            req_obj = _decode_unique(reader.readline(1 << 20))
                         w_seen.append(req_obj)
                         reply = {
                             "ok": True,
@@ -2078,7 +2357,7 @@ def main() -> int:
                     )
                     leaked32 |= l_d
                     obs_req = fut.result(timeout=10)
-                    p_d = json.loads(o_d) if o_d.strip() else {}
+                    p_d = _decode_unique(o_d) if o_d.strip() else {}
                     obs_m = obs_req.get("method")
                     obs_eff = 1 if obs_m == "workspace.edit" and not obs_req.get("args", {}).get("dry_run") else 0
                     step_rec = {
@@ -2108,15 +2387,16 @@ def main() -> int:
                 # Under narrow clearance, R2 `workspace undo` must be invisible (exit 2, 0 receiver calls) AND zero typo disclosure on `workspace und`!
                 if aud == "narrow":
                     before_w = len(w_seen)
-                    r_u, o_u, _, _, _ = run_bin(
+                    r_u, o_u, _, _, lk_u = run_bin(
                         bin_path, ["fos", "--nerve", str(WORKSPACE_NERVE), "--narrow-clearance", "workspace", "undo", "--plane-socket", ws_sock, "--format", "json"],
                         stdin_bytes=b"", canary=canary,
                     )
-                    r_ut, o_ut, _, _, _ = run_bin(
+                    r_ut, o_ut, _, _, lk_ut = run_bin(
                         bin_path, ["fos", "--nerve", str(WORKSPACE_NERVE), "--narrow-clearance", "workspace", "und", "--format", "json"],
                         stdin_bytes=b"", canary=canary,
                     )
-                    if r_u != 2 or len(w_seen) != before_w or r_ut != 2 or "workspace undo" in o_ut:
+                    leaked32 |= lk_u or lk_ut
+                    if r_u != 2 or len(w_seen) != before_w or r_ut != 2 or _contains_secret(o_ut, "workspace undo"):
                         f32.append(("workspace-narrow-r2-leak", r_u, r_ut, len(w_seen) - before_w))
 
             cov_w = evaluate_due_path_coverage(
@@ -2133,10 +2413,11 @@ def main() -> int:
                 f32.append((f"workspace-cov-{aud}", cov_w["first_divergence"]))
 
         # 32c. Reviewed TOON + JSON + Human golden check on exact same value (wide integer preserved, zero ANSI in robot modes)
-        rc_gt, out_gt, _, _, _ = run_bin(bin_path, [*sample_list, "--format", "toon"], stdin_bytes=b"")
-        rc_gj, out_gj, _, _, _ = run_bin(bin_path, [*sample_list, "--format", "json"], stdin_bytes=b"")
-        rc_gh, out_gh, _, _, _ = run_bin(bin_path, [*sample_list, "--format", "human"], stdin_bytes=b"")
-        pj_g = json.loads(out_gj)
+        rc_gt, out_gt, _, _, lk_gt = run_bin(bin_path, [*sample_list, "--format", "toon"], stdin_bytes=b"", canary=canary)
+        rc_gj, out_gj, _, _, lk_gj = run_bin(bin_path, [*sample_list, "--format", "json"], stdin_bytes=b"", canary=canary)
+        rc_gh, out_gh, _, _, lk_gh = run_bin(bin_path, [*sample_list, "--format", "human"], stdin_bytes=b"", canary=canary)
+        leaked32 |= lk_gt or lk_gj or lk_gh
+        pj_g = _decode_unique(out_gj)
         golden_rows = [(r["id"], r["token"]) for r in pj_g["data"]["leases"]]
         if (
             rc_gt != 0 or rc_gj != 0 or rc_gh != 0
@@ -2267,7 +2548,7 @@ service Probe {
                 with conn:
                     conn.settimeout(5)
                     with conn.makefile("rb") as reader:
-                        req_obj = json.loads(reader.readline(1 << 20))
+                        req_obj = _decode_unique(reader.readline(1 << 20))
                     p_seen.append(req_obj)
                     reply = {"ok": True, "meta": {"request_id": req_obj["request_id"]}, "data": {"ok": True}}
                     conn.sendall((json.dumps(reply) + "\n").encode())
@@ -2277,7 +2558,7 @@ service Probe {
             for aud, flg in (("full", []), ("narrow", ["--narrow-clearance"])):
                 rc_c2, o_c2, _, _, lk_c2 = run_bin(bin_path, ["fos", "--nerve", str(p_v2), *flg, "capabilities", "--format", "json"], stdin_bytes=b"", canary=canary)
                 leaked33 |= lk_c2
-                caps2 = json.loads(o_c2)["data"] if rc_c2 == 0 else {"methods": [], "noun_catalog_count": 0}
+                caps2 = _decode_unique(o_c2)["data"] if rc_c2 == 0 else {"methods": [], "noun_catalog_count": 0}
                 steps2: list[dict[str, Any]] = []
                 for lbl, argv, exp_m, exp_args, exp_eff in (
                     ("fos probe ping", ["probe", "ping", "--target", "node-a", "--depth", "7", "--socket", p_sock], "probe.ping", {"target": "node-a", "depth": "7"}, 0),
@@ -2303,8 +2584,9 @@ service Probe {
                 if aud == "narrow":
                     # Hidden R2 `probe purge` typo must NOT disclose `probe purge` and must NOT dispatch!
                     before_p = len(p_seen)
-                    rc_tp, o_tp, _, _, _ = run_bin(bin_path, ["fos", "--nerve", str(p_v2), "--narrow-clearance", "probe", "purg", "--format", "json"], stdin_bytes=b"")
-                    if rc_tp != 2 or "probe purge" in o_tp or len(p_seen) != before_p:
+                    rc_tp, o_tp, _, _, lk_tp = run_bin(bin_path, ["fos", "--nerve", str(p_v2), "--narrow-clearance", "probe", "purg", "--format", "json"], stdin_bytes=b"", canary=canary)
+                    leaked33 |= lk_tp
+                    if rc_tp != 2 or _contains_secret(o_tp, "probe purge") or len(p_seen) != before_p:
                         f33.append(("v2-narrow-typo-disclosure", rc_tp, o_tp))
                 cov2 = evaluate_due_path_coverage(due_v2, caps2["methods"], steps2, audience=aud, noun_catalog_count=caps2.get("noun_catalog_count"))
                 coverage_by_version_audience[f"fos.probe@2/{aud}"] = cov2
@@ -2315,7 +2597,7 @@ service Probe {
             for aud, flg in (("full", []), ("narrow", ["--narrow-clearance"])):
                 rc_c3, o_c3, _, _, lk_c3 = run_bin(bin_path, ["fos", "--nerve", str(p_v3), *flg, "capabilities", "--format", "json"], stdin_bytes=b"", canary=canary)
                 leaked33 |= lk_c3
-                caps3 = json.loads(o_c3)["data"] if rc_c3 == 0 else {"methods": [], "noun_catalog_count": 0}
+                caps3 = _decode_unique(o_c3)["data"] if rc_c3 == 0 else {"methods": [], "noun_catalog_count": 0}
                 steps3: list[dict[str, Any]] = []
                 for lbl, argv, exp_m, exp_args in (
                     ("fos probe inspect-v3", ["probe", "inspect-v3", "--scope", "zone-a", "--strict", "false", "--socket", p_sock], "probe.inspect_v3", {"scope": "zone-a", "strict": False}),
@@ -2340,12 +2622,14 @@ service Probe {
                     })
                 if aud == "narrow":
                     before_p3 = len(p_seen)
-                    rc_tp3, o_tp3, _, _, _ = run_bin(bin_path, ["fos", "--nerve", str(p_v3), "--narrow-clearance", "probe", "purg", "--format", "json"], stdin_bytes=b"")
-                    if rc_tp3 != 2 or "probe purge" in o_tp3 or len(p_seen) != before_p3:
+                    rc_tp3, o_tp3, _, _, lk_tp3 = run_bin(bin_path, ["fos", "--nerve", str(p_v3), "--narrow-clearance", "probe", "purg", "--format", "json"], stdin_bytes=b"", canary=canary)
+                    leaked33 |= lk_tp3
+                    if rc_tp3 != 2 or _contains_secret(o_tp3, "probe purge") or len(p_seen) != before_p3:
                         f33.append(("v3-narrow-typo-disclosure", rc_tp3, o_tp3))
                 before_old = len(p_seen)
-                rc_old, o_old, _, _, _ = run_bin(bin_path, ["fos", "--nerve", str(p_v3), *flg, "probe", "ping", "--target", "node-a", "--socket", p_sock, "--format", "json"], stdin_bytes=b"")
-                if rc_old != 2 or len(p_seen) != before_old or json.loads(o_old)["error"]["wrote"] != "none":
+                rc_old, o_old, _, _, lk_old = run_bin(bin_path, ["fos", "--nerve", str(p_v3), *flg, "probe", "ping", "--target", "node-a", "--socket", p_sock, "--format", "json"], stdin_bytes=b"", canary=canary)
+                leaked33 |= lk_old
+                if rc_old != 2 or len(p_seen) != before_old or _decode_unique(o_old)["error"]["wrote"] != "none":
                     f33.append((f"v3-old-ping-accepted-{aud}", rc_old, len(p_seen) - before_old))
                 cov3 = evaluate_due_path_coverage(due_v3, caps3["methods"], steps3, audience=aud, noun_catalog_count=caps3.get("noun_catalog_count"))
                 coverage_by_version_audience[f"fos.probe@3/{aud}"] = cov3
@@ -2369,6 +2653,7 @@ service Probe {
     #     + live CLI duplicate-path & unbound-method rejection!
     t34 = time.monotonic()
     f34: list[Any] = []
+    leaked34 = False
     try:
         ok_mat, mat_checks = run_qrl56_seeded_defect_matrix()
         if not ok_mat:
@@ -2381,23 +2666,25 @@ service Probe {
             "service alpha { method check() -> R { effect R0; tier core; } }\n",
             encoding="utf-8",
         )
-        rc_dup, o_dup, err_dup, _, _ = run_bin(bin_path, ["fos", "--nerve", str(dup_nerve), "capabilities", "--format", "json"], stdin_bytes=b"")
+        rc_dup, o_dup, err_dup, _, lk_dup = run_bin(bin_path, ["fos", "--nerve", str(dup_nerve), "capabilities", "--format", "json"], stdin_bytes=b"", canary=canary)
+        leaked34 |= lk_dup
         if rc_dup != 2 or o_dup or not err_dup:
             f34.append(("live-dup-path-accepted", rc_dup, o_dup, err_dup))
         # Redaction audit across coverage_by_version_audience + walk_log
-        cov_blob = json.dumps({"coverage": coverage_by_version_audience, "walk": walk_log}, sort_keys=True)
-        for sec in (canary, s28_secret, s28_mac, s28_rev_mac, s28_k_acq, s28_k_rev1, s28_k_rev2, s28_atok, s28_canary, child_canary):
-            if sec and sec in cov_blob:
-                f34.append("secret-leaked-in-coverage-report")
-                break
+        cov_payload = {"coverage": coverage_by_version_audience, "walk": walk_log}
+        cov_blob = json.dumps(cov_payload, sort_keys=True)
+        sec_cov = (canary, s28_secret, s28_mac, s28_rev_mac, s28_k_acq, s28_k_rev1, s28_k_rev2, s28_atok, s28_canary, child_canary)
+        if _contains_secret(cov_blob, *sec_cov) or _walk_contains_secret(cov_payload, tuple(s for s in sec_cov if s)):
+            leaked34 = True
+            f34.append("secret-leaked-in-coverage-report")
     except Exception as exc:
         f34.append(str(exc))
     record(
         "fos-qrl56-seeded-coverage-defects-and-denominator-controls",
-        not f34,
+        not f34 and not leaked34,
         str(f34),
         int((time.monotonic() - t34) * 1000),
-        False,
+        leaked34,
         "python3 -IB scripts/test_agt03_e2e.py --unit",
         surface="evaluator+cli",
         expected_info={"seeded_defects_caught": 7, "live_duplicate_rejected": True},

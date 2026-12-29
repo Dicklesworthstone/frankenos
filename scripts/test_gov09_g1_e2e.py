@@ -314,11 +314,28 @@ def _loads_strict_dict(raw: str) -> dict[str, object]:
 
     try:
         data = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"invalid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"expected JSON object, got {type(data).__name__}")
     return data
+
+
+_UNICODE_ESC_RE = re.compile(r"\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+
+
+def _canary_leaked(text: str, canary: str) -> bool:
+    if not canary or not text:
+        return False
+    needle = canary.lower()
+    if needle in text.lower():
+        return True
+
+    def _repl(match: re.Match[str]) -> str:
+        code = int(match.group(1) or match.group(2) or match.group(3), 16)
+        return chr(code) if 0 <= code <= 0x10FFFF else match.group(0)
+
+    return needle in _UNICODE_ESC_RE.sub(_repl, text).lower()
 
 
 def _select_scratch_dir() -> str | None:
@@ -348,12 +365,12 @@ def extract_receipt(output: str) -> str:
 
 
 def g1_tokens_ok(output: str, required: tuple[str, ...], expected_rc: int) -> bool:
-    if not isinstance(output, str):
+    if not isinstance(output, str) or type(expected_rc) is not int or expected_rc not in (0, 1, 2):
         return False
     fields = set(output.split())
-    if expected_rc != 0 and "status=passed" in fields:
-        return False
-    if expected_rc == 0 and ("status=failed" in fields or "status=unavailable" in fields):
+    status_tokens = {f for f in fields if f.startswith("status=")}
+    expected_status = {0: "status=passed", 1: "status=failed", 2: "status=unavailable"}[expected_rc]
+    if status_tokens != {expected_status}:
         return False
     expanded = set(output.replace(" detail=", " ").split())
     detail_vals = [f[len("detail="):] for f in output.split() if f.startswith("detail=")]
@@ -857,6 +874,18 @@ def _run_unit_tests() -> int:
             )
             self.assertTrue(g1_tokens_ok(md_ok, md_req, 1))
             self.assertFalse(g1_tokens_ok(md_ok.replace("flag", "flag2"), md_req, 1))
+            # Bool expected_rc and contradictory failure/unavailable statuses must fail closed.
+            self.assertFalse(g1_tokens_ok(line, req, False))  # type: ignore[arg-type]
+            self.assertFalse(g1_tokens_ok(md_ok, md_req, True))  # type: ignore[arg-type]
+            self.assertFalse(
+                g1_tokens_ok("fos-mir-gate status=failed status=unavailable reason=InvalidAnnotations", fail_req, 2)
+            )
+            self.assertFalse(
+                g1_tokens_ok("fos-mir-gate status=failed reason=ConflictWriteFailed", CASES["g1-conflicts-preserve-annotations"][1], 2)
+            )
+            self.assertTrue(
+                g1_tokens_ok("fos-mir-gate status=unavailable reason=ConflictWriteFailed", CASES["g1-conflicts-preserve-annotations"][1], 2)
+            )
 
         def test_stale_receipt_diag_ok_rejects_missing_or_zero_prior_and_equal_observed(self) -> None:
             prior = "a" * 64
@@ -877,6 +906,15 @@ def _run_unit_tests() -> int:
             for bad in ('{"k": 1, "k": 2}', '{"k": NaN}', "[]", "null"):
                 with self.assertRaises(ValueError):
                     _loads_strict_dict(bad)
+            import unittest.mock as _mock
+            with _mock.patch.object(json, "loads", side_effect=RecursionError("depth")):
+                with self.assertRaises(ValueError):
+                    _loads_strict_dict("{}")
+            # Unicode/hex escaped & case-variant canary leaks must be caught.
+            sample = "cafebabe" * 8
+            self.assertTrue(_canary_leaked(r'{"r":"\u0063afebabe' + "cafebabe" * 7 + '"}', sample))
+            self.assertTrue(_canary_leaked(sample.upper(), sample))
+            self.assertFalse(_canary_leaked('{"r":"ok"}', sample))
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Gov09G1UnitTests)
     res = unittest.TextTestRunner(verbosity=2).run(suite)
@@ -932,18 +970,23 @@ def main() -> int:
                     return 1 if failed else 2
                 combined = (proc.stdout + "\n" + proc.stderr).strip()
                 canary_bytes = canary.encode("ascii")
-                raw_conflicts_bytes = conflicts_path.read_bytes() if conflicts_path.is_file() else b""
-                raw_trace_bytes = trace_path.read_bytes() if trace_path.is_file() else b""
                 read_ok = True
+                if conflicts_path.is_symlink() or trace_path.is_symlink():
+                    raw_conflicts_bytes, raw_trace_bytes, read_ok = b"", b"", False
+                else:
+                    raw_conflicts_bytes = conflicts_path.read_bytes() if conflicts_path.is_file() else b""
+                    raw_trace_bytes = trace_path.read_bytes() if trace_path.is_file() else b""
                 try:
                     exported_conflicts = raw_conflicts_bytes.decode("utf-8")
                     exported_trace = raw_trace_bytes.decode("utf-8")
                 except UnicodeDecodeError:
                     exported_conflicts, exported_trace, read_ok = "", "", False
                 leaked_canary = (
-                    (canary in combined)
+                    _canary_leaked(combined, canary)
                     or (canary_bytes in raw_conflicts_bytes)
                     or (canary_bytes in raw_trace_bytes)
+                    or _canary_leaked(exported_conflicts, canary)
+                    or _canary_leaked(exported_trace, canary)
                 )
                 joined_lines = " ; ".join(line.strip() for line in combined.splitlines() if line.strip())
                 tokens_ok = g1_tokens_ok(joined_lines, required_tokens, expected_rc)
@@ -1052,13 +1095,13 @@ def main() -> int:
         passed_count = 0
         for ev in recorded:
             c = ev.get("case")
-            if c not in CASES:
+            if c not in CASES or ev.get("run") != run_id or ev.get("attempt") != work_dir.name:
                 foreign.append(str(c))
             elif c in seen:
                 duplicates.append(str(c))
             else:
                 seen.add(c)
-                if ev.get("matched") is True:
+                if ev.get("matched") is True and ev.get("leaked_canary") is False:
                     passed_count += 1
 
         missing = [c for c in CASES if c not in seen]

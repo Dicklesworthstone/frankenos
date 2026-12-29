@@ -457,12 +457,81 @@ def run_inventory_rows(
                 {"status": "unavailable", "checker_verdict": "unavailable", "diagnostic": combined},
                 combined,
             )
-        report = json.loads(json_out.read_text(encoding="utf-8"))
-        boot_item_report = (
-            json.loads(boot_json_out.read_text(encoding="utf-8"))
-            if boot_json_out.is_file()
-            else None
-        )
+        try:
+            report = json.loads(json_out.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            fail_rc = 1 if proc.returncode == 1 else 2
+            fail_status = "failed" if fail_rc == 1 else "unavailable"
+            return (
+                fail_rc,
+                {
+                    "status": fail_status,
+                    "checker_verdict": fail_status,
+                    "reason": "MalformedPlacementReport",
+                    "diagnostic": combined,
+                },
+                combined,
+            )
+        if not isinstance(report, dict) or not isinstance(report.get("status"), str):
+            fail_rc = 1 if proc.returncode == 1 else 2
+            fail_status = "failed" if fail_rc == 1 else "unavailable"
+            return (
+                fail_rc,
+                {
+                    "status": fail_status,
+                    "checker_verdict": fail_status,
+                    "reason": "MalformedPlacementReport",
+                    "diagnostic": combined,
+                },
+                combined,
+            )
+        boot_item_report = None
+        if effective_boot_inv is not None:
+            if not boot_json_out.is_file():
+                fail_rc = 1 if proc.returncode == 1 else 2
+                fail_status = "failed" if fail_rc == 1 else "unavailable"
+                return (
+                    fail_rc,
+                    {
+                        "status": fail_status,
+                        "checker_verdict": fail_status,
+                        "reason": "MissingBootInventoryReport",
+                        "diagnostic": combined,
+                    },
+                    combined,
+                )
+            try:
+                boot_item_report = json.loads(boot_json_out.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                fail_rc = 1 if proc.returncode == 1 else 2
+                fail_status = "failed" if fail_rc == 1 else "unavailable"
+                return (
+                    fail_rc,
+                    {
+                        "status": fail_status,
+                        "checker_verdict": fail_status,
+                        "reason": "MalformedBootInventoryReport",
+                        "diagnostic": combined,
+                    },
+                    combined,
+                )
+            if (
+                not isinstance(boot_item_report, dict)
+                or type(boot_item_report.get("blocking_violations")) is not int
+                or type(boot_item_report.get("tree_is_clean")) is not bool
+            ):
+                fail_rc = 1 if proc.returncode == 1 else 2
+                fail_status = "failed" if fail_rc == 1 else "unavailable"
+                return (
+                    fail_rc,
+                    {
+                        "status": fail_status,
+                        "checker_verdict": fail_status,
+                        "reason": "MalformedBootInventoryReport",
+                        "diagnostic": combined,
+                    },
+                    combined,
+                )
 
         # Compute per-module reachability matrix grouped by (package, embedding, target_triple)
         by_profile: dict[str, dict] = {}

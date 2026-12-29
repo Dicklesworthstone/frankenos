@@ -27,6 +27,7 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -49,6 +50,7 @@ DEFAULT_ARM64_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-
 LINUX_ROOT_X64_TYPE = uuid.UUID("4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709").bytes_le
 OQ60_GUID = "464f5330-0060-4f51-6672-616e6b656e30"
 OQ60_EFIVAR = f"/sys/firmware/efi/efivars/FosOq60-{OQ60_GUID}"
+PCI_BDF_RE = re.compile(r"^[0-9a-fA-F]{4}:([0-9a-fA-F]{2}):[0-9a-fA-F]{2}\.[0-7]$")
 
 # Expected FrankenOS GOP palette RGB triples (must match crates/frame/fos-frame-x86_64/src/fb.rs).
 RGB_BG = (0x0B, 0x12, 0x20)
@@ -96,10 +98,8 @@ def verify_nvme_probe_line(
     kv = _parse_kv_fields(stripped)
     expected_hex = f"{expected_digest:016x}"
     at = kv.get("at", "")
-    bus_ok = True
-    if expect_nonzero_bus:
-        parts = at.split(":")
-        bus_ok = len(parts) >= 3 and parts[1] != "00"
+    bdf_match = PCI_BDF_RE.fullmatch(at)
+    bus_ok = bdf_match is not None and (not expect_nonzero_bus or int(bdf_match.group(1), 16) > 0)
     ns = _parse_ascii_uint(kv.get("ns"))
     sectors = _parse_ascii_uint(kv.get("sectors"))
     lba_bytes = _parse_ascii_uint(kv.get("lba_bytes"))
@@ -468,14 +468,14 @@ def make_boot_cfg(mode: str, attempt: str | None) -> tuple[str, bytes]:
         body = f"attempt={att}\n"
     else:
         raise ValueError(f"unsupported mode `{mode}` (expected `oq60` or `full`)")
-    if not all(c.isalnum() or c in "._:/-" for c in att) or not (1 <= len(att) <= 64):
+    if not all(c.isascii() and (c.isalnum() or c in "._:/-") for c in att) or not (1 <= len(att) <= 64):
         raise ValueError(f"invalid attempt identifier `{att}`")
     return att, body.encode("ascii")
 
 
 def parse_ppm_p6(data: bytes) -> tuple[int, int, bytes]:
     """Parse binary P6 PPM captured from QEMU `screendump`."""
-    if not data.startswith(b"P6"):
+    if not data.startswith(b"P6") or len(data) < 3 or data[2] not in b" \t\r\n#":
         raise ValueError("not a P6 PPM image")
     idx = 2
     tokens: list[bytes] = []
@@ -499,7 +499,7 @@ def parse_ppm_p6(data: bytes) -> tuple[int, int, bytes]:
     if not all(t.isascii() and t.isdigit() for t in tokens):
         raise ValueError("malformed PPM header token")
     width, height, maxval = (int(t) for t in tokens)
-    if maxval != 255 or width <= 0 or height <= 0:
+    if maxval != 255 or width <= 0 or height <= 0 or width > 16384 or height > 16384:
         raise ValueError(f"unsupported PPM geometry {width}x{height} maxval={maxval}")
     pixels = data[idx:]
     expected = width * height * 3
@@ -591,13 +591,21 @@ def _validate_esp_part(part: str) -> str:
 
 
 def _validate_out_file(out_path: Path) -> Path:
+    raw_norm = posixpath.normpath(str(out_path))
+    raw_parts = [p for p in raw_norm.split("/") if p]
+    if raw_norm.startswith("/") and raw_parts and raw_parts[0] == "dev":
+        raise ValueError(f"refusing to write to a /dev/* path: {out_path}")
+    if out_path.is_symlink():
+        raise ValueError(f"refusing to write to a symlink path: {out_path}")
     resolved_out = out_path.resolve()
-    if (
-        str(out_path).startswith("/dev/")
-        or str(resolved_out).startswith("/dev/")
-        or out_path.is_symlink()
-    ):
-        raise ValueError(f"refusing to write to a /dev/* or symlink path: {out_path}")
+    if resolved_out == Path("/dev") or Path("/dev") in resolved_out.parents:
+        raise ValueError(f"refusing to write to a /dev/* path: {out_path}")
+    try:
+        st = os.lstat(resolved_out)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"refusing to write to a non-regular file: {out_path}")
     return resolved_out
 
 
@@ -696,8 +704,8 @@ fi
         b64_tail = ssh.stdout.split(b64_marker, 1)[1].strip()
         if b64_tail:
             try:
-                out["oq60_nvram"] = decode_efivar_bytes(base64.b64decode(b64_tail))
-            except Exception as exc:  # noqa: BLE001
+                out["oq60_nvram"] = decode_efivar_bytes(base64.b64decode(b64_tail, validate=True))
+            except (ValueError, KeyError, binascii.Error) as exc:
                 out["oq60_nvram_error"] = str(exc)
     print(json.dumps(out, indent=2))
     return 0
@@ -960,9 +968,9 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
         vars_args = frm02.firmware_vars("x86_64", fw_path, img, persist=args.mode == "oq60")
         mon_sock = Path(mon_td) / "mon.sock"
         serial_log = tdir / "serial.log"
-        # Always capture into a fresh, ASCII, whitespace-free scratch file inside tdir so
-        # HMP screendump cannot be injected via --out-ppm and stale PPMs can never be graded.
-        tmp_ppm = tdir / "screen.ppm"
+        # Always capture into a fresh, ASCII, whitespace-free scratch file inside mon_td (/tmp)
+        # so HMP screendump cannot be injected via --out-ppm or BIG_SCRATCH whitespace.
+        tmp_ppm = Path(mon_td) / "screen.ppm"
 
         smp = max(1, int(getattr(args, "smp", 1)))
         bus = getattr(args, "bus", "virtio")
@@ -1476,10 +1484,10 @@ def cmd_build_usb_image(args: argparse.Namespace) -> int:
     SHA-256 and a verbatim `dd` command for owner review if flashing a removable USB drive.
     """
     efi_path = Path(args.efi)
-    out_path = Path(args.out)
-    resolved_out = out_path.resolve()
-    if str(out_path).startswith("/dev/") or str(resolved_out).startswith("/dev/") or out_path.is_symlink():
-        print("error: refusing to write directly to a /dev/* or symlink path", file=sys.stderr)
+    try:
+        out_path = _validate_out_file(Path(args.out))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 2
     if not efi_path.is_file():
         print(f"error: EFI binary not found: {efi_path}", file=sys.stderr)
@@ -1755,8 +1763,34 @@ def cmd_unit() -> int:
         raise AssertionError("malformed PPM header should have raised ValueError")
     except ValueError:
         pass
+    for bad_ppm in (b"P64 1\n255\n\x00\x00\x00", b"P6\n20000 1\n255\n"):
+        try:
+            parse_ppm_p6(bad_ppm)
+            raise AssertionError(f"invalid PPM {bad_ppm!r} should have raised ValueError")
+        except ValueError:
+            pass
+    for bad_bdf in ("0000:0:00.0", "0000:000:00.0", "0000:zz:00.0", ":::"):
+        bad_line = good_nvme.replace("at=0000:01:00.0", f"at={bad_bdf}")
+        ok_bdf, _ = verify_nvme_probe_line(bad_line, "nv1", sample_digest, expect_nonzero_bus=True)
+        assert not ok_bdf, bad_bdf
+    try:
+        make_boot_cfg("full", "omarchy-²")
+        raise AssertionError("non-ASCII attempt should have failed")
+    except ValueError:
+        pass
+    with tempfile.TemporaryDirectory(prefix="fos-omarchy-unit-") as unit_td:
+        utd = Path(unit_td)
+        assert _validate_out_file(utd / "ok.img") == (utd / "ok.img").resolve()
+        link_path = utd / "sym.img"
+        link_path.symlink_to(utd / "target.img")
+        for bad_out in (Path("//dev/null"), Path("/dev"), Path("/dev/./sda"), link_path, utd):
+            try:
+                _validate_out_file(bad_out)
+                raise AssertionError(f"bad output path {bad_out} should have been refused")
+            except ValueError:
+                pass
 
-    print(json.dumps({"status": "passed", "mode": "unit", "checks": 20}, indent=2))
+    print(json.dumps({"status": "passed", "mode": "unit", "checks": 25}, indent=2))
     return 0
 
 

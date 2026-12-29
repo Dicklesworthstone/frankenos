@@ -245,12 +245,39 @@ class Gov03UnitTests(unittest.TestCase):
             {"EmptyAsupersyncEntries", "EmptyRaptorqEntries"},
         )
 
-        # 2. Mismatched id vs instance in C census probe is caught.
+        # 2. Mismatched id vs instance OR unknown id with valid instance in C census probe is caught.
         c_errs = cc.check_c_census_probe(
             {"instances": [{"id": "C-16", "instance": "librogue_c", "surface": "confined-zone"}]},
             lock_data,
         )
         self.assertEqual([e["code"] for e in c_errs], ["CCensusInstanceMismatch"])
+        c_unknown_id = cc.check_c_census_probe(
+            {"instances": [{"id": "C-999", "instance": "`franken_node` tree-sitter and grammar builds", "surface": "confined-zone"}]},
+            lock_data,
+        )
+        self.assertEqual([e["code"] for e in c_unknown_id], ["UnclassifiedCInstance"])
+
+        # 2b. Unadmitted git dep lacking `#rev` cannot match empty `admitted_commit=""`, and optional blake3 `pure` is NOT excused.
+        with tempfile.TemporaryDirectory(prefix="fos-gov03-closure-") as td_c:
+            ws_c = copy_minimal_workspace(Path(td_c))
+            lock_c = ws_c / "crates" / "services" / "atlasd" / "Cargo.lock"
+            lock_c.write_text(
+                lock_c.read_text(encoding="utf-8")
+                + '\n[[package]]\nname = "frankensearch-unrev"\nversion = "0.1.0"\n'
+                'source = "git+https://github.com/Dicklesworthstone/frankensearch"\n',
+                encoding="utf-8",
+            )
+            man_c = ws_c / "crates" / "services" / "atlasd" / "Cargo.toml"
+            man_txt = man_c.read_text(encoding="utf-8")
+            self.assertIn('blake3 = {', man_txt)
+            man_c.write_text(
+                man_txt.replace('blake3 = {', 'blake3 = { optional = true, ', 1),
+                encoding="utf-8",
+            )
+            errs_c, _ = cc.check_linked_closure(man_c, ws_c, lock_data)
+            codes_c = {e["code"] for e in errs_c}
+            self.assertIn("LinkedRevisionMismatch", codes_c)
+            self.assertIn("CBuildPath", codes_c)
 
         # 3. Dangling open_ucrs, bool plan_row, int audited, bool unpublished_count, and null consumer_evidence rejected.
         mut_lock = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))

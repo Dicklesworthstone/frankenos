@@ -134,7 +134,9 @@ def blake3_256_small(data: bytes) -> bytes:
 
 
 def valid_tcp_marker(tcp_val: object, expected_len: int) -> bool:
-    """Return True iff `tcp_val` has exact `ok:<len>:<tx>/<rx>` form with tx>=3, rx>=2."""
+    """Return True iff `tcp_val` has exact `ok:<len>:<tx>/<rx>` form matching frame_evidence (1..4 digits, tx>=3, rx>=2)."""
+    if type(expected_len) is not int or expected_len < 0:
+        return False
     prefix = f"ok:{expected_len}:"
     if not isinstance(tcp_val, str) or not tcp_val.startswith(prefix):
         return False
@@ -142,9 +144,30 @@ def valid_tcp_marker(tcp_val: object, expected_len: int) -> bool:
     parts = counts.split("/")
     if len(parts) != 2:
         return False
-    if not (parts[0].isascii() and parts[0].isdigit() and parts[1].isascii() and parts[1].isdigit()):
-        return False
+    for part in parts:
+        if not (1 <= len(part) <= 4 and part.isascii() and part.isdigit()):
+            return False
+        if part != str(int(part)):
+            return False
     return int(parts[0]) >= 3 and int(parts[1]) >= 2
+
+
+def valid_arp_marker(pci_lines: list[str], arch: str, attempt: str, expected_mac: str) -> bool:
+    """Return True iff `pci_lines` carries a real resolved ARP line for this arch, attempt, and NIC MAC."""
+    prefix = f"FOS_PCI:arp arch={arch} attempt={attempt} "
+    want_mac = f" mac={expected_mac} "
+    for ln in pci_lines:
+        if (
+            ln.startswith(prefix)
+            and ln.endswith(" ok")
+            and " at=none " not in ln
+            and want_mac in ln
+            and " ip=" in ln
+            and " gateway=" in ln
+            and " gateway_mac=" in ln
+        ):
+            return True
+    return False
 
 
 def self_test() -> int:
@@ -152,23 +175,47 @@ def self_test() -> int:
     assert blake3_256_small(b"").hex() == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
     assert blake3_256_small(b"abc").hex() == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
     assert blake3_256_small(bytes(range(65))).hex() == "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee"
-    # TCP marker parser must reject malformed / non-numeric / Unicode-digit counts without raising ValueError.
+    # TCP marker parser must reject malformed / non-numeric / Unicode-digit / bool / >4-digit / leading-zero counts.
     assert valid_tcp_marker(f"ok:{len(ECHO_PAYLOAD)}:3/2", len(ECHO_PAYLOAD))
     assert not valid_tcp_marker(f"ok:{len(ECHO_PAYLOAD)}:abc/2", len(ECHO_PAYLOAD))
     assert not valid_tcp_marker(f"ok:{len(ECHO_PAYLOAD)}:²/2", len(ECHO_PAYLOAD))
     assert not valid_tcp_marker(f"ok:{len(ECHO_PAYLOAD)}:2/2", len(ECHO_PAYLOAD))
     assert not valid_tcp_marker(f"ok:{len(ECHO_PAYLOAD)}:3/1", len(ECHO_PAYLOAD))
-    # Ready parser must fail closed on duplicate FOS_BOOT:ready lines.
+    assert not valid_tcp_marker("ok:1:3/2", True)  # type: ignore[arg-type]
+    assert not valid_tcp_marker(f"ok:{len(ECHO_PAYLOAD)}:10000/2", len(ECHO_PAYLOAD))
+    assert not valid_tcp_marker(f"ok:{len(ECHO_PAYLOAD)}:03/2", len(ECHO_PAYLOAD))
+    # Ready parser must fail closed on duplicate FOS_BOOT:ready lines AND duplicate keys on one line.
     assert parse_ready_fields(["FOS_BOOT:ready heap=64 tcp=ok:21:3/2 ok"]) == {"heap": "64", "tcp": "ok:21:3/2"}
     assert parse_ready_fields(["FOS_BOOT:ready heap=64 ok", "FOS_BOOT:ready heap=0 fail"]) == {}
-    # Loopback EchoServer/HttpServer context managers and closed port picker.
+    assert parse_ready_fields(["FOS_BOOT:ready heap=0 heap=64 tcp=ok:21:3/2 ok"]) == {}
+    # ARP marker validator must accept real NIC ARP resolution and reject at=none / wrong arch / wrong attempt / wrong mac / fail.
+    mac_ok = nic_mac("nic-live-x86")
+    good_arp = (
+        f"FOS_PCI:arp arch=x86_64 attempt=nic-live-x86 at=0000:00:03.0 "
+        f"mac={mac_ok} ip=10.0.2.15 gateway=10.0.2.2 gateway_mac=52:55:0a:00:02:02 ok"
+    )
+    assert valid_arp_marker([good_arp], "x86_64", "nic-live-x86", mac_ok)
+    assert not valid_arp_marker(["FOS_PCI:arp arch=x86_64 attempt=nic-live-x86 at=none ok"], "x86_64", "nic-live-x86", mac_ok)
+    assert not valid_arp_marker([good_arp.replace("arch=x86_64", "arch=aarch64")], "x86_64", "nic-live-x86", mac_ok)
+    assert not valid_arp_marker([good_arp.replace("attempt=nic-live-x86", "attempt=stale")], "x86_64", "nic-live-x86", mac_ok)
+    assert not valid_arp_marker([good_arp.replace(mac_ok, "52:54:00:00:00:00")], "x86_64", "nic-live-x86", mac_ok)
+    assert not valid_arp_marker([good_arp.removesuffix(" ok") + " fail"], "x86_64", "nic-live-x86", mac_ok)
+    # Loopback EchoServer (including split TCP segments!) / HttpServer context managers and closed port picker.
     closed = pick_closed_port()
     assert 1 <= closed <= 65535
     test_body = b"hello-self-test\n"
     with EchoServer() as echo_srv, HttpServer(test_body) as http_srv:
         with socket.create_connection(("127.0.0.1", echo_srv.port), timeout=5.0) as cli:
-            cli.sendall(ECHO_PAYLOAD)
-            assert cli.recv(4096) == ECHO_PAYLOAD
+            cli.sendall(ECHO_PAYLOAD[:7])
+            time.sleep(0.02)
+            cli.sendall(ECHO_PAYLOAD[7:])
+            got = bytearray()
+            while len(got) < len(ECHO_PAYLOAD):
+                chunk = cli.recv(4096)
+                if not chunk:
+                    break
+                got.extend(chunk)
+            assert bytes(got) == ECHO_PAYLOAD
         with socket.create_connection(("127.0.0.1", http_srv.port), timeout=5.0) as cli:
             cli.sendall(f"GET {HTTP_PATH} HTTP/1.0\r\nHost: 10.0.2.2\r\n\r\n".encode("ascii"))
             resp = bytearray()
@@ -178,6 +225,8 @@ def self_test() -> int:
                     break
                 resp.extend(chunk)
             assert b"HTTP/1.0 200 OK\r\n" in resp and resp.endswith(test_body)
+    with echo_srv.lock:
+        assert ECHO_PAYLOAD in echo_srv.received
     print(json.dumps({"self_test": "passed", "vectors": 3}, sort_keys=True))
     return 0
 
@@ -224,12 +273,21 @@ class EchoServer:
             except OSError:
                 break
             try:
-                conn.settimeout(5.0)
-                data = conn.recv(4096)
-                if data:
+                deadline = time.monotonic() + 5.0
+                buf = bytearray()
+                while len(buf) < len(ECHO_PAYLOAD):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    conn.settimeout(rem)
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    conn.sendall(chunk)
+                if buf:
                     with self.lock:
-                        self.received.append(data)
-                    conn.sendall(data)
+                        self.received.append(bytes(buf))
                     # Wait briefly for client FIN so both sides complete clean 4-way teardown.
                     try:
                         conn.settimeout(2.0)
@@ -346,6 +404,8 @@ def parse_ready_fields(marker_lines: list[str]) -> dict[str, str]:
     for tok in ready_lines[0].split()[1:]:
         if "=" in tok:
             k, v = tok.split("=", 1)
+            if k in fields:
+                return {}
             fields[k] = v
     return fields
 
@@ -559,6 +619,11 @@ def main() -> int:
             timeout_s=args.timeout,
         )
 
+    with echo_srv.lock:
+        echo_received = list(echo_srv.received)
+    with http_srv.lock:
+        http_requests = list(http_srv.requests)
+
     errors: list[str] = []
     # Validate Case 1 (live positive)
     rf = live["ready_fields"]
@@ -577,11 +642,11 @@ def main() -> int:
     want_http = f"ok:200:{len(http_body)}:{expected_hash8}"
     if rf.get("http") != want_http:
         errors.append(f"live http marker {rf.get('http')!r} != {want_http!r}")
-    if ECHO_PAYLOAD not in echo_srv.received:
-        errors.append(f"host TCP echo server did not observe payload; got={echo_srv.received!r}")
-    if not any(req.startswith(b"GET /os-release HTTP/1.0\r\nHost: 10.0.2.2\r\n") for req in http_srv.requests):
-        errors.append(f"host HTTP server did not observe GET /os-release; got={http_srv.requests!r}")
-    if not any("FOS_PCI:arp " in ln and " ok" in ln for ln in live["pci_lines"]):
+    if ECHO_PAYLOAD not in echo_received:
+        errors.append(f"host TCP echo server did not observe payload; got={echo_received!r}")
+    if not any(req.startswith(b"GET /os-release HTTP/1.0\r\nHost: 10.0.2.2\r\n") for req in http_requests):
+        errors.append(f"host HTTP server did not observe GET /os-release; got={http_requests!r}")
+    if not valid_arp_marker(live["pci_lines"], arch, live_attempt, nic_mac(live_attempt)):
         errors.append(f"missing passing FOS_PCI:arp line; pci={live['pci_lines']!r}")
 
     # Validate Case 2 (live RST negative control)
@@ -595,6 +660,8 @@ def main() -> int:
             errors.append(f"rst ready field {k}={rrf.get(k)!r} != {want!r}")
     if rrf.get("tcp") != "err:net_tcp":
         errors.append(f"rst control expected tcp=err:net_tcp, got {rrf.get('tcp')!r}")
+    if "http" in rrf and rrf["http"].startswith("ok:"):
+        errors.append(f"rst control reported unexpected passing http marker: {rrf.get('http')!r}")
 
     report = {
         "arch": arch,
@@ -607,8 +674,8 @@ def main() -> int:
                 "tcp": rf.get("tcp"),
                 "http": rf.get("http"),
                 "expected_http": want_http,
-                "host_echo_hits": len(echo_srv.received),
-                "host_http_hits": len(http_srv.requests),
+                "host_echo_hits": len(echo_received),
+                "host_http_hits": len(http_requests),
             },
             "nic-live-rst-refusal": {
                 "elapsed_ms": rst["elapsed_ms"],
@@ -630,8 +697,8 @@ def main() -> int:
         "tcp": rf.get("tcp"),
         "http": rf.get("http"),
         "expected_http": want_http,
-        "host_echo_hits": len(echo_srv.received),
-        "host_http_hits": len(http_srv.requests),
+        "host_echo_hits": len(echo_received),
+        "host_http_hits": len(http_requests),
         "rst_tcp": rrf.get("tcp"),
     }
     print("row=nic " + json.dumps(row, sort_keys=True))

@@ -173,10 +173,30 @@ def all_pairs(factors):
     return rows
 
 
+def parse_open_flags(words, bits):
+    """Combine `|`-separated open flag names with bitwise OR, failing closed on unknown tokens."""
+    if not isinstance(words, str) or not words:
+        raise ValueError("empty open flags")
+    flags = 0
+    for word in words.split("|"):
+        if word in ACCESS:
+            flags |= ACCESS[word]
+        elif word in bits:
+            flags |= bits[word]
+        else:
+            raise ValueError(f"unknown open flag: {word!r}")
+    return flags
+
+
 def apply_landlock_rules(call, open_at, rename, close, known, bits, handled, rules, ports_marker=PORTS):
     """Bind this process to a policy that handles `handled` and has `rules`, closing all temporary FDs."""
     def mask(rights):
-        return sum(known["landlock_access_fs"]["LANDLOCK_ACCESS_FS_" + right] for right in rights)
+        value = 0
+        for right in rights:
+            if not right:
+                raise ValueError("empty landlock right")
+            value |= known["landlock_access_fs"]["LANDLOCK_ACCESS_FS_" + right]
+        return value
 
     attr = (ctypes.c_uint64 * 2)(*(0, 1) if handled == (ports_marker,) else (mask(handled), 0))
     policy = call("landlock_create_ruleset", ctypes.addressof(attr), 16, 0)
@@ -185,21 +205,27 @@ def apply_landlock_rules(call, open_at, rename, close, known, bits, handled, rul
     try:
         for rule in filter(None, rules.split(",")):
             if ">" in rule:
-                rename(*rule.split(">"))
+                src, _, dst = rule.partition(">")
+                if not src or not dst or ">" in dst:
+                    raise ValueError(f"malformed rename rule: {rule!r}")
+                rename(src, dst)
                 continue
-            name, _, rights = rule.partition(":")
+            name, sep, rights = rule.partition(":")
+            if not sep or not name or not rights:
+                raise ValueError(f"malformed landlock rule: {rule!r}")
+            access_mask = mask(rights.split("|"))
             parent_fd = open_at(name.encode(), bits["PATH"])
             if isinstance(parent_fd, str):
                 return False
             try:
-                beneath = ctypes.create_string_buffer(struct.pack("<Qi", mask(rights.split("|")), parent_fd))
+                beneath = ctypes.create_string_buffer(struct.pack("<Qi", access_mask, parent_fd))
                 kind = known["landlock_rule"]["LANDLOCK_RULE_PATH_BENEATH"]
                 if call("landlock_add_rule", policy, kind, ctypes.addressof(beneath), 0) != 0:
                     return False
             finally:
                 close(parent_fd)
-        return (call("prctl", known["prctl"]["PR_SET_NO_NEW_PRIVS"], 1, 0, 0, 0),
-                call("landlock_restrict_self", policy, 0)) == (0, 0)
+        return (call("prctl", known["prctl"]["PR_SET_NO_NEW_PRIVS"], 1, 0, 0, 0) == 0
+                and call("landlock_restrict_self", policy, 0) == 0)
     finally:
         close(policy)
 
@@ -222,6 +248,7 @@ def main():
         nr = numbers.get(name)
         if nr is None:
             raise RuntimeError(f"syscall {name!r} unavailable on {isa}")
+        ctypes.set_errno(0)
         got = libc.syscall(ctypes.c_long(nr),
                            *(arg if isinstance(arg, bytes) else ctypes.c_long(arg) for arg in args))
         if got >= 0:
@@ -237,7 +264,7 @@ def main():
         access = next(name for name, value in ACCESS.items() if value == flags & 3)
         found, flags = [access], flags & ~3
         for name, value in sorted(bits.items(), key=lambda item: (-item[1].bit_count(), item)):
-            if flags & value == value:
+            if value and flags & value == value:
                 found.append(name)
                 flags &= ~value
         return "|".join(found) + (f"|{flags:#x}" if flags else "")
@@ -379,8 +406,7 @@ def main():
                         "rename": ("renameat", here, path, here, new.encode()),
                         "symlink": ("symlinkat", b"file", here, path),
                         "link": ("linkat", here, path, here, new.encode(), 0),
-                    }.get(words) or ("openat", here, path, sum(ACCESS.get(word) or bits.get(word, 0)
-                                                              for word in words.split("|")), 0o644)
+                    }.get(words) or ("openat", here, path, parse_open_flags(words, bits), 0o644)
                     answers.append(text(call(name, *args)))
                 os.write(into, ";".join(answers).encode())
                 code = 0
@@ -388,9 +414,15 @@ def main():
                 os.close(into)
                 os._exit(code)
         os.close(into)
-        with open(out, encoding="utf-8") as pipe:
-            answer = pipe.read()
-        _, wait_status = os.waitpid(pid, 0)
+        pipe_fd = out
+        try:
+            with open(pipe_fd, encoding="utf-8") as pipe:
+                pipe_fd = None
+                answer = pipe.read()
+        finally:
+            if pipe_fd is not None:
+                os.close(pipe_fd)
+            _, wait_status = os.waitpid(pid, 0)
         if not os.WIFEXITED(wait_status) or os.WEXITSTATUS(wait_status) != 0 or not answer:
             raise SystemExit(f"no answer: {calls} {targets} under {handled} {rules}")
         after = left()
@@ -475,6 +507,58 @@ class OpenFlagsProbeUnitTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(closed, [102, 52])
 
+        # Negative control 4: prctl failure short-circuits landlock_restrict_self and still closes policy fd.
+        closed.clear()
+        seen_calls = []
+
+        def fake_prctl_fail(name, *args):
+            seen_calls.append(name)
+            if name == "landlock_create_ruleset":
+                return 53
+            if name == "prctl":
+                return "EPERM"
+            return 0
+
+        ok = apply_landlock_rules(
+            fake_prctl_fail, fake_open_at, lambda a, b: None, closed.append,
+            self.KNOWN, self.BITS, ("READ_FILE",), "",
+        )
+        self.assertFalse(ok)
+        self.assertNotIn("landlock_restrict_self", seen_calls)
+        self.assertEqual(closed, [53])
+
+        # Positive + negative control 5: duplicate rights use bitwise OR (no bit-carry), malformed rules fail closed.
+        captured_masks = []
+
+        def fake_capture(name, *args):
+            if name == "landlock_create_ruleset":
+                captured_masks.append(ctypes.c_uint64.from_address(args[0]).value)
+                return 54
+            if name == "landlock_add_rule":
+                captured_masks.append(ctypes.c_uint64.from_address(args[2]).value)
+            return 0
+
+        closed.clear()
+        ok = apply_landlock_rules(
+            fake_capture, lambda path, flags: 103, lambda a, b: None, closed.append,
+            self.KNOWN, self.BITS, ("READ_FILE", "READ_FILE"), "dir:WRITE_FILE|WRITE_FILE",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(captured_masks, [4, 2])
+        self.assertEqual(closed, [103, 54])
+
+        for bad_rule in ("dir", ":READ_FILE", "dir:", "dir:READ_FILE|", "a>b>c", "a>", ">b"):
+            closed.clear()
+            opened.clear()
+            with self.assertRaises(ValueError):
+                apply_landlock_rules(
+                    lambda name, *args: 55 if name == "landlock_create_ruleset" else 0,
+                    fake_open_at, lambda a, b: None, closed.append,
+                    self.KNOWN, self.BITS, ("READ_FILE",), bad_rule,
+                )
+            self.assertEqual(opened, [])
+            self.assertEqual(closed, [55])
+
     def test_all_pairs_covers_every_factor_pair(self):
         factors = (("a", "b"), ("x", "y", "z"), (1, 2))
         rows = all_pairs(factors)
@@ -485,6 +569,16 @@ class OpenFlagsProbeUnitTests(unittest.TestCase):
             for x in xs for y in ys
         }
         self.assertEqual(covered, expected)
+
+        # Open flag parsing combines overlapping/repeated bits with bitwise OR and fails closed on unknown tokens.
+        sample_bits = {"CREAT": 0o100, "DSYNC": 0o10000, "SYNC": 0o4010000}
+        self.assertEqual(parse_open_flags("RDONLY", sample_bits), 0)
+        self.assertEqual(parse_open_flags("WRONLY|CREAT", sample_bits), 1 | 0o100)
+        self.assertEqual(parse_open_flags("WRONLY|WRONLY", sample_bits), 1)
+        self.assertEqual(parse_open_flags("SYNC|DSYNC", sample_bits), 0o4010000)
+        for bad_flags in ("", "BOGUS", "RDONLY|BOGUS", "WRONLY|", "|CREAT"):
+            with self.assertRaises(ValueError):
+                parse_open_flags(bad_flags, sample_bits)
 
 
 if __name__ == "__main__":

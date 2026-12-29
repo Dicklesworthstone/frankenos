@@ -1,6 +1,6 @@
 /** Builds the site into out/. `--index` also builds the search index. */
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { alt, cardOf, cards } from "./cards";
 import { calls } from "./facts";
 import { home, homeNav } from "./home";
@@ -14,7 +14,8 @@ const out = join(root, "out");
 rmSync(out, { recursive: true, force: true });
 
 function emit(path: string, data: string | Uint8Array) {
-  const dest = join(out, path);
+  const dest = resolve(out, path.replace(/^\/+/, ""));
+  if (dest !== out && !dest.startsWith(out + sep)) throw Error(`Refusing to emit outside out/: ${path}`);
   mkdirSync(dirname(dest), { recursive: true });
   writeFileSync(dest, data);
 }
@@ -117,7 +118,7 @@ page({
   path: "/",
   share: share("home"),
   title: "FrankenOS · Let AI agents run unattended",
-  body: `${home(still)}<script type="application/json" id="machine-manifest">${JSON.stringify(machine)}</script>`,
+  body: `${home(still)}<script type="application/json" id="machine-manifest">${JSON.stringify(machine).replaceAll("<", "\\u003c")}</script>`,
   nav: homeNav,
   head: `${js}<meta name="fos-engine" content="${engine}"><link rel="stylesheet" href="${asset("/home.css")}"><link rel="modulepreload" href="${client}"><script type="module" src="${client}" onerror="document.documentElement.classList.remove('js')"></script>`,
 });

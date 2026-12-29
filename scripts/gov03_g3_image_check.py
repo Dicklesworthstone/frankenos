@@ -104,12 +104,18 @@ def load_constellation_policy(lock_path: Path) -> tuple[str, set[str]]:
     """Read target asupersync line and known suite crate names from `constellation.lock`."""
     raw = tomllib.loads(lock_path.read_text(encoding="utf-8"))
     conv = raw.get("convergence", {})
-    target_asup = str(conv.get("target_asupersync_line", "")).strip()
-    if not target_asup:
+    if not isinstance(conv, dict):
+        raise ValueError("constellation.lock convergence section must be a table")
+    raw_asup = conv.get("target_asupersync_line", "")
+    if not isinstance(raw_asup, str) or not raw_asup.strip():
         raise ValueError("constellation.lock missing convergence.target_asupersync_line")
+    target_asup = raw_asup.strip()
 
+    projects = raw.get("project", [])
+    if not isinstance(projects, list):
+        raise ValueError("constellation.lock project section must be a list of tables")
     suite_crates: set[str] = {"asupersync", "franken_kernel", "franken_evidence", "franken_decision"}
-    for proj in raw.get("project", []):
+    for proj in projects:
         if not isinstance(proj, dict):
             continue
         pid = proj.get("id")
@@ -117,7 +123,10 @@ def load_constellation_policy(lock_path: Path) -> tuple[str, set[str]]:
             suite_crates.add(pid.strip())
             suite_crates.add(pid.strip().replace("_", "-"))
             suite_crates.add(pid.strip().replace("-", "_"))
-        for nested in proj.get("nested_crates", []):
+        nested_rows = proj.get("nested_crates", [])
+        if not isinstance(nested_rows, list):
+            raise ValueError("constellation.lock nested_crates must be a list")
+        for nested in nested_rows:
             if isinstance(nested, dict) and isinstance(nested.get("crate"), str):
                 cname = nested["crate"].strip()
                 if cname:
@@ -197,6 +206,15 @@ def evaluate_image_closures(
         entries = per_arch_closures[arch]
         arch_conflicts: list[dict[str, Any]] = []
         arch_unavailable: list[dict[str, Any]] = []
+        if not isinstance(entries, list) or not entries:
+            arch_unavailable.append(
+                {
+                    "code": "EmptyArchMembers",
+                    "arch": arch,
+                    "detail": f"{arch}: no image members supplied (cannot pass vacuously)",
+                }
+            )
+            entries = []
 
         # Track every observed runtime (`asupersync`), external `raptorq` codec, and shared suite crate.
         runtime_obs: dict[tuple[str, str, str, str | None], list[dict[str, Any]]] = {}
@@ -208,7 +226,7 @@ def evaluate_image_closures(
             mid = str(entry["member_id"])
             tgt = str(entry["target"])
             cl = entry.get("closure")
-            if cl is None or cl.get("status") == "unavailable":
+            if not isinstance(cl, dict) or cl.get("status") not in ("observed", "conflict"):
                 err = {
                     "code": "UnavailableMemberClosure",
                     "arch": arch,
@@ -464,6 +482,7 @@ def check_workspace_image(
             "first_divergence": "image:MalformedConstellationLock",
         }
 
+    workspace_resolved = workspace_root.resolve()
     if image_manifest is not None:
         if not image_manifest.is_file():
             return {
@@ -480,9 +499,41 @@ def check_workspace_image(
             }
         try:
             manifest_data = json.loads(image_manifest.read_text(encoding="utf-8"))
-            members = manifest_data.get("members", [])
-            if not isinstance(members, list) or not members:
+            if not isinstance(manifest_data, dict):
+                raise ValueError("image manifest must be a JSON object")
+            raw_members = manifest_data.get("members")
+            if not isinstance(raw_members, list) or not raw_members:
                 raise ValueError("image manifest must contain a non-empty members list")
+            members = []
+            for idx, m in enumerate(raw_members):
+                if not isinstance(m, dict):
+                    raise ValueError(f"image manifest member[{idx}] must be an object")
+                for req_k in ("id", "manifest", "package"):
+                    v = m.get(req_k)
+                    if not isinstance(v, str) or not v.strip():
+                        raise ValueError(f"image manifest member[{idx}] missing non-empty `{req_k}`")
+                raw_targets = m.get("targets", list(g2.LINUX_MUSL_TARGETS))
+                if (
+                    not isinstance(raw_targets, list)
+                    or not raw_targets
+                    or any(not isinstance(t, str) or not t.strip() for t in raw_targets)
+                    or len(raw_targets) != len(set(raw_targets))
+                ):
+                    raise ValueError(f"image manifest member[{idx}] targets must be a non-empty list of unique strings")
+                mrel = Path(m["manifest"])
+                if mrel.is_absolute():
+                    raise ValueError(f"image manifest member[{idx}] manifest path must be relative")
+                cand_path = (workspace_resolved / mrel).resolve()
+                if workspace_resolved != cand_path and workspace_resolved not in cand_path.parents:
+                    raise ValueError(f"image manifest member[{idx}] manifest path escapes workspace root")
+                members.append(
+                    {
+                        "id": m["id"].strip(),
+                        "manifest": m["manifest"].strip(),
+                        "package": m["package"].strip(),
+                        "targets": [t.strip() for t in raw_targets],
+                    }
+                )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             return {
                 "schema": SCHEMA_CHECK,
@@ -500,14 +551,14 @@ def check_workspace_image(
         members = default_image_members()
 
     per_arch: dict[str, list[dict[str, Any]]] = {}
-    lock_snapshots: list[tuple[Path, str, str, str]] = []
+    lock_snapshots: list[tuple[Path, str, str, str, str]] = []
 
     for member in members:
         mid = str(member["id"])
         manifest_rel = str(member["manifest"])
         pkg = str(member["package"])
         targets = list(member.get("targets", g2.LINUX_MUSL_TARGETS))
-        mpath = workspace_root / manifest_rel
+        mpath = workspace_resolved / manifest_rel
         for tgt in targets:
             arch = _arch_bucket(tgt)
             if not mpath.is_file():
@@ -524,7 +575,7 @@ def check_workspace_image(
                 closure = ci.resolve_target_closure(mpath, pkg, tgt)
                 lock_file = _locate_workspace_lock(mpath)
                 if lock_file is not None:
-                    lock_snapshots.append((lock_file, closure["lock_sha256"], arch, mid))
+                    lock_snapshots.append((lock_file, closure["lock_sha256"], arch, mid, tgt))
                 per_arch.setdefault(arch, []).append(
                     {
                         "member_id": mid,
@@ -544,14 +595,14 @@ def check_workspace_image(
                 )
 
     # Re-verify every resolved Cargo.lock did not drift while other members resolved.
-    for lock_file, expected_sha, arch, mid in lock_snapshots:
+    for lock_file, expected_sha, arch, mid, tgt in lock_snapshots:
         try:
             current_sha = sha256_bytes(lock_file.read_bytes())
         except OSError:
             current_sha = ""
         if current_sha != expected_sha:
             for entry in per_arch.get(arch, []):
-                if entry["member_id"] == mid:
+                if entry["member_id"] == mid and entry["target"] == tgt:
                     entry["closure"] = None
                     entry["error"] = "LockDigestDrift: Cargo.lock changed during image resolution"
 
@@ -747,9 +798,14 @@ def plan_gap(
     if not events:
         return "zero terminal cases recorded"
     bad_meta = [
-        ev.get("case")
+        ev.get("case") if isinstance(ev, dict) else f"non-dict:{type(ev).__name__}"
         for ev in events
-        if ev.get("run") != expected_run or ev.get("attempt") != expected_attempt
+        if (
+            not isinstance(ev, dict)
+            or ev.get("run") != expected_run
+            or type(ev.get("attempt")) is not int
+            or ev.get("attempt") != expected_attempt
+        )
     ]
     if bad_meta:
         return f"mixed run/attempt metadata on cases {bad_meta}"
@@ -1251,6 +1307,51 @@ class Gov03G3ImageCheckUnitTests(unittest.TestCase):
         self.assertEqual(res_unavail["conflicts"], [])
         self.assertEqual(res_unavail["unavailable_architectures"], ["x86_64"])
 
+        # Empty architecture entry list and unknown closure status MUST fail closed as did-not-run.
+        res_empty_arch = evaluate_image_closures(
+            per_arch_closures={"x86_64": []},
+            target_asupersync_version="0.7.0",
+            suite_crates={"asupersync"},
+            require_at_least_one_runtime=False,
+        )
+        self.assertEqual(res_empty_arch["status"], "did-not-run")
+        res_bad_status = evaluate_image_closures(
+            per_arch_closures={
+                "x86_64": [
+                    {
+                        "member_id": "svc_a",
+                        "target": "x86_64-unknown-linux-musl",
+                        "error": None,
+                        "closure": {"status": "error", "runtimes": [rt_ok], "external_codecs": [], "packages": []},
+                    }
+                ]
+            },
+            target_asupersync_version="0.7.0",
+            suite_crates={"asupersync"},
+        )
+        self.assertEqual(res_bad_status["status"], "did-not-run")
+
+        # Malformed image manifests (array JSON, empty targets, path traversal) fail closed as did-not-run.
+        with tempfile.TemporaryDirectory(prefix="fos-gov03-g3-malformed-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+            td_path = Path(td)
+            f_ok, _, _ = build_matched_image_fixture(td_path / "ws", defect="none")
+            for name, payload in (
+                ("array.json", []),
+                (
+                    "empty_targets.json",
+                    {"members": [{"id": "svc_a", "manifest": "bins/svc_a/Cargo.toml", "package": "svc_a", "targets": []}]},
+                ),
+                (
+                    "traversal.json",
+                    {"members": [{"id": "svc_a", "manifest": "../../Cargo.toml", "package": "svc_a"}]},
+                ),
+            ):
+                mp = td_path / name
+                mp.write_text(json.dumps(payload), encoding="utf-8")
+                bad_rep = check_workspace_image(f_ok, image_manifest=mp)
+                self.assertEqual(bad_rep["status"], "did-not-run", (name, bad_rep))
+                self.assertEqual(bad_rep["first_divergence"], "image:MalformedImageManifest", (name, bad_rep))
+
     def test_matched_cargo_fixtures_control_and_both_notes_defects(self) -> None:
         base_dir = os.getenv("BIG_SCRATCH") or None
         with tempfile.TemporaryDirectory(prefix="fos-gov03-g3-unit-", dir=base_dir) as td:
@@ -1281,6 +1382,8 @@ class Gov03G3ImageCheckUnitTests(unittest.TestCase):
         self.assertIsNotNone(plan_gap([good[0], good[0]], "r1", 1, sample))
         self.assertIsNotNone(plan_gap([good[0], dict(good[1], attempt=2)], "r1", 1, sample))
         self.assertIsNotNone(plan_gap([good[0], dict(good[1], run="r-other")], "r1", 1, sample))
+        self.assertIsNotNone(plan_gap([good[0], dict(good[1], attempt=True)], "r1", 1, sample))
+        self.assertIsNotNone(plan_gap([good[0], "non-dict"], "r1", 1, sample))  # type: ignore[list-item]
 
     def test_redact_text_strips_canary_and_workspace_paths(self) -> None:
         raw = "secret=CANARY_123 path=/tmp/fake-ws/bins/svc_b/Cargo.toml"

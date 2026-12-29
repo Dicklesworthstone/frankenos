@@ -127,10 +127,23 @@ def diagnostic(case, code, tokens, output, receipts):
     return Counter(found) == Counter(FINDINGS[case])
 
 
+def _contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    if isinstance(obj, str):
+        return canary in obj
+    if isinstance(obj, dict):
+        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_canary(item, canary) for item in obj)
+    return False
+
+
 def complete(log, manifest, decode, interrupted):
     """Return False for incomplete coverage. Reject contradictions even on timeout."""
     run, base = manifest["run"], manifest["base"]
-    if hashlib.sha256(run.encode()).hexdigest() in log:
+    canary = hashlib.sha256(run.encode()).hexdigest()
+    if canary in log:
         raise ValueError("unredacted MIR evidence")
     overlay = manifest["mode"] == "staged" and "--overlay-path" in manifest["commands"][LANE]
     source = re.escape(base) + (r"-overlay-[a-f0-9]{64}" if overlay else "")
@@ -142,6 +155,8 @@ def complete(log, manifest, decode, interrupted):
     summary = None
     if lines and lines[-1].startswith("row=gov09-summary "):
         summary = decode(lines.pop().partition(" ")[2])
+        if _contains_canary(summary, canary):
+            raise ValueError("unredacted MIR evidence")
     count = len(CASES)
     if not lines or not count:
         if summary is not None:
@@ -179,6 +194,8 @@ def complete(log, manifest, decode, interrupted):
         if not line.startswith("row=gov09 "):
             raise ValueError("unexpected MIR row")
         row = decode(line.partition(" ")[2])
+        if _contains_canary(row, canary):
+            raise ValueError("unredacted MIR evidence")
         if not isinstance(row, dict):
             raise ValueError("malformed MIR row")
         step = row["step"]
@@ -341,6 +358,12 @@ def _check_g1_header_canaries(log, manifest):
 def complete_g1(log, manifest, decode, interrupted):
     """Independently verify all 19 GOV.09 G1 rows and summary inside a fos-mir-gate log."""
     _check_g1_header_canaries(log, manifest)
+    manifest_run = manifest.get("run")
+    manifest_canary = (
+        hashlib.sha256(manifest_run.encode()).hexdigest()
+        if isinstance(manifest_run, str) and manifest_run
+        else ""
+    )
     base = manifest["base"]
     overlay = manifest["mode"] == "staged" and "--overlay-path" in manifest["commands"][LANE]
     source = re.escape(base) + (r"-overlay-[a-f0-9]{64}" if overlay else "")
@@ -351,6 +374,8 @@ def complete_g1(log, manifest, decode, interrupted):
     summary = None
     if lines and lines[-1].startswith("row=gov09-g1-summary "):
         summary = decode(lines.pop().partition(" ")[2])
+        if _contains_canary(summary, manifest_canary):
+            raise ValueError("unredacted G1 canary")
     count = len(G1_CASES)
     if not lines or not count:
         if summary is not None:
@@ -361,7 +386,8 @@ def complete_g1(log, manifest, decode, interrupted):
             if not isinstance(s_run, str):
                 raise ValueError("forged G1 summary for zero rows")
             s_run_norm = str(uuid.UUID(s_run))
-            if hashlib.sha256(s_run_norm.encode()).hexdigest() in log:
+            s_canary = hashlib.sha256(s_run_norm.encode()).hexdigest()
+            if s_canary in log or _contains_canary(summary, s_canary):
                 raise ValueError("unredacted G1 canary")
             if (
                 set(summary.keys()) != {
@@ -394,6 +420,8 @@ def complete_g1(log, manifest, decode, interrupted):
         if not line.startswith("row=gov09-g1 "):
             raise ValueError("unexpected G1 row")
         row = decode(line.partition(" ")[2])
+        if _contains_canary(row, manifest_canary):
+            raise ValueError("unredacted G1 canary")
         if not isinstance(row, dict):
             raise ValueError("malformed G1 row")
         step = row["step"]
@@ -408,8 +436,11 @@ def complete_g1(log, manifest, decode, interrupted):
                 raise ValueError(f"malformed G1 run at step {step}")
             run = str(uuid.UUID(raw_run))
             identity = run, row["attempt"], row["tree"]
-            if hashlib.sha256(run.encode()).hexdigest() in log:
+            g1_run_canary = hashlib.sha256(run.encode()).hexdigest()
+            if g1_run_canary in log or _contains_canary(summary, g1_run_canary):
                 raise ValueError("unredacted G1 canary")
+        if _contains_canary(row, hashlib.sha256(identity[0].encode()).hexdigest()):
+            raise ValueError("unredacted G1 canary")
         if ((row["run"], row["attempt"], row["tree"]) != identity
                 or not isinstance(row["attempt"], str)
                 or not re.fullmatch(r"fos-gov09-g1-e2e-[\w-]+", row["attempt"])
@@ -475,9 +506,10 @@ def _g2_tokens_ok(output, required, code=None):
 def judge_g2(log, rc, manifest, decode, interrupted):
     """Three-state verdict for the separate GOV.09 G2 GenMC lane (`scripts/test_gov09_g2_e2e.py`)."""
     run, tree = manifest["run"], manifest["tree"]
-    if hashlib.sha256(run.encode()).hexdigest() in log:
+    canary = hashlib.sha256(run.encode()).hexdigest()
+    if canary in log:
         return "failed"
-    if isinstance(rc, bool) or (rc not in (0, 1, 2) and not interrupted):
+    if (rc is not None and type(rc) is not int) or (rc not in (0, 1, 2) and not interrupted):
         return "failed"
     lines = [line for line in log.splitlines()
              if line.startswith(("row=gov09-g2 ", "row=gov09-g2-summary "))]
@@ -488,6 +520,8 @@ def judge_g2(log, rc, manifest, decode, interrupted):
         try:
             summary = decode(lines.pop().partition(" ")[2])
         except (ValueError, KeyError, TypeError):
+            return "failed"
+        if _contains_canary(summary, canary):
             return "failed"
         if not isinstance(summary, dict):
             return "failed"
@@ -540,6 +574,8 @@ def judge_g2(log, rc, manifest, decode, interrupted):
         try:
             row = decode(line.partition(" ")[2])
         except (ValueError, KeyError, TypeError):
+            return "failed"
+        if _contains_canary(row, canary):
             return "failed"
         if not isinstance(row, dict):
             return "failed"
@@ -662,8 +698,20 @@ if __name__ == "__main__":
             full_log = "\n".join(lines)
 
             self.assertEqual(judge_g2(full_log, 0, manifest, _strict_decode, False), "passed")
-            # Bool rc=False must NOT pass as rc=0!
-            self.assertEqual(judge_g2(full_log, False, manifest, _strict_decode, False), "failed")
+            # Bool/float/str rc must NOT pass as rc=0!
+            for bad_rc in (False, True, 0.0, "0"):
+                self.assertEqual(judge_g2(full_log, bad_rc, manifest, _strict_decode, False), "failed")
+            # JSON-escaped canary in G2 row or summary must fail closed!
+            canary = hashlib.sha256(run.encode()).hexdigest()
+            esc_canary = canary[:32] + ("\\u%04x" % ord(canary[32])) + canary[33:]
+            esc_g2_row = full_log.replace("fos-gov09-g2-e2e-unit", esc_canary, 1)
+            self.assertNotIn(canary, esc_g2_row)
+            self.assertEqual(judge_g2(esc_g2_row, 0, manifest, _strict_decode, False), "failed")
+            esc_g2_sum = "\n".join(
+                lines[:-1] + [lines[-1].replace("fos-gov09-g2-e2e-unit", esc_canary, 1)]
+            )
+            self.assertNotIn(canary, esc_g2_sum)
+            self.assertEqual(judge_g2(esc_g2_sum, 0, manifest, _strict_decode, False), "failed")
             # Missing or trailing --bin in command fails closed instead of raising ValueError/IndexError!
             for bad_cmd in (["python3", "scripts/test_gov09_g2_e2e.py"], ["python3", "--bin"]):
                 bad_m = dict(manifest, commands={G2_LANE: bad_cmd})
@@ -694,6 +742,13 @@ if __name__ == "__main__":
             )
             with self.assertRaises(ValueError):
                 complete("row=gov09 " + json.dumps(bad_row), manifest, _strict_decode, False)
+            canary = hashlib.sha256(run.encode()).hexdigest()
+            esc_canary = canary[:32] + ("\\u%04x" % ord(canary[32])) + canary[33:]
+            esc_row = dict(bad_row, attempt="fos-gov09-e2e-ok", reason="unsafe_sites=0", diagnostic="X")
+            esc_line = ("row=gov09 " + json.dumps(esc_row)).replace('"X"', f'"{esc_canary}"')
+            self.assertNotIn(canary, esc_line)
+            with self.assertRaisesRegex(ValueError, "unredacted MIR evidence"):
+                complete(esc_line, manifest, _strict_decode, False)
 
     parser = argparse.ArgumentParser(description="GOV.09 MIR verification contract self-test.")
     parser.add_argument("--self-test", action="store_true")

@@ -184,6 +184,8 @@ BOOTFS_MODE_READ, BOOTFS_MODE_EXEC = 1, 2
 def build_bootfs(files: dict[str, tuple[int, bytes]]) -> tuple[bytes, bytes]:
     """An STO.02 archive of sealed files {path: (mode, body)} and its root digest:
     sorted 60-byte entries, a flat table of per-page BLAKE3 hashes, 4 KiB-aligned bodies."""
+    if not isinstance(files, dict):
+        raise ValueError("bootfs files must be a dict")
     for path, entry in files.items():
         if not isinstance(path, str) or not path.startswith("/") or "\x00" in path:
             raise ValueError(f"invalid bootfs path: {path!r}")
@@ -232,7 +234,10 @@ def linked_elfs_from_efi(efi: bytes, arch: str) -> dict[str, bytes]:
     """The programs that `fos-boot` links, copied out of the loader image under test: every ELF64
     ET_DYN for the ISA, each ending where its last PT_LOAD's file bytes end. Any other number of
     them than `LINKED_PROGRAMS` is refused."""
-    machine = {"x86_64": 62, "aarch64": 183}[arch]
+    machines = {"x86_64": 62, "aarch64": 183}
+    if arch not in machines:
+        raise ValueError(f"unsupported arch {arch!r}")
+    machine = machines[arch]
     found = []
     at = efi.find(b"\x7fELF\x02\x01\x01")
     while at >= 0:
@@ -288,6 +293,8 @@ def encode_boot_info(info: BootInfo) -> bytes:
 
 
 def decode_and_validate_boot_info(raw: bytes) -> BootInfo:
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise ValidationError("MalformedBootInfo", "BootInfo payload must be bytes-like")
     if len(raw) < BOOTINFO_HDR_SIZE:
         raise ValidationError("TruncatedHeader", f"buffer len {len(raw)} < header {BOOTINFO_HDR_SIZE}")
     (
@@ -441,6 +448,8 @@ def make_valid_boot_info(arch_name: str, granule: int | None = None, kernel_payl
         raise ValueError(f"unsupported arch {arch_name}")
     arch = ARCH_BY_NAME[arch_name]
     g = granule if granule is not None else (4096 if arch == ARCH_X86_64 else 16384)
+    if type(g) is not int or g <= 0 or g > 0xFFFFFFFF:
+        raise ValidationError("UnsupportedGranule", f"invalid page granule {g!r}")
     k_bytes = kernel_payload if kernel_payload is not None else make_synthetic_elf64(arch_name)
     b_bytes = bootfs_payload if bootfs_payload is not None else make_synthetic_bootfs(arch_name)
     k_base = 0x0020_0000
@@ -893,7 +902,7 @@ def main(argv: list[str] | None = None) -> int:
                 "roundtrip_exact": encode_boot_info(decoded) == wire,
                 "bootinfo_sha256": hashlib.sha256(wire).hexdigest(),
             }
-            print(json.dumps(out, indent=2, sort_keys=True))
+            print(json.dumps(out, indent=2, sort_keys=True, allow_nan=False))
             return 0 if out["roundtrip_exact"] else 1
 
         if args.cmd == "fixture-check":
@@ -915,7 +924,7 @@ def main(argv: list[str] | None = None) -> int:
 
             res = verify_signed_fixture(fx, check_arch)
             res["unit"] = "fos-51l"
-            print(json.dumps(res, indent=2, sort_keys=True))
+            print(json.dumps(res, indent=2, sort_keys=True, allow_nan=False))
             return 0
     except ValidationError as err:
         print(
@@ -930,6 +939,7 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 indent=2,
                 sort_keys=True,
+                allow_nan=False,
             )
         )
         return 1

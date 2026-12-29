@@ -254,26 +254,68 @@ LAYOUT_SPECS = {
 DIVERGENT_LAYOUTS = ("stat", "epoll_event")
 
 
+def _reject_json_constant(token):
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
 def _load_json(path):
-    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=gen.unique_object)
+    if path.is_symlink():
+        raise ValueError(f"symlinked JSON input refused: {path.name}")
+    try:
+        return json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=gen.unique_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"malformed JSON in {path.name}: {exc}") from exc
+
+
+def _json_kind(value):
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, str):
+        return "str"
+    if isinstance(value, list):
+        return "list"
+    if isinstance(value, dict):
+        return "dict"
+    return value.__class__.__qualname__
+
+
+def _exact_equal(left, right):
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_exact_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_exact_equal(a, b) for a, b in zip(left, right))
+    return _json_kind(left) == _json_kind(right) and left == right
 
 
 def _exact_row_equal(row, expected):
-    return (
-        isinstance(row, dict)
-        and row.keys() == expected.keys()
-        and all(type(row[key]) is type(expected[key]) and row[key] == expected[key] for key in expected)
-    )
+    return isinstance(row, dict) and _exact_equal(row, expected)
 
 
 def check_registry(rows):
-    if (set(rows) != {"schema", "reference", "paths", "policy", "flags", "syscalls", "layouts"}
-            or type(rows["schema"]) is not int or rows["schema"] != 1 or rows["reference"] != "graft-v1"):
+    if (not isinstance(rows, dict)
+            or set(rows) != {"schema", "reference", "paths", "policy", "flags", "syscalls", "layouts"}
+            or type(rows["schema"]) is not int or rows["schema"] != 1 or rows["reference"] != "graft-v1"
+            or not isinstance(rows["syscalls"], list) or not isinstance(rows["flags"], list)
+            or not isinstance(rows["layouts"], list) or not isinstance(rows["paths"], dict)
+            or not isinstance(rows["policy"], dict)
+            or any(not isinstance(r, dict) for r in rows["syscalls"])
+            or any(not isinstance(r, dict) for r in rows["flags"])
+            or any(not isinstance(r, dict) for r in rows["layouts"])):
         raise ValueError("unsupported ABI registry")
     census = _load_json(CENSUS)
     observed = _load_json(CONSTANTS)
     census_union = set(census["x86_64"]["syscalls"]) | set(census["aarch64"]["syscalls"])
-    if len(rows["syscalls"]) != len(census_union) or {r["name"] for r in rows["syscalls"]} != census_union:
+    if len(rows["syscalls"]) != len(census_union) or {r.get("name") for r in rows["syscalls"]} != census_union:
         raise ValueError("wrong syscall inventory")
     numbered = [r for r in rows["syscalls"] if r.get("x86_64_source") == "probe:graft-v1-x86_64"]
     const_syscalls = [r for r in rows["syscalls"] if r.get("x86_64_source") == "probe:constants-v1-x86_64"]
@@ -281,6 +323,11 @@ def check_registry(rows):
     if (len(numbered) != 22 or {r["name"] for r in numbered} != set(probe.CALLS)
             or len(numbered) + len(const_syscalls) + len(census_syscalls) != len(census_union)):
         raise ValueError("wrong syscall inventory")
+    expected_source_prefix = {
+        "probe:graft-v1-x86_64": "probe:graft-v1-",
+        "probe:constants-v1-x86_64": "probe:constants-v1-",
+        "probe:census-v1-x86_64": "probe:census-v1-",
+    }
     for row in rows["syscalls"]:
         name = row["name"]
         group = row.get("group")
@@ -305,12 +352,15 @@ def check_registry(rows):
                 raise ValueError(f"wrong absent syscall {name}")
         else:
             raise ValueError("wrong syscall inventory")
+        src_prefix = expected_source_prefix[row["x86_64_source"]]
         for isa in ARCHES:
             isa_calls = census[isa]["syscalls"]
             if name in isa_calls:
                 nr = row.get(f"{isa}_nr")
                 if type(nr) is not int or nr != isa_calls[name]:
                     raise ValueError(f"wrong census syscall {isa}.{name}")
+                if row.get(f"{isa}_source") != f"{src_prefix}{isa}":
+                    raise ValueError(f"wrong census syscall source {isa}.{name}")
             else:
                 if f"{isa}_nr" in row or row.get(f"{isa}_source") != ABSENT_SYSCALL_SOURCE:
                     raise ValueError(f"wrong absent ISA syscall {isa}.{name}")
@@ -408,12 +458,23 @@ def camel(name):
     return "".join(part.capitalize() for part in name.split("_"))
 
 
+def _extract_block(text, start_delim, end_delim=None):
+    if start_delim not in text:
+        raise ValueError(f"missing module block {start_delim.strip()!r}")
+    rest = text.split(start_delim, 1)[1]
+    if end_delim is None:
+        return rest
+    if end_delim not in rest:
+        raise ValueError(f"unterminated module block {start_delim.strip()!r}")
+    return rest.split(end_delim, 1)[0]
+
+
 def check_consumer(module, rows):
     """Parse the consumed module independently: every row decodes on its ISA and every flag/layout is typed."""
-    variants = re.findall(r"^    (\w+),$", module.split("pub enum Syscall {", 1)[-1].split("}", 1)[0], re.M)
+    variants = re.findall(r"^    (\w+),$", _extract_block(module, "pub enum Syscall {", "}"), re.M)
     if sorted(variants) != sorted(camel(r["name"]) for r in rows["syscalls"]):
         raise ValueError("wrong call set")
-    common = module.split("\npub mod common {\n", 1)[-1]
+    common = _extract_block(module, "\npub mod common {\n", "\n}\n")
     consts = re.findall(r"^        pub const (\w+): (\w+) = (-?\d+);$", common, re.M)
     expected_common = []
     expected_per_isa = {isa: [] for isa in ARCHES}
@@ -433,7 +494,7 @@ def check_consumer(module, rows):
     for name, fields in layout_probe.SHARED_FIELDS.items():
         measured = [observed[isa]["layouts"][name] for isa in ARCHES]
         sub = common.partition(f"        pub mod {name} {{\n")[2].partition("\n        }")[0]
-        if measured[0] != measured[1]:
+        if not _exact_equal(measured[0], measured[1]):
             if sub:
                 raise ValueError(f"ISA-specific layout {name} in common")
             continue
@@ -445,7 +506,7 @@ def check_consumer(module, rows):
     if "CONSOLE_TERMIOS" in common:
         raise ValueError("console settings in common")
     for isa in ARCHES:
-        block = module.split(f"\npub mod {isa} {{\n", 1)[-1].split("\n}\n", 1)[0]
+        block = _extract_block(module, f"\npub mod {isa} {{\n", "\n}\n")
         check_console(block, isa, observed[isa])
         arms = re.findall(r"^            (\d+) => Some\(Syscall::(\w+)\),$", block, re.M)
         expected = sorted(
@@ -458,25 +519,37 @@ def check_consumer(module, rows):
         isa_consts = re.findall(r"^        pub const (\w+): (\w+) = (-?\d+);$", block, re.M)
         if sorted(isa_consts) != sorted(expected_per_isa[isa]):
             raise ValueError(f"{isa} flags differ from the registry")
-        layout_block = block.split("\n    pub mod layout {\n", 1)[-1]
+        layout_block = _extract_block(block, "\n    pub mod layout {\n")
         for lname in LAYOUT_SPECS:
-            sub = layout_block.split(f"        pub mod {lname} {{\n", 1)[-1].split("\n        }", 1)[0]
-            lconsts = dict(re.findall(r"^            pub const (\w+): usize = (\d+);$", sub, re.M))
+            sub = _extract_block(layout_block, f"        pub mod {lname} {{\n", "\n        }")
+            lpairs = re.findall(r"^            pub const (\w+): usize = (\d+);$", sub, re.M)
+            lconsts = dict(lpairs)
             lrows = [r for r in rows["layouts"] if r["name"] == lname]
             want = {
                 "STRIDE": str(lrows[0][f"{isa}_stride"]),
                 "ALIGN": str(lrows[0][f"{isa}_align"]),
                 **{f"{r['field'].upper()}_OFFSET": str(r[f"{isa}_offset"]) for r in lrows},
             }
-            if lconsts != want:
+            if len(lpairs) != len(lconsts) or lconsts != want:
                 raise ValueError(f"{isa} layout {lname} differs from the registry")
+
+
+def _strip_rust_block_comments(text):
+    """Replace Rust block comments /* ... */ with spaces while preserving line count and // comments."""
+    def _repl(match):
+        tok = match.group(0)
+        if tok.startswith("//"):
+            return tok
+        return "\n" * tok.count("\n") or " "
+    return re.sub(r"//[^\n]*|/\*.*?\*/", _repl, text, flags=re.S)
 
 
 def consumer_bypasses(text):
     """Every way Tier 0 could hold an ABI value, mask, or record layout outside the generated tables."""
-    found = [f"line {i}: {m[1]}" for i, line in enumerate(text.splitlines(), 1)
+    unblocked = _strip_rust_block_comments(text)
+    found = [f"line {i}: {m[1]}" for i, line in enumerate(unblocked.splitlines(), 1)
              if (m := re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+(\w+)\s*:", line)) and ABI_NAME.match(m[1])]
-    found += [f"line {i}: numbered dispatch" for i, line in enumerate(text.splitlines(), 1)
+    found += [f"line {i}: numbered dispatch" for i, line in enumerate(unblocked.splitlines(), 1)
               if re.search(r"TargetIsa::(?:X86_64|Aarch64)\s*,\s*\d", line)]
     inline_layout_patterns = (
         (r"\bflags\s*&\s*(?:3|0x3|0o3)\b", "inline O_ACCMODE mask"),
@@ -487,7 +560,7 @@ def consumer_bypasses(text):
         (r"\bpair_bytes\s*=\s*\[\s*0u8\s*;\s*8\s*\]", "inline pipefd_pair buffer size"),
         (r"\bpair_bytes\[\s*(?:0\.\.4|4\.\.8)\s*\]", "inline pipefd_pair slice"),
     )
-    for i, line in enumerate(text.splitlines(), 1):
+    for i, line in enumerate(unblocked.splitlines(), 1):
         code = line.split("//", 1)[0]
         for pattern, label in inline_layout_patterns:
             if re.search(pattern, code):
@@ -505,26 +578,27 @@ def consumer_bypasses(text):
 
 def boot_file_bypasses(label, text):
     """Scan one fos-boot source file for handwritten Linux ABI constants or numbered syscall tables."""
+    unblocked = _strip_rust_block_comments(text)
     found = [
         f"{label}:{i}: {m[1]}"
-        for i, line in enumerate(text.splitlines(), 1)
+        for i, line in enumerate(unblocked.splitlines(), 1)
         if (m := re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+(\w+)\s*:", line)) and ABI_NAME.match(m[1])
     ]
     found += [
         f"{label}:{i}: numbered dispatch"
-        for i, line in enumerate(text.splitlines(), 1)
+        for i, line in enumerate(unblocked.splitlines(), 1)
         if re.search(r"TargetIsa::(?:X86_64|Aarch64)\s*,\s*\d", line)
     ]
     found += [
         f"{label}:{i}: handwritten LinuxSyscall enum"
-        for i, line in enumerate(text.splitlines(), 1)
+        for i, line in enumerate(unblocked.splitlines(), 1)
         if re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+LinuxSyscall\b", line)
     ]
     if label in ("calls.rs", "console.rs", "wait_calls.rs", "signal_calls.rs", "nucleus/signal.rs",
                  "nucleus.rs"):
         # A cfg(test) item can be followed by production code. Keep all
         # lines, including continuations of a type or a slice expression.
-        code = re.sub(r"//[^\n]*", "", text)
+        code = re.sub(r"//[^\n]*", "", unblocked)
         if label == "nucleus.rs":
             rules = (
                 (r"\bfrom_timespec\s*\([^;{}]*?\+\s*16(?:_?usize)?\b", "handwritten timespec size"),
@@ -558,10 +632,30 @@ def wait_bypasses(text):
 def boot_consumer_bypasses(src_dir=BOOT_SRC, *, nucleus_override=None):
     """Every way fos-boot could hold a Linux ABI constant, layout, or dispatch outside linux_abi."""
     found = []
-    for path in sorted(src_dir.rglob("*.rs")):
-        text = nucleus_override if (nucleus_override is not None and path == BOOT_NUCLEUS) else path.read_text()
+    if src_dir.is_symlink():
+        return [f"{src_dir.name}: symlinked source directory"]
+    rs_paths = []
+    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        dir_p = Path(dirpath)
+        kept_dirs = []
+        for dname in sorted(dirnames):
+            sub = dir_p / dname
+            if sub.is_symlink():
+                found.append(f"{sub.relative_to(src_dir).as_posix()}: symlinked source directory")
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            if fname.endswith(".rs"):
+                fpath = dir_p / fname
+                if fpath.is_symlink():
+                    found.append(f"{fpath.relative_to(src_dir).as_posix()}: symlinked source file")
+                else:
+                    rs_paths.append(fpath)
+    for path in sorted(rs_paths):
+        text = nucleus_override if (nucleus_override is not None and path == BOOT_NUCLEUS) else path.read_text(encoding="utf-8")
         found.extend(boot_file_bypasses(path.relative_to(src_dir).as_posix(), text))
-    nucleus_text = nucleus_override if nucleus_override is not None else BOOT_NUCLEUS.read_text()
+    nucleus_text = nucleus_override if nucleus_override is not None else BOOT_NUCLEUS.read_text(encoding="utf-8")
     for needle in (
         "fos_nucleus_region::graft_tier0::linux_abi",
         "linux_abi::x86_64::lookup(nr)",
@@ -584,6 +678,13 @@ def boot_consumer_bypasses(src_dir=BOOT_SRC, *, nucleus_override=None):
         if not re.search(rf"\b{ll_name}\b", ll_import_body):
             found.append(f"missing landlock_access_fs::{ll_name}")
     allowed_ll_ident = re.compile(r"^(?:0|ll_access|LINUX_LANDLOCK_ACCESS_FS_[A-Z_]+|if|else|remove_dir)$")
+    ll_token_re = re.compile(
+        r"\b0[bB][01_]+(?:[ui](?:8|16|32|64|128|size))?\b"
+        r"|\b0[oO][0-7_]+(?:[ui](?:8|16|32|64|128|size))?\b"
+        r"|\b0[xX][0-9a-fA-F_]+(?:[ui](?:8|16|32|64|128|size))?\b"
+        r"|\b[0-9][0-9_]*(?:[ui](?:8|16|32|64|128|size))?\b"
+        r"|\b[A-Za-z_][A-Za-z0-9_]*\b"
+    )
     for m in re.finditer(r"linux_landlock_check_path\s*\(([^;]+?)\)\s*(?:\?|\{|$)", nucleus_text, re.S):
         body = m.group(1)
         if "proc:" in body or "needed:" in body:
@@ -602,9 +703,9 @@ def boot_consumer_bypasses(src_dir=BOOT_SRC, *, nucleus_override=None):
                 start = idx + 1
         parts.append(body[start:].strip())
         if len(parts) >= 4:
-            needed_expr = parts[3]
+            needed_expr = re.sub(r"//[^\n]*", "", _strip_rust_block_comments(parts[3]))
             line_no = nucleus_text[:m.start()].count("\n") + 1
-            for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b|\b(?:0x[0-9a-fA-F]+|[1-9][0-9]*)\b", needed_expr):
+            for tok in ll_token_re.findall(needed_expr):
                 if not allowed_ll_ident.fullmatch(tok):
                     found.append(f"nucleus.rs:{line_no}: non-generated landlock right {tok}")
     return found
@@ -702,7 +803,8 @@ def check_dispatch(module, isa, reference):
                 != (name, f"Some({number})", source)):
             raise ValueError(f"wrong dispatch for {isa} {name}")
     absent_entries = [entry[0] for entry in all_entries if entry[3] == "None"]
-    expected_absent = sorted(set(census["x86_64"]["syscalls"]) - set(census[isa]["syscalls"]))
+    census_union = set(census["x86_64"]["syscalls"]) | set(census["aarch64"]["syscalls"])
+    expected_absent = sorted(census_union - set(census[isa]["syscalls"]))
     if sorted(absent_entries) != expected_absent:
         raise ValueError(f"wrong absent syscalls for {isa}")
     fuzz_entries = re.findall(r'^    FuzzSyscallDesc \{ name: "(\w+)", number: (\d+),', module, re.M)
@@ -738,7 +840,11 @@ def probe_census():
         module = gen.render_rust_module(gen.validate_and_extract(rows, isa), digest)
         ref_v1 = gen.reference_numbers(isa)
         check_dispatch(module, isa, dispatch_reference(isa, ref_v1))
-        first = next((k for k in sorted(retained) if retained[k] != observation[k]), None)
+        first = next(
+            (k for k in sorted(set(retained) | set(observation))
+             if k not in retained or k not in observation or not _exact_equal(retained[k], observation[k])),
+            None,
+        )
     except (OSError, subprocess.TimeoutExpired):
         print(json.dumps(dict(status="unavailable", expected=expected_count, verified=0)))
         return 2
@@ -781,9 +887,10 @@ ALLOWED_PROBE_C_INCLUDES = frozenset({"<stddef.h>", "<stdint.h>", "<stdlib.h>", 
 
 def compiled_probe_violations(source_text):
     """Audit the compiled stat probe for clean-room compliance: no composite types, ISO C11 headers only."""
-    # Strip C block and line comments before scanning code tokens.
-    stripped = re.sub(r"/\*.*?\*/", " ", source_text, flags=re.S)
-    stripped = re.sub(r"//[^\n]*", " ", stripped)
+    # Apply C translation phase 2 line-splicing before stripping // and /* ... */ in one left-to-right pass
+    # so `// /*\n#include <sys/stat.h>\n// */` or `#\\\ninclude` cannot erase or hide real C code.
+    spliced = re.sub(r"\\\r?\n", "", source_text)
+    stripped = re.sub(r"//[^\n]*|/\*.*?\*/", " ", spliced, flags=re.S)
     found = []
     if re.search(r"\b(?:struct|union)\b", stripped):
         found.append("composite_type_forbidden")
@@ -859,7 +966,7 @@ def probe_layouts():
         first = None
         for key in ("source", "isa", "embedding", "observer_sha256", "probe_c_sha256",
                     "alignments", "sentinels", "variants", "layouts", "console"):
-            if retained[key] != observation[key]:
+            if not _exact_equal(retained[key], observation[key]):
                 first = key
                 break
         if first is None:
@@ -867,11 +974,11 @@ def probe_layouts():
             cc = retained["cross_checks"].get(libc)
             if cc is None:
                 first = f"cross_checks.{libc}"
-            elif cc["call"] != observation["call"]:
+            elif not _exact_equal(cc["call"], observation["call"]):
                 first = f"cross_checks.{libc}.call"
-            elif cc["events"] != observation["events"]:
+            elif not _exact_equal(cc["events"], observation["events"]):
                 first = f"cross_checks.{libc}.events"
-            elif cc["shared_calls"] != observation["shared_calls"]:
+            elif not _exact_equal(cc["shared_calls"], observation["shared_calls"]):
                 first = f"cross_checks.{libc}.shared_calls"
             else:
                 for cname in layout_probe.REQUIRED_COMPILERS:
@@ -880,13 +987,13 @@ def probe_layouts():
                     if obs_c["byte_identical"] is not True:
                         first = f"cross_checks.{libc}.compilers.{cname}.byte_identical"
                         break
-                    if exp_c["events"] != obs_c["events"]:
+                    if not _exact_equal(exp_c["events"], obs_c["events"]):
                         first = f"cross_checks.{libc}.compilers.{cname}.events"
                         break
-                    if exp_c["stat"] != obs_c["stat"]:
+                    if not _exact_equal(exp_c["stat"], obs_c["stat"]):
                         first = f"cross_checks.{libc}.compilers.{cname}.stat"
                         break
-                    if exp_c["shared"] != obs_c["shared"]:
+                    if not _exact_equal(exp_c["shared"], obs_c["shared"]):
                         first = f"cross_checks.{libc}.compilers.{cname}.shared"
                         break
     except (OSError, subprocess.TimeoutExpired):
@@ -921,7 +1028,11 @@ def probe_constants():
         module = gen.render_consumer_module(extracted, digest)
         check_consumer(module, rows)
         retained = _load_json(CONSTANTS)[isa]
-        first = next((key for key in sorted(retained) if retained[key] != observation[key]), None)
+        first = next(
+            (key for key in sorted(set(retained) | set(observation))
+             if key not in retained or key not in observation or not _exact_equal(retained[key], observation[key])),
+            None,
+        )
         if module != CONSUMER.read_text():
             first = first or "consumer_module"
     except (OSError, subprocess.TimeoutExpired):
@@ -1303,6 +1414,9 @@ class GraftSpec(unittest.TestCase):
             ("\n#include <sys/stat.h>\n", "forbidden_include:<sys/stat.h>"),
             ("\n#include <sys/syscall.h>\n", "forbidden_include:<sys/syscall.h>"),
             ("\n#include <linux/stat.h>\n", "forbidden_include:<linux/stat.h>"),
+            ("\n// /*\n#include <sys/stat.h>\nstruct stat s;\n// */\n", "forbidden_include:<sys/stat.h>"),
+            ("\n#\\\ninclude <linux/stat.h>\n", "forbidden_include:<linux/stat.h>"),
+            ("\nstr\\\nuct hidden { int x; };\n", "composite_type_forbidden"),
         ):
             hits = compiled_probe_violations(source + injected)
             self.assertTrue(any(needle in h for h in hits), (needle, hits))
@@ -1663,6 +1777,17 @@ class GraftSpec(unittest.TestCase):
         self.assertNotEqual(module, wrong)
         with self.assertRaisesRegex(ValueError, "common layout pollfd"):
             check_consumer(wrong, self.rows)
+        # Missing required module delimiter or duplicate layout constant must fail closed.
+        with self.assertRaisesRegex(ValueError, "missing module block"):
+            check_consumer(module.replace("\npub mod common {\n", "\npub mod missing {\n", 1), self.rows)
+        dup_layout = module.replace(
+            "            pub const STRIDE: usize = 144;\n",
+            "            pub const STRIDE: usize = 999;\n            pub const STRIDE: usize = 144;\n",
+            1,
+        )
+        self.assertNotEqual(module, dup_layout)
+        with self.assertRaisesRegex(ValueError, "x86_64 layout stat differs"):
+            check_consumer(dup_layout, self.rows)
 
     def test_tier0_consumes_only_generated_tables(self):
         sockets = (TIER0.with_name("graft_sockets.rs"), TIER0.with_suffix("") / "stream_calls.rs",
@@ -1700,6 +1825,7 @@ class GraftSpec(unittest.TestCase):
         text = TIER0.read_text()
         self.assertEqual(consumer_bypasses(text), [])
         for injected, needle in (("\npub const EPERM: i64 = 1;\n", "EPERM"),
+                                 ("\n/* inline */ const EPERM: i64 = 1;\n", "EPERM"),
                                  ("\nconst SYS_EXIT_AARCH64: u64 = 93;\n", "SYS_EXIT_AARCH64"),
                                  ("\npub(crate) const POLLRDNORM: u32 = 0x40;\n", "POLLRDNORM"),
                                  ("\n// (TargetIsa::Aarch64, 94) => exit\n", "numbered dispatch"),
@@ -1712,6 +1838,8 @@ class GraftSpec(unittest.TestCase):
                                  ("\nlet mut pair_bytes = [0u8; 8];\n", "inline pipefd_pair buffer size"),
                                  ("\npair_bytes[4..8].copy_from_slice(&w_fd.to_le_bytes());\n", "inline pipefd_pair slice")):
             self.assertTrue(any(needle in f for f in consumer_bypasses(text + injected)), needle)
+        self.assertTrue(boot_file_bypasses("wait_calls.rs", "let mut wire = [0u8; /* hide */ 16];"))
+        self.assertTrue(boot_file_bypasses("nucleus.rs", "/* hide */ const LINUX_EPERM: i64 = 1;"))
         for removed in ("linux_abi::aarch64::lookup(nr)", "O_ACCMODE",
                         "linux_abi::aarch64::layout::utsname", "linux_abi::aarch64::layout::iovec",
                         "linux_abi::aarch64::layout::pipefd_pair"):
@@ -1775,6 +1903,14 @@ class GraftSpec(unittest.TestCase):
         fake_arm["syscalls"][iopl_idx]["aarch64_source"] = "probe:census-v1-aarch64"
         with self.assertRaisesRegex(gen.ValidationError, "syscalls.iopl .*UntraceableCensus"):
             gen.validate_and_extract(fake_arm, "aarch64")
+        # Clean-room provenance: tampering aarch64_source on graft-v1 or census-v1 syscalls MUST fail check_registry!
+        for target_name in ("read", "bpf"):
+            bad_src = copy.deepcopy(self.rows)
+            next(r for r in bad_src["syscalls"] if r["name"] == target_name)["aarch64_source"] = (
+                "linux:arch/arm64/include/uapi/asm/unistd.h"
+            )
+            with self.assertRaisesRegex(ValueError, f"wrong census syscall source aarch64.{target_name}"):
+                check_registry(bad_src)
 
     def test_census_observation_rechecks_its_own_derivation(self):
         """fos-sa9y: corrupted census JSON or malformed strace scan logs fail closed."""
@@ -1944,16 +2080,18 @@ class GraftSpec(unittest.TestCase):
             any("non-generated landlock right MY_LOCAL_MK_RIGHT" in h for h in renamed_hits),
             renamed_hits,
         )
-        # Replace call-site usage only (keeping the import intact!) to prove call-site enforcement too.
-        call_only_override = text.replace(
-            "linux_landlock_check_path(self.proc, io, text, LINUX_LANDLOCK_ACCESS_FS_EXECUTE)?",
-            "linux_landlock_check_path(self.proc, io, text, SNEAKY_EXEC_BIT)?",
-        ) + "\nconst SNEAKY_EXEC_BIT: u64 = 1;\n"
-        call_hits = boot_consumer_bypasses(nucleus_override=call_only_override)
-        self.assertTrue(
-            any("non-generated landlock right SNEAKY_EXEC_BIT" in h for h in call_hits),
-            call_hits,
-        )
+        # Replace call-site usage only (keeping the import intact!) to prove call-site enforcement too,
+        # including binary (0b...), octal (0o...), and suffixed (1u64) numeric literals.
+        for sneaky_tok in ("SNEAKY_EXEC_BIT", "0b100", "0o4", "1u64"):
+            call_only_override = text.replace(
+                "linux_landlock_check_path(self.proc, io, text, LINUX_LANDLOCK_ACCESS_FS_EXECUTE)?",
+                f"linux_landlock_check_path(self.proc, io, text, {sneaky_tok})?",
+            ) + ("\nconst SNEAKY_EXEC_BIT: u64 = 1;\n" if sneaky_tok == "SNEAKY_EXEC_BIT" else "")
+            call_hits = boot_consumer_bypasses(nucleus_override=call_only_override)
+            self.assertTrue(
+                any(f"non-generated landlock right {sneaky_tok}" in h for h in call_hits),
+                (sneaky_tok, call_hits),
+            )
 
     def test_constants_probe_parses_only_a_complete_trace(self):
         lines = [
@@ -2063,16 +2201,36 @@ class GraftSpec(unittest.TestCase):
             )[field_key] = bad_val
             with self.assertRaisesRegex(ValueError, "wrong layout epoll_event.events"):
                 check_registry(rows)
-        # _load_json accepts valid JSON and rejects duplicate keys.
+        # _load_json accepts valid JSON and rejects duplicate keys, NaN/Infinity, deep nesting, and symlinks.
         import tempfile
         with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as tmp:
             good = Path(tmp) / "good.json"
             good.write_text('{"a": 1, "b": 2}', encoding="utf-8")
             self.assertEqual(_load_json(good), {"a": 1, "b": 2})
-            dup = Path(tmp) / "dup.json"
-            dup.write_text('{"a": 1, "a": 2}', encoding="utf-8")
-            with self.assertRaises(ValueError):
-                _load_json(dup)
+            for fname, raw in (
+                ("dup.json", '{"a": 1, "a": 2}'),
+                ("nan.json", '{"a": NaN}'),
+                ("inf.json", '{"a": Infinity}'),
+                ("deep.json", "{" * 5000),
+            ):
+                bad_p = Path(tmp) / fname
+                bad_p.write_text(raw, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    _load_json(bad_p)
+            sym_p = Path(tmp) / "sym.json"
+            sym_p.symlink_to(good)
+            with self.assertRaisesRegex(ValueError, "symlinked JSON input"):
+                _load_json(sym_p)
+        # Recursive _exact_equal rejects bool/int/float confusion inside nested dicts and lists.
+        self.assertFalse(_exact_equal({"read": 0}, {"read": False}))
+        self.assertFalse(_exact_equal({"pollfd": [8, 4, 0]}, {"pollfd": [8, 4, False]}))
+        self.assertFalse(_exact_equal({"write": 1}, {"write": 1.0}))
+        self.assertTrue(_exact_equal({"read": 0, "ok": [True, 1]}, {"read": 0, "ok": [True, 1]}))
+        # Malformed non-dict registry fails cleanly with ValueError instead of TypeError/AttributeError.
+        for bad_reg in ([], {"schema": 1, "reference": "graft-v1", "paths": {}, "policy": {},
+                             "flags": [], "syscalls": ["not-a-dict"], "layouts": []}):
+            with self.assertRaisesRegex(ValueError, "unsupported ABI registry"):
+                check_registry(bad_reg)
 
 
 if __name__ == "__main__":

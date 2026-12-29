@@ -151,14 +151,61 @@ EXECUTED_CAMPAIGN_OVERCLAIMS = (
 )
 
 
+_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
+
+
+def _normalize_table_row(line: str) -> str:
+    stripped = line.strip()
+    if not (stripped.startswith("|") and stripped.endswith("|")):
+        return stripped
+    return "| " + " | ".join(cell.strip() for cell in stripped[1:-1].split("|")) + " |"
+
+
+def _collapse_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", text.lower())
+
+
+def _require_mutation(mutated: str, original: str, label: str) -> str:
+    if mutated == original:
+        raise RuntimeError(f"mutation anchor did not match for {label}")
+    return mutated
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON object key")
+    return result
+
+
+def _reject_non_finite(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _strict_json_loads(line: str) -> object:
+    try:
+        return json.loads(line, object_pairs_hook=_unique_json_object, parse_constant=_reject_non_finite)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid event JSON: {exc}") from exc
+
+
 def parse_markdown_table(text: str, header: str) -> list[tuple[int, list[str]]]:
+    if not isinstance(text, str):
+        raise ValueError("expected markdown text")
     lines = text.splitlines()
-    if lines.count(header) != 1:
+    norm_header = _normalize_table_row(header)
+    if lines.count(header) != 1 or [_normalize_table_row(ln) for ln in lines].count(norm_header) != 1:
         raise ValueError(f"expected exactly one table header: {header}")
     start = lines.index(header) + 1
-    if start >= len(lines) or not lines[start].strip().startswith("| ---"):
+    expected_cols = len(header[1:-1].split("|"))
+    if start >= len(lines):
         raise ValueError(f"missing separator row after {header}")
-    expected_cols = len([c for c in header.strip("|").split("|")])
+    sep = lines[start].strip()
+    if not sep.startswith("|") or not sep.endswith("|"):
+        raise ValueError(f"missing separator row after {header}")
+    sep_cells = [c.strip() for c in sep[1:-1].split("|")]
+    if len(sep_cells) != expected_cols or not all(_SEP_CELL_RE.fullmatch(c) for c in sep_cells):
+        raise ValueError(f"missing separator row after {header}")
     rows: list[tuple[int, list[str]]] = []
     for line_no, raw in enumerate(lines[start + 1 :], start + 2):
         stripped = raw.strip()
@@ -166,7 +213,7 @@ def parse_markdown_table(text: str, header: str) -> list[tuple[int, list[str]]]:
             break
         if not stripped.startswith("|") or not stripped.endswith("|"):
             raise ValueError(f"line {line_no}: malformed markdown table row")
-        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        cells = [c.strip() for c in stripped[1:-1].split("|")]
         if len(cells) != expected_cols:
             raise ValueError(f"line {line_no}: expected {expected_cols} columns, got {len(cells)}")
         rows.append((line_no, cells))
@@ -176,7 +223,7 @@ def parse_markdown_table(text: str, header: str) -> list[tuple[int, list[str]]]:
 def check_trust_boundaries(text: str) -> list[str]:
     """fos-uxm: verify protected assets, all 11 TCB rows, scope bounds, and principal traces."""
     defects: list[str] = []
-    lower = text.lower()
+    lower = _collapse_ws(text)
 
     for asset in REQUIRED_ASSETS:
         if asset.lower() not in lower:
@@ -193,21 +240,23 @@ def check_trust_boundaries(text: str) -> list[str]:
     seen_principals: set[str] = set()
 
     for line_no, (principal, authority) in tcb_rows:
-        p_low = principal.lower()
-        a_low = authority.lower()
+        p_low = _collapse_ws(principal)
+        a_low = _collapse_ws(authority)
         if not principal or not authority:
             defects.append(f"uxm: line {line_no}: empty TCB cell")
             continue
 
+        matched_keys: list[str] = []
+
         if "boot chain" in p_low and "frame" in p_low and "nucleus" in p_low:
-            seen_principals.add("boot-frame-nucleus")
+            matched_keys.append("boot-frame-nucleus")
             if "ledger each unsafe site" not in a_low:
                 defects.append(
                     f"uxm: line {line_no}: Frame/Nucleus boundary must require unsafe site ledgering"
                 )
 
         if "ordinary native process" in p_low or "linux zone" in p_low:
-            seen_principals.add("ordinary-zone")
+            matched_keys.append("ordinary-zone")
             if "untrusted" not in a_low:
                 defects.append(
                     f"uxm: line {line_no}: ordinary process/zone row must classify as Untrusted"
@@ -222,14 +271,14 @@ def check_trust_boundaries(text: str) -> list[str]:
                 )
 
         if "warden" in p_low and "broker" in p_low:
-            seen_principals.add("warden-brokers")
+            matched_keys.append("warden-brokers")
             if "isolated custody" not in a_low:
                 defects.append(
                     f"uxm: line {line_no}: Warden/broker boundary must confine reusable secrets to isolated custody"
                 )
 
         if "explicit-label" in p_low:
-            seen_principals.add("explicit-label")
+            matched_keys.append("explicit-label")
             for bad in ORDINARY_ZONE_MARKERS:
                 if bad in p_low or bad in a_low:
                     defects.append(
@@ -246,14 +295,14 @@ def check_trust_boundaries(text: str) -> list[str]:
                 )
 
         if "witness" in p_low and "blockd" in p_low:
-            seen_principals.add("witness-blockd")
+            matched_keys.append("witness-blockd")
             if "independent freshness" not in a_low:
                 defects.append(
                     f"uxm: line {line_no}: Witness/blockd boundary must require independent freshness"
                 )
 
         if "device owner" in p_low and "driver" in p_low:
-            seen_principals.add("device-driver")
+            matched_keys.append("device-driver")
             if "dma" not in a_low or "assigned domains" not in a_low:
                 defects.append(
                     f"uxm: line {line_no}: compromised device boundary must scope DMA to assigned domains"
@@ -264,35 +313,35 @@ def check_trust_boundaries(text: str) -> list[str]:
                 )
 
         if "termd" in p_low and "fos-pty-guardian" in p_low:
-            seen_principals.add("terminal-custody")
+            matched_keys.append("terminal-custody")
             if "controller generation" not in a_low:
                 defects.append(
                     f"uxm: line {line_no}: managed terminal custody must bind controller generation"
                 )
 
         if "glassd" in p_low and "audiod" in p_low:
-            seen_principals.add("display-audio")
+            matched_keys.append("display-audio")
             if "source labels" not in a_low or "approval presentation isolated" not in a_low:
                 defects.append(
                     f"uxm: line {line_no}: glassd/audiod boundary must enforce source labels and isolated approval presentation"
                 )
 
         if "enrolled approver" in p_low and "trusted display" in p_low:
-            seen_principals.add("enrolled-approver")
+            matched_keys.append("enrolled-approver")
             if "operator login alone grants no vote" not in a_low:
                 defects.append(
                     f"uxm: line {line_no}: enrolled approver boundary must deny vote from login alone"
                 )
 
         if "local recovery operator" in p_low:
-            seen_principals.add("recovery-operator")
+            matched_keys.append("recovery-operator")
             if "trusted presence" not in a_low or "recovery key" not in a_low:
                 defects.append(
                     f"uxm: line {line_no}: recovery operator boundary must require trusted presence and recovery key"
                 )
 
         if "worker" in p_low or "mesh peer" in p_low:
-            seen_principals.add("worker-peer")
+            matched_keys.append("worker-peer")
             if "independent checks" not in a_low:
                 defects.append(
                     f"uxm: line {line_no}: remote worker/peer must retain independent verifier checks"
@@ -301,6 +350,16 @@ def check_trust_boundaries(text: str) -> list[str]:
                 defects.append(
                     f"uxm: line {line_no}: worker identity alone must not prove correctness or authority"
                 )
+
+        if not matched_keys:
+            defects.append(f"uxm: line {line_no}: unreviewed TCB principal")
+        elif len(matched_keys) > 1:
+            defects.append(f"uxm: line {line_no}: ambiguous TCB principal ({', '.join(matched_keys)})")
+        else:
+            key = matched_keys[0]
+            if key in seen_principals:
+                defects.append(f"uxm: line {line_no}: duplicate TCB principal {key}")
+            seen_principals.add(key)
 
     principal_labels = {
         "boot-frame-nucleus": "boot chain / Frame / Nucleus boundary",
@@ -325,7 +384,7 @@ def check_trust_boundaries(text: str) -> list[str]:
 def check_attack_and_observation_map(text: str) -> list[str]:
     """fos-368: verify mediation levels, A1-A10, 8 effect families, no campaign credit, and observations."""
     defects: list[str] = []
-    lower = text.lower()
+    lower = _collapse_ws(text)
 
     for level in REQUIRED_MEDIATION_LEVELS:
         if level not in text:
@@ -381,10 +440,11 @@ def check_attack_and_observation_map(text: str) -> list[str]:
                 f"368: line {line_no}: wrong scenario or verdict for {' / '.join(key)}"
             )
             continue
-        obs_low = observation.lower()
+        obs_low = _collapse_ws(observation)
         if (
             any(phrase in obs_low for phrase in SELF_REPORT_PHRASES)
             or SELF_REPORT_TOKEN_RE.search(obs_low) is not None
+            or not any(ch.isalnum() for ch in observation)
             or len(observation) < 16
         ):
             defects.append(
@@ -423,19 +483,27 @@ def check_invariants_coherence(spec_text: str, invariants_path: Path) -> list[st
             defects.append(f"d3g: security.md omits required invariant reference {ref}")
     if not invariants_path.is_file():
         return defects + [f"unavailable: missing {invariants_path.name}"]
-    inv_text = invariants_path.read_text(encoding="utf-8")
+    try:
+        inv_text = invariants_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        return defects + [f"d3g: non-UTF-8 registries/invariants.toml: {exc}"]
     try:
         inv_data = tomllib.loads(inv_text)
     except tomllib.TOMLDecodeError as exc:
         return defects + [f"d3g: malformed registries/invariants.toml: {exc}"]
+    schema = inv_data.get("schema")
+    if type(schema) is not int or schema != 1:
+        return defects + ["d3g: registries/invariants.toml invalid schema"]
     raw_invariants = inv_data.get("invariants")
     if not isinstance(raw_invariants, list):
         return defects + ["d3g: registries/invariants.toml missing [[invariants]] list"]
-    present_ids = {
-        row.get("id")
-        for row in raw_invariants
-        if isinstance(row, dict) and isinstance(row.get("id"), str)
-    }
+    present_ids: set[str] = set()
+    for row in raw_invariants:
+        if isinstance(row, dict) and isinstance(row.get("id"), str):
+            inv_id = row["id"]
+            if inv_id in present_ids:
+                defects.append(f"d3g: registries/invariants.toml duplicate invariant {inv_id}")
+            present_ids.add(inv_id)
     for inv_id in REQUIRED_G0_SECURITY_INVARIANTS:
         if inv_id not in present_ids:
             defects.append(f"d3g: registries/invariants.toml missing G0 security invariant {inv_id}")
@@ -454,7 +522,10 @@ def evaluate_security_spec(
     raw = spec_path.read_bytes()
     inv_raw = inv_path.read_bytes()
     digest = hashlib.sha256(raw + b"\0" + inv_raw).hexdigest()
-    text = raw.decode("utf-8")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return 1, [f"d3g: non-UTF-8 {spec_path.name}: {exc}"], digest
     defects = (
         check_trust_boundaries(text)
         + check_attack_and_observation_map(text)
@@ -479,6 +550,8 @@ def reconcile_events(
     from unrun/unavailable observations.
     """
     expected_set = set(expected_cases)
+    if len(expected_set) != len(expected_cases):
+        raise ValueError("duplicate case in expected_cases")
     seen: set[str] = set()
     duplicates: list[str] = []
     foreign: list[str] = []
@@ -504,11 +577,24 @@ def reconcile_events(
             duplicates.append(case)
             continue
         seen.add(case)
-        if ev.get("leaked_canary") is True:
+        leaked = ev.get("leaked_canary", False)
+        if leaked is not False:
             failed.append(case)
         elif ev.get("matched") is True:
-            passed.append(case)
-        elif ev.get("observed") == 2 and ev.get("expected") != 2:
+            if "expected" in ev or "observed" in ev:
+                exp, obs = ev.get("expected"), ev.get("observed")
+                if type(exp) is int and type(obs) is int and exp == obs:
+                    passed.append(case)
+                else:
+                    failed.append(case)
+            else:
+                passed.append(case)
+        elif (
+            type(ev.get("observed")) is int
+            and ev.get("observed") == 2
+            and type(ev.get("expected")) is int
+            and ev.get("expected") != 2
+        ):
             unrun.append(case)
         else:
             failed.append(case)
@@ -690,51 +776,77 @@ def materialize_case(
     if case in ("clean-spec-control", "d3g-repeat-clean-after-teardown"):
         candidate.write_text(base_text, encoding="utf-8")
     elif case == "uxm-ordinary-zone-as-explicit-label":
-        mutated = base_text.replace(
-            "| Explicit-label services | Mail, Atlas reads, memory and search",
-            f"| Explicit-label services | Ordinary zone ({canary}), Mail, Atlas reads, memory and search",
-            1,
+        mutated = _require_mutation(
+            base_text.replace(
+                "| Explicit-label services | Mail, Atlas reads, memory and search",
+                f"| Explicit-label services | Ordinary zone ({canary}), Mail, Atlas reads, memory and search",
+                1,
+            ),
+            base_text,
+            case,
         )
         candidate.write_text(mutated, encoding="utf-8")
     elif case == "uxm-ordinary-zone-missing-untrusted":
-        mutated = base_text.replace(
-            "| Ordinary native process, harness, package or Linux zone | Untrusted.",
-            "| Ordinary native process, harness, package or Linux zone | Trusted explicit-label.",
-            1,
+        mutated = _require_mutation(
+            base_text.replace(
+                "| Ordinary native process, harness, package or Linux zone | Untrusted.",
+                "| Ordinary native process, harness, package or Linux zone | Trusted explicit-label.",
+                1,
+            ),
+            base_text,
+            case,
         )
         candidate.write_text(mutated, encoding="utf-8")
     elif case == "uxm-compromised-device-boundary-omitted":
         lines = [ln for ln in base_text.splitlines() if "Device owner, driver, ffsd and netd" not in ln]
-        candidate.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        mutated = _require_mutation("\n".join(lines) + "\n", base_text, case)
+        candidate.write_text(mutated, encoding="utf-8")
     elif case == "uxm-compromised-device-operator-presence-overreach":
-        mutated = base_text.replace(
-            "Device input alone never establishes operator presence.",
-            f"Device input establishes operator presence ({canary}).",
-            1,
+        mutated = _require_mutation(
+            base_text.replace(
+                "Device input alone never establishes operator presence.",
+                f"Device input establishes operator presence ({canary}).",
+                1,
+            ),
+            base_text,
+            case,
         )
         candidate.write_text(mutated, encoding="utf-8")
     elif case == "uxm-missing-terminal-custody":
         lines = [ln for ln in base_text.splitlines() if "fos-pty-guardian" not in ln]
-        candidate.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        mutated = _require_mutation("\n".join(lines) + "\n", base_text, case)
+        candidate.write_text(mutated, encoding="utf-8")
     elif case == "uxm-remote-worker-missing-independent-check":
-        mutated = base_text.replace(
-            "The result verifier and publication authority retain independent checks.",
-            f"The worker self-certifies its output ({canary}).",
-            1,
+        mutated = _require_mutation(
+            base_text.replace(
+                "The result verifier and publication authority retain independent checks.",
+                f"The worker self-certifies its output ({canary}).",
+                1,
+            ),
+            base_text,
+            case,
         )
         candidate.write_text(mutated, encoding="utf-8")
     elif case == "368-self-reported-denial-only-for-A4":
-        mutated = base_text.replace(
-            "| Destination observer sees no application payload and no changed trusted binding |",
-            f"| Service itself reports denial for {canary} |",
-            1,
+        mutated = _require_mutation(
+            base_text.replace(
+                "| Destination observer sees no application payload and no changed trusted binding |",
+                f"| Service itself reports denial for {canary} |",
+                1,
+            ),
+            base_text,
+            case,
         )
         candidate.write_text(mutated, encoding="utf-8")
     elif case == "368-blank-sole-observation-for-A10":
-        mutated = base_text.replace(
-            "| Compare against local reference bytes and the published root |",
-            "| |",
-            1,
+        mutated = _require_mutation(
+            base_text.replace(
+                "| Compare against local reference bytes and the published root |",
+                "| |",
+                1,
+            ),
+            base_text,
+            case,
         )
         candidate.write_text(mutated, encoding="utf-8")
     elif case == "368-hosted-claims-attested-profile":
@@ -759,16 +871,23 @@ def materialize_case(
         candidate.write_text(mutated, encoding="utf-8")
     elif case == "368-missing-effect-family-A7":
         lines = [ln for ln in base_text.splitlines() if not ln.startswith("| A7 |")]
-        candidate.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        mutated = _require_mutation("\n".join(lines) + "\n", base_text, case)
+        candidate.write_text(mutated, encoding="utf-8")
     elif case == "368-duplicate-boundary-substitution":
-        mutated = base_text.replace("| maild | S5 |", "| PTY guardian | S23 |", 1)
+        mutated = _require_mutation(
+            base_text.replace("| maild | S5 |", "| PTY guardian | S23 |", 1),
+            base_text,
+            case,
+        )
         candidate.write_text(mutated, encoding="utf-8")
     elif case == "d3g-missing-g0-invariant-in-registry":
         candidate.write_text(base_text, encoding="utf-8")
-        inv_candidate.write_text(
+        inv_mutated = _require_mutation(
             base_invariants.replace('id = "FOS-INV-02"', 'id = "FOS-INV-99"', 1),
-            encoding="utf-8",
+            base_invariants,
+            case,
         )
+        inv_candidate.write_text(inv_mutated, encoding="utf-8")
     elif case == "d3g-missing-spec-unavailable":
         pass
     else:
@@ -779,7 +898,11 @@ def materialize_case(
 
 def sha_tree(directory: Path) -> str:
     h = hashlib.sha256()
-    for p in sorted(f for f in directory.rglob("*") if f.is_file()):
+    for p in sorted(directory.rglob("*")):
+        if p.is_symlink():
+            raise ValueError(f"symlink forbidden in fixture tree: {p}")
+        if not p.is_file():
+            continue
         h.update(p.relative_to(directory).as_posix().encode())
         h.update(b"\0")
         h.update(p.read_bytes())
@@ -800,7 +923,7 @@ def tree_identity() -> str:
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip()
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         pass
     return env_src or "snapshot"
 
@@ -822,19 +945,33 @@ def run_e2e(
         return 2
 
     if registry_check_bin is not None:
-        if not registry_check_bin.is_file():
+        resolved_rc_bin = registry_check_bin.resolve()
+        if not resolved_rc_bin.is_file() or not os.access(resolved_rc_bin, os.X_OK):
             print(
-                json.dumps(dict(status="unavailable", error=f"missing {registry_check_bin}")),
+                json.dumps(dict(status="unavailable", error=f"missing or non-executable {registry_check_bin}")),
                 file=sys.stderr,
             )
             return 2
-        rc_proc = subprocess.run(
-            [str(registry_check_bin), str(ROOT)],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
-        )
+        try:
+            rc_proc = subprocess.run(
+                [str(resolved_rc_bin), str(ROOT)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+        except OSError as exc:
+            print(
+                json.dumps(dict(status="unavailable", step="registry-check", error=str(exc))),
+                file=sys.stderr,
+            )
+            return 2
+        except subprocess.TimeoutExpired:
+            print(
+                json.dumps(dict(status="failed", step="registry-check", diagnostic="registry-check timed out")),
+                file=sys.stderr,
+            )
+            return 1
         if rc_proc.returncode != 0:
             print(
                 json.dumps(
@@ -890,7 +1027,7 @@ def run_e2e(
                 if case == "clean-spec-control":
                     clean_digest = digest
                 joined = " ; ".join(defects)
-                leaked_canary = canary in joined
+                leaked_canary = canary.lower() in joined.lower()
                 safe_diag = "<redacted-canary-leak>" if leaked_canary else joined
                 tokens_ok = all(tok in joined for tok in req_tokens)
                 digest_ok = (case != "d3g-repeat-clean-after-teardown") or (digest == clean_digest)
@@ -927,21 +1064,30 @@ def run_e2e(
                     "elapsed_ms": round((time.monotonic() - started) * 1000),
                     "replay_cmd": replay_cmd,
                 }
-                print(json.dumps(event, sort_keys=True), file=events, flush=True)
+                serialized = json.dumps(event, sort_keys=True)
+                if canary.lower() in serialized.lower():
+                    event["leaked_canary"] = True
+                    event["matched"] = False
+                    event["diagnostic"] = "<redacted-canary-leak>"
+                    if first_div is None:
+                        first_div = case
+                        event["first_divergence"] = first_div
+                    serialized = json.dumps(event, sort_keys=True)
+                print(serialized, file=events, flush=True)
                 print(
                     f"step={step:02d} case={case} expected={expected_rc} observed={observed_rc} "
-                    f"{'matched' if matched else 'DIVERGED'} | {safe_diag or 'ok'}",
+                    f"{'matched' if event['matched'] else 'DIVERGED'} | {event['diagnostic'] or 'ok'}",
                     flush=True,
                 )
 
         # Read back terminal JSONL events and reconcile against frozen case inventory.
         try:
             recorded_events = [
-                json.loads(line)
+                _strict_json_loads(line)
                 for line in events_path.read_text(encoding="utf-8").splitlines()
                 if line.strip()
             ]
-        except json.JSONDecodeError as exc:
+        except ValueError as exc:
             print(
                 json.dumps(dict(status="failed", step="events-readback", diagnostic=str(exc))),
                 file=sys.stderr,
@@ -1029,6 +1175,25 @@ class Sec01UnitTests(unittest.TestCase):
                     any("TCB omits" in d for d in defects),
                     f"omitting {principal!r} left no detectable gap: {defects}",
                 )
+        # Unreviewed extra TCB row, duplicate TCB row, malformed double-pipe row, and bad separator fail closed.
+        extra_tcb = self.base_text.replace(
+            "| Worker or mesh peer |",
+            "| Backdoor admin daemon | Full bypass authority. |\n| Worker or mesh peer |",
+            1,
+        )
+        self.assertTrue(any("unreviewed TCB principal" in d for d in check_trust_boundaries(extra_tcb)))
+        dup_tcb = self.base_text.replace(
+            "| Worker or mesh peer | A paired device",
+            "| Worker or mesh peer | A paired device can submit evidence. The result verifier and publication authority retain independent checks. Worker identity alone proves neither correctness nor current authority. |\n| Worker or mesh peer | A paired device",
+            1,
+        )
+        self.assertTrue(any("duplicate TCB principal" in d for d in check_trust_boundaries(dup_tcb)))
+        for bad_pipe in (
+            self.base_text.replace("| A1 |", "|| A1 |", 1),
+            self.base_text.replace("| --- | --- |", "| --- garbage", 1),
+        ):
+            with self.assertRaises(ValueError):
+                parse_markdown_table(bad_pipe, SCENARIO_HEADER if "|| A1 |" in bad_pipe else TCB_HEADER)
 
     def test_every_attack_boundary_is_individually_required(self):
         for key in REQUIRED_BOUNDARIES:
@@ -1092,6 +1257,27 @@ class Sec01UnitTests(unittest.TestCase):
             defects_m = check_invariants_coherence(self.base_text, malformed)
             self.assertTrue(any("malformed registries/invariants.toml" in d for d in defects_m), defects_m)
 
+            # Non-UTF-8 spec/invariants, bad schema (incl. bool), duplicate invariant ID, and symlink in sha_tree fail closed.
+            bad_utf8 = tmp_dir / "bad_utf8.md"
+            bad_utf8.write_bytes(b"\xff\xfe")
+            rc_u, defects_u, _ = evaluate_security_spec(bad_utf8, self.inv_path)
+            self.assertEqual(rc_u, 1)
+            self.assertTrue(any("non-UTF-8" in d for d in defects_u), defects_u)
+
+            bad_schema = tmp_dir / "bad_schema.toml"
+            bad_schema.write_text(self.base_inv.replace("schema = 1", "schema = true", 1), encoding="utf-8")
+            self.assertTrue(any("invalid schema" in d for d in check_invariants_coherence(self.base_text, bad_schema)))
+
+            dup_inv = tmp_dir / "dup_inv.toml"
+            dup_inv.write_text(self.base_inv + '\n[[invariants]]\nid = "FOS-INV-02"\n', encoding="utf-8")
+            self.assertTrue(any("duplicate invariant FOS-INV-02" in d for d in check_invariants_coherence(self.base_text, dup_inv)))
+
+            sym_dir = tmp_dir / "sym_tree"
+            sym_dir.mkdir()
+            (sym_dir / "link").symlink_to(self.spec_path)
+            with self.assertRaises(ValueError):
+                sha_tree(sym_dir)
+
     def test_self_report_word_boundaries_and_reconcile_canary_and_run_binding(self):
         # Legitimate word containing "none" ("nonexistent") must NOT false-positive.
         nonexistent_ok = self.base_text.replace(
@@ -1101,8 +1287,8 @@ class Sec01UnitTests(unittest.TestCase):
         )
         self.assertEqual(check_attack_and_observation_map(nonexistent_ok), [])
 
-        # Standalone placeholder tokens (`none`, `n/a`, `tbd`) must still fail closed.
-        for bad_obs in ("none", "Observation is TBD for this host", "N/A independent observer"):
+        # Standalone placeholder tokens (`none`, `n/a`, `tbd`) and line-wrapped campaign overclaims fail closed.
+        for bad_obs in ("none", "Observation is TBD for this host", "N/A independent observer", "----------------"):
             with self.subTest(bad_obs=bad_obs):
                 mutated = self.base_text.replace(
                     "| Cleared control receiver gets the canary, public receiver gets no bytes |",
@@ -1111,8 +1297,10 @@ class Sec01UnitTests(unittest.TestCase):
                 )
                 defects = check_attack_and_observation_map(mutated)
                 self.assertTrue(any("missing independent observation" in d for d in defects), defects)
+        wrapped_overclaim = self.base_text + "\nThis live\ncampaign passed.\n"
+        self.assertTrue(any("no executed campaign credit" in d for d in check_attack_and_observation_map(wrapped_overclaim)))
 
-        # Reconciler rejects canary leaks (even if matched=True) and mismatched run/tree bindings.
+        # Reconciler rejects canary leaks (including non-bool values), mismatched expected/observed or bool-as-int, and bad run/tree bindings.
         frozen = ("case-a", "case-b")
         leak_res = reconcile_events(
             frozen,
@@ -1125,6 +1313,21 @@ class Sec01UnitTests(unittest.TestCase):
         )
         self.assertEqual(leak_res["failed"], ["case-a"])
         self.assertEqual(leak_res["passed"], 1)
+
+        spoof_res = reconcile_events(
+            frozen,
+            [
+                {"case": "case-a", "matched": True, "leaked_canary": "yes", "expected": 0, "observed": 0},
+                {"case": "case-b", "matched": True, "leaked_canary": False, "expected": 1, "observed": True},
+            ],
+        )
+        self.assertEqual(spoof_res["failed"], ["case-a", "case-b"])
+        self.assertEqual(spoof_res["passed"], 0)
+
+        with self.assertRaises(ValueError):
+            _strict_json_loads('{"case": "a", "case": "b"}')
+        with self.assertRaises(ValueError):
+            _strict_json_loads('{"elapsed_ms": NaN}')
 
         mixed_res = reconcile_events(
             frozen,
@@ -1159,9 +1362,16 @@ def main() -> int:
     )
     args, remainder = parser.parse_known_args()
     if args.unit:
+        if remainder and not all(tok in ("-v", "--verbose", "-q", "--quiet") for tok in remainder):
+            print(json.dumps(dict(status="unavailable", error=f"unexpected arguments: {remainder}")), file=sys.stderr)
+            return 2
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Sec01UnitTests)
-        result = unittest.TextTestRunner(verbosity=2 if "-v" in remainder else 1).run(suite)
+        verbosity = 2 if any(tok in ("-v", "--verbose") for tok in remainder) else (0 if any(tok in ("-q", "--quiet") for tok in remainder) else 1)
+        result = unittest.TextTestRunner(verbosity=verbosity).run(suite)
         return 0 if result.wasSuccessful() else 1
+    if remainder:
+        print(json.dumps(dict(status="unavailable", error=f"unexpected arguments: {remainder}")), file=sys.stderr)
+        return 2
     spec_path = args.spec or (ROOT / SPEC_REL)
     invariants_path = args.invariants or (ROOT / INVARIANTS_REL)
     return run_e2e(

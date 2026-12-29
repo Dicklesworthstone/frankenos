@@ -112,6 +112,8 @@ def serial_text(raw: bytes) -> str:
 
 def valid_frame_extras(arch, stage, extra, *, max_frames: int = 128 * 256):
     """Only allow public values before serial lines can enter a saved replay."""
+    if type(max_frames) is not int or max_frames <= 64:
+        return False
     if stage == "ready":
         frames = extra.get("frames", "")
         return (set(extra) == {"frames", "restored"} and frames == extra["restored"]
@@ -336,6 +338,10 @@ def build_qemu_argv(
     memory_mb: int = 128,
     smp_cpus: int | None = None,
 ) -> list[str]:
+    if type(memory_mb) is not int or memory_mb <= 0:
+        raise ValueError(f"memory_mb must be a positive int, got {memory_mb!r}")
+    if smp_cpus is not None and (type(smp_cpus) is not int or smp_cpus <= 0):
+        raise ValueError(f"smp_cpus must be a positive int or None, got {smp_cpus!r}")
     if arch == "x86_64":
         argv = [
             qemu_bin,
@@ -622,7 +628,9 @@ def run_qemu_boot_attempt(
             "error_code": "InvalidTimeout",
             "detail": f"timeout_sec must be finite and positive, got {timeout_sec}",
         }
-    if cpu_override is not None and not re.fullmatch(r"[A-Za-z0-9._,+=-]+", cpu_override):
+    if cpu_override is not None and (
+        not isinstance(cpu_override, str) or not re.fullmatch(r"[A-Za-z0-9._,+=-]+", cpu_override)
+    ):
         return {
             "unit": "fos-8cs",
             "arch": arch,
@@ -632,7 +640,9 @@ def run_qemu_boot_attempt(
             "error_code": "InvalidCpuSpec",
             "detail": f"invalid cpu_override `{cpu_override!r}`",
         }
-    if image_path is not None and ("," in image_path or "\n" in image_path or "\x00" in image_path):
+    if image_path is not None and (
+        not isinstance(image_path, str) or any(ch in image_path for ch in ",\n\r\x00")
+    ):
         return {
             "unit": "fos-8cs",
             "arch": arch,
@@ -873,7 +883,15 @@ def classify_boot_outcome(
 def aggregate_arch_verdicts(per_arch: dict[str, dict[str, object]]) -> dict[str, object]:
     """Strict C5 aggregation over fixed target list (x86_64, aarch64): no pass if any failed/unrun."""
     fixed_targets = ("x86_64", "aarch64")
-    extra_targets = sorted(set(per_arch) - set(fixed_targets))
+    if not isinstance(per_arch, dict):
+        return {
+            "verdict": "failed",
+            "exit_code": 1,
+            "passed": [],
+            "failed": list(fixed_targets),
+            "unrun": [],
+        }
+    extra_targets = [str(t) for t in sorted(set(per_arch) - set(fixed_targets), key=str)]
     failed: list[str] = []
     unrun: list[str] = []
     passed: list[str] = []
@@ -930,7 +948,9 @@ class ExpectedCapture:
 
 def boundary_digest(*fields: object) -> str:
     # Frame the fields unambiguously even when a payload contains delimiters.
-    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode("ascii")).hexdigest()
+    return hashlib.sha256(
+        json.dumps(fields, separators=(",", ":"), allow_nan=False).encode("ascii")
+    ).hexdigest()
 
 
 def build_synthetic_replay_capsule(arch: str, attempt: str) -> dict[str, object]:
@@ -971,6 +991,18 @@ def import_replay_capsule(capsule: dict[str, object], expected: ExpectedCapture)
         return dict(unit="fos-2ir", status="failed", verdict="refused",
                     complete_replay=False, error_code=code, gaps=[], **details)
 
+    if (
+        not isinstance(expected, ExpectedCapture)
+        or not isinstance(expected.arch, str)
+        or expected.arch not in VALID_ARCHES
+        or not isinstance(expected.attempt, str)
+        or not re.fullmatch(r"[A-Za-z0-9._:/-]+", expected.attempt)
+        or type(expected.total_events) is not int
+        or expected.total_events <= 0
+        or not isinstance(expected.head_sha256, str)
+        or not re.fullmatch("[0-9a-f]{64}", expected.head_sha256)
+    ):
+        return refuse("InvalidExpectedCapture")
     if not isinstance(capsule, dict) or set(capsule) != {
         "schema", "arch", "attempt", "total_events", "head_sha256", "events"
     }:
@@ -1391,12 +1423,25 @@ def serialize_permitted_inputs(
     raw_inputs: list[tuple[str, str]],
 ) -> tuple[str, str]:
     """Serialize ordered permitted inputs with contiguous seq=1..=N and SHA-256 chain (matches fos-lab)."""
-    if not raw_inputs:
+    if not isinstance(arch, str) or arch not in VALID_ARCHES:
+        raise ValueError(f"unsupported arch {arch!r}")
+    if not isinstance(attempt_id, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]+", attempt_id):
+        raise ValueError(f"invalid attempt_id {attempt_id!r}")
+    if type(seed) is not int:
+        raise ValueError(f"seed must be an int, got {seed!r}")
+    if not isinstance(raw_inputs, list) or not raw_inputs:
         raise ValueError("permitted input list must be non-empty")
     total = len(raw_inputs)
     prev = _sha256_bytes(f"lab05-inputs-v1|{arch}|{attempt_id}|{seed}|{total}".encode("utf-8"))
     rows: list[str] = []
-    for idx, (kind, payload) in enumerate(raw_inputs, start=1):
+    for idx, item in enumerate(raw_inputs, start=1):
+        if not isinstance(item, tuple) or len(item) != 2:
+            raise ValueError(f"permitted input #{idx} must be a (kind, payload) tuple")
+        kind, payload = item
+        if not isinstance(kind, str) or not kind or not isinstance(payload, str):
+            raise ValueError(f"permitted input #{idx} requires non-empty str kind and str payload")
+        if any(ch in kind or ch in payload for ch in "|\n\r\x00"):
+            raise ValueError(f"permitted input #{idx} contains forbidden framing delimiter")
         digest = _sha256_bytes(f"{prev}|{idx}|{kind}|{payload}".encode("utf-8"))
         rows.append(f"seq={idx}|kind={kind}|payload={payload}|prev={prev}|sha256={digest}")
         prev = digest
@@ -1468,8 +1513,13 @@ def build_qemu_tcg_icount_argv(
 class QmpClient:
     """Minimal stdlib Unix-socket QMP client for deterministic QEMU checkpoint capture/restore."""
 
+    MAX_LINE_BYTES = 1024 * 1024
+
     def __init__(self, sock_path: Path, timeout: float = 15.0) -> None:
-        deadline = time.monotonic() + timeout
+        if not _valid_timeout(timeout):
+            raise ValueError(f"QMP timeout must be finite and positive, got {timeout!r}")
+        self._timeout = float(timeout)
+        deadline = time.monotonic() + self._timeout
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         while True:
             try:
@@ -1480,7 +1530,7 @@ class QmpClient:
                     self.sock.close()
                     raise
                 time.sleep(0.05)
-        self.sock.settimeout(timeout)
+        self.sock.settimeout(self._timeout)
         self.stream = self.sock.makefile("rwb", buffering=0)
         try:
             greeting = self._read_msg()
@@ -1494,12 +1544,18 @@ class QmpClient:
             raise
 
     def _read_msg(self) -> dict[str, object]:
-        line = self.stream.readline()
+        line = self.stream.readline(self.MAX_LINE_BYTES + 1)
         if not line:
             raise EOFError("QMP connection closed")
+        if len(line) > self.MAX_LINE_BYTES:
+            raise RuntimeError(f"QMP message exceeded {self.MAX_LINE_BYTES} byte limit")
+
+        def _reject_constant(token: str) -> object:
+            raise ValueError(f"non-finite JSON constant {token!r}")
+
         try:
-            msg = json.loads(line.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            msg = json.loads(line.decode("utf-8"), parse_constant=_reject_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
             raise RuntimeError(f"malformed QMP JSON: {exc}") from exc
         if not isinstance(msg, dict):
             raise RuntimeError(f"unexpected non-object QMP message: {type(msg).__name__}")
@@ -1509,11 +1565,22 @@ class QmpClient:
         req: dict[str, object] = {"execute": execute}
         if arguments is not None:
             req["arguments"] = arguments
-        self.stream.write((json.dumps(req) + "\n").encode("utf-8"))
-        while True:
-            msg = self._read_msg()
-            if "return" in msg or "error" in msg:
-                return msg
+        self.stream.write((json.dumps(req, allow_nan=False) + "\n").encode("utf-8"))
+        deadline = time.monotonic() + self._timeout
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"QMP command {execute!r} timed out waiting for reply")
+                self.sock.settimeout(remaining)
+                msg = self._read_msg()
+                if "return" in msg or "error" in msg:
+                    return msg
+        finally:
+            try:
+                self.sock.settimeout(self._timeout)
+            except OSError:
+                pass
 
     def send_nowait(self, execute: str) -> None:
         self.stream.write((json.dumps({"execute": execute}) + "\n").encode("utf-8"))
@@ -1544,10 +1611,13 @@ def _drain_fd_nonblocking(fd: int) -> bytes:
 ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 PEM_BLOCK_RE = re.compile(r"-----BEGIN [^-]+-----.*?-----END [^-]+-----", re.DOTALL)
+PEM_OPEN_RE = re.compile(r"-----BEGIN [^-]+-----.*", re.DOTALL)
 SECRET_PATTERNS_RE = re.compile(
-    r"(?:CANARY_[A-Za-z0-9_.-]+|SECRET_[A-Za-z0-9_.-]+|(?i:BEARER)\s+\S+|"
-    r"(?i:(?:TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|SECRET))(?:[=:]|\s+)\S+|"
-    r"sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,})"
+    r"(?:(?<![A-Za-z0-9_])(?i:CANARY)_[A-Za-z0-9_.-]+|(?<![A-Za-z0-9_])(?i:SECRET)_[A-Za-z0-9_.-]+|"
+    r"(?<![A-Za-z0-9_])(?i:BEARER|BASIC)\s+\S+|"
+    r'(?<![A-Za-z0-9_])(?i:"?(?:TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|SECRET)"?)'
+    r'(?:\s*[:=]\s*(?:"[^"]*(?:"|$)|[^\s",}\]]+)|\s+[^\s",}\]]+)|'
+    r"(?<![A-Za-z0-9_])(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16}))"
 )
 QMP_PATH_RE = re.compile(r"(?:(?<![A-Za-z0-9_])-qmp\s+\S+|unix:[^\s,'\"]+|[^\s,'\"]*qmp[^\s,'\"]*\.sock)")
 RAW_ARGV_LIST_RE = re.compile(
@@ -1570,15 +1640,24 @@ def scrub_public_text(
     extra_secrets: tuple[str, ...] = (),
 ) -> str:
     """Scrub diagnostic text for public event rows: no ANSI/control bytes, QMP paths, raw argv, secrets, or spoofed success strings."""
+    if type(max_len) is not int or max_len < 0:
+        raise ValueError(f"max_len must be a non-negative int, got {max_len!r}")
     cleaned = str(text or "")
     for secret in extra_secrets:
         if secret:
             cleaned = cleaned.replace(secret, "[REDACTED_SECRET]")
     cleaned = PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_MATERIAL]", cleaned)
+    cleaned = PEM_OPEN_RE.sub("[REDACTED_PRIVATE_MATERIAL]", cleaned)
     cleaned = ANSI_OSC_RE.sub("", cleaned)
     cleaned = ANSI_CSI_RE.sub("", cleaned)
     cleaned = cleaned.replace("\r", " ").replace("\n", " ").replace("\t", " ")
     cleaned = CONTROL_CHARS_RE.sub("", cleaned)
+    # Re-apply secret and PEM redaction after ANSI/control stripping to defeat split-escape smuggling.
+    for secret in extra_secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED_SECRET]")
+    cleaned = PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_MATERIAL]", cleaned)
+    cleaned = PEM_OPEN_RE.sub("[REDACTED_PRIVATE_MATERIAL]", cleaned)
     cleaned = SECRET_PATTERNS_RE.sub("[REDACTED_SECRET]", cleaned)
     cleaned = QMP_PATH_RE.sub("[REDACTED_QMP]", cleaned)
     cleaned = RAW_ARGV_LIST_RE.sub("[REDACTED_ARGV]", cleaned)
@@ -1906,6 +1985,46 @@ def _record_qemu_tcg_capture_impl(
             error_code="InvalidCheckpointStage",
             raw_context=f"invalid checkpoint_stage {checkpoint_stage!r}",
         )
+    if not isinstance(candidate_tree, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]+", candidate_tree):
+        return _fail_record(
+            status="failed",
+            exit_code=1,
+            stage="prerequisites",
+            error_code="InvalidCandidateTree",
+            raw_context=f"invalid candidate_tree {candidate_tree!r}",
+        )
+    if not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]+", run_id):
+        return _fail_record(
+            status="failed",
+            exit_code=1,
+            stage="prerequisites",
+            error_code="InvalidRunId",
+            raw_context=f"invalid run_id {run_id!r}",
+        )
+    if type(seed) is not int:
+        return _fail_record(
+            status="failed",
+            exit_code=1,
+            stage="prerequisites",
+            error_code="InvalidSeed",
+            raw_context=f"seed must be an int, got {seed!r}",
+        )
+    if not isinstance(fault_policy, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]+", fault_policy):
+        return _fail_record(
+            status="failed",
+            exit_code=1,
+            stage="prerequisites",
+            error_code="InvalidFaultPolicy",
+            raw_context=f"invalid fault_policy {fault_policy!r}",
+        )
+    if not isinstance(clearance, str) or clearance not in ("Public", "Operator", "PrivateSecret"):
+        return _fail_record(
+            status="failed",
+            exit_code=1,
+            stage="prerequisites",
+            error_code="InvalidClearance",
+            raw_context=f"invalid clearance {clearance!r}",
+        )
     probe = probe_host_qemu(arch)
     qemu_bin = shutil.which(QEMU_BINARIES[arch])
     qemu_img = shutil.which("qemu-img")
@@ -1938,10 +2057,10 @@ def _record_qemu_tcg_capture_impl(
             raw_context="missing QEMU executable or firmware prerequisite",
             missing_prerequisites=missing,
         )
-    if any("," in str(path) for path in (capture_dir, fw_path)):
+    if any(ch in str(path) for path in (capture_dir, fw_path) for ch in ",\n\r\x00"):
         return _fail_record(
             status="did-not-run", exit_code=2, stage="prerequisites", error_code="InvalidQmpPath",
-            raw_context="QEMU requires comma-free capture and firmware paths",
+            raw_context="QEMU requires comma- and control-free capture and firmware paths",
         )
     try:
         capture_dir.mkdir(mode=0o700, parents=True)
@@ -2767,6 +2886,25 @@ def _run_self_test() -> int:
             self.assertEqual((r_inv["verdict"], r_inv["exit_code"], r_inv["error_code"]), ("failed", 1, "InvalidAttemptId"))
             r_nonstr = parse_and_judge_markers("", "x86_64", 123)  # type: ignore[arg-type]
             self.assertEqual(r_nonstr["error_code"], "InvalidAttemptId")
+            # Bool/non-positive memory_mb, smp_cpus, max_frames, non-str cpu/image, NaN digest, bad ExpectedCapture.
+            self.assertIn("128M", build_qemu_argv("x86_64", "qemu", "/fw", memory_mb=128, smp_cpus=2))
+            for bad_mem in (True, False, 0, -64, "128"):
+                with self.assertRaises(ValueError):
+                    build_qemu_argv("x86_64", "qemu", "/fw", memory_mb=bad_mem)  # type: ignore[arg-type]
+            for bad_smp in (True, False, 0, -1, "2"):
+                with self.assertRaises(ValueError):
+                    build_qemu_argv("x86_64", "qemu", "/fw", smp_cpus=bad_smp)  # type: ignore[arg-type]
+            self.assertTrue(valid_frame_extras("x86_64", "ready", {"frames": "200", "restored": "200"}, max_frames=512))
+            self.assertFalse(valid_frame_extras("x86_64", "ready", {"frames": "200", "restored": "200"}, max_frames=True))  # type: ignore[arg-type]
+            self.assertFalse(valid_frame_extras("x86_64", "ready", {"frames": "200", "restored": "200"}, max_frames=64))
+            self.assertEqual(run_qemu_boot_attempt("x86_64", "att-1", cpu_override=123, require_image=False)["error_code"], "InvalidCpuSpec")  # type: ignore[arg-type]
+            self.assertEqual(run_qemu_boot_attempt("x86_64", "att-1", image_path=123, require_image=False)["error_code"], "InvalidImagePath")  # type: ignore[arg-type]
+            self.assertEqual(run_qemu_boot_attempt("x86_64", "att-1", image_path="ok\rbad", require_image=False)["error_code"], "InvalidImagePath")
+            with self.assertRaises(ValueError):
+                boundary_digest("k", float("nan"))
+            cap = build_synthetic_replay_capsule("x86_64", "cap-1")
+            self.assertEqual(import_replay_capsule(cap, ExpectedCapture("x86_64", "cap-1", True, cap["head_sha256"]))["error_code"], "InvalidExpectedCapture")  # type: ignore[arg-type]
+            self.assertEqual(import_replay_capsule(cap, None)["error_code"], "InvalidExpectedCapture")  # type: ignore[arg-type]
 
         def test_aggregate_rejects_bool_attempt_and_float_stage_count(self) -> None:
             good_x86 = classify_boot_outcome("x86_64", "att-1", "valid-fixture")
@@ -2775,6 +2913,25 @@ def _run_self_test() -> int:
             for mut in ({"attempt": True}, {"attempt": "bad id!"}, {"stage_count": 6.0}):
                 bad_x86 = {**good_x86, **mut}
                 self.assertEqual(aggregate_arch_verdicts({"x86_64": bad_x86, "aarch64": good_arm})["verdict"], "failed")
+            self.assertEqual(aggregate_arch_verdicts("not-a-dict")["verdict"], "failed")  # type: ignore[arg-type]
+            mixed_extra = aggregate_arch_verdicts({"x86_64": good_x86, "aarch64": good_arm, 123: good_x86, "riscv64": good_x86})  # type: ignore[dict-item]
+            self.assertEqual(mixed_extra["verdict"], "failed")
+            self.assertIn("123", mixed_extra["failed"])
+            # Scrubbing defeats ANSI/NUL smuggling, unclosed PEM, JSON-quoted secrets, case variants, and bad max_len.
+            smuggled = scrub_public_text("MY_\x1b[31mCANARY_42", extra_secrets=("MY_CANARY_42",))
+            self.assertNotIn("CANARY", smuggled)
+            self.assertIn("[REDACTED_SECRET]", smuggled)
+            smuggled_pem = scrub_public_text("-----BEGIN \x1b[0mPRIVATE KEY-----\nTOPSECRETBODY\n-----END PRIVATE KEY-----")
+            self.assertNotIn("TOPSECRETBODY", smuggled_pem)
+            unclosed_pem = scrub_public_text("prefix -----BEGIN RSA PRIVATE KEY-----\nMIIE_LEAKED_BODY")
+            self.assertNotIn("MIIE_LEAKED_BODY", unclosed_pem)
+            json_sec = scrub_public_text('{"password": "pw_secret_9", "api_key": "ak_secret_8"} canary_low secret_low Basic dXNlcjpwYXNz AKIAIOSFODNN7EXAMPLE')
+            for leaked in ("pw_secret_9", "ak_secret_8", "canary_low", "secret_low", "dXNlcjpwYXNz", "AKIAIOSFODNN7EXAMPLE"):
+                self.assertNotIn(leaked, json_sec)
+            self.assertEqual(scrub_public_text("non_secret_digests"), "non_secret_digests")
+            for bad_ml in (True, False, -1):
+                with self.assertRaises(ValueError):
+                    scrub_public_text("ok", max_len=bad_ml)  # type: ignore[arg-type]
 
         def test_record_capture_rejects_bad_inputs_and_loadvm_hmp_or_missing_icount(self) -> None:
             with tempfile.TemporaryDirectory(prefix="fos-lab06-st-", dir=os.getenv("BIG_SCRATCH") or None) as td:
@@ -2785,10 +2942,32 @@ def _run_self_test() -> int:
                 self.assertEqual(record_qemu_tcg_capture(td_p / "c2", "x86_64", efi, "att-1\ninject=1", candidate_tree="a" * 40, run_id="run-st")["error_code"], "InvalidAttemptId")
                 self.assertEqual(record_qemu_tcg_capture(td_p / "c3", "x86_64", efi, "att-1", candidate_tree="a" * 40, run_id="run-st", checkpoint_tag="ckpt,rr=off")["error_code"], "InvalidCheckpointTag")
                 self.assertEqual(record_qemu_tcg_capture(td_p / "c4", "x86_64", efi, "att-1", candidate_tree="a" * 40, run_id="run-st", checkpoint_stage="bogus")["error_code"], "InvalidCheckpointStage")
+                self.assertEqual(record_qemu_tcg_capture(td_p / "c5", "x86_64", efi, "att-1", candidate_tree="a" * 40 + "\nreplay_gap=none", run_id="run-st")["error_code"], "InvalidCandidateTree")
+                self.assertEqual(record_qemu_tcg_capture(td_p / "c6", "x86_64", efi, "att-1", candidate_tree="a" * 40, run_id="run-st\nseed=0")["error_code"], "InvalidRunId")
+                self.assertEqual(record_qemu_tcg_capture(td_p / "c7", "x86_64", efi, "att-1", candidate_tree="a" * 40, run_id="run-st", seed=True)["error_code"], "InvalidSeed")  # type: ignore[arg-type]
+                self.assertEqual(record_qemu_tcg_capture(td_p / "c8", "x86_64", efi, "att-1", candidate_tree="a" * 40, run_id="run-st", fault_policy="none\ninj=1")["error_code"], "InvalidFaultPolicy")
+                self.assertEqual(record_qemu_tcg_capture(td_p / "c9", "x86_64", efi, "att-1", candidate_tree="a" * 40, run_id="run-st", clearance="Root")["error_code"], "InvalidClearance")
 
-            # Verify QmpClient closes socket on handshake failure without leaking.
+            # serialize_permitted_inputs positive + framing-injection & bool seed negative controls.
+            txt, head = serialize_permitted_inputs("x86_64", "att-1", 77, [("boot_cfg", "attempt=att-1")])
+            self.assertIn(f"head_sha256={head}", txt)
+            with self.assertRaises(ValueError):
+                serialize_permitted_inputs("x86_64", "att-1", True, [("boot_cfg", "ok")])  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                serialize_permitted_inputs("x86_64", "att-1", 77, [("boot_cfg", "a|b")])
+            with self.assertRaises(ValueError):
+                serialize_permitted_inputs("x86_64", "att-1", 77, [("boot_cfg", "a\nb")])
+
+            # QmpClient rejects NaN/bool timeout before connect loop.
+            for bad_qt in (float("nan"), True, 0.0, -1.0):
+                with self.assertRaises(ValueError):
+                    QmpClient(Path("/tmp/nonexistent-qmp.sock"), timeout=bad_qt)  # type: ignore[arg-type]
+
+            # Verify QmpClient closes socket on handshake failure, rejects NaN JSON, and bounds event spam.
             sock_dir = Path(tempfile.mkdtemp(prefix="qmp-st-", dir="/tmp"))
             srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            spam_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            nan_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 spath = sock_dir / "s.sock"
                 srv_sock.bind(str(spath))
@@ -2809,8 +2988,61 @@ def _run_self_test() -> int:
                 with self.assertRaises(RuntimeError):
                     QmpClient(spath, timeout=2.0)
                 t.join(timeout=2.0)
+
+                # Continuous async event spam must hit wall-clock cmd() deadline instead of hanging forever.
+                spam_path = sock_dir / "spam.sock"
+                spam_sock.bind(str(spam_path))
+                spam_sock.listen(1)
+                stop_spam = threading.Event()
+
+                def _spam_server() -> None:
+                    conn, _ = spam_sock.accept()
+                    try:
+                        conn.sendall(b'{"QMP": {}}\n')
+                        conn.recv(4096)
+                        conn.sendall(b'{"return": {}}\n')
+                        conn.recv(4096)
+                        while not stop_spam.is_set():
+                            try:
+                                conn.sendall(b'{"event": "SPAM"}\n')
+                            except OSError:
+                                break
+                            time.sleep(0.02)
+                    finally:
+                        conn.close()
+
+                t_spam = threading.Thread(target=_spam_server, daemon=True)
+                t_spam.start()
+                qc = QmpClient(spam_path, timeout=0.25)
+                try:
+                    with self.assertRaises(TimeoutError):
+                        qc.cmd("query-status")
+                finally:
+                    stop_spam.set()
+                    qc.close()
+                    t_spam.join(timeout=2.0)
+
+                # Non-finite JSON constant (NaN) from QMP server must be rejected strictly.
+                nan_path = sock_dir / "nan.sock"
+                nan_sock.bind(str(nan_path))
+                nan_sock.listen(1)
+
+                def _nan_server() -> None:
+                    conn, _ = nan_sock.accept()
+                    try:
+                        conn.sendall(b'{"QMP": NaN}\n')
+                    finally:
+                        conn.close()
+
+                t_nan = threading.Thread(target=_nan_server, daemon=True)
+                t_nan.start()
+                with self.assertRaises(RuntimeError):
+                    QmpClient(nan_path, timeout=2.0)
+                t_nan.join(timeout=2.0)
             finally:
                 srv_sock.close()
+                spam_sock.close()
+                nan_sock.close()
                 shutil.rmtree(sock_dir, ignore_errors=True)
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Lab06HardeningTests)

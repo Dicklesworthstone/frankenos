@@ -219,8 +219,15 @@ def plan_gap(
         return "zero terminal cases recorded"
     bad_meta = [
         (ev.get("step"), ev.get("case"), ev.get("run"), ev.get("attempt"))
+        if isinstance(ev, dict)
+        else ("non-dict", type(ev).__name__, None, None)
         for ev in events
-        if ev.get("run") != expected_run or ev.get("attempt") != expected_attempt
+        if (
+            not isinstance(ev, dict)
+            or ev.get("run") != expected_run
+            or type(ev.get("attempt")) is not int
+            or ev.get("attempt") != expected_attempt
+        )
     ]
     if bad_meta:
         return f"mixed or mismatched run/attempt metadata: {bad_meta}"
@@ -240,23 +247,32 @@ def plan_gap(
 def _load_constellation_admissions(lock_path: Path) -> tuple[dict[str, str], dict[str, Any]] | tuple[None, None]:
     if not lock_path.is_file():
         return None, None
-    data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    try:
+        data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None, None
+    projects = data.get("project", [])
+    if not isinstance(projects, list):
+        return None, None
     admitted: dict[str, str] = {}
     lbc_row: dict[str, Any] = {"id": "frankenlibc", "admitted_commit": "", "status": "missing-row"}
-    for proj in data.get("project", []):
+    for proj in projects:
         if not isinstance(proj, dict):
             continue
         pid = proj.get("id")
-        if isinstance(pid, str):
-            commit = str(proj.get("admitted_commit", ""))
+        if isinstance(pid, str) and pid.strip():
+            raw_commit = proj.get("admitted_commit", "")
+            commit = raw_commit.strip() if isinstance(raw_commit, str) else ""
             if commit:
                 admitted[pid] = commit
             if pid == "frankenlibc":
+                raw_obs = proj.get("observed_commit", "")
+                raw_ucrs = proj.get("open_ucrs", [])
                 lbc_row = {
                     "id": pid,
                     "admitted_commit": commit,
-                    "observed_commit": str(proj.get("observed_commit", "")),
-                    "open_ucrs": list(proj.get("open_ucrs", [])),
+                    "observed_commit": raw_obs.strip() if isinstance(raw_obs, str) else "",
+                    "open_ucrs": list(raw_ucrs) if isinstance(raw_ucrs, list) else [],
                     "status": "admitted" if commit else "pending-ucr-10",
                 }
     return admitted, lbc_row
@@ -308,7 +324,12 @@ def evaluate_target_policy(
             )
             expected_hash = KNOWN_SINGLETON_CARGO_LINKS.get(key)
             hashes = link_row.get("build_script_sha256s", [])
-            if expected_hash is not None and hashes and all(h == expected_hash for h in hashes):
+            if (
+                expected_hash is not None
+                and isinstance(hashes, list)
+                and hashes
+                and all(isinstance(h, str) and h == expected_hash for h in hashes)
+            ):
                 continue
         err(
             "NativeLibraryLink",
@@ -436,6 +457,17 @@ def check_g2_closures(
             "divergences": [],
         }
 
+    if baseline is not None and (not isinstance(baseline, dict) or not isinstance(baseline.get("consumers"), dict)):
+        return {
+            "schema": "gov03-g2-closure-v1",
+            "evidence": "Static",
+            "status": "did-not-run",
+            "reason": "malformed baseline snapshot (expected object with consumers map)",
+            "consumers": {},
+            "errors": [],
+            "divergences": [],
+        }
+
     feat_overrides = target_features_by_consumer or {}
     consumer_reports: dict[str, Any] = {}
     errors: list[dict[str, Any]] = []
@@ -462,18 +494,25 @@ def check_g2_closures(
             consumer_reports[cid] = {"status": "unavailable", "reason": "missing Cargo.lock"}
             continue
 
+        targets = list(spec.get("targets", ()))
+        if len(targets) < 2 or len(targets) != len(set(targets)):
+            unavailable_reasons.append(f"{cid}: invalid target list {targets!r}")
+            consumer_reports[cid] = {"status": "unavailable", "reason": "invalid target list"}
+            continue
+
         dual = ci.resolve_dual_arch_closures(
             manifest,
             spec["package"],
-            list(spec["targets"]),
+            targets,
             target_features=feat_overrides.get(cid),
         )
         consumer_reports[cid] = dual
         if dual["unavailable"]:
             unavailable_reasons.append(f"{cid}: unavailable targets {dual['unavailable']}")
-            continue
 
         for target, closure in dual["closures"].items():
+            if not isinstance(closure, dict) or closure.get("status") not in ("observed", "conflict"):
+                continue
             errors.extend(evaluate_target_policy(spec, closure, admitted))
             if spec["surface"] == "shipped-service":
                 for rt in closure.get("runtimes", []):
@@ -483,7 +522,7 @@ def check_g2_closures(
                     key = (codec["version"], codec["source_sha256"], codec["checksum"])
                     codecs_by_target.setdefault(target, {}).setdefault(key, []).append(cid)
 
-        if baseline is not None:
+        if baseline is not None and not dual["unavailable"]:
             base_dual = baseline.get("consumers", {}).get(cid)
             if base_dual is None:
                 unavailable_reasons.append(f"{cid}: missing from baseline snapshot")
@@ -564,12 +603,12 @@ def check_g2_closures(
         if isinstance(rep, dict)
     )
 
-    if unavailable_reasons:
-        status = "did-not-run"
-        reason = "; ".join(unavailable_reasons)
-    elif errors:
+    if errors:
         status = "fail"
         reason = errors[0]["message"]
+    elif unavailable_reasons:
+        status = "did-not-run"
+        reason = "; ".join(unavailable_reasons)
     else:
         status = "pass"
         reason = f"resolved {resolved_targets}/{total_targets} dual-arch G2 closures cleanly"
@@ -849,6 +888,42 @@ class Gov03G2UnitTests(unittest.TestCase):
         missing_m = check_g2_closures(ROOT, consumers=missing_manifest_spec)
         self.assertEqual(missing_m["status"], "did-not-run")
 
+        # Malformed constellation.lock and malformed baseline fail closed as did-not-run (never crash).
+        bad_lock = self.at / "bad_constellation.lock"
+        bad_lock.write_text("not = [valid toml\n", encoding="utf-8")
+        self.assertEqual(
+            check_g2_closures(ROOT, constellation_lock=bad_lock, consumers=G2_CONSUMERS[:1])["status"],
+            "did-not-run",
+        )
+        self.assertEqual(
+            check_g2_closures(ROOT, consumers=G2_CONSUMERS[:1], baseline=["not-a-dict"])["status"],  # type: ignore[arg-type]
+            "did-not-run",
+        )
+
+        # Confirmed policy violation on one consumer MUST stay `fail` even when another consumer is unavailable.
+        ws_ring = create_single_defect_service_fixture(self.at, "ring")
+        mixed_spec = (
+            {
+                "id": "svc",
+                "manifest": "svc/Cargo.toml",
+                "package": "svc",
+                "surface": "shipped-service",
+                "targets": LINUX_MUSL_TARGETS,
+                "allow_external": True,
+                "allow_custom_build": True,
+            },
+            {
+                "id": "absent",
+                "manifest": "absent/Cargo.toml",
+                "package": "absent",
+                "surface": "loader-native",
+                "targets": UEFI_TARGETS,
+            },
+        )
+        mixed_res = check_g2_closures(ws_ring, consumers=mixed_spec)
+        self.assertEqual(mixed_res["status"], "fail", mixed_res)
+        self.assertTrue(any(e["code"] == "ForbiddenRingDependency" for e in mixed_res["errors"]))
+
     def test_planned_case_reconciliation_refuses_omissions_duplicates_reorders_and_mixed_attempts(self) -> None:
         good = [{"run": "r1", "attempt": 1, "step": i, "case": c} for i, c in enumerate(PLANNED_CASES, 1)]
         self.assertIsNone(plan_gap(good, "r1", 1))
@@ -858,6 +933,10 @@ class Gov03G2UnitTests(unittest.TestCase):
         self.assertIsNotNone(plan_gap([good[1], good[0], *good[2:]], "r1", 1))
         mixed = [*good[:-1], {**good[-1], "attempt": 2}]
         self.assertIsNotNone(plan_gap(mixed, "r1", 1))
+        # Boolean True MUST NOT spoof integer attempt 1, and non-dict rows must not crash.
+        bool_attempt = [*good[:-1], {**good[-1], "attempt": True}]
+        self.assertIsNotNone(plan_gap(bool_attempt, "r1", 1))
+        self.assertIsNotNone(plan_gap([*good[:-1], "not-a-dict"], "r1", 1))  # type: ignore[list-item]
 
     def test_singleton_cargo_links_require_exact_hash_and_never_apply_to_loaders(self) -> None:
         pinned_hash = "fa31cb198b772600d100a7c403ddedccef637d2e6b2da431fa7f02ca41307fc6"

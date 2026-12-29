@@ -260,7 +260,12 @@ def binary_provenance(binary: Path) -> str:
     except (OSError, subprocess.TimeoutExpired):
         return "unverified"
     lines = proc.stdout.splitlines()
-    if proc.returncode != 0 or len(lines) != 1 or not lines[0].startswith("fos-mir-gate source_sha256="):
+    if (
+        proc.returncode != 0
+        or proc.stderr.strip()
+        or len(lines) != 1
+        or not lines[0].startswith("fos-mir-gate source_sha256=")
+    ):
         return "unverified"
     return "current" if lines[0] == expected else "stale"
 
@@ -269,9 +274,67 @@ def git(*args: str) -> str:
     try:
         proc = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True,
                               check=False, timeout=15)
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return ""
     return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _loads_strict_dict(raw: str) -> dict[str, object]:
+    def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"expected JSON object, got {type(data).__name__}")
+    return data
+
+
+def _select_scratch_dir() -> str | None:
+    raw = os.getenv("BIG_SCRATCH")
+    if not raw:
+        return None
+    try:
+        cand = Path(raw).resolve()
+    except OSError:
+        return None
+    if cand.is_dir() and cand != ROOT and ROOT not in cand.parents:
+        return str(cand)
+    return None
+
+
+def _stream_ok(stdout: str, stderr: str, expected_rc: int) -> bool:
+    if expected_rc == 0:
+        return bool(stdout.strip()) and not stderr.strip()
+    return not stdout.strip() and bool(stderr.strip())
+
+
+_UNICODE_ESC_RE = re.compile(r"\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+
+
+def _canary_leaked(text: str, canary: str) -> bool:
+    if not canary or not text:
+        return False
+    needle = canary.lower()
+    if needle in text.lower():
+        return True
+
+    def _repl(match: re.Match[str]) -> str:
+        code = int(match.group(1) or match.group(2) or match.group(3), 16)
+        return chr(code) if 0 <= code <= 0x10FFFF else match.group(0)
+
+    return needle in _UNICODE_ESC_RE.sub(_repl, text).lower()
 
 
 def tree_identity() -> str:
@@ -288,10 +351,16 @@ def token_value(output: str, key: str) -> str:
 
 
 def tokens_present(output: str, required: tuple[str, ...]) -> bool:
+    if not isinstance(output, str):
+        return False
     fields = set(output.split())
+    status_tokens = {tok for tok in fields if tok.startswith("status=")}
+    if len(status_tokens) > 1:
+        return False
     for token in required:
         if token == "record=":
-            if not re.fullmatch("[a-f0-9]{64}", token_value(output, "record")):
+            rec = token_value(output, "record")
+            if not re.fullmatch("[a-f0-9]{64}", rec) or rec == "0" * 64:
                 return False
         elif token not in fields:
             return False
@@ -299,12 +368,21 @@ def tokens_present(output: str, required: tuple[str, ...]) -> bool:
 
 
 def first_diagnostic_ok(output: str, required: tuple[str, ...]) -> bool:
-    """The first diagnostic line is a status line naming the expected rule or reason."""
+    """The first diagnostic line is a status line naming the expected status and rule or reason."""
+    if not isinstance(output, str):
+        return False
     lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
     if not lines or not lines[0].startswith("fos-mir-gate status="):
         return False
+    first_fields = lines[0].split()
+    first_statuses = {tok for tok in first_fields if tok.startswith("status=")}
+    if len(first_statuses) != 1:
+        return False
+    status_req = [t for t in required if t.startswith("status=")]
+    if status_req and status_req[0] not in first_statuses:
+        return False
     keyed = [t for t in required if t.startswith(("rule=", "reason="))]
-    return not keyed or keyed[0] in lines[0].split()
+    return not keyed or keyed[0] in first_fields
 
 
 def forged_genmc(path: Path, version_text: str, plant: Path | None) -> Path:
@@ -333,9 +411,13 @@ class Kit:
         self.genmc_pin, self.proof_pin = publication.pins((ROOT / "registries/deps.toml").read_text())
         self.version_text = ""
         if not self.fault:
-            proc = subprocess.run([str(self.genmc), "--version"], capture_output=True, text=True,
-                                  check=False, timeout=60)
-            self.version_text = (proc.stdout + proc.stderr).strip()
+            try:
+                proc = subprocess.run([str(self.genmc), "--version"], capture_output=True, text=True,
+                                      check=False, timeout=60)
+            except (OSError, subprocess.TimeoutExpired):
+                self.fault = "no-answer"
+            else:
+                self.version_text = (proc.stdout + proc.stderr).strip()
 
     def lacks(self, need: str) -> str | None:
         """What stands between a case and this need, as its row says it, or None."""
@@ -395,9 +477,9 @@ def prepare_case(case: str, case_dir: Path, canary: str, kit: Kit, state: dict) 
     if case == "forged-stored-digest-stale":
         # The stored control record with only its digest replaced.
         forged = case_dir / "forged-record.json"
-        text = stored.read_text(encoding="utf-8") if stored and stored.is_file() else ""
+        text = stored.read_text(encoding="utf-8") if stored and not stored.is_symlink() and stored.is_file() else ""
         try:
-            digest = str(json.loads(text).get("digest", ""))
+            digest = str(_loads_strict_dict(text).get("digest", ""))
         except ValueError:
             digest = ""
         forged.write_text(text.replace(digest, "0" * 64) if len(digest) == 64 else "",
@@ -432,10 +514,15 @@ def main() -> int:
     kit = Kit(args)
     provenance = binary_provenance(binary)
     tree = tree_identity()
-    run_id = (str(uuid.UUID(os.environ["FOS_GENMC_RUN"])) if "FOS_GENMC_RUN" in os.environ
-              else str(uuid.uuid4()))
+    try:
+        run_id = (str(uuid.UUID(os.environ["FOS_GENMC_RUN"])) if "FOS_GENMC_RUN" in os.environ
+                  else str(uuid.uuid4()))
+    except ValueError:
+        print(json.dumps(dict(status="unavailable", error="invalid FOS_GENMC_RUN UUID")),
+              file=sys.stderr)
+        return 2
     canary = hashlib.sha256(run_id.encode()).hexdigest()
-    work_dir = Path(tempfile.mkdtemp(prefix="fos-gov09-g2-e2e-", dir=os.getenv("BIG_SCRATCH") or None))
+    work_dir = Path(tempfile.mkdtemp(prefix="fos-gov09-g2-e2e-", dir=_select_scratch_dir()))
     events_path = work_dir / "events.jsonl"
     replay_cmd = f"FOS_GENMC_RUN={run_id} python3 -IB scripts/test_gov09_g2_e2e.py --bin {args.binary}"
     print(f"run={run_id} tree={tree} embedding=Static events={events_path.name} "
@@ -479,20 +566,34 @@ def main() -> int:
                         fixture = None
                         rc, out, err = None, "", f"fixture-error={type(exc).__name__}"
                     combined = (out + "\n" + err).strip()
-                    leaked = canary in combined
+                    leaked = _canary_leaked(combined, canary)
                     joined = " ; ".join(ln.strip() for ln in combined.splitlines() if ln.strip())
                     matched = (rc == expected_rc and tokens_present(joined, required)
                                and first_diagnostic_ok(combined, required)
-                               and bool(out.strip()) == (expected_rc == 0) and not leaked)
+                               and _stream_ok(out, err, expected_rc) and not leaked)
                     record = token_value(joined, "record")
                     if case == "control-bounded-clean":
-                        # Later cases build on this record only if it is real.
+                        # Later cases build on this record only if it is real and leak-free.
                         stored, ir = case_dir / "record.json", case_dir / "control.ll"
-                        matched &= stored.is_file() and ir.is_file()
+                        files_ok = (
+                            not stored.is_symlink() and stored.is_file()
+                            and not ir.is_symlink() and ir.is_file()
+                        )
+                        if files_ok:
+                            try:
+                                stored_text = stored.read_text(encoding="utf-8")
+                                _loads_strict_dict(stored_text)
+                            except (OSError, UnicodeDecodeError, ValueError):
+                                files_ok = False
+                            else:
+                                if _canary_leaked(stored_text, canary):
+                                    leaked = True
+                                    files_ok = False
+                        matched &= files_ok and bool(record) and record != "0" * 64 and not leaked
                         if matched:
                             state.update(record=record, stored=stored, control_ir=ir)
                     if case in ("repeat-control-same-record", "stored-record-current"):
-                        matched &= bool(record) and record == state.get("record")
+                        matched &= bool(record) and record != "0" * 64 and record == state.get("record")
                     if not matched:
                         failed.append(case)
                     event.update(status="matched" if matched else "failed", observed=rc,
@@ -501,29 +602,38 @@ def main() -> int:
                                  leaked_canary=leaked,
                                  elapsed_ms=round((time.monotonic() - started) * 1000),
                                  first_divergence=failed[0] if failed else None)
-                print(json.dumps(event, sort_keys=True), file=events, flush=True)
-                print("row=gov09-g2 " + json.dumps(event, sort_keys=True, separators=(",", ":")),
+                print(json.dumps(event, sort_keys=True, allow_nan=False), file=events, flush=True)
+                print("row=gov09-g2 " + json.dumps(event, sort_keys=True, separators=(",", ":"), allow_nan=False),
                       flush=True)
                 print(f"step={step:02d} case={case} expected={expected_rc} "
                       f"observed={event['observed']} {event['status']} | {event['diagnostic']}",
                       flush=True)
 
         # Reconcile the terminal events with the frozen inventory.
-        recorded = [json.loads(ln) for ln in events_path.read_text(encoding="utf-8").splitlines()
-                    if ln.strip()]
+        try:
+            recorded = [_loads_strict_dict(ln) for ln in events_path.read_text(encoding="utf-8").splitlines()
+                        if ln.strip()]
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            print(json.dumps(dict(status="failed", error=f"corrupt events.jsonl: {exc}"), sort_keys=True),
+                  file=sys.stderr, flush=True)
+            return 1
         seen: set[str] = set()
         duplicates: list[str] = []
         foreign: list[str] = []
         passed = 0
         for ev in recorded:
             c = ev.get("case")
-            if c not in CASES:
+            if c not in CASES or ev.get("run") != run_id or ev.get("attempt") != work_dir.name:
                 foreign.append(str(c))
             elif c in seen:
                 duplicates.append(str(c))
             else:
                 seen.add(c)
-                passed += ev.get("status") == "matched" and ev.get("matched") is True
+                passed += (
+                    ev.get("status") == "matched"
+                    and ev.get("matched") is True
+                    and ev.get("leaked_canary") is False
+                )
         absent = [c for c in CASES if c not in seen]
         summary = {
             "run": run_id, "attempt": work_dir.name, "tree": tree, "embedding": "Static",
@@ -531,7 +641,7 @@ def main() -> int:
             "unrun": unrun + absent, "duplicates": duplicates, "foreign": foreign,
             "events": events_path.name, "replay_cmd": replay_cmd,
         }
-        print("row=gov09-g2-summary " + json.dumps(summary, sort_keys=True), flush=True)
+        print("row=gov09-g2-summary " + json.dumps(summary, sort_keys=True, allow_nan=False), flush=True)
         if args.events_out:
             with args.events_out.open("x", encoding="utf-8") as kept:
                 kept.write(events_path.read_text(encoding="utf-8"))

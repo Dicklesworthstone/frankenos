@@ -79,6 +79,16 @@ def _is_valid_decision_id(value: object) -> bool:
     return isinstance(value, str) and bool(DECISION_ID_RE.fullmatch(value.strip()))
 
 
+def _finite_number(value: object) -> float | None:
+    if type(value) not in (int, float):
+        return None
+    try:
+        num = float(value)
+    except OverflowError:
+        return None
+    return num if math.isfinite(num) else None
+
+
 @dataclass(frozen=True)
 class RosterRow:
     case_id: str
@@ -151,8 +161,8 @@ def load_roster_toml(path: Path = DEFAULT_ROSTER_PATH) -> PassListRegistry:
         for req_str in ("case_id", "app_family", "suite", "arch", "expected_status"):
             if not isinstance(item.get(req_str), str) or not item[req_str].strip():
                 raise ValueError(f"pass-list case missing or invalid string `{req_str}`")
-        if type(item.get("tier")) is not int:
-            raise ValueError(f"pass-list case {item['case_id']!r} tier must be an integer")
+        if type(item.get("tier")) is not int or item["tier"] < 0:
+            raise ValueError(f"pass-list case {item['case_id']!r} tier must be a non-negative integer")
         if type(item.get("mandatory_tier0")) is not bool:
             raise ValueError(f"pass-list case {item['case_id']!r} mandatory_tier0 must be a boolean")
         reason = item.get("reason", "")
@@ -191,19 +201,15 @@ def load_roster_toml(path: Path = DEFAULT_ROSTER_PATH) -> PassListRegistry:
             raise ValueError(f"exclusion `{key}` must be a table")
         exclusions[str(key)] = dict(meta)
     raw_req_apps = raw.get("required_tier0_apps", [])
-    if not isinstance(raw_req_apps, list) or not all(isinstance(a, str) for a in raw_req_apps):
-        raise ValueError("pass-list `required_tier0_apps` must be a list of strings")
+    if not isinstance(raw_req_apps, list) or not all(isinstance(a, str) and a.strip() for a in raw_req_apps):
+        raise ValueError("pass-list `required_tier0_apps` must be a list of non-empty strings")
     req_apps = tuple(raw_req_apps)
     raw_tier = raw.get("tier", 0)
-    if type(raw_tier) is not int:
-        raise ValueError(f"pass-list tier must be an integer, got {raw_tier!r}")
+    if type(raw_tier) is not int or raw_tier < 0:
+        raise ValueError(f"pass-list tier must be a non-negative integer, got {raw_tier!r}")
     raw_floor = raw.get("floor_pct_target", TIER0_G1_FLOOR_PCT)
-    if (
-        type(raw_floor) not in (int, float)
-        or not math.isfinite(float(raw_floor))
-        or float(raw_floor) < 0.0
-        or float(raw_floor) > 100.0
-    ):
+    floor_val = _finite_number(raw_floor)
+    if floor_val is None or floor_val < 0.0 or floor_val > 100.0:
         raise ValueError(f"pass-list floor_pct_target must be a finite number in [0, 100], got {raw_floor!r}")
     for opt_str in ("registry_id", "arch", "gate", "floor_status"):
         if opt_str in raw and not isinstance(raw[opt_str], str):
@@ -254,7 +260,7 @@ def roster_digest(rows: tuple[RosterRow, ...]) -> str:
         for r in rows
     ]
     return "sha256:" + hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     ).hexdigest()
 
 
@@ -275,16 +281,18 @@ def validate_roster_against_frozen(
     Rejects ANY denominator shrinkage, silent exclusion, floor lowering without
     decision, or unargued `not-applicable` BEFORE scoring!
     """
+    if exclusions is not None and not isinstance(exclusions, dict):
+        return (
+            False,
+            "DENOMINATOR_SHRINKAGE_DETECTED",
+            "exclusions must be a mapping",
+        )
     exclusions = exclusions or {}
     if b3_refused_syscalls is None:
         b3_refused_syscalls = load_b3_refused_syscalls()
 
-    if (
-        type(frozen_floor_pct) not in (int, float)
-        or not math.isfinite(frozen_floor_pct)
-        or frozen_floor_pct < 0.0
-        or frozen_floor_pct > 100.0
-    ):
+    frozen_floor_val = _finite_number(frozen_floor_pct)
+    if frozen_floor_val is None or frozen_floor_val < 0.0 or frozen_floor_val > 100.0:
         return (
             False,
             "FLOOR_LOWERED_WITHOUT_DECISION",
@@ -293,24 +301,36 @@ def validate_roster_against_frozen(
 
     if candidate_floor_pct is not None:
         has_floor_decision = _is_valid_decision_id(floor_decision_id)
+        cand_floor_val = _finite_number(candidate_floor_pct)
         if (
-            type(candidate_floor_pct) not in (int, float)
-            or not math.isfinite(candidate_floor_pct)
-            or candidate_floor_pct < 0.0
-            or candidate_floor_pct > 100.0
-            or (candidate_floor_pct < frozen_floor_pct and not has_floor_decision)
+            cand_floor_val is None
+            or cand_floor_val < 0.0
+            or cand_floor_val > 100.0
+            or (cand_floor_val < frozen_floor_val and not has_floor_decision)
         ):
             return (
                 False,
                 "FLOOR_LOWERED_WITHOUT_DECISION",
-                f"floor_pct_target lowered or invalid ({candidate_floor_pct!r} vs frozen {frozen_floor_pct:.2f}%) without decision_id",
+                f"floor_pct_target lowered or invalid ({candidate_floor_pct!r} vs frozen {frozen_floor_val:.2f}%) without decision_id",
             )
 
-    frozen_by_id = {r.case_id: r for r in frozen}
+    frozen_by_id: dict[str, RosterRow] = {}
+    for frow in frozen:
+        if frow.case_id in frozen_by_id:
+            return False, "DUPLICATE_ROSTER_ENTRY", f"duplicate frozen roster entry `{frow.case_id}`"
+        frozen_by_id[frow.case_id] = frow
+    frozen_arches = {frow.arch for frow in frozen}
     cand_by_id: dict[str, RosterRow] = {}
     for row in candidate:
         if row.case_id in cand_by_id:
             return False, "DUPLICATE_ROSTER_ENTRY", f"duplicate roster entry `{row.case_id}`"
+        if len(frozen_arches) == 1 and row.arch not in frozen_arches:
+            expected_arch = next(iter(frozen_arches))
+            return (
+                False,
+                "ROSTER_ARCH_MISMATCH",
+                f"{row.case_id}: arch `{row.arch}` != expected `{expected_arch}`",
+            )
         if row.expected_status not in VALID_EXPECTED_STATUSES:
             return False, "INVALID_ROSTER_STATUS", f"{row.case_id}: invalid status `{row.expected_status}`"
         if row.expected_status == "not-applicable":
@@ -335,12 +355,19 @@ def validate_roster_against_frozen(
     frozen_mandatory_apps = set(required_tier0_apps or ()) | {
         r.app_family for r in frozen if r.mandatory_tier0
     }
-    for excl_key, meta in sorted(exclusions.items()):
+    for excl_key in sorted(exclusions, key=str):
+        meta = exclusions[excl_key]
+        if not isinstance(excl_key, str) or not excl_key.strip() or not isinstance(meta, dict):
+            return (
+                False,
+                "DENOMINATOR_SHRINKAGE_DETECTED",
+                f"malformed exclusion entry `{excl_key!r}`",
+            )
         has_decision = _is_valid_decision_id(meta.get("decision_id"))
         frozen_row = frozen_by_id.get(excl_key)
         if excl_key in frozen_mandatory_apps or (
             frozen_row is not None
-            and (frozen_row.mandatory_tier0 or frozen_row.expected_status == "pass")
+            and (frozen_row.mandatory_tier0 or frozen_row.expected_status != "not-applicable")
         ):
             if not has_decision:
                 return (
@@ -358,6 +385,24 @@ def validate_roster_against_frozen(
                 f"frozen case `{cid}` removed from pass-list denominator",
             )
         crow = cand_by_id[cid]
+        if crow.arch != frow.arch:
+            return (
+                False,
+                "ROSTER_ARCH_MISMATCH",
+                f"frozen case `{cid}` arch changed from `{frow.arch}` to `{crow.arch}`",
+            )
+        if (crow.tier != frow.tier or crow.app_family != frow.app_family) and not _is_valid_decision_id(crow.decision_id):
+            return (
+                False,
+                "DENOMINATOR_SHRINKAGE_DETECTED",
+                f"frozen case `{cid}` metadata changed (tier={crow.tier}, app_family={crow.app_family}) without recorded decision",
+            )
+        if frow.mandatory_tier0 and not crow.mandatory_tier0 and not _is_valid_decision_id(crow.decision_id):
+            return (
+                False,
+                "DENOMINATOR_SHRINKAGE_DETECTED",
+                f"mandatory Tier 0 case `{cid}` downgraded to non-mandatory without recorded decision",
+            )
         if frow.expected_status == "pass" and crow.expected_status != "pass":
             has_row_decision = _is_valid_decision_id(crow.decision_id)
             if not has_row_decision:
@@ -405,11 +450,7 @@ def evaluate_conformance_run(
     applicable = [r for r in roster if r.expected_status != "not-applicable"]
     mandatory_pass = [r for r in roster if r.expected_status == "pass"]
     not_applicable_rows = [r for r in roster if r.expected_status == "not-applicable"]
-    safe_floor_pct = (
-        float(floor_pct)
-        if type(floor_pct) in (int, float) and math.isfinite(float(floor_pct))
-        else None
-    )
+    safe_floor_pct = _finite_number(floor_pct)
     base_report: dict[str, Any] = {
         "oracle_version": ORACLE_VERSION,
         "arch": TARGET_ARCH,
@@ -436,7 +477,7 @@ def evaluate_conformance_run(
         "exit_code": 2,
     }
 
-    if not target_present:
+    if target_present is not True:
         base_report["reason_code"] = "MISSING_TARGET"
         base_report["first_divergence"] = "missing_target: x86_64 Tier 0 conformance target unavailable"
         return base_report
@@ -515,6 +556,9 @@ def evaluate_conformance_run(
                 hard_failures += 1
                 first_div = first_div or f"hard_failure:{cid}:expected=not-applicable,observed=hard-failure"
                 reason_code = reason_code or "HARD_FAILURE"
+            elif outcome != "not-applicable" and obs_err_code is None:
+                obs_err_code = "INVALID_OUTCOME"
+                obs_err_div = f"invalid_outcome:{cid}:expected=not-applicable,observed={outcome}"
             continue
         if outcome == "not-applicable":
             if row.expected_status == "pass":
@@ -1004,7 +1048,7 @@ def main() -> int:
     if args.case:
         try:
             out = run_frozen_case(args.case)
-        except (ValueError, FileNotFoundError) as exc:
+        except (ValueError, FileNotFoundError, OSError) as exc:
             print(json.dumps({"verdict": "did_not_run", "reason": str(exc)}, sort_keys=True, allow_nan=False))
             return 2
         print(json.dumps(out, sort_keys=True, allow_nan=False))
@@ -1025,6 +1069,8 @@ def main() -> int:
         try:
             frozen_reg = load_roster_toml(args.frozen)
             cand_reg = load_roster_toml(args.roster)
+            if frozen_reg.arch and cand_reg.arch and cand_reg.arch != frozen_reg.arch:
+                raise ValueError(f"candidate roster arch `{cand_reg.arch}` != frozen arch `{frozen_reg.arch}`")
             b3_refused = load_b3_refused_syscalls(args.abi_registry)
             try:
                 obs_payload = json.loads(
@@ -1032,11 +1078,11 @@ def main() -> int:
                     object_pairs_hook=_unique,
                     parse_constant=_reject_constant,
                 )
-            except json.JSONDecodeError as exc:
+            except (json.JSONDecodeError, RecursionError) as exc:
                 raise ValueError(f"malformed observations JSON: {exc}") from exc
             if not isinstance(obs_payload, list):
                 raise ValueError("observations JSON must be a list of {case_id, outcome}")
-        except (ValueError, FileNotFoundError, OSError) as exc:
+        except (ValueError, FileNotFoundError, OSError, RecursionError) as exc:
             print(json.dumps({"verdict": "did_not_run", "reason": str(exc)}, sort_keys=True, allow_nan=False))
             return 2
         rep = evaluate_conformance_run(

@@ -18,10 +18,10 @@ C_BUILD_TOOLS = frozenset({
 
 
 def _is_tokio_crate(name):
-    lower = name.lower()
+    lower = name.lower().replace("_", "-")
     return (
         lower == "tokio"
-        or lower.startswith(("tokio-", "tokio_"))
+        or lower.startswith("tokio-")
         or lower in ("axum", "hyper-util", "tower-http")
     )
 
@@ -329,8 +329,8 @@ def _walk_normal_and_build_graph(packages, nodes, root):
             if raw_source.startswith("git+"):
                 url, _, rev = raw_source.partition("#")
                 proj = url.partition("?")[0].rstrip("/").rpartition("/")[2].removesuffix(".git")
-                if proj and rev:
-                    git_revisions.setdefault(proj, set()).add(rev)
+                require(bool(proj and rev))
+                git_revisions.setdefault(proj, set()).add(rev)
         if pkg.get("links"):
             build_hashes = []
             for target in custom_build_targets:

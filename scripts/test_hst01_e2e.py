@@ -43,15 +43,22 @@ def darwin_binary(log, target):
     binaries = [a for a in artifacts if a.get("executable")]
     gate.require(len(binaries) == 1, "missing or ambiguous executable")
     artifact = binaries[0]
-    test = artifact["target"]
-    suffix = re.search(r"/aarch64-apple-darwin/debug/deps/(services-[0-9a-f]{16})\Z",
-                       artifact["executable"])
-    gate.require(suffix and test["name"] == "services" and test["kind"] == ["test"]
-                 and test["src_path"].endswith("/crates/lab/fos-seam-hosted/tests/services.rs")
-                 and artifact["fresh"] is False and artifact["profile"]["test"] is True,
+    exe = artifact.get("executable")
+    test = artifact.get("target")
+    profile = artifact.get("profile")
+    gate.require(isinstance(exe, str) and isinstance(test, dict) and isinstance(profile, dict),
+                 "malformed Darwin artifact")
+    src_path = test.get("src_path")
+    suffix = re.search(r"/aarch64-apple-darwin/debug/deps/(services-[0-9a-f]{16})\Z", exe)
+    gate.require(suffix and test.get("name") == "services" and test.get("kind") == ["test"]
+                 and isinstance(src_path, str)
+                 and src_path.endswith("/crates/lab/fos-seam-hosted/tests/services.rs")
+                 and artifact.get("fresh") is False and profile.get("test") is True,
                  "foreign or stale Darwin artifact")
-    binary = target / DARWIN / "debug" / "deps" / suffix[1]
-    gate.require(binary.resolve() == binary and binary.is_file(), "invalid returned binary")
+    target_root = target.resolve()
+    binary = target_root / DARWIN / "debug" / "deps" / suffix[1]
+    gate.require(not binary.is_symlink() and binary.resolve() == binary and binary.is_file(),
+                 "invalid returned binary")
     # Verify and execute the same private snapshot. No worker-supplied path
     # becomes a command and the transfer cannot replace the file after verification.
     data = binary.read_bytes()
@@ -67,13 +74,16 @@ def darwin_binary(log, target):
 
 
 def fresh_source(source, builds):
-    worker, build = source["worker_id"], source["build_id"]
+    gate.require(isinstance(source, dict), "invalid worker or build identity")
+    worker, build, receipt = source.get("worker_id"), source.get("build_id"), source.get("receipt_root")
     gate.require(isinstance(build, str) and re.fullmatch(r"0|[1-9][0-9]*", build)
-                 and isinstance(worker, str) and re.fullmatch(r"[\w.-]+", worker),
+                 and isinstance(worker, str) and re.fullmatch(r"[\w.-]+", worker)
+                 and isinstance(receipt, str) and re.fullmatch(r"[0-9a-f]{64}", receipt)
+                 and receipt != "0" * 64,
                  "invalid worker or build identity")
     gate.require((worker, build) not in builds, "reused worker run")
     builds.add((worker, build))
-    return dict(worker=worker, build=build, receipt=source["receipt_root"])
+    return dict(worker=worker, build=build, receipt=receipt)
 
 
 def exercise(host, remote, paths, files, scratch, builds):
@@ -107,13 +117,17 @@ def exercise(host, remote, paths, files, scratch, builds):
         return rc, log, code[0] if code else "remote command", None
     if not gate.matching_overlay(paths) or not gate.verify_source(log, cmd, files):
         return None, log, "missing source confirmation", None
-    source = gate.decode(re.search(r"(?m)^\[RCH\] source content receipt: (.+)$", log)[1])
+    source_match = re.search(r"(?m)^\[RCH\] source content receipt: (.+)$", log)
+    gate.require(source_match is not None, "missing source content receipt")
+    source = gate.decode(source_match[1])
     evidence = fresh_source(source, builds)
     if host == "linux":
         return 0, log, "remote libtest", evidence
     evidence["binary"] = darwin_binary(log, target)
     # Do not count build output as local libtest observations.
-    terminal = re.search(r"(?m)^\[RCH\] remote \S+ \([\d.]+s\)$", log)[0]
+    terminal_match = re.search(r"(?m)^\[RCH\] remote \S+ \([\d.]+s\)$", log)
+    gate.require(terminal_match is not None, "missing remote summary line")
+    terminal = terminal_match[0]
     marker = f"row=exec os=macos arch=arm64 target=services sha256={evidence['binary']}"
     try:
         proc = subprocess.run(["./services", "--show-output"], cwd=scratch, timeout=60, check=False,
@@ -129,7 +143,7 @@ def evaluate(host, rc, log, fixture):
     banner = "direct services" if host == "macos" else "tests/services.rs services"
     verdict = gate.tests(log, rc, {"services": fixture}, {banner: "services"},
                          service_os=host)["cargo-test"]
-    if rc is not None and rc != 0 and rc not in (102, 103, 120, 124):
+    if rc is not None and (type(rc) is not int or (rc != 0 and rc not in (102, 103, 120, 124))):
         verdict = gate.FAIL
     _, seen, faults = gate.service_observations(log, host)
     events = []
@@ -155,16 +169,28 @@ def evaluate(host, rc, log, fixture):
 
 
 def _scratch_parent():
-    return os.getenv("BIG_SCRATCH") or None
+    raw = os.getenv("BIG_SCRATCH")
+    if not raw:
+        return None
+    repo_root = Path(__file__).resolve().parents[1]
+    try:
+        cand = Path(raw).resolve()
+    except OSError:
+        return None
+    if cand.is_dir() and cand != repo_root and repo_root not in cand.parents:
+        return str(cand)
+    return None
 
 
 class Hst01UnitTests(unittest.TestCase):
     def test_darwin_binary_handles_reordered_json_keys_and_scratch_empty_env(self):
-        # Empty BIG_SCRATCH must fall back to None (system tempdir), never CWD.
+        # Empty, nonexistent, or inside-repo BIG_SCRATCH must fall back to None (system tempdir).
         saved = os.environ.get("BIG_SCRATCH")
+        repo_root = Path(__file__).resolve().parents[1]
         try:
-            os.environ["BIG_SCRATCH"] = ""
-            self.assertIsNone(_scratch_parent())
+            for bad_env in ("", str(repo_root), str(repo_root / "scripts"), str(repo_root / "no_such_dir_hst01")):
+                os.environ["BIG_SCRATCH"] = bad_env
+                self.assertIsNone(_scratch_parent(), bad_env)
         finally:
             if saved is None:
                 os.environ.pop("BIG_SCRATCH", None)
@@ -195,6 +221,47 @@ class Hst01UnitTests(unittest.TestCase):
             # Duplicate JSON key inside compiler-artifact line fails closed.
             with self.assertRaises(ValueError):
                 darwin_binary('{"reason":"compiler-artifact","reason":"compiler-artifact"}', target)
+            # Malformed compiler-artifact shapes raise ValueError (not TypeError/KeyError).
+            for bad_art in (
+                {"reason": "compiler-artifact", "executable": True, "target": {}, "profile": {}},
+                {"reason": "compiler-artifact", "executable": str(exe), "target": None, "profile": {"test": True}},
+                {"reason": "compiler-artifact", "executable": str(exe), "target": {"kind": ["test"], "name": "services", "src_path": 123}, "profile": {"test": True}},
+            ):
+                with self.assertRaises(ValueError):
+                    darwin_binary(json.dumps(bad_art), target)
+            # Symlinked binary in deps/ must be rejected even with valid Mach-O prefix.
+            real_bin = root / "real_services"
+            real_bin.write_bytes(bytes.fromhex("cffaedfe0c000001") + b"\x00" * 64)
+            sym_exe = target / DARWIN / "debug" / "deps" / ("services-" + ("b" * 16))
+            sym_exe.symlink_to(real_bin)
+            sym_line = json.dumps({
+                "reason": "compiler-artifact",
+                "executable": str(sym_exe),
+                "fresh": False,
+                "profile": {"test": True},
+                "target": {"kind": ["test"], "name": "services", "src_path": "/repo/crates/lab/fos-seam-hosted/tests/services.rs"},
+            })
+            with self.assertRaisesRegex(ValueError, "invalid returned binary"):
+                darwin_binary(sym_line, target)
+
+        # fresh_source validates receipt_root BEFORE mutating builds and rejects zero/invalid receipts.
+        builds = set()
+        for bad_src in (
+            "not-a-dict",
+            {"worker_id": "w1", "build_id": "1"},
+            {"worker_id": "w1", "build_id": "1", "receipt_root": "0" * 64},
+            {"worker_id": "w1", "build_id": "1", "receipt_root": "not-hex"},
+        ):
+            with self.assertRaises(ValueError):
+                fresh_source(bad_src, builds)
+        self.assertEqual(builds, set())
+        good_src = fresh_source({"worker_id": "w1", "build_id": "1", "receipt_root": "d" * 64}, builds)
+        self.assertEqual(good_src["receipt"], "d" * 64)
+        # evaluate() must reject bool exit codes (False == 0, True == 1) as FAIL.
+        verdict_false, _ = evaluate("macos", False, "", {"cases": []})
+        self.assertEqual(verdict_false, gate.FAIL)
+        verdict_true, _ = evaluate("macos", True, "", {"cases": []})
+        self.assertEqual(verdict_true, gate.FAIL)
 
 
 def main():

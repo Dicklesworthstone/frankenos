@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -86,6 +87,38 @@ class Sta02UnitTests(unittest.TestCase):
                 details = dict(pin["ucr_details"], **{uid: dict(verified, **wrong)})
                 self.assertFalse(sta02.pin_agrees(dict(pin, ucr_details=details), same), (uid, wrong))
                 self.assertEqual(sta02.verified_elsewhere(dict(pin, ucr_details=details)), [uid])
+
+        # linked_revisions: string-version deps, renamed `package = "fsqlite-*"`, target-scoped deps,
+        # and non-git lock sources without `#` must never crash or slip past pin_agrees!
+        lock_good = f'[[package]]\nname = "fsqlite"\nversion = "0.1.0"\nsource = "git+https://host/sql#{commit}"\n'
+        str_dep = '[dependencies]\nfsqlite = "0.1.0"\n'
+        self.assertEqual(sta02.linked_revisions(str_dep, lock_good)["named"], {""})
+        self.assertFalse(sta02.pin_agrees(pin, sta02.linked_revisions(str_dep, lock_good)))
+
+        renamed_dep = (
+            f'[dependencies]\nfsqlite = {{ git = "https://host/sql", rev = "{commit}" }}\n'
+            f'sneaky = {{ package = "fsqlite-core", git = "https://host/sql", rev = "{other}" }}\n'
+        )
+        self.assertEqual(sta02.linked_revisions(renamed_dep, lock_good)["named"], {commit, other})
+        self.assertFalse(sta02.pin_agrees(pin, sta02.linked_revisions(renamed_dep, lock_good)))
+
+        target_dep = (
+            f'[dependencies]\nfsqlite = {{ git = "https://host/sql", rev = "{commit}" }}\n'
+            f'[target."cfg(unix)".dependencies]\nfsqlite-ext = {{ git = "https://host/sql", rev = "{other}" }}\n'
+        )
+        self.assertEqual(sta02.linked_revisions(target_dep, lock_good)["named"], {commit, other})
+        self.assertFalse(sta02.pin_agrees(pin, sta02.linked_revisions(target_dep, lock_good)))
+
+        lock_registry = '[[package]]\nname = "fsqlite"\nversion = "0.1.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n'
+        self.assertEqual(sta02.linked_revisions(f'[dependencies]\nfsqlite = {{ rev = "{commit}" }}\n', lock_registry)["resolved"], {""})
+
+        # GraphMissingError in check_sta02.main() must exit 2 did_not_run (never uncaught traceback!).
+        buf = io.StringIO()
+        with (mock.patch.object(sta02, "run_frozen_case", side_effect=sta02.GraphMissingError("offline missing")),
+              mock.patch.object(sys, "argv", ["check_sta02.py", "--case", next(iter(UNITS))]),
+              contextlib.redirect_stdout(buf)):
+            rc_gm = sta02.main()
+        self.assertEqual((rc_gm, json.loads(buf.getvalue())["verdict"]), (2, "did_not_run"))
 
     def test_a_missing_engine_is_no_pass(self) -> None:
         # Nothing given, no such file, a directory, and a file that is no program.
@@ -298,6 +331,7 @@ sys.exit((here / "exit").read_text() or 0)
     def test_verified_producer_never_grants_consumer_durable_pass(self) -> None:
         self.assertEqual(sta02.durable_ucr_check_verdict("open", False), "blocked_upstream_ucr")
         self.assertEqual(sta02.durable_ucr_check_verdict("verified", False), "did_not_run")
+        self.assertEqual(sta02.durable_ucr_check_verdict("verified", 1), "did_not_run")  # type: ignore[arg-type]
         self.assertEqual(sta02.durable_ucr_check_verdict("verified", True), "passed")
 
     def test_durable_storage_needs_all_six_checks(self) -> None:
@@ -328,36 +362,153 @@ sys.exit((here / "exit").read_text() or 0)
         try:
             query = ["SELECT applied_seq FROM witness_meta"]
             self.assertIsNone(sta02.first_difference(query, conn, [[[0]]]))
-            for wrong in ([[{"real": "0" * 16}]], [["0"]], [[None]], [], [[0], [0]], {"error": "no such table"}):
+            for wrong in ([[{"real": "0" * 16}]], [["0"]], [[None]], [], [[0], [0]], {"error": "no such table"}, 42):
                 self.assertIsNotNone(sta02.first_difference(query, conn, [wrong]), wrong)
+            gen_digest = sta02.digest(conn)
         finally:
             conn.close()
+
+        # Bool-as-int spoofing (`False == 0`, `True == 1`) must fail closed across all judges!
+        gen_hash = sta02.compute_witness_chain_hash([])
+        cuts = {0: gen_hash, 1: "sha256:" + "1" * 64, 2: "sha256:" + "2" * 64}
+        self.assertIsNotNone(sta02.judge_settings({"settings": {"s": [1, True]}, "unknown": "nonexistent_magic_pragma"}))
+        self.assertIsNone(sta02.judge_settings({"settings": {"s": [1, 1]}, "unknown": "no such pragma: nonexistent_magic_pragma"}))
+        self.assertIsNotNone(sta02.judge_readers([], {0: gen_hash}, {"seen": [{"cut": [False, gen_hash], "answer": None}]}))
+        good_run = {
+            "failures": [],
+            "copies": [[[0, gen_hash], gen_digest, 1], [[0, gen_hash], gen_digest, 1], [[0, gen_hash], gen_digest, 1]],
+            "ends": [[[0, gen_hash], gen_digest, 1]],
+            "short": 0,
+            "refused": 1,
+        }
+        lying_run = {"failures": [[1, "corrupt"]], "copies": [], "ends": [], "short": 0, "refused": 0}
+        crash_rep = {"runs": {k: copy.deepcopy(good_run) for k in ("lost", "kept", "torn", "failing")} | {"lying": lying_run}}
+        self.assertIsNone(sta02.judge_crashes([], {0: gen_hash}, crash_rep))
+        bool_seq = copy.deepcopy(crash_rep)
+        bool_seq["runs"]["kept"]["copies"][0][0][0] = False
+        self.assertIsNotNone(sta02.judge_crashes([], {0: gen_hash}, bool_seq))
+        bool_short = copy.deepcopy(crash_rep)
+        bool_short["runs"]["kept"]["short"] = False
+        self.assertIsNotNone(sta02.judge_crashes([], {0: gen_hash}, bool_short))
+        bool_refused = copy.deepcopy(crash_rep)
+        bool_refused["runs"]["failing"]["refused"] = True
+        self.assertIsNotNone(sta02.judge_crashes([], {0: gen_hash}, bool_refused))
+
+        # judge_replay & judge_interrupt reject bool-as-int cut/sent spoofing!
+        ev1 = [sta02.FROZEN_WITNESS_EVENTS[0]]
+        h1 = sta02.compute_witness_chain_hash(ev1)
+        self.assertIsNotNone(sta02.judge_replay(ev1, [], {"cut": [True, h1], "integrity": "ok", "statements": [], "digest": gen_digest, "answers": []}))
+        self.assertIsNotNone(sta02.judge_interrupt([], ev1, 1, {
+            "from": [False, gen_hash], "before": gen_digest, "cut": [1, h1], "digest": gen_digest,
+            "stops": [{"sent": 1, "outcome": "cancelled", "cut": [0, gen_hash], "digest": gen_digest, "head": "behind"}],
+        }))
+
+        # Strict JSON rejects duplicate keys, NaN, and deeply nested recursion bombs.
+        for bad_json in ('{"a":1,"a":2}', '{"a":NaN}', "[" * 1500 + "]" * 1500):
+            with self.assertRaises(ValueError):
+                sta02._strict_json_loads(bad_json)
+
+        # Unicode-escaped canary leak in child JSON output must be caught by attempt().
+        canary = "CANARY_STA02_ESC01"
+        escaped_out = json.dumps({"matched": True, "note": canary}).replace("C", r"\u0043", 1).encode("utf-8")
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["x"], 0, escaped_out, b"")):
+            ev = attempt("r-esc", canary, next(iter(UNITS)), 1)
+        self.assertTrue(ev["leaked_canary"])
+        self.assertEqual(ev["outcome"], "failed")
+
+        # Duplicate JSON keys from child process must fail attempt().
+        dup_out = b'{"matched": false, "matched": true}'
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["x"], 0, dup_out, b"")):
+            ev_dup = attempt("r-dup", canary, next(iter(UNITS)), 1)
+        self.assertEqual(ev_dup["outcome"], "failed")
+
+
+def _contains_canary(obj: Any, canary: str) -> bool:
+    if not canary:
+        return False
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if canary in cur:
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _decode_stream(blob: bytes | str | None) -> str:
+    if blob is None:
+        return ""
+    if isinstance(blob, bytes):
+        return blob.decode("utf-8", errors="replace")
+    return blob
 
 
 def attempt(run_id: str, canary: str, case_id: str, number: int) -> dict[str, Any]:
     started = time.monotonic()
-    done = subprocess.run(
-        [sys.executable, "-IB", str(CHECKER), "--case", case_id],
-        cwd=str(ROOT),
-        capture_output=True,
-        env=dict(os.environ, FOS_STA02_CANARY=canary),
-        check=False,
-        timeout=600,
-    )
+    try:
+        done = subprocess.run(
+            [sys.executable, "-IB", str(CHECKER), "--case", case_id],
+            cwd=str(ROOT),
+            capture_output=True,
+            env=dict(os.environ, FOS_STA02_CANARY=canary),
+            check=False,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired as exc:
+        out = _decode_stream(exc.stdout)
+        err = _decode_stream(exc.stderr)
+        leaked = canary in out + err
+        return {
+            "run": run_id,
+            "case": case_id,
+            "unit": UNITS.get(case_id),
+            "attempt": number,
+            "outcome": "failed",
+            "exit": -1,
+            "leaked_canary": leaked,
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "report": {"problem": f"case timed out after 600s: {err[-400:]!r}"},
+            "replay_cmd": f"python3 -IB scripts/check_sta02.py --atlasd PATH --case {case_id}",
+        }
+    except OSError as exc:
+        return {
+            "run": run_id,
+            "case": case_id,
+            "unit": UNITS.get(case_id),
+            "attempt": number,
+            "outcome": "did_not_run",
+            "exit": 2,
+            "leaked_canary": False,
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "report": {"reason": f"failed to execute checker: {exc}"},
+            "replay_cmd": f"python3 -IB scripts/check_sta02.py --atlasd PATH --case {case_id}",
+        }
     out = done.stdout.decode("utf-8", errors="replace")
     err = done.stderr.decode("utf-8", errors="replace")
+    parse_ok = False
     try:
-        report = json.loads(out)
-    except json.JSONDecodeError:
-        report = {"problem": f"no report: {out[:200]!r} {err[-400:]!r}"}
-    leaked = canary in out + err
-    passed = done.returncode == 0 and report.get("matched") is True and not leaked
+        parsed = sta02._strict_json_loads(out)
+        if isinstance(parsed, dict):
+            report: dict[str, Any] = parsed
+            parse_ok = True
+        else:
+            report = {"problem": f"non-object JSON report: {type(parsed).__name__}"}
+    except ValueError as exc:
+        report = {"problem": f"no valid report ({exc}): {out[:200]!r} {err[-400:]!r}"}
+    leaked = (canary in out + err) or _contains_canary(report, canary)
+    passed = parse_ok and done.returncode == 0 and report.get("matched") is True and not leaked
     return {
         "run": run_id,
         "case": case_id,
         "unit": UNITS.get(case_id),
         "attempt": number,
-        "outcome": "passed" if passed else "did_not_run" if done.returncode == 2 else "failed",
+        "outcome": "passed" if passed else "did_not_run" if (parse_ok and done.returncode == 2 and not leaked) else "failed",
         "exit": done.returncode,
         "leaked_canary": leaked,
         "elapsed_ms": int((time.monotonic() - started) * 1000),
@@ -408,6 +559,8 @@ def run_e2e() -> int:
 
     def digest(path: Path) -> str | None:
         try:
+            if not path.is_file():
+                return None
             return hashlib.sha256(path.read_bytes()).hexdigest()
         except OSError:
             return None
@@ -448,8 +601,9 @@ def run_e2e() -> int:
     caught = PLANTED_STACK in planted
     if not caught:
         divergences.append(f"a planted C stack got through; the check said: {planted}")
-    if unknown.result()["exit"] != 2:
-        divergences.append("an unknown case did not end with exit 2")
+    unknown_res = unknown.result()
+    if unknown_res["exit"] != 2 or unknown_res.get("leaked_canary"):
+        divergences.append("an unknown case did not end cleanly with exit 2")
     for first, second in zip(events[::2], events[1::2]):
         steady = [{k: v for k, v in event["report"].items() if k != "sampled"} for event in (first, second)]
         for event in (first, second):
@@ -459,7 +613,8 @@ def run_e2e() -> int:
         if steady[0] != steady[1]:
             divergences.append(f"{first['case']}: the two attempts differ")
     memory = events[-1]["report"]
-    if memory.get("profile_selection", {}).get("selected_profile") != "memory_fallback_checkpoint_replay":
+    profile_sel = memory.get("profile_selection")
+    if not isinstance(profile_sel, dict) or profile_sel.get("selected_profile") != "memory_fallback_checkpoint_replay":
         divergences.append("the memory profile was not selected")
     outcomes = [event["outcome"] for event in events]
     did_not_run = "did_not_run" in outcomes and "failed" not in outcomes and caught

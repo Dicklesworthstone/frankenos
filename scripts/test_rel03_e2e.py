@@ -60,6 +60,26 @@ def _parse_strict_json(text: str) -> Any:
     return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
 
 
+def _contains_in_json(obj: Any, needle: str) -> bool:
+    if isinstance(obj, str):
+        return needle in obj
+    if isinstance(obj, list):
+        return any(_contains_in_json(item, needle) for item in obj)
+    if isinstance(obj, dict):
+        return any(_contains_in_json(k, needle) or _contains_in_json(v, needle) for k, v in obj.items())
+    return False
+
+
+def _canary_leaked(text: str, canary: str) -> bool:
+    if canary in text:
+        return True
+    try:
+        decoded = _parse_strict_json(text)
+    except (ValueError, RecursionError):
+        return False
+    return _contains_in_json(decoded, canary)
+
+
 def _normalize_tmp_for_digest(value: Any, tmp_str: str) -> Any:
     if isinstance(value, str):
         return value.replace(tmp_str, "<TMP>")
@@ -870,6 +890,14 @@ class Rel03UnitTests(unittest.TestCase):
                 self.assertIn(before, log)
                 with self.assertRaises(ValueError):
                     replay(log.replace(before, after, 1))
+        # Wave 11: duplicate source content receipt, malformed compiler-message, and missing receipt raise ValueError (never StopIteration).
+        fake_rcpt_line = "[RCH] source content receipt: " + json.dumps(receipt)
+        with self.assertRaises(ValueError):
+            replay(fake_rcpt_line + "\n" + log)
+        with self.assertRaises(ValueError):
+            replay('{"reason":"compiler-message","message":{}}\n' + log)
+        with self.assertRaises(ValueError):
+            replay("\n".join(ln for ln in lines if not ln.startswith("[RCH] source content receipt: ")))
 
     def test_fos_fqgs5_execution_replay_requires_resolved_producer_and_observation(self) -> None:
         commit, tree, inv, inputs, ledgers = self._candidate_fixture_inputs()
@@ -998,7 +1026,7 @@ class Rel03UnitTests(unittest.TestCase):
                 cwd=self.tmp, capture_output=True, text=True, timeout=90, check=False,
             )
             self.assertEqual(result.returncode, expected, result.stderr or result.stdout[:600])
-            answer = json.loads(result.stdout)
+            answer = _parse_strict_json(result.stdout)
             self.assertFalse(answer["qualified_g2"])
             self.assertFalse(answer["published"])
             return answer
@@ -1505,6 +1533,98 @@ class Rel03UnitTests(unittest.TestCase):
             _parse_strict_json('{"a": NaN}')
         self.assertEqual(_parse_strict_json('{"a": 1}'), {"a": 1})
 
+        # Wave 11 fail-open, security, and type-confusion regressions:
+        # W1: Multi-entry remap_path_prefix validates EVERY ;-separated mapping.
+        _, ok_multi_cs, _ = rel03.extract_compiler_settings_from_records(
+            self._default_release_records(remap_path_prefix="/a=/b; /c=/d")
+        )
+        self.assertTrue(rel03.check_reproducible_compiler_settings(ok_multi_cs)[0])
+        for bad_multi in ("/a=/b; bogus_no_eq", "/a=/b; =rhs", "/a=/b; "):
+            _, bad_multi_cs, _ = rel03.extract_compiler_settings_from_records(
+                self._default_release_records(remap_path_prefix=bad_multi)
+            )
+            self.assertFalse(rel03.check_reproducible_compiler_settings(bad_multi_cs)[0], bad_multi)
+
+        # W2: PE32 (0x010B) rejected as non-PE32+, non-Path/non-bytes efi_a rejected cleanly,
+        #     and unnormalized ".." source_dir rejected as MissingSourceFolder.
+        pe32_bad = bytearray(self._make_test_pe32_plus_efi("x86_64", b"PAYLOAD123456789"))
+        struct.pack_into("<H", pe32_bad, 0x80 + 24, 0x010B)
+        pe32_rec = self._make_release_record("x86_64", source_dir="/abs/fos-boot", efi_bytes=bytes(pe32_bad))
+        cmp_pe32 = rel03.compare_release_records(pe32_rec, pe32_rec, efi_a=bytes(pe32_bad), efi_b=bytes(pe32_bad))
+        self.assertEqual(cmp_pe32["error_code"], "InvalidEfiBinary")
+        cmp_str_efi = rel03.compare_release_records(pe32_rec, pe32_rec, efi_a="not-bytes", efi_b=bytes(pe32_bad))  # type: ignore[arg-type]
+        self.assertEqual(cmp_str_efi["error_code"], "InvalidEfiBinary")
+        dotdot_rec = self._make_release_record("x86_64", source_dir="/a/../b/fos-boot")
+        self.assertEqual(rel03.compare_release_records(dotdot_rec, dotdot_rec)["error_code"], "MissingSourceFolder")
+
+        # W3: Newline injection in build_id and symlink out_dir rejected in assemble_dsr_release.
+        self.assertEqual(
+            rel03.assemble_dsr_release(
+                self.tmp / "nl-bid", build_id="dsr-1\nartifact=evil", source_commit="abc123", release_records=recs
+            )["error_code"],
+            "InvalidSourceIdentity",
+        )
+        real_out = self.tmp / "real-out-dir"
+        real_out.mkdir()
+        sym_out = self.tmp / "sym-out-dir"
+        sym_out.symlink_to(real_out)
+        self.assertEqual(
+            rel03.assemble_dsr_release(sym_out, build_id="dsr-symout", source_commit="abc123", release_records=recs)["error_code"],
+            "SymlinkNotPermitted",
+        )
+        self.assertEqual(
+            rel03.assemble_candidate_release(
+                sym_out, build_id="dsr-csym", source_commit=commit, source_tree=tree,
+                dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+                artifact_inputs=inputs, ledger_paths=ledgers, release_records=recs,
+            )["error_code"],
+            "NonEmptyOutputDirectory",
+        )
+
+        # W4: _validate_sdk_tar rejects non-canonical "./" entry and dir/file name collisions.
+        dot_tar = self.tmp / "dot-sdk.tar"
+        with tarfile.open(dot_tar, "w:") as tf:
+            ti = tarfile.TarInfo("./sdk-manifest.json")
+            payload = b'{"schema":1}\n'
+            ti.size = len(payload)
+            tf.addfile(ti, fileobj=rel03.io.BytesIO(payload))
+        self.assertFalse(rel03._validate_sdk_tar(dot_tar)[0])
+        collide_tar = self.tmp / "collide-sdk.tar"
+        with tarfile.open(collide_tar, "w:") as tf:
+            dinfo = tarfile.TarInfo("sdk-manifest.json")
+            dinfo.type = tarfile.DIRTYPE
+            tf.addfile(dinfo)
+            finfo = tarfile.TarInfo("sdk-manifest.json")
+            finfo.size = len(payload)
+            tf.addfile(finfo, fileobj=rel03.io.BytesIO(payload))
+        self.assertFalse(rel03._validate_sdk_tar(collide_tar)[0])
+
+        # W5: _same_json fails closed on NaN; _dsr_outputs rejects non-list artifacts; verify_sdk_run never raises StopIteration.
+        self.assertFalse(rel03._same_json({"a": float("nan")}, {"a": float("nan")}))
+        with self.assertRaises(ValueError):
+            rel03._dsr_outputs(dict(good_manifest, artifacts="not-a-list"),
+                               {"build_id": "r1", "source_commit": commit, "dsr_invocation": {"command": "dsr build frankenos"}})
+        with self.assertRaises(ValueError):
+            rel03._dsr_outputs(dict(good_manifest, artifacts=["not-a-dict"]),
+                               {"build_id": "r1", "source_commit": commit, "dsr_invocation": {"command": "dsr build frankenos"}})
+
+        # W6: verify_candidate_consumers rejects relative consumed_path, .. traversal, and non-string status.
+        rel_rcpt = {
+            "role": "guest-x86_64.img", **rel03.CANDIDATE_CONSUMER_SPECS["guest-x86_64.img"],
+            "build_id": "dsr-u-key", "source_commit": commit, "source_tree": tree,
+            "consumed_path": "guest-x86_64.img",
+            "observed_sha256": rel03.sha256_file(out_unsigned / "guest-x86_64.img"), "status": "passed",
+        }
+        self.assertEqual(rel03.verify_candidate_consumers(out_unsigned, [rel_rcpt])["error_code"], "ConsumerPathOutsideBundle")
+        dotdot_rcpt = dict(rel_rcpt, consumed_path=str(out_unsigned / ".." / out_unsigned.name / "guest-x86_64.img"))
+        self.assertEqual(rel03.verify_candidate_consumers(out_unsigned, [dotdot_rcpt])["error_code"], "ConsumerPathOutsideBundle")
+        int_status_rcpt = dict(rel_rcpt, consumed_path=str((out_unsigned / "guest-x86_64.img").resolve()), status=123)
+        self.assertEqual(rel03.verify_candidate_consumers(out_unsigned, [int_status_rcpt])["error_code"], "InvalidConsumerStatus")
+
+        # W7: Unicode-escaped JSON canary detected cleanly while clean JSON passes.
+        self.assertTrue(_canary_leaked('{"detail": "\\u0043ANARY_REL03_esc"}', "CANARY_REL03_esc"))
+        self.assertFalse(_canary_leaked('{"detail": "clean"}', "CANARY_REL03_esc"))
+
 
 def run_cli(args: list[str], canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()
@@ -1521,7 +1641,7 @@ def run_cli(args: list[str], canary: str) -> tuple[int, str, str, int, bool]:
     ms = int((time.monotonic() - t0) * 1000)
     out = proc.stdout.decode("utf-8", errors="replace")
     err = proc.stderr.decode("utf-8", errors="replace")
-    return proc.returncode, out, err, ms, (canary in out or canary in err)
+    return proc.returncode, out, err, ms, (_canary_leaked(out, canary) or _canary_leaked(err, canary))
 
 
 def run_e2e(fos_image_bin: Path | None) -> int:
@@ -1804,6 +1924,7 @@ def run_e2e(fos_image_bin: Path | None) -> int:
             },
             indent=2,
             sort_keys=True,
+            allow_nan=False,
         )
     )
     return 1 if failed else 0
@@ -1984,13 +2105,13 @@ def main() -> int:
             parser.error("--observe requires --role, --scratch and --expected-digest")
         rc, report = observe_role(args.observe, args.role, args.expected_digest, args.scratch.absolute(),
                                   Path(args.fos_image_bin) if args.fos_image_bin else None)
-        print(json.dumps(report, indent=2, sort_keys=True))
+        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
         return rc
     if args.sdk:
         if not args.source_commit or args.unit or args.fos_image_bin:
             parser.error("--sdk requires --source-commit and runs independently")
         rc, report = exercise_sdk(args.source_commit, args.sdk.absolute())
-        print(json.dumps(report, indent=2, sort_keys=True))
+        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
         return rc
     if args.unit:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Rel03UnitTests)

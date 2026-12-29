@@ -166,7 +166,21 @@ def _decode_unique(text: str) -> dict:
         raise ValueError(f"invalid JSON: {exc}") from exc
 
 
+def _contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    if isinstance(obj, str):
+        return canary in obj
+    if isinstance(obj, dict):
+        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_canary(item, canary) for item in obj)
+    return False
+
+
 def _check_cargo_harness(log: str, rc: int | None) -> str:
+    if rc is not None and type(rc) is not int:
+        return "failed"
     # Any explicit failure, ignored test, failure summary, or duplicate banner/result
     # must fail closed even when a passing line for TEST also appears in the log.
     if (
@@ -239,6 +253,8 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
     summary = None
     if lines and lines[-1].startswith(SUMMARY_PREFIX):
         summary = decode(lines.pop()[len(SUMMARY_PREFIX):])
+        if _contains_canary(summary, canary):
+            raise ValueError("unredacted lab09 canary in summary")
 
     count = len(CASES)
     if not lines:
@@ -279,6 +295,8 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         if not line.startswith(ROW_PREFIX):
             raise ValueError("unexpected lab09 row prefix")
         row = decode(line[len(ROW_PREFIX):])
+        if _contains_canary(row, canary):
+            raise ValueError("unredacted lab09 canary in row")
         if not isinstance(row, dict) or set(row.keys()) != ROW_KEYS:
             raise ValueError("malformed lab09 row keys")
         step = row["step"]
@@ -393,6 +411,8 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
 def judge(log: str, rc: int | None, expected: dict, lane_row: dict) -> str:
     """Three-state landing-gate verifier callable for `LAB.09 fuzz replay`."""
     if lane_row.get("embedding") != EMBEDDING or lane_row.get("target") != TARGET:
+        return "failed"
+    if rc is not None and type(rc) is not int:
         return "failed"
     interrupted = rc is None or rc in (102, 103, 120, 124) or rc < 0
     if rc != 0 and not interrupted:
@@ -599,13 +619,26 @@ class Lab09EvidenceTests(unittest.TestCase):
         )
         self.assertEqual(judge(valid_log, 124, manifest, lane), "did not run")
         self.assertEqual(judge(valid_log + "test another_case ... FAILED\n", 124, manifest, lane), "failed")
-        # Zero-row summary with bool passed=False, float-spoofed counts, and NaN constants must fail closed.
+        # Zero-row summary with bool passed=False, float-spoofed counts, non-int/bool rc, escaped canary, and NaN constants must fail closed.
         bool_zero_summary = dict(summary, passed=False)
         self.assertEqual(judge(self._render(harness, [], bool_zero_summary), 0, manifest, lane), "failed")
         float_summary = dict(summary, passed=float(len(CASES)))
         self.assertEqual(judge(self._render(harness, rows, float_summary), 0, manifest, lane), "failed")
         nan_log = valid_log.replace('"elapsed_ms": 2', '"elapsed_ms": NaN', 1)
         self.assertEqual(judge(nan_log, 0, manifest, lane), "failed")
+        for bad_rc in (False, True, 0.0, "0"):
+            self.assertEqual(judge(valid_log, bad_rc, manifest, lane), "failed")  # type: ignore[arg-type]
+            self.assertEqual(_check_cargo_harness(valid_log, bad_rc), "failed")  # type: ignore[arg-type]
+        esc_canary = canary[:32] + ("\\u%04x" % ord(canary[32])) + canary[33:]
+        esc_row_log = valid_log.replace(f'"attempt": "{rows[0]["attempt"]}"', f'"attempt": "{esc_canary}"', 1)
+        self.assertNotIn(canary, esc_row_log)
+        self.assertEqual(judge(esc_row_log, 0, manifest, lane), "failed")
+        esc_sum_log = valid_log.replace(
+            SUMMARY_PREFIX + json.dumps(summary, sort_keys=True),
+            SUMMARY_PREFIX + json.dumps(summary, sort_keys=True).replace(summary["attempt"], esc_canary, 1),
+        )
+        self.assertNotIn(canary, esc_sum_log)
+        self.assertEqual(judge(esc_sum_log, 0, manifest, lane), "failed")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -73,7 +73,8 @@ EXPECTED: dict[tuple[str, str], tuple[str, ...]] = {
 def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[dict[str, object]]:
     """Return every mismatch in inventory order; an empty list is a match."""
     out: list[dict[str, object]] = []
-    valid_trees = {t for t in trees if t and t != "unbound"}
+    valid_trees = {t for t in trees if isinstance(t, str) and t and t != "unbound"}
+    valid_runs = {r for r in runs if isinstance(r, str) and r}
 
     def bad(code: str, cell: dict, expected: object, observed: object) -> None:
         out.append(dict(code=code, scope=cell.get("scope"), name=cell.get("name"),
@@ -85,7 +86,15 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[
             out.append(dict(code="ForeignCell", scope=None, name=None,
                             expected="cell dict", observed=type(cell).__name__, replay=None))
             continue
-        identity = (cell.get("scope"), cell.get("name"))
+        scope, name = cell.get("scope"), cell.get("name")
+        if not isinstance(scope, str) or not isinstance(name, str):
+            out.append(dict(code="ForeignCell", scope=scope if isinstance(scope, str) else None,
+                            name=name if isinstance(name, str) else None,
+                            expected="an identity in the frozen inventory",
+                            observed=f"{type(scope).__name__} {type(name).__name__}",
+                            replay=cell.get("replay")))
+            continue
+        identity = (scope, name)
         producers = EXPECTED.get(identity)
         if producers is None:
             bad("ForeignCell", cell, "an identity in the frozen inventory", f"{identity[0]} {identity[1]}")
@@ -98,18 +107,20 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[
             bad(code, cell, list(producers), producer)
             continue
         run_val = cell.get("run")
-        if not isinstance(run_val, str) or not run_val or run_val not in runs:
+        if not isinstance(run_val, str) or not run_val or run_val not in valid_runs:
             bad("StaleResult", cell, "a run launched by this integration", run_val)
             continue
-        if cell.get("tree") not in valid_trees:
-            bad("StaleResult", cell, "this checkout's tree", cell.get("tree"))
+        tree_val = cell.get("tree")
+        if not isinstance(tree_val, str) or tree_val not in valid_trees:
+            bad("StaleResult", cell, "this checkout's tree", tree_val)
             continue
         binaries = cell.get("binaries")
-        if binaries is not None and not isinstance(binaries, dict):
-            bad("StaleBinary", cell, "binaries metadata dict", type(binaries).__name__)
+        if not isinstance(binaries, dict) or not binaries:
+            bad("StaleBinary", cell, "non-empty binaries metadata dict",
+                "empty" if isinstance(binaries, dict) else type(binaries).__name__)
             continue
         stale = sorted(
-            name for name, rec in (binaries or {}).items()
+            bname for bname, rec in binaries.items()
             if not isinstance(rec, dict) or rec.get("stale") is not False
         )
         if stale:
@@ -155,10 +166,14 @@ def readiness_detections(events: list[dict]) -> dict[str, list[str]]:
         if controls is not None and not isinstance(controls, list):
             continue
         rows = controls if isinstance(controls, list) else [observed]
+        case_name = event.get("case")
+        if not isinstance(case_name, str) or not case_name:
+            continue
         for control in rows:
             if isinstance(control, dict) and control.get("detected") is True and isinstance(control.get("observed_fault"), str):
                 for fault in control["observed_fault"].split("|"):
-                    found.setdefault(fault, []).append(str(event.get("case")))
+                    if fault:
+                        found.setdefault(fault, []).append(case_name)
     return found
 
 
@@ -188,10 +203,11 @@ def nucleus_cells(report: dict | None, context: dict) -> list[dict]:
 
 
 def clean_cell(report: dict | None, seeds: int, context: dict) -> list[dict]:
-    if not report or report.get("check") != "objects-v1-diff":
+    if not isinstance(report, dict) or report.get("check") != "objects-v1-diff":
         return []
     clean = (
-        report.get("status") == "passed"
+        type(seeds) is int and seeds >= 1
+        and report.get("status") == "passed"
         and type(report.get("divergences")) is int and report.get("divergences") == 0
         and type(report.get("oracle_faults")) is int and report.get("oracle_faults") == 0
         and type(report.get("seeds")) is int and report.get("seeds") == seeds
@@ -255,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     missing = sorted(name for name, p in bins.items() if p is None or not p.is_file())
     if missing or args.seeds < 1:
         print(json.dumps(dict(status="did-not-run", run=run_id,
-                              error=f"binary not found: {missing}" if missing else "seeds must be positive"), indent=2))
+                              error=f"binary not found: {missing}" if missing else "seeds must be positive"), indent=2, allow_nan=False))
         return 2
     out_dir = base.scratch_dir(run_id, "lab04-integration")
     trees = base.tree_identities()
@@ -304,7 +320,9 @@ def main(argv: list[str] | None = None) -> int:
     rc, summary, stderr, elapsed = base.run_json(ready_cmd, timeout=900)
     ready_events = []
     ready_corrupt = False
-    if ready_events_path.is_file():
+    if ready_events_path.is_symlink():
+        ready_corrupt = True
+    elif ready_events_path.is_file():
         try:
             ready_events = [
                 base._strict_json_loads(line)
@@ -423,9 +441,11 @@ def main(argv: list[str] | None = None) -> int:
     for step, ev in enumerate(events, start=1):
         ev.update(run=run_id, attempt=1, step=step, tree=full_tree)
     events_path = out_dir / "events.jsonl"
+    if events_path.is_symlink():
+        raise OSError("refusing symlink events path")
     with events_path.open("w", encoding="utf-8") as fh:
         for ev in events:
-            fh.write(json.dumps(ev, sort_keys=True, default=str) + "\n")
+            fh.write(json.dumps(ev, sort_keys=True, default=str, allow_nan=False) + "\n")
 
     failures = ([f"{m['code']} {m['scope']} {m['name']}" for m in mismatches]
                 + [e["cell"] for e in events if e.get("result") == "failed"]
@@ -443,7 +463,7 @@ def main(argv: list[str] | None = None) -> int:
         replay_command=" ".join(["python3", "-IB", "scripts/test_lab04_integration.py",
                                  *(argv if argv is not None else sys.argv[1:])]),
         events_path=str(events_path),
-    ), indent=2, sort_keys=True, default=str))
+    ), indent=2, sort_keys=True, default=str, allow_nan=False))
     return rc
 
 
@@ -502,6 +522,12 @@ class Lab04IntegrationUnitTests(unittest.TestCase):
         cells_u[_find(cells_u, "nucleus", "clean")]["binaries"] = {"refine": {}}
         self.assertEqual(self.codes(cells_u, trees_u | {"unbound"}, runs_u),
                          [("StaleResult", "product", "NUC.01"), ("StaleBinary", "nucleus", "clean")])
+        # Empty or missing binaries metadata must fail closed as StaleBinary.
+        cells_nb, trees_nb, runs_nb = _inventory()
+        cells_nb[_find(cells_nb, "product", "NUC.01")]["binaries"] = {}
+        cells_nb[_find(cells_nb, "nucleus", "clean")]["binaries"] = None
+        self.assertEqual(self.codes(cells_nb, trees_nb, runs_nb),
+                         [("StaleBinary", "product", "NUC.01"), ("StaleBinary", "nucleus", "clean")])
 
     def test_foreign_wrong_producer_failed_and_empty_cells_never_pass(self) -> None:
         cells, trees, runs = _inventory()
@@ -552,6 +578,9 @@ class Lab04IntegrationUnitTests(unittest.TestCase):
                     dict(good, seeds=4), dict(good, status="failed")):
             self.assertEqual(clean_cell(bad, 8, {})[0]["status"], "failed")
         self.assertEqual(clean_cell(None, 8, {}), [])
+        self.assertEqual(clean_cell(["not-a-dict"], 8, {}), [])  # type: ignore[arg-type]
+        self.assertEqual(clean_cell(dict(good, seeds=0, total_steps=0), 0, {})[0]["status"], "failed")
+        self.assertEqual(clean_cell(dict(good, seeds=1, total_steps=STEPS_PER_SEED), True, {})[0]["status"], "failed")
 
         cells, trees, runs = _inventory()
         cells[_find(cells, "product", "FRM.18")].update(cases_passed=True, cases_total=True)
@@ -570,8 +599,14 @@ class Lab04IntegrationUnitTests(unittest.TestCase):
                  observed=dict(status="passed", detected=True, observed_fault="Budget")),
             dict(case="y", status="passed", first_divergence=None,
                  observed=dict(status="passed", controls="not-a-list", detected=True, observed_fault="Rights")),
+            dict(case="z", status="passed", first_divergence=None,
+                 observed=dict(status="passed", detected=True, observed_fault="")),
+            dict(case="", status="passed", first_divergence=None,
+                 observed=dict(status="passed", detected=True, observed_fault="Budget")),
+            dict(case="w", status="passed", first_divergence=None,
+                 observed=dict(status="passed", detected=True, observed_fault="Authority|")),
         ]
-        self.assertEqual(readiness_detections(events), {})
+        self.assertEqual(readiness_detections(events), {"Authority": ["w"]})
 
     def test_non_string_run_malformed_gaps_and_missing_cli_fail_closed(self) -> None:
         cells, trees, runs = _inventory()
@@ -580,6 +615,14 @@ class Lab04IntegrationUnitTests(unittest.TestCase):
         self.assertEqual(
             self.codes(cells, trees, runs | {""}),
             [("StaleResult", "product", "NUC.01"), ("FailedResult", "product", "NUC.02")],
+        )
+        # Unhashable scope, name, and tree values must fail closed without TypeError.
+        cells_uh, trees_uh, runs_uh = _inventory()
+        cells_uh[_find(cells_uh, "product", "NUC.01")]["tree"] = ["t" * 12]
+        cells_uh.append(dict(cells_uh[0], scope=["nucleus"], name={"k": "v"}))
+        self.assertEqual(
+            self.codes(cells_uh, trees_uh, runs_uh),
+            [("StaleResult", "product", "NUC.01"), ("ForeignCell", None, None)],
         )
         rc, parsed, raw, _ = run_cli(["/nonexistent/fos-missing-bin-xyz"], timeout=5)
         self.assertEqual((rc, parsed, raw), (None, None, b""))

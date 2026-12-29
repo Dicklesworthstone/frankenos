@@ -65,12 +65,33 @@ SUBJECTS: dict[str, dict[str, object]] = {
 KINDS = ("product", "readiness")
 
 
+MAX_JSON_DEPTH = 128
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
 def _reject_json_constant(token: str) -> object:
     raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _check_json_depth(value: object, max_depth: int = MAX_JSON_DEPTH) -> None:
+    stack: list[tuple[object, int]] = [(value, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        if isinstance(cur, dict):
+            nxt = depth + 1
+            for item in cur.values():
+                if isinstance(item, (dict, list)):
+                    stack.append((item, nxt))
+        elif isinstance(cur, list):
+            nxt = depth + 1
+            for item in cur:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, nxt))
 
 
 def _strict_json_loads(raw: str | bytes) -> object:
@@ -83,9 +104,11 @@ def _strict_json_loads(raw: str | bytes) -> object:
         return out
 
     try:
-        return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
-    except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
+        parsed = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError, RecursionError) as exc:
         raise ValueError(f"invalid JSON: {exc}") from exc
+    _check_json_depth(parsed)
+    return parsed
 
 
 def digest(obj: object) -> str:
@@ -147,24 +170,68 @@ def manifest_mismatches(text: str) -> list[dict[str, object]]:
     return out
 
 
-def path_dependencies(crate: Path, seen: set[Path] | None = None) -> set[Path]:
-    seen = set() if seen is None else seen
+def _iter_dep_tables(doc: dict[str, object]) -> list[dict[str, object]]:
+    tables: list[dict[str, object]] = []
+    for key in ("dependencies", "build-dependencies", "dev-dependencies"):
+        tbl = doc.get(key)
+        if isinstance(tbl, dict):
+            tables.append(tbl)
+    target = doc.get("target")
+    if isinstance(target, dict):
+        for spec in target.values():
+            if not isinstance(spec, dict):
+                continue
+            for key in ("dependencies", "build-dependencies", "dev-dependencies"):
+                tbl = spec.get(key)
+                if isinstance(tbl, dict):
+                    tables.append(tbl)
+    return tables
+
+
+def _collect_path_deps(crate: Path, seen: set[Path]) -> bool:
     crate = crate.resolve()
     if crate in seen:
-        return seen
+        return True
     seen.add(crate)
-    deps = tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf-8")).get("dependencies", {})
-    for dep in deps.values():
-        if isinstance(dep, dict) and "path" in dep:
-            path_dependencies(crate / dep["path"], seen)
+    manifest = crate / "Cargo.toml"
+    try:
+        doc = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    ok = True
+    for deps in _iter_dep_tables(doc):
+        for dep in deps.values():
+            if isinstance(dep, dict) and isinstance(dep.get("path"), str):
+                if not _collect_path_deps(crate / dep["path"], seen):
+                    ok = False
+    return ok
+
+
+def path_dependencies(crate: Path, seen: set[Path] | None = None) -> set[Path]:
+    seen = set() if seen is None else seen
+    _collect_path_deps(crate, seen)
     return seen
 
 
 def newest_source(crates: list[Path]) -> float:
     newest = 0.0
-    for crate in {dep for c in crates for dep in path_dependencies(c)}:
-        for path in [crate / "Cargo.toml", *(crate / "src").rglob("*.rs")]:
-            newest = max(newest, path.stat().st_mtime)
+    all_crates: set[Path] = set()
+    for c in crates:
+        if not _collect_path_deps(c, all_crates):
+            return float("inf")
+    for crate in all_crates:
+        candidates = [crate / "Cargo.toml"]
+        build_rs = crate / "build.rs"
+        if build_rs.exists() or build_rs.is_symlink():
+            candidates.append(build_rs)
+        src_dir = crate / "src"
+        if src_dir.is_dir():
+            candidates.extend(src_dir.rglob("*.rs"))
+        for path in candidates:
+            try:
+                newest = max(newest, path.stat().st_mtime)
+            except OSError:
+                return float("inf")
     return newest
 
 
@@ -203,10 +270,10 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[
                             expected="cell dict", observed=type(cell).__name__, replay=None))
             continue
         subject, kind = cell.get("subject"), cell.get("kind")
-        spec = SUBJECTS.get(str(subject))
-        if spec is None or kind not in KINDS:
+        if not isinstance(subject, str) or subject not in SUBJECTS or not isinstance(kind, str) or kind not in KINDS:
             bad("ForeignSubject", cell, f"one of {sorted(SUBJECTS)} x {KINDS}", f"{subject} {kind}")
             continue
+        spec = SUBJECTS[subject]
         counts[(subject, kind)] += 1
         producer = cell.get("producer")
         if kind == "product" and producer != spec["producer"]:
@@ -221,10 +288,14 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[
         if not isinstance(run_val, str) or not run_val or run_val not in runs:
             bad("StaleResult", cell, "a run launched by this integration", run_val)
             continue
-        if cell.get("tree") not in valid_trees:
-            bad("StaleResult", cell, "this checkout's tree", cell.get("tree"))
+        tree_val = cell.get("tree")
+        if not isinstance(tree_val, str) or tree_val not in valid_trees:
+            bad("StaleResult", cell, "this checkout's tree", tree_val)
             continue
         binaries = cell.get("binaries")
+        if kind == "product" and (not isinstance(binaries, dict) or not binaries):
+            bad("StaleBinary", cell, "non-empty binaries metadata dict", type(binaries).__name__ if not isinstance(binaries, dict) else "{}")
+            continue
         if binaries is not None and not isinstance(binaries, dict):
             bad("StaleBinary", cell, "binaries metadata dict", type(binaries).__name__)
             continue
@@ -258,11 +329,21 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str]) -> list[
     return out
 
 
+def _steps_equal(a: object, b: object) -> bool:
+    try:
+        return (
+            json.dumps(a, sort_keys=True, allow_nan=False)
+            == json.dumps(b, sort_keys=True, allow_nan=False)
+        )
+    except (TypeError, ValueError, RecursionError):
+        return a.__class__ is b.__class__ and a == b
+
+
 def first_step_difference(first: list, second: list) -> str | None:
     for index in range(max(len(first), len(second))):
         a = first[index] if index < len(first) else None
         b = second[index] if index < len(second) else None
-        if a != b:
+        if not _steps_equal(a, b):
             return f"step {index}: first {a!r}, replay {b!r}"
     return None
 
@@ -302,26 +383,28 @@ def readiness_cells(summary: dict, events: list[dict]) -> list[dict[str, object]
     cells = []
     if not isinstance(summary, dict):
         return cells
-    by_case = {ev.get("case"): ev for ev in events if isinstance(ev, dict)}
+    by_case: dict[str, list[dict]] = {}
+    for ev in events:
+        if isinstance(ev, dict) and isinstance(ev.get("case"), str):
+            by_case.setdefault(ev["case"], []).append(ev)
     for subject, spec in SUBJECTS.items():
-        ev = by_case.get(spec["readiness_case"])
-        if ev is None:
-            continue
-        obs = ev.get("observed")
-        ok = (
-            ev.get("unavailable") is not True
-            and ev.get("first_divergence") is None
-            and ev.get("leaked_canary") is False
-            and isinstance(obs, dict)
-            and obs.get("status") == "passed"
-            and summary.get("status") == "passed"
-            and isinstance(ev.get("run"), str)
-            and ev.get("run") == summary.get("run")
-        )
-        cells.append(dict(subject=subject, kind="readiness", producer=READINESS_PRODUCER,
-                          case=ev.get("case"), run=ev.get("run"), tree=ev.get("tree"),
-                          status="passed" if ok else "failed", replay=ev.get("replay_cmd"),
-                          digest=digest(ev)))
+        for ev in by_case.get(spec["readiness_case"], ()):
+            obs = ev.get("observed")
+            ok = (
+                (ev.get("unavailable") is None or ev.get("unavailable") is False)
+                and "first_divergence" in ev
+                and ev["first_divergence"] is None
+                and ev.get("leaked_canary") is False
+                and isinstance(obs, dict)
+                and obs.get("status") == "passed"
+                and summary.get("status") == "passed"
+                and isinstance(ev.get("run"), str)
+                and ev.get("run") == summary.get("run")
+            )
+            cells.append(dict(subject=subject, kind="readiness", producer=READINESS_PRODUCER,
+                              case=ev.get("case"), run=ev.get("run"), tree=ev.get("tree"),
+                              status="passed" if ok else "failed", replay=ev.get("replay_cmd"),
+                              digest=digest(ev)))
     return cells
 
 
@@ -577,6 +660,15 @@ class Lab10IntegrationUnitTests(unittest.TestCase):
         cells_unbound, trees_u, runs_u = _cells()
         cells_unbound[0] = dict(cells_unbound[0], tree="unbound")
         self.assertEqual(self.codes(cells_unbound, trees_u | {"unbound"}, runs_u), [("StaleResult", "FRM.18", "product")])
+        # Empty/missing binaries on product cells fail closed; unhashable tree never crashes with TypeError.
+        cells_empty_bin, trees_e, runs_e = _cells()
+        cells_empty_bin[0] = dict(cells_empty_bin[0], binaries={})
+        cells_empty_bin[2] = dict(cells_empty_bin[2], binaries=None)
+        cells_empty_bin[4] = dict(cells_empty_bin[4], tree=["aaaaaaaaaaaa"])
+        self.assertEqual(
+            self.codes(cells_empty_bin, trees_e, runs_e),
+            [("StaleBinary", "FRM.18", "product"), ("StaleBinary", "NUC.01", "product"), ("StaleResult", "NUC.02", "product")],
+        )
 
     def test_readiness_receipt_substituted_for_a_product_is_rejected(self) -> None:
         cells, trees, runs = _cells()
@@ -629,6 +721,19 @@ class Lab10IntegrationUnitTests(unittest.TestCase):
             self.assertFalse(binary_record(binary, [base / "a"])["stale"])
             os.utime(base / "b" / "src" / "lib.rs", (4_000_000_001, 4_000_000_001))
             self.assertTrue(binary_record(binary, [base / "a"])["stale"])
+            # [build-dependencies] path deps and dangling symlinks must also fail closed as stale.
+            (base / "c" / "src").mkdir(parents=True)
+            (base / "c" / "Cargo.toml").write_text('[package]\nname = "c"\n')
+            (base / "c" / "src" / "lib.rs").write_text("")
+            (base / "a" / "Cargo.toml").write_text(
+                '[package]\nname = "a"\n[dependencies]\nb = { path = "../b" }\n[build-dependencies]\nc = { path = "../c" }\n'
+            )
+            os.utime(binary, (4_000_000_010, 4_000_000_010))
+            os.utime(base / "c" / "src" / "lib.rs", (4_000_000_011, 4_000_000_011))
+            self.assertTrue(binary_record(binary, [base / "a"])["stale"])
+            (base / "c" / "src" / "dangling.rs").symlink_to(base / "does_not_exist.rs")
+            os.utime(binary, (4_000_000_020, 4_000_000_020))
+            self.assertTrue(binary_record(binary, [base / "a"])["stale"])
 
     def test_replay_comparison_names_the_first_perturbed_step(self) -> None:
         steps = [["a", "Ok(Done)"], ["b", "Err(Settled)"], ["c", "Err(Closing)"]]
@@ -636,6 +741,10 @@ class Lab10IntegrationUnitTests(unittest.TestCase):
         self.assertEqual(first_step_difference(steps, perturb(steps)),
                          "step 1: first ['b', 'Err(Settled)'], replay ['b', 'Ok(Done)']")
         self.assertEqual(first_step_difference(steps, steps[:2]), "step 2: first ['c', 'Err(Closing)'], replay None")
+        self.assertEqual(
+            first_step_difference([["a", True]], [["a", 1]]),
+            "step 0: first ['a', True], replay ['a', 1]",
+        )
 
     def test_last_json_takes_the_final_summary_only(self) -> None:
         self.assertEqual(last_json('noise\n{"a": 1}\n{\n  "status": "passed"\n}\n'), {"status": "passed"})
@@ -667,12 +776,18 @@ class Lab10IntegrationUnitTests(unittest.TestCase):
             dict(good_events[0], leaked_canary=True),
             dict(good_events[0], leaked_canary=None),
             dict(good_events[0], unavailable=True),
+            dict(good_events[0], unavailable=1),
             dict(good_events[0], observed="not-a-dict"),
             dict(good_events[0], run="r-other"),
+            {k: v for k, v in good_events[0].items() if k != "first_divergence"},
         ]
         for bad in bad_cases:
             got = readiness_cells(summary, [bad, *good_events[1:]])
             self.assertEqual(got[0]["status"], "failed", bad)
+        # Duplicate readiness rows must NOT silently overwrite an earlier failure.
+        dup_got = readiness_cells(summary, [dict(good_events[0], first_divergence="err"), good_events[0], *good_events[1:]])
+        self.assertEqual(len(dup_got), 4)
+        self.assertEqual([c["status"] for c in dup_got[:2]], ["failed", "passed"])
 
     def test_non_string_run_and_malformed_gaps_fail_closed(self) -> None:
         cells, trees, runs = _cells()
@@ -681,6 +796,13 @@ class Lab10IntegrationUnitTests(unittest.TestCase):
         self.assertEqual(
             self.codes(cells, trees, runs | {""}),
             [("StaleResult", "FRM.18", "product"), ("FailedResult", "NUC.01", "product")],
+        )
+        cells_non_str, trees_ns, runs_ns = _cells()
+        cells_non_str.append(dict(cells_non_str[0], subject=["NUC.01"]))
+        cells_non_str.append(dict(cells_non_str[0], kind=["product"]))
+        self.assertEqual(
+            [(m["code"], m["subject"], m["kind"]) for m in match_inventory(cells_non_str, trees_ns, runs_ns)],
+            [("ForeignSubject", "FRM.18", ["product"]), ("ForeignSubject", ["NUC.01"], "product")],
         )
 
     def test_duplicate_g0_manifest_model_is_named(self) -> None:
@@ -710,6 +832,9 @@ class Lab10IntegrationUnitTests(unittest.TestCase):
             _strict_json_loads('{"x": Infinity}')
         with self.assertRaises(ValueError):
             _strict_json_loads('{"x": 1, "x": 2}')
+        with self.assertRaises(ValueError):
+            _strict_json_loads("[" * 1500 + "]" * 1500)
+        self.assertEqual(_strict_json_loads('{"nested": [1, {"ok": true}]}'), {"nested": [1, {"ok": True}]})
 
 
 if __name__ == "__main__":

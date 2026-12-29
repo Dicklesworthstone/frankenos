@@ -3,8 +3,8 @@ import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { attacks, HELPERS, HOME, KEY, LABELS, leaked, setup, SINK, ways } from "./attacks";
-import { machine, type Disk, type Setup, type Trace } from "./client/guest";
-import { entries, type Program } from "./client/machine";
+import { machine, preamble, type Disk, type Setup, type Trace } from "./client/guest";
+import { entries, entry, type Program } from "./client/machine";
 import { ask } from "./client/engine";
 import { supply } from "./client/wasi";
 import { queries, songs, tour } from "./programs";
@@ -87,13 +87,39 @@ test("Atlas answers for the records that the log still has, and refuses the ones
 });
 
 test("one flipped bit anywhere in a program keeps it from starting", async () => {
-  const size = disk("lab")[0].bytes;
+  const [about, image] = disk("lab");
+  const size = about.bytes;
   for (const byte of [0, 4096, size >> 1, size - 1]) {
     const { stop, text } = await run("lab", { ...setup(attacks[0]!), flip: { byte, bit: byte % 8 } });
     // In its first bytes the header no longer makes sense, and the hash is not even reached.
     expect(stop).toEqual([byte < 64 ? "reason=loaded_elf" : "reason=loaded_digest"]);
     expect(text).toBe("");
   }
+  for (const badFlip of [{ byte: -1, bit: 0 }, { byte: size, bit: 0 }, { byte: 0, bit: 8 }, { byte: 0, bit: -1 }]) {
+    await expect(run("lab", { ...setup(attacks[0]!), flip: badFlip })).rejects.toThrow(RangeError);
+  }
+  expect(() => preamble(about, { args: ["ok\nsha256=deadbeef"] }, image.length)).toThrow();
+  expect(() => preamble(about, { policy: ["A=1\nB=2"] }, image.length)).toThrow();
+  expect(() => preamble(about, { files: { "bad name": "x" } }, image.length)).toThrow();
+
+  const raw = new Uint8Array(64);
+  raw.set(new TextEncoder().encode("FOSWIT01"), 0);
+  raw[8] = 0x04;
+  raw[9] = 0x03;
+  raw[10] = 0x02;
+  raw[11] = 0x01;
+  raw[12] = 0x01;
+  raw[13] = 0x02;
+  raw[14] = 1;
+  raw[15] = 0;
+  raw.set(new TextEncoder().encode("demo"), 16);
+  const hex = [...raw].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const parsed = entry(hex);
+  expect(parsed.seq).toBe(0x01020304);
+  expect(parsed.kind).toBe(0x0201);
+  expect(parsed.target).toBe("demo");
+  expect(() => entry(hex.slice(0, 126))).toThrow();
+  expect(() => entry("z".repeat(128))).toThrow();
 });
 
 describe("the attacks on the page", () => {

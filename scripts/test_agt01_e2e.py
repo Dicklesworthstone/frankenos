@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -240,6 +242,107 @@ def fixture_digests(lease_path: Path = LEASE_NERVE) -> dict[str, str]:
     return {case: sha256_bytes(fixtures[case]) for case in FROZEN_CASES}
 
 
+def _exact_int(value: Any, expected: int) -> bool:
+    return type(value) is int and value == expected
+
+
+def _enforce_json_depth(raw: str, max_depth: int = 128) -> None:
+    if raw.count("{") + raw.count("[") <= max_depth:
+        return
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in raw:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeded {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _walk_contains_secret(obj: Any, secrets_list: tuple[str, ...]) -> bool:
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if any(sec in cur for sec in secrets_list):
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _contains_secret(raw: str | bytes, parsed: Any, *secrets_args: str) -> bool:
+    """Detect raw OR JSON-escaped (\\uXXXX / \\/) secret disclosure without recursive crashes."""
+    active = tuple(s for s in secrets_args if s)
+    if not active:
+        return False
+    if isinstance(raw, bytes):
+        if any(s.encode("utf-8") in raw for s in active):
+            return True
+        raw_text = raw.decode("utf-8", errors="replace")
+    else:
+        raw_text = raw
+    if any(s in raw_text for s in active):
+        return True
+    if parsed is not None and _walk_contains_secret(parsed, active):
+        return True
+    if raw_text and ("\\u" in raw_text or "\\U" in raw_text or "\\/" in raw_text or "{" in raw_text or "[" in raw_text):
+        try:
+            if _walk_contains_secret(json.loads(raw_text), active):
+                return True
+        except (ValueError, RecursionError):
+            for line in io.StringIO(raw_text):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                starts = [i for i in (stripped.find("{"), stripped.find("[")) if i != -1]
+                if not starts:
+                    continue
+                try:
+                    if _walk_contains_secret(json.loads(stripped[min(starts):]), active):
+                        return True
+                except (ValueError, RecursionError):
+                    pass
+    return False
+
+
+def _validate_hosted_report(p: dict[str, Any]) -> str | None:
+    report = p.get("report")
+    if not isinstance(report, dict):
+        return f"missing or non-dict hosted report: {p}"
+    revoke_receipt = report.get("revoke_receipt")
+    if not isinstance(revoke_receipt, dict):
+        return f"missing or non-dict revoke_receipt: {p}"
+    if (
+        report.get("embedding") == "Hosted"
+        and report.get("old_token_fenced") is True
+        and report.get("sync_pending_blocked_successor") is True
+        and report.get("failed_sync_blocked_successor") is True
+        and report.get("reacquire_ok") is True
+        and report.get("narrower_grant_withheld") is True
+        and report.get("unknown_preserved_across_reconnect") is True
+        and revoke_receipt.get("handoff") == "SyncPending"
+    ):
+        return None
+    return f"unexpected hosted sample report: {p}"
+
+
 def reconcile_events(
     events: list[dict[str, Any]], expected_cases: tuple[str, ...] = FROZEN_CASES
 ) -> tuple[int, dict[str, Any]]:
@@ -251,16 +354,25 @@ def reconcile_events(
     duplicates: list[str] = []
     foreign: list[str] = []
     for ev in events:
-        cid = str(ev.get("case", ""))
-        if cid not in expected_set:
-            foreign.append(cid)
+        if not isinstance(ev, dict):
+            foreign.append("<non-dict>")
+            continue
+        cid = ev.get("case")
+        if not isinstance(cid, str) or cid not in expected_set:
+            foreign.append(str(cid) if cid is not None else "")
             continue
         if cid in seen:
             duplicates.append(cid)
             continue
         seen.add(cid)
-        if ev.get("first_divergence") is not None or ev.get("leaked_canary") or ev.get("matched") is False:
-            failed.append(f"{cid}: {ev.get('first_divergence') or 'canary leaked'}")
+        has_bad_matched = "matched" in ev and ev["matched"] is not True
+        has_bad_leaked = ev.get("leaked_canary", False) is not False
+        if ev.get("first_divergence") is not None or has_bad_leaked or has_bad_matched:
+            reason = (
+                ev.get("first_divergence")
+                or ("canary leaked" if has_bad_leaked else "unmatched")
+            )
+            failed.append(f"{cid}: {reason}")
         else:
             passed.append(cid)
     missing = [cid for cid in expected_cases if cid not in seen]
@@ -300,6 +412,8 @@ def _decode_stream(data: bytes | str | None) -> str:
 
 
 def _decode_unique(raw: str) -> dict[str, Any]:
+    _enforce_json_depth(raw)
+
     def no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for key, value in pairs:
@@ -313,7 +427,7 @@ def _decode_unique(raw: str) -> dict[str, Any]:
 
     try:
         parsed = json.loads(raw, object_pairs_hook=no_dups, parse_constant=reject_const)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"invalid JSON: {exc}") from exc
     if not isinstance(parsed, dict):
         raise ValueError(f"expected JSON object, got {type(parsed).__name__}")
@@ -360,31 +474,34 @@ def run_nervec(
     except subprocess.TimeoutExpired as exc:
         out = _decode_stream(exc.stdout)
         err = _decode_stream(exc.stderr)
-        leaked = bool(canary) and (canary in out or canary in err)
+        leaked = bool(canary) and (_contains_secret(out, None, canary) or _contains_secret(err, None, canary))
         if leaked:
             return -1, "", "timed out after 30s (canary redacted)", None, True
         return -1, "", "timed out after 30s", None, False
     except OSError as exc:
         return -1, "", f"os error: {exc}", None, False
 
-    leaked = bool(canary) and (canary in proc.stdout or canary in proc.stderr)
-    if leaked:
-        return proc.returncode, "", "", None, True
     parsed: dict[str, Any] | None = None
     try:
         parsed = _decode_unique(proc.stdout)
     except ValueError:
         parsed = None
+    leaked = bool(canary) and (
+        _contains_secret(proc.stdout, parsed, canary)
+        or _contains_secret(proc.stderr, None, canary)
+    )
+    if leaked:
+        return proc.returncode, "", "", None, True
     return proc.returncode, proc.stdout, proc.stderr, parsed, False
 
 
 def run_suite(bin_path: Path, events_path: Path | None, emit_rows: bool = False) -> int:
-    if not bin_path.is_file() or not LEASE_NERVE.is_file():
+    if not bin_path.is_file() or not os.access(bin_path, os.X_OK) or not LEASE_NERVE.is_file():
         print(
             json.dumps(
                 {
                     "status": "did-not-run",
-                    "reason": f"Missing nervec binary ({bin_path}) or nerve/lease.nerve",
+                    "reason": f"Missing or non-executable nervec binary ({bin_path}) or nerve/lease.nerve",
                 },
                 indent=2,
             )
@@ -422,7 +539,10 @@ def run_suite(bin_path: Path, events_path: Path | None, emit_rows: bool = False)
         elif payload is None:
             divergence = f"non-JSON or duplicate-key stdout: {stdout[:200]!r}"
         else:
-            divergence = validator(payload)
+            try:
+                divergence = validator(payload)
+            except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                divergence = f"invalid payload structure: {exc}"
 
         fixture_digest = sha256_bytes(fixture_bytes)
         surfaces = None
@@ -467,7 +587,7 @@ def run_suite(bin_path: Path, events_path: Path | None, emit_rows: bool = False)
         0,
         lambda p: (
             None
-            if (p.get("interface") == "fos.lease@1" and p.get("methods") == 4)
+            if (p.get("interface") == "fos.lease@1" and _exact_int(p.get("methods"), 4))
             else f"unexpected parse summary: {p}"
         ),
     )
@@ -540,7 +660,7 @@ def run_suite(bin_path: Path, events_path: Path | None, emit_rows: bool = False)
         lease_text.encode("utf-8"),
         0,
         lambda p: (
-            None if p.get("artifact_count") == 8 else f"expected 8 artifacts: {p}"
+            None if _exact_int(p.get("artifact_count"), 8) else f"expected 8 artifacts: {p}"
         ),
     )
     exec_case(
@@ -552,8 +672,9 @@ def run_suite(bin_path: Path, events_path: Path | None, emit_rows: bool = False)
         lambda p: (
             None
             if (
-                p.get("artifact_count") == 8
+                _exact_int(p.get("artifact_count"), 8)
                 and p5a is not None
+                and isinstance(p.get("manifest_sha256"), str)
                 and p.get("manifest_sha256") == p5a.get("manifest_sha256")
             )
             else f"non-deterministic manifest hash: {p} vs {p5a}"
@@ -594,7 +715,7 @@ def run_suite(bin_path: Path, events_path: Path | None, emit_rows: bool = False)
         ["generate", str(mut_lease_path), "--out", str(gen_mut)],
         mut_lease.encode("utf-8"),
         0,
-        lambda p: None if p.get("artifact_count") == 8 else f"mutated codegen failed: {p}",
+        lambda p: None if _exact_int(p.get("artifact_count"), 8) else f"mutated codegen failed: {p}",
     )
     step_no += 1
 
@@ -623,20 +744,7 @@ def run_suite(bin_path: Path, events_path: Path | None, emit_rows: bool = False)
         ["hosted-sample", "--socket", "lease1.sock"],
         b"hosted-sample-1",
         0,
-        lambda p: (
-            None
-            if (
-                p.get("report", {}).get("embedding") == "Hosted"
-                and p.get("report", {}).get("old_token_fenced") is True
-                and p.get("report", {}).get("sync_pending_blocked_successor") is True
-                and p.get("report", {}).get("failed_sync_blocked_successor") is True
-                and p.get("report", {}).get("reacquire_ok") is True
-                and p.get("report", {}).get("narrower_grant_withheld") is True
-                and p.get("report", {}).get("unknown_preserved_across_reconnect") is True
-                and p.get("report", {}).get("revoke_receipt", {}).get("handoff") == "SyncPending"
-            )
-            else f"unexpected hosted sample report: {p}"
-        ),
+        _validate_hosted_report,
     )
     step_no += 1
 
@@ -871,30 +979,47 @@ def run_suite(bin_path: Path, events_path: Path | None, emit_rows: bool = False)
     )
     step_no += 1
 
-    # 23. Clean-fixture repeat on fresh socket + source immutability check
-    final_sha = sha256_bytes(LEASE_NERVE.read_bytes())
+    # 23. Clean-fixture repeat on fresh socket + post-run source immutability check
+    def _validate_repeat(p: dict[str, Any]) -> str | None:
+        if p.get("status") != "passed":
+            return f"repeat status not passed: {p}"
+        hosted_err = _validate_hosted_report(p)
+        if hosted_err is not None:
+            return hosted_err
+        try:
+            post_sha = sha256_bytes(LEASE_NERVE.read_bytes())
+        except OSError as exc:
+            return f"source unreadable after run: {exc}"
+        if post_sha != initial_sha:
+            return "source lease.nerve changed during run"
+        return None
+
     exec_case(
         step_no,
         "clean-fixture-repeat-hosted-sample",
         ["hosted-sample", "--socket", "lease2.sock"],
         b"hosted-sample-repeat",
         0,
-        lambda p: (
-            None
-            if (
-                p.get("status") == "passed"
-                and final_sha == initial_sha
-                and p.get("report", {}).get("embedding") == "Hosted"
-            )
-            else f"repeat mismatch or source changed: {p}"
-        ),
+        _validate_repeat,
     )
+    try:
+        final_sha = sha256_bytes(LEASE_NERVE.read_bytes())
+    except OSError:
+        final_sha = ""
+
+    for ev in events:
+        if _contains_secret("", ev, canary):
+            ev["leaked_canary"] = True
+            ev["matched"] = False
+            ev["first_divergence"] = "canary leaked"
 
     out_events = events_path or (scratch / "events.jsonl")
     out_events.parent.mkdir(parents=True, exist_ok=True)
     with out_events.open("w", encoding="utf-8") as fh:
         for ev in events:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
+    if events_path is not None and not out_events.resolve().is_relative_to(scratch.resolve()):
+        shutil.rmtree(scratch, ignore_errors=True)
 
     rc_rec, reconciled = reconcile_events(events, FROZEN_CASES)
     if show_rows:
@@ -981,14 +1106,28 @@ class Agt01ReconciliationUnitTests(unittest.TestCase):
 
     def test_decode_unique_and_matched_false_rejected(self) -> None:
         self.assertEqual(_decode_unique('{"status":"passed"}'), {"status": "passed"})
-        for bad in ('{"a":1,"a":2}', "[1,2]", '{"x":NaN}'):
+        self.assertEqual(_decode_unique('{"s":"' + "{" * 200 + '"}'), {"s": "{" * 200})
+        for bad in ('{"a":1,"a":2}', "[1,2]", '{"x":NaN}', '{"a":' * 200 + '1' + '}' * 200):
             with self.assertRaises(ValueError):
                 _decode_unique(bad)
-        ev = self._clean_events()
-        ev[0]["matched"] = False
-        rc, rec = reconcile_events(ev, FROZEN_CASES)
-        self.assertEqual(rc, 1)
-        self.assertEqual(rec["cases_failed"], 1)
+        for bad_matched in (False, 0, "false", None):
+            ev = self._clean_events()
+            ev[0]["matched"] = bad_matched
+            rc, rec = reconcile_events(ev, FROZEN_CASES)
+            self.assertEqual(rc, 1)
+            self.assertEqual(rec["cases_failed"], 1)
+            self.assertIn("unmatched", rec["failures"][0])
+        ev_non_dict: list[Any] = [*self._clean_events(), "not-a-dict"]
+        rc_nd, rec_nd = reconcile_events(ev_non_dict, FROZEN_CASES)
+        self.assertEqual(rc_nd, 1)
+        self.assertEqual(rec_nd["foreign"], ["<non-dict>"])
+        ev_bad_leak = self._clean_events()
+        ev_bad_leak[0]["leaked_canary"] = 0
+        rc_bl, _ = reconcile_events(ev_bad_leak, FROZEN_CASES)
+        self.assertEqual(rc_bl, 1)
+        # Hosted report validator handles null/non-dict report & revoke_receipt cleanly.
+        self.assertIsNotNone(_validate_hosted_report({"report": None}))
+        self.assertIsNotNone(_validate_hosted_report({"report": {"embedding": "Hosted", "revoke_receipt": None}}))
 
     def test_run_nervec_redacts_canary_and_handles_oserror(self) -> None:
         with tempfile.TemporaryDirectory(dir=os.getenv("BIG_SCRATCH") or None) as td:
@@ -1006,6 +1145,22 @@ class Agt01ReconciliationUnitTests(unittest.TestCase):
             self.assertEqual(err, "")
             self.assertIsNone(parsed)
 
+            # Unicode-escaped (\uXXXX) canary inside JSON (even with duplicate key) must be caught!
+            esc_bin = tmp / "esc_leak.py"
+            esc_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "c = os.environ['FOS_AGT01_CANARY_TOKEN']\n"
+                "esc = '\\\\u{:04x}'.format(ord(c[0])) + c[1:]\n"
+                "sys.stdout.write('{\"a\":1,\"a\":2,\"note\":\"' + esc + '\"}\\n')\n",
+                encoding="utf-8",
+            )
+            esc_bin.chmod(esc_bin.stat().st_mode | stat.S_IXUSR)
+            rc_e, out_e, err_e, parsed_e, leaked_e = run_nervec(esc_bin, [], "SECRET_CANARY_AGT01", tmp)
+            self.assertEqual(rc_e, 0)
+            self.assertTrue(leaked_e)
+            self.assertEqual((out_e, err_e, parsed_e), ("", "", None))
+
             no_exec = tmp / "no_exec"
             no_exec.write_text("x", encoding="utf-8")
             no_exec.chmod(0o600)
@@ -1014,6 +1169,10 @@ class Agt01ReconciliationUnitTests(unittest.TestCase):
             self.assertFalse(leaked)
             self.assertIn("os error:", err)
             self.assertIsNone(parsed)
+            # Non-executable binary to run_suite returns did-not-run (exit 2).
+            import contextlib
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(run_suite(no_exec, None, emit_rows=False), 2)
 
 
 def main(argv: list[str] | None = None) -> int:

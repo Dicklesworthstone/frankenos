@@ -1069,6 +1069,53 @@ def evaluate_concurrent_partial_order(
             "reason": "partial_order_enumeration_cap_exceeded",
         }
 
+    for call in calls:
+        if not isinstance(call, dict):
+            return {
+                "status": "failed",
+                "commuted_independent_pair": False,
+                "overlapping_same_path": False,
+                "legal_linearizations_matching": 0,
+                "distinct_possible_namespaces": 0,
+                "chosen_order": [],
+                "reason": "invalid_call_record",
+            }
+        inv = call.get("invoke_order")
+        comp = call.get("complete_order")
+        if (inv is not None and not _is_strict_int(inv)) or (comp is not None and not _is_strict_int(comp)):
+            return {
+                "status": "failed",
+                "commuted_independent_pair": False,
+                "overlapping_same_path": False,
+                "legal_linearizations_matching": 0,
+                "distinct_possible_namespaces": 0,
+                "chosen_order": [],
+                "reason": "invalid_call_interval:non_integer_order",
+            }
+        if inv is not None and comp is not None and inv > comp:
+            return {
+                "status": "failed",
+                "commuted_independent_pair": False,
+                "overlapping_same_path": False,
+                "legal_linearizations_matching": 0,
+                "distinct_possible_namespaces": 0,
+                "chosen_order": [],
+                "reason": "invalid_call_interval:invoke_order_after_complete_order",
+            }
+        op_n = str(call.get("op_name") or "write")
+        if (op_n in ("write", "append") and not isinstance(call.get("expected_hex"), str)) or (
+            op_n == "mv" and not (isinstance(call.get("dst_path"), str) and call["dst_path"])
+        ):
+            return {
+                "status": "did_not_run",
+                "commuted_independent_pair": False,
+                "overlapping_same_path": False,
+                "legal_linearizations_matching": 0,
+                "distinct_possible_namespaces": 0,
+                "chosen_order": [],
+                "reason": "unchecked_operation_missing_expected_content_or_dst",
+            }
+
     must_precede = [[False] * n for _ in range(n)]
     for i in range(n):
         ci = calls[i].get("complete_order")
@@ -1115,14 +1162,32 @@ def evaluate_concurrent_partial_order(
 
     distinct_ns: set[tuple[tuple[str, str], ...]] = set()
     matching_orders: list[list[int]] = []
+    any_unchecked = False
     for ord_idx in all_orders:
         ns: dict[str, str] = {}
+        order_checked = True
         for idx in ord_idx:
             op_n = str(calls[idx].get("op_name") or "write")
-            _apply_effect_to_namespace(ns, calls[idx], op_n)
+            if not _apply_effect_to_namespace(ns, calls[idx], op_n):
+                order_checked = False
+                any_unchecked = True
+                break
+        if not order_checked:
+            continue
         distinct_ns.add(tuple(sorted(ns.items())))
         if ns == observed_files_hex:
             matching_orders.append(ord_idx)
+
+    if not distinct_ns and any_unchecked:
+        return {
+            "status": "did_not_run",
+            "commuted_independent_pair": commuted,
+            "overlapping_same_path": overlapping,
+            "legal_linearizations_matching": 0,
+            "distinct_possible_namespaces": 0,
+            "chosen_order": [],
+            "reason": "unchecked_operation_missing_expected_content_or_source",
+        }
 
     if not matching_orders:
         return {
@@ -1707,7 +1772,7 @@ def evaluate_bound_evidence(
                         dst_p = ack.get("dst_path")
                         src_p = ack.get("path")
                         if isinstance(dst_p, str) and dst_p:
-                            span_ok = (src_p not in sp_files) and (sp_files.get(dst_p) == ack.get("expected_hex"))
+                            span_ok = (dst_p == src_p or src_p not in sp_files) and (sp_files.get(dst_p) == ack.get("expected_hex"))
                         else:
                             span_ok = sp_files.get(src_p) == ack.get("expected_hex")
                         if not span_ok:
@@ -1840,7 +1905,11 @@ def evaluate_bound_evidence(
                 rejections.append("invalid_replica_evidence")
             elif rep_dev == device_id:
                 rejections.append("same_domain_replica_forbidden")
-            elif replica.get("structural_valid") is True and isinstance(replica.get("files_hex"), dict):
+            elif (
+                profile == "dishonest-drop-flush"
+                and replica.get("structural_valid") is True
+                and isinstance(replica.get("files_hex"), dict)
+            ):
                 r_files = replica["files_hex"]
                 if use_projected_namespace:
                     replica_covered = (not unchecked_evidence_dnr) and (r_files == expected_namespace)
@@ -1853,7 +1922,7 @@ def evaluate_bound_evidence(
                             dst_path = ack.get("dst_path")
                             src_path = ack.get("path")
                             if isinstance(exp_hex, str) and isinstance(dst_path, str) and dst_path:
-                                ok_r = src_path not in r_files and r_files.get(dst_path) == exp_hex
+                                ok_r = (dst_path == src_path or src_path not in r_files) and r_files.get(dst_path) == exp_hex
                             elif isinstance(exp_hex, str):
                                 ok_r = r_files.get(src_path) == exp_hex
                             elif dst_path is not None:
@@ -1931,7 +2000,7 @@ def evaluate_bound_evidence(
                         dst_path = ack.get("dst_path")
                         src_path = ack.get("path")
                         if isinstance(exp_hex, str) and isinstance(dst_path, str) and dst_path:
-                            matched = src_path not in got_files and got_files.get(dst_path) == exp_hex
+                            matched = (dst_path == src_path or src_path not in got_files) and got_files.get(dst_path) == exp_hex
                         elif isinstance(exp_hex, str):
                             matched = got_files.get(src_path) == exp_hex
                         elif dst_path is not None:
@@ -4703,6 +4772,43 @@ def run_wave4_judge_hardening_unit_tests() -> dict[str, Any]:
         }
     )
     _require(v_bad_rep["status"] == "failed" and "invalid_replica_evidence" in v_bad_rep["rejections"], repr(v_bad_rep))
+
+    # Honest primary that lost an acknowledged file CANNOT be masked by an independent replica!
+    v_honest_masked = evaluate_bound_evidence(
+        **{
+            **clean_kw,
+            "reader_obs": {**reader_w, "files_hex": {}},
+            "replica": {"device_id": "dev-w4-replica-2", "structural_valid": True, "files_hex": write_parsed["files_hex"]},
+        }
+    )
+    _require(
+        v_honest_masked["status"] == "failed"
+        and v_honest_masked["independent_recovery_credit"] is False
+        and any(r.startswith("lost_acknowledged_write:") for r in v_honest_masked["rejections"]),
+        repr(v_honest_masked),
+    )
+
+    # Concurrent partial-order fail-closed checks: inverted/bool intervals -> failed; hollow write / unseeded mv -> did_not_run.
+    c_inv = evaluate_concurrent_partial_order(
+        [{"client_id": "a", "op_id": "x1", "op_name": "write", "path": "/x", "expected_hex": b"x".hex(), "invoke_order": 5, "complete_order": 2}],
+        {"/x": b"x".hex()},
+    )
+    _require(c_inv["status"] == "failed" and "invoke_order_after_complete_order" in str(c_inv["reason"]), repr(c_inv))
+    c_bool = evaluate_concurrent_partial_order(
+        [{"client_id": "a", "op_id": "x1", "op_name": "write", "path": "/x", "expected_hex": b"x".hex(), "invoke_order": True, "complete_order": 2}],
+        {"/x": b"x".hex()},
+    )
+    _require(c_bool["status"] == "failed" and "non_integer_order" in str(c_bool["reason"]), repr(c_bool))
+    c_hollow = evaluate_concurrent_partial_order(
+        [{"client_id": "a", "op_id": "x1", "op_name": "write", "path": "/x", "invoke_order": 1, "complete_order": 2}],
+        {},
+    )
+    _require(c_hollow["status"] == "did_not_run", repr(c_hollow))
+    c_unseeded_mv = evaluate_concurrent_partial_order(
+        [{"client_id": "a", "op_id": "m1", "op_name": "mv", "path": "/missing", "dst_path": "/dst", "invoke_order": 1, "complete_order": 2}],
+        {},
+    )
+    _require(c_unseeded_mv["status"] == "did_not_run", repr(c_unseeded_mv))
 
     # S4: Negative/bool LBA, unknown event kind, tampered durable_prefix_digest, intra-span op_name conflict!
     for bad_ev in (

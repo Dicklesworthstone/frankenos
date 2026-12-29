@@ -116,6 +116,25 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 PLACEHOLDER_REVISIONS = frozenset({"unknown", "todo", "tbd", "none", "n/a", "dirty", "placeholder"})
 
 
+MAX_JSON_DEPTH = 128
+
+
+def _check_json_depth(root: Any, max_depth: int = MAX_JSON_DEPTH) -> None:
+    stack: list[tuple[Any, int]] = [(root, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        if isinstance(node, dict):
+            for val in node.values():
+                if isinstance(val, (dict, list)):
+                    stack.append((val, depth + 1))
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, depth + 1))
+
+
 def _strict_json_loads(raw: str) -> Any:
     def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -129,9 +148,11 @@ def _strict_json_loads(raw: str) -> Any:
         raise ValueError(f"non-finite JSON constant: {token!r}")
 
     try:
-        return json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"malformed JSON: {exc}") from exc
+    _check_json_depth(parsed)
+    return parsed
 
 
 def frozen_corpus_digest() -> str:
@@ -264,7 +285,11 @@ def judge_parity(bundle: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             )
         posture = side_obj.get("mediation_posture")
         if side_name == "hosted":
-            if posture not in HOSTED_ALLOWED_POSTURES or side_obj.get("kernel_fencing") is not False:
+            if (
+                not isinstance(posture, str)
+                or posture not in HOSTED_ALLOWED_POSTURES
+                or side_obj.get("kernel_fencing") is not False
+            ):
                 return verdict(
                     1,
                     "failed",
@@ -273,7 +298,11 @@ def judge_parity(bundle: dict[str, Any]) -> tuple[int, dict[str, Any]]:
                     {"side": "hosted", "mediation_posture": posture, "kernel_fencing": side_obj.get("kernel_fencing")},
                 )
         else:
-            if posture not in NATIVE_ALLOWED_POSTURES or side_obj.get("kernel_fencing") is not True:
+            if (
+                not isinstance(posture, str)
+                or posture not in NATIVE_ALLOWED_POSTURES
+                or side_obj.get("kernel_fencing") is not True
+            ):
                 return verdict(
                     1,
                     "failed",
@@ -295,12 +324,16 @@ def judge_parity(bundle: dict[str, Any]) -> tuple[int, dict[str, Any]]:
                     "MalformedBundle",
                     f"{side_name}.{rev_field} must be a string, got {type(val).__name__}",
                 )
-            elif rev_field == "source_revision" and val.strip().lower() in PLACEHOLDER_REVISIONS:
+            elif rev_field == "source_revision" and (
+                val != val.strip()
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val)
+                or val.lower() in PLACEHOLDER_REVISIONS
+            ):
                 return verdict(
                     1,
                     "failed",
                     "MalformedBundle",
-                    f"{side_name}.source_revision cannot be a placeholder ({val!r})",
+                    f"{side_name}.source_revision is malformed or placeholder ({val!r})",
                 )
             elif rev_field == "constellation_lock_sha256" and not HEX64_RE.fullmatch(val):
                 return verdict(

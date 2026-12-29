@@ -23,8 +23,10 @@ import json
 import os
 import platform
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import uuid
@@ -117,6 +119,16 @@ class Rel08UnitTests(unittest.TestCase):
             rel08.verify_reference_matches_nerve(nerve_text, dict(ref1, methods=None), "lease.nerve")["code"],
             "ReferenceSyntaxDrift",
         )
+        # Wave 11: commented-out method declarations must not pollute parse_nerve_text; strict JSON & Unicode canary checks.
+        commented = nerve_text + "\n// method phantom(x: Text) -> bool { effect R0; }\n"
+        self.assertEqual(len(rel08.parse_nerve_text(commented, "lease.nerve")["methods"]), 4)
+        self.assertEqual(rel08.verify_reference_matches_nerve(nerve_text, ["not-a-dict"], "lease.nerve")["code"], "ReferenceSyntaxDrift")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            rel08._strict_json_loads('{"a": 1, "a": 2}')
+        with self.assertRaises(ValueError):
+            rel08._strict_json_loads('{"a": NaN}')
+        self.assertTrue(rel08._secret_leaked(b'{"leak": "\\u0052EL08_CANARY_x"}', "REL08_CANARY_x"))
+        self.assertFalse(rel08._secret_leaked(b'{"leak": "clean"}', "REL08_CANARY_x"))
         real = rel08.check_generated_reference(self.binary, SOURCE, None, False)
         self.assertEqual(real["methods_verified"], 4)
         renamed = rel08.check_generated_reference(self.binary, SOURCE, None, True)
@@ -136,6 +148,12 @@ class Rel08UnitTests(unittest.TestCase):
         self.assertEqual(rel08.check_typo_alias_policy(ref, {"lst": "list"})["code"], "NotPublicDiscovery")
         self.assertEqual(rel08.check_typo_alias_policy(ref, {"show": "list"})["code"], "AliasCollision")
         self.assertEqual(rel08.check_typo_alias_policy(ref, {"revok": "revoke"})["code"], "NonR0IntentCorrectionForbidden")
+        # Wave 11: malformed inputs to typo-alias policy & manual runner fail closed without uncaught exceptions.
+        self.assertEqual(rel08.check_typo_alias_policy(None, {"a": "b"})["code"], "MalformedAliasInput")  # type: ignore[arg-type]
+        self.assertEqual(rel08.check_typo_alias_policy({"methods": {"list": "not-a-dict"}}, {"lst": "list"})["code"], "MalformedAliasInput")
+        self.assertEqual(rel08.check_typo_alias_policy(ref, {123: "list"})["code"], "MalformedAliasInput")  # type: ignore[dict-item]
+        self.assertEqual(rel08.run_manual_examples_in_isolated_profile(nerve_path, "abcde", binary=self.binary)["code"], "IncompleteManual")  # type: ignore[arg-type]
+        self.assertEqual(rel08.run_manual_examples_in_isolated_profile(nerve_path, [1, 2, 3, 4, 5], binary=self.binary)["code"], "InvalidManualBinding")  # type: ignore[list-item]
 
         # Manual example with renamed option fails with actual exit status & stale instruction!
         examples = rel08.manual_examples(MANUAL)
@@ -193,6 +211,74 @@ class Rel08UnitTests(unittest.TestCase):
             self.assertEqual(bad["status"], "failed", f"{mutation} unexpectedly passed: {bad}")
             self.assertEqual(bad["code"], expected_code, f"{mutation} returned wrong code: {bad}")
 
+        # Wave 11 offline security & fail-closed regressions on verify_installed_bundle_offline.
+        with tempfile.TemporaryDirectory(prefix="fos-rel08-w11-") as td:
+            base_prefix = Path(td) / "base"
+            inst = rel08.install_reference_bundle(self.binary, NERVE_DIR, base_prefix)
+            ok_off = rel08.verify_installed_bundle_offline(inst["installed_bin"], base_prefix)
+            self.assertEqual(ok_off["status"], "passed", ok_off)
+            self.assertEqual(ok_off["code"], "InstalledBundleOfflineClean")
+
+            def clone_prefix(tag: str) -> tuple[Path, Path, Path]:
+                dst = Path(td) / tag
+                shutil.copytree(base_prefix, dst)
+                return dst, dst / "bin" / "nervec", dst / "share" / "frankenos" / "reference"
+
+            # 1. Path traversal in stem -> UnsafePath.
+            p1, b1, r1 = clone_prefix("bad-stem")
+            m1 = rel08._strict_json_loads((r1 / "installed_manifest.json").read_bytes())
+            m1["interfaces"][0]["stem"] = "../escape"
+            (r1 / "installed_manifest.json").write_text(json.dumps(m1), encoding="utf-8")
+            self.assertEqual(rel08.verify_installed_bundle_offline(b1, p1)["code"], "UnsafePath")
+
+            # 2. Vacuous empty files map -> EmptyBundleFiles.
+            p2, b2, r2 = clone_prefix("empty-files")
+            m2 = rel08._strict_json_loads((r2 / "installed_manifest.json").read_bytes())
+            m2["interfaces"][0]["files"] = {}
+            (r2 / "installed_manifest.json").write_text(json.dumps(m2), encoding="utf-8")
+            self.assertEqual(rel08.verify_installed_bundle_offline(b2, p2)["code"], "EmptyBundleFiles")
+
+            # 3. Path traversal in fname -> UnsafePath.
+            p3, b3, r3 = clone_prefix("bad-fname")
+            m3 = rel08._strict_json_loads((r3 / "installed_manifest.json").read_bytes())
+            m3["interfaces"][0]["files"]["../error_dictionary.json"] = "sha256:" + "0" * 64
+            (r3 / "installed_manifest.json").write_text(json.dumps(m3), encoding="utf-8")
+            self.assertEqual(rel08.verify_installed_bundle_offline(b3, p3)["code"], "UnsafePath")
+
+            # 4. Untracked extra file inside bundle dir -> UnexpectedBundleArtifact.
+            p4, b4, r4 = clone_prefix("extra-file")
+            (r4 / "lease" / "rogue.txt").write_text("untracked", encoding="utf-8")
+            self.assertEqual(rel08.verify_installed_bundle_offline(b4, p4)["code"], "UnexpectedBundleArtifact")
+
+            # 5. Bool/int confusion in appendix_d2 ("ok": False == 0) -> StaleErrorCode.
+            p5, b5, r5 = clone_prefix("bool-d2")
+            ed5 = rel08._strict_json_loads((r5 / "error_dictionary.json").read_bytes())
+            ed5["appendix_d2"]["ok"] = False
+            ed5_txt = json.dumps(ed5, indent=2, sort_keys=True) + "\n"
+            (r5 / "error_dictionary.json").write_text(ed5_txt, encoding="utf-8")
+            m5 = rel08._strict_json_loads((r5 / "installed_manifest.json").read_bytes())
+            m5["error_dictionary_sha256"] = rel08.sha256_text(ed5_txt)
+            (r5 / "installed_manifest.json").write_text(json.dumps(m5), encoding="utf-8")
+            self.assertEqual(rel08.verify_installed_bundle_offline(b5, p5)["code"], "StaleErrorCode")
+
+            # 6. Bool method_count=True and non-dict manifest -> MalformedInstalledManifest (no crash).
+            p6, b6, r6 = clone_prefix("bool-mc")
+            m6 = rel08._strict_json_loads((r6 / "installed_manifest.json").read_bytes())
+            m6["interfaces"][0]["method_count"] = True
+            (r6 / "installed_manifest.json").write_text(json.dumps(m6), encoding="utf-8")
+            self.assertEqual(rel08.verify_installed_bundle_offline(b6, p6)["code"], "MalformedInstalledManifest")
+
+            p7, b7, r7 = clone_prefix("list-manifest")
+            (r7 / "installed_manifest.json").write_text("[]", encoding="utf-8")
+            self.assertEqual(rel08.verify_installed_bundle_offline(b7, p7)["code"], "MalformedInstalledManifest")
+
+            # 7. Symlink installed_manifest.json -> SymlinkNotPermitted.
+            p8, b8, r8 = clone_prefix("sym-manifest")
+            real_m = p8 / "real_manifest.json"
+            shutil.move(str(r8 / "installed_manifest.json"), str(real_m))
+            (r8 / "installed_manifest.json").symlink_to(real_m)
+            self.assertEqual(rel08.verify_installed_bundle_offline(b8, p8)["code"], "SymlinkNotPermitted")
+
     def test_fos_i8poc_full_manual_and_denominator_protection(self) -> None:
         clean = rel08.check_full_manual(self.binary, SOURCE, MANUAL, README, mutate="none")
         self.assertEqual(clean["status"], "passed", json.dumps(clean, indent=2))
@@ -240,13 +326,14 @@ def run_e2e(binary: Path, tree: str | None) -> int:
                 timeout=30,
             )
             elapsed_ms = int((time.monotonic() - t0) * 1000)
-            leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
+            leaked = rel08._secret_leaked(proc.stdout, canary) or rel08._secret_leaked(proc.stderr, canary)
             divergence: str | None = None
             obs_code = None
             try:
-                payload = json.loads(proc.stdout.decode("utf-8"))
-                obs_code = payload.get("code")
-            except (ValueError, UnicodeDecodeError):
+                parsed_out = rel08._strict_json_loads(proc.stdout)
+                payload = parsed_out if isinstance(parsed_out, dict) else None
+                obs_code = payload.get("code") if payload is not None else None
+            except ValueError:
                 payload = None
             if leaked:
                 divergence = "canary leaked"
@@ -260,18 +347,37 @@ def run_e2e(binary: Path, tree: str | None) -> int:
                 divergence = "qualifies_g3_release must remain false"
             elif payload.get("status") != {0: "passed", 1: "failed", 2: "did-not-run"}[exp_rc]:
                 divergence = "verdict disagrees with process status"
-            elif exp_code == "ReferenceInSync" and payload.get("methods_verified") != 4:
+            elif exp_code == "ReferenceInSync" and (
+                type(payload.get("methods_verified")) is not int or payload["methods_verified"] != 4
+            ):
                 divergence = "incomplete reference inventory"
-            elif exp_code == "ReferenceSyntaxDrift" and "reference.md" not in payload.get("different", []):
+            elif exp_code == "ReferenceSyntaxDrift" and (
+                not isinstance(payload.get("different"), list) or "reference.md" not in payload["different"]
+            ):
                 divergence = "mutation did not change the generated reference"
-            elif exp_code == "ManualExamplesVerified" and payload.get("examples_passed") != 5:
+            elif exp_code == "ManualExamplesVerified" and (
+                type(payload.get("examples_passed")) is not int or payload["examples_passed"] != 5
+            ):
                 divergence = "the full manual did not execute"
-            elif exp_code == "StaleManualExample" and (len(payload.get("stale_failures", [])) != 1
-                    or payload["stale_failures"][0]["actual_exit_status"] != (15 if case_id.endswith("live-revoke-refused") else 2)):
+            elif exp_code == "StaleManualExample" and (
+                not isinstance(payload.get("stale_failures"), list)
+                or len(payload["stale_failures"]) != 1
+                or not isinstance(payload["stale_failures"][0], dict)
+                or type(payload["stale_failures"][0].get("actual_exit_status")) is not int
+                or payload["stale_failures"][0]["actual_exit_status"] != (15 if case_id.endswith("live-revoke-refused") else 2)
+            ):
                 divergence = "unexpected manual refusal count or exit"
             elif case_id == "fos-v6r-renamed-option-stale-manual-rejected":
-                sf = payload.get("stale_failures") or []
-                if not sf or sf[0].get("actual_exit_status") != 2 or "--old-subtree" not in sf[0].get("stale_instruction", ""):
+                sf = payload.get("stale_failures")
+                if (
+                    not isinstance(sf, list)
+                    or not sf
+                    or not isinstance(sf[0], dict)
+                    or type(sf[0].get("actual_exit_status")) is not int
+                    or sf[0]["actual_exit_status"] != 2
+                    or not isinstance(sf[0].get("stale_instruction"), str)
+                    or "--old-subtree" not in sf[0]["stale_instruction"]
+                ):
                     divergence = "missing stale instruction or exit status details"
 
             step_digests.append(hashlib.sha256(proc.stdout).hexdigest())
@@ -320,7 +426,7 @@ def run_e2e(binary: Path, tree: str | None) -> int:
         "status": "passed" if passed else "failed",
         "events": events,
     }
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
     return 0 if passed else 1
 
 
@@ -358,13 +464,14 @@ def run_installed_e2e(binary: Path, tree: str | None) -> int:
                 timeout=60,
             )
             elapsed_ms = int((time.monotonic() - t0) * 1000)
-            leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
+            leaked = rel08._secret_leaked(proc.stdout, canary) or rel08._secret_leaked(proc.stderr, canary)
             divergence: str | None = None
             obs_code = None
             try:
-                payload = json.loads(proc.stdout.decode("utf-8"))
-                obs_code = payload.get("code")
-            except (ValueError, UnicodeDecodeError):
+                parsed_out = rel08._strict_json_loads(proc.stdout)
+                payload = parsed_out if isinstance(parsed_out, dict) else None
+                obs_code = payload.get("code") if payload is not None else None
+            except ValueError:
                 payload = None
             if leaked:
                 divergence = "canary leaked"
@@ -379,10 +486,15 @@ def run_installed_e2e(binary: Path, tree: str | None) -> int:
             elif payload.get("status") != {0: "passed", 1: "failed", 2: "did-not-run"}[exp_rc]:
                 divergence = "verdict disagrees with process status"
             elif exp_code == "InstalledReferenceVerified" and (
-                payload.get("interfaces_verified", 0) < 3 or payload.get("methods_verified", 0) < 104
+                type(payload.get("interfaces_verified")) is not int
+                or payload["interfaces_verified"] < 3
+                or type(payload.get("methods_verified")) is not int
+                or payload["methods_verified"] < 104
             ):
                 divergence = "incomplete installed interface or method coverage"
-            elif exp_code == "FullManualVerified" and payload.get("examples_passed", 0) < 7:
+            elif exp_code == "FullManualVerified" and (
+                type(payload.get("examples_passed")) is not int or payload["examples_passed"] < 7
+            ):
                 divergence = "incomplete full manual execution"
 
             # Canonicalize deterministic fields (strip temp path variations in offline check if any).
@@ -459,7 +571,7 @@ def run_installed_e2e(binary: Path, tree: str | None) -> int:
         "status": "passed" if passed else "failed",
         "events": events,
     }
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
     return 0 if passed else 1
 
 

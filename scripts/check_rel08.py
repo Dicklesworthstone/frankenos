@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 from pathlib import Path
 import re
@@ -99,7 +100,10 @@ def canonical(obj: Any) -> str:
 
 
 def _strict_json_loads(raw: str | bytes) -> Any:
-    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"invalid UTF-8 JSON: {exc}") from exc
 
     def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -114,8 +118,40 @@ def _strict_json_loads(raw: str | bytes) -> Any:
 
     try:
         return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"invalid JSON: {exc}") from exc
+
+
+def _is_safe_single_name(name: Any) -> bool:
+    return (
+        type(name) is str
+        and bool(name)
+        and name not in (".", "..")
+        and "/" not in name
+        and "\\" not in name
+        and "\x00" not in name
+        and Path(name).name == name
+    )
+
+
+def _contains_in_json(obj: Any, needle: str) -> bool:
+    if isinstance(obj, str):
+        return needle in obj
+    if isinstance(obj, list):
+        return any(_contains_in_json(item, needle) for item in obj)
+    if isinstance(obj, dict):
+        return any(_contains_in_json(k, needle) or _contains_in_json(v, needle) for k, v in obj.items())
+    return False
+
+
+def _secret_leaked(raw_bytes: bytes, secret: str) -> bool:
+    if secret.encode("utf-8") in raw_bytes:
+        return True
+    try:
+        decoded = _strict_json_loads(raw_bytes)
+    except ValueError:
+        return False
+    return _contains_in_json(decoded, secret)
 
 
 def sha256_text(text: str) -> str:
@@ -417,9 +453,18 @@ def parse_nerve_interface(text: str, source_name: str = "inline.nerve") -> dict[
 
 def discover_shipped_nerve_files(nerve_dir: Path) -> list[Path]:
     """Discover all shipped `.nerve` definitions and fail closed if directory is empty."""
+    if nerve_dir.is_symlink():
+        raise ValueError(f"symlink nerve directory not permitted: {nerve_dir}")
     if not nerve_dir.is_dir():
         raise FileNotFoundError(f"missing nerve directory: {nerve_dir}")
-    files = sorted(p for p in nerve_dir.iterdir() if p.is_file() and p.suffix == ".nerve")
+    files: list[Path] = []
+    for p in sorted(nerve_dir.iterdir()):
+        if p.suffix != ".nerve":
+            continue
+        if p.is_symlink():
+            raise ValueError(f"symlink nerve definition not permitted: {p.name}")
+        if p.is_file():
+            files.append(p)
     if not files:
         raise ValueError(f"no .nerve files found in {nerve_dir}")
     return files
@@ -549,8 +594,13 @@ def _verify_single_bundle_against_parsed(
 ) -> list[dict[str, Any]]:
     """Verify one generated 8-artifact bundle against an independent parse of its `.nerve`."""
     drifts: list[dict[str, Any]] = []
+    if bundle_dir.is_symlink():
+        return [{"code": "SymlinkNotPermitted", "interface": parsed["interface_version"], "detail": "bundle dir is symlink"}]
     if not bundle_dir.is_dir():
         return [{"code": "MissingInterface", "interface": parsed["interface_version"], "detail": "bundle dir missing"}]
+    for req_name in ("reference.md", "cli_surface.json", "mcp_tools.json"):
+        if (bundle_dir / req_name).is_symlink():
+            return [{"code": "SymlinkNotPermitted", "interface": parsed["interface_version"], "file": req_name}]
 
     vb = subprocess.run(
         [str(installed_bin), "verify-bundle", "--dir", str(bundle_dir)],
@@ -565,13 +615,15 @@ def _verify_single_bundle_against_parsed(
         return [{"code": "InvalidBundle", "interface": parsed["interface_version"], "exit_code": vb.returncode}]
     try:
         vb_json = _strict_json_loads(vb.stdout)
-        if vb_json.get("status") != "passed":
+        if not isinstance(vb_json, dict) or vb_json.get("status") != "passed":
             return [{"code": "InvalidBundle", "interface": parsed["interface_version"]}]
         md = (bundle_dir / "reference.md").read_text(encoding="utf-8")
         cli = _strict_json_loads((bundle_dir / "cli_surface.json").read_bytes())
         mcp = _strict_json_loads((bundle_dir / "mcp_tools.json").read_bytes())
     except (OSError, ValueError) as exc:
         return [{"code": "MalformedBundle", "interface": parsed["interface_version"], "detail": str(exc)}]
+    if not isinstance(cli, dict) or not isinstance(mcp, dict):
+        return [{"code": "MalformedBundle", "interface": parsed["interface_version"], "detail": "cli/mcp surface must be JSON object"}]
 
     if cli.get("interface") != parsed["interface_version"] or mcp.get("interface") != parsed["interface_version"]:
         drifts.append({
@@ -587,8 +639,11 @@ def _verify_single_bundle_against_parsed(
 
     obs_by_cmd: dict[str, dict[str, Any]] = {}
     for row in rows:
+        if not isinstance(row, dict):
+            drifts.append({"code": "MalformedBundle", "interface": parsed["interface_version"], "detail": "command row must be object"})
+            continue
         cmd = row.get("command")
-        if not isinstance(cmd, str) or cmd in obs_by_cmd:
+        if type(cmd) is not str or not cmd or cmd in obs_by_cmd:
             drifts.append({"code": "DuplicateOrInvalidCommand", "interface": parsed["interface_version"], "command": cmd})
             continue
         obs_by_cmd[cmd] = row
@@ -613,40 +668,63 @@ def _verify_single_bundle_against_parsed(
         row = obs_by_cmd.get(cmd)
         if row is None:
             continue
-        schema = row.get("schema") or {}
+        schema = row.get("schema")
+        if not isinstance(schema, dict):
+            drifts.append({"code": "MalformedBundle", "command": cmd, "detail": "schema must be an object"})
+            continue
         if row.get("effect") != m["effect"] or schema.get("effect") != m["effect"]:
             drifts.append({"code": "EffectMismatch", "command": cmd, "expected": m["effect"], "observed": row.get("effect")})
         if schema.get("returns") != m["return_type"]:
             drifts.append({"code": "ReturnMismatch", "command": cmd, "expected": m["return_type"], "observed": schema.get("returns")})
-        obs_flags = sorted({*(f["flag"] for f in row.get("flags", [])), "--format"})
-        if obs_flags != m["flags"]:
-            drifts.append({
-                "code": "InvalidOption",
-                "command": cmd,
-                "missing_flags": sorted(set(m["flags"]) - set(obs_flags)),
-                "extra_flags": sorted(set(obs_flags) - set(m["flags"])),
-            })
-        obs_defaults = {
-            f"--{_kebab(p['name'])}": p["default"]
-            for p in schema.get("params", [])
-            if p.get("default") is not None
-        }
-        if obs_defaults != m["defaults"]:
-            drifts.append({
-                "code": "DefaultMismatch",
-                "command": cmd,
-                "expected": m["defaults"],
-                "observed": obs_defaults,
-            })
-        obs_reqs = [
-            {"param": r["param"], "kind": r["kind"], "right": r["right"]}
-            for r in schema.get("requires", [])
-        ]
-        if obs_reqs != m["requires"]:
-            drifts.append({"code": "AuthorityMismatch", "command": cmd, "expected": m["requires"], "observed": obs_reqs})
-        obs_errs = list(schema.get("errors", []))
-        if obs_errs != m["errors"]:
-            drifts.append({"code": "StaleErrorCode", "command": cmd, "expected": m["errors"], "observed": obs_errs})
+        raw_flags = row.get("flags")
+        if not isinstance(raw_flags, list) or not all(isinstance(f, dict) and type(f.get("flag")) is str for f in raw_flags):
+            drifts.append({"code": "InvalidOption", "command": cmd, "detail": "malformed flags list"})
+        else:
+            obs_flags = sorted({*(f["flag"] for f in raw_flags), "--format"})
+            if obs_flags != m["flags"]:
+                drifts.append({
+                    "code": "InvalidOption",
+                    "command": cmd,
+                    "missing_flags": sorted(set(m["flags"]) - set(obs_flags)),
+                    "extra_flags": sorted(set(obs_flags) - set(m["flags"])),
+                })
+        raw_params = schema.get("params")
+        if not isinstance(raw_params, list) or not all(isinstance(p, dict) and type(p.get("name")) is str for p in raw_params):
+            drifts.append({"code": "DefaultMismatch", "command": cmd, "detail": "malformed params list"})
+        else:
+            obs_defaults = {
+                f"--{_kebab(p['name'])}": p["default"]
+                for p in raw_params
+                if p.get("default") is not None
+            }
+            try:
+                defaults_match = canonical(obs_defaults) == canonical(m["defaults"])
+            except (TypeError, ValueError):
+                defaults_match = False
+            if not defaults_match:
+                drifts.append({
+                    "code": "DefaultMismatch",
+                    "command": cmd,
+                    "expected": m["defaults"],
+                    "observed": obs_defaults,
+                })
+        raw_reqs = schema.get("requires")
+        if not isinstance(raw_reqs, list) or not all(
+            isinstance(r, dict) and all(type(r.get(k)) is str for k in ("param", "kind", "right")) for r in raw_reqs
+        ):
+            drifts.append({"code": "AuthorityMismatch", "command": cmd, "detail": "malformed requires list"})
+        else:
+            obs_reqs = [
+                {"param": r["param"], "kind": r["kind"], "right": r["right"]}
+                for r in raw_reqs
+            ]
+            if obs_reqs != m["requires"]:
+                drifts.append({"code": "AuthorityMismatch", "command": cmd, "expected": m["requires"], "observed": obs_reqs})
+        raw_errs = schema.get("errors")
+        if not isinstance(raw_errs, list) or not all(type(e) is str for e in raw_errs):
+            drifts.append({"code": "StaleErrorCode", "command": cmd, "detail": "malformed errors list"})
+        elif list(raw_errs) != m["errors"]:
+            drifts.append({"code": "StaleErrorCode", "command": cmd, "expected": m["errors"], "observed": list(raw_errs)})
     return drifts
 
 
@@ -655,6 +733,14 @@ def verify_installed_bundle_offline(installed_bin: Path, install_root: Path) -> 
     ref_root = install_root / "share" / "frankenos" / "reference"
     manifest_path = ref_root / "installed_manifest.json"
     err_dict_path = ref_root / "error_dictionary.json"
+    if any(p.is_symlink() for p in (install_root, ref_root, manifest_path, err_dict_path)):
+        return {
+            "status": "failed",
+            "code": "SymlinkNotPermitted",
+            "detail": "symlink installed reference path not permitted",
+            "evidence_class": "Hosted",
+            "qualifies_g3_release": False,
+        }
     if not installed_bin.is_file() or not manifest_path.is_file() or not err_dict_path.is_file():
         return {"status": "did-not-run", "code": "MissingInstalledReference", "evidence_class": "Hosted", "qualifies_g3_release": False}
 
@@ -667,28 +753,71 @@ def verify_installed_bundle_offline(installed_bin: Path, install_root: Path) -> 
     except (OSError, ValueError) as exc:
         return {"status": "failed", "code": "MalformedInstalledManifest", "detail": str(exc),
                 "evidence_class": "Hosted", "qualifies_g3_release": False}
+    if not isinstance(manifest, dict) or not isinstance(err_dict, dict):
+        return {
+            "status": "failed",
+            "code": "MalformedInstalledManifest",
+            "detail": "installed_manifest.json and error_dictionary.json must be JSON objects",
+            "evidence_class": "Hosted",
+            "qualifies_g3_release": False,
+        }
 
     drifts: list[dict[str, Any]] = []
-    if manifest.get("error_dictionary_sha256") != sha256_text(err_dict_raw):
+    if manifest.get("schema") != "fos.rel08.installed_reference.v1":
+        drifts.append({"code": "MalformedInstalledManifest", "detail": f"unexpected schema {manifest.get('schema')!r}"})
+    exp_ed_sha = manifest.get("error_dictionary_sha256")
+    if type(exp_ed_sha) is not str or not hmac.compare_digest(exp_ed_sha, sha256_text(err_dict_raw)):
         drifts.append({"code": "StaleErrorCode", "detail": "error_dictionary.json digest mismatch"})
-    if err_dict.get("appendix_d2") != dict(sorted(APPENDIX_D2_ERROR_DICTIONARY.items())):
+    obs_d2 = err_dict.get("appendix_d2")
+    try:
+        d2_matches = isinstance(obs_d2, dict) and canonical(obs_d2) == canonical(APPENDIX_D2_ERROR_DICTIONARY)
+    except (TypeError, ValueError):
+        d2_matches = False
+    if not d2_matches:
         drifts.append({"code": "StaleErrorCode", "detail": "Appendix D.2 exit-class dictionary mismatch"})
 
     interfaces = manifest.get("interfaces")
     if not isinstance(interfaces, list) or not interfaces:
         drifts.append({"code": "MissingInterface", "detail": "installed manifest has no interfaces"})
         interfaces = []
+    else:
+        ifaces_count = manifest.get("interfaces_count")
+        if type(ifaces_count) is not int or ifaces_count != len(interfaces):
+            drifts.append({
+                "code": "MalformedInstalledManifest",
+                "detail": f"interfaces_count={ifaces_count!r} disagrees with len(interfaces)={len(interfaces)}",
+            })
 
+    ref_root_resolved = ref_root.resolve()
+    required_bundle_files = frozenset({"manifest.json", "reference.md", "cli_surface.json", "mcp_tools.json"})
+    seen_stems: set[str] = set()
     verified_ifaces = 0
     verified_methods = 0
-    for entry in interfaces:
-        stem = entry.get("stem", "")
+    for idx, entry in enumerate(interfaces):
+        if not isinstance(entry, dict):
+            drifts.append({"code": "MalformedInstalledManifest", "detail": f"interfaces[{idx}] must be an object"})
+            continue
+        stem = entry.get("stem")
+        if not _is_safe_single_name(stem):
+            drifts.append({"code": "UnsafePath", "interface": entry.get("interface"), "stem": stem})
+            continue
+        if stem in seen_stems:
+            drifts.append({"code": "DuplicateInterface", "interface": entry.get("interface"), "stem": stem})
+            continue
+        seen_stems.add(stem)
         bdir = ref_root / stem
+        if bdir.is_symlink():
+            drifts.append({"code": "SymlinkNotPermitted", "interface": entry.get("interface"), "stem": stem})
+            continue
         if not bdir.is_dir():
             drifts.append({"code": "MissingInterface", "interface": entry.get("interface"), "stem": stem})
             continue
+        bdir_resolved = bdir.resolve()
+        if bdir_resolved.parent != ref_root_resolved:
+            drifts.append({"code": "UnsafePath", "interface": entry.get("interface"), "stem": stem})
+            continue
         vb = subprocess.run(
-            [str(installed_bin.resolve()), "verify-bundle", "--dir", str(bdir.resolve())],
+            [str(installed_bin.resolve()), "verify-bundle", "--dir", str(bdir_resolved)],
             cwd=str(install_root.resolve()),
             env=offline_env,
             stdin=subprocess.DEVNULL,
@@ -696,19 +825,69 @@ def verify_installed_bundle_offline(installed_bin: Path, install_root: Path) -> 
             timeout=20,
             check=False,
         )
-        if vb.returncode != 0 or _strict_json_loads(vb.stdout).get("status") != "passed":
+        try:
+            vb_obj = _strict_json_loads(vb.stdout) if vb.returncode == 0 else None
+        except ValueError:
+            vb_obj = None
+        if vb.returncode != 0 or not isinstance(vb_obj, dict) or vb_obj.get("status") != "passed":
             drifts.append({"code": "InvalidBundle", "interface": entry.get("interface"), "exit_code": vb.returncode})
             continue
-        for fname, exp_sha in (entry.get("files") or {}).items():
+
+        files_map = entry.get("files")
+        if not isinstance(files_map, dict) or not files_map:
+            drifts.append({"code": "EmptyBundleFiles", "interface": entry.get("interface"), "stem": stem})
+            continue
+        missing_core = sorted(required_bundle_files - set(files_map.keys()))
+        if missing_core:
+            drifts.append({"code": "MissingBundleArtifact", "interface": entry.get("interface"), "files": missing_core})
+
+        entry_bad = False
+        for fname, exp_sha in files_map.items():
+            if not _is_safe_single_name(fname):
+                drifts.append({"code": "UnsafePath", "interface": entry.get("interface"), "file": fname})
+                entry_bad = True
+                continue
+            if type(exp_sha) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", exp_sha):
+                drifts.append({"code": "InstalledArtifactTampered", "interface": entry.get("interface"), "file": fname})
+                entry_bad = True
+                continue
             fp = bdir / fname
-            if not fp.is_file():
+            if fp.is_symlink():
+                drifts.append({"code": "SymlinkNotPermitted", "interface": entry.get("interface"), "file": fname})
+                entry_bad = True
+                continue
+            if not fp.is_file() or fp.resolve().parent != bdir_resolved:
                 drifts.append({"code": "MissingBundleArtifact", "interface": entry.get("interface"), "file": fname})
-            else:
-                got_sha = "sha256:" + hashlib.sha256(fp.read_bytes()).hexdigest()
-                if got_sha != exp_sha:
-                    drifts.append({"code": "InstalledArtifactTampered", "interface": entry.get("interface"), "file": fname})
-        verified_ifaces += 1
-        verified_methods += int(entry.get("method_count", 0))
+                entry_bad = True
+                continue
+            got_sha = "sha256:" + hashlib.sha256(fp.read_bytes()).hexdigest()
+            if not hmac.compare_digest(got_sha, exp_sha):
+                drifts.append({"code": "InstalledArtifactTampered", "interface": entry.get("interface"), "file": fname})
+                entry_bad = True
+
+        for disk_entry in sorted(bdir.iterdir()):
+            if disk_entry.is_symlink():
+                drifts.append({"code": "SymlinkNotPermitted", "interface": entry.get("interface"), "file": disk_entry.name})
+                entry_bad = True
+            elif not disk_entry.is_file() or disk_entry.name not in files_map:
+                drifts.append({"code": "UnexpectedBundleArtifact", "interface": entry.get("interface"), "file": disk_entry.name})
+                entry_bad = True
+
+        mc = entry.get("method_count")
+        if type(mc) is not int or mc <= 0:
+            drifts.append({"code": "MalformedInstalledManifest", "interface": entry.get("interface"), "method_count": mc})
+            continue
+        if not entry_bad:
+            verified_ifaces += 1
+            verified_methods += mc
+
+    methods_total = manifest.get("methods_total")
+    if interfaces and verified_ifaces == len(interfaces):
+        if type(methods_total) is not int or methods_total != verified_methods:
+            drifts.append({
+                "code": "MalformedInstalledManifest",
+                "detail": f"methods_total={methods_total!r} disagrees with verified_methods={verified_methods}",
+            })
 
     return {
         "status": "passed" if not drifts else "failed",
@@ -756,8 +935,17 @@ def check_cli_discovery_and_formats(
                 drifts.append({"code": "CliDiscoveryFailed", "audience": audience, "format": fmt, "exit_code": proc.returncode})
                 continue
             if fmt == "json":
-                rep = _strict_json_loads(out)
-                if rep.get("ok") is not True or rep.get("meta", {}).get("schema") != "fos.capabilities.v1":
+                try:
+                    rep = _strict_json_loads(out)
+                except ValueError:
+                    rep = None
+                if (
+                    not isinstance(rep, dict)
+                    or rep.get("ok") is not True
+                    or not isinstance(rep.get("meta"), dict)
+                    or rep["meta"].get("schema") != "fos.capabilities.v1"
+                    or not isinstance(rep.get("data"), dict)
+                ):
                     drifts.append({"code": "InvalidCapabilitiesEnvelope", "audience": audience})
                 else:
                     cap_json = rep["data"]
@@ -785,8 +973,17 @@ def check_cli_discovery_and_formats(
                 drifts.append({"code": "RobotDocsFailed", "audience": audience, "format": fmt, "exit_code": proc.returncode})
                 continue
             if fmt == "json":
-                rep = _strict_json_loads(out)
-                if rep.get("ok") is not True or rep.get("meta", {}).get("schema") != "fos.robot_docs.guide.v1":
+                try:
+                    rep = _strict_json_loads(out)
+                except ValueError:
+                    rep = None
+                if (
+                    not isinstance(rep, dict)
+                    or rep.get("ok") is not True
+                    or not isinstance(rep.get("meta"), dict)
+                    or rep["meta"].get("schema") != "fos.robot_docs.guide.v1"
+                    or not isinstance(rep.get("data"), dict)
+                ):
                     drifts.append({"code": "InvalidRobotDocsEnvelope", "audience": audience})
                 else:
                     rd_json = rep["data"]
@@ -803,13 +1000,18 @@ def check_cli_discovery_and_formats(
 
         if rd_json.get("reads_tty_in_robot_mode") is not False:
             drifts.append({"code": "RobotModeReadsTty", "audience": audience})
-        shorthands = dict(rd_json.get("shorthands") or {})
+        raw_shorthands = rd_json.get("shorthands")
+        shorthands = dict(raw_shorthands) if isinstance(raw_shorthands, dict) else None
         if inject_renamed_alias:
             shorthands = {"fos docz": "fos robot-docs guide"}
         if shorthands != {"fos robot-docs": "fos robot-docs guide"}:
-            drifts.append({"code": "RenamedAlias", "audience": audience, "observed": shorthands})
+            drifts.append({"code": "RenamedAlias", "audience": audience, "observed": raw_shorthands})
 
-        obs_methods = list(cap_json.get("methods") or [])
+        raw_obs_methods = cap_json.get("methods")
+        if not isinstance(raw_obs_methods, list):
+            drifts.append({"code": "InvalidCapabilitiesEnvelope", "audience": audience})
+            continue
+        obs_methods = list(raw_obs_methods)
         if inject_hidden_leak and audience == "narrow":
             obs_methods.append({
                 "cli": "fos secret hidden-admin-purge",
@@ -819,7 +1021,15 @@ def check_cli_discovery_and_formats(
                 "held": False,
                 "flags": [],
             })
-        obs_by_cli = {e["cli"]: e for e in obs_methods if isinstance(e, dict) and "cli" in e}
+        obs_by_cli: dict[str, dict[str, Any]] = {}
+        for e in obs_methods:
+            if not isinstance(e, dict) or type(e.get("cli")) is not str or not e["cli"]:
+                drifts.append({"code": "InvalidCapabilitiesEnvelope", "audience": audience})
+                continue
+            if e["cli"] in obs_by_cli:
+                drifts.append({"code": "DuplicateOrInvalidCommand", "audience": audience, "command": e["cli"]})
+                continue
+            obs_by_cli[e["cli"]] = e
 
         # Independently compute expected visible & hidden commands from the parsed Nerve AST.
         expected_visible: dict[str, tuple[str, str, bool]] = {
@@ -869,14 +1079,18 @@ def check_cli_discovery_and_formats(
             code = "HiddenCommandLeaked" if audience == "narrow" else "AddedMethod"
             drifts.append({"code": code, "audience": audience, "command": ucli})
 
-        rd_visible = set(rd_json.get("visible_commands") or [])
-        if rd_visible != set(expected_visible):
-            drifts.append({
-                "code": "RobotDocsVisibilityDrift",
-                "audience": audience,
-                "missing": sorted(set(expected_visible) - rd_visible),
-                "extra": sorted(rd_visible - set(expected_visible)),
-            })
+        rd_visible_raw = rd_json.get("visible_commands")
+        if not isinstance(rd_visible_raw, list) or not all(type(c) is str for c in rd_visible_raw) or len(rd_visible_raw) != len(set(rd_visible_raw)):
+            drifts.append({"code": "RobotDocsVisibilityDrift", "audience": audience, "detail": "visible_commands must be unique strings"})
+        else:
+            rd_visible = set(rd_visible_raw)
+            if rd_visible != set(expected_visible):
+                drifts.append({
+                    "code": "RobotDocsVisibilityDrift",
+                    "audience": audience,
+                    "missing": sorted(set(expected_visible) - rd_visible),
+                    "extra": sorted(rd_visible - set(expected_visible)),
+                })
 
         audience_reports[audience] = {
             "expected_visible": len(expected_visible),
@@ -929,6 +1143,7 @@ def reconcile_installed_reference(
         mdata = _strict_json_loads(manifest_path.read_bytes())
         mdata["interfaces"] = [e for e in mdata["interfaces"] if e["stem"] != "plane"]
         mdata["interfaces_count"] = len(mdata["interfaces"])
+        mdata["methods_total"] = sum(e["method_count"] for e in mdata["interfaces"])
         manifest_path.write_text(json.dumps(mdata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     elif mutate == "stale-error-code":
         ed_path = ref_root / "error_dictionary.json"
@@ -1030,7 +1245,11 @@ def reconcile_installed_reference(
 
     expected_err_dict = build_error_dictionary(parsed_list)
     obs_err_dict = _strict_json_loads((ref_root / "error_dictionary.json").read_bytes())
-    if obs_err_dict != expected_err_dict:
+    try:
+        err_dict_same = isinstance(obs_err_dict, dict) and canonical(obs_err_dict) == canonical(expected_err_dict)
+    except (TypeError, ValueError):
+        err_dict_same = False
+    if not err_dict_same:
         drifts.append({"code": "StaleErrorCode", "detail": "installed error dictionary disagrees with shipped Nerve interfaces"})
 
     # Keep the most specific planted/detected code first.
@@ -1222,11 +1441,14 @@ def check_full_manual(
                 check=False,
             )
             ref_reply = _strict_json_loads(ref.stdout)
+            ref_err = ref_reply.get("error") if isinstance(ref_reply, dict) else None
             refused_ok = (
                 ref.returncode == 2
+                and isinstance(ref_reply, dict)
                 and ref_reply.get("ok") is False
-                and ref_reply.get("error", {}).get("code") == "MISSING_KEY"
-                and ref_reply.get("error", {}).get("wrote") == "none"
+                and isinstance(ref_err, dict)
+                and ref_err.get("code") == "MISSING_KEY"
+                and ref_err.get("wrote") == "none"
             )
             # Independent postcondition probe: refused write left 0 leases.
             after_ref = subprocess.run(
@@ -1238,7 +1460,11 @@ def check_full_manual(
                 check=False,
             )
             after_reply = _strict_json_loads(after_ref.stdout)
-            observed_leases = after_reply.get("data", {}).get("leases", [])
+            if not isinstance(after_reply, dict) or not isinstance(after_reply.get("data"), dict):
+                raise ValueError("malformed lease list reply")
+            observed_leases = after_reply["data"].get("leases")
+            if not isinstance(observed_leases, list):
+                raise ValueError("malformed leases list")
 
             # Planted NoOpSuccessClaim control: if an acquire claims ok:true while store still has 0 leases.
             if mutate == "noop-success":
@@ -1250,8 +1476,9 @@ def check_full_manual(
             # Planted SilentBackendSubstitution control: a workspace.nerve manual command must NOT
             # silently resolve against the G1 fos.lease@1 single-session-fixture sample!
             expected_backend_interface = "fos.workspace@3" if mutate == "silent-g1-substitution" else "fos.lease@1"
-            observed_schema = after_reply.get("meta", {}).get("schema", "")
-            observed_backend_interface = "fos.lease@1" if observed_schema.startswith("fos.lease.") else "unknown"
+            after_meta = after_reply.get("meta")
+            observed_schema = after_meta.get("schema", "") if isinstance(after_meta, dict) else ""
+            observed_backend_interface = "fos.lease@1" if isinstance(observed_schema, str) and observed_schema.startswith("fos.lease.") else "unknown"
             if expected_backend_interface != observed_backend_interface:
                 return dict(
                     base,
@@ -1290,7 +1517,8 @@ def check_full_manual(
 
 
 def parse_nerve_text(text: str, source_name: str = "inline.nerve") -> dict[str, Any]:
-    iface_m = _INTERFACE_RE.search(text)
+    clean = _strip_nerve_comments(text)
+    iface_m = _INTERFACE_RE.search(clean)
     if not iface_m:
         raise ValueError(f"{source_name}: missing `interface <ns>@<ver>;` header")
     interface_name = iface_m.group(1)
@@ -1299,13 +1527,13 @@ def parse_nerve_text(text: str, source_name: str = "inline.nerve") -> dict[str, 
     if noun not in CANONICAL_TOP_LEVEL_NOUNS:
         raise ValueError(f"{source_name}: top-level noun {noun!r} not in §23.4 registry")
 
-    svc_m = _SERVICE_RE.search(text)
+    svc_m = _SERVICE_RE.search(clean)
     if not svc_m:
         raise ValueError(f"{source_name}: missing `service <Name>` block")
     service_name = svc_m.group(1)
 
     methods: list[dict[str, Any]] = []
-    for m in _METHOD_RE.finditer(text):
+    for m in _METHOD_RE.finditer(clean):
         mname = m.group(1).strip()
         params = _split_params(m.group(2))
         ret_type = m.group(3).strip()
@@ -1487,9 +1715,13 @@ def verify_reference_matches_nerve(
             "command": f"fos {regenerated['noun']} {subcmd}",
         })
 
+    try:
+        methods_match = canonical(doc_methods) == canonical(regenerated["methods"])
+    except (TypeError, ValueError):
+        methods_match = False
     if (drifts or documented_reference.get("reference_digest") != regenerated["reference_digest"]
             or documented_reference.get("markdown") != regenerated["markdown"]
-            or doc_methods != regenerated["methods"]):
+            or not methods_match):
         return {
             "status": "failed",
             "code": "ReferenceSyntaxDrift",
@@ -1523,11 +1755,20 @@ def check_generated_reference(binary: Path, source: Path, directory: Path | None
 
     compile_bundle(source, fresh)
     published = directory if directory is not None else fresh
+    if published.is_symlink():
+        return {"status": "failed", "code": "SymlinkNotPermitted"}
     if not published.is_dir():
         return {"status": "did-not-run", "code": "MissingBundle"}
+    for req_name in ("reference.md", "cli_surface.json", "manifest.json"):
+        if (published / req_name).is_symlink():
+            return {"status": "failed", "code": "SymlinkNotPermitted"}
     inventory = subprocess.run([str(binary), "verify-bundle", "--dir", str(published)],
                                capture_output=True, timeout=20, check=False)
-    if inventory.returncode or _strict_json_loads(inventory.stdout).get("status") != "passed":
+    try:
+        inv_json = _strict_json_loads(inventory.stdout) if inventory.returncode == 0 else None
+    except ValueError:
+        inv_json = None
+    if inventory.returncode or not isinstance(inv_json, dict) or inv_json.get("status") != "passed":
         return {"status": "failed", "code": "InvalidBundle"}
     if rename:
         changed = text.replace("rel_path: RelPath", "subtree_path: RelPath", 1)
@@ -1557,8 +1798,8 @@ def check_generated_reference(binary: Path, source: Path, directory: Path | None
             expected_params = [{k: p[k] for k in ("name", "type", "optional", "default")} for p in method["params"]]
             if (schema["interface"] != version or schema["service"] != contract["service"]
                     or schema["method"] != method["method"] or schema["effect"] != method["effect"]
-                    or schema["idempotency_key"] != method["idempotency"] or schema["dry_run"] != method["dry_run"]
-                    or schema["tier"] != method["tier"] or params != expected_params):
+                    or schema["idempotency_key"] is not method["idempotency"] or schema["dry_run"] is not method["dry_run"]
+                    or schema["tier"] != method["tier"] or canonical(params) != canonical(expected_params)):
                 raise ValueError("machine schema differs from Nerve")
             heading = f"### `{method['method']}` (`{method['effect']}`)\n"
             if md.count(heading) != 1:
@@ -1570,7 +1811,7 @@ def check_generated_reference(binary: Path, source: Path, directory: Path | None
                     line += f", default `{param['default']}`"
                 if (line not in section.splitlines() or flag["name"] != param["name"]
                         or flag["flag"] != param["flag"] or flag["nerve_type"] != param["type"]
-                        or flag["wire_encoding"] != wire["wire_encoding"] or flag["optional"] != param["optional"]):
+                        or flag["wire_encoding"] != wire["wire_encoding"] or flag["optional"] is not param["optional"]):
                     raise ValueError("incorrect flag or parameter documentation")
             if (row["command"] != method["command"] or row["effect"] != method["effect"]
                     or sorted([*flags, "--format"]) != method["flags"]
@@ -1618,23 +1859,40 @@ def check_typo_alias_policy(
     candidate_aliases: dict[str, str],
 ) -> dict[str, Any]:
     """Enforce §23.4 intent-correction and alias-collision rules (`fos-v6r`)."""
+    if not isinstance(reference, dict) or not isinstance(reference.get("methods"), dict) or not isinstance(candidate_aliases, dict):
+        return {
+            "status": "failed",
+            "code": "MalformedAliasInput",
+            "admitted_r0_aliases": {},
+            "errors": [{"code": "MalformedAliasInput"}],
+        }
     methods = reference["methods"]
+    if not all(type(k) is str and bool(k) and isinstance(v, dict) for k, v in methods.items()):
+        return {
+            "status": "failed",
+            "code": "MalformedAliasInput",
+            "admitted_r0_aliases": {},
+            "errors": [{"code": "MalformedAliasInput"}],
+        }
     real_subcommands = set(methods.keys())
     errors: list[dict[str, Any]] = []
     admitted: dict[str, str] = {}
-    for alias, target in sorted(candidate_aliases.items()):
+    for alias, target in sorted(candidate_aliases.items(), key=lambda kv: str(kv[0])):
+        if type(alias) is not str or not alias or type(target) is not str or not target:
+            errors.append({"code": "MalformedAliasInput", "alias": alias, "target": target})
+            continue
         if alias in real_subcommands:
             errors.append({"code": "AliasCollision", "alias": alias, "target": target})
             continue
         if target not in methods:
             errors.append({"code": "UnknownAliasTarget", "alias": alias, "target": target})
             continue
-        if methods[target]["effect"] != "R0":
+        if methods[target].get("effect") != "R0":
             errors.append({
                 "code": "NonR0IntentCorrectionForbidden",
                 "alias": alias,
                 "target": target,
-                "effect": methods[target]["effect"],
+                "effect": methods[target].get("effect"),
             })
             continue
         if not _edit_distance_one(alias, target):
@@ -1673,12 +1931,15 @@ def run_manual_examples_in_isolated_profile(
     if not nerve_path.is_file() or not binary.is_file():
         return dict(base, status="did-not-run", code="MissingNerveInput" if not nerve_path.is_file()
                     else "MissingExternalCliBinary")
-    if len(examples) != 5:
-        return dict(base, status="failed", code="IncompleteManual", examples_total=len(examples))
+    if not isinstance(examples, list) or len(examples) != 5:
+        return dict(base, status="failed", code="IncompleteManual",
+                    examples_total=len(examples) if isinstance(examples, list) else 0)
     # This walkthrough has two shell variables and otherwise literal words.
     # Check the source spelling before shlex removes single quotes and escapes.
     commands = []
     for index, line in enumerate(examples, 1):
+        if type(line) is not str:
+            return dict(base, status="failed", code="InvalidManualBinding", step=index)
         words = line.split()
         uses_key = index == 3 or (index == 5 and "--idempotency-key" in words)
         if (words[:5] != ["nervec", "fos", "--socket", '"$SOCKET"', "lease"]
@@ -1720,7 +1981,7 @@ def run_manual_examples_in_isolated_profile(
                     proc = subprocess.run(argv, **isolated, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
                 except subprocess.TimeoutExpired as exc:
                     raise ValueError(f"manual step {index} timed out") from exc
-                if key.encode() in proc.stdout + proc.stderr:
+                if _secret_leaked(proc.stdout, key) or _secret_leaked(proc.stderr, key):
                     raise ValueError("private key disclosed")
                 ok = False
                 error = "UnexpectedResult"
@@ -1752,7 +2013,7 @@ def run_manual_examples_in_isolated_profile(
                                               capture_output=True, timeout=20)
             except subprocess.TimeoutExpired as exc:
                 raise ValueError("before_close lease list timed out") from exc
-            if key.encode() in before_close.stdout + before_close.stderr:
+            if _secret_leaked(before_close.stdout, key) or _secret_leaked(before_close.stderr, key):
                 raise ValueError("private key disclosed in before_close")
             before_close_reply = _strict_json_loads(before_close.stdout)
             rows = before_close_reply["data"]["leases"]
@@ -1769,7 +2030,8 @@ def run_manual_examples_in_isolated_profile(
             except subprocess.TimeoutExpired as exc:
                 raise ValueError("recovered lease status timed out") from exc
             receipt = _strict_json_loads(recovered.stdout)
-            if (recovered.returncode or recovered.stderr or key.encode() in recovered.stdout + recovered.stderr
+            if (recovered.returncode or recovered.stderr
+                    or _secret_leaked(recovered.stdout, key) or _secret_leaked(recovered.stderr, key)
                     or receipt["ok"] is not True or receipt["meta"]["embedding"] != "Hosted"
                     or receipt["data"]["replayed"] is not True or receipt["data"]["live_binding"] is not True
                     or any(receipt["data"][k] != rows[0][k] for k in ("id", "token", "expires"))):
@@ -1860,7 +2122,7 @@ def main(argv: list[str] | None = None) -> int:
             except (OSError, subprocess.TimeoutExpired) as exc:
                 res = {"status": "did-not-run", "code": "CompilerUnavailable", "detail": str(exc),
                        "evidence_class": "Hosted", "qualifies_g3_release": False}
-        print(json.dumps(res, indent=2, sort_keys=True))
+        print(json.dumps(res, indent=2, sort_keys=True, allow_nan=False))
         return 0 if res["status"] == "passed" else (2 if res["status"] == "did-not-run" else 1)
 
     if args.cmd == "check-full-manual":
@@ -1882,7 +2144,7 @@ def main(argv: list[str] | None = None) -> int:
             except (OSError, subprocess.TimeoutExpired) as exc:
                 res = {"status": "did-not-run", "code": "SampleUnavailable", "detail": str(exc),
                        "evidence_class": "Hosted", "qualifies_g3_release": False}
-        print(json.dumps(res, indent=2, sort_keys=True))
+        print(json.dumps(res, indent=2, sort_keys=True, allow_nan=False))
         return 0 if res["status"] == "passed" else (2 if res["status"] == "did-not-run" else 1)
 
     nerve_path = Path(args.nerve)
@@ -1894,7 +2156,7 @@ def main(argv: list[str] | None = None) -> int:
             "evidence_class": "Hosted",
             "qualifies_g3_release": False,
         }
-        print(json.dumps(res, indent=2, sort_keys=True))
+        print(json.dumps(res, indent=2, sort_keys=True, allow_nan=False))
         return 2
 
     if args.cmd == "check-ref":
@@ -1902,7 +2164,7 @@ def main(argv: list[str] | None = None) -> int:
             orig_text = nerve_path.read_text(encoding="utf-8")
             orig_ref = render_command_reference(parse_nerve_text(orig_text, nerve_path.name))
         except (OSError, ValueError):
-            print(json.dumps({"status": "failed", "code": "InvalidNerveInput", "qualifies_g3_release": False}))
+            print(json.dumps({"status": "failed", "code": "InvalidNerveInput", "qualifies_g3_release": False}, allow_nan=False))
             return 1
         if args.mutate == "alias-collision":
             res = check_typo_alias_policy(orig_ref, {"show": "list"})
@@ -1945,7 +2207,7 @@ def main(argv: list[str] | None = None) -> int:
         res["evidence_class"] = "Hosted"
         res["qualifies_g3_release"] = False
 
-    print(json.dumps(res, indent=2, sort_keys=True))
+    print(json.dumps(res, indent=2, sort_keys=True, allow_nan=False))
     if res["status"] == "passed":
         return 0
     if res["status"] == "did-not-run":

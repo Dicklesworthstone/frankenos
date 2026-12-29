@@ -51,9 +51,38 @@ FROZEN_E2E_CASES: tuple[tuple[str, str, tuple[str, ...], int], ...] = (
 )
 
 
+def _contains_in_json(obj: Any, needle: str) -> bool:
+    if isinstance(obj, str):
+        return needle in obj
+    if isinstance(obj, list):
+        return any(_contains_in_json(item, needle) for item in obj)
+    if isinstance(obj, dict):
+        return any(_contains_in_json(k, needle) or _contains_in_json(v, needle) for k, v in obj.items())
+    return False
+
+
+def _canary_leaked(raw_bytes: bytes, parsed: Any, canary: str) -> bool:
+    if canary.encode("utf-8") in raw_bytes:
+        return True
+    if parsed is not None and _contains_in_json(parsed, canary):
+        return True
+    try:
+        decoded = agt14._strict_json(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return False
+    return _contains_in_json(decoded, canary)
+
+
 def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
     if case_id == "fos-qxo-inventory-clean":
-        if payload.get("exit_criteria_count") != 13 or payload.get("terminal_tasks_count") != 18 or payload.get("required_invariants_count") != 53:
+        if (
+            type(payload.get("exit_criteria_count")) is not int
+            or payload["exit_criteria_count"] != 13
+            or type(payload.get("terminal_tasks_count")) is not int
+            or payload["terminal_tasks_count"] != 18
+            or type(payload.get("required_invariants_count")) is not int
+            or payload["required_invariants_count"] != 53
+        ):
             return "unexpected normative G3 inventory counts"
         return None
     if case_id == "fos-qxo-clean-fixture-table":
@@ -82,7 +111,9 @@ def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
     if case_id == "fos-dwc-failed-and-unrun-preserved-no-promotion":
         if payload.get("promotion_eligible") is not False:
             return "failed+unrun report allowed promotion"
-        if len(payload.get("failed_cells") or []) != 1 or len(payload.get("unrun_cells") or []) != 1:
+        fc = payload.get("failed_cells")
+        uc = payload.get("unrun_cells")
+        if not isinstance(fc, list) or not isinstance(uc, list) or len(fc) != 1 or len(uc) != 1:
             return "failed+unrun report failed to preserve both failed and unrun cells"
         return None
     if case_id == "fos-pfy-production-refuses-synthetic-fixture":
@@ -111,14 +142,15 @@ def run_attempt(run_id: str, attempt: str, tree: str | None, canary: str) -> tup
             timeout=30,
         )
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
         payload = None
+        parsed_any: Any = None
         try:
-            parsed = json.loads(proc.stdout.decode("utf-8"))
-            if isinstance(parsed, dict):
-                payload = parsed
-        except (ValueError, UnicodeDecodeError):
+            parsed_any = agt14._strict_json(proc.stdout.decode("utf-8"))
+            if isinstance(parsed_any, dict):
+                payload = parsed_any
+        except (ValueError, UnicodeDecodeError, RecursionError):
             payload = None
+        leaked = _canary_leaked(proc.stdout, parsed_any, canary) or _canary_leaked(proc.stderr, None, canary)
 
         div = None
         if leaked:
@@ -200,10 +232,14 @@ def run_e2e() -> int:
             fh.write(json.dumps(ev, sort_keys=True) + "\n")
 
     raw = events_path.read_text(encoding="utf-8")
-    if canary in raw:
-        print(json.dumps({"run": run_id, "status": "failed", "code": "CANARY_LEAKED"}, indent=2))
+    try:
+        saved = [agt14._strict_json(line) for line in raw.splitlines()]
+    except (ValueError, RecursionError):
+        print(json.dumps({"run": run_id, "status": "failed", "code": "MALFORMED_EVENTS_LOG"}, indent=2, allow_nan=False))
         return 1
-    saved = [json.loads(line) for line in raw.splitlines()]
+    if canary in raw or _contains_in_json(saved, canary):
+        print(json.dumps({"run": run_id, "status": "failed", "code": "CANARY_LEAKED"}, indent=2, allow_nan=False))
+        return 1
     expected_seq = [*[c[0] for c in FROZEN_E2E_CASES], *[c[0] for c in FROZEN_E2E_CASES], "fos-pfy-clean-fixture-repeat-parity"]
     if [e["case"] for e in saved] != expected_seq or rel07.canonical(saved) != rel07.canonical(all_events):
         print(json.dumps({"run": run_id, "status": "failed", "code": "EVENT_RECONCILIATION_MISMATCH"}, indent=2))
@@ -227,7 +263,7 @@ def run_e2e() -> int:
         "status": "passed" if failed == 0 else "failed",
         "events_path": str(events_path),
     }
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
     return 0 if failed == 0 else 1
 
 
@@ -595,6 +631,106 @@ class Rel07UnitTests(unittest.TestCase):
         res_meta = rel07.evaluate_g3_qualification(bad_meta)
         self.assertEqual(res_meta["status"], "failed")
         self.assertIn("MISSING_PLATFORM_OR_STAGE", {v["code"] for v in res_meta["violations"]})
+
+        # 5. Wave 11 fail-open/security regressions:
+        #    a) Duplicate row_id alias on row 2 MUST NOT shadow a 2-hop cycle between row 0 and row 1.
+        shadow_cyc = rel07.build_clean_fixture_bundle(report_id="rel07-rpt-shadow-cyc")
+        shadow_cyc["evidence_rows"][0]["row_id"] = "alias-a"
+        shadow_cyc["evidence_rows"][0]["prerequisites"] = ["alias-b"]
+        shadow_cyc["evidence_rows"][1]["row_id"] = "alias-b"
+        shadow_cyc["evidence_rows"][1]["prerequisites"] = ["alias-a"]
+        shadow_cyc["evidence_rows"][2]["row_id"] = "alias-a"
+        shadow_cyc["evidence_rows"][2]["prerequisites"] = []
+        for idx in (0, 1, 2):
+            shadow_cyc["evidence_rows"][idx]["signature_hex"] = rel07.sign_evidence_row(
+                shadow_cyc["evidence_rows"][idx], secret=rel07.PUBLIC_FIXTURE_KEY
+            )
+        res_shadow = rel07.evaluate_g3_qualification(shadow_cyc)
+        self.assertEqual(res_shadow["status"], "failed")
+        self.assertIn("DUPLICATE_ROW_ID", {v["code"] for v in res_shadow["violations"]})
+
+        #    b) Whitespace-padded self-reference (" REL.07 ") rejected fail-closed.
+        ws_cyc = rel07.build_clean_fixture_bundle(report_id="rel07-rpt-ws")
+        ws_cyc["evidence_rows"][0]["prerequisites"] = [" REL.07 "]
+        res_ws = rel07.evaluate_g3_qualification(ws_cyc)
+        self.assertEqual(res_ws["status"], "failed")
+        self.assertIn("INVALID_PREREQUISITE_LIST", {v["code"] for v in res_ws["violations"]})
+
+        #    c) Duplicate invariant with distinct target and empty target rejected fail-closed.
+        dup_inv = rel07.build_clean_fixture_bundle()
+        inv_row = copy.deepcopy(next(r for r in dup_inv["evidence_rows"] if r["row_kind"] == "invariant"))
+        inv_row["target"] = "checker:duplicate-target"
+        inv_row["row_id"] = f"invariant:{inv_row['subject_id']}:{inv_row['target']}"
+        inv_row["signature_hex"] = rel07.sign_evidence_row(inv_row, secret=rel07.PUBLIC_FIXTURE_KEY)
+        dup_inv["evidence_rows"].append(inv_row)
+        res_dupinv = rel07.evaluate_g3_qualification(dup_inv)
+        self.assertEqual(res_dupinv["status"], "failed")
+        self.assertIn("DUPLICATE_EVIDENCE_ROW", {v["code"] for v in res_dupinv["violations"]})
+
+        empty_tgt = rel07.build_clean_fixture_bundle()
+        for r in empty_tgt["evidence_rows"]:
+            if r["row_kind"] == "invariant":
+                r["target"] = ""
+                r["row_id"] = f"invariant:{r['subject_id']}:empty"
+                r["signature_hex"] = rel07.sign_evidence_row(r, secret=rel07.PUBLIC_FIXTURE_KEY)
+                break
+        res_etgt = rel07.evaluate_g3_qualification(empty_tgt)
+        self.assertEqual(res_etgt["status"], "failed")
+        self.assertIn("MISSING_TARGET", {v["code"] for v in res_etgt["violations"]})
+
+        #    d) Non-string / NaN row reason rejected cleanly without crashing or leaking private data.
+        bad_reason = rel07.build_clean_fixture_bundle()
+        bad_reason["evidence_rows"][0]["reason"] = ["Private-reason-leak", float("nan")]
+        res_br = rel07.evaluate_g3_qualification(bad_reason)
+        self.assertEqual(res_br["status"], "failed")
+        self.assertIn("INVALID_ROW_REASON", {v["code"] for v in res_br["violations"]})
+        self.assertNotIn("Private-reason-leak", rel07.canonical(res_br))
+
+        #    e) Empty or non-string keyring secret rejected without AttributeError; canonical rejects NaN.
+        sample_row = rel07.build_clean_fixture_bundle()["evidence_rows"][0]
+        self.assertFalse(rel07.verify_evidence_signature(sample_row, keyring={rel07.DEFAULT_FIXTURE_HMAC_KEY_ID: ""}))
+        self.assertFalse(rel07.verify_evidence_signature(sample_row, keyring={rel07.DEFAULT_FIXTURE_HMAC_KEY_ID: 123}))  # type: ignore[dict-item]
+        with self.assertRaises(ValueError):
+            rel07.canonical({"x": float("nan")})
+
+        #    f) Malformed AGT.14 campaign (unhashable profile / non-dict source) fails closed cleanly.
+        bad_agt = rel07.build_clean_fixture_bundle()
+        bad_agt["agt14_g3_campaigns"] = [{"source": "not-a-dict", "handoff": {
+            "schema": "fos.rel07.agt14_g3_handoff.v1",
+            "overall_verdict": "failed",
+            "source_tree": bad_agt["candidate_tree"],
+            "qualifies_live_model_g3": False,
+            "profile": [{}],
+        }}]
+        res_bagt = rel07.evaluate_g3_qualification(bad_agt)
+        self.assertEqual(res_bagt["status"], "failed")
+        self.assertIn("AGT14_G3_REPLAY_MISMATCH", {v["code"] for v in res_bagt["violations"]})
+
+        #    g) Symlink --bundle rejected with exit 1 (SYMLINK_NOT_PERMITTED); validate_case rejects float/str confusion;
+        #       Unicode-escaped JSON canary detected.
+        with tempfile.TemporaryDirectory(prefix="fos-rel07-sym-") as td:
+            real_b = Path(td) / "real.json"
+            real_b.write_text(json.dumps(rel07.build_clean_fixture_bundle()), encoding="utf-8")
+            sym_b = Path(td) / "link.json"
+            sym_b.symlink_to(real_b)
+            out_buf = subprocess.run(
+                [sys.executable, "-IB", str(CHECKER), "qualify", "--bundle", str(sym_b)],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(out_buf.returncode, 1)
+            self.assertEqual(agt14._strict_json(out_buf.stdout)["code"], "SYMLINK_NOT_PERMITTED")
+        self.assertIsNotNone(validate_case("fos-qxo-inventory-clean", {
+            "exit_criteria_count": 13.0, "terminal_tasks_count": 18, "required_invariants_count": 53,
+        }))
+        self.assertIsNotNone(validate_case("fos-dwc-failed-and-unrun-preserved-no-promotion", {
+            "promotion_eligible": False, "failed_cells": "x", "unrun_cells": "y",
+        }))
+        esc_canary = '{"detail": "\\u0043ANARY_REL07_esc"}'
+        self.assertTrue(_canary_leaked(esc_canary.encode("utf-8"), None, "CANARY_REL07_esc"))
+        self.assertFalse(_canary_leaked(b'{"detail": "clean"}', {"detail": "clean"}, "CANARY_REL07_esc"))
 
 
 def main() -> int:

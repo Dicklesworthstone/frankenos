@@ -25,6 +25,13 @@ def numbered(events):
     return [dict(row, step=i) for i, row in enumerate(events, 1)]
 
 
+def _is_parser_only_args(rest):
+    positional = [tok for tok in rest if not tok.startswith("-")]
+    return bool(positional) and all(
+        tok == "StandaloneParser" or tok.startswith("StandaloneParser.") for tok in positional
+    )
+
+
 def transferred():
     # Slot 0 still holds the original object. Revoke it through the original
     # and observe the result through the attenuated alias in region 2.
@@ -499,6 +506,10 @@ Finished in 718ms at (2026-12-28 01:55:24)
         self.assertNotIn("LivenessCommented", parsed["properties"])
 
     def test_missing_jar_returns_did_not_run(self):
+        self.assertTrue(_is_parser_only_args(["StandaloneParser"]))
+        self.assertTrue(_is_parser_only_args(["StandaloneParser.test_missing_jar_returns_did_not_run", "-v"]))
+        for non_parser_argv in ([], ["-v"], ["-v", "--failfast"], ["Trace", "-v"], ["StandaloneParserFake"]):
+            self.assertFalse(_is_parser_only_args(non_parser_argv), non_parser_argv)
         for flag, value in (("--model", "M3"), ("--models", "g2-g5")):
             proc = subprocess.run(
                 [sys.executable, "-IB", str(Path(refine.__file__)), flag, value],
@@ -514,6 +525,21 @@ Finished in 718ms at (2026-12-28 01:55:24)
                 self.fail("missing jar did not produce a JSON verdict")
             self.assertEqual(payload["status"], "did-not-run")
             self.assertEqual(proc.stderr, b"")
+        # Documented `test_fos_refine.py -v` without Java/FOS_TLC_JAR must exit 2 did-not-run, NOT crash.
+        self_proc = subprocess.run(
+            [sys.executable, "-IB", str(Path(__file__).resolve()), "-v"],
+            capture_output=True,
+            env={"PATH": os.defpath},
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(self_proc.returncode, 2, self_proc.stderr)
+        try:
+            self_payload = json.loads(self_proc.stdout.decode("utf-8"))
+        except json.JSONDecodeError:
+            self.fail("test_fos_refine.py -v without tools did not emit JSON")
+        self.assertEqual(self_payload["status"], "did-not-run")
+        self.assertEqual(self_proc.stderr, b"")
 
     def test_stale_m2_pre_e7195625_receipt_refused(self):
         m2_tla = (refine.ROOT / "models" / "M2_handles.tla").read_bytes()
@@ -668,9 +694,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--bin", type=Path)
     args, rest = parser.parse_known_args()
-    parser_only = rest and all(
-        tok.startswith("-") or tok.startswith("StandaloneParser") for tok in rest
-    )
+    parser_only = _is_parser_only_args(rest)
     if not parser_only and (not shutil.which("java") or not Path(os.getenv("FOS_TLC_JAR", "")).is_file()):
         print(json.dumps(dict(status="did-not-run", reason="provide Java and FOS_TLC_JAR")))
         sys.exit(2)

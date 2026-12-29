@@ -4,7 +4,12 @@
  */
 const OK = 0;
 const BADF = 8;
+const FAULT = 21;
+const INVAL = 28;
 const NOSYS = 52;
+const OVERFLOW = 61;
+const MAX_RANDOM = 65_536;
+const MAX_U32 = 0xffff_ffff;
 
 class Exit {
   constructor(readonly code: number) {}
@@ -21,13 +26,34 @@ export interface Io {
 export async function start(module: WebAssembly.Module, io: Io): Promise<{ code: number; ms: number }> {
   let memory: WebAssembly.Memory;
   const view = () => new DataView(memory.buffer);
-  const bytes = (ptr: number, len: number) => new Uint8Array(memory.buffer, ptr, len);
-  /** The buffers a vectored read or write names. */
-  const buffers = (list: number, count: number) =>
-    Array.from({ length: count }, (_, i) => bytes(view().getUint32(list + i * 8, true), view().getUint32(list + i * 8 + 4, true)));
+  const hasRoom = (ptr: number, size: number) => (ptr >>> 0) + size <= memory.buffer.byteLength;
+  const slice = (ptr: number, len: number): Uint8Array | undefined => {
+    const start = ptr >>> 0;
+    const size = len >>> 0;
+    if (start + size > memory.buffer.byteLength) return undefined;
+    return new Uint8Array(memory.buffer, start, size);
+  };
+  /** The buffers a vectored read or write names, or undefined if any table entry or buffer escapes linear memory. */
+  const buffers = (list: number, count: number): Uint8Array[] | undefined => {
+    const base = list >>> 0;
+    const n = count >>> 0;
+    const buf = memory.buffer;
+    if (base + n * 8 > buf.byteLength) return undefined;
+    const dv = new DataView(buf);
+    const out: Uint8Array[] = [];
+    for (let i = 0; i < n; i++) {
+      const ptr = dv.getUint32(base + i * 8, true);
+      const len = dv.getUint32(base + i * 8 + 4, true);
+      if (ptr + len > buf.byteLength) return undefined;
+      out.push(new Uint8Array(buf, ptr, len));
+    }
+    return out;
+  };
   const none = (count = 0, size = 0) => {
-    view().setUint32(count, 0, true);
-    view().setUint32(size, 0, true);
+    if (!hasRoom(count, 4) || !hasRoom(size, 4)) return FAULT;
+    const dv = view();
+    dv.setUint32(count >>> 0, 0, true);
+    dv.setUint32(size >>> 0, 0, true);
     return OK;
   };
   const wasi: Record<string, Call> = {
@@ -37,40 +63,68 @@ export async function start(module: WebAssembly.Module, io: Io): Promise<{ code:
     environ_get: () => OK,
     fd_write(fd = 0, list = 0, count = 0, total = 0) {
       if (fd !== 1 && fd !== 2) return BADF;
+      if (!hasRoom(total, 4)) return FAULT;
+      const listBufs = buffers(list, count);
+      if (!listBufs) return FAULT;
+      let sum = 0;
+      for (const b of listBufs) {
+        sum += b.length;
+        if (sum > MAX_U32) return OVERFLOW;
+      }
       let n = 0;
-      for (const b of buffers(list, count)) {
+      for (const b of listBufs) {
         if (b.length) io.write(fd === 1 ? "out" : "err", b);
         n += b.length;
       }
-      view().setUint32(total, n, true);
+      if (!hasRoom(total, 4)) return FAULT;
+      view().setUint32(total >>> 0, n, true);
       return OK;
     },
     fd_read(fd = 0, list = 0, count = 0, total = 0) {
       if (fd !== 0) return BADF;
+      if (!hasRoom(total, 4)) return FAULT;
+      const listBufs = buffers(list, count);
+      if (!listBufs) return FAULT;
       let n = 0;
-      for (const b of buffers(list, count)) {
+      for (const b of listBufs) {
         if (!b.length) continue;
-        const got = io.read(b);
+        const room = MAX_U32 - n;
+        const target = b.length > room ? b.subarray(0, room) : b;
+        const got = io.read(target);
+        if (!Number.isInteger(got) || got < 0 || got > target.length) {
+          throw new RangeError(`WASI io.read returned invalid count ${got} for ${target.length}-byte buffer`);
+        }
         n += got;
-        if (got < b.length) break;
+        if (got < target.length || n === MAX_U32) break;
       }
-      view().setUint32(total, n, true);
+      if (!hasRoom(total, 4)) return FAULT;
+      view().setUint32(total >>> 0, n, true);
       return OK;
     },
     random_get(ptr = 0, len = 0) {
-      crypto.getRandomValues(bytes(ptr, len));
+      const out = slice(ptr, len);
+      if (!out) return FAULT;
+      for (let off = 0; off < out.length; off += MAX_RANDOM) {
+        crypto.getRandomValues(out.subarray(off, Math.min(out.length, off + MAX_RANDOM)));
+      }
       return OK;
     },
-    clock_time_get: ((_clock: number, _precision: bigint, at: number) => {
-      view().setBigUint64(at, BigInt(Math.round((performance.timeOrigin + performance.now()) * 1000)) * 1000n, true);
+    clock_time_get: ((clock: number, _precision: bigint, at: number) => {
+      const id = clock >>> 0;
+      if (id > 3) return INVAL;
+      if (!hasRoom(at, 8)) return FAULT;
+      const us = id === 0 ? performance.timeOrigin + performance.now() : performance.now();
+      view().setBigUint64(at >>> 0, BigInt(Math.max(0, Math.round(us * 1000))) * 1000n, true);
       return OK;
     }) as unknown as Call,
     proc_exit(code = 0) {
-      throw new Exit(code);
+      throw new Exit(code >>> 0);
     },
   };
   const instance = await WebAssembly.instantiate(module, {
-    wasi_snapshot_preview1: new Proxy(wasi, { get: (target, name: string) => target[name] ?? (() => NOSYS) }),
+    wasi_snapshot_preview1: new Proxy(wasi, {
+      get: (target, name) => (typeof name === "string" && Object.hasOwn(target, name) ? target[name] : () => NOSYS),
+    }),
   });
   memory = instance.exports.memory as WebAssembly.Memory;
   const from = performance.now();

@@ -1,9 +1,12 @@
 /** What the page says about FrankenOS, checked against the engine it ships. */
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ask, type KernelOp, type Step } from "./client/engine";
+import { start } from "./client/wasi";
 import { BUDGET, Machine } from "./driver";
+import { findIn, resolveFileIn } from "./serve";
 import { records } from "./session";
 import { treemap } from "./treemap";
 
@@ -122,6 +125,113 @@ test("the checker accepts each correct step and rejects each damaged one", async
     expect(c.clean).toBe(true);
     expect(c.fault).toBeTruthy();
   }
+  const leb = (n: number) => {
+    const out: number[] = [];
+    let v = n >>> 0;
+    do {
+      let b = v & 0x7f;
+      v >>>= 7;
+      if (v) b |= 0x80;
+      out.push(b);
+    } while (v);
+    return out;
+  };
+  const sleb = (n: number) => {
+    const out: number[] = [];
+    let v = n | 0;
+    for (;;) {
+      const b = v & 0x7f;
+      v >>= 7;
+      const done = (v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0);
+      out.push(done ? b : b | 0x80);
+      if (done) break;
+    }
+    return out;
+  };
+  const str = (s: string) => {
+    const b = [...new TextEncoder().encode(s)];
+    return [...leb(b.length), ...b];
+  };
+  const sec = (id: number, body: number[]) => [id, ...leb(body.length), ...body];
+  const i32 = (n: number) => [0x41, ...sleb(n)];
+  const wasiProbe = await WebAssembly.compile(
+    new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...sec(1, [
+        5,
+        0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+        0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+        0x60, 3, 0x7f, 0x7e, 0x7f, 1, 0x7f,
+        0x60, 0, 1, 0x7f,
+        0x60, 0, 0,
+      ]),
+      ...sec(2, [
+        4,
+        ...str("wasi_snapshot_preview1"), ...str("random_get"), 0x00, 0,
+        ...str("wasi_snapshot_preview1"), ...str("fd_write"), 0x00, 1,
+        ...str("wasi_snapshot_preview1"), ...str("clock_time_get"), 0x00, 2,
+        ...str("wasi_snapshot_preview1"), ...str("toString"), 0x00, 3,
+      ]),
+      ...sec(3, [1, 4]),
+      ...sec(5, [1, 0x00, 2]),
+      ...sec(7, [2, ...str("memory"), 0x02, 0, ...str("_start"), 0x00, 4]),
+      ...sec(10, (() => {
+        const body = [
+          0,
+          ...i32(0), ...i32(1024), ...i32(70_000), 0x10, 0, 0x3a, 0x00, 0,
+          ...i32(1), ...i32(131_000), ...i32(100), 0x10, 0, 0x3a, 0x00, 0,
+          ...i32(2), ...i32(-16), ...i32(4), 0x10, 0, 0x3a, 0x00, 0,
+          ...i32(3), ...i32(1), ...i32(0), ...i32(0x7fff_ffff), ...i32(40), 0x10, 1, 0x3a, 0x00, 0,
+          ...i32(4), ...i32(99), 0x42, 0x00, ...i32(48), 0x10, 2, 0x3a, 0x00, 0,
+          ...i32(5), 0x10, 3, 0x3a, 0x00, 0,
+          ...i32(16), ...i32(0), 0x36, 0x02, 0,
+          ...i32(20), ...i32(6), 0x36, 0x02, 0,
+          ...i32(24), ...i32(1024), 0x36, 0x02, 0,
+          ...i32(28), ...i32(16), 0x36, 0x02, 0,
+          ...i32(32), ...i32(67_000), 0x36, 0x02, 0,
+          ...i32(36), ...i32(16), 0x36, 0x02, 0,
+          ...i32(1), ...i32(16), ...i32(3), ...i32(40), 0x10, 1, 0x1a,
+          0x0b,
+        ];
+        return [1, ...leb(body.length), ...body];
+      })()),
+    ]),
+  );
+  const chunks: number[] = [];
+  const probed = await start(wasiProbe, { read: () => 0, write: (_to, b) => chunks.push(...b) });
+  expect(probed.code).toBe(0);
+  // [random_get(70000)=OK, oob=EFAULT, neg=EFAULT, huge_iov=EFAULT, bad_clock=EINVAL, toString=ENOSYS]
+  expect(chunks.slice(0, 6)).toEqual([0, 21, 21, 21, 28, 52]);
+  expect(chunks.slice(6, 22).some((b) => b !== 0)).toBe(true);
+  expect(chunks.slice(22, 38).some((b) => b !== 0)).toBe(true);
+
+  const replyMod = async (payload: Uint8Array) =>
+    WebAssembly.compile(
+      new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        ...sec(1, [2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0]),
+        ...sec(2, [1, ...str("wasi_snapshot_preview1"), ...str("fd_write"), 0x00, 0]),
+        ...sec(3, [1, 1]),
+        ...sec(5, [1, 0x00, 1]),
+        ...sec(7, [2, ...str("memory"), 0x02, 0, ...str("_start"), 0x00, 1]),
+        ...sec(10, (() => {
+          const body = [
+            0,
+            ...i32(0), ...i32(64), 0x36, 0x02, 0,
+            ...i32(4), ...i32(payload.length), 0x36, 0x02, 0,
+            ...i32(1), ...i32(0), ...i32(1), ...i32(8), 0x10, 0, 0x1a,
+            0x0b,
+          ];
+          return [1, ...leb(body.length), ...body];
+        })()),
+        ...sec(11, [1, 0x00, ...i32(64), 0x0b, ...leb(payload.length), ...payload]),
+      ]),
+    );
+  const enc = new TextEncoder();
+  await expect(ask(await replyMod(enc.encode('{"ok":1}')), "ping")).rejects.toThrow();
+  await expect(ask(await replyMod(enc.encode("null")), "ping")).rejects.toThrow();
+  const utf8Ok = await ask<{ s: string }>(await replyMod(enc.encode('{"ok":true,"s":"€"}')), "ping");
+  expect(utf8Ok.s).toBe("€");
 });
 
 describe("Warden", () => {
@@ -212,4 +322,30 @@ test("the map of the code gives each crate its share of the space, with no overl
     for (const o of rects.slice(i + 1))
       expect(r.x + r.w <= o.x + 0.001 || o.x + o.w <= r.x + 0.001 || r.y + r.h <= o.y + 0.001 || o.y + o.h <= r.y + 0.001).toBe(true);
   });
+
+  const sandbox = mkdtempSync(join(tmpdir(), "fos-serve-check-"));
+  try {
+    const outDir = join(sandbox, "out");
+    const siblingDir = join(sandbox, "out-secret");
+    mkdirSync(join(outDir, "sub"), { recursive: true });
+    mkdirSync(join(outDir, "dir-index", "index.html"), { recursive: true });
+    mkdirSync(siblingDir, { recursive: true });
+    writeFileSync(join(outDir, "index.html"), "home");
+    writeFileSync(join(outDir, "sub", "index.html"), "sub");
+    writeFileSync(join(siblingDir, "leak.txt"), "secret");
+    symlinkSync(join(siblingDir, "leak.txt"), join(outDir, "escape.txt"));
+
+    expect(findIn(outDir, "/")).toBe(realpathSync(join(outDir, "index.html")));
+    expect(findIn(outDir, "/sub")).toEndWith("/out/sub/index.html");
+    expect(resolveFileIn(outDir, "/index.html", false)).toEndWith("/out/index.html");
+    expect(resolveFileIn(outDir, "/sub", false)).toBeUndefined();
+    expect(findIn(outDir, "/../out-secret/leak.txt")).toBeUndefined();
+    expect(findIn(outDir, "/%2e%2e/out-secret/leak.txt")).toBeUndefined();
+    expect(findIn(outDir, "/%E0%A4%A")).toBeUndefined();
+    expect(findIn(outDir, "/index.html%00.png")).toBeUndefined();
+    expect(findIn(outDir, "/escape.txt")).toBeUndefined();
+    expect(findIn(outDir, "/dir-index")).toBeUndefined();
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
 });

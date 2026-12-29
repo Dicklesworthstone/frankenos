@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -295,7 +296,10 @@ def check_sec01_matrix(root: Path) -> list[str]:
     if not spec_tpl.local_file(root, sec_path):
         return ["docs/spec/security.md: missing specification file"]
     try:
-        keys = security_spec.check_map(sec_path.read_text("utf-8"))
+        text = sec_path.read_text("utf-8")
+        keys = security_spec.check_map(text)
+    except (OSError, UnicodeError):
+        return ["docs/spec/security.md: unreadable or invalid UTF-8"]
     except ValueError as exc:
         return [f"docs/spec/security.md: {exc}"]
     actors = {a for a, _, _ in keys}
@@ -307,7 +311,6 @@ def check_sec01_matrix(root: Path) -> list[str]:
         defects.append(f"docs/spec/security.md: expected 8 effect families, observed {len(families)}")
     if len(keys) != 15:
         defects.append(f"docs/spec/security.md: expected 15 boundaries, observed {len(keys)}")
-    text = sec_path.read_text("utf-8")
     for level in ("BROKERED_EFFECTS", "ATTESTED_PROFILE", "OBSERVE_ONLY", "COOPERATIVE_GATE"):
         if level not in text:
             defects.append(f"docs/spec/security.md: missing mediation level {level}")
@@ -321,7 +324,11 @@ def check_frm18_sync(root: Path) -> list[str]:
     lock_path = root / "docs/spec/locking.md"
     if not spec_tpl.local_file(root, lock_path):
         return ["docs/spec/locking.md: missing specification file"]
-    parts = dict(spec_tpl.sections(lock_path.read_text("utf-8")))
+    try:
+        lock_text = lock_path.read_text("utf-8")
+    except (OSError, UnicodeError):
+        return ["docs/spec/locking.md: unreadable or invalid UTF-8"]
+    parts = dict(spec_tpl.sections(lock_text))
     failures = parts.get("Failures", "").lower()
     for phrase in ("leaked guard", "cancellation", "spin"):
         if phrase not in failures:
@@ -509,7 +516,34 @@ def _reject_constant(token: str) -> object:
     raise ValueError(f"non-finite JSON constant: {token}")
 
 
+def _enforce_json_depth(raw: str, max_depth: int = 128) -> None:
+    if raw.count("{") + raw.count("[") <= max_depth:
+        return
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in raw:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeded {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
 def _decode_unique(text: str) -> dict:
+    _enforce_json_depth(text)
+
     def _unique(pairs):
         if len(pairs) != len(dict(pairs)):
             raise ValueError("duplicate JSON key")
@@ -517,19 +551,46 @@ def _decode_unique(text: str) -> dict:
 
     try:
         return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"invalid JSON: {exc}") from exc
 
 
 def _contains_canary(obj: object, canary: str) -> bool:
     if not canary:
         return False
-    if isinstance(obj, str):
-        return canary in obj
-    if isinstance(obj, dict):
-        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
-    if isinstance(obj, (list, tuple)):
-        return any(_contains_canary(item, canary) for item in obj)
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if canary in cur:
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _text_contains_canary(text: str, canary: str) -> bool:
+    if not canary or not text:
+        return False
+    if canary in text:
+        return True
+    if "\\u" in text or "\\U" in text or "\\/" in text:
+        for line in io.StringIO(text):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            starts = [i for i in (stripped.find("{"), stripped.find("[")) if i != -1]
+            if not starts:
+                continue
+            try:
+                if _contains_canary(json.loads(stripped[min(starts):]), canary):
+                    return True
+            except (ValueError, RecursionError):
+                pass
     return False
 
 
@@ -545,11 +606,24 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
     tree = manifest["tree"]
     lane_row = manifest["subjects"][OBLIGATION]
     expected_fixture = lane_row["fixture"]
+    if (
+        not isinstance(run, str)
+        or not run
+        or not isinstance(tree, str)
+        or not tree
+        or not isinstance(expected_fixture, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", expected_fixture)
+    ):
+        raise ValueError("malformed g0-specs manifest identity")
     canary = hashlib.sha256(run.encode("utf-8")).hexdigest()
-    if canary in log:
+    if _text_contains_canary(log, canary):
         raise ValueError("unredacted g0-specs canary in log")
 
-    lines = [line for line in log.splitlines() if line.startswith("row=g0-specs")]
+    lines = [
+        line.rstrip("\r\n")
+        for line in io.StringIO(log)
+        if line.startswith("row=g0-specs")
+    ]
     if interrupted and lines and not lines[-1].endswith("}"):
         lines.pop()
 
@@ -694,6 +768,7 @@ def run_cli(root: Path, tree: str, run_id: str) -> int:
     fixture = fixture_digest(root)
     attempt = f"fos-g0-specs-{uuid.uuid4().hex[:12]}"
     canary = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+    prev_canary = os.environ.get("FOS_G0_SPECS_CANARY")
     os.environ["FOS_G0_SPECS_CANARY"] = canary
 
     first_bundle: list[str] = []
@@ -706,46 +781,54 @@ def run_cli(root: Path, tree: str, run_id: str) -> int:
     failed: list[str] = []
     unrun: list[str] = []
     scratch_base = os.environ.get("BIG_SCRATCH") or None
-    with tempfile.TemporaryDirectory(prefix="fos-g0-specs-", dir=scratch_base) as tmp:
-        scratch = Path(tmp).resolve()
-        for step, (case_id, expected_rc, expected_diag) in enumerate(CASES, 1):
-            t0 = time.monotonic()
-            observed_rc, diag, div = run_case(
-                root, scratch, case_id, expected_rc, expected_diag, first_bundle
-            )
-            elapsed_ms = int((time.monotonic() - t0) * 1000)
-            leaked = canary in diag or (div is not None and canary in div)
-            if leaked:
-                diag = "REDACTED_CANARY"
-                div = "canary leaked in diagnostic"
-            matched = (observed_rc == expected_rc and diag == expected_diag and div is None and not leaked)
-            if leaked:
-                failed.append(case_id)
-            elif observed_rc == 2 and expected_rc != 2:
-                unrun.append(case_id)
-            elif matched:
-                passed += 1
-            else:
-                failed.append(case_id)
-            row = dict(
-                run=run_id,
-                attempt=attempt,
-                tree=tree,
-                step=step,
-                case=case_id,
-                embedding=EMBEDDING,
-                target=TARGET,
-                fixture=fixture,
-                expected=expected_rc,
-                observed=observed_rc,
-                diagnostic=diag,
-                matched=matched,
-                first_divergence=div,
-                leaked_canary=leaked,
-                elapsed_ms=elapsed_ms,
-                replay_cmd=REPLAY_CMD,
-            )
-            print(ROW_PREFIX + json.dumps(row, sort_keys=True), flush=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="fos-g0-specs-", dir=scratch_base) as tmp:
+            scratch = Path(tmp).resolve()
+            for step, (case_id, expected_rc, expected_diag) in enumerate(CASES, 1):
+                t0 = time.monotonic()
+                observed_rc, diag, div = run_case(
+                    root, scratch, case_id, expected_rc, expected_diag, first_bundle
+                )
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                leaked = _text_contains_canary(diag, canary) or (
+                    div is not None and _text_contains_canary(div, canary)
+                )
+                if leaked:
+                    diag = "REDACTED_CANARY"
+                    div = "canary leaked in diagnostic"
+                matched = (observed_rc == expected_rc and diag == expected_diag and div is None and not leaked)
+                if leaked:
+                    failed.append(case_id)
+                elif observed_rc == 2 and expected_rc != 2:
+                    unrun.append(case_id)
+                elif matched:
+                    passed += 1
+                else:
+                    failed.append(case_id)
+                row = dict(
+                    run=run_id,
+                    attempt=attempt,
+                    tree=tree,
+                    step=step,
+                    case=case_id,
+                    embedding=EMBEDDING,
+                    target=TARGET,
+                    fixture=fixture,
+                    expected=expected_rc,
+                    observed=observed_rc,
+                    diagnostic=diag,
+                    matched=matched,
+                    first_divergence=div,
+                    leaked_canary=leaked,
+                    elapsed_ms=elapsed_ms,
+                    replay_cmd=REPLAY_CMD,
+                )
+                print(ROW_PREFIX + json.dumps(row, sort_keys=True), flush=True)
+    finally:
+        if prev_canary is None:
+            os.environ.pop("FOS_G0_SPECS_CANARY", None)
+        else:
+            os.environ["FOS_G0_SPECS_CANARY"] = prev_canary
 
     summary = dict(
         run=run_id,
@@ -921,6 +1004,17 @@ class G0SpecEvidenceTests(unittest.TestCase):
         )
         self.assertEqual(judge(zero_forged, 2, manifest, lane_row), "failed")
 
+        # 10. Non-row JSON-escaped canary leak (\uXXXX), Unicode U+2028 row injection, deep JSON
+        #     nesting, and malformed manifest identity must ALL fail closed!
+        non_row_leak = f'debug={{"leak":"{esc_canary}"}}\n' + log
+        self.assertEqual(judge(non_row_leak, 0, manifest, lane_row), "failed")
+        u2028_injected = "noise\u2028" + lines[0] + "\n" + "\n".join(lines[1:])
+        self.assertEqual(judge(u2028_injected, 0, manifest, lane_row), "failed")
+        with self.assertRaises(ValueError):
+            _decode_unique('{"a":' * 200 + '1' + '}' * 200)
+        self.assertEqual(judge(log, 0, dict(manifest, run=""), lane_row), "failed")
+        self.assertIsNone(os.environ.get("FOS_G0_SPECS_CANARY"))
+
     def test_notes_control_missing_failures_names_exact_incomplete_contract(self):
         with tempfile.TemporaryDirectory(prefix="fos-z8knu-notes-") as tmp:
             box = Path(tmp) / "box"
@@ -938,6 +1032,13 @@ class G0SpecEvidenceTests(unittest.TestCase):
                     any(f"docs/spec/{fname}: missing Failures" in d for d in defects),
                     f"expected named incomplete contract for {fname}, got {defects}",
                 )
+            # Corrupt UTF-8 in security.md or locking.md returns a defect instead of UnicodeDecodeError.
+            bad_utf8 = Path(tmp) / "case-bad-utf8"
+            _copy_spec_sandbox(ROOT, bad_utf8)
+            (bad_utf8 / "docs/spec/security.md").write_bytes(b"\xff\xfe\x00")
+            (bad_utf8 / "docs/spec/locking.md").write_bytes(b"\xff\xfe\x00")
+            self.assertTrue(any("UTF-8" in d for d in check_sec01_matrix(bad_utf8)))
+            self.assertTrue(any("UTF-8" in d for d in check_frm18_sync(bad_utf8)))
 
 
 def main(argv: list[str] | None = None) -> int:

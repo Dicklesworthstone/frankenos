@@ -73,8 +73,10 @@ export async function boot(name: Program, setup: Setup, on: Listener, once = fal
   const [module, disk] = await prepare(name);
   let worker: Worker | undefined;
   let stopped = false;
-  const shared = !once && canShare() ? new SharedArrayBuffer(4 + 4096) : undefined;
-  const queue: string[] = [];
+  const SHARED_CAP = 4096;
+  const shared = !once && canShare() ? new SharedArrayBuffer(4 + SHARED_CAP) : undefined;
+  const encoder = new TextEncoder();
+  const queue: Uint8Array[] = [];
   let ready = false;
   // Without shared memory, each new line starts the machine over with everything typed so far, and
   // what has been shown already is left out.
@@ -82,10 +84,10 @@ export async function boot(name: Program, setup: Setup, on: Listener, once = fal
   let shown = { text: 0, trace: 0 };
 
   const send = () => {
-    const line = queue.shift();
-    if (line === undefined || !shared) return;
+    while (queue.length && queue[0]!.length === 0) queue.shift();
+    const bytes = queue.shift();
+    if (!bytes || !shared) return;
     ready = false;
-    const bytes = new TextEncoder().encode(line).subarray(0, 4096);
     new Uint8Array(shared, 4).set(bytes);
     const length = new Int32Array(shared, 0, 1);
     Atomics.store(length, 0, bytes.length);
@@ -129,7 +131,11 @@ export async function boot(name: Program, setup: Setup, on: Listener, once = fal
     type(line) {
       if (stopped) return;
       if (shared) {
-        queue.push(line);
+        const bytes = encoder.encode(line);
+        if (!bytes.length) return;
+        for (let off = 0; off < bytes.length; off += SHARED_CAP) {
+          queue.push(bytes.subarray(off, Math.min(bytes.length, off + SHARED_CAP)));
+        }
         if (ready) send();
       } else {
         history += line;
@@ -162,10 +168,12 @@ export async function run(name: Program, setup: Setup, typed = "", signal?: Abor
   let machine: Running | undefined;
   let clock = 0;
   let over = false;
+  let onAbort: (() => void) | undefined;
   try {
     return await new Promise<Result>((resolve, reject) => {
       const cut = () => resolve({ ...all, ms: performance.now() - from, cut: true });
-      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      onAbort = () => reject(signal?.reason);
+      signal?.addEventListener("abort", onAbort, { once: true });
       clock = window.setTimeout(cut, LIMIT.ms);
       boot(
         name,
@@ -190,6 +198,7 @@ export async function run(name: Program, setup: Setup, typed = "", signal?: Abor
   } finally {
     over = true;
     clearTimeout(clock);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
     machine?.stop();
   }
 }
@@ -210,12 +219,15 @@ export interface Entry {
   hash: string;
 }
 export function entry(record: string): Entry {
+  if (!/^[0-9a-fA-F]{128}$/.test(record)) {
+    throw new Error(`Invalid 64-byte witness record hex (length ${record.length})`);
+  }
   const byte = (i: number) => parseInt(record.slice(i * 2, i * 2 + 2), 16);
   const target = Array.from({ length: 16 }, (_, i) => byte(16 + i));
   const end = target.indexOf(0);
   return {
-    seq: byte(8) | (byte(9) << 8) | (byte(10) << 16),
-    kind: byte(12),
+    seq: (byte(8) | (byte(9) << 8) | (byte(10) << 16) | (byte(11) << 24)) >>> 0,
+    kind: byte(12) | (byte(13) << 8),
     decision: byte(14),
     outcome: byte(15),
     target: String.fromCharCode(...target.slice(0, end < 0 ? 16 : end)),

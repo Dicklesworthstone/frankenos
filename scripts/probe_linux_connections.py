@@ -22,6 +22,16 @@ from contextlib import contextmanager
 from threading import Event, Thread, get_ident
 
 
+def _format_errno(code):
+    return errno.errorcode.get(code, f"ERRNO_{code}")
+
+
+def _errno_name(exc):
+    if exc.errno is None:
+        raise exc
+    return _format_errno(exc.errno)
+
+
 def wait(sock, event):
     watch = select.poll()
     watch.register(sock, event)
@@ -67,7 +77,7 @@ def ask(sock, call):
             return hex(ready[0][1] if ready else 0)
         if call == "error":
             code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-            return errno.errorcode[code] if code else "0"
+            return _format_errno(code) if code else "0"
         if call == "write":
             return str(os.write(sock.fileno(), b"z"))
         name, size = call.split("/")
@@ -79,7 +89,7 @@ def ask(sock, call):
             raise ValueError(call)
         return data.hex() or "eof"
     except OSError as exc:
-        return errno.errorcode[exc.errno]
+        return _errno_name(exc)
 
 
 def observe(family, ending, request, reply, calls):
@@ -173,7 +183,7 @@ def receive(sock, form, flags, buf=None):
     except OSError as exc:
         if buf != b".....":
             raise RuntimeError("error after a partial copy") from exc
-        return errno.errorcode[exc.errno]
+        return _errno_name(exc)
     result = f"{n}/{buf.hex()}"
     if result_flags:
         result += f"/{result_flags:#x}"
@@ -237,15 +247,20 @@ def waited(family, action, form, flags):
 
         old = signal.signal(signal.SIGUSR1, lambda *_: seen.append(True))
         sender = Thread(target=after_prefix)
+        started = False
         signal.alarm(5)
         try:
             sender.start()
+            started = True
             answer = receive(caller, form, flags, buf)
         finally:
-            finished.set()
-            sender.join()
-            signal.alarm(0)
-            signal.signal(signal.SIGUSR1, old)
+            try:
+                finished.set()
+                if started:
+                    sender.join()
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGUSR1, old)
         if errors:
             raise errors[0]
         if buf[:3] != b"abc":
@@ -272,7 +287,7 @@ def writes(family, state, form, flags):
             else:
                 answer = caller.send(b"x", flags)
         except OSError as exc:
-            answer = errno.errorcode[exc.errno]
+            answer = _errno_name(exc)
         finally:
             signal.signal(signal.SIGPIPE, old)
         delivery = "none"
@@ -324,7 +339,7 @@ def copy_fault(family, state, form, flags):
             try:
                 n, control, result_flags, _ = caller.recvmsg_into([first, last], 0, flags)
             except OSError as exc:
-                answer = errno.errorcode[exc.errno]
+                answer = _errno_name(exc)
             else:
                 if control or result_flags:
                     raise RuntimeError("unexpected control data or flags")
@@ -340,6 +355,7 @@ def source(kind):
             peer.sendall(b"abcdefgh")
             if caller.recv(8, socket.MSG_PEEK) != b"abcdefgh":
                 raise RuntimeError("short stream before readv")
+            caller.setblocking(False)
             yield caller.fileno()
         return
     if kind in ("DGRAM", "SEQPACKET"):
@@ -354,6 +370,11 @@ def source(kind):
         fd = os.eventfd(0x1234, os.EFD_NONBLOCK)
     elif kind == "timerfd":
         lib = ctypes.CDLL(None, use_errno=True)
+        lib.timerfd_create.argtypes = (ctypes.c_int, ctypes.c_int)
+        lib.timerfd_create.restype = ctypes.c_int
+        lib.timerfd_settime.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        lib.timerfd_settime.restype = ctypes.c_int
+        ctypes.set_errno(0)
         fd = lib.timerfd_create(time.CLOCK_MONOTONIC, os.O_NONBLOCK)
         if fd < 0:
             raise OSError(ctypes.get_errno(), "timerfd_create")
@@ -363,6 +384,7 @@ def source(kind):
         if kind == "timerfd":
             # One expiration after one nanosecond. No interval.
             spec = (ctypes.c_long * 4)(0, 0, 0, 1)
+            ctypes.set_errno(0)
             if lib.timerfd_settime(fd, 0, spec, None):
                 raise OSError(ctypes.get_errno(), "timerfd_settime")
             wait(fd, select.POLLIN)
@@ -379,11 +401,11 @@ def readv_table():
                 try:
                     answer = str(os.readv(fd, [first, last]))
                 except OSError as exc:
-                    answer = errno.errorcode[exc.errno]
+                    answer = _errno_name(exc)
                 try:
                     left = os.read(fd, 8).hex() or "eof"
                 except OSError as exc:
-                    left = errno.errorcode[exc.errno]
+                    left = _errno_name(exc)
                 yield f"{kind} {size} {answer} {(first + last).hex()} {left}"
 
 

@@ -774,6 +774,18 @@ def _decode_unique(text: str) -> dict:
         raise ValueError(f"malformed JSON: {exc}") from exc
 
 
+def _contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    if isinstance(obj, str):
+        return canary in obj
+    if isinstance(obj, dict):
+        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_canary(item, canary) for item in obj)
+    return False
+
+
 def _expected_case_checks(case_id: str) -> int:
     if case_id in LIVE_INVARIANT_CASES:
         return len(G0_INVARIANTS[case_id.removeprefix("inv-")]["checks"])
@@ -812,6 +824,8 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
     summary = None
     if lines and lines[-1].startswith(SUMMARY_PREFIX):
         summary = decode(lines.pop()[len(SUMMARY_PREFIX):])
+        if _contains_canary(summary, canary):
+            raise ValueError("unredacted g0-invariants canary in summary")
 
     count = len(CASES)
     if not lines:
@@ -856,6 +870,8 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         if not line.startswith(ROW_PREFIX):
             raise ValueError("unexpected g0-invariants row prefix")
         row = decode(line[len(ROW_PREFIX):])
+        if _contains_canary(row, canary):
+            raise ValueError("unredacted g0-invariants canary in row")
         if not isinstance(row, dict) or set(row.keys()) != ROW_KEYS:
             raise ValueError("malformed g0-invariants row keys")
         step = row["step"]
@@ -1339,13 +1355,24 @@ class G0InvariantsEvidenceTests(unittest.TestCase):
         self.assertEqual(judge("\n".join(lines[:-1] + [honest_withheld]), 0, manifest, lane_row), "did not run")
 
     def test_wave4_hardening_controls(self):
-        # 1. Bool-as-int rc=False must fail closed (never treated as rc == 0).
+        # 1. Bool/float/str rc and JSON-escaped canary must fail closed (never treated as rc == 0).
         run_id = "00000000-0000-0000-0000-000000002904"
         tree = "e" * 40
         rc, log, manifest = self._run_live(tree, run_id)
         self.assertEqual(rc, 0, log)
         lane_row = manifest["subjects"][OBLIGATION]
-        self.assertEqual(judge(log, False, manifest, lane_row), "failed")  # type: ignore[arg-type]
+        for bad_rc in (False, True, 0.0, "0"):
+            self.assertEqual(judge(log, bad_rc, manifest, lane_row), "failed")  # type: ignore[arg-type]
+        canary = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+        esc_canary = canary[:32] + ("\\u%04x" % ord(canary[32])) + canary[33:]
+        esc_lines = log.splitlines()
+        first_row = json.loads(esc_lines[0][len(ROW_PREFIX):])
+        esc_row = esc_lines[0].replace(first_row["attempt"], esc_canary, 1)
+        self.assertNotIn(canary, esc_row)
+        self.assertEqual(judge("\n".join([esc_row] + esc_lines[1:]), 0, manifest, lane_row), "failed")
+        esc_sum = esc_lines[-1].replace(first_row["attempt"], esc_canary, 1)
+        self.assertNotIn(canary, esc_sum)
+        self.assertEqual(judge("\n".join(esc_lines[:-1] + [esc_sum]), 0, manifest, lane_row), "failed")
 
         # 2. Trailing corrupted row on orderly rc=2 must fail (never silently popped as truncated).
         self.assertEqual(judge(log + "\nrow=g0-invariants GARBAGE", 2, manifest, lane_row), "failed")

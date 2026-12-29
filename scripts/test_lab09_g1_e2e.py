@@ -351,21 +351,42 @@ def git_tree() -> str:
     return t if proc.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", t) else "unbound"
 
 
+_UNICODE_ESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _bytes_leak_canary(data: bytes, canary: str) -> bool:
+    if not canary or not data:
+        return False
+    if canary.encode("utf-8") in data:
+        return True
+    text = data.decode("utf-8", errors="replace")
+    if canary in text:
+        return True
+    unescaped = _UNICODE_ESC_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    return canary in unescaped
+
+
 def _contains_canary(obj: object, canary: str) -> bool:
     if not canary:
         return False
-    if isinstance(obj, str):
-        return canary in obj
-    if isinstance(obj, dict):
-        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
-    if isinstance(obj, (list, tuple)):
-        return any(_contains_canary(item, canary) for item in obj)
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if canary in cur:
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
     return False
 
 
 def _validate_minimized_payload(payload: dict, out_path: Path, orig_len: int) -> str | None:
-    if not out_path.is_file():
-        return "missing minimized output"
+    if out_path.is_symlink() or not out_path.is_file():
+        return "missing or symlinked minimized output"
     data = out_path.read_bytes()
     if not 0 < len(data) < orig_len:
         return "minimized file did not shrink"
@@ -398,9 +419,17 @@ def _validate_campaign_payload(payload: dict, first_camp: dict | None) -> tuple[
             or not 0 < row["branches_hit"] <= 12
         ):
             return f"invalid {tgt} coverage: {row}", first_camp
+    try:
+        cur_canon = json.dumps(payload, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError):
+        return "non-finite or non-serializable campaign payload", first_camp
     if first_camp is None:
         return None, payload
-    if json.dumps(first_camp, sort_keys=True, allow_nan=False) != json.dumps(payload, sort_keys=True, allow_nan=False):
+    try:
+        prev_canon = json.dumps(first_camp, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError):
+        return "non-finite or non-serializable campaign payload", first_camp
+    if prev_canon != cur_canon:
         return "seeded campaign diverged on repeat", first_camp
     return None, first_camp
 
@@ -419,6 +448,7 @@ def run_e2e(bin_path: Path, tree: str, events_out: Path | None) -> int:
                 ),
                 indent=2,
                 sort_keys=True,
+                allow_nan=False,
             )
         )
         return 2
@@ -446,6 +476,7 @@ def run_e2e(bin_path: Path, tree: str, events_out: Path | None) -> int:
                 ),
                 indent=2,
                 sort_keys=True,
+                allow_nan=False,
             )
         )
         return 2
@@ -476,7 +507,7 @@ def run_e2e(bin_path: Path, tree: str, events_out: Path | None) -> int:
                 env={**os.environ, "FOS_LAB09_G1_CANARY": canary},
             )
             observed = dict(exit=proc.returncode, stdout_sha256=sha256_bytes(proc.stdout))
-            leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
+            leaked = _bytes_leak_canary(proc.stdout, canary) or _bytes_leak_canary(proc.stderr, canary)
             if leaked:
                 raise Invalid("canary leaked")
             if proc.returncode != expected_exit:
@@ -502,7 +533,7 @@ def run_e2e(bin_path: Path, tree: str, events_out: Path | None) -> int:
         except subprocess.TimeoutExpired as exc:
             out_b = exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout or "").encode("utf-8", errors="replace")
             err_b = exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8", errors="replace")
-            leaked = canary.encode() in out_b or canary.encode() in err_b
+            leaked = _bytes_leak_canary(out_b, canary) or _bytes_leak_canary(err_b, canary)
             status = "failed"
             reason = "canary leaked" if leaked else "subject timed out"
         except OSError:
@@ -556,8 +587,8 @@ def run_e2e(bin_path: Path, tree: str, events_out: Path | None) -> int:
     def check_emitted(_payload: dict) -> str | None:
         for fname in emitted_names:
             p = fix_dir / fname
-            if not p.is_file():
-                return f"missing emitted fixture {fname}"
+            if p.is_symlink() or not p.is_file():
+                return f"missing or symlinked emitted fixture {fname}"
             if p.read_bytes() != fixtures[fname]:
                 return f"emitted fixture mismatch on {fname}"
         return None
@@ -774,7 +805,7 @@ def run_e2e(bin_path: Path, tree: str, events_out: Path | None) -> int:
             },
             check_min,
         )
-        min_data = dst.read_bytes() if dst.is_file() else b""
+        min_data = dst.read_bytes() if (dst.is_file() and not dst.is_symlink()) else b""
         exec_case(
             f"g1-replay-minimized-{short}-version",
             ["route-seed", str(dst)],
@@ -826,20 +857,30 @@ def run_e2e(bin_path: Path, tree: str, events_out: Path | None) -> int:
 
     code, summary = reconcile(CASES, events)
     out_path = events_out or (scratch / "events.jsonl")
+    if out_path.is_symlink():
+        summary.update(
+            meta,
+            status="failed",
+            events_path=str(out_path),
+            qualifies_product_integration=False,
+            write_error="refusing symlink output path",
+        )
+        print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
+        return 1
     try:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with out_path.open("x", encoding="utf-8") as fh:
             for ev in events:
-                fh.write(json.dumps(ev, sort_keys=True) + "\n")
+                fh.write(json.dumps(ev, sort_keys=True, allow_nan=False) + "\n")
     except OSError:
         summary.update(meta, events_path=str(out_path), qualifies_product_integration=False, write_error="output unavailable")
         if code != 1:
             summary["status"] = "did-not-run"
             code = 2
-        print(json.dumps(summary, indent=2, sort_keys=True))
+        print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
         return code
     summary.update(meta, events_path=str(out_path), qualifies_product_integration=False)
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
     return code
 
 
@@ -924,12 +965,15 @@ class Lab09G1UnitTests(unittest.TestCase):
         c_fail, s_fail = reconcile(CASES, bad)
         self.assertEqual((c_fail, s_fail["status"], s_fail["cases_failed"]), (1, "failed", 1))
 
-        # Minimized & campaign validators reject bool/float coercion, zero digests, and subtle type drift.
+        # Minimized & campaign validators reject bool/float coercion, zero digests, symlinks, and subtle type drift.
         with tempfile.TemporaryDirectory(prefix="fos-lab09-g1-unit-", dir=os.getenv("BIG_SCRATCH") or None) as tmp:
             out_p = Path(tmp) / "min.bin"
             out_p.write_bytes(b"\x01")
+            sym_p = Path(tmp) / "min_sym.bin"
+            sym_p.symlink_to(out_p)
             good_min = {"minimized_len": 1, "minimized_sha256": sha256_bytes(b"\x01")}
             self.assertIsNone(_validate_minimized_payload(good_min, out_p, 10))
+            self.assertIsNotNone(_validate_minimized_payload(good_min, sym_p, 10))
             self.assertIsNotNone(_validate_minimized_payload(dict(good_min, minimized_len=True), out_p, 10))
             self.assertIsNotNone(_validate_minimized_payload(dict(good_min, minimized_len=1.0), out_p, 10))
             self.assertIsNotNone(_validate_minimized_payload(dict(good_min, minimized_sha256="0" * 64), out_p, 10))
@@ -945,11 +989,18 @@ class Lab09G1UnitTests(unittest.TestCase):
         self.assertIsNone(err1)
         self.assertIsNone(_validate_campaign_payload(dict(camp), saved)[0])
         self.assertIsNotNone(_validate_campaign_payload(dict(camp, extra=True), saved)[0])
+        self.assertIsNotNone(_validate_campaign_payload(dict(camp, extra=float("nan")), None)[0])
         self.assertIsNotNone(_validate_campaign_payload(dict(camp, campaign_digest="0" * 64), None)[0])
         float_branches = dict(camp, ipc_abi={"inputs": 260, "branches_hit": 5, "branches_total": 12.0})
         self.assertIsNotNone(_validate_campaign_payload(float_branches, None)[0])
         self.assertTrue(_contains_canary({"nested": ["ok", "CANARY_SECRET"]}, "CANARY_SECRET"))
         self.assertFalse(_contains_canary({"nested": ["ok"]}, "CANARY_SECRET"))
+        self.assertTrue(_bytes_leak_canary(rb'{"err":"\u0043ANARY_SECRET"}', "CANARY_SECRET"))
+        self.assertFalse(_bytes_leak_canary(b'{"err":"clean"}', "CANARY_SECRET"))
+        deep: object = "CANARY_SECRET"
+        for _ in range(1500):
+            deep = [deep]
+        self.assertTrue(_contains_canary(deep, "CANARY_SECRET"))
 
 
 if __name__ == "__main__":

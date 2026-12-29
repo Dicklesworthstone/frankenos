@@ -58,10 +58,18 @@ export async function ask<T>(module: WebAssembly.Module, op: string, request: Re
     read: supply(new TextEncoder().encode(JSON.stringify({ op, ...request }))),
     write: (to, bytes) => void (said[to] += heard[to].decode(bytes, { stream: true })),
   });
+  said.out += heard.out.decode();
+  said.err += heard.err.decode();
   if (!said.out) throw Error(said.err || `The engine exited ${code}`);
-  const reply = JSON.parse(said.out) as T & { ok: boolean; error?: string };
-  if (!reply.ok) throw Error(reply.error);
-  return { ...reply, ms };
+  const parsed: unknown = JSON.parse(said.out);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw Error("The engine returned a malformed reply");
+  }
+  const reply = parsed as T & { ok: unknown; error?: unknown };
+  if (reply.ok !== true) {
+    throw Error(typeof reply.error === "string" && reply.error ? reply.error : "The engine refused the request");
+  }
+  return { ...(reply as T & { ok: boolean; error?: string }), ms };
 }
 export const call = async <T>(op: string, request: Record<string, unknown> = {}) =>
   ask<T>(await load(), op, request);

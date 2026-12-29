@@ -188,6 +188,26 @@ class Lab14UnitTests(unittest.TestCase):
             self.assertEqual(lab14.judge_history(contract, lost + more, 0)["code"], code)
         self.assertEqual(lab14.judge_history(contract, [{"kind": "restart"}], 0)["status"], "did-not-run")
 
+        # Client projection checks must fail closed when client drops data, drops listed leases,
+        # or reports bool False for dry_run mutations!
+        ev_non_dict = history_by_hand()
+        ev_non_dict[0]["client"] = {"exit": 0, "reply": {"ok": True, "data": None}}
+        self.assertEqual(lab14.judge_history(contract, ev_non_dict, 0)["code"], "PROJECTION_CHANGED")
+
+        ev_empty_list = history_by_hand()
+        ev_empty_list[7]["client"] = {"exit": 0, "reply": {"ok": True, "data": {"leases": []}}}
+        self.assertEqual(lab14.judge_history(contract, ev_empty_list, 0)["code"], "PROJECTION_CHANGED")
+
+        ev_good_list = history_by_hand()
+        ev_good_list[7]["client"] = {"exit": 0, "reply": {"ok": True, "data": {"leases": ev_good_list[7]["answer"]["data"]["items"]}}}
+        self.assertEqual(lab14.judge_history(contract, ev_good_list, 0)["status"], "passed")
+
+        ev_bad_dry = history_by_hand()[:1]
+        ev_bad_dry[0]["ask"]["args"]["dry_run"] = True
+        ev_bad_dry[0]["answer"]["meta"]["dry_run"] = True
+        ev_bad_dry[0]["client"] = {"exit": 0, "reply": {"ok": True, "data": {"dry_run": True, "mutations": False}}}
+        self.assertEqual(lab14.judge_history(contract, ev_bad_dry, 0)["code"], "PROJECTION_CHANGED")
+
     def test_a_verdict_is_for_the_bytes_that_it_names(self) -> None:
         subjects = {name: lab14.sha256_bytes(name.encode()) for name in lab14.SUBJECTS}
         history = {"status": "passed", "transitions": 1}
@@ -201,8 +221,11 @@ class Lab14UnitTests(unittest.TestCase):
                 self.assertIsNotNone(lab14.may_activate(lab14.verdict_for([], history, unknown), unknown))
         fault = {"code": "ENUM_CHANGED", "where": "x", "detail": ""}
         for bad in (lab14.verdict_for([fault], history, subjects), {**verdict, "validator_version": "older"},
-                    lab14.verdict_for([], {"status": "did-not-run", "transitions": 0}, subjects)):
+                    lab14.verdict_for([], {"status": "did-not-run", "transitions": 0}, subjects),
+                    {**verdict, "transitions": True}, {**verdict, "faults": 1}):
             self.assertIsNotNone(lab14.may_activate(bad, subjects))
+        non_hex = {name: "yes" for name in lab14.SUBJECTS}
+        self.assertIsNotNone(lab14.may_activate({**verdict, "subjects": non_hex}, non_hex))
 
     def test_independent_nerve_parser_extracts_lease_methods(self) -> None:
         contract = lab14.parse_nerve_contract_independently(LEASE_NERVE.read_text(encoding="utf-8"))

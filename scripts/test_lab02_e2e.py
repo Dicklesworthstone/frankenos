@@ -76,7 +76,8 @@ class PyChooser:
         self.next_spin_key = (1 << 64) - 1
         self.demotion_steps = []
         if mode == "pct":
-            if depth not in (1, 2) or max_steps < 1:
+            if (type(depth) is not int or depth not in (1, 2)
+                    or type(max_steps) is not int or max_steps < 1):
                 raise ValueError("invalid PCT parameters")
             for _ in range(depth - 1):
                 self.demotion_steps.append(1 + (next(self.stream) % max_steps))
@@ -632,6 +633,33 @@ class StopCase(Exception):
     """The failed or missing observation was already logged."""
 
 
+def _exact_equal(left, right):
+    """Exact-type structural equality (rejects False == 0, True == 1, 1 == 1.0, and NaN)."""
+    stack = [(left, right)]
+    while stack:
+        a, b = stack.pop()
+        if a.__class__ is not b.__class__:
+            return False
+        if isinstance(a, dict):
+            if len(a) != len(b):
+                return False
+            b_by_typed_key = {(k.__class__, k): v for k, v in b.items()}
+            if len(b_by_typed_key) != len(a):
+                return False
+            for k, v in a.items():
+                tk = (k.__class__, k)
+                if tk not in b_by_typed_key:
+                    return False
+                stack.append((v, b_by_typed_key[tk]))
+        elif isinstance(a, (list, tuple)):
+            if len(a) != len(b):
+                return False
+            stack.extend(zip(a, b))
+        elif a != b:
+            return False
+    return True
+
+
 class Attempt:
     def __init__(self, run, number, case, tree):
         self.key = {"run": run, "attempt": number, "case": case}
@@ -648,7 +676,7 @@ class Attempt:
                               **fields)), flush=True)
 
     def check(self, reason, expected, observed, *, missing=False, line=None, **fields):
-        if missing or observed != expected:
+        if missing or not _exact_equal(observed, expected):
             self.status = "unrun" if missing else "failed"
             self.first = {"step": self.step + 1, "reason": reason, "line": line}
         self.event("check", reason=reason, expected=expected, observed=observed,
@@ -711,12 +739,16 @@ class Attempt:
                    line=first_difference(expected, trace), lines=len(trace.splitlines()),
                    missing=not trace and not record.returncode)
         if profile == "pct":
-            summary_row = trace.decode("utf-8", errors="replace").splitlines()[-1]
+            trace_lines = trace.decode("utf-8", errors="replace").splitlines()
+            summary_row = trace_lines[-1] if trace_lines else ""
             rates = dict(re.findall(r"(holdback_uniform|holdback_pct|depth2_uniform|depth2_pct)=(\d+/\d+)", summary_row))
-            parsed_rates = {
-                k: round(int(v.split("/")[0]) / int(v.split("/")[1]), 4)
-                for k, v in rates.items()
-            }
+            parsed_rates = {}
+            for k, v in rates.items():
+                num_s, den_s = v.split("/", 1)
+                num, den = int(num_s), int(den_s)
+                if den <= 0:
+                    self.check("pct detection rates", "positive denominator", {k: v})
+                parsed_rates[k] = round(num / den, 4)
             self.event("pct_detection_rates", counts=rates, rates=parsed_rates,
                        replay_uniform="fos-lab pct # uniform seeds 0..256",
                        replay_pct="fos-lab pct # pct d=2 K=32 seeds 0..192 (n=2) and 0..384 (n=4)")
@@ -762,14 +794,20 @@ def reconcile(terminals):
     remaining = {(case, attempt) for case in CASES for attempt in (1, 2)}
     failed, unrun = set(), set()
     invalid = 0
-    for case, attempt, status in terminals:
-        key = (case, attempt)
-        if type(attempt) is not int or key not in remaining or status not in ("passed", "failed", "unrun"):
+    for row in terminals:
+        if not isinstance(row, tuple) or len(row) != 3:
             invalid += 1
-            if case in CASES:
+            continue
+        case, attempt, status = row
+        if (not isinstance(case, str) or type(attempt) is not int
+                or not isinstance(status, str)
+                or (case, attempt) not in remaining
+                or status not in ("passed", "failed", "unrun")):
+            invalid += 1
+            if isinstance(case, str) and case in CASES:
                 failed.add(case)
             continue
-        remaining.remove(key)
+        remaining.remove((case, attempt))
         if status == "failed":
             failed.add(case)
         elif status == "unrun":
@@ -869,6 +907,15 @@ class Lab02UnitTests(unittest.TestCase):
         self.assertEqual(code_m, 2)
         self.assertEqual(sum_m["unrun"], 1)
 
+        # Unhashable case, non-string status, malformed tuple, duplicate, and foreign case must fail closed cleanly.
+        for bad_row in (([CASES[0]], 1, "passed"), (CASES[0], 1, ["passed"]), ("only-two", 1), ("foreign", 1, "passed")):
+            code_bad, sum_bad = reconcile([bad_row, *good[1:]])
+            self.assertEqual(code_bad, 1, bad_row)
+            self.assertGreaterEqual(sum_bad["invalid_terminals"], 1, bad_row)
+        code_dup, sum_dup = reconcile([*good, good[0]])
+        self.assertEqual(code_dup, 1)
+        self.assertEqual(sum_dup["invalid_terminals"], 1)
+
     def test_fresh_objects_timeout_fails_closed_while_oserror_reports_unrun(self):
         from unittest import mock
 
@@ -906,6 +953,22 @@ class Lab02UnitTests(unittest.TestCase):
         t2, acc2 = object_trace("a" * 40, seed, inputs)
         self.assertEqual((t1, acc1), (t2, acc2))
         self.assertGreater(acc1, 0)
+
+        # PyChooser rejects bool-as-int depth/max_steps; Attempt.check enforces exact types (False != 0, True != 1).
+        self.assertEqual(len(PyChooser("pct", 0, depth=2, max_steps=4).demotion_steps), 1)
+        with self.assertRaises(ValueError):
+            PyChooser("pct", 0, depth=True, max_steps=4)
+        with self.assertRaises(ValueError):
+            PyChooser("pct", 0, depth=2, max_steps=True)
+        self.assertTrue(_exact_equal({"exit": 0, "passed": 1}, {"exit": 0, "passed": 1}))
+        self.assertFalse(_exact_equal({"exit": False}, {"exit": 0}))
+        self.assertFalse(_exact_equal({"passed": True}, {"passed": 1}))
+        att = Attempt("run-1", 1, CASES[0], "a" * 40)
+        from unittest import mock
+        with mock.patch("builtins.print"):
+            with self.assertRaises(StopCase):
+                att.check("type-strict", {"exit": 0}, {"exit": False})
+        self.assertEqual(att.status, "failed")
 
 
 def main(argv=None):

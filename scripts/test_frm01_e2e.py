@@ -86,6 +86,39 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+_UNICODE_ESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _bytes_leak_canary(data: bytes, canary: str) -> bool:
+    if not canary or not data:
+        return False
+    if canary.encode("utf-8") in data:
+        return True
+    text = data.decode("utf-8", errors="replace")
+    if canary in text:
+        return True
+    unescaped = _UNICODE_ESC_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    return canary in unescaped
+
+
+def _obj_contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if canary in cur:
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
 def source_tree() -> str:
     if not (ROOT / ".git").exists():
         tree = os.environ.get("FOS_SOURCE_TREE", "")
@@ -202,9 +235,9 @@ def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
         if case_id.endswith("-" + mutation):
             return None if payload.get("error_code") == error else f"expected {error}"
     checks: dict[str, Callable[[dict[str, object]], bool]] = {
-        "fos-ytk-bootinfo-x86_64-4k-valid": lambda p: p.get("status") == "passed" and p.get("roundtrip_exact") is True and p.get("page_granule") == 4096,
-        "fos-ytk-bootinfo-aarch64-4k-valid": lambda p: p.get("status") == "passed" and p.get("roundtrip_exact") is True and p.get("page_granule") == 4096,
-        "fos-ytk-bootinfo-aarch64-16k-valid": lambda p: p.get("status") == "passed" and p.get("roundtrip_exact") is True and p.get("page_granule") == 16384,
+        "fos-ytk-bootinfo-x86_64-4k-valid": lambda p: p.get("status") == "passed" and p.get("roundtrip_exact") is True and type(p.get("page_granule")) is int and p.get("page_granule") == 4096,
+        "fos-ytk-bootinfo-aarch64-4k-valid": lambda p: p.get("status") == "passed" and p.get("roundtrip_exact") is True and type(p.get("page_granule")) is int and p.get("page_granule") == 4096,
+        "fos-ytk-bootinfo-aarch64-16k-valid": lambda p: p.get("status") == "passed" and p.get("roundtrip_exact") is True and type(p.get("page_granule")) is int and p.get("page_granule") == 16384,
         "fos-ytk-bootinfo-x86_64-16k-refused": lambda p: p.get("error_code") == "UnsupportedGranule",
         "fos-ytk-bootinfo-overlap-reserved-usable-x86_64": lambda p: p.get("error_code") == "OverlappingReservedAndAllocatable",
         "fos-ytk-bootinfo-overlap-reserved-usable-aarch64": lambda p: p.get("error_code") == "OverlappingReservedAndAllocatable",
@@ -229,6 +262,8 @@ def validate_case(case_id: str, payload: dict[str, object]) -> str | None:
 
 
 def run_e2e(events_path: Path | None, lane: str) -> int:
+    if events_path is not None and events_path.is_symlink():
+        raise Invalid("refusing symlink events path")
     run_id = f"frm01-{uuid.uuid4().hex[:8]}"
     attempt = "attempt-1"
     tree = source_tree()
@@ -240,19 +275,28 @@ def run_e2e(events_path: Path | None, lane: str) -> int:
         env = os.environ.copy()
         env["FOS_FRM01_ENTROPY_CANARY"] = canary
         t0 = time.monotonic()
-        proc = subprocess.run(
-            [sys.executable, "-IB", str(CHECKER_SCRIPT), *cli_args],
-            cwd=str(ROOT),
-            capture_output=True,
-            env=env,
-            check=False,
-            timeout=30,
-        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-IB", str(CHECKER_SCRIPT), *cli_args],
+                cwd=str(ROOT),
+                capture_output=True,
+                env=env,
+                check=False,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired as exc:
+            out_b = exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout or "").encode("utf-8", errors="replace")
+            err_b = exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8", errors="replace")
+            if _bytes_leak_canary(out_b, canary) or _bytes_leak_canary(err_b, canary):
+                raise Invalid("canary leaked") from exc
+            raise
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
+        leaked = _bytes_leak_canary(proc.stdout, canary) or _bytes_leak_canary(proc.stderr, canary)
         payload: dict[str, object] | None = None
         try:
             parsed = decode(proc.stdout)
+            if _obj_contains_canary(parsed, canary):
+                leaked = True
             if isinstance(parsed, dict):
                 payload = parsed
         except (Invalid, Unavailable):
@@ -305,13 +349,15 @@ def run_e2e(events_path: Path | None, lane: str) -> int:
         )
 
     out_events = events_path or (scratch / "events.jsonl")
+    if out_events.is_symlink():
+        raise Invalid("refusing symlink events path")
     out_events.parent.mkdir(parents=True, exist_ok=True)
     with out_events.open("x", encoding="utf-8") as fh:
         for ev in events:
-            fh.write(json.dumps(ev, sort_keys=True) + "\n")
+            fh.write(json.dumps(ev, sort_keys=True, allow_nan=False) + "\n")
     with out_events.open("rb") as fh:
         saved = [decode(line) for line in fh]
-    if json.dumps(saved, sort_keys=True) != json.dumps(events, sort_keys=True):
+    if json.dumps(saved, sort_keys=True, allow_nan=False) != json.dumps(events, sort_keys=True, allow_nan=False):
         raise Invalid("event log differs from child observations")
     reconciliation = reconcile_events(saved, run_id, tree)
 
@@ -339,7 +385,7 @@ def run_e2e(events_path: Path | None, lane: str) -> int:
         "reconciliation": reconciliation,
         "events_path": str(out_events),
     }
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
     return exit_code
 
 
@@ -369,6 +415,37 @@ class Frm01UnitTests(unittest.TestCase):
         for malformed in (b'{"exit":0,"exit":1}', b'{"arch":"x86_64","arch":"aarch64"}'):
             with self.assertRaises(Invalid):
                 decode(malformed)
+        # Positive + planted-negative: exact int page_granule (reject float coercion), Unicode-escaped
+        # and nested-object canary leak detection, and symlink events path refusal.
+        valid_payload: dict[str, object] = {
+            "unit": "fos-ytk",
+            "evidence_class": "Simulated+Static",
+            "arch": "x86_64",
+            "bootinfo_sha256": "a" * 64,
+            "status": "passed",
+            "roundtrip_exact": True,
+            "page_granule": 4096,
+        }
+        self.assertIsNone(validate_case("fos-ytk-bootinfo-x86_64-4k-valid", valid_payload))
+        self.assertIsNotNone(
+            validate_case("fos-ytk-bootinfo-x86_64-4k-valid", dict(valid_payload, page_granule=4096.0))
+        )
+        valid_16k = dict(valid_payload, arch="aarch64", page_granule=16384)
+        self.assertIsNone(validate_case("fos-ytk-bootinfo-aarch64-16k-valid", valid_16k))
+        self.assertIsNotNone(
+            validate_case("fos-ytk-bootinfo-aarch64-16k-valid", dict(valid_16k, page_granule=16384.0))
+        )
+        canary = "CANARY_FRM01_abcdef1234"
+        escaped_bytes = rb'{"note":"\u0043ANARY_FRM01_abcdef1234"}'
+        self.assertTrue(_bytes_leak_canary(escaped_bytes, canary))
+        self.assertFalse(_bytes_leak_canary(b'{"note":"clean"}', canary))
+        self.assertTrue(_obj_contains_canary({"a": [1, {"k": canary}]}, canary))
+        self.assertFalse(_obj_contains_canary({"a": [1, {"k": "clean"}]}, canary))
+        with tempfile.TemporaryDirectory(prefix="frm01-sym-") as tmp:
+            sym = Path(tmp) / "events.jsonl"
+            sym.symlink_to(Path(tmp) / "target.jsonl")
+            with self.assertRaises(Invalid):
+                run_e2e(sym, "readiness-fixtures")
 
     def test_fos_ytk_single_protected_transfer_and_image_owners(self) -> None:
         for arch, granule in LAYOUTS:
@@ -655,14 +732,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return run_e2e(args.events, args.lane)
     except (Invalid, Unavailable):
-        print(json.dumps({"status": "failed", "reason": "invalid evidence", "qualifies_qemu_boot": False}))
+        print(json.dumps({"status": "failed", "reason": "invalid evidence", "qualifies_qemu_boot": False}, allow_nan=False))
         return 1
     except subprocess.TimeoutExpired:
-        print(json.dumps({"status": "failed", "reason": "checker timed out", "qualifies_qemu_boot": False}))
+        print(json.dumps({"status": "failed", "reason": "checker timed out", "qualifies_qemu_boot": False}, allow_nan=False))
         return 1
     except (OSError, subprocess.SubprocessError):
         print(json.dumps({"status": "did-not-run", "reason": "checker or new evidence path unavailable",
-                          "qualifies_qemu_boot": False}))
+                          "qualifies_qemu_boot": False}, allow_nan=False))
         return 2
 
 

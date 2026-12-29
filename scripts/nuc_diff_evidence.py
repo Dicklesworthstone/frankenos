@@ -367,6 +367,18 @@ def _decode_unique(text: str) -> dict:
         raise ValueError(f"invalid JSON: {exc}") from exc
 
 
+def _contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    if isinstance(obj, str):
+        return canary in obj
+    if isinstance(obj, dict):
+        return any(_contains_canary(k, canary) or _contains_canary(v, canary) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_canary(item, canary) for item in obj)
+    return False
+
+
 def _run_bin(binary: Path, args: list[str], canary: str, timeout: int = 300) -> tuple[int, dict | None, bool, str]:
     resolved = binary.resolve()
     bin_str = str(resolved)
@@ -397,6 +409,8 @@ def _run_bin(binary: Path, args: list[str], canary: str, timeout: int = 300) -> 
             # Only one disposition is allowed. An earlier error followed
             # by a valid-looking last line is not a successful run.
             payload = _decode_unique(proc.stdout)
+            if _contains_canary(payload, canary):
+                leaked = True
         except (ValueError, RecursionError):
             payload = None
     return proc.returncode, payload, leaked, combined
@@ -404,6 +418,8 @@ def _run_bin(binary: Path, args: list[str], canary: str, timeout: int = 300) -> 
 
 def _check_cargo_harness(log: str, rc: int | None) -> str:
     """Verify the remote RCH cargo test harness executed exactly refine_e2e_harness_passes_controls."""
+    if rc is not None and type(rc) is not int:
+        return "failed"
     if (
         re.search(r"(?m)^test .+ \.\.\. (?:FAILED|ignored)\b", log)
         or re.search(r"(?m)^(?:failures:|error: test failed|test result: FAILED\.)", log)
@@ -539,6 +555,8 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
     summary = None
     if lines and lines[-1].startswith(SUMMARY_PREFIX):
         summary = decode(lines.pop()[len(SUMMARY_PREFIX):])
+        if _contains_canary(summary, canary):
+            raise ValueError("unredacted nuc-diff canary in summary")
 
     count = len(CASES)
     if not lines:
@@ -580,6 +598,8 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
         if not line.startswith(ROW_PREFIX):
             raise ValueError("unexpected nuc-diff row prefix")
         row = decode(line[len(ROW_PREFIX):])
+        if _contains_canary(row, canary):
+            raise ValueError("unredacted nuc-diff canary in row")
         if not isinstance(row, dict) or set(row.keys()) != ROW_KEYS:
             raise ValueError("malformed nuc-diff row keys")
         step = row["step"]
@@ -727,6 +747,8 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
 def judge(log: str, rc: int | None, expected: dict, lane_row: dict) -> str:
     """Three-state landing-gate verifier callable for `NUC.01/02 differential`."""
     if lane_row.get("embedding") != EMBEDDING or lane_row.get("target") != TARGET:
+        return "failed"
+    if rc is not None and type(rc) is not int:
         return "failed"
     interrupted = rc is None or rc in (102, 103, 120, 124) or rc < 0
     if rc != 0 and not interrupted:
@@ -1349,9 +1371,22 @@ class NucDiffEvidenceTests(unittest.TestCase):
         # Foreign run / tree -> failed.
         self.assertEqual(judge(valid_log, 0, dict(manifest, run="00000000-0000-0000-0000-00000000ffff"), lane), "failed")
         self.assertEqual(judge(valid_log, 0, dict(manifest, base="b" * 40), lane), "failed")
-        # Leaked canary -> failed.
+        # Leaked canary (raw or JSON-escaped) and non-int/bool rc -> failed.
         canary = hashlib.sha256(manifest["run"].encode("utf-8")).hexdigest()
         self.assertEqual(judge(valid_log + canary + "\n", 0, manifest, lane), "failed")
+        for bad_rc in (False, True, 0.0, "0"):
+            self.assertEqual(judge(valid_log, bad_rc, manifest, lane), "failed")  # type: ignore[arg-type]
+            self.assertEqual(_check_cargo_harness(valid_log, bad_rc), "failed")  # type: ignore[arg-type]
+        esc_canary = canary[:32] + ("\\u%04x" % ord(canary[32])) + canary[33:]
+        esc_row_log = valid_log.replace(f'"attempt": "{rows[0]["attempt"]}"', f'"attempt": "{esc_canary}"', 1)
+        self.assertNotIn(canary, esc_row_log)
+        self.assertEqual(judge(esc_row_log, 0, manifest, lane), "failed")
+        esc_sum_log = valid_log.replace(
+            SUMMARY_PREFIX + json.dumps(summary, sort_keys=True),
+            SUMMARY_PREFIX + json.dumps(summary, sort_keys=True).replace(summary["attempt"], esc_canary, 1),
+        )
+        self.assertNotIn(canary, esc_sum_log)
+        self.assertEqual(judge(esc_sum_log, 0, manifest, lane), "failed")
 
         # Canary leak paired with child exit code 2 must record failure (exit 1), never unrun (exit 2).
         import contextlib

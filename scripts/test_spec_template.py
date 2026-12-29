@@ -228,12 +228,12 @@ def check_links(root, path, text, anchor_cache=None):
     defects = []
     cache = {} if anchor_cache is None else anchor_cache
     for target in LINK.findall(text):
-        if re.match(r"[a-z]+:", target):
+        if re.match(r"(?:https?|mailto):", target, re.I):
             continue
         file_part, _, anchor = target.partition("#")
         dest = path.parent / file_part if file_part else path
         name = f"{path.relative_to(root)} -> {target}"
-        if Path(file_part).is_absolute() or not local_file(root, dest):
+        if re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:", target) or Path(file_part).is_absolute() or not local_file(root, dest):
             defects.append(f"broken link {name}")
         elif anchor and dest.suffix == ".md":
             resolved = dest.resolve()
@@ -426,11 +426,22 @@ def discover_packages(root):
         ws = root_data.get("workspace")
         if isinstance(ws, dict) and "package" not in root_data:
             virtual_manifests.append("Cargo.toml")
-            for member in ws.get("members", []):
-                if isinstance(member, str):
-                    root_members.add(member.rstrip("/"))
-                    if not local_file(root, root / member / "Cargo.toml"):
+            ws_members = ws.get("members", [])
+            if not isinstance(ws_members, list):
+                defects.append("Cargo.toml: malformed workspace members")
+            else:
+                for member in ws_members:
+                    if not isinstance(member, str) or not member.strip():
+                        defects.append(f"Cargo.toml: invalid workspace member {member!r}")
+                        continue
+                    if Path(member).is_absolute():
+                        defects.append(f"Cargo.toml: workspace member escapes checkout {member}")
+                        continue
+                    member_manifest = root / member / "Cargo.toml"
+                    if not local_file(root, member_manifest):
                         defects.append(f"Cargo.toml: missing workspace member {member}")
+                        continue
+                    root_members.add(member_manifest.parent.resolve().relative_to(root).as_posix())
 
     crates_dir = root / "crates"
     if crates_dir.is_symlink():
@@ -478,16 +489,27 @@ def discover_packages(root):
         has_ws = isinstance(data.get("workspace"), dict)
         if has_ws and not has_pkg:
             virtual_manifests.append(rel.as_posix())
-            for member in data["workspace"].get("members", []):
-                if isinstance(member, str):
-                    m_rel = (manifest.parent / member).resolve()
-                    if m_rel.is_relative_to(root):
-                        m_posix = m_rel.relative_to(root).as_posix()
-                        nested_ws_members.add(m_posix)
-                        if not local_file(root, root / m_posix / "Cargo.toml"):
-                            defects.append(f"{rel.as_posix()}: missing virtual member {member}")
+            nested_members = data["workspace"].get("members", [])
+            if not isinstance(nested_members, list):
+                defects.append(f"{rel.as_posix()}: malformed workspace members")
+                continue
+            for member in nested_members:
+                if not isinstance(member, str) or not member.strip():
+                    defects.append(f"{rel.as_posix()}: invalid virtual member {member!r}")
+                    continue
+                if Path(member).is_absolute():
+                    defects.append(f"{rel.as_posix()}: workspace member escapes checkout {member}")
+                    continue
+                raw_member = manifest.parent / member
+                m_rel = raw_member.resolve()
+                if m_rel.is_relative_to(root):
+                    m_posix = m_rel.relative_to(root).as_posix()
+                    if not local_file(root, raw_member / "Cargo.toml"):
+                        defects.append(f"{rel.as_posix()}: missing virtual member {member}")
                     else:
-                        defects.append(f"{rel.as_posix()}: workspace member escapes checkout {member}")
+                        nested_ws_members.add(m_posix)
+                else:
+                    defects.append(f"{rel.as_posix()}: workspace member escapes checkout {member}")
             continue
         parsed_entries.append((rel, rel_dir, manifest, data, has_pkg, has_ws))
 
@@ -614,11 +636,17 @@ def load_unsafe_registries(root):
     else:
         try:
             data = tomllib.loads(allow_path.read_text("utf-8"))
-            for row in data.get("crates", []):
-                allow_map.setdefault(row["package"], []).append(
-                    (row["target_kind"], row["target_name"], row["category"])
-                )
-        except (tomllib.TOMLDecodeError, KeyError, UnicodeDecodeError):
+            rows = data.get("crates", [])
+            if not isinstance(rows, list):
+                raise TypeError("crates must be a list")
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise TypeError("crate row must be a table")
+                pkg, tkind, tname, cat = row["package"], row["target_kind"], row["target_name"], row["category"]
+                if any(not isinstance(v, str) or not v.strip() for v in (pkg, tkind, tname, cat)):
+                    raise TypeError("crate row fields must be non-empty strings")
+                allow_map.setdefault(pkg, []).append((tkind, tname, cat))
+        except (tomllib.TOMLDecodeError, KeyError, TypeError, UnicodeDecodeError):
             defects.append("registries/unsafe-crates.toml: malformed unsafe allowlist")
 
     ledger_path = root / "registries/unsafe_ledger.toml"
@@ -627,9 +655,14 @@ def load_unsafe_registries(root):
     else:
         try:
             data = tomllib.loads(ledger_path.read_text("utf-8"))
-            for row in data.get("sites", []):
+            rows = data.get("sites", [])
+            if not isinstance(rows, list):
+                raise TypeError("sites must be a list")
+            for row in rows:
+                if not isinstance(row, dict) or not isinstance(row["package"], str) or not row["package"].strip():
+                    raise TypeError("site row package must be a non-empty string")
                 ledger_counts[row["package"]] += 1
-        except (tomllib.TOMLDecodeError, KeyError, UnicodeDecodeError):
+        except (tomllib.TOMLDecodeError, KeyError, TypeError, UnicodeDecodeError):
             defects.append("registries/unsafe_ledger.toml: malformed unsafe ledger")
 
     return allow_map, ledger_counts, defects
@@ -792,7 +825,7 @@ def check_package_contracts(root, packages, inv_rows, allow_map, ledger_counts, 
 
                 # Grants reason check.
                 grants_val = fields.get("grants", "")
-                if grants_val and "none" not in grants_val.lower() and "reason:" not in grants_val.lower():
+                if grants_val and not re.search(r"\bnone\b", grants_val, re.I) and "reason:" not in grants_val.lower():
                     pkg_defects.append(f"{rel_dir}: CONTRACT.md Grants must state reason for each grant")
 
                 # Effects check.
@@ -901,6 +934,28 @@ def check_package_contracts(root, packages, inv_rows, allow_map, ledger_counts, 
     return coverage, defects
 
 
+def _reject_json_constant(token):
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _load_strict_json_object(raw):
+    def _unique_pairs(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("expected JSON object")
+    return parsed
+
+
 def reconcile_compiled_packages(root, packages, *, workspace_only=False):
     """Reconcile source packages against offline `cargo metadata` graphs.
 
@@ -924,7 +979,7 @@ def reconcile_compiled_packages(root, packages, *, workspace_only=False):
             "--format-version", "1", "--manifest-path", str(manifest),
         ]
         try:
-            proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60)
+            proc = subprocess.run(cmd, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False)
         except (OSError, subprocess.TimeoutExpired):
             defects.append(f"{manifest.relative_to(root).as_posix()}: cargo metadata timed out or unavailable")
             continue
@@ -932,11 +987,11 @@ def reconcile_compiled_packages(root, packages, *, workspace_only=False):
             defects.append(f"{manifest.relative_to(root).as_posix()}: cargo metadata failed")
             continue
         try:
-            meta = json.loads(proc.stdout)
-            pkg_list = meta.get("packages", [])
-            if not isinstance(pkg_list, list):
+            meta = _load_strict_json_object(proc.stdout)
+            if "packages" not in meta or not isinstance(meta["packages"], list):
                 raise ValueError("packages must be a list")
-        except (json.JSONDecodeError, ValueError, AttributeError):
+            pkg_list = meta["packages"]
+        except (ValueError, AttributeError):
             defects.append(f"{manifest.relative_to(root).as_posix()}: cargo metadata produced invalid JSON")
             continue
         for pkg_meta in pkg_list:
@@ -948,12 +1003,17 @@ def reconcile_compiled_packages(root, packages, *, workspace_only=False):
             if not isinstance(mpath_raw, str):
                 defects.append(f"{manifest.relative_to(root).as_posix()}: missing manifest_path for {pname}")
                 continue
-            resolved_mpath = Path(mpath_raw).resolve()
-            if not resolved_mpath.is_relative_to(root):
+            raw_mpath = Path(mpath_raw)
+            resolved_mpath = raw_mpath.resolve()
+            if not resolved_mpath.is_relative_to(root) or not local_file(root, raw_mpath):
                 defects.append(f"{manifest.relative_to(root).as_posix()}: cargo metadata manifest escapes checkout for {pname}")
                 continue
+            raw_deps = pkg_meta.get("dependencies", [])
+            if not isinstance(raw_deps, list):
+                defects.append(f"{manifest.relative_to(root).as_posix()}: malformed dependencies list for {pname}")
+                continue
             deps = sorted({
-                d["name"] for d in pkg_meta.get("dependencies", [])
+                d["name"] for d in raw_deps
                 if isinstance(d, dict) and isinstance(d.get("name"), str) and d.get("kind") in (None, "build")
             })
             compiled[pname] = dict(
@@ -1276,9 +1336,10 @@ class SpecTemplate(unittest.TestCase):
         outside = self.tmp.parent / "outside.md"
         outside.write_text("# External file\n", "utf-8")
         index = self.tmp / SPEC_DIR / "README.md"
-        for target in ("../../../outside.md", str(outside)):
+        for target in ("../../../outside.md", str(outside), f"file://{outside}", "data:text/plain,evil"):
             self.assertEqual(check_links(self.tmp, index, f"[outside]({target})"),
                              [f"broken link docs/spec/README.md -> {target}"])
+        self.assertEqual(check_links(self.tmp, index, "[ok](https://example.org/spec)"), [])
 
     def test_missing_anchor_is_detected(self):
         defects = self.judge("break plan anchor", f"{SPEC_DIR}/registries.md",
@@ -1542,16 +1603,49 @@ class SpecTemplate(unittest.TestCase):
         _, defects = check_tree(no_gate)
         self.assertIn("scripts/landing_gate.py: missing or unreadable standalone root inventory", defects)
 
-        # 6. reconcile_compiled_packages fails closed on TimeoutExpired and invalid JSON.
+        # 6. reconcile_compiled_packages fails closed on TimeoutExpired, non-strict JSON (NaN/dup/deep),
+        #    missing packages key, malformed dependencies (None/int), and symlinked manifest_path.
         pkgs, _, _, _, _ = discover_packages(self.tmp)
         with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd=["cargo"], timeout=60)):
             _, comp_defects = reconcile_compiled_packages(self.tmp, pkgs, workspace_only=True)
         self.assertIn("Cargo.toml: cargo metadata timed out or unavailable", comp_defects)
 
-        bad_json_proc = subprocess.CompletedProcess(["cargo"], 0, "{not-json", "")
-        with mock.patch.object(subprocess, "run", return_value=bad_json_proc):
+        for bad_stdout in (
+            "{not-json",
+            '{"packages": [], "packages": []}',
+            '{"packages": [NaN]}',
+            "{}",
+            "{" * 5000,
+        ):
+            bad_json_proc = subprocess.CompletedProcess(["cargo"], 0, bad_stdout, "")
+            with mock.patch.object(subprocess, "run", return_value=bad_json_proc):
+                _, comp_defects = reconcile_compiled_packages(self.tmp, pkgs, workspace_only=True)
+            self.assertIn("Cargo.toml: cargo metadata produced invalid JSON", comp_defects, bad_stdout[:24])
+
+        null_deps_proc = subprocess.CompletedProcess(
+            ["cargo"], 0,
+            json.dumps({"packages": [{"name": "fos-seam", "manifest_path": str(self.tmp / "crates/lab/fos-seam/Cargo.toml"), "dependencies": None}]}),
+            "",
+        )
+        with mock.patch.object(subprocess, "run", return_value=null_deps_proc):
             _, comp_defects = reconcile_compiled_packages(self.tmp, pkgs, workspace_only=True)
-        self.assertIn("Cargo.toml: cargo metadata produced invalid JSON", comp_defects)
+        self.assertIn("Cargo.toml: malformed dependencies list for fos-seam", comp_defects)
+
+        # 7. Malformed unsafe registries fail closed cleanly instead of crashing with TypeError.
+        bad_reg = self.tmp.parent / "bad-unsafe-reg"
+        copy_tree(bad_reg)
+        (bad_reg / "registries/unsafe-crates.toml").write_text('crates = [123]\n', "utf-8")
+        (bad_reg / "registries/unsafe_ledger.toml").write_text('sites = "bad"\n', "utf-8")
+        _, _, reg_defects = load_unsafe_registries(bad_reg)
+        self.assertIn("registries/unsafe-crates.toml: malformed unsafe allowlist", reg_defects)
+        self.assertIn("registries/unsafe_ledger.toml: malformed unsafe ledger", reg_defects)
+
+        # 8. Malformed non-list workspace members fail closed cleanly.
+        bad_ws = self.tmp.parent / "bad-ws-members"
+        copy_tree(bad_ws)
+        (bad_ws / "Cargo.toml").write_text('[workspace]\nmembers = "crates/lab/fos-seam"\n', "utf-8")
+        _, _, _, _, ws_defects = discover_packages(bad_ws)
+        self.assertIn("Cargo.toml: malformed workspace members", ws_defects)
 
 
 if __name__ == "__main__":
@@ -1564,6 +1658,6 @@ if __name__ == "__main__":
             )
         except (OSError, UnicodeError):
             found_summary, found = dict(evidence="Static"), ["unreadable or invalid UTF-8 input"]
-        print(json.dumps(dict(found_summary, defects=found), indent=1))
+        print(json.dumps(dict(found_summary, defects=found), indent=1, allow_nan=False))
         sys.exit(1 if found else 0)
     unittest.main()

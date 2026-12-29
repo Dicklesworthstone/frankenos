@@ -46,6 +46,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -402,7 +403,7 @@ def record_stock_linux_pair(census_path: Path = ABI_CENSUS) -> dict[str, Any]:
     if isa not in ("x86_64", "aarch64"):
         raise RecorderUnavailableError(f"unsupported Linux ISA: {isa}")
 
-    census = json.loads(census_path.read_text(encoding="utf-8"))
+    census = _strict_json_loads(census_path.read_text(encoding="utf-8"))
     census_syscalls: dict[str, int] = census[isa]["syscalls"]
 
     strace_ver_proc = subprocess.run(
@@ -443,7 +444,7 @@ def record_stock_linux_pair(census_path: Path = ABI_CENSUS) -> dict[str, Any]:
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
             if proc.returncode != 0 or not probe_out.is_file() or not strace_log.is_file():
                 raise RuntimeError(f"probe child run {run_idx} failed rc={proc.returncode}: {proc.stderr[:400]}")
-            data = json.loads(probe_out.read_text(encoding="utf-8"))
+            data = _strict_json_loads(probe_out.read_text(encoding="utf-8"))
             strace_text = strace_log.read_text(encoding="utf-8", errors="replace")
             raw_events = parse_strace_events(strace_text)
 
@@ -527,9 +528,14 @@ def verify_sentinel_observation(obs: dict[str, Any]) -> tuple[bool, str | None, 
     (e.g. `0xA5`), invokes one Linux syscall, and records the observed bytes.
     Changed offsets and stride are derived purely from black-box byte diffs!
     """
+    if not isinstance(obs, dict):
+        return False, "invalid_observation:expected_object", {}
     arch = obs.get("arch")
     if arch not in ("x86_64", "aarch64"):
         return False, f"unsupported_arch:{arch}", {}
+    syscall = obs.get("syscall")
+    if not isinstance(syscall, str) or not syscall.strip():
+        return False, "invalid_syscall:expected_nonempty_string", {}
     source = obs.get("source", "")
     if not isinstance(source, str) or not any(source.startswith(p) for p in PERMITTED_PROVENANCE_PREFIXES):
         return False, f"unpermitted_clean_room_source:{source}", {}
@@ -553,7 +559,11 @@ def verify_sentinel_observation(obs: dict[str, Any]) -> tuple[bool, str | None, 
         return False, "no_observed_sentinel_mutation", {}
 
     expected_offsets = obs.get("expected_changed_offsets")
-    if expected_offsets is not None and changed_offsets != expected_offsets:
+    if expected_offsets is not None and (
+        not isinstance(expected_offsets, list)
+        or not all(type(x) is int for x in expected_offsets)
+        or changed_offsets != expected_offsets
+    ):
         return False, f"offset_mismatch:expected={expected_offsets},observed={changed_offsets}", {}
 
     declared_stride = obs.get("stride_bytes")
@@ -642,6 +652,8 @@ def normalize_trace(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             return out
         if isinstance(val, list):
             return [norm_val(x) for x in val]
+        if isinstance(val, float) and not math.isfinite(val):
+            raise ValueError(f"non-finite float in trace: {val!r}")
         return val
 
     normalized: list[dict[str, Any]] = []
@@ -680,7 +692,7 @@ def normalize_trace(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "errno": err_val,  # NEVER normalized away!
             "buffers_out": norm_val(buffers_out),
             "side_effects": norm_val(side_effects),
-            "signals": list(signals),
+            "signals": norm_val(signals),
         }
         normalized.append(norm_rec)
     return normalized
@@ -770,6 +782,8 @@ def _strict_json_loads(raw: str) -> Any:
         return json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
     except json.JSONDecodeError as exc:
         raise ValueError(f"malformed JSON: {exc}") from exc
+    except RecursionError as exc:
+        raise ValueError("JSON nesting depth exceeded") from exc
 
 
 def load_captured_linux_traces(path: Path = LINUX_TRACES) -> dict[str, Any]:
@@ -785,7 +799,7 @@ def _exact_equal(lhs: Any, rhs: Any) -> bool:
         return json.dumps(lhs, sort_keys=True, separators=(",", ":"), allow_nan=False) == json.dumps(
             rhs, sort_keys=True, separators=(",", ":"), allow_nan=False
         )
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return False
 
 
@@ -813,7 +827,7 @@ def compare_traces(
     try:
         norm_ref = normalize_trace(reference_trace)
         norm_cand = normalize_trace(candidate_trace)
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
         return {
             "verdict": "failed",
             "reason_code": "MALFORMED_TRACE",
@@ -837,6 +851,23 @@ def compare_traces(
         }
 
     for idx, (r_rec, c_rec) in enumerate(zip(norm_ref, norm_cand)):
+        if r_rec["sequence"] != c_rec["sequence"]:
+            return {
+                "verdict": "failed",
+                "reason_code": "SEQUENCE_DIVERGENCE",
+                "first_divergent_syscall": {
+                    "index": idx,
+                    "sequence": r_rec["sequence"],
+                    "syscall": r_rec["call"],
+                    "field": "sequence",
+                    "expected": r_rec["sequence"],
+                    "observed": c_rec["sequence"],
+                    "return_values_equal": _exact_equal(r_rec["result"], c_rec["result"]),
+                },
+                "registered_divergences": registered_hits,
+                "retained_reference": norm_ref[: idx + 1],
+                "retained_candidate": norm_cand[: idx + 1],
+            }
         for field, code in COMPARE_FIELDS:
             if _exact_equal(r_rec[field], c_rec[field]):
                 continue
@@ -930,42 +961,57 @@ def run_frozen_case(case_id: str) -> dict[str, Any]:
         # Verify REAL stock Linux 6.12.121 captured dual-sentinel records (`clock_gettime` + `pipe2`)
         # on BOTH x86_64 and aarch64, AND cross-check against linux_abi_layouts.json (packed 12B x86_64
         # vs 16B aarch64 epoll_event), linux_abi_observations.json, and linux_abi_census.json!
-        abi_obs = json.loads(ABI_OBSERVATIONS.read_text(encoding="utf-8"))
-        abi_lay = json.loads(ABI_LAYOUTS.read_text(encoding="utf-8"))
-        abi_cen = json.loads(ABI_CENSUS.read_text(encoding="utf-8"))
+        abi_obs = _strict_json_loads(ABI_OBSERVATIONS.read_text(encoding="utf-8"))
+        abi_lay = _strict_json_loads(ABI_LAYOUTS.read_text(encoding="utf-8"))
+        abi_cen = _strict_json_loads(ABI_CENSUS.read_text(encoding="utf-8"))
 
+        required_ptrace_calls = ("openat", "write", "mmap", "clock_gettime", "getrandom", "pipe2")
         verified_by_arch: dict[str, list[dict[str, Any]]] = {}
         errors: list[str] = []
         for arch in ("x86_64", "aarch64"):
             arch_cap = captured[arch]
             sentinels = arch_cap.get("sentinels", [])
-            if len(sentinels) != 2:
-                errors.append(f"{arch}: expected 2 sentinel records, got {len(sentinels)}")
+            if not isinstance(sentinels, list) or len(sentinels) != 2:
+                errors.append(f"{arch}: expected 2 sentinel records, got {len(sentinels) if isinstance(sentinels, list) else type(sentinels).__name__}")
+                sentinels = []
             verified_by_arch[arch] = []
             for s in sentinels:
                 ok, err, meta = verify_sentinel_observation(s)
                 if not ok:
-                    errors.append(f"{arch}:{s.get('syscall')}:{err}")
+                    errors.append(f"{arch}:{s.get('syscall') if isinstance(s, dict) else '?'}:{err}")
                 else:
-                    # Confirm syscall number matches committed census!
+                    # Confirm syscall number matches committed census (strict int; reject bool)!
                     cen_nr = abi_cen[arch]["syscalls"].get(s["syscall"])
-                    if s.get("syscall_nr") != cen_nr:
-                        errors.append(f"{arch}:{s['syscall']}:nr {s.get('syscall_nr')} != census {cen_nr}")
+                    if type(s.get("syscall_nr")) is not int or type(cen_nr) is not int or s.get("syscall_nr") != cen_nr:
+                        errors.append(f"{arch}:{s['syscall']}:nr {s.get('syscall_nr')!r} != census {cen_nr!r}")
                     verified_by_arch[arch].append(meta)
             # Confirm ptrace observed all probe syscalls with exact census numbers + ENOENT!
             for run_key in ("run_a", "run_b"):
                 run_obj = arch_cap[run_key]
-                if not run_obj.get("ptrace_saw_enoent_refusal"):
+                if run_obj.get("ptrace_saw_enoent_refusal") is not True:
                     errors.append(f"{arch}:{run_key}:missing ptrace ENOENT observation")
-                for cname, cnr in run_obj.get("ptrace_verified_numbers", {}).items():
-                    if abi_cen[arch]["syscalls"].get(cname) != cnr:
-                        errors.append(f"{arch}:{run_key}:{cname} nr mismatch vs census")
+                pv = run_obj.get("ptrace_verified_numbers")
+                if not isinstance(pv, dict):
+                    errors.append(f"{arch}:{run_key}:missing ptrace_verified_numbers dict")
+                else:
+                    for req_call in required_ptrace_calls:
+                        if req_call not in pv:
+                            errors.append(f"{arch}:{run_key}:missing required ptrace call {req_call}")
+                    for cname, cnr in pv.items():
+                        cen_nr = abi_cen[arch]["syscalls"].get(cname)
+                        if type(cnr) is not int or type(cen_nr) is not int or cen_nr != cnr:
+                            errors.append(f"{arch}:{run_key}:{cname} nr mismatch vs census")
 
         # Cross-check committed layout sentinel strides: epoll_event packed 12B x86_64 vs 16B aarch64!
         x86_epoll_size = abi_lay["x86_64"]["layouts"]["epoll_event"]["stride"]
         arm_epoll_size = abi_lay["aarch64"]["layouts"]["epoll_event"]["stride"]
-        if x86_epoll_size != 12 or arm_epoll_size != 16:
-            errors.append(f"epoll_event stride check failed: x86_64={x86_epoll_size} aarch64={arm_epoll_size}")
+        if (
+            type(x86_epoll_size) is not int
+            or type(arm_epoll_size) is not int
+            or x86_epoll_size != 12
+            or arm_epoll_size != 16
+        ):
+            errors.append(f"epoll_event stride check failed: x86_64={x86_epoll_size!r} aarch64={arm_epoll_size!r}")
 
         abi_ok = (
             len(abi_obs["x86_64"].get("events", [])) >= 20
@@ -1175,7 +1221,7 @@ def main() -> int:
 
     if args._probe_child:
         work_dir, census_p, probe_out, fd_s, mmap_s = args._probe_child
-        census = json.loads(Path(census_p).read_text(encoding="utf-8"))
+        census = _strict_json_loads(Path(census_p).read_text(encoding="utf-8"))
         isa = platform.machine()
         return _run_blackbox_probe_child(
             work_dir=Path(work_dir),

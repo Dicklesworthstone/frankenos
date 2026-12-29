@@ -1501,13 +1501,26 @@ class Leases:
                 expect((reply["error"].get("evidence") or {}).get(name) == value, "PROJECTION_CHANGED",
                        f"the client leaves out {name}")
             return
-        if ask["args"].get("dry_run") is True and "dry_run" in reply["data"]:
+        if ask["args"].get("dry_run") is True and isinstance(reply.get("data"), dict) and "dry_run" in reply["data"]:
             # A command shows a plan in words of its own. It has to say that nothing happened.
             plan = reply["data"]
-            expect(plan["dry_run"] is True and plan["mutations"] == 0, "PROJECTION_CHANGED", "a dry run that did something")
+            expect(plan["dry_run"] is True and type(plan.get("mutations")) is int and plan["mutations"] == 0,
+                   "PROJECTION_CHANGED", "a dry run that did something")
             return
+        if isinstance(answer["data"], dict):
+            expect(isinstance(reply.get("data"), dict), "PROJECTION_CHANGED", "client data is not an object")
+            if "items" in answer["data"]:
+                shown = reply["data"].get("items") if "items" in reply["data"] else reply["data"].get("leases")
+                expect(isinstance(shown, list) and len(shown) == len(answer["data"]["items"]),
+                       "PROJECTION_CHANGED", "client lease list differs from server")
+                for got_item, want_item in zip(shown, answer["data"]["items"]):
+                    expect(isinstance(got_item, dict), "PROJECTION_CHANGED", "client list item is not an object")
+                    for name in ("id", "token", "expires", "target"):
+                        if name in want_item:
+                            expect(got_item.get(name) == want_item[name], "PROJECTION_CHANGED",
+                                   f"list {name} is {got_item.get(name)}, not {want_item[name]}")
         for name in ("id", "token", "expires", "lease", "previous", "advanced", "handoff"):
-            if isinstance(reply["data"], dict) and name in answer["data"]:
+            if isinstance(reply.get("data"), dict) and name in answer["data"]:
                 expect(reply["data"].get(name) == answer["data"][name], "PROJECTION_CHANGED",
                        f"{name} is {reply['data'].get(name)}, not {answer['data'][name]}")
 
@@ -1580,11 +1593,18 @@ def may_activate(verdict: dict[str, Any], subjects: dict[str, str]) -> str | Non
     """Why this verdict does not allow this binding, or None. A verdict is for the bytes that it names."""
     if verdict.get("validator_version") != VALIDATOR_VERSION:
         return "another validator made it"
-    changed = [name for name in SUBJECTS if not subjects.get(name)
-               or verdict.get("subjects", {}).get(name) != subjects[name]]
+    verdict_subjects = verdict.get("subjects")
+    if not isinstance(verdict_subjects, dict):
+        return "verdict has no subjects"
+    changed = [name for name in SUBJECTS if not re.fullmatch(r"[0-9a-f]{64}", str(subjects.get(name)))
+               or verdict_subjects.get(name) != subjects[name]]
     if changed:
         return f"{changed[0]} is not what was judged"
-    return None if verdict.get("status") == "passed" and verdict.get("transitions") else "it did not pass"
+    transitions = verdict.get("transitions")
+    faults = verdict.get("faults", 0)
+    return None if (verdict.get("status") == "passed"
+                    and type(transitions) is int and transitions > 0
+                    and type(faults) is int and faults == 0) else "it did not pass"
 
 
 def main(argv: list[str] | None = None) -> int:

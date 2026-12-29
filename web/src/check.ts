@@ -4,6 +4,7 @@ import { readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { origin } from "./layout";
 import { planFile } from "./plan";
+import { resolveFileIn } from "./serve";
 
 const root = resolve(import.meta.dir, "..");
 const out = join(root, "out");
@@ -74,7 +75,8 @@ for (const path of new Bun.Glob("**/*.html").scanSync({ cwd: out })) {
   for (const key of ["og:image", "twitter:image"]) {
     const card = meta.get(key) ?? "";
     assert(card.startsWith(`${origin}/media/share/`) && /\?v=\w+$/.test(card), `${url} has no ${key}. Run \`bun run share\`.`);
-    assert(statSync(join(out, new URL(card).pathname)).size > 20_000, `${card} is too small to be a card.`);
+    const cardFile = resolveFileIn(out, new URL(card).pathname, false);
+    assert(cardFile && statSync(cardFile).size > 20_000, `${card} is too small to be a card.`);
   }
   pages.set(url, { links, ids });
 }
@@ -86,9 +88,16 @@ for (const [from, { links }] of pages)
     // The canonical on 404.html names the error route, which returns this same page.
     if (to.origin !== origin || (from === "/404.html" && to.pathname === "/404/")) continue;
     const found = pages.get(to.pathname);
-    if (!found)
-      assert(statSync(join(out, decodeURIComponent(to.pathname)), { throwIfNoEntry: false })?.isFile(), `${from} links to missing ${to.href}`);
-    else if (to.hash) assert(found.ids.has(decodeURIComponent(to.hash.slice(1))), `${from} links to missing ${to.href}`);
+    if (!found) assert(resolveFileIn(out, to.pathname, false), `${from} links to missing ${to.href}`);
+    else if (to.hash) {
+      let hash: string;
+      try {
+        hash = decodeURIComponent(to.hash.slice(1));
+      } catch {
+        assert.fail(`${from} has malformed anchor in ${to.href}`);
+      }
+      assert(found.ids.has(hash), `${from} links to missing ${to.href}`);
+    }
     checked++;
   }
 const search = JSON.parse(readFileSync(join(out, "pagefind/pagefind-entry.json"), "utf8"));

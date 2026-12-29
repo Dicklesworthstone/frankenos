@@ -40,6 +40,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import socket
@@ -93,11 +94,26 @@ def parse_json_object(raw: str) -> dict[str, Any]:
             object_pairs_hook=_unique_json_object,
             parse_constant=_reject_json_constant,
         )
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"invalid JSON: {exc}") from exc
     if not isinstance(parsed, dict):
         raise ValueError(f"expected JSON object, got {type(parsed).__name__}")
     return parsed
+
+
+_UNICODE_ESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _text_leaks_canary(text: str, canary: str) -> bool:
+    if not canary or not text:
+        return False
+    if canary in text:
+        return True
+    if "\\u" in text:
+        unescaped = _UNICODE_ESC_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+        if canary in unescaped:
+            return True
+    return False
 
 
 def _is_exact_int(value: Any) -> bool:
@@ -134,25 +150,30 @@ def run_bin(
     except subprocess.TimeoutExpired as exc:
         out = _decode_partial(exc.stdout)
         err = _decode_partial(exc.stderr)
-        if canary in out or canary in err:
+        if _text_leaks_canary(out, canary) or _text_leaks_canary(err, canary):
             raise ValueError("canary leaked before timeout") from exc
         raise
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     out = proc.stdout.decode("utf-8", errors="replace")
     err = proc.stderr.decode("utf-8", errors="replace")
-    leaked = canary in out or canary in err
+    leaked = _text_leaks_canary(out, canary) or _text_leaks_canary(err, canary)
     return proc.returncode, out, err, elapsed_ms, leaked
 
 
 def partition_start(image: bytes, wanted: str) -> int:
     """The first byte of a partition, found independently in the primary GPT."""
     entry = 2 * 512
+    if len(image) < entry + 128 * 128:
+        raise ValueError(f"truncated GPT image while looking for {wanted}")
     for offset in range(entry, entry + 128 * 128, 128):
-        name = image[offset + 56:offset + 128].decode("utf-16-le").rstrip("\0")
+        try:
+            name = image[offset + 56:offset + 128].decode("utf-16-le").rstrip("\0")
+        except UnicodeDecodeError:
+            continue
         if name == wanted:
             first = int.from_bytes(image[offset + 32:offset + 40], "little")
             last = int.from_bytes(image[offset + 40:offset + 48], "little")
-            if first + 16 <= last and (last + 1) * 512 <= len(image):
+            if first >= 32 and first + 16 <= last and (last + 1) * 512 <= len(image):
                 return first * 512
     raise ValueError(f"missing or undersized {wanted} in built image")
 
@@ -582,21 +603,30 @@ class WholeNetwork:
 
     def answers(self, frame: bytes) -> list[bytes]:
         """What the network sends back for one frame of the guest."""
+        if len(frame) < 14:
+            return []
         guest, kind, packet = frame[6:12], frame[12:14], frame[14:]
         hosts = dict((self.GATEWAY, self.NAMES))
         if kind == b"\x08\x06":
+            if len(packet) < 28:
+                return []
             mac = hosts.get(packet[24:28])
             if packet[:8] != bytes.fromhex("0001080006040001") or mac is None:
                 return []
             reply = bytes.fromhex("0001080006040002") + mac + packet[24:28] + packet[8:18]
             return [(guest + mac + kind + reply).ljust(60, b"\0")]
+        if kind != b"\x08\x00" or len(packet) < 20:
+            return []
         # Whoever does not ask for the name server's hardware address reaches it through the gateway.
-        if kind == b"\x08\x00" and packet[9] == 6:
+        if packet[9] == 6:
             return self.pair.answer(frame, self.GATEWAY)
-        if kind != b"\x08\x00" or frame[:6] not in hosts.values() or packet[9] != 17:
+        if frame[:6] not in hosts.values() or packet[9] != 17:
             return []
         head = (packet[0] & 15) * 4
-        source, target, body = packet[12:16], packet[16:20], packet[head:int.from_bytes(packet[2:4], "big")]
+        total_len = int.from_bytes(packet[2:4], "big")
+        if head < 20 or total_len < head + 8 or total_len > len(packet):
+            raise ValueError("a datagram that is not whole")
+        source, target, body = packet[12:16], packet[16:20], packet[head:total_len]
         pseudo = source + target + struct.pack(">BBH", 0, 17, len(body))
         port, to, length = struct.unpack(">3H", body[:6])
         if length != len(body) or packet[6:8] not in (b"\0\0", b"\x40\0"):
@@ -827,6 +857,8 @@ def audit_log(image: bytes) -> list[str]:
     while len(said) < 512:
         number = len(said)
         record = image[at + number // 7 * 512 + (number % 7 + 1) * 64:][:32]
+        if len(record) < 32:
+            break
         magic, told, kind, decision, outcome, target = struct.unpack("<8sIHBB16s", record)
         if (magic, told) != (b"FOSWIT01", number + 1):
             break
@@ -1088,7 +1120,11 @@ def emptied(before: bytes, after: bytes) -> bytes:
     for start in range(volume + first * size, volume + (first + 3) * size, size):
         at = last = start
         while at < start + size:
+            if at + 8 > start + size:
+                raise ValueError("truncated ext4 directory entry")
             _, length, count = struct.unpack_from("<IHB", before, at)
+            if length < 8 + count or length % 4 != 0 or at + length > start + size:
+                raise ValueError(f"malformed ext4 directory entry length {length} at {at}")
             if before[at + 8:at + 8 + count].decode("ascii") not in MANY_REMOVED:
                 last = at
             elif at == start:
@@ -2032,7 +2068,7 @@ def gate_rows(native: dict[str, Any], tree: str) -> list[str]:
             row["tcp_echoes"] = event.get("tcp_echoes")
         row.update(tree=tree, embedding="Native", builder_sha256=native["builder_sha256"],
                    marker_lines=event.get("markers"))
-        rows.append("row=rel01 " + json.dumps(row, sort_keys=True))
+        rows.append("row=rel01 " + json.dumps(row, sort_keys=True, allow_nan=False))
     return rows
 
 
@@ -2329,14 +2365,49 @@ class Rel01UnitTests(unittest.TestCase):
             '{"image_bytes": Infinity}',
             '["not-a-dict"]',
             '{bad',
+            "[" * 2000 + "]" * 2000,
         ):
             with self.assertRaises(ValueError):
                 parse_json_object(bad)
+        canary = "CANARY_REL01_deadbeef01"
+        self.assertTrue(_text_leaks_canary(f'{{"msg":"{canary}"}}', canary))
+        self.assertTrue(_text_leaks_canary('{"msg":"\\u0043ANARY_REL01_deadbeef01"}', canary))
+        self.assertFalse(_text_leaks_canary('{"msg":"clean"}', canary))
+        with self.assertRaises(ValueError):
+            partition_start(b"\x00" * 1025, "WITNESS")
+        fake_gpt = bytearray(64 * 512)
+        entry_off = 2 * 512
+        fake_gpt[entry_off:entry_off + 16] = b"\x01" * 16
+        struct.pack_into("<QQ", fake_gpt, entry_off + 32, 0, 40)
+        fake_gpt[entry_off + 56:entry_off + 70] = "WITNESS".encode("utf-16-le")
+        with self.assertRaises(ValueError):
+            partition_start(bytes(fake_gpt), "WITNESS")
+        struct.pack_into("<QQ", fake_gpt, entry_off + 32, 34, 50)
+        self.assertEqual(partition_start(bytes(fake_gpt), "WITNESS"), 34 * 512)
+        # Fill 16 sectors (112 records) of a 17-sector WITNESS partition at the end of the image
+        # so the 113th read hits EOF cleanly instead of crashing with struct.error.
+        tight_gpt = bytearray(51 * 512)
+        tight_gpt[:entry_off + 128] = fake_gpt[:entry_off + 128]
+        for idx in range(112):
+            off = 35 * 512 + (idx // 7) * 512 + ((idx % 7) + 1) * 64
+            struct.pack_into("<8sIHBB16s", tight_gpt, off, b"FOSWIT01", idx + 1, 1, 1, 0, b"t")
+        self.assertEqual(len(audit_log(bytes(tight_gpt))), 112)
 
     def test_whole_network_context_manager_opens_and_closes_cleanly(self) -> None:
         with WholeNetwork() as net:
             self.assertIsNone(net.fault)
             self.assertIn("dgram,id=n0,", net.netdev())
+            self.assertEqual(net.answers(b"\x00" * 5), [])
+            self.assertEqual(net.answers(b"\x00" * 12 + b"\x08\x06" + b"\x00" * 4), [])
+            self.assertEqual(net.answers(b"\x00" * 12 + b"\x08\x00" + b"\x00" * 4), [])
+            bad_ip = bytearray(14 + 20)
+            bad_ip[0:6] = WholeNetwork.GATEWAY[1]
+            bad_ip[12:14] = b"\x08\x00"
+            bad_ip[14] = 0x45
+            bad_ip[16:18] = (20).to_bytes(2, "big")
+            bad_ip[23] = 17
+            with self.assertRaises(ValueError):
+                net.answers(bytes(bad_ip))
         self.assertEqual(net._socket.fileno(), -1)
 
 
@@ -2366,6 +2437,8 @@ def main() -> int:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Rel01UnitTests)
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if result.wasSuccessful() else 1
+    if not (math.isfinite(args.timeout) and args.timeout > 0):
+        parser.error("--timeout must be a positive finite number")
     if not args.bin:
         parser.error("the following arguments are required: --bin")
     if bool(args.efi_x86_64) != bool(args.efi_aarch64):
@@ -2381,7 +2454,7 @@ def main() -> int:
     programs = {arch: path for arch, path in selected.items() if path and path.is_file()}
     bin_path = Path(args.bin).resolve()
     if not bin_path.is_file():
-        print(json.dumps({"status": "did-not-run", "reason": f"missing binary {bin_path}"}))
+        print(json.dumps({"status": "did-not-run", "reason": f"missing binary {bin_path}"}, allow_nan=False))
         return 2
 
     landing = os.environ.get("FOS_FRAME_RUN")
@@ -2393,10 +2466,10 @@ def main() -> int:
         tree = frame.current_git_tree()
         if tree == "unbound" or not args.efi.is_file():
             print(json.dumps({"run": run_id, "tree": tree, "arch": args.arch, "status": "did-not-run",
-                              "reason": "unbound tree" if tree == "unbound" else f"missing {args.efi}"}))
+                              "reason": "unbound tree" if tree == "unbound" else f"missing {args.efi}"}, allow_nan=False))
             return 2
         native = run_guests(bin_path, {args.arch: args.efi}, run_id, canary, args.timeout, programs)
-        print(json.dumps({"status": native["status"], "tree": tree, "native": native}, indent=2, sort_keys=True))
+        print(json.dumps({"status": native["status"], "tree": tree, "native": native}, indent=2, sort_keys=True, allow_nan=False))
         if landing:
             print("\n".join(gate_rows(native, tree)))
         return {"passed": 0, "failed": 1, "did-not-run": 2}[native["status"]]
@@ -2513,9 +2586,9 @@ def main() -> int:
         native = run_guests(bin_path, images, run_id, canary, args.timeout, programs)
         status = next(s for s in ("failed", "did-not-run", "passed")
                       if s in (summary["status"], native["status"]))
-        print(json.dumps({"status": status, "hosted": summary, "native": native}, indent=2, sort_keys=True))
+        print(json.dumps({"status": status, "hosted": summary, "native": native}, indent=2, sort_keys=True, allow_nan=False))
         return {"passed": 0, "failed": 1, "did-not-run": 2}[status]
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
     return 1 if failed else 2 if unrun else 0
 
 

@@ -199,13 +199,21 @@ fn main() {
 
 def sha_tree(directory: Path) -> str:
     hasher = hashlib.sha256()
-    for path in sorted(p for p in directory.rglob("*") if p.is_file()):
+    for path in sorted(directory.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"symlink forbidden in fixture tree: {path}")
+        if not path.is_file():
+            continue
         rel = path.relative_to(directory).as_posix()
         hasher.update(rel.encode())
         hasher.update(b"\0")
         hasher.update(path.read_bytes())
         hasher.update(b"\0")
     return hasher.hexdigest()
+
+
+def _dir_has_files(directory: Path) -> bool:
+    return directory.exists() and any(directory.rglob("*"))
 
 
 def _coerce_text(value: str | bytes | None) -> str:
@@ -249,10 +257,12 @@ def _require_mutation(mutated: str, original: str, label: str) -> None:
 
 
 def compile_generated_target(out_dir: Path, arch: str, build_dir: Path) -> tuple[bool, str]:
+    triple = RUST_TARGETS.get(arch)
+    if triple is None:
+        return False, f"unsupported target {arch}"
     src = out_dir / f"{arch}.rs"
     if not src.is_file():
         return False, f"missing {arch}.rs"
-    triple = RUST_TARGETS[arch]
     out_rlib = build_dir / f"libfos_gft01_{arch}.rlib"
     proc = _run_cmd(
         [
@@ -287,20 +297,25 @@ def run_generator(reg_path: Path, out_dir: Path, target: str = "both") -> subpro
 def build_or_find_registry_check(explicit_bin: Path | None, build_dir: Path) -> Path:
     """Return a runnable host `registry-check` binary (explicit or fresh std-only rustc build)."""
     if explicit_bin is not None:
-        if not explicit_bin.is_file():
+        resolved = explicit_bin.resolve()
+        if not resolved.is_file():
             raise FileNotFoundError(f"missing --registry-check-bin {explicit_bin}")
-        return explicit_bin
+        if not os.access(resolved, os.X_OK):
+            raise PermissionError(f"non-executable --registry-check-bin {explicit_bin}")
+        return resolved
     # Always build natively for the current host (`registry-check` is std-only, <1s) so a foreign
     # ELF binary left in target/debug from remote RCH builds is never executed by mistake.
     rlib = build_dir / "libregistry_check.rlib"
     bin_path = build_dir / "registry-check"
     rc_dir = ROOT / "crates/tools/registry-check/src"
+    build_env = {**os.environ, "TMPDIR": str(build_dir)}
     p_lib = _run_cmd(
         [
             "rustc", "--edition", "2024", "--crate-type", "lib", "--crate-name", "registry_check",
             "-D", "warnings", str(rc_dir / "lib.rs"), "-o", str(rlib),
         ],
         cwd=ROOT,
+        env=build_env,
         timeout=60,
     )
     if p_lib.returncode != 0:
@@ -312,6 +327,7 @@ def build_or_find_registry_check(explicit_bin: Path | None, build_dir: Path) -> 
             str(rc_dir / "main.rs"), "-o", str(bin_path),
         ],
         cwd=ROOT,
+        env=build_env,
         timeout=60,
     )
     if p_bin.returncode != 0:
@@ -410,6 +426,24 @@ class Gft01UnitControls(unittest.TestCase):
 
             with self.assertRaises(RuntimeError):
                 _require_mutation("same", "same", "noop")
+
+            ok_arch, note_arch = compile_generated_target(out_dir, "riscv64", build_dir)
+            self.assertFalse(ok_arch)
+            self.assertIn("unsupported target riscv64", note_arch)
+
+            non_exec = Path(td) / "not_executable"
+            non_exec.write_text("#!/bin/sh\n", encoding="utf-8")
+            non_exec.chmod(0o644)
+            with self.assertRaises(PermissionError):
+                build_or_find_registry_check(non_exec, build_dir)
+
+            sym_dir = Path(td) / "sym_tree"
+            sym_dir.mkdir()
+            (sym_dir / "escape").symlink_to(out_dir / "x86_64.rs")
+            with self.assertRaises(ValueError):
+                sha_tree(sym_dir)
+            self.assertTrue(_dir_has_files(out_dir))
+            self.assertFalse(_dir_has_files(Path(td) / "no_dir"))
 
             # Reconciler agrees with first_divergence == failed[0] on a failed row.
             ev_path = Path(td) / "events.jsonl"
@@ -535,24 +569,29 @@ def run_e2e(registry_check_bin: Path | None) -> int:
                 elif case == "gft01-consumer-sync-and-no-bypass":
                     reg_path.write_text(live_toml, encoding="utf-8")
                     fixture_digest = sha_tree(case_dir)
-                    rows, digest = gen.load_toml_strict(ROOT / "registries/linux_abi.toml")
-                    extracted = {isa: gen.validate_and_extract(rows, isa) for isa in ("x86_64", "aarch64")}
-                    expected_consumer = gen.render_consumer_module(extracted, digest)
-                    actual_consumer = graft_spec.CONSUMER.read_text(encoding="utf-8")
-                    tier0_hits = graft_spec.consumer_bypasses(graft_spec.TIER0.read_text(encoding="utf-8"))
-                    boot_hits = graft_spec.boot_consumer_bypasses()
-                    if actual_consumer != expected_consumer:
+                    try:
+                        rows, digest = gen.load_toml_strict(ROOT / "registries/linux_abi.toml")
+                        extracted = {isa: gen.validate_and_extract(rows, isa) for isa in ("x86_64", "aarch64")}
+                        expected_consumer = gen.render_consumer_module(extracted, digest)
+                        actual_consumer = graft_spec.CONSUMER.read_text(encoding="utf-8")
+                        tier0_hits = graft_spec.consumer_bypasses(graft_spec.TIER0.read_text(encoding="utf-8"))
+                        boot_hits = graft_spec.boot_consumer_bypasses()
+                        if actual_consumer != expected_consumer:
+                            observed_rc = 1
+                            case_divergence = "consumer_module_stale"
+                            diag = "consumer_module_stale"
+                        elif tier0_hits or boot_hits:
+                            observed_rc = 1
+                            case_divergence = (tier0_hits + boot_hits)[0]
+                            diag = f"bypasses={tier0_hits + boot_hits}"
+                        else:
+                            graft_spec.check_consumer(actual_consumer, rows)
+                            observed_rc = 0
+                            diag = f"consumer_sha256={hashlib.sha256(actual_consumer.encode()).hexdigest()[:16]} tier0_bypasses=0 boot_bypasses=0"
+                    except (gen.ValidationError, ValueError, OSError) as exc:
                         observed_rc = 1
-                        case_divergence = "consumer_module_stale"
-                        diag = "consumer_module_stale"
-                    elif tier0_hits or boot_hits:
-                        observed_rc = 1
-                        case_divergence = (tier0_hits + boot_hits)[0]
-                        diag = f"bypasses={tier0_hits + boot_hits}"
-                    else:
-                        graft_spec.check_consumer(actual_consumer, rows)
-                        observed_rc = 0
-                        diag = f"consumer_sha256={hashlib.sha256(actual_consumer.encode()).hexdigest()[:16]} tier0_bypasses=0 boot_bypasses=0"
+                        case_divergence = f"consumer_check_failed:{exc}"
+                        diag = str(exc)
 
                 elif case == "gft01-bju3-untraceable-layout-offset":
                     mutated = live_toml.replace(
@@ -567,7 +606,13 @@ def run_e2e(registry_check_bin: Path | None) -> int:
                     p_x86 = run_generator(reg_path, out_dir / "x86", "x86_64")
                     comb = p_arm.stdout + p_arm.stderr
                     raw_output = comb + p_x86.stdout + p_x86.stderr
-                    if p_arm.returncode == 1 and "row=layouts.stat.st_mode" in comb and "reason=UntraceableLayout" in comb and p_x86.returncode == 0:
+                    if (
+                        p_arm.returncode == 1
+                        and "row=layouts.stat.st_mode" in comb
+                        and "reason=UntraceableLayout" in comb
+                        and not _dir_has_files(out_dir / "arm")
+                        and p_x86.returncode == 0
+                    ):
                         observed_rc = 1
                     else:
                         observed_rc = 0
@@ -587,7 +632,12 @@ def run_e2e(registry_check_bin: Path | None) -> int:
                     p_x86 = run_generator(reg_path, out_dir / "x86", "x86_64")
                     comb = p_arm.stdout + p_arm.stderr
                     raw_output = comb + p_x86.stdout + p_x86.stderr
-                    if p_arm.returncode == 1 and "reason=UnsupportedAbiSource" in comb and p_x86.returncode == 0:
+                    if (
+                        p_arm.returncode == 1
+                        and "reason=UnsupportedAbiSource" in comb
+                        and not _dir_has_files(out_dir / "arm")
+                        and p_x86.returncode == 0
+                    ):
                         observed_rc = 1
                     else:
                         observed_rc = 0
@@ -606,7 +656,7 @@ def run_e2e(registry_check_bin: Path | None) -> int:
                     p_arm = run_generator(reg_path, out_dir / "arm", "aarch64")
                     comb = p_arm.stdout + p_arm.stderr
                     raw_output = comb + p_x86.stdout + p_x86.stderr
-                    if ok_x86 and p_arm.returncode == 1 and "row=syscalls.getpid" in comb and "reason=MissingSyscallNumber" in comb and not (out_dir / "arm/aarch64.rs").exists():
+                    if ok_x86 and p_arm.returncode == 1 and "row=syscalls.getpid" in comb and "reason=MissingSyscallNumber" in comb and not _dir_has_files(out_dir / "arm"):
                         observed_rc = 1
                     else:
                         observed_rc = 0
@@ -626,7 +676,13 @@ def run_e2e(registry_check_bin: Path | None) -> int:
                     p_arm = run_generator(reg_path, out_dir / "arm", "aarch64")
                     comb = p_arm.stdout + p_arm.stderr
                     raw_output = comb + p_x86.stdout + p_x86.stderr
-                    if p_x86.returncode == 0 and p_arm.returncode == 1 and "row=syscalls.bpf" in comb and "reason=UntraceableCensus" in comb:
+                    if (
+                        p_x86.returncode == 0
+                        and p_arm.returncode == 1
+                        and "row=syscalls.bpf" in comb
+                        and "reason=UntraceableCensus" in comb
+                        and not _dir_has_files(out_dir / "arm")
+                    ):
                         observed_rc = 1
                     else:
                         observed_rc = 0
@@ -641,7 +697,11 @@ def run_e2e(registry_check_bin: Path | None) -> int:
                     p_arm = run_generator(reg_path, out_dir / "arm", "aarch64")
                     comb = p_arm.stdout + p_arm.stderr
                     raw_output = comb
-                    if p_arm.returncode == 1 and ("DuplicateSyscallNumber" in comb or "WrongSyscallNumber" in comb):
+                    if (
+                        p_arm.returncode == 1
+                        and ("DuplicateSyscallNumber" in comb or "WrongSyscallNumber" in comb)
+                        and not _dir_has_files(out_dir / "arm")
+                    ):
                         observed_rc = 1
                     else:
                         observed_rc = 0
@@ -665,7 +725,14 @@ def run_e2e(registry_check_bin: Path | None) -> int:
                     r2 = run_generator(p2_path, out_dir / "t2", "aarch64")
                     c1, c2 = r1.stdout + r1.stderr, r2.stdout + r2.stderr
                     raw_output = c1 + c2
-                    if r1.returncode == 1 and "reason=InvalidTier" in c1 and r2.returncode == 1 and "reason=InvalidArgs" in c2:
+                    if (
+                        r1.returncode == 1
+                        and "reason=InvalidTier" in c1
+                        and not _dir_has_files(out_dir / "t1")
+                        and r2.returncode == 1
+                        and "reason=InvalidArgs" in c2
+                        and not _dir_has_files(out_dir / "t2")
+                    ):
                         observed_rc = 1
                     else:
                         observed_rc = 0
@@ -687,13 +754,14 @@ def run_e2e(registry_check_bin: Path | None) -> int:
                         x86_rlib = build_dir / "libfos_gft01_host_x86_64.rlib"
                         arm_rlib = build_dir / "libfos_gft01_host_aarch64.rlib"
                         harness_src.write_text(RUNTIME_HARNESS_RS, encoding="utf-8")
+                        build_env = {**os.environ, "TMPDIR": str(build_dir)}
                         comp_x86 = _run_cmd(
                             [
                                 "rustc", "--edition", "2024", "--crate-type", "lib",
                                 "--crate-name", "fos_gft01_host_x86_64", "-D", "warnings",
                                 str(out_dir / "x86_64.rs"), "-o", str(x86_rlib),
                             ],
-                            cwd=ROOT, timeout=60,
+                            cwd=ROOT, env=build_env, timeout=60,
                         )
                         comp_arm = _run_cmd(
                             [
@@ -701,7 +769,7 @@ def run_e2e(registry_check_bin: Path | None) -> int:
                                 "--crate-name", "fos_gft01_host_aarch64", "-D", "warnings",
                                 str(out_dir / "aarch64.rs"), "-o", str(arm_rlib),
                             ],
-                            cwd=ROOT, timeout=60,
+                            cwd=ROOT, env=build_env, timeout=60,
                         )
                         comp = _run_cmd(
                             [
@@ -712,6 +780,7 @@ def run_e2e(registry_check_bin: Path | None) -> int:
                                 str(harness_src), "-o", str(harness_bin),
                             ],
                             cwd=ROOT,
+                            env=build_env,
                             timeout=60,
                         ) if comp_x86.returncode == 0 and comp_arm.returncode == 0 else (
                             comp_x86 if comp_x86.returncode != 0 else comp_arm
@@ -778,20 +847,30 @@ def run_e2e(registry_check_bin: Path | None) -> int:
                 elif case == "gft01-spec-and-clean-room-procedure":
                     reg_path.write_text(live_toml, encoding="utf-8")
                     fixture_digest = sha_tree(case_dir)
-                    spec_defects = g0_spec.check_single_spec(ROOT, "graft.md") + g0_spec.check_gft01_tables(ROOT)
-                    c_violations = graft_spec.compiled_probe_violations(graft_spec.PROBE_C.read_text(encoding="utf-8"))
-                    gen.check_agents_procedure(ROOT / "AGENTS.md")
-                    if spec_defects or c_violations:
+                    try:
+                        spec_defects = g0_spec.check_single_spec(ROOT, "graft.md") + g0_spec.check_gft01_tables(ROOT)
+                        c_violations = graft_spec.compiled_probe_violations(graft_spec.PROBE_C.read_text(encoding="utf-8"))
+                        gen.check_agents_procedure(ROOT / "AGENTS.md")
+                        if spec_defects or c_violations:
+                            observed_rc = 1
+                            case_divergence = (spec_defects + c_violations)[0]
+                            diag = f"defects={spec_defects + c_violations}"
+                        else:
+                            observed_rc = 0
+                            diag = "spec=graft.md sections=7/7 clean_room_c_probe=ok agents_32_7=ok"
+                    except (gen.ValidationError, ValueError, OSError) as exc:
                         observed_rc = 1
-                        case_divergence = (spec_defects + c_violations)[0]
-                        diag = f"defects={spec_defects + c_violations}"
-                    else:
-                        observed_rc = 0
-                        diag = "spec=graft.md sections=7/7 clean_room_c_probe=ok agents_32_7=ok"
+                        case_divergence = f"spec_check_failed:{exc}"
+                        diag = str(exc)
                 else:
                     raise ValueError(f"unhandled case {case}")
 
-                leaked = (canary in raw_output) or (canary in diag)
+                canary_low = canary.lower()
+                leaked = (canary_low in raw_output.lower()) or (canary_low in diag.lower())
+                if out_dir.exists():
+                    for generated_file in sorted(p for p in out_dir.rglob("*") if p.is_file()):
+                        if canary_low in generated_file.read_text(encoding="utf-8", errors="replace").lower():
+                            leaked = True
                 matched = (observed_rc == expected_rc) and (case_divergence is None) and not leaked
                 if not matched:
                     failed.append(case)
@@ -849,10 +928,15 @@ def main() -> int:
     parser.add_argument("--registry-check-bin", type=Path, help="Optional prebuilt registry-check binary")
     args, remaining = parser.parse_known_args()
     if args.unit:
+        if remaining and not all(tok in ("-v", "--verbose", "-q", "--quiet") for tok in remaining):
+            print(json.dumps(dict(status="unavailable", error=f"unexpected arguments: {remaining}")), file=sys.stderr)
+            return 2
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Gft01UnitControls)
-        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        verbosity = 0 if any(tok in ("-q", "--quiet") for tok in remaining) else 2
+        result = unittest.TextTestRunner(verbosity=verbosity).run(suite)
         return 0 if result.wasSuccessful() else 1
     if remaining:
+        print(json.dumps(dict(status="unavailable", error=f"unexpected arguments: {remaining}")), file=sys.stderr)
         return 2
     return run_e2e(args.registry_check_bin)
 

@@ -64,6 +64,9 @@ import check_lab06 as lab06  # noqa: E402
 PRODUCER_MANIFEST_SCHEMA = "lab05-producer-manifest-v1"
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+RR_HEADER_HEX_RE = re.compile(r"^[0-9a-f]{1,64}$")
+SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+KEPT_RUN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 
 DEFAULT_CLEAN_EFI = {
@@ -338,14 +341,20 @@ def judge_passed_row(row: dict[str, Any], *, strict: bool) -> tuple[list[dict[st
         want(row, "oracle_coverage_limit", lab06.ORACLE_COVERAGE_LIMIT)
     # A recording that failed, before this row or in it, is never the evidence of a pass.
     for name in ("first_failure", "error_code", "reason", "first_recording_error_seq"):
-        if row.get(name):
+        if row.get(name) is not None:
             note(wrong, name, expected=None, observed=row[name])
     observed = row.get("observed")
+    if observed is not None and not isinstance(observed, dict):
+        note(wrong, "observed", expected="an object", observed=observed)
     for name, value in need["observed"].items():
         want(observed, name, value, "observed.")
     for name in need.get("positive", ()):
         want_number(observed, name, "observed.")
     if need.get("capture"):
+        for container in ("stage_statuses", "counts", "digests"):
+            val = row.get(container)
+            if val is not None and not isinstance(val, dict):
+                note(wrong, container, expected="an object", observed=val)
         for name in CAPTURE_STAGES:
             want(row.get("stage_statuses"), name, "passed", "stage_statuses.")
         for name in CAPTURE_COUNTS:
@@ -372,10 +381,15 @@ def judge_rows_together(rows: dict[tuple[str, str], dict[str, Any]]) -> list[dic
         value = found.get(field) if isinstance(found, dict) else None
         return value if isinstance(value, str) else None  # the row's own check has reported anything else
 
+    def preview(value: Any) -> str:
+        if isinstance(value, str) and is_nonzero_hex64(value):
+            return value
+        return lab06.scrub_public_text(str(value), max_len=64)
+
     def agree(arch: str, name: str, field: str, one: Any, other: Any, equal: bool = True) -> None:
         if one is not None and other is not None and same_json(one, other) is not equal:
             wrong.append({"arch": arch, "case": f"lab05-{arch}-{name}", "field": field,
-                          "expected": ("" if equal else "not ") + str(other)[:64], "observed": str(one)[:64]})
+                          "expected": ("" if equal else "not ") + preview(other), "observed": preview(one)})
 
     clean, orig, decoy, small = (case for case, _ in KEPT_CAPTURES.values())
     guests: set[str] = set()
@@ -386,7 +400,7 @@ def judge_rows_together(rows: dict[tuple[str, str], dict[str, Any]]) -> list[dic
         for name in (decoy, small):
             agree(arch, name, "digests.guest_binary_sha256", digest(arch, name, "guest_binary_sha256"),
                   digest(arch, orig, "guest_binary_sha256"))
-        for one, other in ((clean, orig), (decoy, orig), (small, orig), (small, decoy)):
+        for one, other in ((clean, orig), (decoy, orig), (decoy, clean), (small, orig), (small, decoy), (small, clean)):
             for field in ("manifest_sha256", "rr_log_sha256"):
                 agree(arch, one, "digests." + field, digest(arch, one, field), digest(arch, other, field), False)
         for name in (clean, orig):
@@ -458,7 +472,7 @@ def cleanup_scratch_on_pass(
     first_error_path: Path | None = None,
 ) -> None:
     """Prune heavy build/QEMU scratch on passing runs while retaining failures/unrun for replay (fos-twvy0)."""
-    if rc != 0 or not scratch.exists():
+    if type(rc) is not int or rc != 0 or not scratch.exists():
         return
     resolved_scratch = scratch.resolve()
     keep: set[Path] = set()
@@ -485,13 +499,16 @@ def cleanup_scratch_on_pass(
 
 def redact_replay_cmd(cmd: str) -> str:
     """Produce a bounded redacted replay command without host absolute paths, QMP sockets, ESC bytes, or secrets."""
-    out = lab06.ANSI_OSC_RE.sub("", str(cmd or ""))
+    out = lab06.PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_MATERIAL]", str(cmd or ""))
+    out = lab06.ANSI_OSC_RE.sub("", out)
     out = lab06.ANSI_CSI_RE.sub("", out)
     out = out.replace("\r", " ").replace("\n", " ").replace("\t", " ")
     out = lab06.CONTROL_CHARS_RE.sub("", out)
     out = lab06.SECRET_PATTERNS_RE.sub("[REDACTED_SECRET]", out)
     out = lab06.QMP_PATH_RE.sub("[REDACTED_QMP]", out)
     out = lab06.ABS_PATH_RE.sub("<PATH>", out)
+    out = out.replace(lab06.MARKER_PREFIX, "FOS_BOOT_DIAG:")
+    out = lab06.SPOOFED_STATUS_RE.sub("[REDACTED_STATUS]", out)
     out = " ".join(out.split())
     if len(out) > 320:
         return out[:317].rstrip() + "..."
@@ -521,7 +538,7 @@ def _cargo_product(role: str, target: str, log: str, directory: Path) -> Path:
     name = "fos-boot" if guest else "fos-lab"
     src = f"crates/{'frame' if guest else 'lab'}/{name}/src/main.rs"
     product = Path(target) / ("release/fos-boot.efi" if guest else "debug/fos-lab")
-    messages = [gate.decode(line) for line in log.splitlines()
+    messages = [strict_json(line) for line in log.splitlines()
                 if line.startswith(('{"reason":"compiler-artifact"', '{"reason":"build-finished"'))]
     binaries = [row for row in messages if row.get("executable")]
     finished = [row["success"] for row in messages if row["reason"] == "build-finished"]
@@ -658,7 +675,7 @@ def build_from_export(selection: list[str], scratch: Path, run: str) -> tuple[di
         gate.require(rc == 0, f"{role} remote build exited {rc}")
         if not gate.verify_source(log, compiler, files):
             raise BuildUnavailable(f"{role} missing source receipt")
-        source = gate.decode(re.search(r"(?m)^\[RCH\] source content receipt: (.+)$", log)[1])
+        source = strict_json(re.search(r"(?m)^\[RCH\] source content receipt: (.+)$", log)[1])
         job = source["build_id"]
         gate.require(isinstance(job, str) and re.fullmatch(r"[1-9][0-9]*", job) and job not in builds,
                      f"{role} missing or reused build identity")
@@ -957,7 +974,12 @@ def verify_producer_manifest(
             continue
         if not observed or role not in observed:
             add_mismatch(role, "PRODUCER_OBSERVATION_MISSING", "missing independent export observation")
-        elif rec != observed[role] or bound_digests.get(role) != observed[role].get("executable_sha256"):
+        elif (
+            not isinstance(observed[role], dict)
+            or not same_json(rec, observed[role])
+            or not is_nonzero_hex64(bound_digests.get(role))
+            or not same_json(bound_digests.get(role), observed[role].get("executable_sha256"))
+        ):
             add_mismatch(role, "PRODUCER_OBSERVATION_MISMATCH",
                          "artifact or receipt differs from the observed export build")
 
@@ -974,10 +996,48 @@ def verify_producer_manifest(
     }
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant {token!r}")
+
+
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
 def strict_json(text: str) -> Any:
-    """JSON in which no object has two keys with one name."""
-    from landing_gate import decode
-    return decode(text)
+    """JSON in which no object has two keys with one name and no non-finite constants appear."""
+    try:
+        return json.loads(text, object_pairs_hook=_unique_json_pairs, parse_constant=_reject_json_constant)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"malformed JSON at character {exc.pos}") from exc
+
+
+_SHA256_KEYS = frozenset({
+    "manifest_sha256",
+    "guest_binary_sha256",
+    "firmware_sha256",
+    "initial_disk_sha256",
+    "snapshot_disk_sha256",
+    "rr_log_sha256",
+    "serial_cold_sha256",
+    "serial_cold_repeat_sha256",
+    "serial_ckpt_sha256",
+    "executable_sha256",
+    "original_manifest_sha256",
+    "minimized_manifest_sha256",
+})
+
+
+def _scrub_key(key: Any) -> str:
+    raw = str(key)
+    if SAFE_KEY_RE.fullmatch(raw) and not lab06.SECRET_PATTERNS_RE.search(raw):
+        return raw
+    return lab06.scrub_public_text(raw, max_len=128)
 
 
 def _scrub_nested(value: Any) -> Any:
@@ -988,23 +1048,25 @@ def _scrub_nested(value: Any) -> Any:
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for k, v in value.items():
-            if k == "replay_cmd" and isinstance(v, str):
-                out[k] = redact_replay_cmd(v)
-            elif k in ("tree", "manifest_sha256", "guest_binary_sha256", "firmware_sha256",
-                       "initial_disk_sha256", "snapshot_disk_sha256", "rr_log_sha256",
-                       "serial_cold_sha256", "serial_cold_repeat_sha256", "serial_ckpt_sha256",
-                       "executable_sha256", "rr_log_header_hex") and isinstance(v, str):
-                out[k] = v
-            elif k in ("violated_transition", "decoy_transition", "oracle_version",
-                       "oracle_coverage_limit", "evidence_class", "exact_tree_admission",
-                       "error_code", "code", "stage", "status", "case", "arch", "attempt",
-                       "run", "reason", "signal_name", "diagnostic_classification",
-                       "next_discriminating_probe", "replay_gap", "guest_verdict",
-                       "capture_status", "cold_replay_status", "checkpoint_capture_status",
-                       "checkpoint_restore_status", "reduction_status") and isinstance(v, str):
-                out[k] = lab06.scrub_public_text(v, max_len=240)
+            sk = _scrub_key(k)
+            if sk == "replay_cmd" and isinstance(v, str):
+                out[sk] = redact_replay_cmd(v)
+            elif sk == "tree" and isinstance(v, str) and HEX40_RE.fullmatch(v):
+                out[sk] = v
+            elif sk in _SHA256_KEYS and isinstance(v, str) and HEX64_RE.fullmatch(v):
+                out[sk] = v
+            elif sk == "rr_log_header_hex" and isinstance(v, str) and RR_HEADER_HEX_RE.fullmatch(v):
+                out[sk] = v
+            elif sk in ("violated_transition", "decoy_transition", "oracle_version",
+                        "oracle_coverage_limit", "evidence_class", "exact_tree_admission",
+                        "error_code", "code", "stage", "status", "case", "arch", "attempt",
+                        "run", "reason", "signal_name", "diagnostic_classification",
+                        "next_discriminating_probe", "replay_gap", "guest_verdict",
+                        "capture_status", "cold_replay_status", "checkpoint_capture_status",
+                        "checkpoint_restore_status", "reduction_status") and isinstance(v, str):
+                out[sk] = lab06.scrub_public_text(v, max_len=240)
             else:
-                out[k] = _scrub_nested(v)
+                out[sk] = _scrub_nested(v)
         return out
     return value
 
@@ -1064,16 +1126,16 @@ class EventJournal:
                 str(ff.get("next_discriminating_probe") or "inspect_first_recording_error_on_copied_inputs")
             ),
             "replay_symptom_only": False,
-            "stage_statuses": dict(rec.get("stage_statuses") or {}),
-            "non_secret_digests": dict(rec.get("non_secret_digests") or {}),
-            "counts": dict(rec.get("counts") or {}),
-            "stages_observed": list(rec.get("stages_observed") or []),
+            "stage_statuses": dict(rec["stage_statuses"]) if isinstance(rec.get("stage_statuses"), dict) else {},
+            "non_secret_digests": dict(rec["non_secret_digests"]) if isinstance(rec.get("non_secret_digests"), dict) else {},
+            "counts": dict(rec["counts"]) if isinstance(rec.get("counts"), dict) else {},
+            "stages_observed": list(rec["stages_observed"]) if isinstance(rec.get("stages_observed"), list) else [],
         }
         if self.first_recording_error is None:
             scrubbed_err = _scrub_nested(error_record)
             self.first_recording_error = scrubbed_err
             tmp_path = self.first_error_path.with_suffix(".tmp")
-            payload = json.dumps(scrubbed_err, sort_keys=True, indent=2) + "\n"
+            payload = json.dumps(scrubbed_err, sort_keys=True, indent=2, allow_nan=False) + "\n"
             with tmp_path.open("w", encoding="utf-8") as fh:
                 fh.write(payload)
                 fh.flush()
@@ -1096,7 +1158,7 @@ class EventJournal:
         if self.first_recording_error is not None and "first_recording_error_seq" not in enriched:
             enriched["first_recording_error_seq"] = self.first_recording_error["metadata_seq"]
         scrubbed = _scrub_nested(enriched)
-        line = json.dumps(scrubbed, sort_keys=True, separators=(",", ":")) + "\n"
+        line = json.dumps(scrubbed, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
         with self.events_path.open("a", encoding="utf-8") as fh:
             fh.write(line)
             fh.flush()
@@ -1151,7 +1213,7 @@ def reconcile_events_bytes(
         }
 
     ends_with_nl = raw_bytes.endswith(b"\n")
-    raw_lines = raw_bytes.splitlines()
+    raw_lines = raw_bytes[:-1].split(b"\n") if ends_with_nl else raw_bytes.split(b"\n")
     records: list[dict[str, Any]] = []
     truncated_tail = False
     truncated_tail_bytes = 0
@@ -1223,19 +1285,19 @@ def reconcile_events_bytes(
         if isinstance(rec_run, str) and rec_run:
             observed_runs.add(rec_run)
         if expected_run is not None:
-            if rec_run != expected_run:
-                foreign_run_rows.append({"row": row_idx, "expected": expected_run, "observed": rec_run})
+            if not isinstance(expected_run, str) or not expected_run or not same_json(rec_run, expected_run):
+                foreign_run_rows.append({"row": row_idx, "expected": _scrub_nested(expected_run), "observed": _scrub_nested(rec_run)})
         elif not (isinstance(rec_run, str) and rec_run):
-            foreign_run_rows.append({"row": row_idx, "expected": "<non-empty-run>", "observed": rec_run})
+            foreign_run_rows.append({"row": row_idx, "expected": "<non-empty-run>", "observed": _scrub_nested(rec_run)})
 
         rec_tree = rec.get("tree")
         if isinstance(rec_tree, str) and rec_tree:
             observed_trees.add(rec_tree)
         if expected_tree is not None:
-            if rec_tree != expected_tree:
-                foreign_tree_rows.append({"row": row_idx, "expected": expected_tree, "observed": rec_tree})
-        elif not (isinstance(rec_tree, str) and HEX40_RE.match(rec_tree)):
-            foreign_tree_rows.append({"row": row_idx, "expected": "<40-hex-tree>", "observed": rec_tree})
+            if not is_nonzero_hex40(expected_tree) or not same_json(rec_tree, expected_tree):
+                foreign_tree_rows.append({"row": row_idx, "expected": _scrub_nested(expected_tree), "observed": _scrub_nested(rec_tree)})
+        elif not is_nonzero_hex40(rec_tree):
+            foreign_tree_rows.append({"row": row_idx, "expected": "<40-hex-tree>", "observed": _scrub_nested(rec_tree)})
 
         arch_name = str(rec.get("arch", ""))
         case_name = str(rec.get("case", ""))
@@ -1251,7 +1313,7 @@ def reconcile_events_bytes(
         elif st == "failed":
             failed_cases.append(case_name)
             if first_failed_case is None:
-                first_failed_case = {
+                first_failed_case = _scrub_nested({
                     "metadata_seq": seq,
                     "case": case_name,
                     "arch": rec.get("arch"),
@@ -1260,7 +1322,7 @@ def reconcile_events_bytes(
                         if isinstance(rec.get("first_failure"), dict)
                         else rec.get("error_code")
                     ),
-                }
+                })
         elif st == "did-not-run":
             did_not_run_cases.append(case_name)
         else:
@@ -1273,7 +1335,7 @@ def reconcile_events_bytes(
             and ff.get("replay_symptom_only") is False
             and ff.get("error_code")
         ):
-            first_recording_error = {
+            first_recording_error = _scrub_nested({
                 "metadata_seq": seq,
                 "case": case_name,
                 "arch": rec.get("arch"),
@@ -1285,13 +1347,13 @@ def reconcile_events_bytes(
                 "diagnostic_classification": ff.get("diagnostic_classification"),
                 "next_discriminating_probe": ff.get("next_discriminating_probe"),
                 "replay_symptom_only": False,
-            }
+            })
 
     contradicted_rows.extend(judge_rows_together(passed_rows))
     if expected_run is None and len(observed_runs) > 1:
-        foreign_run_rows.append({"row": 0, "expected": "single_run_id", "observed": sorted(observed_runs)})
+        foreign_run_rows.append({"row": 0, "expected": "single_run_id", "observed": _scrub_nested(sorted(observed_runs))})
     if expected_tree is None and len(observed_trees) > 1:
-        foreign_tree_rows.append({"row": 0, "expected": "single_tree", "observed": sorted(observed_trees)})
+        foreign_tree_rows.append({"row": 0, "expected": "single_tree", "observed": _scrub_nested(sorted(observed_trees))})
     run_tree_valid = (
         len(records) > 0
         and not foreign_run_rows
@@ -1441,6 +1503,14 @@ def _sync_directory(path: Path) -> None:
         os.close(handle)
 
 
+def _is_safe_kept_relpath(name: Any) -> bool:
+    if not isinstance(name, str) or not name or name == "index.json":
+        return False
+    if "\\" in name or "\x00" in name or name.startswith("/") or name.endswith("/"):
+        return False
+    return all(bool(part) and part not in (".", "..") for part in name.split("/"))
+
+
 def check_kept_files(kept: Path, receipt: str | None) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """The index of a kept set, and every file that is not as the index and the receipt say."""
     problems: list[dict[str, str]] = []
@@ -1448,31 +1518,51 @@ def check_kept_files(kept: Path, receipt: str | None) -> tuple[dict[str, Any], l
     def problem(code: str, where: str, detail: str = "") -> None:
         problems.append({"code": code, "where": where, "detail": lab06.scrub_public_text(detail, max_len=160)})
 
+    index_path = kept / "index.json"
+    kept_resolved = kept.resolve()
     try:
-        raw = (kept / "index.json").read_bytes()
+        if index_path.is_symlink():
+            problem("KEPT_FILE_IRREGULAR", "index.json", "index.json must not be a symlink")
+            return {}, problems
+        if index_path.exists() and (not index_path.is_file() or not index_path.resolve().is_relative_to(kept_resolved)):
+            problem("KEPT_FILE_IRREGULAR", "index.json", "index.json must be a regular file inside kept run")
+            return {}, problems
+        raw = index_path.read_bytes()
         index = strict_json(raw.decode("utf-8"))
         files = index["files"]
         if index.get("schema") != KEPT_SCHEMA or not isinstance(files, dict) or not files:
             raise ValueError("not an index of a kept run")
-        if type(index.get("published_ns")) is not int:
+        if not isinstance(index.get("run"), str) or not KEPT_RUN_RE.fullmatch(index["run"]):
+            raise ValueError("invalid run in index")
+        if not is_nonzero_hex40(index.get("tree")):
+            raise ValueError("invalid tree in index")
+        if type(index.get("published_ns")) is not int or index["published_ns"] <= 0:
             raise ValueError("no time of publication")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         problem("KEPT_INDEX_UNREADABLE", "index.json", str(exc))
         return {}, problems
-    if receipt is not None and not hmac.compare_digest(sha256_bytes(raw), receipt):
-        problem("KEPT_RECEIPT_MISMATCH", "index.json", f"receipt {receipt[:16]}, index {sha256_bytes(raw)[:16]}")
+    if receipt is not None and (not is_nonzero_hex64(receipt) or not hmac.compare_digest(sha256_bytes(raw), receipt)):
+        problem("KEPT_RECEIPT_MISMATCH", "index.json", f"receipt {str(receipt)[:16]}, index {sha256_bytes(raw)[:16]}")
     there = {str(p.relative_to(kept)) for p in kept.rglob("*") if p.is_symlink() or not p.is_dir()}
     for name in sorted(there - files.keys() - {"index.json"}):
-        problem("KEPT_FILE_UNKNOWN", name)
+        problem("KEPT_FILE_UNKNOWN", lab06.scrub_public_text(name, max_len=160))
     for name, entry in sorted(files.items()):
+        if not _is_safe_kept_relpath(name):
+            problem("KEPT_FILE_IRREGULAR", lab06.scrub_public_text(str(name), max_len=160))
+            continue
         path = kept / name
         if name not in there:
             problem("KEPT_FILE_MISSING", name)
-        elif path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(kept.resolve()):
+        elif path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(kept_resolved):
             problem("KEPT_FILE_IRREGULAR", name)
-        elif not isinstance(entry, dict) or not same_json(
-                entry, {"bytes": path.stat().st_size, "sha256": sha256_file(path)}):
-            problem("KEPT_FILE_CHANGED", name)
+        else:
+            try:
+                actual = {"bytes": path.stat().st_size, "sha256": sha256_file(path)}
+            except OSError as exc:
+                problem("KEPT_FILE_CHANGED", name, str(exc))
+                continue
+            if not isinstance(entry, dict) or not same_json(entry, actual):
+                problem("KEPT_FILE_CHANGED", name)
     return index, problems
 
 
@@ -1481,25 +1571,43 @@ def publish_kept_run(root: Path, sources: dict[str, Path], *, run: str, tree: st
 
     Whatever interrupts this, the sets that were usable before still are, or the new one is.
     """
+    if not isinstance(run, str) or not KEPT_RUN_RE.fullmatch(run):
+        raise KeepRefused("invalid run identifier")
+    if not is_nonzero_hex40(tree):
+        raise KeepRefused("invalid tree digest")
+    if not sources:
+        raise KeepRefused("no files to keep")
+    for name in sources:
+        if not _is_safe_kept_relpath(name):
+            raise KeepRefused(f"unsafe kept path {name!r}")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (root / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         # Nobody else publishes now, so these are what an interrupted driver left.
         for left in [*root.glob(".partial-*"), *root.glob(".retired-*")]:
-            shutil.rmtree(left)
+            if left.is_dir() and not left.is_symlink():
+                shutil.rmtree(left)
+            else:
+                left.unlink(missing_ok=True)
         kept, partial = root / run, root / f".partial-{run}"
-        if kept.exists():
+        if kept.exists() or kept.is_symlink():
             raise KeepRefused(f"{run} is kept already")
+        renamed = False
         try:
-            size = sum(source.stat().st_size for source in sources.values())
+            size = 0
+            for name, source in sorted(sources.items()):
+                if source.is_symlink() or not source.is_file():
+                    raise KeepRefused(f"{name} is no regular file")
+                size += source.stat().st_size
             if size > KEPT_BYTES:
                 raise KeepRefused(f"{size} bytes are more than {KEPT_BYTES}")
             files: dict[str, dict[str, Any]] = {}
             partial.mkdir(mode=0o700)
+            partial_resolved = partial.resolve()
             for name, source in sorted(sources.items()):
-                if source.is_symlink() or not source.is_file():
-                    raise KeepRefused(f"{name} is no regular file")
                 copy = partial / name
+                if not copy.resolve().is_relative_to(partial_resolved):
+                    raise KeepRefused(f"unsafe kept path {name!r}")
                 copy.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 files[name] = {"bytes": source.stat().st_size, "sha256": sha256_file(source)}
                 shutil.copyfile(source, copy)
@@ -1507,7 +1615,7 @@ def publish_kept_run(root: Path, sources: dict[str, Path], *, run: str, tree: st
                 with copy.open("rb") as stream:
                     os.fsync(stream.fileno())
             index = json.dumps({"schema": KEPT_SCHEMA, "run": run, "tree": tree, "files": files,
-                                "published_ns": time.time_ns()}, sort_keys=True, indent=1) + "\n"
+                                "published_ns": time.time_ns()}, sort_keys=True, indent=1, allow_nan=False) + "\n"
             with (partial / "index.json").open("x", encoding="utf-8") as stream:
                 stream.write(index)
                 stream.flush()
@@ -1518,6 +1626,7 @@ def publish_kept_run(root: Path, sources: dict[str, Path], *, run: str, tree: st
             for place in (partial, kept):
                 if place == kept:
                     os.rename(partial, kept)
+                    renamed = True
                     _sync_directory(root)
                 _, problems = check_kept_files(place, receipt)
                 if problems:
@@ -1525,6 +1634,10 @@ def publish_kept_run(root: Path, sources: dict[str, Path], *, run: str, tree: st
         except (OSError, KeepRefused) as exc:
             if partial.exists():
                 shutil.rmtree(partial)
+            if renamed and kept.exists():
+                retired = root / f".retired-{run}"
+                os.rename(kept, retired)
+                shutil.rmtree(retired)
             raise exc if isinstance(exc, KeepRefused) else KeepRefused(str(exc)) from exc
         # Only now may an older one go.
         for old in kept_runs(root)[KEPT_SETS:]:
@@ -1547,9 +1660,12 @@ def kept_runs(root: Path) -> list[Path]:
 
 def read_manifest(capture: Path) -> dict[str, str]:
     """A capture's manifest. A name that is there twice is malformed."""
-    rows = [line.split("=", 1) for line in
-            (capture / "capture_manifest.txt").read_text(encoding="utf-8").splitlines()]
-    if any(len(row) != 2 for row in rows) or len({row[0] for row in rows}) != len(rows):
+    raw = (capture / "capture_manifest.txt").read_bytes().decode("utf-8")
+    if "\r" in raw:
+        raise ValueError("malformed capture manifest")
+    lines = raw[:-1].split("\n") if raw.endswith("\n") else (raw.split("\n") if raw else [])
+    rows = [line.split("=", 1) for line in lines]
+    if any(len(row) != 2 or not row[0] for row in rows) or len({row[0] for row in rows}) != len(rows):
         raise ValueError("malformed capture manifest")
     return dict(rows)
 
@@ -1566,14 +1682,19 @@ def judge_kept_run(
     index, problems = check_kept_files(kept, receipt)
     run = expected_run if expected_run is not None else index.get("run")
     tree = expected_tree if expected_tree is not None else index.get("tree")
-    result = reconcile_events_jsonl(kept / "events.jsonl", expected_run=run, expected_tree=tree)
     unavailable: list[dict[str, str]] = []
     captures = comparisons = 0
 
     def problem(code: str, where: str, detail: str = "", to: list[dict[str, str]] = problems) -> None:
         to.append({"code": code, "where": where, "detail": lab06.scrub_public_text(detail, max_len=160)})
 
-    if index and (index.get("run"), index.get("tree")) != (run, tree):
+    try:
+        result = reconcile_events_jsonl(kept / "events.jsonl", expected_run=run, expected_tree=tree)
+    except OSError as exc:
+        problem("KEPT_FILE_CHANGED", "events.jsonl", str(exc))
+        result = reconcile_events_bytes(b"", expected_run=run, expected_tree=tree)
+
+    if index and not same_json([index.get("run"), index.get("tree")], [run, tree]):
         problem("KEPT_FOREIGN_RUN", "index.json", f"of run {index.get('run')}")
 
     # The producer records, against the files that they are about. The driver compared them with the
@@ -1586,12 +1707,15 @@ def judge_kept_run(
     producers: dict[str, str] = {}
     try:
         manifest = strict_json((kept / "producer.json").read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("records"), list):
+            raise ValueError("producer manifest missing records list")
         records = manifest["records"]
-        observed = {r["role"]: r for r in records if isinstance(r, dict)} if bound else None
+        observed = {r["role"]: r for r in records if isinstance(r, dict) and isinstance(r.get("role"), str)} if bound else None
         audit = verify_producer_manifest(manifest, role_paths, expected_tree=tree, observed=observed)
         producers = {r["role"]: r["executable_sha256"] for r in records
-                     if r.get("role") in REQUIRED_PRODUCER_ROLES and is_nonzero_hex64(r.get("executable_sha256"))}
-        if manifest.get("run_id") != run:
+                     if isinstance(r, dict) and isinstance(r.get("role"), str)
+                     and r["role"] in REQUIRED_PRODUCER_ROLES and is_nonzero_hex64(r.get("executable_sha256"))}
+        if not same_json(manifest.get("run_id"), run):
             problem("KEPT_FOREIGN_PRODUCER", "producer.json", f"of run {manifest.get('run_id')}")
         for bad in audit["mismatched_artifacts"]:
             if bound or bad["error_code"] != "PRODUCER_OBSERVATION_MISSING":
@@ -1600,7 +1724,11 @@ def judge_kept_run(
         problem("PRODUCER_MANIFEST_UNREADABLE", "producer.json", str(exc))
 
     # Each row about a capture, against the capture.
-    rows = {(r.get("arch"), r.get("case")): r for r in result["records"]}
+    rows = {
+        (r.get("arch"), r.get("case")): r
+        for r in result["records"]
+        if isinstance(r.get("arch"), str) and isinstance(r.get("case"), str)
+    }
     checks: list[tuple[str, list[str], int, dict[str, Any]]] = []
     for arch in ARCHES:
         for name, (case, role) in KEPT_CAPTURES.items():
@@ -1619,14 +1747,21 @@ def judge_kept_run(
                 continue
             for field, value in (("run_id", run), ("candidate_tree", tree), ("arch", arch),
                                  ("attempt_id", need["attempt"]), ("capture_origin", "qemu_tcg_icount")):
-                if said.get(field) != value:
+                if not same_json(said.get(field), value):
                     problem("KEPT_CAPTURE_FOREIGN", where, f"{field}={said.get(field)}")
             digests = row.get("digests")
-            for field in CAPTURE_DIGESTS if isinstance(digests, dict) else ():
-                if digests.get(field) != said.get(field):
-                    problem("KEPT_ROW_MISMATCH", where, f"{field} of the row is not the capture's")
+            if not isinstance(digests, dict):
+                problem("KEPT_ROW_MISMATCH", where, "row is missing capture digests")
+            else:
+                for field in CAPTURE_DIGESTS:
+                    if not is_nonzero_hex64(said.get(field)) or not same_json(digests.get(field), said.get(field)):
+                        problem("KEPT_ROW_MISMATCH", where, f"{field} of the row is not the capture's")
+            fw_sha = said.get("firmware_sha256")
+            if not is_nonzero_hex64(fw_sha):
+                problem("KEPT_CAPTURE_FOREIGN", where, "invalid firmware_sha256")
+                continue
             pins = ["--arch", arch, "--tree", str(tree), "--guest-sha256", pin,
-                    "--firmware-sha256", str(said.get("firmware_sha256"))]
+                    "--firmware-sha256", fw_sha]
             clean, decoy = name == "clean_control", name == "real_decoy"
             verdict = {"run_id": run, "attempt_id": need["attempt"], "manifest_sha256": said["manifest_sha256"],
                        "reproduced_twice": True, "checkpoint_reproduced": True, "replay_gap": None,
@@ -1661,9 +1796,10 @@ def judge_kept_run(
                 problem("VERIFIER_DID_NOT_RUN", where, type(answer).__name__, unavailable)
                 continue
             rc, got = answer
-            wrong = [k for k, v in want.items() if not same_json(got.get(k), v)]
-            if rc != want_rc or wrong:
-                problem("CAPTURE_REFUSED", where, f"exit {rc}, {got.get('code')}, {' '.join(wrong)}")
+            wrong = [k for k, v in want.items() if not isinstance(got, dict) or not same_json(got.get(k), v)]
+            if type(rc) is not int or rc != want_rc or not isinstance(got, dict) or wrong:
+                code_str = got.get("code") if isinstance(got, dict) else None
+                problem("CAPTURE_REFUSED", where, f"exit {rc}, {code_str}, {' '.join(wrong)}")
             elif args[0] == "verify-qemu-capture":
                 captures += 1
             else:
@@ -1693,11 +1829,21 @@ def judge_kept_run(
 def public_report(rec: dict[str, Any], *, run: str | None, tree: str | None) -> dict[str, Any]:
     """What the offline reader prints: no rows and no paths, and long lists cut with their length beside them."""
     listed = 20
+    max_cases = max(len(EXPECTED_DRILL_CASES), listed)
     report = {k: v for k, v in rec.items() if k != "records"}
     for name in ("contradicted_rows", "unproven_rows", "binding_problems"):
         if name in report:
             report[f"{name}_count"] = len(report[name])
-            report[name] = report[name][:listed]
+            report[name] = _scrub_nested(report[name][:listed])
+    for name in ("foreign_run_rows", "foreign_tree_rows", "unexpected_or_duplicate_cases"):
+        if name in report:
+            report[name] = _scrub_nested(report[name][:listed])
+    for name in ("passed_cases", "failed_cases", "did_not_run_cases", "missing_expected_cases"):
+        if name in report:
+            report[name] = _scrub_nested(report[name][:max_cases])
+    for name in ("first_recording_error", "first_failed_case"):
+        if name in report and report[name] is not None:
+            report[name] = _scrub_nested(report[name])
     states: dict[tuple[str, str], str] = {}
     for row in rec["records"]:
         states.setdefault((str(row.get("arch")), str(row.get("case"))), str(row.get("status")))
@@ -1722,8 +1868,8 @@ def public_report(rec: dict[str, Any], *, run: str | None, tree: str | None) -> 
     for option, value, valid in (("--expected-run", run, run is not None and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", run)),
                                  ("--expected-tree", tree, is_nonzero_hex40(tree))):
         replay += [option, value] if valid else []
-    report.update(run=_scrub_nested(run), tree=_scrub_nested(tree), counts=counts, first_divergence=first,
-                  replay_cmd=" ".join(replay))
+    report.update(run=_scrub_nested(run), tree=_scrub_nested(tree), counts=counts,
+                  first_divergence=_scrub_nested(first), replay_cmd=" ".join(replay))
     return report
 
 
@@ -1743,10 +1889,10 @@ def run_fos_lab(fos_lab_bin: Path, args: list[str], timeout: float = 30.0) -> tu
             try:
                 parsed = strict_json(line)
             except (ValueError, RecursionError):
-                continue
+                break
             if isinstance(parsed, dict):
                 payload = parsed
-                break
+            break
     return proc.returncode, payload
 
 
@@ -1756,8 +1902,13 @@ def copy_capture_dir(src: Path, dst: Path) -> Path:
 
 
 def rewrite_manifest_field(capture_dir: Path, key: str, value: str) -> None:
+    if not key or "\n" in key or "\r" in key or "=" in key or "\n" in value or "\r" in value:
+        raise ValueError("invalid manifest field key or value")
     mf = capture_dir / "capture_manifest.txt"
-    lines = mf.read_text(encoding="utf-8").splitlines()
+    raw = mf.read_bytes().decode("utf-8")
+    if "\r" in raw:
+        raise ValueError("malformed capture manifest")
+    lines = raw[:-1].split("\n") if raw.endswith("\n") else (raw.split("\n") if raw else [])
     out: list[str] = []
     replaced = False
     for line in lines:
@@ -1825,7 +1976,7 @@ def ddmin_qemu_workload(
             clearance="Operator",
             timeout_sec=timeout_sec,
         )
-        if rec.get("exit_code") != 0:
+        if type(rec.get("exit_code")) is not int or rec["exit_code"] != 0:
             cache[key] = False
             return False
         verify_args = ["verify-qemu-capture", str(c_dir), "--arch", arch, "--tree", tree, "--allow-pass"]
@@ -1834,7 +1985,7 @@ def ddmin_qemu_workload(
         if expected_fw_sha256:
             verify_args.extend(["--firmware-sha256", expected_fw_sha256])
         rc, verified = run_fos_lab(fos_lab_bin, verify_args)
-        if rc != 0:
+        if type(rc) is not int or rc != 0:
             cache[key] = False
             return False
         violated = verified.get("violated_transition")
@@ -2019,7 +2170,7 @@ def run_arch_drill(
     clean_status = "failed"
     clean_obs: dict[str, Any]
     clean_extra: dict[str, Any]
-    if clean_rec.get("exit_code") == 0:
+    if type(clean_rec.get("exit_code")) is int and clean_rec["exit_code"] == 0:
         actual_replays += 2
         v_args = ["verify-qemu-capture", str(clean_dir), "--arch", arch, "--tree", tree, "--allow-pass"]
         if clean_sha:
@@ -2037,7 +2188,8 @@ def run_arch_drill(
             "verify_code": ver.get("code"),
         }
         clean_ok = (
-            rc == 0
+            type(rc) is int
+            and rc == 0
             and ver.get("guest_verdict") == "passed"
             and ver.get("reproduced_twice") is True
             and ver.get("checkpoint_reproduced") is True
@@ -2054,7 +2206,7 @@ def run_arch_drill(
             }),
         }
     else:
-        clean_status = "did-not-run" if clean_rec.get("exit_code") == 2 else "failed"
+        clean_status = "did-not-run" if type(clean_rec.get("exit_code")) is int and clean_rec["exit_code"] == 2 else "failed"
         if clean_status == "failed":
             journal.latch_first_recording_error(
                 arch=arch, case_name=f"lab05-{arch}-clean-control", attempt=clean_attempt, rec=clean_rec
@@ -2091,7 +2243,7 @@ def run_arch_drill(
     orig_ver: dict[str, Any] = {}
     orig_obs: dict[str, Any]
     orig_extra: dict[str, Any]
-    if orig_rec.get("exit_code") == 0:
+    if type(orig_rec.get("exit_code")) is int and orig_rec["exit_code"] == 0:
         actual_replays += 2
         v_args = ["verify-qemu-capture", str(orig_dir), "--arch", arch, "--tree", tree]
         if fault_sha:
@@ -2100,7 +2252,8 @@ def run_arch_drill(
             v_args.extend(["--firmware-sha256", expected_fw_sha256])
         rc, orig_ver = run_fos_lab(fos_lab_bin, v_args)
         orig_ok = (
-            rc == 0
+            type(rc) is int
+            and rc == 0
             and orig_ver.get("guest_verdict") == "failed_observed"
             and orig_ver.get("violated_transition") == expected_transition
             and orig_ver.get("reproduced_twice") is True
@@ -2125,7 +2278,7 @@ def run_arch_drill(
             }),
         }
     else:
-        orig_status = "did-not-run" if orig_rec.get("exit_code") == 2 else "failed"
+        orig_status = "did-not-run" if type(orig_rec.get("exit_code")) is int and orig_rec["exit_code"] == 2 else "failed"
         if orig_status == "failed":
             journal.latch_first_recording_error(
                 arch=arch, case_name=f"lab05-{arch}-orig-boot-order-capture", attempt=orig_attempt, rec=orig_rec
@@ -2223,7 +2376,7 @@ def run_arch_drill(
     decoy_status = "failed"
     decoy_obs: dict[str, Any]
     decoy_extra: dict[str, Any] = {}
-    if decoy_rec.get("exit_code") == 0:
+    if type(decoy_rec.get("exit_code")) is int and decoy_rec["exit_code"] == 0:
         actual_replays += 2
         v_args = ["verify-qemu-capture", str(decoy_dir), "--arch", arch, "--tree", tree]
         if fault_sha:
@@ -2244,8 +2397,10 @@ def run_arch_drill(
             "min_check_code": dm.get("code"),
         }
         decoy_ok = (
-            rc_dv == 0
+            type(rc_dv) is int
+            and rc_dv == 0
             and dv.get("violated_transition") == f"BootStageFailed:{arch}:handoff:decoy_same_exit"
+            and type(rc_dm) is int
             and rc_dm == 1
             and dm.get("code") == "DIVERGENCE_MISMATCH"
         )
@@ -2256,7 +2411,7 @@ def run_arch_drill(
             "digests": dict(decoy_rec.get("non_secret_digests") or {}),
         }
     else:
-        decoy_status = "did-not-run" if decoy_rec.get("exit_code") == 2 else "failed"
+        decoy_status = "did-not-run" if type(decoy_rec.get("exit_code")) is int and decoy_rec["exit_code"] == 2 else "failed"
         if decoy_status == "failed":
             journal.latch_first_recording_error(
                 arch=arch, case_name=f"lab05-{arch}-real-same-exit-decoy-rejected", attempt=decoy_attempt, rec=decoy_rec
@@ -2299,7 +2454,7 @@ def run_arch_drill(
     min_ver: dict[str, Any] = {}
     min_obs: dict[str, Any]
     min_extra: dict[str, Any]
-    if min_rec.get("exit_code") == 0:
+    if type(min_rec.get("exit_code")) is int and min_rec["exit_code"] == 0:
         actual_replays += 2
         min_args = ["verify-qemu-minimization", str(orig_dir), str(min_dir), "--arch", arch, "--tree", tree]
         if fault_sha:
@@ -2308,10 +2463,13 @@ def run_arch_drill(
             min_args.extend(["--firmware-sha256", expected_fw_sha256])
         rc_m, min_ver = run_fos_lab(fos_lab_bin, min_args)
         min_ok = (
-            rc_m == 0
+            type(rc_m) is int
+            and rc_m == 0
             and min_ver.get("violated_transition") == expected_transition
-            and min_ver.get("original_input_count") == 6
-            and min_ver.get("minimized_input_count") == 2
+            and type(min_ver.get("original_input_count")) is int
+            and min_ver["original_input_count"] == 6
+            and type(min_ver.get("minimized_input_count")) is int
+            and min_ver["minimized_input_count"] == 2
             and min_ver.get("reproduced_twice") is True
             and min_ver.get("checkpoint_reproduced") is True
             and min_ver.get("simulated_regression_extracted") is True
@@ -2333,7 +2491,7 @@ def run_arch_drill(
             "digests": dict(min_rec.get("non_secret_digests") or {}),
         }
     else:
-        min_status = "did-not-run" if min_rec.get("exit_code") == 2 else "failed"
+        min_status = "did-not-run" if type(min_rec.get("exit_code")) is int and min_rec["exit_code"] == 2 else "failed"
         arch_stages["reduction"] = min_status
         if min_status == "failed":
             journal.latch_first_recording_error(
@@ -2393,7 +2551,7 @@ def run_arch_drill(
         setup_fn(copy_d)
         args = cli_args_fn(copy_d)
         rc_n, pay_n = run_fos_lab(fos_lab_bin, args)
-        ok_n = rc_n == expected_rc and (expected_code is None or pay_n.get("code") == expected_code)
+        ok_n = type(rc_n) is int and rc_n == expected_rc and same_json(pay_n.get("code"), expected_code)
         if ok_n and extra_check is not None:
             ok_n = bool(extra_check(pay_n))
         record_event(
@@ -2668,8 +2826,7 @@ def main(argv: list[str] | None = None) -> int:
     producer_audit: dict[str, Any]
     if args.producer_manifest is not None:
         try:
-            from landing_gate import decode
-            raw_manifest = decode(args.producer_manifest.read_text(encoding="utf-8"))
+            raw_manifest = strict_json(args.producer_manifest.read_text(encoding="utf-8"))
         except (OSError, ValueError, RecursionError) as exc:
             raw_manifest = None
             producer_audit = {
@@ -3052,6 +3209,29 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
                              if m["error_code"] == "PRODUCER_OBSERVATION_MISMATCH"],
                             [(role, "PRODUCER_OBSERVATION_MISMATCH")],
                         )
+            # Bool/int/float confusion between candidate record and independent observation must never pass.
+            typed_obs = copy.deepcopy(observed)
+            typed_obs["fos-lab"]["schema_ver"] = 1
+            typed_obs["fos-lab"]["zero_flag"] = 0
+            for bad_key, bad_val in (("schema_ver", True), ("schema_ver", 1.0), ("zero_flag", False)):
+                confused = copy.deepcopy(real)
+                row = next(r for r in confused["records"] if r["role"] == "fos-lab")
+                row["schema_ver"] = 1
+                row["zero_flag"] = 0
+                row[bad_key] = bad_val
+                res = verify_producer_manifest(confused, paths, expected_tree=real["tree"], observed=typed_obs)
+                self.assertFalse(res["promotion_eligible"], (bad_key, bad_val))
+                self.assertIn(
+                    ("fos-lab", "PRODUCER_OBSERVATION_MISMATCH"),
+                    [(m["role"], m["error_code"]) for m in res["mismatched_artifacts"]],
+                )
+            malformed_obs = dict(observed, **{"fos-lab": None})
+            res_none = verify_producer_manifest(real, paths, expected_tree=real["tree"], observed=malformed_obs)
+            self.assertFalse(res_none["promotion_eligible"])
+            self.assertIn(
+                ("fos-lab", "PRODUCER_OBSERVATION_MISMATCH"),
+                [(m["role"], m["error_code"]) for m in res_none["mismatched_artifacts"]],
+            )
 
     def test_producer_binding_accepts_valid_independent_records_and_refuses_swaps(self) -> None:
         with _unit_tmpdir() as td:
@@ -3150,6 +3330,32 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
         self.assertNotIn("topsecret123", cleaned)
         self.assertNotIn("FOS_BOOT:", cleaned)
         self.assertNotIn('status="passed"', cleaned)
+
+        # _scrub_nested must preserve valid hex digests/trees, yet scrub non-hex digest fields and rogue keys.
+        good_nested = _scrub_nested({
+            "tree": "a" * 40,
+            "manifest_sha256": "b" * 64,
+            "rr_log_header_hex": "e00000000000000c",
+        })
+        self.assertEqual(good_nested["tree"], "a" * 40)
+        self.assertEqual(good_nested["manifest_sha256"], "b" * 64)
+        self.assertEqual(good_nested["rr_log_header_hex"], "e00000000000000c")
+        tainted_nested = _scrub_nested({
+            "tree": "\x1b[31m/Users/private/dir CANARY_TOKEN_99 FOS_BOOT:ready " + ("z" * 400),
+            "manifest_sha256": "BEARER topsecret123 /Volumes/SANDISK/qmp_rec.sock",
+            "rr_log_header_hex": "CANARY_HDR_7 /Users/private/hdr",
+            "/Users/private/key CANARY_KEY_7": "ok",
+        })
+        dumped = json.dumps(tainted_nested)
+        for leaked in ("\x1b", "/Users/", "/Volumes/", "CANARY_TOKEN_99", "topsecret123", "CANARY_HDR_7", "CANARY_KEY_7", "FOS_BOOT:"):
+            self.assertNotIn(leaked, dumped)
+        self.assertLessEqual(len(tainted_nested["tree"]), lab06.PUBLIC_CONTEXT_MAX_LEN)
+        redacted_cmd = redact_replay_cmd(
+            "fos-lab --x -----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY----- FOS_BOOT:ready status=\"passed\""
+        )
+        self.assertNotIn("PRIVATE KEY", redacted_cmd)
+        self.assertNotIn("FOS_BOOT:", redacted_cmd)
+        self.assertNotIn('status="passed"', redacted_cmd)
 
     def test_missing_orig_manifest_retains_first_failure_without_crash_and_accounts_dependents(self) -> None:
         with _unit_tmpdir() as td:
@@ -4088,8 +4294,8 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             self.assertFalse(s_ext.exists())
             self.assertTrue(ev_ext.is_file())
 
-            # 3. Failing (rc=1) and incomplete (rc=2) runs preserve all capture/replay artifacts intact.
-            for rc in (1, 2):
+            # 3. Failing (rc=1), incomplete (rc=2), and bool False (False == 0!) preserve artifacts intact.
+            for rc in (1, 2, False):
                 s_keep = tmp / f"lab05-qemu-rc{rc}"
                 (s_keep / "x86_64").mkdir(parents=True)
                 (s_keep / "x86_64" / "replay.bin").write_bytes(b"rr" * 512)
@@ -4098,6 +4304,16 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
                 cleanup_scratch_on_pass(s_keep, ev_keep, rc)
                 self.assertTrue((s_keep / "x86_64" / "replay.bin").is_file())
                 self.assertTrue(ev_keep.is_file())
+
+            # 4. run_fos_lab must fail closed when the trailing JSON line is corrupt/duplicate/NaN instead of falling back.
+            for bad_tail in (
+                '{"status":"passed"}\n{"status":"passed","status":"failed"}\n',
+                '{"status":"passed"}\n{"status":"passed","score":NaN}\n',
+            ):
+                fake_proc = subprocess.CompletedProcess(["fos-lab"], 0, bad_tail, "")
+                with mock.patch.object(subprocess, "run", return_value=fake_proc):
+                    rc_out, pay_out = run_fos_lab(Path("fos-lab"), ["check"])
+                self.assertEqual((rc_out, pay_out), (0, {}))
 
 
 class StandInGuests:
@@ -4300,6 +4516,9 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
         self.assertFalse(same_json(0, False))
         self.assertFalse(same_json(1, 1.0))
         self.assertTrue(same_json(True, True))
+        for bad_json in ('{"a": NaN}', '{"a": Infinity}', '{"a": -Infinity}', '{"a": 1, "a": 2}'):
+            with self.assertRaises(ValueError):
+                strict_json(bad_json)
         for bad_timeout in ("0", "-1", "nan", "inf"):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
                 main(["--timeout", bad_timeout])
@@ -4308,6 +4527,23 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
         self.assertEqual((said["status"], said["contradicted_rows"], said["unproven_rows"]), ("passed", [], []))
         self.assertEqual(len(said["passed_cases"]), 31)
         self.assertFalse(said["promotion_eligible"])
+        # Non-finite JSON constants, bare-CR line smuggling, all-zero sentinel trees, falsy error markers,
+        # and non-object containers must all be refused (status == "failed").
+        self.assertEqual(self.judge(_lines(self.rows).replace(b'"elapsed_ms":1', b'"elapsed_ms":NaN', 1))["status"], "failed")
+        lines_cr = _lines(self.rows).splitlines(keepends=True)
+        cr_smuggled = b"".join([lines_cr[0].rstrip(b"\n") + b"\r" + lines_cr[1], *lines_cr[2:]])
+        self.assertEqual(self.judge(cr_smuggled)["status"], "failed")
+        zero_tree_rows = [dict(r, tree="0" * 40) for r in self.rows]
+        self.assertEqual(reconcile_events_bytes(_lines(zero_tree_rows))["status"], "failed")
+        self.assertEqual(reconcile_events_bytes(_lines(zero_tree_rows), expected_tree="0" * 40)["status"], "failed")
+        clean_idx = self.index_of("x86_64", "clean-control")
+        for marker, val in (("first_recording_error_seq", 0), ("first_failure", False), ("error_code", ""), ("reason", {})):
+            falsy_said = self.judge(self.changed(clean_idx, lambda r, m=marker, v=val: r.update({m: v})))
+            self.assertEqual(falsy_said["status"], "failed", (marker, val))
+        for container, val in (("observed", 42), ("stage_statuses", "passed"), ("counts", []), ("digests", True)):
+            bad_obj = self.judge(self.changed(clean_idx, lambda r, c=container, v=val: r.update({c: v})))
+            self.assertEqual(bad_obj["status"], "failed", (container, val))
+            self.assertTrue(any(w["field"] == container for w in bad_obj["contradicted_rows"]), (container, val))
         names = ("metadata_seq", "run", "tree", "arch", "case", "status")
         bare = [{k: r[k] for k in names} for r in self.rows]
         bare[0]["exact_tree_admission"] = "verified"
@@ -4444,9 +4680,18 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
                 only(row, "firmware_sha256", "5" * 64)
             for row in (decoy, small):
                 only(row, "guest_binary_sha256", "5" * 64)
-            for row, other in ((clean, orig), (decoy, orig), (small, orig), (small, decoy)):
+            for row, other in ((clean, orig), (decoy, orig), (decoy, clean), (small, orig), (small, decoy), (small, clean)):
                 only(row, "rr_log_sha256", of(other, "rr_log_sha256"))
             only(decoy, "manifest_sha256", of(orig, "manifest_sha256"))
+            only(decoy, "manifest_sha256", of(clean, "manifest_sha256"))
+            # Even if small's observed.minimized_manifest_sha256 is updated to match clean, (small, clean) still catches it!
+            clean_mf = of(clean, "manifest_sha256")
+            small_eq_clean = self.judge(self.changed(small, lambda r, m=clean_mf: (
+                r["digests"].update(manifest_sha256=m),
+                r["observed"].update(minimized_manifest_sha256=m),
+            )))
+            self.assertEqual(small_eq_clean["status"], "failed")
+            self.assertEqual({w["field"] for w in small_eq_clean["contradicted_rows"]}, {"digests.manifest_sha256"})
             only(clean, "guest_binary_sha256", of(orig, "guest_binary_sha256"))
         clean = [self.index_of(arch, "clean-control") for arch in ARCHES]
         only(clean[1], "guest_binary_sha256", of(clean[0], "guest_binary_sha256"))
@@ -4571,6 +4816,21 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
         self.assertNotIn("someone", said["replay_cmd"])
         self.assertLess(len(json.dumps(said)), 16_000)
 
+        # Even Unicode-escaped canaries/secrets/paths inside raw untrusted events.jsonl must be scrubbed and bounded.
+        tainted_line = (
+            '{"metadata_seq":1,"run":"/Users/victim \\u0043ANARY_RUN_1",'
+            '"tree":"/Users/victim \\u0043ANARY_TREE_2 ' + ("z" * 4000) + '",'
+            '"arch":"x86_64","case":"/Users/victim \\u0043ANARY_CASE_3","status":"failed",'
+            '"exact_tree_admission":"verified","first_failure":{"stage":"capture","error_code":"ERR",'
+            '"scrubbed_context":"\\u001b[31m/Users/victim \\u0043ANARY_FF_4 BEARER tok999 ' + ("q" * 4000) + '",'
+            '"replay_symptom_only":false}}\n'
+        ).encode("utf-8")
+        tainted_rep = public_report(reconcile_events_bytes(tainted_line, expected_run=run, expected_tree=tree), run=run, tree=tree)
+        dumped_tainted = json.dumps(tainted_rep)
+        for leak in ("/Users/", "CANARY_RUN_1", "CANARY_TREE_2", "CANARY_CASE_3", "CANARY_FF_4", "tok999", "\x1b"):
+            self.assertNotIn(leak, dumped_tainted)
+        self.assertLess(len(dumped_tainted), 16_000)
+
     def test_no_file_of_a_kept_run_can_change_and_no_verifier_be_missing(self) -> None:
         kept, receipt = self.keep()
         names = sorted(self.drill["sources"])
@@ -4590,6 +4850,37 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
         self.assert_refused(self.read(kept, receipt), "KEPT_FILE_UNKNOWN", "x86_64/more.txt")
         (kept / "x86_64" / "more.txt").unlink()
         self.assertTrue(self.read(kept, receipt)["promotion_eligible"])
+
+        # Replacing index.json itself with a symlink to an external matching copy must be refused.
+        idx_path = kept / "index.json"
+        idx_bytes = idx_path.read_bytes()
+        ext_idx = kept.parent / "external_index.json"
+        ext_idx.write_bytes(idx_bytes)
+        idx_path.unlink()
+        idx_path.symlink_to(ext_idx)
+        self.assert_refused(self.read(kept, receipt), "KEPT_FILE_IRREGULAR", "index.json")
+        idx_path.unlink()
+        idx_path.write_bytes(idx_bytes)
+        ext_idx.unlink()
+
+        # Non-ASCII / malformed receipt must fail cleanly without TypeError; non-positive published_ns / zero tree refused.
+        self.assert_refused(self.read(kept, "\u00e9" * 64), "KEPT_RECEIPT_MISMATCH", "index.json")
+        for bad_idx_edit in ({"published_ns": 0}, {"published_ns": -1}, {"tree": "0" * 40}, {"run": "../bad"}):
+            mut_idx = strict_json(idx_bytes.decode("utf-8"))
+            mut_idx.update(bad_idx_edit)
+            idx_path.write_text(json.dumps(mut_idx), encoding="utf-8")
+            self.assert_refused(self.read(kept, None), "KEPT_INDEX_UNREADABLE", "index.json")
+        idx_path.write_bytes(idx_bytes)
+
+        # read_manifest must reject CR, Unicode line-separator smuggling, and empty keys.
+        bad_mf_dir = kept.parent / "bad_manifest_check"
+        bad_mf_dir.mkdir(exist_ok=True)
+        for bad_mf in (b"a=1\rb=2\n", b"=empty\n", b"a=1\n\n"):
+            (bad_mf_dir / "capture_manifest.txt").write_bytes(bad_mf)
+            with self.assertRaises(ValueError):
+                read_manifest(bad_mf_dir)
+        (bad_mf_dir / "capture_manifest.txt").write_bytes("arch=x86_64\u2028run_id=forged\n".encode("utf-8"))
+        self.assertNotIn("run_id", read_manifest(bad_mf_dir))
 
         def absent(*_args: Any, **_kw: Any) -> tuple[int, dict[str, Any]]:
             raise subprocess.TimeoutExpired("fos-lab", 1)
@@ -4659,6 +4950,34 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
 
             self.assert_refused(self.read(*self.keep(), verify=wrong), "CAPTURE_REFUSED")
 
+        # Malformed kept artifacts (unhashable arch/case, missing capture digests, flag-shaped firmware_sha256,
+        # and NaN in producer.json) must be refused cleanly without crashing.
+        def corrupt_unhashable(files: Path) -> None:
+            raw_lines = (files / "events.jsonl").read_text(encoding="utf-8").splitlines()
+            parsed = [strict_json(ln) for ln in raw_lines]
+            for r in parsed:
+                if r.get("case") == "lab05-x86_64-clean-control":
+                    r["arch"] = ["x86_64"]
+            (files / "events.jsonl").write_text("\n".join(json.dumps(r) for r in parsed) + "\n", encoding="utf-8")
+        self.assert_refused(self.read(*self.keep(corrupt_unhashable)), "KEPT_ROW_MISMATCH", "x86_64/clean_control")
+
+        def corrupt_missing_digests(files: Path) -> None:
+            raw_lines = (files / "events.jsonl").read_text(encoding="utf-8").splitlines()
+            parsed = [strict_json(ln) for ln in raw_lines]
+            for r in parsed:
+                if r.get("case") == "lab05-x86_64-clean-control":
+                    r["digests"] = []
+            (files / "events.jsonl").write_text("\n".join(json.dumps(r) for r in parsed) + "\n", encoding="utf-8")
+        self.assert_refused(self.read(*self.keep(corrupt_missing_digests)), "KEPT_ROW_MISMATCH", "x86_64/clean_control")
+
+        def corrupt_fw_flag(files: Path) -> None:
+            rewrite_manifest_field(files / "x86_64" / "clean_control", "firmware_sha256", "--allow-pass")
+        self.assert_refused(self.read(*self.keep(corrupt_fw_flag)), "KEPT_CAPTURE_FOREIGN", "x86_64/clean_control")
+
+        def corrupt_nan_producer(files: Path) -> None:
+            (files / "producer.json").write_text('{"schema":"lab05-producer-manifest-v1","records":[NaN]}', encoding="utf-8")
+        self.assert_refused(self.read(*self.keep(corrupt_nan_producer)), "PRODUCER_MANIFEST_UNREADABLE", "producer.json")
+
     def test_an_interrupted_publication_loses_no_usable_set(self) -> None:
         root = Path(tempfile.mkdtemp(dir=self.held.name)) / "kept"
         runs = [f"lab05-qemu-keep{n}" for n in range(9)]
@@ -4716,6 +5035,18 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in root.iterdir()), before, why)
         with self.assertRaisesRegex(KeepRefused, "is kept already"):
             publish(7)
+        # Path-traversal run names, all-zero trees, and unsafe source paths must all be refused cleanly.
+        for bad_run in ("../escape", ".hidden", "a/b", "", "a\\b"):
+            with self.assertRaisesRegex(KeepRefused, "invalid run"):
+                publish_kept_run(root, self.drill["sources"], run=bad_run, tree=self.drill["tree"])
+        with self.assertRaisesRegex(KeepRefused, "invalid tree"):
+            publish_kept_run(root, self.drill["sources"], run="lab05-qemu-badtree", tree="0" * 40)
+        sample_src = next(iter(self.drill["sources"].values()))
+        for bad_name in ("../escape.txt", "/abs/path.txt", "index.json", "a/../../b", "a\\b", ""):
+            with self.assertRaisesRegex(KeepRefused, "unsafe kept path"):
+                publish_kept_run(root, {bad_name: sample_src}, run="lab05-qemu-badsrc", tree=self.drill["tree"])
+        self.assertFalse((root.parent / "escape").exists())
+        self.assertFalse((root.parent / "escape.txt").exists())
         self.assertEqual(sorted(p.name for p in root.iterdir()), before)
         usable(*newest)
 

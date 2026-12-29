@@ -17,9 +17,11 @@ Clean setup & teardown:
 """
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -71,8 +73,87 @@ DROP_CASE_MAP = {
 }
 
 
+OPAQUE_CANARY = "OPAQUE_CHANNEL_SECRET_BYTES_9911"
+
+
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _enforce_json_depth(raw: str, max_depth: int = 128) -> None:
+    if raw.count("{") + raw.count("[") <= max_depth:
+        return
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in raw:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeded {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _walk_contains_secret(obj: Any, secrets_list: tuple[str, ...]) -> bool:
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if any(sec in cur for sec in secrets_list):
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _contains_secret(raw: str | bytes, parsed: Any, *secrets_args: str) -> bool:
+    """Detect raw OR JSON-escaped (\\uXXXX / \\/) secret disclosure without recursive crashes."""
+    active = tuple(s for s in secrets_args if s)
+    if not active:
+        return False
+    if isinstance(raw, bytes):
+        if any(s.encode("utf-8") in raw for s in active):
+            return True
+        raw_text = raw.decode("utf-8", errors="replace")
+    else:
+        raw_text = raw
+    if any(s in raw_text for s in active):
+        return True
+    if parsed is not None and _walk_contains_secret(parsed, active):
+        return True
+    if raw_text and ("\\u" in raw_text or "\\U" in raw_text or "\\/" in raw_text or "{" in raw_text or "[" in raw_text):
+        try:
+            if _walk_contains_secret(json.loads(raw_text), active):
+                return True
+        except (ValueError, RecursionError):
+            for line in io.StringIO(raw_text):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                starts = [i for i in (stripped.find("{"), stripped.find("[")) if i != -1]
+                if not starts:
+                    continue
+                try:
+                    if _walk_contains_secret(json.loads(stripped[min(starts):]), active):
+                        return True
+                except (ValueError, RecursionError):
+                    pass
+    return False
 
 
 def _decode_stream(data: bytes | str | None) -> str:
@@ -84,6 +165,8 @@ def _decode_stream(data: bytes | str | None) -> str:
 
 
 def _decode_unique(raw: str) -> dict[str, Any]:
+    _enforce_json_depth(raw)
+
     def no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for key, value in pairs:
@@ -97,7 +180,7 @@ def _decode_unique(raw: str) -> dict[str, Any]:
 
     try:
         parsed = json.loads(raw, object_pairs_hook=no_dups, parse_constant=reject_const)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"invalid JSON: {exc}") from exc
     if not isinstance(parsed, dict):
         raise ValueError(f"expected JSON object, got {type(parsed).__name__}")
@@ -115,7 +198,8 @@ def _is_clean_bundle_payload(payload: dict[str, Any]) -> bool:
         and sorted(present) == sorted(REQUIRED_EIGHT_ARTIFACTS)
         and payload.get("missing") == []
         and payload.get("digest_mismatches") == []
-        and payload.get("unexpected_files", []) == []
+        and "unexpected_files" in payload
+        and payload.get("unexpected_files") == []
         and payload.get("first_mismatch") is None
     )
 
@@ -144,8 +228,21 @@ def copy_bundle_subset(src_dir: Path, dst_dir: Path, *, omit: str | None = None)
     for name in REQUIRED_EIGHT_ARTIFACTS:
         if name == omit:
             continue
-        data = (src_dir / name).read_bytes()
+        src_path = src_dir / name
+        if src_path.is_symlink() or not src_path.is_file():
+            raise ValueError(f"missing or symlinked bundle artifact: {name}")
+        data = src_path.read_bytes()
         (dst_dir / name).write_bytes(data)
+
+
+def _bundles_match_bytes(dir_a: Path, dir_b: Path) -> bool:
+    for name in REQUIRED_EIGHT_ARTIFACTS:
+        pa, pb = dir_a / name, dir_b / name
+        if pa.is_symlink() or pb.is_symlink() or not pa.is_file() or not pb.is_file():
+            return False
+        if pa.read_bytes() != pb.read_bytes():
+            return False
+    return True
 
 
 def run_nervec(binary: Path, args: list[str]) -> tuple[int, str, str]:
@@ -160,15 +257,16 @@ def run_nervec(binary: Path, args: list[str]) -> tuple[int, str, str]:
         )
         return proc.returncode, proc.stdout, proc.stderr
     except subprocess.TimeoutExpired as exc:
-        return -1, _decode_stream(exc.stdout), "timed out after 60s"
+        err_tail = _decode_stream(exc.stderr)
+        return -1, _decode_stream(exc.stdout), f"timed out after 60s\n{err_tail}" if err_tail else "timed out after 60s"
     except OSError as exc:
         return -1, "", f"os error: {exc}"
 
 
 def evaluate(binary: Path, *, quiet: bool = False) -> tuple[int, dict[str, Any]]:
     binary = binary.resolve()
-    if not binary.is_file() or not LEASE_NERVE.is_file():
-        err_obj = {"status": "unavailable", "error": "nervec binary or lease.nerve missing"}
+    if not binary.is_file() or not os.access(binary, os.X_OK) or not LEASE_NERVE.is_file():
+        err_obj = {"status": "unavailable", "error": "nervec binary missing/non-executable or lease.nerve missing"}
         if not quiet:
             print(json.dumps(err_obj), file=sys.stderr)
         return 2, err_obj
@@ -187,8 +285,23 @@ def evaluate(binary: Path, *, quiet: bool = False) -> tuple[int, dict[str, Any]]
     gen_rc, gen_out, gen_err = run_nervec(
         binary, ["generate", str(LEASE_NERVE), "--out", str(base_bundle)]
     )
-    if gen_rc != 0:
-        err_obj = {"status": "failed", "error": f"generate failed: {gen_out[:200]} {gen_err[:200]}"}
+    gen_leaked = _contains_secret(gen_out, None, OPAQUE_CANARY) or _contains_secret(gen_err, None, OPAQUE_CANARY)
+    gen_missing = [
+        name for name in REQUIRED_EIGHT_ARTIFACTS
+        if (base_bundle / name).is_symlink() or not (base_bundle / name).is_file()
+    ]
+    if gen_rc != 0 or gen_leaked or gen_missing:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        err_detail = (
+            "opaque canary leaked during generate"
+            if gen_leaked
+            else (
+                f"generate omitted or symlinked artifacts: {gen_missing}"
+                if gen_missing
+                else f"generate failed: {gen_out[:200]} {gen_err[:200]}"
+            )
+        )
+        err_obj = {"status": "failed", "error": err_detail}
         if not quiet:
             print(json.dumps(err_obj), file=sys.stderr)
         return 1, err_obj
@@ -215,49 +328,80 @@ def evaluate(binary: Path, *, quiet: bool = False) -> tuple[int, dict[str, Any]]
 
                 if case == "clean-eight-artifact-bundle":
                     expected_rc = 0
-                    observed_rc, out, _ = run_nervec(
+                    observed_rc, out, err = run_nervec(
                         binary, ["verify-bundle", "--dir", str(base_bundle)]
                     )
                     try:
                         payload = _decode_unique(out.strip())
                     except ValueError:
                         payload = {}
-                    matched = observed_rc == 0 and _is_clean_bundle_payload(payload)
+                    leaked_canary = (
+                        _contains_secret(out, payload, OPAQUE_CANARY)
+                        or _contains_secret(err, None, OPAQUE_CANARY)
+                    )
+                    matched = observed_rc == 0 and not leaked_canary and _is_clean_bundle_payload(payload)
                     reason = "status=passed,expected=8,missing=[]"
                 elif case in DROP_CASE_MAP:
                     dropped = DROP_CASE_MAP[case]
                     expected_rc = 1
                     case_dir = work_dir / case
-                    copy_bundle_subset(base_bundle, case_dir, omit=dropped)
-                    observed_rc, out, _ = run_nervec(
-                        binary, ["verify-bundle", "--dir", str(case_dir)]
-                    )
+                    try:
+                        copy_bundle_subset(base_bundle, case_dir, omit=dropped)
+                        observed_rc, out, err = run_nervec(
+                            binary, ["verify-bundle", "--dir", str(case_dir)]
+                        )
+                    except (OSError, ValueError):
+                        observed_rc, out, err = -1, "", ""
                     try:
                         payload = _decode_unique(out.strip())
                     except ValueError:
                         payload = {}
+                    leaked_canary = (
+                        _contains_secret(out, payload, OPAQUE_CANARY)
+                        or _contains_secret(err, None, OPAQUE_CANARY)
+                    )
+                    expected_present = sorted(a for a in REQUIRED_EIGHT_ARTIFACTS if a != dropped)
+                    present_list = payload.get("present")
                     matched = (
                         observed_rc == 1
+                        and not leaked_canary
                         and payload.get("status") == "failed"
+                        and _is_int(payload.get("expected"))
+                        and payload.get("expected") == 8
+                        and isinstance(present_list, list)
+                        and all(isinstance(n, str) for n in present_list)
+                        and sorted(present_list) == expected_present
                         and payload.get("missing") == [dropped]
+                        and payload.get("digest_mismatches") == []
                         and payload.get("first_mismatch") == f"MissingArtifact:{dropped}"
                     )
                     reason = f"MissingArtifact:{dropped}"
                 elif case == "fos-5pe-tampered-artifact-digest":
                     expected_rc = 1
                     case_dir = work_dir / case
-                    copy_bundle_subset(base_bundle, case_dir)
-                    (case_dir / "mcp_tools.json").write_text('{"tampered":true}', encoding="utf-8")
-                    observed_rc, out, _ = run_nervec(
-                        binary, ["verify-bundle", "--dir", str(case_dir)]
-                    )
+                    try:
+                        copy_bundle_subset(base_bundle, case_dir)
+                        (case_dir / "mcp_tools.json").write_text('{"tampered":true}', encoding="utf-8")
+                        observed_rc, out, err = run_nervec(
+                            binary, ["verify-bundle", "--dir", str(case_dir)]
+                        )
+                    except (OSError, ValueError):
+                        observed_rc, out, err = -1, "", ""
                     try:
                         payload = _decode_unique(out.strip())
                     except ValueError:
                         payload = {}
+                    leaked_canary = (
+                        _contains_secret(out, payload, OPAQUE_CANARY)
+                        or _contains_secret(err, None, OPAQUE_CANARY)
+                    )
                     matched = (
                         observed_rc == 1
+                        and not leaked_canary
                         and payload.get("status") == "failed"
+                        and _is_int(payload.get("expected"))
+                        and payload.get("expected") == 8
+                        and payload.get("missing") == []
                         and payload.get("digest_mismatches") == ["mcp_tools.json"]
                         and payload.get("first_mismatch") == "DigestMismatch:mcp_tools.json"
                     )
@@ -272,10 +416,15 @@ def evaluate(binary: Path, *, quiet: bool = False) -> tuple[int, dict[str, Any]]
                     observed_rc, out, err = run_nervec(
                         binary, ["verify-parity", "--socket", str(sock)]
                     )
-                    leaked_canary = "OPAQUE_CHANNEL_SECRET_BYTES_9911" in (out + err)
                     try:
-                        payload = _decode_unique(out.strip()) if not leaked_canary else {}
+                        payload = _decode_unique(out.strip())
                     except ValueError:
+                        payload = {}
+                    leaked_canary = (
+                        _contains_secret(out, payload, OPAQUE_CANARY)
+                        or _contains_secret(err, None, OPAQUE_CANARY)
+                    )
+                    if leaked_canary:
                         payload = {}
                     parity_ok = (
                         observed_rc == 0
@@ -293,21 +442,35 @@ def evaluate(binary: Path, *, quiet: bool = False) -> tuple[int, dict[str, Any]]
                     )
                     if case == "repeat-clean-bundle-and-parity":
                         rep_dir = work_dir / "repeat_bundle"
-                        r_rc, _, _ = run_nervec(
+                        r_rc, r_out, r_err = run_nervec(
                             binary, ["generate", str(LEASE_NERVE), "--out", str(rep_dir)]
                         )
-                        v_rc, v_out, _ = run_nervec(
+                        v_rc, v_out, v_err = run_nervec(
                             binary, ["verify-bundle", "--dir", str(rep_dir)]
                         )
                         try:
                             v_payload = _decode_unique(v_out.strip())
                         except ValueError:
                             v_payload = {}
+                        rep_leak = (
+                            _contains_secret(r_out, None, OPAQUE_CANARY)
+                            or _contains_secret(r_err, None, OPAQUE_CANARY)
+                            or _contains_secret(v_out, v_payload, OPAQUE_CANARY)
+                            or _contains_secret(v_err, None, OPAQUE_CANARY)
+                        )
+                        leaked_canary = leaked_canary or rep_leak
+                        source_unchanged = (
+                            LEASE_NERVE.is_file()
+                            and sha256_bytes(LEASE_NERVE.read_bytes()) == fixture_digest
+                        )
                         matched = (
                             parity_ok
+                            and not leaked_canary
                             and r_rc == 0
                             and v_rc == 0
                             and _is_clean_bundle_payload(v_payload)
+                            and _bundles_match_bytes(base_bundle, rep_dir)
+                            and source_unchanged
                         )
                         reason = "repeat-clean-bundle+parity"
                     else:
@@ -417,9 +580,12 @@ def run_unit_tests() -> int:
     assert not _is_clean_bundle_payload(dict(good, present=["manifest.json"] * 8))
     assert not _is_clean_bundle_payload(dict(good, expected=True))
     assert not _is_clean_bundle_payload(dict(good, unexpected_files=["extra.json"]))
+    good_no_unexpected = {k: v for k, v in good.items() if k != "unexpected_files"}
+    assert not _is_clean_bundle_payload(good_no_unexpected)
 
-    # 2. _decode_unique rejects duplicate keys, non-dict, NaN.
-    for bad in ('{"status":"failed","status":"passed"}', "[]", '{"x":NaN}'):
+    # 2. _decode_unique rejects duplicate keys, non-dict, NaN, and deep nesting (>128).
+    assert _decode_unique('{"s":"' + "{" * 200 + '"}') == {"s": "{" * 200}
+    for bad in ('{"status":"failed","status":"passed"}', "[]", '{"x":NaN}', '{"a":' * 200 + '1' + '}' * 200):
         try:
             _decode_unique(bad)
         except ValueError:
@@ -453,7 +619,7 @@ def run_unit_tests() -> int:
             rc, summary = evaluate(fake_rep, quiet=True)
             assert rc == 1 and summary["failed"] == ["repeat-clean-bundle-and-parity"], (rc, summary)
 
-            # 6. Opaque canary leak fails parity cases.
+            # 6. Opaque canary leak fails parity cases (both raw stderr and JSON \uXXXX escaped!).
             leak_bin = _write_fake_bin(
                 tmp / "leak.py",
                 _mock_nervec_body(
@@ -463,13 +629,67 @@ def run_unit_tests() -> int:
             )
             rc, summary = evaluate(leak_bin, quiet=True)
             assert rc == 1 and len(summary["failed"]) == 2, (rc, summary)
+
+            # 7. Unicode-escaped (\uXXXX) canary in JSON parity output must NOT evade leak check!
+            esc_leak_bin = _write_fake_bin(
+                tmp / "esc_leak.py",
+                _mock_nervec_body(
+                    "if args[0] == 'verify-parity':\n"
+                    "    sys.stdout.write('{\"status\":\"passed\",\"vectors_compared\":6,\"lab_embedding\":\"Simulated\",\"hosted_embedding\":\"Hosted\",\"opaque_refusal_code\":\"OPAQUE_CHANNEL_FORBIDDEN\",\"lab_opaque_delivered_bytes\":\"0\",\"hosted_opaque_delivered_bytes\":\"0\",\"lab_faults_verified\":4,\"note\":\"\\\\u004fPAQUE_CHANNEL_SECRET_BYTES_9911\"}\\n')\n"
+                    "    sys.exit(0)\n"
+                ),
+            )
+            rc, summary = evaluate(esc_leak_bin, quiet=True)
+            assert rc == 1 and len(summary["failed"]) == 2, (rc, summary)
+
+            # 8. Non-executable binary returns exit 2 (unavailable), not exit 1!
+            nx_bin = tmp / "non_exec_nervec"
+            nx_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            nx_bin.chmod(0o600)
+            rc, summary = evaluate(nx_bin, quiet=True)
+            assert rc == 2 and summary["status"] == "unavailable", (rc, summary)
+
+            # 9. Non-deterministic repeat bundle bytes fail repeat-clean-bundle-and-parity!
+            drift_bin = _write_fake_bin(
+                tmp / "drift.py",
+                _mock_nervec_body(
+                    "if args[0] == 'generate' and args[args.index('--out') + 1].endswith('repeat_bundle'):\n"
+                    "    out = pathlib.Path(args[args.index('--out') + 1])\n"
+                    "    out.mkdir(parents=True, exist_ok=True)\n"
+                    "    for a in ARTS:\n"
+                    "        (out / a).write_text('drifted:' + a, encoding='utf-8')\n"
+                    "    print(json.dumps({'status': 'passed', 'artifact_count': 8}))\n"
+                    "    sys.exit(0)\n"
+                    "if args[0] == 'verify-bundle' and args[args.index('--dir') + 1].endswith('repeat_bundle'):\n"
+                    "    print(json.dumps({'status': 'passed', 'expected': 8, 'present': ARTS, 'missing': [], 'digest_mismatches': [], 'unexpected_files': [], 'first_mismatch': None}))\n"
+                    "    sys.exit(0)\n"
+                ),
+            )
+            rc, summary = evaluate(drift_bin, quiet=True)
+            assert rc == 1 and summary["failed"] == ["repeat-clean-bundle-and-parity"], (rc, summary)
+
+            # 10. Generate exiting 0 while omitting an artifact fails cleanly (no FileNotFoundError crash).
+            omit_gen_bin = _write_fake_bin(
+                tmp / "omit_gen.py",
+                _mock_nervec_body(
+                    "if args[0] == 'generate':\n"
+                    "    out = pathlib.Path(args[args.index('--out') + 1])\n"
+                    "    out.mkdir(parents=True, exist_ok=True)\n"
+                    "    for a in ARTS[:-1]:\n"
+                    "        (out / a).write_text('clean:' + a, encoding='utf-8')\n"
+                    "    print(json.dumps({'status': 'passed', 'artifact_count': 7}))\n"
+                    "    sys.exit(0)\n"
+                ),
+            )
+            rc, summary = evaluate(omit_gen_bin, quiet=True)
+            assert rc == 1 and summary["status"] == "failed", (rc, summary)
         finally:
             if old_scratch is None:
                 os.environ.pop("BIG_SCRATCH", None)
             else:
                 os.environ["BIG_SCRATCH"] = old_scratch
 
-    print(json.dumps({"unit": "test_agt01_g1_e2e", "status": "passed", "checks": 6}))
+    print(json.dumps({"unit": "test_agt01_g1_e2e", "status": "passed", "checks": 10}))
     return 0
 
 

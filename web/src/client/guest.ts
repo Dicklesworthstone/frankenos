@@ -45,9 +45,17 @@ const encode = (s: string) => new TextEncoder().encode(s);
 
 /** Everything the machine reads before the console: header, pin, release file, files. */
 export function preamble(disk: Disk, setup: Setup, image: number) {
+  const assertLine = (label: string, value: string) => {
+    if (/[\r\n\0]/.test(value)) throw new Error(`Invalid control character in ${label}`);
+  };
+  assertLine("disk.path", disk.path);
+  assertLine("disk.sha256", disk.sha256);
+  for (const a of setup.args ?? []) assertLine("setup.args", a);
+  for (const line of setup.policy ?? []) assertLine("setup.policy", line);
   const pin = encode(`path=${disk.path}\nsha256=${disk.sha256}\n${(setup.args ?? []).map((a) => `arg=${a}\n`).join("")}`);
   const release = encode(["NAME=FrankenOS", "ID=frankenos", ...(setup.policy ?? []), ""].join("\n"));
   const files = Object.entries(setup.files ?? {}).flatMap(([path, data]) => {
+    if (!path || /[\s\0]/.test(path)) throw new Error(`Invalid file path in setup.files: ${JSON.stringify(path)}`);
     const body = typeof data === "string" ? encode(data) : data;
     return [encode(`${path} ${body.length}\n`), body];
   });
@@ -69,8 +77,16 @@ export async function machine(
   report: (r: Report) => void,
 ) {
   if (setup.flip) {
+    const { byte, bit } = setup.flip;
+    const at = disk.at + byte;
+    if (!Number.isInteger(byte) || byte < 0 || byte >= disk.bytes || !Number.isInteger(at) || at < 0 || at >= image.length) {
+      throw new RangeError(`Flip byte offset ${byte} out of range for ${disk.bytes}-byte program at ${disk.at}`);
+    }
+    if (!Number.isInteger(bit) || bit < 0 || bit > 7) {
+      throw new RangeError(`Flip bit index ${bit} out of range 0..7`);
+    }
     image = image.slice();
-    image[disk.at + setup.flip.byte]! ^= 1 << setup.flip.bit;
+    image[at]! ^= 1 << bit;
   }
   const given = supply(...preamble(disk, setup, image.length), image);
   const out = new TextDecoder();
@@ -82,6 +98,14 @@ export async function machine(
     if (text || trace.length) report({ text, trace });
     [text, trace, last] = ["", [], performance.now()];
   };
+  const pushTrace = (chunk: string, final = false) => {
+    const lines = (partial + chunk).split("\n");
+    partial = final ? "" : lines.pop()!;
+    for (const line of lines) {
+      if (!line) continue;
+      trace.push(JSON.parse(line) as Trace);
+    }
+  };
   const { ms } = await start(module, {
     read(into) {
       const n = given(into);
@@ -91,14 +115,12 @@ export async function machine(
     },
     write(to, bytes) {
       if (to === "out") text += out.decode(bytes, { stream: true });
-      else {
-        const lines = (partial + err.decode(bytes, { stream: true })).split("\n");
-        partial = lines.pop()!;
-        for (const line of lines) trace.push(JSON.parse(line) as Trace);
-      }
+      else pushTrace(err.decode(bytes, { stream: true }));
       if (performance.now() - last > 30) flush();
     },
   });
+  text += out.decode();
+  pushTrace(err.decode(), true);
   flush();
   return ms;
 }

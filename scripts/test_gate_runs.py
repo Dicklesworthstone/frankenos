@@ -101,6 +101,13 @@ class GateRuns(unittest.TestCase):
         self.assertEqual(job.judged(1, "x\ninvalid gate inputs: duplicate key\n")[0::2], (F, {job.THE_GATE: F}))
         for text in ("invalid gate inputs: [Errno 28] No space left on device", "Traceback\nTimeoutExpired: 60", ""):
             self.assertEqual(job.judged(1, text)[0::2], (M, {}))
+        # Duplicate lane line must never overwrite an earlier failure, and bool exit codes are rejected.
+        dup_text = f"{F}  a\n{P}  a\n{P}=1  {F}=0  {M}=0\n"
+        self.assertEqual(job.judged(0, dup_text)[0::2], (M, {}))
+        pass_code, pass_text = said({"a": P})
+        self.assertEqual(pass_code, 0)
+        self.assertEqual(job.judged(False, pass_text)[0::2], (M, {}))
+        self.assertEqual(job.judged(True, "x\ninvalid gate inputs: duplicate key\n")[0::2], (M, {}))
 
     def test_halving_names_the_first_red_commit_and_never_one_it_could_not_test(self):
         """Every place of the defect among up to six skipped commits, with every set of them that cannot be tested."""
@@ -196,6 +203,35 @@ class GateRuns(unittest.TestCase):
                     if option != "--compare-old-bin":
                         self.assertTrue(any(option in shlex.split(run_) for run_ in runs), f"{row['path']} {option}")
         self.assertEqual(seen, {"efi", "bin", "test"})
+        # Planted-negative recipe validations: bad arch, flag injection, path/glob traversal, wrong arity.
+        for bad_recipe in (
+            "efi",
+            "efi:riscv64",
+            "efi:x86_64:--evil",
+            "bin:../escape:prog",
+            "bin:/abs/crate:prog",
+            "bin:crates/a:prog*",
+            "bin:crates/a:--evil",
+            "test:crates/a:t1:extra",
+            "bogus:crates/a:prog",
+        ):
+            with self.assertRaises(ValueError, msg=bad_recipe):
+                job.recipe(bad_recipe, gate.this_host(), gate.frame.efi_build)
+        # Atomic write() refuses NaN and does not follow a pre-existing predictable .part symlink.
+        with tempfile.TemporaryDirectory(prefix="fos-gate-write-") as td:
+            td_p = Path(td)
+            victim = td_p / "victim.txt"
+            victim.write_text("KEEP")
+            (td_p / "out.part").symlink_to(victim)
+            job.write(td_p / "out.json", {"ok": 1})
+            self.assertEqual(victim.read_text(), "KEEP")
+            self.assertEqual(json.loads((td_p / "out.json").read_text()), {"ok": 1})
+            with self.assertRaises(ValueError):
+                job.write(td_p / "nan.json", {"x": float("nan")})
+        # end() tolerates a process that already exited before killpg (TOCTOU safe).
+        exited = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        exited.wait(timeout=10)
+        job.end(exited)
 
 
 # An rch that builds nothing. Its products say what they were built from, and `builds.json` how a build ends.
@@ -354,6 +390,61 @@ class GateRunsOnARepository(unittest.TestCase):
                                  cwd=self.at / "repo", env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual((refused.returncode, "takes no --commit" in refused.stderr), (2, True))
         self.assertEqual(self.git("status", "--porcelain"), "")
+        # Unknown show revision and invalid CLI flags/limits fail closed with exit 2 (no traceback).
+        bad_rev = subprocess.run(self.command("show", "nonexistent_rev_xyz"), env=self.env, capture_output=True,
+                                 text=True, timeout=60)
+        self.assertEqual(bad_rev.returncode, 2)
+        self.assertNotIn("Traceback", bad_rev.stderr)
+        for bad_args in (
+            ["once", "--repo", str(self.at / "repo"), "--state", str(self.at / "state"), "--since", self.commits[0], "--limit-s", "0"],
+            ["once", "--repo", str(self.at / "repo"), "--state", str(self.at / "state"), "--since", self.commits[0], "--min-free-gib", "-1"],
+            ["show", "--repo", str(self.at / "repo"), "--state", str(self.at / "state"), "--since", "--evil"],
+            ["show", "--repo", str(self.at / "repo"), "--state", str(self.at / "state"), "--since", self.commits[0], "--branch", "--evil"],
+        ):
+            r = subprocess.run([sys.executable, "-IB", str(HERE / "gate_runs.py"), *bad_args],
+                               env=self.env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 2, (bad_args, r.stderr))
+        # Corrupt run-1.json degrades cleanly to did-not-run without crashing show; _parse_times skips malformed lines.
+        bad_state = self.at / "state-corrupt"
+        tdir = bad_state / "trees" / first["tree"]
+        tdir.mkdir(parents=True)
+        (tdir / "log-1.txt").write_text("partial\n")
+        (tdir / "run-1.json").write_text("{corrupt json")
+        corrupt_show = subprocess.run(
+            [sys.executable, "-IB", str(HERE / "gate_runs.py"), "show", self.commits[0],
+             "--repo", str(self.at / "repo"), "--state", str(bad_state), "--since", self.commits[0]],
+            env=self.env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(corrupt_show.returncode, 2, corrupt_show.stderr)
+        self.assertEqual(json.loads(corrupt_show.stdout)["runs"][0]["why"], "corrupt result")
+        self.assertEqual(
+            job._parse_times('times=not-json\ntimes={"lane":123}\ntimes={"lane":"unit","ran_s":2}\n'),
+            {"unit": {"ran_s": 2}},
+        )
+        # Symlink report= target must NEVER be copied into state/trees/.../report-*.json.
+        sym_state = self.at / "state-sym"
+        secret_json = self.at / "secret.json"
+        secret_json.write_text('{"secret": true}\n')
+        sym_link = self.at / "repo/sym_report.json"
+        sym_link.symlink_to(secret_json)
+        orig_gate = (self.at / "repo/scripts/landing_gate.py").read_text()
+        (self.at / "repo/scripts/landing_gate.py").write_text(
+            orig_gate.replace(
+                'print("report=" + str(report))',
+                f'print("times=not-json")\nprint("report={sym_link}")',
+            )
+        )
+        sym_commit = self.commit(sum=4, sym=1)
+        sym_ran = subprocess.run(
+            [sys.executable, "-IB", str(HERE / "gate_runs.py"), "once",
+             "--repo", str(self.at / "repo"), "--state", str(sym_state),
+             "--since", sym_commit, "--min-free-gib", "0"],
+            env=self.env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(sym_ran.returncode, 2, sym_ran.stdout + sym_ran.stderr)
+        sym_tree = self.git("rev-parse", f"{sym_commit}^{{tree}}")
+        self.assertFalse((sym_state / "trees" / sym_tree / "report-1.json").exists())
+        self.assertTrue((sym_state / "trees" / sym_tree / "run-1.json").is_file())
 
     def test_a_newer_commit_goes_first_and_one_that_cannot_be_tested_is_not_blamed(self):
         self.once(2)
@@ -439,6 +530,37 @@ class GateRunsOnARepository(unittest.TestCase):
                               text=True, timeout=120)
         self.assertEqual((full.returncode, full.stdout), (2, ""))
         self.assertIn("did not start", full.stderr)
+        # Multi-run companion check_*.py rollup must stay overdue when run #2 fails/never passed.
+        (self.at / "repo/scripts/check_m.py").write_text("raise SystemExit(0)\n")
+        (self.at / "repo/scripts/test_m_e2e.py").write_text(
+            "import sys\nraise SystemExit(0 if '--ok' in sys.argv else 1)\n"
+        )
+        (self.at / "repo/registries/script_dispositions.toml").write_text(
+            f'[[scripts]]\npath = "scripts/check_m.py"\ndisposition = "scheduled"\ncadence_days = 7\n'
+            f'last_pass_commit = "{old}"\nlast_pass_date = "2026-12-14"\n\n'
+            f'[[scripts]]\npath = "scripts/test_m_e2e.py"\ndisposition = "scheduled"\ncadence_days = 7\n'
+            f'last_pass_commit = "{old}"\nlast_pass_date = "2026-12-14"\nruns = ["--ok", "--fail"]\n'
+        )
+        self.commits.append(self.commit(sum=4))
+        m_ran = subprocess.run(self.command("nightly", "--min-free-gib", "0", "--today", "2026-12-24"),
+                               env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(m_ran.returncode, 1, m_ran.stdout + m_ran.stderr)
+        m_kept = json.loads((self.at / f"state/nightly/2026-12-24-{self.commits[-1][:12]}.json").read_text())
+        check_m_row = next(r for r in m_kept["scripts"] if r["script"] == "scripts/check_m.py")
+        self.assertTrue(check_m_row["overdue"])
+        self.assertIsNone(check_m_row["last_pass"])
+        # Path traversal and invalid cadence_days in script_dispositions.toml are rejected fail-closed.
+        for bad_toml in (
+            f'[[scripts]]\npath = "../escape.py"\ndisposition = "scheduled"\ncadence_days = 7\n'
+            f'last_pass_commit = "{old}"\nlast_pass_date = "2026-12-14"\n',
+            f'[[scripts]]\npath = "scripts/check_m.py"\ndisposition = "scheduled"\ncadence_days = 0\n'
+            f'last_pass_commit = "{old}"\nlast_pass_date = "2026-12-14"\n',
+        ):
+            (self.at / "repo/registries/script_dispositions.toml").write_text(bad_toml)
+            self.commits.append(self.commit(sum=4))
+            bad_n = subprocess.run(self.command("nightly", "--min-free-gib", "0", "--today", "2026-12-24"),
+                                   env=self.env, capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(bad_n.returncode, 0)
 
     def scheduled(self, **runs):
         """A commit with these scheduled scripts and an rch. Each script notes what it was given, and where it ran."""

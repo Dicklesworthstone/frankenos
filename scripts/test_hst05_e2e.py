@@ -113,7 +113,23 @@ class Hst05UnitTests(unittest.TestCase):
         rc_sn, res_sn = hst05.judge_parity(spoof_n)
         self.assertEqual((rc_sn, res_sn["error_code"]), (1, "EmbeddingMismatch"))
 
-        # Duplicate JSON keys and non-finite JSON constants must fail closed via CLI.
+        # Unhashable non-string mediation_posture must fail closed instead of crashing TypeError!
+        unhash_h = hst05.build_matched_fixture()
+        unhash_h["hosted"]["mediation_posture"] = ["COOPERATIVE_GATE"]
+        self.assertEqual(hst05.judge_parity(unhash_h)[0], 1)
+        self.assertEqual(hst05.judge_parity(unhash_h)[1]["error_code"], "DishonestHostedPosture")
+
+        unhash_n = hst05.build_matched_fixture()
+        unhash_n["native"]["mediation_posture"] = {"posture": "KERNEL_FENCED"}
+        self.assertEqual(hst05.judge_parity(unhash_n)[0], 1)
+        self.assertEqual(hst05.judge_parity(unhash_n)[1]["error_code"], "UndeclaredPostureDiscrepancy")
+
+        # Unicode-escaped canary leak in parsed JSON must be caught by _contains_canary!
+        canary = "CANARY_HST05_ESC01"
+        esc = json.dumps({"detail": canary}).replace("C", r"\u0043", 1)
+        self.assertTrue(_contains_canary(hst05._strict_json_loads(esc), canary))
+
+        # Duplicate JSON keys, non-finite JSON constants, and deeply nested recursion bombs must fail closed via CLI.
         tmp = Path(tempfile.mkdtemp(prefix="fos-hst05-json-", dir=os.getenv("BIG_SCRATCH") or None))
         try:
             dup_file = tmp / "dup.json"
@@ -125,11 +141,16 @@ class Hst05UnitTests(unittest.TestCase):
             nan_file.write_text('{"schema":NaN}', encoding="utf-8")
             rc_nan, out_nan, _, _, _ = run_cli(nan_file, "CANARY_UNIT_HST05")
             self.assertEqual((rc_nan, json.loads(out_nan)["error_code"]), (1, "MalformedJson"))
+
+            deep_file = tmp / "deep.json"
+            deep_file.write_text("[" * 1500 + "]" * 1500, encoding="utf-8")
+            rc_deep, out_deep, _, _, _ = run_cli(deep_file, "CANARY_UNIT_HST05")
+            self.assertEqual((rc_deep, json.loads(out_deep)["error_code"]), (1, "MalformedJson"))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_placeholder_revision_and_non_hex_constellation_digest_rejected(self) -> None:
-        for placeholder in ("unknown", "TODO", "TBD", "none", "N/A", "dirty", "placeholder"):
+        for placeholder in ("unknown", "TODO", "TBD", "none", "N/A", "dirty", "placeholder", " rev1", "rev1\n"):
             with self.subTest(placeholder=placeholder):
                 bundle = hst05.build_matched_fixture(source_revision=placeholder)
                 rc, res = hst05.judge_parity(bundle)
@@ -145,18 +166,53 @@ class Hst05UnitTests(unittest.TestCase):
         self.assertEqual((rc_ok, res_ok["error_code"]), (0, None))
 
 
+def _contains_canary(obj: Any, canary: str) -> bool:
+    if not canary:
+        return False
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if canary in cur:
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _decode_stream(blob: bytes | str | None) -> str:
+    if blob is None:
+        return ""
+    if isinstance(blob, bytes):
+        return blob.decode("utf-8", errors="replace")
+    return blob
+
+
 def run_cli(input_path: Path, canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()
     env["FOS_HST05_CANARY"] = canary
     t0 = time.monotonic()
-    proc = subprocess.run(
-        [sys.executable, "-IB", str(CHECKER), "--input", str(input_path)],
-        cwd=str(ROOT),
-        capture_output=True,
-        env=env,
-        check=False,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-IB", str(CHECKER), "--input", str(input_path)],
+            cwd=str(ROOT),
+            capture_output=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        ms = int((time.monotonic() - t0) * 1000)
+        out = _decode_stream(exc.stdout)
+        err = _decode_stream(exc.stderr)
+        return -1, out, f"timeout: {err}", ms, (canary in out or canary in err)
+    except OSError as exc:
+        ms = int((time.monotonic() - t0) * 1000)
+        return -1, "", f"oserror: {exc}", ms, False
     ms = int((time.monotonic() - t0) * 1000)
     out = proc.stdout.decode("utf-8", errors="replace")
     err = proc.stderr.decode("utf-8", errors="replace")
@@ -179,29 +235,35 @@ def run_e2e() -> int:
                 step += 1
                 bundle = hst05.build_matched_fixture()
                 exp_rc = 0
+                exp_status = "passed"
                 exp_code: str | None = None
 
                 if case_id == "fos-hwxk-varied-input-revision-one-side-rejected":
                     bundle["hosted"]["source_revision"] = "11111111" * 5
                     exp_rc = 1
+                    exp_status = "failed"
                     exp_code = "InputRevisionMismatch"
                 elif case_id == "fos-48hl-omitted-backend-returns-did-not-run-exit2":
                     bundle.pop("native")
                     exp_rc = 2
+                    exp_status = "did-not-run"
                     exp_code = "MissingBackend"
                 elif case_id == "fos-48hl-different-authorization-outcome-fails-exit1":
                     bundle["native"]["results"][1]["decision"] = "allow"
                     bundle["native"]["results"][1]["error_code"] = None
                     exp_rc = 1
+                    exp_status = "failed"
                     exp_code = "AuthorizationOutcomeDiscrepancy"
                 elif case_id == "fos-68xs-dishonest-hosted-kernel-fencing-claim-rejected":
                     bundle["hosted"]["mediation_posture"] = "KERNEL_FENCED"
                     bundle["hosted"]["kernel_fencing"] = True
                     exp_rc = 1
+                    exp_status = "failed"
                     exp_code = "DishonestHostedPosture"
                 elif case_id == "fos-68xs-omitted-single-case-returns-did-not-run-exit2":
                     bundle["hosted"]["results"] = copy.deepcopy(bundle["hosted"]["results"][:-1])
                     exp_rc = 2
+                    exp_status = "did-not-run"
                     exp_code = "IncompleteCorpusCoverage"
 
                 inp = tmp / f"{case_id}.json"
@@ -209,7 +271,9 @@ def run_e2e() -> int:
                 rc, out, err, ms, leaked = run_cli(inp, canary)
                 parse_err: str | None = None
                 payload: dict[str, Any] = {}
-                if out.strip():
+                if not out.strip():
+                    parse_err = "empty stdout"
+                else:
                     try:
                         parsed = hst05._strict_json_loads(out)
                         if isinstance(parsed, dict):
@@ -218,11 +282,15 @@ def run_e2e() -> int:
                             parse_err = f"non-object JSON output: {type(parsed).__name__}"
                     except ValueError as exc:
                         parse_err = str(exc)
+                leaked = leaked or _contains_canary(payload, canary)
                 attempt_outcomes[attempt_idx][case_id] = (rc, payload if parse_err is None else parse_err)
                 ok = (
                     parse_err is None
                     and (rc == exp_rc)
+                    and (payload.get("status") == exp_status)
                     and (payload.get("error_code") == exp_code)
+                    and (payload.get("evidence_class") == "FixtureReadiness")
+                    and (payload.get("qualifies_product_parity") is False)
                     and (not leaked)
                 )
                 detail = (

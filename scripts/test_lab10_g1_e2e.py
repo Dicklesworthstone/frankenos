@@ -153,15 +153,107 @@ EXPECTED_RECEIPT_ERRORS: dict[str, str] = {
 }
 
 
+MAX_JSON_DEPTH = 128
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _to_bytes(value: object) -> bytes:
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, (bytearray, memoryview)):
+        return bytes(value)
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="replace")
+    return b""
+
+
+def _reject_json_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _check_json_depth(value: object, max_depth: int = MAX_JSON_DEPTH) -> None:
+    stack: list[tuple[object, int]] = [(value, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"JSON nesting depth exceeds {max_depth}")
+        if isinstance(cur, dict):
+            nxt = depth + 1
+            for item in cur.values():
+                if isinstance(item, (dict, list)):
+                    stack.append((item, nxt))
+        elif isinstance(cur, list):
+            nxt = depth + 1
+            for item in cur:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, nxt))
+
+
+def _strict_json_loads(raw: str | bytes) -> object:
+    def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    try:
+        parsed = json.loads(
+            raw,
+            object_pairs_hook=_unique_pairs,
+            parse_constant=_reject_json_constant,
+        )
+    except (ValueError, TypeError, UnicodeDecodeError, RecursionError) as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+    _check_json_depth(parsed)
+    return parsed
+
+
+def _contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if canary in cur:
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str) and canary in k:
+                    return True
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
 def make_scratch_dir() -> Path:
-    base = os.environ.get("BIG_SCRATCH") or tempfile.gettempdir()
-    path = Path(base) / f"lab10-g1-e2e-{uuid.uuid4().hex[:10]}"
+    raw = os.environ.get("BIG_SCRATCH", "").strip()
+    root_res = ROOT.resolve()
+    base = Path(tempfile.gettempdir()).resolve()
+    if raw:
+        try:
+            cand = Path(raw).resolve()
+            if cand != root_res and root_res not in cand.parents:
+                base = cand
+        except OSError:
+            pass
+    path = base / f"lab10-g1-e2e-{uuid.uuid4().hex[:10]}"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def _is_pos_int(v: object, minimum: int = 1) -> bool:
+    return type(v) is int and v >= minimum
+
+
+def _is_trace(v: object) -> bool:
+    return isinstance(v, list) and bool(v) and all(isinstance(item, str) and item for item in v)
 
 
 def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
@@ -177,7 +269,11 @@ def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
         return "qualifies_native_evidence must be False"
 
     if case_id == "fos-znmx-receipts-valid":
-        if payload.get("status") != "passed" or payload.get("mismatch_count") != 0:
+        if (
+            payload.get("status") != "passed"
+            or type(payload.get("mismatch_count")) is not int
+            or payload["mismatch_count"] != 0
+        ):
             return f"expected valid receipts, got {payload}"
         if payload.get("due_models_checked") != list(lab10_g1.G1_MODEL_META.keys()):
             return "due_models_checked mismatch"
@@ -195,23 +291,24 @@ def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
         if (
             payload.get("status") != "failed"
             or payload.get("violated_invariant") != expected_inv
-            or not payload.get("first_bad_transition")
-            or not payload.get("minimized_trace")
+            or not isinstance(payload.get("first_bad_transition"), str)
+            or not payload["first_bad_transition"]
+            or not _is_trace(payload.get("minimized_trace"))
         ):
             return f"expected violation {expected_inv}, got {payload.get('violated_invariant')}"
         return None
 
     # Clean model cases
     checks: dict[str, Callable[[dict[str, Any]], bool]] = {
-        "fos-5j7e-m3-clean": lambda p: p.get("status") == "passed" and int(p.get("park_races_checked", 0)) > 0 and int(p.get("closed_states_reached", 0)) > 0 and int(p.get("buf_reuses_checked", 0)) > 0,
-        "fos-09ht-m4-clean": lambda p: p.get("status") == "passed" and int(p.get("out_of_order_states", 0)) > 0 and int(p.get("full_sync_states", 0)) > 0 and int(p.get("stale_rejected_states", 0)) > 0,
-        "fos-p8wr-m5-clean": lambda p: p.get("status") == "passed" and int(p.get("unknown_caller_closed_reconciled", 0)) > 0 and int(p.get("stale_refused_states", 0)) > 0,
-        "fos-4onb-m7-clean": lambda p: p.get("status") == "passed" and p.get("incomparable_lub_ab") == 3 and p.get("incomparable_lub_ba") == 3 and int(p.get("unauthorized_downward_flows_blocked", 0)) > 0 and int(p.get("unauthorized_integrity_rises_blocked", 0)) > 0 and int(p.get("unauthorized_taint_clears_blocked", 0)) > 0,
-        "fos-f0zn-m17-clean": lambda p: p.get("status") == "passed" and int(p.get("flips_reached", 0)) > 0 and int(p.get("retires_reached", 0)) > 0 and int(p.get("pins_exercised", 0)) > 0 and int(p.get("walkers_preempted", 0)) > 0,
-        "fos-o5nk-m18-clean": lambda p: p.get("status") == "passed" and int(p.get("popped_with_retained_floor", 0)) > 0 and int(p.get("peer_acked", 0)) > 0 and int(p.get("edges_cut", 0)) > 0 and int(p.get("overflows_denied", 0)) > 0,
-        "fos-lykt-m19-clean": lambda p: p.get("status") == "passed" and int(p.get("delayed_dma_past_reset_states", 0)) > 0 and int(p.get("safe_reuses", 0)) > 0 and int(p.get("port_overflows_seen", 0)) > 0,
-        "fos-l4ew-m20-clean": lambda p: p.get("status") == "passed" and int(p.get("cancel_boundary_reconciled", 0)) > 0 and int(p.get("remount_stale_fenced", 0)) > 0,
-        "fos-37m9-m22-clean": lambda p: p.get("status") == "passed" and int(p.get("fair_recovered_success_states", 0)) > 0,
+        "fos-5j7e-m3-clean": lambda p: p.get("status") == "passed" and _is_pos_int(p.get("park_races_checked")) and _is_pos_int(p.get("closed_states_reached")) and _is_pos_int(p.get("buf_reuses_checked")),
+        "fos-09ht-m4-clean": lambda p: p.get("status") == "passed" and _is_pos_int(p.get("out_of_order_states")) and _is_pos_int(p.get("full_sync_states")) and _is_pos_int(p.get("stale_rejected_states")),
+        "fos-p8wr-m5-clean": lambda p: p.get("status") == "passed" and _is_pos_int(p.get("unknown_caller_closed_reconciled")) and _is_pos_int(p.get("stale_refused_states")),
+        "fos-4onb-m7-clean": lambda p: p.get("status") == "passed" and type(p.get("incomparable_lub_ab")) is int and p.get("incomparable_lub_ab") == 3 and type(p.get("incomparable_lub_ba")) is int and p.get("incomparable_lub_ba") == 3 and _is_pos_int(p.get("unauthorized_downward_flows_blocked")) and _is_pos_int(p.get("unauthorized_integrity_rises_blocked")) and _is_pos_int(p.get("unauthorized_taint_clears_blocked")),
+        "fos-f0zn-m17-clean": lambda p: p.get("status") == "passed" and _is_pos_int(p.get("flips_reached")) and _is_pos_int(p.get("retires_reached")) and _is_pos_int(p.get("pins_exercised")) and _is_pos_int(p.get("walkers_preempted")),
+        "fos-o5nk-m18-clean": lambda p: p.get("status") == "passed" and _is_pos_int(p.get("popped_with_retained_floor")) and _is_pos_int(p.get("peer_acked")) and _is_pos_int(p.get("edges_cut")) and _is_pos_int(p.get("overflows_denied")),
+        "fos-lykt-m19-clean": lambda p: p.get("status") == "passed" and _is_pos_int(p.get("delayed_dma_past_reset_states")) and _is_pos_int(p.get("safe_reuses")) and _is_pos_int(p.get("port_overflows_seen")),
+        "fos-l4ew-m20-clean": lambda p: p.get("status") == "passed" and _is_pos_int(p.get("cancel_boundary_reconciled")) and _is_pos_int(p.get("remount_stale_fenced")),
+        "fos-37m9-m22-clean": lambda p: p.get("status") == "passed" and _is_pos_int(p.get("fair_recovered_success_states")),
     }
     fn = checks.get(case_id)
     if fn is None:
@@ -220,16 +317,38 @@ def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
 
 
 def reconcile_events(events: list[dict[str, Any]], expected_cases: list[str], expected_run: str) -> dict[str, Any]:
-    seen = Counter(str(e.get("case", "")) for e in events)
+    dict_events: list[dict[str, Any]] = []
+    malformed_rows = 0
+    for e in events:
+        if not isinstance(e, dict) or not isinstance(e.get("case"), str) or not e["case"]:
+            malformed_rows += 1
+            continue
+        dict_events.append(e)
+    seen = Counter(str(e["case"]) for e in dict_events)
     duplicates = sorted(c for c, n in seen.items() if n > 1)
-    foreign_runs = sorted({str(e.get("run", "")) for e in events if e.get("run") != expected_run})
+    foreign_runs = sorted({str(e.get("run", "")) for e in dict_events if e.get("run") != expected_run})
     unexpected = sorted(set(seen) - set(expected_cases))
     missing = sorted(set(expected_cases) - set(seen))
-    passed = [str(e["case"]) for e in events if e.get("first_divergence") is None and e.get("leaked_canary") is False]
-    failed = [str(e["case"]) for e in events if e.get("first_divergence") is not None or e.get("leaked_canary") is not False]
+    passed: list[str] = []
+    failed: list[str] = []
+    for e in dict_events:
+        case = str(e["case"])
+        if case not in expected_cases or seen[case] != 1:
+            continue
+        if (
+            e.get("run") == expected_run
+            and "first_divergence" in e
+            and e["first_divergence"] is None
+            and e.get("leaked_canary") is False
+        ):
+            passed.append(case)
+        else:
+            failed.append(case)
     errors: list[str] = []
     if not expected_cases or len(set(expected_cases)) != len(expected_cases):
         errors.append("empty or duplicate expected_cases")
+    if malformed_rows:
+        errors.append(f"malformed_rows: {malformed_rows}")
     if duplicates:
         errors.append(f"duplicates: {duplicates}")
     if foreign_runs:
@@ -245,7 +364,7 @@ def reconcile_events(events: list[dict[str, Any]], expected_cases: list[str], ex
         "status": "passed" if not errors else "failed",
         "expected": len(expected_cases),
         "passed": len(passed),
-        "failed": len(failed),
+        "failed": len(failed) + len(set(duplicates).intersection(expected_cases)) + malformed_rows,
         "unrun": len(missing),
         "errors": errors,
     }
@@ -277,17 +396,21 @@ def run_e2e(*, run_tlc: bool = False) -> int:
             stdout_b, stderr_b = proc.stdout, proc.stderr
         except (subprocess.TimeoutExpired, OSError) as exc:
             rc_obs = None
-            stdout_b = getattr(exc, "stdout", None) or b""
-            stderr_b = getattr(exc, "stderr", None) or b""
+            stdout_b = _to_bytes(getattr(exc, "stdout", None))
+            stderr_b = _to_bytes(getattr(exc, "stderr", None))
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = canary.encode() in stdout_b or canary.encode() in stderr_b
         payload: dict[str, Any] | None = None
         try:
-            parsed = json.loads(stdout_b.decode("utf-8"))
+            parsed = _strict_json_loads(stdout_b)
             if isinstance(parsed, dict):
                 payload = parsed
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             payload = None
+        leaked = (
+            canary.encode() in stdout_b
+            or canary.encode() in stderr_b
+            or (payload is not None and _contains_canary(payload, canary))
+        )
 
         divergence: str | None = None
         if leaked:
@@ -471,6 +594,48 @@ class Lab10G1UnitTests(unittest.TestCase):
         self.assertFalse(reconcile_events(base + [base[0]], ["c1", "c2"], "r1")["ok"])
         self.assertFalse(reconcile_events([dict(base[0], run="foreign"), base[1]], ["c1", "c2"], "r1")["ok"])
         self.assertFalse(reconcile_events([dict(base[0], leaked_canary=True), base[1]], ["c1", "c2"], "r1")["ok"])
+        # Omitted first_divergence, non-dict rows, and non-string cases must fail closed cleanly.
+        self.assertFalse(reconcile_events([{"run": "r1", "case": "c1", "leaked_canary": False}, base[1]], ["c1", "c2"], "r1")["ok"])
+        self.assertFalse(reconcile_events(["bad-row", base[0], base[1]], ["c1", "c2"], "r1")["ok"])  # type: ignore[list-item]
+        self.assertFalse(reconcile_events([dict(base[0], case=123), base[1]], ["c1", "c2"], "r1")["ok"])
+        # Strict JSON rejects duplicates, NaN/Infinity, and excessive depth; canary check catches Unicode escapes.
+        self.assertEqual(_strict_json_loads('{"status": "passed"}'), {"status": "passed"})
+        for bad_json in ('{"a": 1, "a": 2}', '{"a": NaN}', '{"a": Infinity}', "[" * 1500 + "]" * 1500):
+            with self.assertRaises(ValueError):
+                _strict_json_loads(bad_json)
+        tok = "CANARY_LAB10_G1_deadbeef"
+        escaped = json.dumps({"msg": "\\u0043ANARY_LAB10_G1_deadbeef"}).replace("\\\\u0043", "\\u0043")
+        self.assertNotIn(tok, escaped)
+        self.assertTrue(_contains_canary(_strict_json_loads(escaped), tok))
+        self.assertFalse(_contains_canary({"msg": "clean"}, tok))
+        # validate_case rejects bool-as-int, float-as-int, stringified/non-numeric counts, and non-list traces.
+        common = {
+            "evidence_class": "FixtureReadiness",
+            "qualifies_product_integration": False,
+            "qualifies_native_evidence": False,
+        }
+        m3_ok = {**common, "status": "passed", "park_races_checked": 2, "closed_states_reached": 1, "buf_reuses_checked": 1}
+        self.assertIsNone(validate_case("fos-5j7e-m3-clean", m3_ok))
+        for bad_val in (True, "1", "bad", 1.5, None, 0):
+            self.assertIsNotNone(validate_case("fos-5j7e-m3-clean", {**m3_ok, "park_races_checked": bad_val}))
+        rcpt_ok = {**common, "status": "passed", "mismatch_count": 0, "due_models_checked": list(lab10_g1.G1_MODEL_META.keys())}
+        self.assertIsNone(validate_case("fos-znmx-receipts-valid", rcpt_ok))
+        self.assertIsNotNone(validate_case("fos-znmx-receipts-valid", {**rcpt_ok, "mismatch_count": False}))
+        m7_ok = {
+            **common, "status": "passed", "incomparable_lub_ab": 3, "incomparable_lub_ba": 3,
+            "unauthorized_downward_flows_blocked": 1, "unauthorized_integrity_rises_blocked": 1,
+            "unauthorized_taint_clears_blocked": 1,
+        }
+        self.assertIsNone(validate_case("fos-4onb-m7-clean", m7_ok))
+        self.assertIsNotNone(validate_case("fos-4onb-m7-clean", {**m7_ok, "incomparable_lub_ab": 3.0}))
+        viol_ok = {
+            **common, "status": "failed", "violated_invariant": "M5:InvOneUsePerPermit",
+            "first_bad_transition": "Redispatch", "minimized_trace": ["Dispatch", "Redispatch"],
+        }
+        self.assertIsNone(validate_case("fos-p8wr-m5-redispatch-on-unknown", viol_ok))
+        self.assertIsNotNone(validate_case("fos-p8wr-m5-redispatch-on-unknown", {**viol_ok, "first_bad_transition": True}))
+        self.assertIsNotNone(validate_case("fos-p8wr-m5-redispatch-on-unknown", {**viol_ok, "minimized_trace": "none"}))
+        self.assertIsNotNone(validate_case("fos-p8wr-m5-redispatch-on-unknown", {**viol_ok, "minimized_trace": [""]}))
 
     def test_m7_lean_kernel_proof_and_negative_downward_flow_control(self) -> None:
         res = lab10_g1.verify_m7_lean()

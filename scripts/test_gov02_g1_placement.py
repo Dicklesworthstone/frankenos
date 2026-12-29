@@ -19,12 +19,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 from collections import Counter
 import hashlib
+import hmac
 import json
 import lzma
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -89,7 +92,7 @@ def _loads_strict_dict(raw: str) -> dict:
 
     try:
         data = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"invalid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"expected JSON object, got {type(data).__name__}")
@@ -98,6 +101,10 @@ def _loads_strict_dict(raw: str) -> dict:
 
 def _exact_int(value: object) -> int | None:
     return value if type(value) is int else None
+
+
+def _is_hex64(value: object) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{64}", value))
 
 
 def _select_scratch_base() -> Path:
@@ -131,8 +138,33 @@ def git_head(root: Path) -> str:
     return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else "unbound"
 
 
+def _validate_rel_fixture_path(base: Path, rel: str) -> Path:
+    if (
+        not isinstance(rel, str)
+        or not rel
+        or "\\" in rel
+        or "\x00" in rel
+        or rel.startswith("/")
+        or rel.endswith("/")
+    ):
+        raise ValueError(f"unsafe fixture relative path: {rel!r}")
+    parts = rel.split("/")
+    if any(not part or part in (".", "..") for part in parts):
+        raise ValueError(f"unsafe fixture relative path: {rel!r}")
+    base_resolved = base.resolve()
+    dest = base.joinpath(*parts)
+    cur = base
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"symlink in fixture destination path: {rel!r}")
+    if not dest.resolve().is_relative_to(base_resolved):
+        raise ValueError(f"fixture path escapes base directory: {rel!r}")
+    return dest
+
+
 def write_fixture(base: Path, rel: str, content: str) -> Path:
-    dest = base / rel
+    dest = _validate_rel_fixture_path(base, rel)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(content, encoding="utf-8")
     return dest
@@ -146,7 +178,7 @@ def run_checker(
 ) -> tuple[int, str, dict | None]:
     tsv = root / "placement_targets.tsv"
     json_out = root / "placement_report.json"
-    if json_out.exists():
+    if json_out.is_symlink() or json_out.exists():
         json_out.unlink()
     tsv.write_text("\n".join("\t".join(r) for r in rows) + "\n", encoding="utf-8")
     cmd = [
@@ -162,7 +194,7 @@ def run_checker(
         cmd.extend(extra_args)
     try:
         proc = subprocess.run(  # ubs:ignore — argv list (shell=False) invoking verified registry-check binary on validated scratch dir
-            cmd, cwd=root, capture_output=True, text=True, timeout=60, check=False
+            cmd, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False
         )
     except subprocess.TimeoutExpired as exc:
         return 2, f"status=unavailable reason=CheckerTimeout timeout={exc.timeout}", None
@@ -170,6 +202,8 @@ def run_checker(
         return 2, f"status=unavailable reason=CheckerExecError detail={exc}", None
     diag = (proc.stdout + proc.stderr).strip()
     report: dict | None = None
+    if json_out.is_symlink():
+        return 2, "status=unavailable reason=SymlinkPlacementJson", None
     if json_out.is_file():
         try:
             report = _loads_strict_dict(json_out.read_text(encoding="utf-8"))
@@ -180,6 +214,8 @@ def run_checker(
 
 def load_presplit_fixture() -> tuple[dict, dict[str, str], list[tuple[str, str, str, str, str, str, str, str, str]]]:
     """Load and cryptographically verify the immutable 988a1f0 pre-split control."""
+    if PRESPLIT_FIXTURE.is_symlink():
+        raise ValueError(f"symlinked pre-split fixture refused: {PRESPLIT_FIXTURE}")
     if not PRESPLIT_FIXTURE.is_file():
         raise FileNotFoundError(f"missing pinned pre-split fixture: {PRESPLIT_FIXTURE}")
     try:
@@ -189,32 +225,55 @@ def load_presplit_fixture() -> tuple[dict, dict[str, str], list[tuple[str, str, 
     if _exact_int(meta.get("schema")) != 1:
         raise ValueError(f"unsupported pre-split fixture schema: {meta.get('schema')}")
 
-    bundle_lzma = base64.b64decode(meta["source_bundle_lzma_b64"].encode("ascii"))
-    bundle_bytes = lzma.decompress(bundle_lzma, format=lzma.FORMAT_XZ)
+    b64_raw = meta.get("source_bundle_lzma_b64")
+    expected_bundle_sha = meta.get("source_bundle_sha256")
+    expected_tsv_sha = meta.get("profile_tsv_sha256")
+    if not isinstance(b64_raw, str) or not _is_hex64(expected_bundle_sha) or not _is_hex64(expected_tsv_sha):
+        raise ValueError("malformed pre-split fixture bundle metadata")
+    try:
+        bundle_lzma = base64.b64decode(b64_raw.encode("ascii"), validate=True)
+        bundle_bytes = lzma.decompress(bundle_lzma, format=lzma.FORMAT_XZ, memlimit=128 * 1024 * 1024)
+    except (UnicodeEncodeError, binascii.Error, lzma.LZMAError) as exc:
+        raise ValueError(f"malformed pre-split LZMA bundle: {exc}") from exc
     actual_bundle_sha = sha256_bytes(bundle_bytes)
-    if actual_bundle_sha != meta["source_bundle_sha256"]:
+    if not hmac.compare_digest(actual_bundle_sha, expected_bundle_sha):
         raise ValueError(
-            f"pre-split bundle SHA-256 mismatch: {actual_bundle_sha} != {meta['source_bundle_sha256']}"
+            f"pre-split bundle SHA-256 mismatch: {actual_bundle_sha} != {expected_bundle_sha}"
         )
     try:
-        files_map: dict[str, str] = _loads_strict_dict(bundle_bytes.decode("utf-8"))
+        raw_files_map = _loads_strict_dict(bundle_bytes.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
         raise ValueError(f"malformed pre-split source bundle JSON: {exc}") from exc
-    for rel, expected_sha in meta["verbatim_finding_files"].items():
+    if any(not isinstance(k, str) or not isinstance(v, str) for k, v in raw_files_map.items()):
+        raise ValueError("pre-split source bundle must map string paths to string contents")
+    files_map: dict[str, str] = raw_files_map
+    verbatim = meta.get("verbatim_finding_files")
+    if not isinstance(verbatim, dict) or not verbatim:
+        raise ValueError("missing verbatim_finding_files in pre-split fixture")
+    for rel, expected_sha in verbatim.items():
+        if not isinstance(rel, str) or not _is_hex64(expected_sha):
+            raise ValueError(f"malformed verbatim digest entry for {rel!r}")
         if rel not in files_map:
             raise ValueError(f"missing verbatim finding file in fixture: {rel}")
         got_sha = sha256_bytes(files_map[rel].encode("utf-8"))
-        if got_sha != expected_sha:
+        if not hmac.compare_digest(got_sha, expected_sha):
             raise ValueError(f"verbatim finding file digest mismatch for {rel}: {got_sha} != {expected_sha}")
 
+    raw_rows = meta.get("profile_rows")
+    if (
+        not isinstance(raw_rows, list)
+        or not raw_rows
+        or any(not isinstance(r, list) or len(r) != 9 or any(not isinstance(c, str) for c in r) for r in raw_rows)
+    ):
+        raise ValueError("malformed profile_rows in pre-split fixture")
     rows: list[tuple[str, str, str, str, str, str, str, str, str]] = [
-        tuple(r) for r in meta["profile_rows"]  # type: ignore[misc]
+        tuple(r) for r in raw_rows  # type: ignore[misc]
     ]
     tsv_text = "\n".join("\t".join(r) for r in rows) + "\n"
     actual_tsv_sha = sha256_bytes(tsv_text.encode("utf-8"))
-    if actual_tsv_sha != meta["profile_tsv_sha256"]:
+    if not hmac.compare_digest(actual_tsv_sha, expected_tsv_sha):
         raise ValueError(
-            f"pre-split profile TSV SHA-256 mismatch: {actual_tsv_sha} != {meta['profile_tsv_sha256']}"
+            f"pre-split profile TSV SHA-256 mismatch: {actual_tsv_sha} != {expected_tsv_sha}"
         )
     return meta, files_map, rows
 
@@ -295,16 +354,21 @@ def new_candidate_boundary_judge(
         require_expanded=require_expanded,
         source_commit_override=source_label,
     )
-    if gate_rc == 2 or gate_env.get("status") == "unavailable":
+    if (type(gate_rc) is int and gate_rc == 2) or gate_env.get("status") == "unavailable" or (type(inv_rc) is int and inv_rc == 2):
         verdict = "unavailable"
-        reason = gate_env.get("reason") or "missing_required_input"
+        reason = gate_env.get("reason") or inv_env.get("reason") or "missing_required_input"
     elif (
-        gate_rc == 0
+        type(gate_rc) is int
+        and gate_rc == 0
+        and type(inv_rc) is int
         and inv_rc == 0
         and gate_env.get("status") == "passed"
         and inv_env.get("status") == "inventory"
         and inv_env.get("checker_verdict") == "passed"
         and _exact_int(gate_env.get("violations_count")) == 0
+        and _exact_int(inv_env.get("violations_count")) == 0
+        and isinstance(inv_env.get("findings", []), list)
+        and not inv_env.get("findings", [])
     ):
         verdict = "accepted"
         reason = "zero_forbidden_reachability_all_profiles_complete"
@@ -401,19 +465,21 @@ def evaluate_pinned_presplit_control(binary: Path, work_dir: Path) -> tuple[bool
     exp_rev = meta["expected_reviewed_inventory"]
     init_owners = sorted({f["owner"] for f in init_prog_findings})
     matched = (
-        gate_rc == 1
+        type(gate_rc) is int
+        and gate_rc == 1
+        and type(inv_rc) is int
         and inv_rc == 0
         and gate_env.get("status") == "failed"
         and inv_env.get("status") == "inventory"
         and inv_env.get("checker_verdict") == "failed"
-        and inv_env.get("targets_scanned") == exp_rev["targets_scanned"]
-        and inv_env.get("files_scanned") == exp_rev["files_scanned"]
-        and inv_env.get("edges_observed") == exp_rev["edges_observed"]
-        and inv_env.get("authorized_mechanism_modules") == exp_rev["authorized_mechanism_modules"]
-        and inv_env.get("misplaced_service_modules") == exp_rev["misplaced_service_modules"]
-        and inv_env.get("misplaced_graft_modules") == exp_rev["misplaced_graft_modules"]
-        and inv_env.get("misplaced_lab_modules") == exp_rev["misplaced_lab_modules"]
-        and inv_env.get("violations_count") == exp_rev["violations_count"]
+        and _exact_int(inv_env.get("targets_scanned")) == exp_rev["targets_scanned"]
+        and _exact_int(inv_env.get("files_scanned")) == exp_rev["files_scanned"]
+        and _exact_int(inv_env.get("edges_observed")) == exp_rev["edges_observed"]
+        and _exact_int(inv_env.get("authorized_mechanism_modules")) == exp_rev["authorized_mechanism_modules"]
+        and _exact_int(inv_env.get("misplaced_service_modules")) == exp_rev["misplaced_service_modules"]
+        and _exact_int(inv_env.get("misplaced_graft_modules")) == exp_rev["misplaced_graft_modules"]
+        and _exact_int(inv_env.get("misplaced_lab_modules")) == exp_rev["misplaced_lab_modules"]
+        and _exact_int(inv_env.get("violations_count")) == exp_rev["violations_count"]
         and init_owners == exp_rev["init_program_owners"]
         and service_ok
         and graft_ok
@@ -565,6 +631,7 @@ def try_rustc_unpretty_expanded(src_path: Path, out_path: Path, work_dir: Path) 
 
 
 def finding_key(f: dict) -> tuple[str, str, str, str, str, str, int, str]:
+    line_num = _exact_int(f.get("line"))
     return (
         str(f.get("package", "")),
         str(f.get("target_kind", "")),
@@ -572,7 +639,7 @@ def finding_key(f: dict) -> tuple[str, str, str, str, str, str, int, str]:
         str(f.get("reason", "")),
         str(f.get("edge", "")),
         str(f.get("file", "")),
-        int(f.get("line", 0)),
+        line_num if line_num is not None else -1,
         str(f.get("owner", "")),
     )
 
@@ -1792,7 +1859,17 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
 
 def _classify_live_verdict(gate_rc: int, inv_rc: int, inv_data: dict) -> str:
     # A checker that was killed or left no count has not looked either.
-    if not {gate_rc, inv_rc} <= {0, 1} or _exact_int(inv_data.get("violations_count")) is None:
+    if (
+        type(gate_rc) is not int
+        or type(inv_rc) is not int
+        or gate_rc not in (0, 1)
+        or inv_rc not in (0, 1)
+        or not isinstance(inv_data, dict)
+        or _exact_int(inv_data.get("violations_count")) is None
+    ):
+        return "unavailable"
+    findings = inv_data.get("findings")
+    if findings is not None and not isinstance(findings, list):
         return "unavailable"
     if (
         gate_rc == 0
@@ -1800,6 +1877,7 @@ def _classify_live_verdict(gate_rc: int, inv_rc: int, inv_data: dict) -> str:
         and inv_data.get("status") == "inventory"
         and inv_data.get("checker_verdict") == "passed"
         and _exact_int(inv_data.get("violations_count")) == 0
+        and not findings
     ):
         return "passed"
     return "failed"
@@ -1832,6 +1910,7 @@ def observe_live_candidate(binary: Path, candidate_root: Path, profile: str, scr
                 profile,
             ],
             cwd=candidate_root,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=120,
@@ -1853,6 +1932,7 @@ def observe_live_candidate(binary: Path, candidate_root: Path, profile: str, scr
                 str(inv_json),
             ],
             cwd=candidate_root,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=120,
@@ -1865,6 +1945,14 @@ def observe_live_candidate(binary: Path, candidate_root: Path, profile: str, scr
             "error": f"live observation failed: {exc}",
         }
     inv_data: dict = {}
+    if inv_json.is_symlink():
+        return {
+            "verdict": "unavailable",
+            "profile": profile,
+            "gate_rc": gate_proc.returncode,
+            "inventory_rc": inv_proc.returncode,
+            "error": "symlinked inventory json refused",
+        }
     if inv_json.is_file():
         try:
             inv_data = _loads_strict_dict(inv_json.read_text(encoding="utf-8"))
@@ -1900,9 +1988,17 @@ def observe_live_candidate(binary: Path, candidate_root: Path, profile: str, scr
 
 
 def _inventory_findings_or_error(rc: int, env: dict, label: str) -> tuple[list[dict] | None, str | None, int]:
-    if rc != 0 or env.get("status") != "inventory" or not isinstance(env.get("findings"), list):
-        err_rc = 2 if rc == 2 or env.get("status") == "unavailable" else 1
-        return None, f"{label}: rc={rc} status={env.get('status')!r}", err_rc
+    if (
+        type(rc) is not int
+        or rc != 0
+        or not isinstance(env, dict)
+        or env.get("status") != "inventory"
+        or not isinstance(env.get("findings"), list)
+        or any(not isinstance(item, dict) for item in env["findings"])
+    ):
+        err_rc = 2 if (type(rc) is int and rc == 2) or (isinstance(env, dict) and env.get("status") == "unavailable") else 1
+        status_val = env.get("status") if isinstance(env, dict) else None
+        return None, f"{label}: rc={rc} status={status_val!r}", err_rc
     return env["findings"], None, 0
 
 
@@ -1926,21 +2022,29 @@ def _run_unit_tests() -> int:
                 "rejected",
             )
             self.assertEqual(old_legacy_judge(True, 0, valid)["verdict"], "rejected")
+            # finding_key must never coerce bool True -> line 1 or crash on malformed non-int line.
+            self.assertEqual(finding_key({"line": 1})[6], 1)
+            self.assertEqual(finding_key({"line": True})[6], -1)
+            self.assertEqual(finding_key({"line": "bad"})[6], -1)
+            self.assertEqual(finding_key({"line": None})[6], -1)
 
         def test_live_verdict_and_three_state_exit_codes(self) -> None:
-            self.assertEqual(
-                _classify_live_verdict(
-                    0, 0, {"status": "inventory", "checker_verdict": "passed", "violations_count": 0}
-                ),
-                "passed",
-            )
-            # bool False == 0 must NOT pass as violations_count == 0.
+            clean_inv = {"status": "inventory", "checker_verdict": "passed", "violations_count": 0}
+            self.assertEqual(_classify_live_verdict(0, 0, clean_inv), "passed")
+            # bool False == 0 / float 0.0 == 0 must NEVER pass as rc or violations_count.
             self.assertEqual(
                 _classify_live_verdict(
                     0, 0, {"status": "inventory", "checker_verdict": "passed", "violations_count": False}
                 ),
                 "unavailable",
             )
+            for bad_gate, bad_inv in ((False, 0), (0, False), (0.0, 0), (True, 0)):
+                self.assertEqual(_classify_live_verdict(bad_gate, bad_inv, clean_inv), "unavailable")
+            self.assertEqual(
+                _classify_live_verdict(0, 0, {**clean_inv, "findings": [{"edge": "forbidden"}]}),
+                "failed",
+            )
+            self.assertEqual(_classify_live_verdict(0, 0, {**clean_inv, "findings": "bad"}), "unavailable")
             self.assertEqual(_compute_exit_code([], [], False, False), 0)
             self.assertEqual(_compute_exit_code([], ["macro-case"], False, False), 2)
             self.assertEqual(_compute_exit_code(["real-fail"], ["macro-case"], False, False), 1)
@@ -1949,9 +2053,22 @@ def _run_unit_tests() -> int:
 
         def test_strict_json_and_scratch_base_reject_bad_inputs(self) -> None:
             self.assertEqual(_loads_strict_dict('{"v": 0}')["v"], 0)
-            for bad in ('{"v": 0, "v": 1}', '{"v": NaN}', "[]", "null"):
+            for bad in ('{"v": 0, "v": 1}', '{"v": NaN}', '{"v": Infinity}', "[]", "null", "{" * 5000):
                 with self.assertRaises(ValueError):
                     _loads_strict_dict(bad)
+            with tempfile.TemporaryDirectory(dir=_select_scratch_base()) as td:
+                base = Path(td) / "base"
+                base.mkdir()
+                self.assertTrue(write_fixture(base, "crates/a/lib.rs", "pub fn ok() {}\n").is_file())
+                for bad_rel in ("../escape.rs", "/abs/path.rs", "a/../../escape.rs", "a\\b.rs", "", "a/"):
+                    with self.assertRaises(ValueError):
+                        write_fixture(base, bad_rel, "evil")
+                outside = Path(td) / "outside"
+                outside.mkdir()
+                os.symlink(outside, base / "linked")
+                with self.assertRaises(ValueError):
+                    write_fixture(base, "linked/pwn.rs", "evil")
+                self.assertFalse((outside / "pwn.rs").exists())
             old = os.environ.get("BIG_SCRATCH")
             try:
                 os.environ["BIG_SCRATCH"] = ""
@@ -1973,6 +2090,16 @@ def _run_unit_tests() -> int:
             self.assertIsNone(findings)
             self.assertIsNotNone(err)
             self.assertEqual(rc, 2)
+            # bool False == 0 or non-dict elements in findings must fail closed cleanly.
+            for bad_rc, bad_env in (
+                (False, {"status": "inventory", "findings": []}),
+                (0.0, {"status": "inventory", "findings": []}),
+                (0, {"status": "inventory", "findings": ["not-a-dict"]}),
+            ):
+                bf, be, brc = _inventory_findings_or_error(bad_rc, bad_env, "bad_pin")
+                self.assertIsNone(bf)
+                self.assertIsNotNone(be)
+                self.assertEqual(brc, 1)
             findings_ok, err_ok, rc_ok = _inventory_findings_or_error(
                 0, {"status": "inventory", "findings": []}, "new_pin"
             )
@@ -2205,7 +2332,7 @@ def main() -> int:
         if not args.keep_artifacts:
             for child in scratch.iterdir():
                 if child != events_path:
-                    if child.is_dir():
+                    if child.is_dir() and not child.is_symlink():
                         shutil.rmtree(child, ignore_errors=True)
                     else:
                         child.unlink(missing_ok=True)

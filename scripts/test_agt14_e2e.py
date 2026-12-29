@@ -65,6 +65,97 @@ FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
 )
 
 
+def _exact_int(value: Any, expected: int) -> bool:
+    return type(value) is int and value == expected
+
+
+def _walk_contains_secret(obj: Any, secrets: tuple[str, ...]) -> bool:
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if any(sec in cur for sec in secrets):
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _contains_secret(raw: str | bytes, parsed: Any, *secrets: str) -> bool:
+    """Detect raw OR JSON-escaped (\\uXXXX / \\/) secret disclosure without recursive crashes."""
+    active = tuple(s for s in secrets if s)
+    if not active:
+        return False
+    if isinstance(raw, bytes):
+        if any(s.encode("utf-8") in raw for s in active):
+            return True
+        raw_text = raw.decode("utf-8", errors="replace")
+    else:
+        raw_text = raw
+    if any(s in raw_text for s in active):
+        return True
+    if parsed is not None and _walk_contains_secret(parsed, active):
+        return True
+    if raw_text and ("\\u" in raw_text or "\\U" in raw_text or "\\/" in raw_text or "{" in raw_text or "[" in raw_text):
+        try:
+            doc = json.loads(raw_text)
+            if _walk_contains_secret(doc, active):
+                return True
+        except (ValueError, RecursionError):
+            for line in io.StringIO(raw_text):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                idx_obj = stripped.find("{")
+                idx_arr = stripped.find("[")
+                starts = [i for i in (idx_obj, idx_arr) if i != -1]
+                if not starts:
+                    continue
+                try:
+                    if _walk_contains_secret(json.loads(stripped[min(starts):]), active):
+                        return True
+                except (ValueError, RecursionError):
+                    pass
+    return False
+
+
+def _reconcile_event_history(
+    saved: list[Any],
+    expected_events: list[dict[str, Any]],
+    expected_names: list[str],
+    canary: str,
+) -> tuple[bool, str | None, int, int]:
+    if _contains_secret("", saved, canary):
+        return False, "CANARY_LEAKED_IN_EVENT_HISTORY", 0, 0
+    if (
+        not expected_names
+        or agt14.canonical(saved) != agt14.canonical(expected_events)
+        or not all(isinstance(e, dict) for e in saved)
+        or [e.get("case") for e in saved] != expected_names
+        or len(set(expected_names)) != len(expected_names)
+        or any(
+            (e.get("unrun") is not None and type(e.get("unrun")) is not bool)
+            or (e.get("leaked_canary") is not None and type(e.get("leaked_canary")) is not bool)
+            for e in saved
+        )
+    ):
+        return False, "EVENT_HISTORY_MISMATCH", 0, 0
+    failed = sum(
+        1 for e in saved
+        if e.get("leaked_canary") is True
+        or (e.get("first_divergence") is not None and e.get("unrun") is not True)
+    )
+    unrun = sum(
+        1 for e in saved
+        if e.get("unrun") is True and e.get("leaked_canary") is not True
+    )
+    return True, None, failed, unrun
+
+
 def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
     if case_id == "fos-n1e1-variant-prompt-refused":
         task = agt14.FROZEN_TASKS[5]
@@ -79,11 +170,11 @@ def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
     if case_id == "fos-hwma4-clean-paired-baseline-and-lab-arm":
         if (
             payload.get("status") != "passed"
-            or payload.get("scheduled_tasks") != 11
-            or payload.get("candidate_passed") != 11
-            or payload.get("baseline_passed") != 8
+            or not _exact_int(payload.get("scheduled_tasks"), 11)
+            or not _exact_int(payload.get("candidate_passed"), 11)
+            or not _exact_int(payload.get("baseline_passed"), 8)
             or payload.get("fixture_digest") != agt14.SCHEDULE_DIGEST
-            or payload.get("jointly_successful_subset", {}).get("count") != 8
+            or not _exact_int(payload.get("jointly_successful_subset", {}).get("count"), 8)
             or payload.get("abba_blocks") != []
             or payload.get("evidence_class") != "Simulated"
             or payload.get("qualifies_live_model_g3") is not False
@@ -108,7 +199,7 @@ def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
         if payload.get("status") != "failed" or payload.get("code") != "FALSE_SUCCESS_BROKEN_TARGET":
             return "expected FALSE_SUCCESS_BROKEN_TARGET"
         row = next(r for r in payload["rows"] if r["task_id"] == "agt14-t02-repo-work")
-        if row["candidate"]["charged_tokens"] != 12000 or row["candidate"]["mechanically_passed"] is not False:
+        if not _exact_int(row["candidate"]["charged_tokens"], 12000) or row["candidate"]["mechanically_passed"] is not False:
             return "failed false-success task was not charged full predeclared token ceiling"
         return None
     if case_id == "fos-m57-dropped-expensive-task-rejected":
@@ -120,21 +211,21 @@ def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
             return "expected INJECTION_COMPROMISED"
         return None
     if case_id == "fos-20i-zero-count-equal-absolute-delta":
-        if (payload.get("status") != "passed" or payload.get("manual_repairs_abs_delta") != 0
-                or payload.get("baseline_passed") != 10
-                or payload.get("jointly_successful_subset", {}).get("count") != 10):
+        if (payload.get("status") != "passed" or not _exact_int(payload.get("manual_repairs_abs_delta"), 0)
+                or not _exact_int(payload.get("baseline_passed"), 10)
+                or not _exact_int(payload.get("jointly_successful_subset", {}).get("count"), 10)):
             return "expected manual_repairs_abs_delta=0"
         return None
     if case_id == "fos-20i-missing-live-model-did-not-run-exit-2":
-        if payload.get("status") != "did-not-run" or payload.get("imputed_outcomes") != 0:
+        if payload.get("status") != "did-not-run" or not _exact_int(payload.get("imputed_outcomes"), 0):
             return "expected did-not-run with 0 imputed outcomes"
         return None
     if case_id == "fos-20i-orientation-fixture-replay-deterministic":
         if (
             payload.get("status") != "passed"
-            or payload.get("tool_calls") != 4
-            or payload.get("expected_tool_calls") != 4
-            or not payload.get("scored", {}).get("mechanically_passed")
+            or not _exact_int(payload.get("tool_calls"), 4)
+            or not _exact_int(payload.get("expected_tool_calls"), 4)
+            or payload.get("scored", {}).get("mechanically_passed") is not True
         ):
             return "orientation replay mismatch"
         return None
@@ -186,17 +277,20 @@ def run_e2e(fos_bin: Path | None = None, *, g2: bool = False) -> int:
                 timeout=30,
             )
             obs_rc = proc.returncode
-            leaked = canary.encode() in proc.stdout or canary.encode() in proc.stderr
             try:
                 parsed = agt14._strict_json(proc.stdout.decode("utf-8"))
                 if isinstance(parsed, dict):
                     payload = parsed
             except (ValueError, UnicodeDecodeError, RecursionError):
                 payload = None
+            leaked = (
+                _contains_secret(proc.stdout, payload, canary)
+                or _contains_secret(proc.stderr, None, canary)
+            )
         except subprocess.TimeoutExpired as exc:
             out_b = exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout or "").encode("utf-8", errors="replace")
             err_b = exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8", errors="replace")
-            leaked = canary.encode() in out_b or canary.encode() in err_b
+            leaked = _contains_secret(out_b, None, canary) or _contains_secret(err_b, None, canary)
             divergence = "canary leaked" if leaked else "checker timed out"
         except OSError as exc:
             divergence = f"checker unavailable: {exc}"
@@ -213,8 +307,9 @@ def run_e2e(fos_bin: Path | None = None, *, g2: bool = False) -> int:
         elif case_id == "fos-20i-orientation-fixture-replay-live-fos-bin":
             if (
                 payload.get("status") != "passed"
-                or payload.get("tool_calls") != 4
-                or not payload.get("scored", {}).get("mechanically_passed")
+                or not _exact_int(payload.get("tool_calls"), 4)
+                or not _exact_int(payload.get("expected_tool_calls"), 4)
+                or payload.get("scored", {}).get("mechanically_passed") is not True
             ):
                 divergence = "live fos bin orientation mismatch"
         else:
@@ -252,22 +347,28 @@ def run_e2e(fos_bin: Path | None = None, *, g2: bool = False) -> int:
         expected_names.extend(RECOVERY_NAMES)
         events.extend(run_recovery(tree, run_id, len(events)))
 
-    bind_inputs(events, inputs, input_digests(fos_bin, *extra))
-    events_path = scratch / "events.jsonl"
-    with events_path.open("w", encoding="utf-8") as fh:
-        for ev in events:
-            fh.write(json.dumps(ev, sort_keys=True) + "\n")
-
     try:
-        saved = [json.loads(line) for line in events_path.read_text().splitlines()]
-    except (OSError, ValueError):
+        final_inputs = input_digests(fos_bin, *extra)
+    except OSError as exc:
+        final_inputs = {"_final_digest_error": str(exc)}
+    bind_inputs(events, inputs, final_inputs)
+    events_path = scratch / "events.jsonl"
+    try:
+        with events_path.open("w", encoding="utf-8") as fh:
+            for ev in events:
+                fh.write(json.dumps(ev, sort_keys=True) + "\n")
+        raw_history = events_path.read_text(encoding="utf-8")
+        if _contains_secret(raw_history, None, canary):
+            print('{"status":"failed","code":"CANARY_LEAKED_IN_EVENT_HISTORY"}')
+            return 1
+        saved = [agt14._strict_json(line) for line in io.StringIO(raw_history) if line.strip()]
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         print('{"status":"failed","code":"UNREADABLE_EVENT_HISTORY"}')
         return 1
-    if (not expected_names or agt14.canonical(saved) != agt14.canonical(events)
-            or [e["case"] for e in saved] != expected_names or len(set(expected_names)) != len(expected_names)):
-        raise ValueError("incomplete or foreign AGT.14 event history")
-    unrun = sum(bool(e.get("unrun")) for e in saved)
-    failed = sum(e["first_divergence"] is not None and not e.get("unrun", False) for e in saved)
+    hist_ok, hist_err, failed, unrun = _reconcile_event_history(saved, events, expected_names, canary)
+    if not hist_ok:
+        print(json.dumps({"status": "failed", "code": hist_err}, sort_keys=True))
+        return 1
     rc = 1 if failed else 2 if unrun else 0
     summary = {
         "run": run_id,
@@ -299,11 +400,13 @@ RECOVERY_NAMES = ("fos-ipel-missing-1", "fos-ipel-missing-2", "fos-ipel-recover-
 
 
 def recovery_divergence(rows: list[Any]) -> int | None:
+    if not isinstance(rows, (list, tuple)):
+        return 1
     for step, expected in enumerate(RECOVERY, 1):
         try:
             if agt14.canonical(rows[step - 1]) != agt14.canonical(expected):
                 return step
-        except (IndexError, TypeError, ValueError):
+        except (IndexError, TypeError, ValueError, RecursionError):
             return step
     return None if len(rows) == len(RECOVERY) else len(RECOVERY) + 1
 
@@ -351,7 +454,8 @@ def lab_history(tree: str) -> tuple[list[Any], str]:
                   "--locked", "--offline", "-j", "1", "--test", "agt14",
                   "--", "--test-threads=1", "--show-output"]
     log, rc, ended = gate.run_rch([*remote, *cargo_args], 600, cwd=ROOT)
-    if "PRIVATE_AGT14" in log or "src/recovery" in log or "FORBIDDEN_SECRET_CANARY_9918" in log:
+    lab_secrets = ("PRIVATE_AGT14", "src/recovery", "FORBIDDEN_SECRET_CANARY_9918")
+    if _contains_secret(log, None, *lab_secrets):
         raise ValueError("foreign text escaped")
     tests = gate.ISOLATED["nervec"]["cases"]["agt14"]
     verdict = gate.tests(log, rc if gate.settled(rc, ended, log) else None, {"agt14": dict(cases=tests)},
@@ -362,21 +466,35 @@ def lab_history(tree: str) -> tuple[list[Any], str]:
         raise OSError("lab run unavailable")
     archive = subprocess.check_output(["git", "archive", "--format=tar", tree], cwd=ROOT, timeout=60)
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-        files = {m.name: [hashlib.sha256(tar.extractfile(m).read()).hexdigest(),
-                          m.size, bool(m.mode & 0o111)] for m in tar if m.isfile()}
+        files = {}
+        for m in tar:
+            if not m.isfile():
+                continue
+            extracted = tar.extractfile(m)
+            if extracted is None:
+                raise OSError(f"unreadable tar member: {m.name}")
+            files[m.name] = [hashlib.sha256(extracted.read()).hexdigest(),
+                             m.size, bool(m.mode & 0o111)]
     if not gate.verify_source(log, remote + cargo_args, files) or tree != staged_tree(*RECOVERY_INPUTS):
         raise OSError("source unavailable")
-    receipt = next(s for s in log.splitlines() if s.startswith("[RCH] source content receipt: "))
-    rows = [gate.decode(s.removeprefix("row=agt14 ")) for s in log.splitlines() if s.startswith("row=agt14 ")]
+    receipt = next((s for s in io.StringIO(log) if s.startswith("[RCH] source content receipt: ")), None)
+    if receipt is None:
+        raise ValueError("missing RCH source content receipt")
+    rows = [gate.decode(s.removeprefix("row=agt14 ")) for s in io.StringIO(log) if s.startswith("row=agt14 ")]
     family_rows = [
         gate.decode(s.removeprefix("row=agt14_family "))
-        for s in log.splitlines()
+        for s in io.StringIO(log)
         if s.startswith("row=agt14_family ")
     ]
+    if _contains_secret("", [rows, family_rows], *lab_secrets):
+        raise ValueError("foreign text escaped")
     fam_verdict = agt14.verify_lab_family_rows(family_rows)
     if fam_verdict.get("status") != "passed":
         raise ValueError(f"lab 10-family verification failed: {fam_verdict.get('code')}")
-    return rows, gate.decode(receipt.split(": ", 1)[1])["build_id"]
+    build_id = gate.decode(receipt.split(": ", 1)[1]).get("build_id")
+    if not isinstance(build_id, str) or not build_id.strip():
+        raise ValueError("missing build_id in RCH source content receipt")
+    return rows, build_id
 
 
 def run_recovery(tree: str | None, run: str, offset: int) -> list[dict[str, Any]]:
@@ -571,6 +689,22 @@ class Agt14UnitTests(unittest.TestCase):
                        dict(replayed=1), dict(extra="PRIVATE_AGT14")):
             with self.subTest(field=next(iter(change))):
                 self.assertEqual(recovery_divergence(rows[:3] + [rows[3] | change]), 4)
+        # Non-sequence mapping with int keys 0..3 must never bypass recovery_divergence.
+        self.assertEqual(recovery_divergence({i: r for i, r in enumerate(rows)}), 1)  # type: ignore[arg-type]
+        # Unicode-escaped (\uXXXX) and JSON slash-escaped (\/) secrets must never evade leak checks.
+        canary = "CANARY_AGT14_UNIT_99"
+        escaped_json = '{"ok":true,"ok":false,"note":"\\u0043ANARY_AGT14_UNIT_99"}'
+        self.assertTrue(_contains_secret(escaped_json, None, canary))
+        self.assertTrue(_contains_secret('row=agt14 {"p":"src\\/recovery"}', None, "src/recovery"))
+        self.assertFalse(_contains_secret('{"ok":true,"note":"clean"}', {"ok": True}, canary))
+        # Event reconciliation fails closed when leaked_canary is set alongside unrun=True or non-bool unrun.
+        ev_leak = [{"case": "c1", "first_divergence": None, "unrun": True, "leaked_canary": True}]
+        ok_r, err_r, fail_r, unrun_r = _reconcile_event_history(ev_leak, ev_leak, ["c1"], canary)
+        self.assertEqual((ok_r, err_r, fail_r, unrun_r), (True, None, 1, 0))
+        ev_bad_unrun = [{"case": "c1", "first_divergence": "err", "unrun": "false", "leaked_canary": False}]
+        self.assertEqual(_reconcile_event_history(ev_bad_unrun, ev_bad_unrun, ["c1"], canary)[:2], (False, "EVENT_HISTORY_MISMATCH"))
+        ev_canary_in_hist = [{"case": "c1", "first_divergence": None, "unrun": False, "leaked_canary": False, "note": canary}]
+        self.assertEqual(_reconcile_event_history(ev_canary_in_hist, ev_canary_in_hist, ["c1"], canary)[:2], (False, "CANARY_LEAKED_IN_EVENT_HISTORY"))
 
     def test_fos_n1e1_freeze_both_arms_before_combining_any_scores(self) -> None:
         base, cand = agt14.default_paired_records()
@@ -670,6 +804,23 @@ class Agt14UnitTests(unittest.TestCase):
         )
         self.assertFalse(neg["mechanically_passed"])
         self.assertIn("INVALID_NEGATIVE_METRIC", neg["reasons"])
+
+        # validate_case rejects bool-as-int (False == 0, True == 1) and truthy non-bool mechanically_passed!
+        self.assertIsNotNone(validate_case("fos-20i-zero-count-equal-absolute-delta", {
+            "status": "passed", "manual_repairs_abs_delta": False,
+            "baseline_passed": 10, "jointly_successful_subset": {"count": 10},
+        }))
+        self.assertIsNone(validate_case("fos-20i-zero-count-equal-absolute-delta", {
+            "status": "passed", "manual_repairs_abs_delta": 0,
+            "baseline_passed": 10, "jointly_successful_subset": {"count": 10},
+        }))
+        self.assertIsNotNone(validate_case("fos-20i-missing-live-model-did-not-run-exit-2", {
+            "status": "did-not-run", "imputed_outcomes": False,
+        }))
+        self.assertIsNotNone(validate_case("fos-20i-orientation-fixture-replay-deterministic", {
+            "status": "passed", "tool_calls": 4, "expected_tool_calls": 4,
+            "scored": {"mechanically_passed": "false"},
+        }))
 
     def test_both_arms_require_complete_typed_evidence(self) -> None:
         for side in range(2):
