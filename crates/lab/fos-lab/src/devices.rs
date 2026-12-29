@@ -434,6 +434,12 @@ impl DurablePrefixOracle {
         self.pending.insert(lba, payload.to_vec());
     }
 
+    /// Discard volatile uncommitted writes upon power loss so subsequent flushes
+    /// cannot resurrect pre-crash pending sectors.
+    pub fn record_power_loss(&mut self) {
+        self.pending.clear();
+    }
+
     pub fn record_flush_committed(&mut self) {
         let pending = std::mem::take(&mut self.pending);
         for (lba, data) in pending {
@@ -653,4 +659,31 @@ pub fn verify_net_replay_parity(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn durable_prefix_oracle_discards_unflushed_writes_on_power_loss() {
+        let mut oracle = DurablePrefixOracle::new();
+        oracle.record_write(0, b"blk0");
+        oracle.record_flush_committed();
+        oracle.record_write(1, b"lost_unflushed");
+        oracle.record_power_loss();
+        oracle.record_write(2, b"blk2");
+        oracle.record_flush_committed();
+
+        let mut recovered = BTreeMap::new();
+        recovered.insert(0, b"blk0".to_vec());
+        recovered.insert(2, b"blk2".to_vec());
+        assert!(oracle.verify_recovery(&recovered).is_ok());
+
+        recovered.insert(1, b"lost_unflushed".to_vec());
+        assert!(
+            oracle.verify_recovery(&recovered).is_err(),
+            "oracle must reject resurrected pre-crash uncommitted block"
+        );
+    }
 }

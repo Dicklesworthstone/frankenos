@@ -812,7 +812,20 @@ pub fn judge_guest_boot_markers(
             .unwrap_or(raw_line)
             .trim_matches([' ', '\t']);
         if !line.starts_with("FOS_BOOT:") {
-            if line.contains("FOS_BOOT:") && failed_record.is_none() {
+            if line.contains("FOS_BOOT:") {
+                if let Some((f_line, f_idx, ref _f_stage, ref _f_reason)) = failed_record
+                    && line.split(' ').next_back() == Some("ok")
+                {
+                    return Ok(GuestBootVerdict::Failed {
+                        oracle_version: oracle_version.to_string(),
+                        exit_code: 1,
+                        error_code: "SuccessAfterFailure".to_string(),
+                        violated_transition: format!("SuccessAfterFailure:{expected_arch}"),
+                        first_bad_line: Some(f_line),
+                        first_bad_event_index: f_idx,
+                        stages_before_divergence: seen,
+                    });
+                }
                 return Ok(GuestBootVerdict::Failed {
                     oracle_version: oracle_version.to_string(),
                     exit_code: 1,
@@ -1296,12 +1309,53 @@ fn read_text_checked(
     expected_sha: &str,
 ) -> Result<String, QemuCaptureError> {
     let bytes = read_bytes_checked(dir, file, expected_sha)?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| QemuCaptureError::MalformedManifest(format!("{file} is not valid UTF-8")))?;
-    if contains_unredacted_secret(&text) {
+    let lossy = String::from_utf8_lossy(&bytes);
+    if contains_unredacted_secret(&lossy) {
         return Err(QemuCaptureError::UnredactedSecret { file });
     }
-    Ok(text)
+    String::from_utf8(bytes)
+        .map_err(|_| QemuCaptureError::MalformedManifest(format!("{file} is not valid UTF-8")))
+}
+
+fn is_valid_aarch64_tcg_machine(machine: &str) -> bool {
+    if machine == "virt" {
+        return true;
+    }
+    let Some(rest) = machine.strip_prefix("virt,") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let mut seen_keys = std::collections::BTreeSet::new();
+    for item in rest.split(',') {
+        let Some((k, v)) = item.split_once('=') else {
+            return false;
+        };
+        if k.is_empty()
+            || v.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || !v
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return false;
+        }
+        let k_low = k.to_ascii_lowercase();
+        let v_low = v.to_ascii_lowercase();
+        if !seen_keys.insert(k_low.clone()) {
+            return false;
+        }
+        if k_low == "accel" && v_low != "tcg" {
+            return false;
+        }
+        if k_low == "thread" && v_low != "single" {
+            return false;
+        }
+    }
+    true
 }
 
 /// Fail-closed pre-replay verifier over a recorded QEMU TCG capture directory (`fos-bh532`).
@@ -1309,13 +1363,16 @@ pub fn verify_qemu_capture_dir(
     dir: &Path,
     policy: &CaptureVerifyPolicy,
 ) -> Result<VerifiedQemuCapture, QemuCaptureError> {
-    let manifest_raw = fs::read_to_string(dir.join("capture_manifest.txt"))
+    let manifest_bytes = fs::read(dir.join("capture_manifest.txt"))
         .map_err(|e| QemuCaptureError::Io(format!("capture_manifest.txt: {e}")))?;
-    if contains_unredacted_secret(&manifest_raw) {
+    if contains_unredacted_secret(&String::from_utf8_lossy(&manifest_bytes)) {
         return Err(QemuCaptureError::UnredactedSecret {
             file: "capture_manifest.txt",
         });
     }
+    let manifest_raw = String::from_utf8(manifest_bytes).map_err(|_| {
+        QemuCaptureError::MalformedManifest("capture_manifest.txt is not valid UTF-8".to_string())
+    })?;
     let manifest = QemuCaptureManifest::from_canonical_text(&manifest_raw)
         .map_err(QemuCaptureError::MalformedManifest)?;
 
@@ -1415,10 +1472,10 @@ pub fn verify_qemu_capture_dir(
         }
         "aarch64" => {
             if manifest.emulator_bin != "qemu-system-aarch64"
-                || !manifest.machine.starts_with("virt")
+                || !is_valid_aarch64_tcg_machine(&manifest.machine)
             {
                 return Err(QemuCaptureError::ArchMismatch {
-                    expected: "qemu-system-aarch64/virt*".to_string(),
+                    expected: "qemu-system-aarch64/virt[,tcg-options]".to_string(),
                     observed: format!("{}/{}", manifest.emulator_bin, manifest.machine),
                 });
             }
@@ -2023,4 +2080,47 @@ pub fn verify_qemu_minimization(
         simulated_regression_extracted: true,
         replay_gap: None,
     })
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn prefix_padded_boot_after_failure_and_non_tcg_aarch64_machine_are_rejected() {
+        let serial = "\
+FOS_BOOT:loader arch=x86_64 attempt=att1 ok
+FOS_BOOT:handoff arch=x86_64 attempt=att1 reason=bad fail
+[uart] FOS_BOOT:ready arch=x86_64 attempt=att1 ok
+";
+        let verdict = judge_guest_boot_markers(serial, "x86_64", "att1", ORACLE_V2, &[]).unwrap();
+        assert!(matches!(
+            verdict,
+            GuestBootVerdict::Failed { ref error_code, .. } if error_code == "SuccessAfterFailure"
+        ));
+
+        let serial_bad_pad = "\
+FOS_BOOT:loader arch=x86_64 attempt=att1 ok
+FOS_BOOT:handoff arch=x86_64 attempt=att1 reason=bad fail
+[uart] FOS_BOOT:paging arch=x86_64 attempt=att1 reason=extra fail
+";
+        let verdict2 =
+            judge_guest_boot_markers(serial_bad_pad, "x86_64", "att1", ORACLE_V2, &[]).unwrap();
+        assert!(matches!(
+            verdict2,
+            GuestBootVerdict::Failed { ref error_code, .. } if error_code == "MalformedMarker"
+        ));
+
+        assert!(is_valid_aarch64_tcg_machine("virt"));
+        assert!(is_valid_aarch64_tcg_machine("virt,gic-version=3"));
+        assert!(is_valid_aarch64_tcg_machine(
+            "virt,gic-version=3,accel=tcg,thread=single"
+        ));
+        assert!(!is_valid_aarch64_tcg_machine(
+            "virt,gic-version=3,accel=kvm"
+        ));
+        assert!(!is_valid_aarch64_tcg_machine("virt,accel=hvf"));
+        assert!(!is_valid_aarch64_tcg_machine("virt,accel=tcg,thread=multi"));
+        assert!(!is_valid_aarch64_tcg_machine("virtualbox"));
+    }
 }

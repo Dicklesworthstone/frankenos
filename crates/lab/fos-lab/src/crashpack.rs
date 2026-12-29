@@ -1077,7 +1077,7 @@ pub enum ExecOracleVerdict {
 
 /// Independent boot-protocol marker-order oracle matching LAB.06 (`loader -> paging -> ready`).
 pub fn judge_exec_replay(arch: &str, inputs: &[ExecInputEvent]) -> ExecOracleVerdict {
-    judge_exec_replay_from(arch, inputs, false, false)
+    judge_exec_replay_from(arch, inputs, false, false, false)
 }
 
 fn judge_exec_replay_from(
@@ -1085,6 +1085,7 @@ fn judge_exec_replay_from(
     inputs: &[ExecInputEvent],
     mut saw_loader: bool,
     mut saw_paging: bool,
+    mut saw_ready: bool,
 ) -> ExecOracleVerdict {
     if arch != "x86_64" && arch != "aarch64" {
         return ExecOracleVerdict::Failed {
@@ -1096,13 +1097,33 @@ fn judge_exec_replay_from(
     for (idx, ev) in inputs.iter().enumerate() {
         match ev {
             ExecInputEvent::BootMarker { stage } => match stage.as_str() {
-                "loader" => saw_loader = true,
+                "loader" => {
+                    if saw_loader {
+                        return ExecOracleVerdict::Failed {
+                            exit_code: 1,
+                            violated_transition: format!(
+                                "BootOrderViolation:{arch}:duplicate_loader"
+                            ),
+                            first_bad_index: idx,
+                        };
+                    }
+                    saw_loader = true;
+                }
                 "paging" => {
                     if !saw_loader {
                         return ExecOracleVerdict::Failed {
                             exit_code: 1,
                             violated_transition: format!(
                                 "BootOrderViolation:{arch}:paging_before_loader"
+                            ),
+                            first_bad_index: idx,
+                        };
+                    }
+                    if saw_paging {
+                        return ExecOracleVerdict::Failed {
+                            exit_code: 1,
+                            violated_transition: format!(
+                                "BootOrderViolation:{arch}:duplicate_paging"
                             ),
                             first_bad_index: idx,
                         };
@@ -1119,6 +1140,16 @@ fn judge_exec_replay_from(
                             first_bad_index: idx,
                         };
                     }
+                    if saw_ready {
+                        return ExecOracleVerdict::Failed {
+                            exit_code: 1,
+                            violated_transition: format!(
+                                "BootOrderViolation:{arch}:duplicate_ready"
+                            ),
+                            first_bad_index: idx,
+                        };
+                    }
+                    saw_ready = true;
                 }
                 other => {
                     return ExecOracleVerdict::Failed {
@@ -1145,6 +1176,27 @@ fn judge_exec_replay_from(
             }
             ExecInputEvent::BoundaryIrq { .. } | ExecInputEvent::MmioRead { .. } => {}
         }
+    }
+    if !saw_loader {
+        return ExecOracleVerdict::Failed {
+            exit_code: 1,
+            violated_transition: format!("IncompleteBoot:{arch}:missing_loader"),
+            first_bad_index: inputs.len(),
+        };
+    }
+    if !saw_paging {
+        return ExecOracleVerdict::Failed {
+            exit_code: 1,
+            violated_transition: format!("IncompleteBoot:{arch}:missing_paging"),
+            first_bad_index: inputs.len(),
+        };
+    }
+    if !saw_ready {
+        return ExecOracleVerdict::Failed {
+            exit_code: 1,
+            violated_transition: format!("IncompleteBoot:{arch}:missing_ready"),
+            first_bad_index: inputs.len(),
+        };
     }
     ExecOracleVerdict::Passed
 }
@@ -1279,12 +1331,15 @@ pub fn reduce_executable_replay(
     {
         let mut saw_loader = false;
         let mut saw_paging = false;
+        let mut saw_ready = false;
         for ev in &capture.inputs[..capture.checkpoint_seq] {
             if let ExecInputEvent::BootMarker { stage } = ev {
                 if stage == "loader" {
                     saw_loader = true;
                 } else if stage == "paging" && saw_loader {
                     saw_paging = true;
+                } else if stage == "ready" && saw_paging {
+                    saw_ready = true;
                 }
             }
         }
@@ -1293,6 +1348,7 @@ pub fn reduce_executable_replay(
             &capture.inputs[capture.checkpoint_seq..],
             saw_loader,
             saw_paging,
+            saw_ready,
         );
         matches!(
             ckpt_verdict,
@@ -1379,5 +1435,78 @@ pub fn reduce_executable_replay(
         other => Err(format!(
             "minimized executable replay drifted: expected {target_transition}, got {other:?}"
         )),
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn judge_exec_replay_fails_closed_on_empty_truncated_and_duplicate_boot_traces() {
+        assert!(matches!(
+            judge_exec_replay("x86_64", &[]),
+            ExecOracleVerdict::Failed { .. }
+        ));
+        assert!(matches!(
+            judge_exec_replay(
+                "x86_64",
+                &[ExecInputEvent::BootMarker {
+                    stage: "loader".to_string()
+                }]
+            ),
+            ExecOracleVerdict::Failed { .. }
+        ));
+        assert!(matches!(
+            judge_exec_replay(
+                "x86_64",
+                &[
+                    ExecInputEvent::BootMarker {
+                        stage: "loader".to_string()
+                    },
+                    ExecInputEvent::BootMarker {
+                        stage: "paging".to_string()
+                    },
+                ]
+            ),
+            ExecOracleVerdict::Failed { .. }
+        ));
+        assert!(matches!(
+            judge_exec_replay(
+                "x86_64",
+                &[
+                    ExecInputEvent::BootMarker {
+                        stage: "loader".to_string()
+                    },
+                    ExecInputEvent::BootMarker {
+                        stage: "loader".to_string()
+                    },
+                    ExecInputEvent::BootMarker {
+                        stage: "paging".to_string()
+                    },
+                    ExecInputEvent::BootMarker {
+                        stage: "ready".to_string()
+                    },
+                ]
+            ),
+            ExecOracleVerdict::Failed { .. }
+        ));
+        assert_eq!(
+            judge_exec_replay(
+                "x86_64",
+                &[
+                    ExecInputEvent::BootMarker {
+                        stage: "loader".to_string()
+                    },
+                    ExecInputEvent::BootMarker {
+                        stage: "paging".to_string()
+                    },
+                    ExecInputEvent::BootMarker {
+                        stage: "ready".to_string()
+                    },
+                ]
+            ),
+            ExecOracleVerdict::Passed
+        );
     }
 }

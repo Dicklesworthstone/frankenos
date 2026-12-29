@@ -133,6 +133,9 @@ pub struct Chooser<P: Ord + Copy> {
     rng: u64,
     demotion_steps: Vec<usize>,
     priorities: BTreeMap<P, Priority>,
+    /// Active spin-wait lowering overlay; cleared once the participant completes a non-spin step
+    /// so its base `TIER_INITIAL`/`TIER_DEMOTED` priority (and PCT depth guarantees) are preserved.
+    spin_keys: BTreeMap<P, u64>,
     seen: BTreeSet<P>,
     steps_completed: usize,
     next_demote_key: u64,
@@ -160,6 +163,7 @@ impl<P: Ord + Copy> Chooser<P> {
             rng,
             demotion_steps,
             priorities: BTreeMap::new(),
+            spin_keys: BTreeMap::new(),
             seen: BTreeSet::new(),
             steps_completed: 0,
             next_demote_key: u64::MAX,
@@ -188,6 +192,12 @@ impl<P: Ord + Copy> Chooser<P> {
     }
 
     pub fn priority_of(&self, participant: P) -> Option<Priority> {
+        if let Some(&key) = self.spin_keys.get(&participant) {
+            return Some(Priority {
+                tier: Priority::TIER_SPIN,
+                key,
+            });
+        }
         self.priorities.get(&participant).copied()
     }
 
@@ -239,8 +249,8 @@ impl<P: Ord + Copy> Chooser<P> {
                 Some(eligible[idx])
             }
             ScheduleMode::Pct { .. } => eligible.iter().copied().max_by(|a, b| {
-                let pa = self.priorities[a];
-                let pb = self.priorities[b];
+                let pa = self.priority_of(*a).unwrap_or(self.priorities[a]);
+                let pb = self.priority_of(*b).unwrap_or(self.priorities[b]);
                 pa.cmp(&pb).then_with(|| a.cmp(b))
             }),
         }
@@ -261,13 +271,9 @@ impl<P: Ord + Copy> Chooser<P> {
         if spin_point {
             let key = self.next_spin_key;
             self.next_spin_key = self.next_spin_key.saturating_sub(1);
-            self.priorities.insert(
-                chosen,
-                Priority {
-                    tier: Priority::TIER_SPIN,
-                    key,
-                },
-            );
+            self.spin_keys.insert(chosen, key);
+        } else {
+            self.spin_keys.remove(&chosen);
         }
         if self.demotion_steps.contains(&self.steps_completed)
             && let Some(prio) = self.priorities.get_mut(&chosen)
@@ -714,4 +720,42 @@ fn pct_corpus(tree: &str, record: Option<&str>) -> Result<String, String> {
         return Err(format!("pct replay diverged at line {}", trace.line + 1));
     }
     Ok(trace.output)
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn spin_yield_clears_after_non_spin_step_preserving_pct_depth2_priority() {
+        let mode = ScheduleMode::pct(2, 10).unwrap();
+        let mut found_hit = false;
+        for seed in 0..200u64 {
+            let mut chooser = Chooser::new(mode, seed).unwrap();
+            chooser.register_all([0usize, 1]);
+            // Participant 0 spins once, then takes a non-spin step.
+            chooser.finish_step(0, true);
+            assert_eq!(chooser.priority_of(0).unwrap().tier, Priority::TIER_SPIN);
+            chooser.finish_step(0, false);
+            assert!(
+                chooser.priority_of(0).unwrap().tier >= Priority::TIER_DEMOTED,
+                "spin lowering must clear after non-spin step"
+            );
+            // Once participant 1 hits a demotion step, participant 0 can outrank participant 1.
+            for _ in 0..10 {
+                chooser.finish_step(1, false);
+                if chooser.choose(&[0, 1]) == Some(0) {
+                    found_hit = true;
+                    break;
+                }
+            }
+            if found_hit {
+                break;
+            }
+        }
+        assert!(
+            found_hit,
+            "PCT d=2 must be able to schedule participant 0 ahead of demoted participant 1 after spin clears"
+        );
+    }
 }
