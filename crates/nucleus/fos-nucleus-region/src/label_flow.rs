@@ -277,6 +277,13 @@ impl LabelFlowKernel {
         } else {
             floor_now
         };
+        if self.queued.contains_key(&output_id) {
+            return Err(FlowError::PrivateDataBlockedAtPublicSink {
+                capture_seq: 0,
+                as_floor: floor_now,
+                payload_label: captured_label,
+            });
+        }
         let capture_seq = self.alloc_seq();
         self.queued.insert(
             output_id,
@@ -331,7 +338,11 @@ impl LabelFlowKernel {
         };
 
         let seq = self.alloc_seq();
-        if !item.declassified && (effective > item.sink_ceiling || item.payload_contains_private) {
+        if !item.declassified
+            && (effective > item.sink_ceiling
+                || (item.payload_contains_private
+                    && item.sink_ceiling < ConfidentialityLevel::Private))
+        {
             self.history.push(FlowHistoryEvent::DispatchOutput {
                 seq,
                 output_id,
@@ -401,7 +412,8 @@ impl LabelFlowKernel {
     /// decrease on thread exit, and no admitted dispatch exceeded its sink ceiling!
     pub fn verify_serialized_history(&self) -> Result<(), String> {
         let mut ref_floors: BTreeMap<u64, ConfidentialityLevel> = BTreeMap::new();
-        let mut queued_ceilings: BTreeMap<u64, ConfidentialityLevel> = BTreeMap::new();
+        let mut queued_meta: BTreeMap<u64, (ConfidentialityLevel, ConfidentialityLevel)> =
+            BTreeMap::new();
         let mut prev_seq = 0u64;
         for ev in &self.history {
             match *ev {
@@ -461,14 +473,24 @@ impl LabelFlowKernel {
                 FlowHistoryEvent::QueueOutput {
                     seq,
                     output_id,
+                    as_id,
+                    captured_label,
                     sink_ceiling,
-                    ..
                 } => {
                     if seq <= prev_seq {
                         return Err(String::from("non-monotonic history seq"));
                     }
                     prev_seq = seq;
-                    queued_ceilings.insert(output_id, sink_ceiling);
+                    let cur = ref_floors
+                        .get(&as_id)
+                        .copied()
+                        .unwrap_or(ConfidentialityLevel::Public);
+                    if captured_label < cur {
+                        return Err(String::from(
+                            "queued output captured label below address-space floor",
+                        ));
+                    }
+                    queued_meta.insert(output_id, (sink_ceiling, captured_label));
                 }
                 FlowHistoryEvent::DispatchOutput {
                     seq,
@@ -480,10 +502,14 @@ impl LabelFlowKernel {
                         return Err(String::from("non-monotonic history seq"));
                     }
                     prev_seq = seq;
-                    let ceil = queued_ceilings
-                        .get(&output_id)
-                        .copied()
-                        .unwrap_or(ConfidentialityLevel::Public);
+                    let Some((ceil, cap_label)) = queued_meta.remove(&output_id) else {
+                        return Err(String::from("dispatched unknown or duplicate output_id"));
+                    };
+                    if effective_label < cap_label {
+                        return Err(String::from(
+                            "dispatched output regressed below captured label",
+                        ));
+                    }
                     if admitted && effective_label > ceil {
                         return Err(String::from("admitted output exceeded sink ceiling"));
                     }
@@ -491,5 +517,289 @@ impl LabelFlowKernel {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod batch5_audit_tests {
+    use super::*;
+    use crate::egress_broker::{
+        EgressBroker, EgressError, EgressGrant, HttpEgressRequest, OriginalDestMetadata,
+    };
+    use crate::evidence::{AuditKind, EvidenceRuntime};
+    use crate::mcp_gateway::{
+        GatewayError, McpCallRequest, McpGateway, McpResponse, ProtocolErrorCode, ToolDef, ToolTier,
+    };
+    use crate::net_proto::{
+        L2LinkConfig, StreamCall, StreamError, TCP_ACK, TCP_RST, TCP_SYN, TcpHeader, TcpStream,
+        decode_tcp_eth_frame, encode_tcp_eth_frame,
+    };
+    use crate::proc_sys_dev::{ProcError, ProcNodeKind, SyntheticProcFs};
+    use alloc::string::String;
+    use fos_frame_sync::AllocBudget;
+
+    #[test]
+    fn egress_broker_rejects_crlf_and_whitespace_request_smuggling() {
+        let mut broker = EgressBroker::new();
+        broker.register_zone(1, 1);
+        broker.register_backend_name([93, 184, 216, 34], "api.example.com");
+        broker.install_grant(EgressGrant {
+            zone_id: 1,
+            allowed_name: String::from("api.example.com"),
+            allowed_port: 443,
+            allow_protocol_upgrade: false,
+            inject_credential_label: Some(String::from("tok")),
+            budget_remaining_units: 100,
+        });
+        let meta = OriginalDestMetadata {
+            zone_id: 1,
+            zone_generation: 1,
+            synthetic_ip: [100, 64, 0, 1],
+            orig_dst_ip: [93, 184, 216, 34],
+            orig_dst_port: 443,
+            bound_name: String::from("api.example.com"),
+        };
+        let smuggled = HttpEgressRequest {
+            operation_key: String::from("op-1"),
+            sni_host: String::from("api.example.com"),
+            http_authority: String::from("api.example.com"),
+            method: String::from("GET"),
+            path: String::from("/ok\r\nHost: evil.example.com"),
+            body_digest: 1,
+            requested_upgrade: None,
+            stream_cost_units: 1,
+        };
+        assert!(matches!(
+            broker.dispatch_http(&meta, &smuggled, 0),
+            Err(EgressError::SniAuthorityMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn proc_sys_dev_fd_reuse_does_not_hijack_existing_magic_link_handle() {
+        let mut procfs = SyntheticProcFs::new();
+        procfs.spawn_process(1, 10, "/bin/app");
+        let o1 = procfs.create_file(1, "/tmp/public", b"PUB");
+        let _o2 = procfs.create_file(1, "/etc/secret", b"SEC");
+        procfs.open_fd_for_path(1, 10, 3, "/tmp/public").unwrap();
+        let h = procfs
+            .open_proc_node(1, 10, ProcNodeKind::FdMagicLink(3))
+            .unwrap();
+        assert_eq!(h.bound_object_id, Some(o1));
+        procfs.open_fd_for_path(1, 10, 3, "/etc/secret").unwrap();
+        assert_eq!(
+            procfs.resolve_fd_magic_link(&h, false),
+            Err(ProcError::BadFd(3))
+        );
+        assert_eq!(procfs.read_proc_node(&h), Err(ProcError::BadFd(3)));
+    }
+
+    #[test]
+    fn mcp_gateway_rejects_zero_or_duplicate_method_id_and_checks_session_first() {
+        let mut alloc = AllocBudget::unlimited();
+        let mut gw = McpGateway::new();
+        assert_eq!(
+            gw.register_tool(
+                ToolDef {
+                    tool_id: 1,
+                    method_id: 0,
+                    category_tag: 1,
+                    required_cap: 1,
+                    tier: ToolTier::Core,
+                    requires_non_zero_arg: true,
+                },
+                &mut alloc
+            ),
+            Err(GatewayError::InvalidConfig)
+        );
+        gw.register_tool(
+            ToolDef {
+                tool_id: 1,
+                method_id: 100,
+                category_tag: 1,
+                required_cap: 1,
+                tier: ToolTier::Core,
+                requires_non_zero_arg: true,
+            },
+            &mut alloc,
+        )
+        .unwrap();
+        assert_eq!(
+            gw.register_tool(
+                ToolDef {
+                    tool_id: 2,
+                    method_id: 100,
+                    category_tag: 1,
+                    required_cap: 0,
+                    tier: ToolTier::Core,
+                    requires_non_zero_arg: false,
+                },
+                &mut alloc
+            ),
+            Err(GatewayError::InvalidConfig)
+        );
+        assert_eq!(
+            gw.invoke_mcp(
+                999,
+                McpCallRequest {
+                    framing_valid: true,
+                    params_well_typed: true,
+                    tool_id: 1,
+                    arg_value: 0,
+                }
+            ),
+            McpResponse::ProtocolError(ProtocolErrorCode::InvalidRequest)
+        );
+        assert_eq!(gw.invocations_logged(), 0);
+    }
+
+    #[test]
+    fn evidence_waiters_admit_on_drain_and_prune_cancelled() {
+        let mut alloc = AllocBudget::unlimited();
+        let mut rt = EvidenceRuntime::try_new(1, 1, 1, 4, &mut alloc).unwrap();
+        rt.register_zone(1, 0, 1024, &mut alloc).unwrap();
+        let r = rt.try_reserve_ordinary_sync(1, &mut alloc).unwrap();
+        let w1 = rt
+            .enqueue_blocking_audit_wait(1, AuditKind::FlowDenial, &mut alloc)
+            .unwrap();
+        let w2 = rt
+            .enqueue_blocking_audit_wait(1, AuditKind::FlowDenial, &mut alloc)
+            .unwrap();
+        rt.cancel_blocking_wait(w1).unwrap();
+        assert_eq!(rt.waiter_admitted(w2), Some(false));
+        rt.release_reservation(r.id).unwrap();
+        assert_eq!(rt.waiter_admitted(w1), None);
+        assert_eq!(rt.waiter_admitted(w2), Some(true));
+        assert!(rt.take_admitted_waiter(w2));
+        assert_eq!(rt.waiter_admitted(w2), None);
+    }
+
+    #[test]
+    fn label_flow_rejects_duplicate_output_and_allows_private_to_private_sink() {
+        let mut k = LabelFlowKernel::new();
+        k.create_address_space(1, ConfidentialityLevel::Public);
+        k.attach_thread(10, 1).unwrap();
+        k.queue_output(
+            1,
+            10,
+            ConfidentialityLevel::Private,
+            ConfidentialityLevel::Private,
+            true,
+            16,
+        )
+        .unwrap();
+        assert!(
+            k.queue_output(
+                1,
+                10,
+                ConfidentialityLevel::Public,
+                ConfidentialityLevel::Public,
+                false,
+                8
+            )
+            .is_err()
+        );
+        assert_eq!(k.dispatch_output(1, true), Ok(16));
+        k.verify_serialized_history().unwrap();
+    }
+
+    #[test]
+    fn tcp_stream_in_window_rst_sends_challenge_ack_without_resetting() {
+        let link = L2LinkConfig {
+            local_mac: [0x02, 0, 0, 0, 0, 1],
+            gateway_mac: [0x02, 0, 0, 0, 0, 2],
+            local_ip: [10, 0, 2, 15],
+            remote_ip: [10, 0, 2, 2],
+            local_port: 40_000,
+            remote_port: 80,
+            seed: 1,
+        };
+        let mut alloc = AllocBudget::unlimited();
+        let mut stream = TcpStream::new(link);
+        let mut peer_seq = 5_000u32;
+        let mut peer_ack = 0u32;
+        let mut handshake_done = false;
+        stream
+            .run(
+                StreamCall::Connect,
+                8,
+                |tx, rx, _| {
+                    if let Some(tx) = tx {
+                        let (_, _, h, _) = decode_tcp_eth_frame(tx).unwrap();
+                        if (h.flags & TCP_SYN) != 0 && !handshake_done {
+                            peer_ack = h.seq.wrapping_add(1);
+                            handshake_done = true;
+                            let sa = TcpHeader {
+                                src_port: link.remote_port,
+                                dst_port: link.local_port,
+                                seq: peer_seq,
+                                ack: peer_ack,
+                                flags: TCP_SYN | TCP_ACK,
+                                window: 4096,
+                            };
+                            peer_seq = peer_seq.wrapping_add(1);
+                            let n = encode_tcp_eth_frame(
+                                link.gateway_mac,
+                                link.local_mac,
+                                link.remote_ip,
+                                link.local_ip,
+                                1,
+                                sa,
+                                &[],
+                                rx,
+                            )
+                            .unwrap();
+                            return Ok(Some(n));
+                        }
+                    }
+                    Ok(None)
+                },
+                &mut alloc,
+            )
+            .unwrap();
+
+        // In-window RST with seq != rcv_nxt must elicit a challenge ACK and NOT reset!
+        let mut challenge_ack_seen = false;
+        let mut sent_forged = false;
+        let res = stream.run(
+            StreamCall::Receive,
+            4,
+            |tx, rx, _| {
+                if let Some(tx) = tx {
+                    let (_, _, h, _) = decode_tcp_eth_frame(tx).unwrap();
+                    if (h.flags & TCP_ACK) != 0 && h.ack == peer_seq {
+                        challenge_ack_seen = true;
+                    }
+                }
+                if !sent_forged {
+                    sent_forged = true;
+                    let bad_rst = TcpHeader {
+                        src_port: link.remote_port,
+                        dst_port: link.local_port,
+                        seq: peer_seq.wrapping_add(10),
+                        ack: peer_ack,
+                        flags: TCP_RST,
+                        window: 0,
+                    };
+                    let n = encode_tcp_eth_frame(
+                        link.gateway_mac,
+                        link.local_mac,
+                        link.remote_ip,
+                        link.local_ip,
+                        2,
+                        bad_rst,
+                        &[],
+                        rx,
+                    )
+                    .unwrap();
+                    return Ok(Some(n));
+                }
+                Ok(None)
+            },
+            &mut alloc,
+        );
+        assert_eq!(res, Err(StreamError::TimedOut));
+        assert!(!stream.was_reset());
+        assert!(challenge_ack_seen);
     }
 }

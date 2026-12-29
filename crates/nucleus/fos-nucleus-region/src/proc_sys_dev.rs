@@ -29,6 +29,7 @@ pub struct ProcHandle {
     pub pid_generation: u64,
     pub exec_incarnation: u64,
     pub kind: ProcNodeKind,
+    pub bound_object_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,12 +190,17 @@ impl SyntheticProcFs {
             .get(&(zone_id, pid))
             .filter(|p| p.alive)
             .ok_or(ProcError::ProcessNotFound { zone_id, pid })?;
+        let bound_object_id = match kind {
+            ProcNodeKind::FdMagicLink(fd) => Some(*p.fds.get(&fd).ok_or(ProcError::BadFd(fd))?),
+            _ => None,
+        };
         Ok(ProcHandle {
             zone_id,
             pid,
             pid_generation: p.pid_generation,
             exec_incarnation: p.exec_incarnation,
             kind,
+            bound_object_id,
         })
     }
 
@@ -236,11 +242,14 @@ impl SyntheticProcFs {
             ProcNodeKind::Mem => Ok(alloc::format!("mem:{}:inc={}", p.exe_name, p.exec_incarnation)),
             ProcNodeKind::Maps => Ok(p.maps_summary.clone()),
             ProcNodeKind::FdMagicLink(fd) => {
-                let obj_id = *p.fds.get(&fd).ok_or(ProcError::BadFd(fd))?;
+                let live_oid = *p.fds.get(&fd).ok_or(ProcError::BadFd(fd))?;
+                if handle.bound_object_id.is_some_and(|bound| bound != live_oid) {
+                    return Err(ProcError::BadFd(fd));
+                }
                 let obj = self
                     .objects
-                    .get(&obj_id)
-                    .ok_or(ProcError::ObjectMissing(obj_id))?;
+                    .get(&live_oid)
+                    .ok_or(ProcError::ObjectMissing(live_oid))?;
                 Ok(if obj.unlinked {
                     alloc::format!("{} (deleted)", obj.original_path)
                 } else {
@@ -337,6 +346,9 @@ impl SyntheticProcFs {
             });
         }
         let oid = *p.fds.get(&fd).ok_or(ProcError::BadFd(fd))?;
+        if handle.bound_object_id.is_some_and(|bound| bound != oid) {
+            return Err(ProcError::BadFd(fd));
+        }
         self.objects
             .get(&oid)
             .ok_or(ProcError::ObjectMissing(oid))

@@ -204,20 +204,32 @@ impl EgressBroker {
             return Err(EgressError::MetadataOrLoopbackBlocked(ip));
         }
 
-        // 4. Require non-empty, control-free, consistent bound_name == SNI == HTTP :authority BEFORE credential injection (`fos-ldab`)!
+        // 4. Require non-empty, control-free, consistent bound_name == SNI == HTTP :authority,
+        //    plus well-formed HTTP method/path/upgrade tokens free of CRLF/whitespace smuggling
+        //    BEFORE credential injection (`fos-ldab`)!
         let bound = meta.bound_name.to_ascii_lowercase();
         let sni = req.sni_host.to_ascii_lowercase();
         let auth = req.http_authority.to_ascii_lowercase();
+        let has_ctl_or_ws = |s: &str| s.chars().any(|c| c.is_control() || c.is_ascii_whitespace());
         if bound.trim().is_empty()
-            || bound.chars().any(char::is_control)
+            || has_ctl_or_ws(&bound)
             || sni != bound
             || auth != bound
+            || req.method.is_empty()
+            || has_ctl_or_ws(&req.method)
+            || !req.path.starts_with('/')
+            || has_ctl_or_ws(&req.path)
         {
             return Err(EgressError::SniAuthorityMismatch {
                 bound_name: bound,
                 sni_host: sni,
                 http_authority: auth,
             });
+        }
+        if let Some(ref u) = req.requested_upgrade
+            && (u.is_empty() || has_ctl_or_ws(u))
+        {
+            return Err(EgressError::UnapprovedUpgradeRefused { upgrade: u.clone() });
         }
 
         // 4b. Enforce backend IP-to-name binding so DNS rebinding / arbitrary attacker IPs

@@ -2151,6 +2151,13 @@ impl WitnessStore {
         if flushed_seq < committed_seq {
             return Err(WitnessError::IntegrityRepairRequired);
         }
+        if damaged_count == 0
+            && flushed_seq == committed_seq
+            && best_slot.is_some_and(|s| s.has_mmr_root)
+            && (self.persisted_frontier.is_none() || self.frontier_flushed_seq < committed_seq)
+        {
+            return Err(WitnessError::FrontierNotFlushed);
+        }
         if damaged_count == 1 {
             // Plan §20.1: repair ONLY when an intact peer slot S exists AND exactly one complete,
             // publication-eligible flushed group with flushed frontier strictly follows it!

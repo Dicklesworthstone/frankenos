@@ -3119,22 +3119,23 @@ impl TcpStream {
         let opening = self.ep.state == TcpState::SynSent;
         let edge = self.ep.rcv_nxt.wrapping_add(self.room() as u32);
         if (tcp.flags & TCP_RST) != 0 {
-            // Only a reset that knows where the connection stands is the peer's.
-            let known = if opening {
-                (tcp.flags & TCP_ACK) != 0 && tcp.ack == self.ep.snd_nxt
-            } else {
-                tcp.seq == self.ep.rcv_nxt
-                    || (seq_lt(self.ep.rcv_nxt, tcp.seq) && seq_lt(tcp.seq, edge))
-            };
-            if !known {
+            // RFC 5961 §3.2: only an exact-sequence RST aborts an established
+            // connection; a strictly in-window RST elicits a challenge ACK.
+            if opening {
+                if (tcp.flags & TCP_ACK) != 0 && tcp.ack == self.ep.snd_nxt {
+                    self.reset = true;
+                    return Err(StreamError::Refused);
+                }
                 return Ok(None);
             }
-            self.reset = true;
-            return Err(if opening {
-                StreamError::Refused
-            } else {
-                StreamError::Reset
-            });
+            if tcp.seq == self.ep.rcv_nxt {
+                self.reset = true;
+                return Err(StreamError::Reset);
+            }
+            if seq_lt(self.ep.rcv_nxt, tcp.seq) && seq_lt(tcp.seq, edge) {
+                return Ok(Some(self.ep.make_seg(self.ep.snd_nxt, TCP_ACK, &[])?));
+            }
+            return Ok(None);
         }
         // Until the handshake goes on, whatever the peer sends makes it older.
         self.quiet = if self.opening() {

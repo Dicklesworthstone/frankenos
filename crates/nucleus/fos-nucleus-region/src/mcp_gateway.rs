@@ -124,6 +124,7 @@ impl McpGateway {
         budget: &mut AllocBudget,
     ) -> Result<(), GatewayError> {
         if def.tool_id == 0
+            || def.method_id == 0
             || self
                 .tools
                 .as_slice()
@@ -141,6 +142,10 @@ impl McpGateway {
             if def.required_cap != tgt.required_cap {
                 return Err(GatewayError::InvalidConfig);
             }
+        } else if self.tools.as_slice().iter().any(|t| {
+            t.method_id == def.method_id && !matches!(t.tier, ToolTier::CompatAlias { .. })
+        }) {
+            return Err(GatewayError::InvalidConfig);
         }
         self.tools
             .try_push(def, budget)
@@ -296,16 +301,13 @@ impl McpGateway {
         if !req.params_well_typed {
             return McpResponse::ProtocolError(ProtocolErrorCode::InvalidParams);
         }
-        let Some((_called, target)) = self.resolve_target_tool(req.tool_id) else {
-            return McpResponse::ProtocolError(ProtocolErrorCode::MethodNotFound);
-        };
-        if target.requires_non_zero_arg && req.arg_value == 0 {
-            return McpResponse::ProtocolError(ProtocolErrorCode::InvalidParams);
-        }
         let Some(sess) = self.session(session_id) else {
             return McpResponse::ProtocolError(ProtocolErrorCode::InvalidRequest);
         };
         self.invocations_logged = self.invocations_logged.saturating_add(1);
+        let Some((_called, target)) = self.resolve_target_tool(req.tool_id) else {
+            return McpResponse::ProtocolError(ProtocolErrorCode::MethodNotFound);
+        };
         if !sess.active {
             return McpResponse::ToolResult {
                 is_error: true,
@@ -332,6 +334,9 @@ impl McpGateway {
                 },
             };
         }
+        if target.requires_non_zero_arg && req.arg_value == 0 {
+            return McpResponse::ProtocolError(ProtocolErrorCode::InvalidParams);
+        }
         let digest = req
             .arg_value
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -351,11 +356,15 @@ impl McpGateway {
     }
 
     pub fn verify_invariants(&self) -> Result<(), GatewayError> {
-        for t in self.tools.as_slice() {
+        let tools = self.tools.as_slice();
+        for (i, t) in tools.iter().enumerate() {
+            if t.tool_id == 0 || t.method_id == 0 {
+                return Err(GatewayError::InvariantViolation(
+                    "tool registered with zero tool_id or method_id",
+                ));
+            }
             if let ToolTier::CompatAlias { target_method_id } = t.tier {
-                let target = self
-                    .tools
-                    .as_slice()
+                let target = tools
                     .iter()
                     .find(|x| x.method_id == target_method_id && !matches!(x.tier, ToolTier::CompatAlias { .. }));
                 let Some(tgt) = target else {
@@ -368,6 +377,13 @@ impl McpGateway {
                         "compat alias capability requirement diverged from native method",
                     ));
                 }
+            } else if tools[(i + 1)..]
+                .iter()
+                .any(|x| x.method_id == t.method_id && !matches!(x.tier, ToolTier::CompatAlias { .. }))
+            {
+                return Err(GatewayError::InvariantViolation(
+                    "duplicate native method_id across non-alias tools",
+                ));
             }
         }
         for s in self.sessions.as_slice() {

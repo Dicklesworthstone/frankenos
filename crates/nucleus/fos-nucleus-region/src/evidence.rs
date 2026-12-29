@@ -587,7 +587,59 @@ impl EvidenceRuntime {
             zm.bytes_used_pending = zm.bytes_used_pending.saturating_sub(res.bytes_reserved);
             zm.pending_ordinary_slots = zm.pending_ordinary_slots.saturating_sub(1);
         }
+        self.admit_waiting_auditors();
         Ok(())
+    }
+
+    /// Wake waiting FIFO blocking auditors as ordinary capacity frees up and prune cancelled waiters.
+    fn admit_waiting_auditors(&mut self) {
+        self.waiters.retain(|w| !w.cancelled);
+        let mut free_slots = self.ordinary_cap.saturating_sub(
+            self.ordinary_ring
+                .len()
+                .saturating_add(self.ordinary_reserved),
+        );
+        if free_slots == 0 {
+            return;
+        }
+        for i in 0..self.waiters.len() {
+            if free_slots == 0 {
+                break;
+            }
+            let w = self.waiters.as_slice()[i];
+            if w.admitted || w.cancelled {
+                continue;
+            }
+            let zone_live = self
+                .zones
+                .as_slice()
+                .iter()
+                .any(|z| z.zone_id == w.zone_id && !z.closed);
+            if zone_live && let Some(wm) = self.waiters.get_mut(i) {
+                wm.admitted = true;
+                free_slots -= 1;
+            }
+        }
+    }
+
+    pub fn waiter_admitted(&self, waiter_id: u64) -> Option<bool> {
+        self.waiters
+            .as_slice()
+            .iter()
+            .find(|w| w.waiter_id == waiter_id)
+            .map(|w| w.admitted)
+    }
+
+    pub fn take_admitted_waiter(&mut self, waiter_id: u64) -> bool {
+        let found = self
+            .waiters
+            .as_slice()
+            .iter()
+            .any(|w| w.waiter_id == waiter_id && w.admitted);
+        if found {
+            self.waiters.retain(|w| w.waiter_id != waiter_id);
+        }
+        found
     }
 
     /// Commit an actual audit event into its pre-reserved ordinary slot (Rule 1).
@@ -880,6 +932,7 @@ impl EvidenceRuntime {
         self.telemetry_ring.clear();
         self.telemetry_overwrite_cursor = 0;
         self.witness_head = self.witness_head.saturating_add((ord + td + sup) as u64);
+        self.admit_waiting_auditors();
 
         let mut drops_out = [0u64; AuditKind::COUNT];
         let mut sup_drops_out = 0u64;
