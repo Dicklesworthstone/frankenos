@@ -1,6 +1,7 @@
 //! An ordinary Linux program. Built for `x86_64-unknown-linux-musl` or
 //! `aarch64-unknown-linux-musl`, the guest runs the unchanged file from its
 //! ext4 volume (`fos-a5chj`). Nothing here knows about FrankenOS.
+#![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 use std::io::{PipeReader, Read, Seek, SeekFrom, Write};
