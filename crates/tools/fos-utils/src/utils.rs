@@ -657,16 +657,33 @@ fn copy_tree(
         if !recursive {
             return Err(format!("omitting directory `{}` (use -R)", src.display()));
         }
-        if let Ok(dm) = dst.symlink_metadata()
-            && !(dm.is_dir()
-                || (dm.file_type().is_symlink() && fs::metadata(dst).is_ok_and(|m| m.is_dir())))
+        if depth == 0
+            && let Some(parent) = dst.parent()
+            && !parent.as_os_str().is_empty()
+            && !fs::metadata(parent).is_ok_and(|m| m.is_dir())
         {
             return Err(format!(
-                "cannot overwrite non-directory `{}` with directory `{}`",
-                dst.display(),
-                src.display()
+                "destination parent `{}` does not exist or is not a directory",
+                parent.display()
             ));
         }
+        let dst_exists_as_dir = match dst.symlink_metadata() {
+            Ok(dm) => {
+                if !(dm.is_dir()
+                    || (dm.file_type().is_symlink()
+                        && fs::metadata(dst).is_ok_and(|m| m.is_dir())))
+                {
+                    return Err(format!(
+                        "cannot overwrite non-directory `{}` with directory `{}`",
+                        dst.display(),
+                        src.display()
+                    ));
+                }
+                true
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(format!("stat {}: {e}", dst.display())),
+        };
         // Prevent copying a directory into itself (or a deeply nested nonexistent descendant).
         if let Ok(canon_src) = fs::canonicalize(src)
             && let Some(canon_dst) = pre_canonicalize_path(dst)
@@ -679,8 +696,8 @@ fn copy_tree(
             ));
         }
         ops.push(format!("mkdir {}", dst.display()));
-        if !dry_run {
-            fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+        if !dry_run && !dst_exists_as_dir {
+            fs::create_dir(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
         }
         let mut entries: Vec<_> = fs::read_dir(src)
             .map_err(|e| format!("read_dir {}: {e}", src.display()))?
@@ -1186,6 +1203,9 @@ fn cmd_mkdir(args: &[String], json: bool, dry_run: bool, limit: Option<usize>) -
     if dirs.is_empty() {
         return CmdOutput::err("mkdir", json, 2, "USAGE_ERROR", "mkdir requires a directory");
     }
+    let canonical_plan_key = |p: &Path| -> PathBuf {
+        pre_canonicalize_path(p).unwrap_or_else(|| p.to_path_buf())
+    };
     // Phase 1: validate preconditions for both live and --dry-run modes before creating anything.
     let mut planned_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for d in &dirs {
@@ -1230,7 +1250,7 @@ fn cmd_mkdir(args: &[String], json: bool, dry_run: bool, limit: Option<usize>) -
                 if anc.as_os_str().is_empty() {
                     break;
                 }
-                planned_dirs.insert(anc.to_path_buf());
+                planned_dirs.insert(canonical_plan_key(anc));
                 cur = anc.parent();
             }
         } else {
@@ -1243,12 +1263,13 @@ fn cmd_mkdir(args: &[String], json: bool, dry_run: bool, limit: Option<usize>) -
                 }
                 Err(_) => {}
             }
-            if planned_dirs.contains(norm_path) {
+            let norm_key = canonical_plan_key(norm_path);
+            if planned_dirs.contains(&norm_key) {
                 return CmdOutput::err("mkdir", json, 1, "IO_ERROR", &format!("{d}: File exists"));
             }
             if let Some(parent) = norm_path.parent()
                 && !parent.as_os_str().is_empty()
-                && !planned_dirs.contains(parent)
+                && !planned_dirs.contains(&canonical_plan_key(parent))
                 && !fs::metadata(parent).is_ok_and(|m| m.is_dir())
             {
                 return CmdOutput::err(
@@ -1262,7 +1283,7 @@ fn cmd_mkdir(args: &[String], json: bool, dry_run: bool, limit: Option<usize>) -
                     ),
                 );
             }
-            planned_dirs.insert(norm_path.to_path_buf());
+            planned_dirs.insert(norm_key);
         }
     }
     // Phase 2: apply validated plan when not in --dry-run mode.
@@ -2419,4 +2440,65 @@ fn cmd_ssh(args: &[String], json: bool) -> CmdOutput {
         "SSH_TRANSPORT_UNAVAILABLE",
         "SSH client transport is not implemented yet (tracked by fos-3l7v); no connection was made",
     )
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fos-utils-audit-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cp_recursive_checks_parent_and_rejects_impossible_dry_run_paths() {
+        let root = temp_dir("cp");
+        let src = root.join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a.txt"), b"ok").unwrap();
+        let blocker = root.join("blocker.txt");
+        fs::write(&blocker, b"file").unwrap();
+
+        let bad_dst = blocker.join("child");
+        let mut ops = Vec::new();
+        assert!(copy_tree(&src, &bad_dst, true, false, true, 0, &mut ops).is_err());
+
+        let missing_anc = root.join("no_such_a").join("no_such_b").join("dst");
+        ops.clear();
+        assert!(copy_tree(&src, &missing_anc, true, false, false, 0, &mut ops).is_err());
+        assert!(!root.join("no_such_a").exists());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn mkdir_canonicalizes_planned_dirs_for_aliases_and_children() {
+        let root = temp_dir("mkdir");
+        let a_dot = format!("{}/./foo", root.display());
+        let a_plain = format!("{}/foo", root.display());
+        let child = format!("{}/foo/bar", root.display());
+
+        // Aliased duplicate MUST fail in both --dry-run and live mode without mutating disk.
+        let dry_dup = cmd_mkdir(&[a_dot.clone(), a_plain.clone()], true, true, None);
+        assert_ne!(dry_dup.exit_code, 0);
+        let live_dup = cmd_mkdir(&[a_dot.clone(), a_plain], true, false, None);
+        assert_ne!(live_dup.exit_code, 0);
+        assert!(!root.join("foo").exists());
+
+        // Sequential creation through aliased parent MUST succeed.
+        let ok = cmd_mkdir(&[a_dot, child], true, false, None);
+        assert_eq!(ok.exit_code, 0);
+        assert!(root.join("foo").join("bar").is_dir());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
