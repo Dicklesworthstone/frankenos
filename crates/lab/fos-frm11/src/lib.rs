@@ -788,16 +788,14 @@ pub fn crc32c_table_reference(data: &[u8]) -> u32 {
 /// `internet_checksum_scalar` for differential checking.
 pub fn internet_checksum_word32_reference(data: &[u8]) -> u16 {
     let mut sum = 0u64;
-    let chunks4 = data.chunks_exact(4);
-    let rem4 = chunks4.remainder();
-    for chunk in chunks4 {
-        let word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    let (chunks4, rem4) = data.as_chunks::<4>();
+    for &chunk in chunks4 {
+        let word = u32::from_be_bytes(chunk);
         sum += u64::from(word);
     }
-    let chunks2 = rem4.chunks_exact(2);
-    let rem2 = chunks2.remainder();
-    for pair in chunks2 {
-        sum += u64::from(u16::from_be_bytes([pair[0], pair[1]]));
+    let (chunks2, rem2) = rem4.as_chunks::<2>();
+    for &pair in chunks2 {
+        sum += u64::from(u16::from_be_bytes(pair));
     }
     if let Some(&odd) = rem2.first() {
         sum += u64::from(u16::from_be_bytes([odd, 0]));
