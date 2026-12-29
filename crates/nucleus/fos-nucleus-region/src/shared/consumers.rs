@@ -691,10 +691,16 @@ impl RegionTree {
             |_, _| Needs::change(key.region, 0),
             |held, _, entry| {
                 held.authorize(who, table, entry, None, Rights::DMA_READ)?;
-                if entry.object != key.object {
+                if entry.object != key.object || who.region != key.region {
                     return Err(Stop::Refused(RegionError::Denied));
                 }
                 let one = held.consumer(key)?;
+                if one.kind != ConsumerKind::DeviceDma {
+                    return Err(Stop::Refused(RegionError::WrongKind));
+                }
+                if entry.cell != one.cell {
+                    return Err(Stop::Refused(RegionError::Denied));
+                }
                 let (cell, ready) = (one.cell, one.can_be_claimed());
                 let object = held.object(key.object).ok_or(RegionError::Stale)?;
                 if object.is_revoked(cell) {

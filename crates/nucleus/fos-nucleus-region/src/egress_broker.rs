@@ -186,9 +186,21 @@ impl EgressBroker {
             });
         }
 
-        // 3. Block link-local metadata, loopback, unspecified, multicast, and broadcast targets unconditionally
+        // 3. Block link-local metadata, loopback, unspecified, RFC 1918 private,
+        //    RFC 6598 CGNAT (100.64/10), IETF protocol (192.0.0/24), benchmark (198.18/15),
+        //    multicast, and broadcast targets unconditionally.
         let ip = meta.orig_dst_ip;
-        if (ip[0] == 169 && ip[1] == 254) || ip[0] == 127 || ip[0] == 0 || ip[0] >= 224 {
+        let is_private_or_special = (ip[0] == 169 && ip[1] == 254)
+            || ip[0] == 127
+            || ip[0] == 0
+            || ip[0] == 10
+            || (ip[0] == 100 && (64..=127).contains(&ip[1]))
+            || (ip[0] == 172 && (16..=31).contains(&ip[1]))
+            || (ip[0] == 192 && ip[1] == 168)
+            || (ip[0] == 192 && ip[1] == 0 && ip[2] == 0)
+            || (ip[0] == 198 && (ip[1] == 18 || ip[1] == 19))
+            || ip[0] >= 224;
+        if is_private_or_special {
             return Err(EgressError::MetadataOrLoopbackBlocked(ip));
         }
 
@@ -208,6 +220,20 @@ impl EgressBroker {
             });
         }
 
+        // 4b. Enforce backend IP-to-name binding so DNS rebinding / arbitrary attacker IPs
+        //     cannot receive injected credentials for `bound`.
+        if !self
+            .shared_ips
+            .get(&meta.orig_dst_ip)
+            .is_some_and(|names| names.contains(&bound))
+        {
+            return Err(EgressError::DefaultDenyNoGrant {
+                zone_id: meta.zone_id,
+                name: bound,
+                port: meta.orig_dst_port,
+            });
+        }
+
         // 5. Default-deny firewall grant lookup
         let grant_key = (meta.zone_id, bound.clone(), meta.orig_dst_port);
         let Some(grant) = self.grants.get_mut(&grant_key) else {
@@ -218,13 +244,18 @@ impl EgressBroker {
             });
         };
 
-        // 6. Reject unapproved protocol upgrades/relays forwarding ZERO opaque bytes (`fos-9hul`)!
-        if let Some(ref upgrade) = req.requested_upgrade
+        // 6. Reject unapproved protocol upgrades/relays (including HTTP CONNECT tunnels)
+        //    forwarding ZERO opaque bytes (`fos-9hul`, `docs/spec/egress-broker.md`)!
+        let upgrade_or_connect = req
+            .requested_upgrade
+            .as_deref()
+            .or_else(|| req.method.trim().eq_ignore_ascii_case("CONNECT").then_some("CONNECT"));
+        if let Some(upgrade) = upgrade_or_connect
             && !grant.allow_protocol_upgrade
         {
             let _ = pending_opaque_bytes; // explicitly NOT forwarded
             return Err(EgressError::UnapprovedUpgradeRefused {
-                upgrade: upgrade.clone(),
+                upgrade: upgrade.into(),
             });
         }
 
@@ -261,8 +292,8 @@ impl EgressBroker {
             return Ok(replay);
         }
 
-        // 8. Budget debit check
-        if req.stream_cost_units > grant.budget_remaining_units {
+        // 8. Budget debit check (zero-cost requests cannot bypass an exhausted grant budget).
+        if req.stream_cost_units == 0 || req.stream_cost_units > grant.budget_remaining_units {
             return Err(EgressError::BudgetExhausted {
                 requested: req.stream_cost_units,
                 remaining: grant.budget_remaining_units,
@@ -276,7 +307,7 @@ impl EgressBroker {
         if cred_injected {
             self.credentials_injected = self.credentials_injected.saturating_add(1);
         }
-        if req.requested_upgrade.is_some() {
+        if upgrade_or_connect.is_some() {
             self.opaque_bytes_forwarded = self
                 .opaque_bytes_forwarded
                 .saturating_add(pending_opaque_bytes);
@@ -307,5 +338,83 @@ impl EgressBroker {
 
     pub fn is_shared_backend_ip(&self, ip: [u8; 4]) -> bool {
         self.shared_ips.get(&ip).is_some_and(|s| s.len() > 1)
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn unbound_backend_ip_rfc1918_and_zero_cost_requests_fail_closed() {
+        let mut broker = EgressBroker::new();
+        broker.register_zone(7, 42);
+        broker.register_backend_name([203, 0, 113, 50], "api.allowed.example");
+        broker.install_grant(EgressGrant {
+            zone_id: 7,
+            allowed_name: "api.allowed.example".into(),
+            allowed_port: 443,
+            allow_protocol_upgrade: false,
+            inject_credential_label: Some("tok".into()),
+            budget_remaining_units: 10,
+        });
+        let req = HttpEgressRequest {
+            operation_key: "op-1".into(),
+            sni_host: "api.allowed.example".into(),
+            http_authority: "api.allowed.example".into(),
+            method: "GET".into(),
+            path: "/".into(),
+            body_digest: body_digest_u64(b""),
+            requested_upgrade: None,
+            stream_cost_units: 1,
+        };
+        // DNS-rebind to an unbound public IP must fail closed before credential injection.
+        let rebind = OriginalDestMetadata {
+            zone_id: 7,
+            zone_generation: 42,
+            synthetic_ip: [100, 64, 0, 1],
+            orig_dst_ip: [198, 51, 100, 99],
+            orig_dst_port: 443,
+            bound_name: "api.allowed.example".into(),
+        };
+        assert!(matches!(
+            broker.dispatch_http(&rebind, &req, 0),
+            Err(EgressError::DefaultDenyNoGrant { .. })
+        ));
+        assert_eq!(broker.credentials_injected, 0);
+
+        // RFC 1918 / CGNAT destinations fail closed even if registered.
+        for private_ip in [[10, 0, 0, 1], [172, 16, 0, 1], [192, 168, 1, 1], [100, 64, 0, 2]] {
+            broker.register_backend_name(private_ip, "api.allowed.example");
+            let mut m = rebind.clone();
+            m.orig_dst_ip = private_ip;
+            assert_eq!(
+                broker.dispatch_http(&m, &req, 0),
+                Err(EgressError::MetadataOrLoopbackBlocked(private_ip))
+            );
+        }
+
+        // Zero-cost requests must not bypass budget enforcement.
+        let mut zero_req = req;
+        zero_req.stream_cost_units = 0;
+        let mut good_meta = rebind;
+        good_meta.orig_dst_ip = [203, 0, 113, 50];
+        assert!(matches!(
+            broker.dispatch_http(&good_meta, &zero_req, 0),
+            Err(EgressError::BudgetExhausted { requested: 0, .. })
+        ));
+        // HTTP CONNECT tunnel without `allow_protocol_upgrade` must fail closed even when
+        // `requested_upgrade` is None.
+        let mut connect_req = zero_req;
+        connect_req.method = "CONNECT".into();
+        connect_req.stream_cost_units = 1;
+        assert_eq!(
+            broker.dispatch_http(&good_meta, &connect_req, 512),
+            Err(EgressError::UnapprovedUpgradeRefused {
+                upgrade: "CONNECT".into(),
+            })
+        );
+        assert_eq!(broker.upstream_dispatches, 0);
+        assert_eq!(broker.opaque_bytes_forwarded, 0);
     }
 }

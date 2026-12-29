@@ -802,6 +802,9 @@ impl BootfsArchive {
             if body_offset < prev_body_end {
                 return Err(mk_ev(BootfsError::OverlappingBody, ei, 0, 0, 0));
             }
+            if body_offset > prev_body_end {
+                return Err(mk_ev(BootfsError::MalformedOffset, ei, 0, 0, 0));
+            }
 
             let mut owned_path = FallibleVec::try_with_capacity(path_len, budget)
                 .map_err(|_| mk_ev(BootfsError::OutOfMemory, ei, 0, 0, 0))?;
@@ -842,10 +845,12 @@ impl BootfsArchive {
         if hash_end > (bodies_offset as usize) {
             return Err(mk_ev(BootfsError::MalformedOffset, 0, 0, 0, 0));
         }
-        // Reject non-zero alignment padding or trailing unreferenced bytes after final body!
-        if image[hash_end..(bodies_offset as usize)]
-            .iter()
-            .any(|&b| b != 0)
+        // Reject excess alignment padding (>= 1 page), non-zero alignment padding, or trailing
+        // unreferenced bytes after final body (`FOS-INV-22`)!
+        if (bodies_offset as usize).saturating_sub(hash_end) >= BOOTFS_PAGE_SIZE
+            || image[hash_end..(bodies_offset as usize)]
+                .iter()
+                .any(|&b| b != 0)
             || prev_body_end != total_size
         {
             return Err(mk_ev(BootfsError::MalformedOffset, entry_count, 0, 0, 0));

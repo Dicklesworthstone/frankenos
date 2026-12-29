@@ -260,6 +260,14 @@ impl RegionRuntime {
         let Ok(value) = decode_handle(bits) else {
             return AbiOutcome::Err(AbiErr::BadHandle);
         };
+        if let Some(slot) = entries.slots().get(value.slot)
+            && slot.high_water_generation == value.generation.0
+            && let fos_nucleus_object::SlotState::Occupied(entry) = slot.state
+            && region != entry.owner
+            && u64::try_from(region).ok() != Some(entries.process_id)
+        {
+            return AbiOutcome::Err(AbiErr::AccessDenied);
+        }
         let result = match operation {
             HandleOperation::Close => self
                 .objects

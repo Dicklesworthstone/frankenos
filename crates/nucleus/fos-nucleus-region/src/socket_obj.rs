@@ -226,6 +226,20 @@ impl SocketRuntime {
         allowed: &[SocketAddr],
         budget: &mut AllocBudget,
     ) -> Result<u64, SocketError> {
+        if matches!(kind, SocketKind::StreamLoopback { .. }) {
+            return Err(SocketError::InvalidSocket);
+        }
+        self.create_socket_inner(owner_region, kind, rights, allowed, budget)
+    }
+
+    fn create_socket_inner(
+        &mut self,
+        owner_region: u64,
+        kind: SocketKind,
+        rights: u32,
+        allowed: &[SocketAddr],
+        budget: &mut AllocBudget,
+    ) -> Result<u64, SocketError> {
         let reg = self.region(owner_region)?;
         if reg.lifecycle != RegionNetLifecycle::Open {
             return Err(SocketError::RegionClosing);
@@ -269,14 +283,14 @@ impl SocketRuntime {
     ) -> Result<(u64, u64), SocketError> {
         let id_a = self.next_socket_id;
         let id_b = id_a.checked_add(1).ok_or(SocketError::InvalidSocket)?;
-        let a = self.create_socket(
+        let a = self.create_socket_inner(
             region_a,
             SocketKind::StreamLoopback { peer_socket: id_b },
             SOCK_RIGHT_SEND | SOCK_RIGHT_RECV,
             &[],
             budget,
         )?;
-        let b = match self.create_socket(
+        let b = match self.create_socket_inner(
             region_b,
             SocketKind::StreamLoopback { peer_socket: id_a },
             SOCK_RIGHT_SEND | SOCK_RIGHT_RECV,
@@ -460,7 +474,14 @@ impl SocketRuntime {
         match s.kind {
             SocketKind::StreamLoopback { peer_socket } => {
                 let ppos = self.socket_pos(peer_socket)?;
-                let cur = self.sockets.as_slice()[ppos].rx_len;
+                let peer = self.sockets.as_slice()[ppos];
+                if !matches!(
+                    peer.kind,
+                    SocketKind::StreamLoopback { peer_socket: back } if back == socket_id
+                ) {
+                    return Err(SocketError::InvalidSocket);
+                }
+                let cur = peer.rx_len;
                 let avail = SOCK_QUEUE_CAP.saturating_sub(cur);
                 let n = data.len().min(avail);
                 if let Some(pm) = self.sockets.get_mut(ppos) {
@@ -658,5 +679,51 @@ impl SocketRuntime {
 impl Default for SocketRuntime {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn public_create_socket_rejects_arbitrary_stream_loopback_peer_injection() {
+        let mut rt = SocketRuntime::new();
+        let mut budget = AllocBudget::unlimited();
+        rt.register_region(1, &mut budget).unwrap();
+        rt.register_region(2, &mut budget).unwrap();
+        let victim = rt
+            .create_socket(
+                1,
+                SocketKind::StreamNativePeer {
+                    remote: SocketAddr {
+                        ip: [203, 0, 113, 1],
+                        port: 80,
+                    },
+                },
+                SOCK_RIGHT_SEND | SOCK_RIGHT_RECV,
+                &[],
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(
+            rt.create_socket(
+                2,
+                SocketKind::StreamLoopback {
+                    peer_socket: victim
+                },
+                SOCK_RIGHT_SEND,
+                &[],
+                &mut budget,
+            ),
+            Err(SocketError::InvalidSocket)
+        );
+        // Legitimate loopback pairs continue to work bidirectionally.
+        let (a, b) = rt.create_loopback_pair(1, 2, &mut budget).unwrap();
+        let mut obs = PeerObserver::new();
+        assert_eq!(rt.send_stream(a, b"hi", &mut obs, &mut budget), Ok(2));
+        let mut buf = [0u8; 8];
+        assert_eq!(rt.recv_stream(b, &mut buf), Ok(2));
+        assert_eq!(&buf[..2], b"hi");
     }
 }

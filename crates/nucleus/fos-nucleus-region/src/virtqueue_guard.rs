@@ -401,6 +401,18 @@ fn page_aligned_span(addr: u64, len: u64, granule: u64) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
+fn page_index_range(addr: u64, len: u64, granule: u64) -> Option<(u64, u64)> {
+    if len == 0 || granule < fos_frame_sync::PAGE_SIZE_4K || !granule.is_power_of_two() {
+        return None;
+    }
+    let last_byte = addr.checked_add(len.checked_sub(1)?)?;
+    Some((addr / granule, last_byte / granule))
+}
+
+fn page_ranges_overlap(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
+}
+
 fn spans_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start < b_end && b_start < a_end
 }
@@ -853,38 +865,50 @@ impl VirtqueueGuard {
         let Some(pa_start) = base_pfn.checked_mul(page_size) else {
             return Err(GuardError::ExtentOutOfBounds);
         };
-        let Some((new_s, new_e)) = page_aligned_span(pa_start, len_bytes, page_size) else {
+        let Some(new_pg) = page_index_range(pa_start, len_bytes, page_size) else {
             return Err(GuardError::ExtentOutOfBounds);
         };
         // Reject physical aliasing with MSI-X table/PBA or any existing live buffer handle
         // (including guarded queue ring frames) so a second handle cannot bypass DMA exclusivity!
-        if let Some((ts, te)) = page_aligned_span(self.msix.table_pa, self.msix.table_len, page_size)
-            && spans_overlap(new_s, new_e, ts, te)
-        {
-            return Err(GuardError::MsixAliasOrWriteDenied);
+        // Fail closed if MSI-X span calculation overflows (`FOS-INV-24`).
+        if self.msix.table_len > 0 {
+            let Some(t_pg) = page_index_range(self.msix.table_pa, self.msix.table_len, page_size)
+            else {
+                return Err(GuardError::MsixAliasOrWriteDenied);
+            };
+            if page_ranges_overlap(new_pg, t_pg) {
+                return Err(GuardError::MsixAliasOrWriteDenied);
+            }
         }
-        if self.msix.pba_len > 0
-            && let Some((ps, pe)) = page_aligned_span(self.msix.pba_pa, self.msix.pba_len, page_size)
-            && spans_overlap(new_s, new_e, ps, pe)
-        {
-            return Err(GuardError::MsixAliasOrWriteDenied);
+        if self.msix.pba_len > 0 {
+            let Some(p_pg) = page_index_range(self.msix.pba_pa, self.msix.pba_len, page_size)
+            else {
+                return Err(GuardError::MsixAliasOrWriteDenied);
+            };
+            if page_ranges_overlap(new_pg, p_pg) {
+                return Err(GuardError::MsixAliasOrWriteDenied);
+            }
         }
         for existing in self.buffers.as_slice() {
             if existing.released {
                 continue;
             }
             // Two live handles sharing `base_pfn` always alias page 0 even for scatter-gather
-            // GPU buffers; for non-GPU devices buffers represent contiguous DMA spans, so reject
-            // any overlapping active-granule page range up front.
+            // GPU buffers; for non-GPU devices (or ANY guarded queue ring buffer, even on Gpu2d),
+            // reject any overlapping active-granule page range up front (`FOS-INV-24`).
             if existing.base_pfn == base_pfn {
                 return Err(GuardError::DuplicateOrInteriorPublication);
             }
-            if self.device_class != VirtioDeviceClass::Gpu2d
-                && let Some(ex_pa) = existing.base_pfn.checked_mul(page_size)
-                && let Some((ex_s, ex_e)) = page_aligned_span(ex_pa, existing.len_bytes, page_size)
-                && spans_overlap(new_s, new_e, ex_s, ex_e)
-            {
-                return Err(GuardError::DuplicateOrInteriorPublication);
+            if self.device_class != VirtioDeviceClass::Gpu2d || existing.pinned_by_queue {
+                let Some(ex_pa) = existing.base_pfn.checked_mul(page_size) else {
+                    return Err(GuardError::DuplicateOrInteriorPublication);
+                };
+                let Some(ex_pg) = page_index_range(ex_pa, existing.len_bytes, page_size) else {
+                    return Err(GuardError::DuplicateOrInteriorPublication);
+                };
+                if page_ranges_overlap(new_pg, ex_pg) {
+                    return Err(GuardError::DuplicateOrInteriorPublication);
+                }
             }
         }
         self.buffers
@@ -1567,6 +1591,35 @@ impl VirtqueueGuard {
                 return Err(GuardError::GpuCommandOutOfBounds);
             }
         };
+        let attach_pg = match b
+            .base_pfn
+            .checked_mul(self.page_size)
+            .and_then(|pa| pa.checked_add(offset))
+            .and_then(|pa| page_index_range(pa, len, self.page_size))
+        {
+            Some(r) => r,
+            None => {
+                self.record_refusal(GuardError::GpuCommandOutOfBounds, buf_handle, budget);
+                return Err(GuardError::GpuCommandOutOfBounds);
+            }
+        };
+        // Reject GPU backing spans that physically alias any guarded virtqueue ring buffer (`FOS-INV-24`).
+        if self.buffers.as_slice().iter().any(|existing| {
+            !existing.released
+                && existing.pinned_by_queue
+                && existing
+                    .base_pfn
+                    .checked_mul(self.page_size)
+                    .and_then(|pa| page_index_range(pa, existing.len_bytes, self.page_size))
+                    .is_none_or(|ex_pg| page_ranges_overlap(attach_pg, ex_pg))
+        }) {
+            self.record_refusal(
+                GuardError::DuplicateOrInteriorPublication,
+                buf_handle,
+                budget,
+            );
+            return Err(GuardError::DuplicateOrInteriorPublication);
+        }
         if self.live_descs.as_slice().iter().any(|ld| {
             !ld.retired
                 && ld.buf_handle == buf_handle
@@ -1579,14 +1632,20 @@ impl VirtqueueGuard {
             );
             return Err(GuardError::DuplicateOrInteriorPublication);
         }
-        if self.gpu_pins.as_slice().iter().any(|p| {
-            !p.detached
-                && p.buf_handle == buf_handle
-                && p.attached_queue != queue_id
-                && spans_overlap(offset, end, p.offset, p.offset + p.len)
-        }) {
-            self.record_refusal(GuardError::GpuBackingInUseAcrossQueues, buf_handle, budget);
-            return Err(GuardError::GpuBackingInUseAcrossQueues);
+        for p in self.gpu_pins.as_slice() {
+            if p.detached {
+                continue;
+            }
+            if p.buf_handle == buf_handle && spans_overlap(offset, end, p.offset, p.offset + p.len)
+            {
+                let err = if p.attached_queue != queue_id {
+                    GuardError::GpuBackingInUseAcrossQueues
+                } else {
+                    GuardError::DuplicateOrInteriorPublication
+                };
+                self.record_refusal(err, buf_handle, budget);
+                return Err(err);
+            }
         }
         if is_host_readback {
             if b.sealed || b.executable || !b.rights.contains(Rights::WRITE) {
@@ -1638,7 +1697,18 @@ impl VirtqueueGuard {
                 return Err(GuardError::GpuCommandOutOfBounds);
             }
         };
-        let hid = self.gpu_pins.as_slice()[pos].buf_handle;
+        let pin = self.gpu_pins.as_slice()[pos];
+        if self.reset_in_progress
+            || self.queue(pin.attached_queue).is_some_and(|q| q.quarantined)
+        {
+            self.record_refusal(
+                GuardError::QueueQuarantined,
+                u64::from(resource_id),
+                budget,
+            );
+            return Err(GuardError::QueueQuarantined);
+        }
+        let hid = pin.buf_handle;
         let _removed = self
             .gpu_pins
             .try_swap_remove(pos)
@@ -1842,5 +1912,86 @@ impl VirtqueueGuard {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn gpu2d_ring_aliasing_high_msix_overflow_and_reset_detach_fail_closed() {
+        let mut budget = AllocBudget::unlimited();
+        // 1. High-end MSI-X window where `page_aligned_span` overflows u64 must still fail closed.
+        let mut hi = VirtqueueGuard::negotiate(
+            VirtioDeviceClass::Gpu2d,
+            false,
+            VIRTIO_F_VERSION_1,
+            true,
+            true,
+            MsixWindow {
+                table_pa: 0xFFFF_FFFF_FFFF_E000,
+                table_len: 0x1001,
+                pba_pa: 0x1000,
+                pba_len: 0x100,
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            hi.register_buffer(
+                1,
+                0xFFFF_FFFF_FFFF_E000 / 4096,
+                4096,
+                Rights::READ.union(Rights::WRITE),
+                false,
+                false,
+                &mut budget,
+            ),
+            Err(GuardError::MsixAliasOrWriteDenied)
+        );
+
+        // 2. Gpu2d ring-buffer physical overlap & same-queue overlapping pins & reset-time detach.
+        let mut vg = VirtqueueGuard::negotiate(
+            VirtioDeviceClass::Gpu2d,
+            false,
+            VIRTIO_F_VERSION_1,
+            true,
+            true,
+            MsixWindow {
+                table_pa: 0x1000,
+                table_len: 0x100,
+                pba_pa: 0x2000,
+                pba_len: 0x100,
+            },
+            1,
+        )
+        .unwrap();
+        let rw = Rights::READ.union(Rights::WRITE);
+        vg.register_buffer(1, 100, 8192, rw, false, false, &mut budget).unwrap();
+        vg.register_buffer(2, 110, 4096, rw, false, false, &mut budget).unwrap();
+        vg.register_buffer(3, 120, 8192, rw, false, false, &mut budget).unwrap();
+        vg.create_guarded_queue(0, 512, 1, 2, 3, &mut budget).unwrap();
+
+        // Registering a second buffer aliasing page 101 of ring buffer 1 must be rejected even on Gpu2d.
+        assert_eq!(
+            vg.register_buffer(4, 101, 4096, rw, false, false, &mut budget),
+            Err(GuardError::DuplicateOrInteriorPublication)
+        );
+
+        // Register a clean backing buffer and attach it.
+        vg.register_buffer(5, 200, 8192, rw, false, false, &mut budget).unwrap();
+        vg.gpu_attach_backing(10, 0, 5, 0, 4096, 1, true, &mut budget).unwrap();
+        // Same-queue overlapping GPU backing must be rejected.
+        assert_eq!(
+            vg.gpu_attach_backing(11, 0, 5, 0, 4096, 1, true, &mut budget),
+            Err(GuardError::DuplicateOrInteriorPublication)
+        );
+        // Detaching while reset is in progress must fail closed.
+        vg.begin_device_reset(false);
+        assert_eq!(
+            vg.gpu_detach_backing(10, &mut budget),
+            Err(GuardError::QueueQuarantined)
+        );
     }
 }

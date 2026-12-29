@@ -629,6 +629,22 @@ fn finalize_pure_decision(
 /// - Mutates ZERO runtime or sampling state -> `simulate` reveals NO sampling outcome!
 /// - Replaying any allowed OR denied proposal from its recorded snapshot produces bit-identical
 ///   output WITHOUT any future permit ID or dispatch metadata!
+fn required_commitment_allowance(
+    commitment: EffectCommitment,
+    ctx: &DecisionContext,
+) -> (u64, u64) {
+    match commitment {
+        EffectCommitment::FrozenEffect { payload_size, .. } => {
+            (ctx.qty_bytes.max(payload_size), ctx.qty_cost)
+        }
+        EffectCommitment::StreamAdmission {
+            max_bytes,
+            max_cost,
+            ..
+        } => (ctx.qty_bytes.max(max_bytes), ctx.qty_cost.max(max_cost)),
+    }
+}
+
 pub fn pure_decide(
     snapshot: &PolicySnapshot,
     proposal: &EffectProposal,
@@ -720,6 +736,7 @@ pub fn pure_decide(
     }
 
     // 1. Check exact signed ApprovalGrants first (`DEC-63`, `fos-1jj0`, `fos-5uid`).
+    let (req_bytes, req_cost) = required_commitment_allowance(id.commitment, ctx);
     let mut saw_session_mismatch = false;
     let mut saw_identity_mismatch = false;
     let mut saw_exhausted = false;
@@ -745,8 +762,8 @@ pub fn pure_decide(
                     continue;
                 }
                 if ag.uses_remaining == 0
-                    || ctx.qty_bytes > ag.bytes_remaining
-                    || ctx.qty_cost > ag.cost_remaining
+                    || req_bytes > ag.bytes_remaining
+                    || req_cost > ag.cost_remaining
                 {
                     saw_exhausted = true;
                     continue;
@@ -818,9 +835,7 @@ pub fn pure_decide(
                 }
             }
         }
-        if sg.uses_remaining == 0
-            || ctx.qty_bytes > sg.bytes_remaining
-            || ctx.qty_cost > sg.cost_remaining
+        if sg.uses_remaining == 0 || req_bytes > sg.bytes_remaining || req_cost > sg.cost_remaining
         {
             saw_exhausted = true;
             continue;
@@ -1221,6 +1236,9 @@ impl WardenEngine {
     /// is `Unavailable`. It recovers once in each start, before it is `Durable`. After that
     /// nobody could tell which of its acknowledgements still hold.
     pub fn report_intent_log(&mut self, log: IntentLog) -> Result<(), WardenError> {
+        if !matches!(log, IntentLog::Volatile) && log.epoch() == 0 {
+            return Err(WardenError::StaleWitnessEpoch);
+        }
         let was_durable = self.durable_epoch == Some(log.epoch());
         if log.epoch() < self.intent_log.epoch()
             || (was_durable && matches!(log, IntentLog::Recovering { .. }))
@@ -1479,6 +1497,8 @@ impl WardenEngine {
             }
             EffectCommitment::FrozenEffect { .. } => proposal.context.deadline_ns,
         };
+        let (req_bytes, req_cost) =
+            required_commitment_allowance(proposal.identity.commitment, &proposal.context);
         let debit_target: Option<(bool, usize)> = if let Some(gid) = rec.pure.matched_grant_id {
             if let Some(apos) = self
                 .snapshot
@@ -1489,8 +1509,8 @@ impl WardenEngine {
             {
                 let g = self.snapshot.approval_grants.as_slice()[apos];
                 if g.uses_remaining == 0
-                    || proposal.context.qty_bytes > g.bytes_remaining
-                    || proposal.context.qty_cost > g.cost_remaining
+                    || req_bytes > g.bytes_remaining
+                    || req_cost > g.cost_remaining
                 {
                     return Err(WardenError::GrantAllowanceExhausted);
                 }
@@ -1505,8 +1525,8 @@ impl WardenEngine {
             {
                 let g = self.snapshot.standing_grants.as_slice()[spos];
                 if g.uses_remaining == 0
-                    || proposal.context.qty_bytes > g.bytes_remaining
-                    || proposal.context.qty_cost > g.cost_remaining
+                    || req_bytes > g.bytes_remaining
+                    || req_cost > g.cost_remaining
                 {
                     return Err(WardenError::GrantAllowanceExhausted);
                 }
@@ -1590,13 +1610,13 @@ impl WardenEngine {
             if is_approval {
                 if let Some(gm) = self.snapshot.approval_grants.get_mut(idx) {
                     gm.uses_remaining -= 1;
-                    gm.bytes_remaining -= proposal.context.qty_bytes;
-                    gm.cost_remaining -= proposal.context.qty_cost;
+                    gm.bytes_remaining -= req_bytes;
+                    gm.cost_remaining -= req_cost;
                 }
             } else if let Some(gm) = self.snapshot.standing_grants.get_mut(idx) {
                 gm.uses_remaining -= 1;
-                gm.bytes_remaining -= proposal.context.qty_bytes;
-                gm.cost_remaining -= proposal.context.qty_cost;
+                gm.bytes_remaining -= req_bytes;
+                gm.cost_remaining -= req_cost;
             }
             self.snapshot.snapshot_seq += 1;
         }
