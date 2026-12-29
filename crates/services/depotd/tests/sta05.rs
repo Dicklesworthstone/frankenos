@@ -78,6 +78,25 @@ fn fos_247_writable_alias_cannot_change_a_sealed_source() -> Result<(), Box<dyn 
         assert_eq!(source.handle().byte_len, 8193);
         assert_eq!(source.kind(), SCOPE.kind);
         assert_eq!(source.as_bytes(), bytes);
+        // Forged SealedHandle metadata (byte_len / page_count) must fail closed.
+        let mut forged_len = source.handle().clone();
+        forged_len.byte_len = 4096;
+        assert_eq!(d.read_sealed(&forged_len), Err(DepotError::InvalidManifest));
+        let mut forged_pages = source.handle().clone();
+        forged_pages.page_count = 1;
+        assert_eq!(
+            d.read_sealed(&forged_pages),
+            Err(DepotError::InvalidManifest)
+        );
+        // Invalid tx_id/owner tokens fail closed before mutating store state.
+        assert!(matches!(
+            d.promote_signed(&SCOPE, DIGEST, &SIG, &bytes, "bad\ttx", "alice"),
+            Err(DepotError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            d.promote_signed(&SCOPE, DIGEST, &SIG, &bytes, "tx-ok", "bad|owner"),
+            Err(DepotError::InvalidInput(_))
+        ));
         bytes.fill(0);
         if let Some(writer) = &mut alias {
             writer.write_all(b"changed")?;
@@ -339,6 +358,45 @@ fn fos_3dj_layers_mask_only_inherited_paths_and_reject_bad_archives() -> Result<
     assert!(
         !od4.has_object("dom-a", &offer_oci2.digest),
         "parent OciImage must be quarantined when child was already quarantined on restart"
+    );
+
+    // Regression: invalid tx/owner tokens fail closed upfront without storing any layer,
+    // and vanishing a child blob file on disk before open_oci quarantines BOTH child & parent.
+    let oci_dir3 = hosted_dir("3dj_missing_child");
+    let mut od5 = Depot::open_hosted(&oci_dir3)?;
+    assert!(matches!(
+        od5.import_oci_layers("dom-a", &layers, "bad\ttx", "user"),
+        Err(DepotError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        od5.import_oci_layers("dom-a", &layers, "tx-ok", "bad|owner"),
+        Err(DepotError::InvalidInput(_))
+    ));
+    assert_eq!(od5.live_object_count("dom-a"), 0);
+    let offer_oci3 = od5.import_oci_layers("dom-a", &layers, "tx-oci-3", "user")?;
+    od5.publish_root(
+        "img-vanish",
+        &offer_oci3.pub_id,
+        &offer_oci3.digest,
+        offer_oci3.generation,
+        false,
+    )?;
+    let vanish_path = oci_dir3
+        .join("domains/dom-a/objects")
+        .join(&child_hex[..2])
+        .join(child_hex);
+    fs::remove_file(&vanish_path).expect("delete child layer on disk");
+    assert!(matches!(
+        od5.open_oci("dom-a", "img-vanish"),
+        Err(DepotError::NotFound(_))
+    ));
+    assert!(
+        !od5.has_object("dom-a", &lower_digest),
+        "vanished child blob must be quarantined in metadata"
+    );
+    assert!(
+        !od5.has_object("dom-a", &offer_oci3.digest),
+        "parent OciImage must be quarantined when child blob vanished on disk"
     );
     Ok(())
 }
@@ -1070,11 +1128,47 @@ fn sta05_fresh_eyes_hardening_reopen_monotonic_gen_pub_seq_and_input_validation(
             reader.remove_root("dom-a", "own").map(|_| ()),
             reader.cancel_publish(&p1_id),
             reader.sweep().map(|_| ()),
+            reader.restart().map(|_| ()),
+            reader.inject_payload_tamper("dom-a", &p1_digest, 0, 1),
         ] {
             assert!(refused.is_err());
         }
         assert_eq!(reader.behind_journals(), Ok(false));
         assert_eq!(state(&dir), before, "reading wrote something");
+
+        // Positive + planted-negative BLAKE3 multi-chunk streaming parity (with wiping Drop).
+        let mut big = [0u8; 2100];
+        for (i, b) in big.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let oneshot = depotd::blake3::hash(&big);
+        let mut h = depotd::blake3::Hasher::new();
+        h.update(&big[..33]);
+        h.update(&big[33..1057]);
+        h.update(&big[1057..2057]);
+        h.update(&big[2057..]);
+        assert_eq!(h.finalize(), oneshot);
+        big[2099] ^= 0x01;
+        assert_ne!(depotd::blake3::hash(&big), oneshot);
+
+        let mut b3_key = [0x4du8; 32];
+        let keyed_one = depotd::blake3::keyed_hash(&b3_key, &big[..1200]);
+        let mut hkey = depotd::blake3::Hasher::new_keyed(&b3_key);
+        hkey.update(&big[..1024]);
+        hkey.update(&big[1024..1200]);
+        assert_eq!(hkey.finalize(), keyed_one);
+        b3_key[0] ^= 0x01;
+        assert_ne!(depotd::blake3::keyed_hash(&b3_key, &big[..1200]), keyed_one);
+
+        let der_one = depotd::blake3::derive_key("fos.depotd.w10.v1", b"seed-material");
+        let mut hder = depotd::blake3::Hasher::new_derive_key("fos.depotd.w10.v1");
+        hder.update(b"seed-");
+        hder.update(b"material");
+        assert_eq!(hder.finalize(), der_one);
+        assert_ne!(
+            depotd::blake3::derive_key("fos.depotd.w10.v2", b"seed-material"),
+            der_one
+        );
         for (name, at) in [("pin_wal.log", 3), ("roots.log", 3), ("roots.log", 0)] {
             let journal = dir.join(name);
             let whole = fs::read(&journal).expect("journal");
@@ -1893,6 +1987,23 @@ fn hosted_object_reads_and_dedup_refuse_symlinked_store_dirs() {
         matches!(d.seal("dom-b", &b.digest), Err(DepotError::IoError(_))),
         "seal must refuse symlinked domains/dom-b/objects"
     );
+    // Transient IoError (symlink) must NOT falsely quarantine healthy objects in memory,
+    // and inject_payload_tamper must refuse symlinked store dirs without modifying dom-a's file.
+    assert!(
+        d.has_object("dom-b", &b.digest),
+        "IoError on seal must not permanently quarantine object in memory"
+    );
+    assert!(
+        matches!(
+            d.inject_payload_tamper("dom-b", &b.digest, 0, 0xFF),
+            Err(DepotError::IoError(_))
+        ),
+        "inject_payload_tamper must refuse symlinked domains/dom-b/objects"
+    );
+    let a_handle = d
+        .seal("dom-a", &a.digest)
+        .expect("dom-a object must remain untouched after refused dom-b tamper");
+    assert_eq!(d.read_sealed(&a_handle).expect("read dom-a"), payload);
     // Separate unquarantined object `b2` verifies `read_sealed` hits `check_object_dirs`.
     assert!(
         matches!(d.read_sealed(&handle_b2), Err(DepotError::IoError(_))),
@@ -1901,6 +2012,10 @@ fn hosted_object_reads_and_dedup_refuse_symlinked_store_dirs() {
     assert!(
         matches!(d.open_signed(&SCOPE, "app"), Err(DepotError::IoError(_))),
         "open_signed must refuse symlinked fan-out directory"
+    );
+    assert!(
+        d.has_object("dom-a", &offer.digest),
+        "IoError on open_signed must not falsely quarantine healthy manifest"
     );
     assert!(
         matches!(Depot::read_hosted(&dir), Err(DepotError::IoError(_))),
@@ -2127,6 +2242,10 @@ fn hosted_store_lock_refuses_symlinked_or_non_directory_root_after_open() {
         matches!(d.sweep(), Err(DepotError::IoError(_))),
         "sweep must refuse symlinked store root_dir after open"
     );
+    assert!(
+        matches!(d.behind_journals(), Err(DepotError::IoError(_))),
+        "behind_journals must refuse symlinked store root_dir after open"
+    );
     assert_eq!(
         fs::read_dir(&outside).expect("read outside").count(),
         0,
@@ -2142,6 +2261,10 @@ fn hosted_store_lock_refuses_symlinked_or_non_directory_root_after_open() {
             Err(DepotError::IoError(_))
         ),
         "put must refuse regular file at store root_dir after open"
+    );
+    assert!(
+        matches!(d.behind_journals(), Err(DepotError::IoError(_))),
+        "behind_journals must refuse regular file at store root_dir after open"
     );
 
     // 3. Trailing slash on a symlinked root_dir must also be refused on open.
@@ -2214,6 +2337,24 @@ fn hosted_open_syncs_parent_of_created_root_and_skips_sync_when_existing() {
         assert!(
             matches!(nested_res, Err(DepotError::IoError(_))),
             "creating nested root_dir must sync parent of every created folder: {nested_res:?}"
+        );
+    }
+
+    // Non-UTF-8 CLI argument to `depotd` must exit 2 instead of panicking in `env::args()`.
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::process::Command;
+
+        let out = Command::new(env!("CARGO_BIN_EXE_depotd"))
+            .arg(OsStr::from_bytes(b"scenario-\xff"))
+            .output()
+            .expect("launch depotd with non-utf8 arg");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "non-UTF-8 arg to depotd must exit 2, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

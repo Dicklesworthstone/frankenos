@@ -1,5 +1,7 @@
 //! Digest-pinned, uncompressed OCI layers. Paths remain data throughout.
-use super::{Depot, DepotError, ObjectKind, PutReceipt, validate_domain, validate_token};
+use super::{
+    Depot, DepotError, ObjectKind, PutReceipt, validate_digest, validate_domain, validate_token,
+};
 use DepotError::InvalidLayer;
 use fos_kernel_crypto::sha256::{ct_eq, sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -274,6 +276,8 @@ impl Depot {
     ) -> Result<PutReceipt, DepotError> {
         self.require_writable()?;
         validate_domain(domain)?;
+        validate_token("tx_id", tx)?;
+        validate_token("owner", owner)?;
         let mut import = Import::new(layers.len())?;
         let mut index = INDEX.to_vec();
         for layer in layers {
@@ -308,6 +312,7 @@ impl Depot {
             .get(&(domain.to_string(), root_name.to_string()))
             .ok_or_else(|| DepotError::NotFound(root_name.into()))?;
         let id = root.digest.clone();
+        validate_digest(&id)?;
         let meta = self
             .objects
             .get(&(domain.to_string(), id.clone()))
@@ -348,7 +353,9 @@ impl Depot {
             let (_, bytes) = match self.verify_one(domain, &child) {
                 Ok(pair) => pair,
                 Err(err) => {
-                    if let Some(parent_meta) = self.objects.get_mut(&(domain.to_string(), id)) {
+                    if !matches!(err, DepotError::IoError(_))
+                        && let Some(parent_meta) = self.objects.get_mut(&(domain.to_string(), id))
+                    {
                         parent_meta.quarantined = true;
                     }
                     return Err(err);

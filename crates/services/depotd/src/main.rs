@@ -523,7 +523,14 @@ fn json_escape(s: &str) -> String {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args = Vec::new();
+    for raw in env::args_os().skip(1) {
+        let Ok(s) = raw.into_string() else {
+            eprintln!("error: non-UTF-8 command-line argument");
+            return ExitCode::from(2);
+        };
+        args.push(s);
+    }
     if args.is_empty() {
         eprintln!("usage: depotd scenario <name> [--hosted-dir <path>]");
         return ExitCode::from(2);

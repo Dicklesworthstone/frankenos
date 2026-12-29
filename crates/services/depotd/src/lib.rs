@@ -10,7 +10,7 @@ pub mod oci;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -547,12 +547,6 @@ impl Backing {
         [fan_dir, objects, dom, domains, root_dir.to_path_buf()]
     }
 
-    fn hosted_object_path(root_dir: &Path, domain: &str, digest: &str) -> PathBuf {
-        let hex = digest.strip_prefix("blake3:").unwrap_or(digest);
-        let [fan_dir, ..] = Self::hosted_object_sync_dirs(root_dir, domain, digest);
-        fan_dir.join(hex)
-    }
-
     /// Validate all five store directories (`root_dir`, `domains`, `<domain>`,
     /// `objects`, `<fan>`) outer-to-inner with `symlink_metadata`, refusing any
     /// symlink or non-directory. When `create` is true, creates missing folders
@@ -767,14 +761,43 @@ impl Backing {
                 Ok(())
             }
             Self::Hosted { root_dir, .. } => {
-                let path = Self::hosted_object_path(root_dir, domain, digest);
-                let mut data =
-                    fs::read(&path).map_err(|_| DepotError::NotFound(digest.to_string()))?;
-                let byte = data
-                    .get_mut(offset)
-                    .ok_or_else(|| DepotError::IoError("tamper offset out of bounds".into()))?;
-                *byte ^= xor_mask;
-                fs::write(&path, &data).map_err(|e| DepotError::IoError(e.to_string()))?;
+                let Some([fan_dir, ..]) = Self::check_object_dirs(root_dir, domain, digest, false)?
+                else {
+                    return Err(DepotError::NotFound(digest.to_string()));
+                };
+                let hex = digest.strip_prefix("blake3:").unwrap_or(digest);
+                let path = fan_dir.join(hex);
+                let path_meta = Self::ensure_regular_object_file(&path, digest)?;
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .map_err(|e| match e.kind() {
+                        std::io::ErrorKind::NotFound => DepotError::NotFound(digest.to_string()),
+                        _ => DepotError::IoError(e.to_string()),
+                    })?;
+                Self::verify_opened_regular(&path, &file, Some(&path_meta), "depot object")?;
+                let file_len = file
+                    .metadata()
+                    .map_err(|e| DepotError::IoError(e.to_string()))?
+                    .len();
+                let pos = u64::try_from(offset)
+                    .map_err(|_| DepotError::IoError("tamper offset out of bounds".into()))?;
+                if pos >= file_len {
+                    return Err(DepotError::IoError("tamper offset out of bounds".into()));
+                }
+                file.seek(SeekFrom::Start(pos))
+                    .map_err(|e| DepotError::IoError(e.to_string()))?;
+                let mut byte = [0u8; 1];
+                file.read_exact(&mut byte)
+                    .map_err(|e| DepotError::IoError(e.to_string()))?;
+                byte[0] ^= xor_mask;
+                file.seek(SeekFrom::Start(pos))
+                    .map_err(|e| DepotError::IoError(e.to_string()))?;
+                file.write_all(&byte)
+                    .map_err(|e| DepotError::IoError(e.to_string()))?;
+                file.sync_all()
+                    .map_err(|e| DepotError::IoError(e.to_string()))?;
                 Ok(())
             }
         }
@@ -1194,6 +1217,9 @@ impl Depot {
     /// Drops all volatile state (including volatile kernel pins & active sweeps), replays durable WAL +
     /// roots, increments `collector_gen`, and fences sweep until `reopen_depot_pins` runs!
     pub fn restart(&self) -> Result<Self, DepotError> {
+        if matches!(self.collector, Collector::ReadOnly) {
+            return Err(DepotError::IoError("Depot is open for reading only".into()));
+        }
         let mut fresh = Self {
             gc_epoch: self.gc_epoch,
             collector_gen: self.collector_gen,
@@ -1219,6 +1245,22 @@ impl Depot {
             return Ok(false);
         };
         let mut behind = matches!(self.collector, Collector::ReplayRequired);
+        match fs::symlink_metadata(root_dir) {
+            Ok(meta) => Backing::require_dir_meta(root_dir, &meta, "depot root")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if matches!(self.collector, Collector::ReadOnly)
+                    && known_bytes[Log::Pins as usize] == 0
+                    && known_bytes[Log::Roots as usize] == 0
+                {
+                    return Ok(behind);
+                }
+                return Err(DepotError::IoError(format!(
+                    "depot root missing after open: {}",
+                    root_dir.display()
+                )));
+            }
+            Err(e) => return Err(DepotError::IoError(e.to_string())),
+        }
         for log in [Log::Pins, Log::Roots] {
             let len = match fs::symlink_metadata(root_dir.join(log.name())) {
                 Ok(meta) => {
@@ -1414,7 +1456,10 @@ impl Depot {
                         Err(err) => return Err(err),
                     };
                     if let Some(bytes) = surviving {
-                        let quarantined = blake3_hex(&bytes) != digest;
+                        let quarantined = !fos_kernel_crypto::sha256::ct_eq(
+                            blake3_hex(&bytes).as_bytes(),
+                            digest.as_bytes(),
+                        );
                         let ph = if quarantined {
                             Vec::new()
                         } else {
@@ -1765,6 +1810,8 @@ impl Depot {
                 page_index: None,
             });
         }
+        validate_token("tx_id", tx_id)?;
+        validate_token("owner", owner)?;
         self.require_writable()?;
         let _lock = self.backing.lock_store()?;
         self.require_current_journals_for_write()?;
@@ -1874,7 +1921,9 @@ impl Depot {
         let (handle, bytes) = match self.verify_one(scope.domain, &digest) {
             Ok(pair) => pair,
             Err(err) => {
-                if let Some(m) = self.objects.get_mut(&(domain, root_digest)) {
+                if !matches!(err, DepotError::IoError(_))
+                    && let Some(m) = self.objects.get_mut(&(domain, root_digest))
+                {
                     m.quarantined = true;
                 }
                 return Err(err);
@@ -1895,8 +1944,10 @@ impl Depot {
         offset: usize,
         xor_mask: u8,
     ) -> Result<(), DepotError> {
+        self.require_writable()?;
         validate_domain(domain)?;
         validate_digest(digest)?;
+        let _lock = self.backing.lock_store()?;
         self.backing.tamper_byte(domain, digest, offset, xor_mask)
     }
 
@@ -1939,11 +1990,13 @@ impl Depot {
                         done.insert(id);
                     }
                     Err(err) => {
-                        for ancestor in visiting {
-                            if let Some(meta) =
-                                self.objects.get_mut(&(domain.to_string(), ancestor))
-                            {
-                                meta.quarantined = true;
+                        if !matches!(err, DepotError::IoError(_)) {
+                            for ancestor in visiting {
+                                if let Some(meta) =
+                                    self.objects.get_mut(&(domain.to_string(), ancestor))
+                                {
+                                    meta.quarantined = true;
+                                }
                             }
                         }
                         return Err(err);
@@ -1994,9 +2047,17 @@ impl Depot {
             return Err(DepotError::ManifestUnreachable(digest.to_string()));
         }
         let expected_len = meta.byte_len;
-        let raw = self
+        let raw = match self
             .backing
-            .read_object_bounded(domain, digest, expected_len)?;
+            .read_object_bounded(domain, digest, expected_len)
+        {
+            Ok(bytes) => bytes,
+            Err(err @ DepotError::NotFound(_)) => {
+                meta.quarantined = true;
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         let observed = blake3_hex(&raw);
         if !fos_kernel_crypto::sha256::ct_eq(observed.as_bytes(), meta.digest.as_bytes())
             || raw.len() != meta.byte_len
@@ -2019,7 +2080,7 @@ impl Depot {
             .zip(observed_pages.iter())
             .enumerate()
         {
-            if exp_p != obs_p {
+            if !fos_kernel_crypto::sha256::ct_eq(exp_p.as_bytes(), obs_p.as_bytes()) {
                 meta.quarantined = true;
                 return Err(DepotError::DigestMismatch {
                     digest: meta.digest.clone(),
@@ -2050,6 +2111,9 @@ impl Depot {
                 expected: handle.generation,
                 observed: verified.generation,
             });
+        }
+        if verified.byte_len != handle.byte_len || verified.page_count != handle.page_count {
+            return Err(DepotError::InvalidManifest);
         }
         Ok(bytes)
     }
