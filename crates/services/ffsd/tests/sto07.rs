@@ -114,6 +114,90 @@ fn fos_926s_fos_du26_publication_rename_overflow_rescan_and_pl_build() {
         root_hub.poll_watch(w_norm_dir).expect("poll /work/"),
         ffsd::change_notify::DeliveryResult::Events(ref evs) if evs.len() == 1
     ));
+
+    // Batch F1 regressions (H11, H12, M20, M21):
+    // H11: committing a PendingMutation from another hub fails closed without advancing head_seq.
+    let mut hub_a = ffsd::change_notify::NamespaceChangeHub::new(9, 16);
+    let mut hub_b = ffsd::change_notify::NamespaceChangeHub::new(10, 16);
+    let w_a = hub_a.try_add_watch("/", true, 8).expect("watch /");
+    let foreign_tx = hub_b.prepare(ffsd::change_notify::PendingOp::Create {
+        path: "/foreign.txt".into(),
+        mode: 0o644,
+        data: b"no".to_vec(),
+    });
+    assert!(hub_a.commit(foreign_tx).is_err());
+    assert_eq!(hub_a.head_seq(), 0);
+    assert!(matches!(
+        hub_a.poll_watch(w_a).expect("poll a"),
+        ffsd::change_notify::DeliveryResult::Events(ref evs) if evs.is_empty()
+    ));
+    let aborted_tx = hub_a.prepare(ffsd::change_notify::PendingOp::Create {
+        path: "/aborted.txt".into(),
+        mode: 0o644,
+        data: b"x".to_vec(),
+    });
+    hub_a.abort(aborted_tx);
+    assert_eq!(hub_a.head_seq(), 0);
+
+    // H12: try_add_watch rejects empty/relative/dot prefixes, 0/oversized capacity, and >MAX_TOTAL_WATCHES.
+    assert!(hub_a.try_add_watch("", true, 8).is_err());
+    assert!(hub_a.try_add_watch("relative/path", true, 8).is_err());
+    assert!(hub_a.try_add_watch("/a/./b", true, 8).is_err());
+    assert!(hub_a.try_add_watch("/valid", true, 0).is_err());
+    assert!(hub_a.try_add_watch("/valid", true, usize::MAX).is_err());
+    let mut hub_cap = ffsd::change_notify::NamespaceChangeHub::new(11, 16);
+    for _ in 0..ffsd::change_notify::MAX_TOTAL_WATCHES {
+        hub_cap.try_add_watch("/w", false, 1).expect("within cap");
+    }
+    assert!(hub_cap.try_add_watch("/w", false, 1).is_err());
+
+    // M20: file-vs-directory collisions in Create and Rename fail closed without advancing head_seq.
+    let tx_f = hub_a.prepare(ffsd::change_notify::PendingOp::Create {
+        path: "/coll/a".into(),
+        mode: 0o644,
+        data: b"file".to_vec(),
+    });
+    hub_a.commit(tx_f).expect("create /coll/a");
+    let seq_coll = hub_a.head_seq();
+    let tx_under = hub_a.prepare(ffsd::change_notify::PendingOp::Create {
+        path: "/coll/a/b".into(),
+        mode: 0o644,
+        data: b"child".to_vec(),
+    });
+    assert!(hub_a.commit(tx_under).is_err());
+    assert_eq!(hub_a.head_seq(), seq_coll);
+    let tx_dir_child = hub_a.prepare(ffsd::change_notify::PendingOp::Create {
+        path: "/coll_d/child".into(),
+        mode: 0o644,
+        data: b"c".to_vec(),
+    });
+    hub_a.commit(tx_dir_child).expect("create /coll_d/child");
+    let seq_coll2 = hub_a.head_seq();
+    let tx_dir_file = hub_a.prepare(ffsd::change_notify::PendingOp::Create {
+        path: "/coll_d".into(),
+        mode: 0o644,
+        data: b"f".to_vec(),
+    });
+    assert!(hub_a.commit(tx_dir_file).is_err());
+    let tx_ren_dir = hub_a.prepare(ffsd::change_notify::PendingOp::Rename {
+        old_path: "/coll/a".into(),
+        new_path: "/coll_d".into(),
+    });
+    assert!(hub_a.commit(tx_ren_dir).is_err());
+    assert_eq!(hub_a.head_seq(), seq_coll2);
+    assert!(hub_a.authoritative_entries().contains_key("/coll/a"));
+
+    // M21: ServerChanged on an ancestor prefix must be delivered to descendant watches.
+    let w_sub = hub_a
+        .try_add_watch("/srv_anc/sub", true, 8)
+        .expect("watch /srv_anc/sub");
+    hub_a
+        .emit_server_changed("/srv_anc", "background_relocation")
+        .expect("emit ancestor ServerChanged");
+    assert!(matches!(
+        hub_a.poll_watch(w_sub).expect("poll w_sub"),
+        ffsd::change_notify::DeliveryResult::Events(ref evs) if evs.len() == 1
+    ));
 }
 
 #[test]

@@ -356,6 +356,11 @@ pub fn recover_ext4_image(image_bytes: &[u8]) -> Result<RecoveredState, FfsdErro
                     "zero LSN in committed journal slot".into(),
                 ));
             }
+            if lsn != (slot as u64) + 1 {
+                return Err(FfsdError::CorruptJournal(format!(
+                    "misplaced committed journal LSN {lsn} in slot {slot}"
+                )));
+            }
             if let Some(prev) = by_lsn.insert(lsn, (op_id.clone(), op.clone()))
                 && prev != (op_id, op)
             {
@@ -484,25 +489,36 @@ impl<D: ByteDevice> FfsdServer<D> {
     pub fn remount_from_device(mut dev: D, drain_slots: usize) -> Result<Self, FfsdError> {
         let image = dev.snapshot_durable_bytes()?;
         let recovered = recover_ext4_image(&image)?;
-        // Scrub any non-zero journal slot outside the contiguous recovered prefix `1..=watermark_lsn`
-        // so orphaned post-gap records from a reordered crash can never resurrect once new LSNs fill the gap.
+        // Scrub any non-zero journal slot (on durable snapshot OR live volatile cache) outside
+        // the contiguous recovered prefix `1..=watermark_lsn` so orphaned or unsynced records
+        // can never resurrect on the next `sync()` (`FOS-INV-50`).
         let mut scrubbed = false;
         let zero = [0u8; BLOCK_SIZE];
         for slot in 0..JOURNAL_SLOTS {
             let lba = JOURNAL_START_LBA as usize + slot;
             let start = lba * BLOCK_SIZE;
             let slice = &image[start..start + BLOCK_SIZE];
-            if slice.iter().all(|&b| b == 0) {
+            let mut live_blk = [0u8; BLOCK_SIZE];
+            dev.read_block(lba as u64, &mut live_blk)?;
+            let durable_nonzero = slice.iter().any(|&b| b != 0);
+            let live_nonzero = live_blk.iter().any(|&b| b != 0);
+            if !durable_nonzero && !live_nonzero {
                 continue;
             }
             let mut blk = [0u8; BLOCK_SIZE];
             blk.copy_from_slice(slice);
-            let keep = matches!(
-                decode_journal_block(&blk, recovered.mount_gen),
-                Some((lsn, _, _, true)) if lsn >= 1 && lsn <= recovered.watermark_lsn
-            );
+            let expected_lsn = (slot as u64) + 1;
+            let keep = durable_nonzero
+                && matches!(
+                    decode_journal_block(&blk, recovered.mount_gen),
+                    Some((lsn, _, _, true))
+                        if lsn == expected_lsn && lsn <= recovered.watermark_lsn
+                );
             if !keep {
                 dev.write_block(lba as u64, BlockRegion::JournalData, &zero)?;
+                scrubbed = true;
+            } else if live_blk != slice {
+                dev.write_block(lba as u64, BlockRegion::JournalData, slice)?;
                 scrubbed = true;
             }
         }
@@ -567,21 +583,31 @@ impl<D: ByteDevice> FfsdServer<D> {
     }
 
     pub fn open_activation(&mut self, client_id: &str) -> MountActivation {
-        let act = MountActivation {
-            client_id: client_id.to_string(),
-            mount_gen: self.mount_gen,
-            cancelled: false,
-            poll_count: 0,
-            charged_bytes: 0,
-        };
-        self.activations.insert(client_id.to_string(), act.clone());
-        act
+        let mount_gen = self.mount_gen;
+        self.activations
+            .entry(client_id.to_string())
+            .or_insert_with(|| MountActivation {
+                client_id: client_id.to_string(),
+                mount_gen,
+                cancelled: false,
+                poll_count: 0,
+                charged_bytes: 0,
+            })
+            .clone()
     }
 
     pub fn cancel_activation(&mut self, client_id: &str) {
-        if let Some(act) = self.activations.get_mut(client_id) {
-            act.cancelled = true;
-        }
+        let mount_gen = self.mount_gen;
+        self.activations
+            .entry(client_id.to_string())
+            .and_modify(|act| act.cancelled = true)
+            .or_insert_with(|| MountActivation {
+                client_id: client_id.to_string(),
+                mount_gen,
+                cancelled: true,
+                poll_count: 0,
+                charged_bytes: 0,
+            });
     }
 
     pub fn activation(&self, client_id: &str) -> Option<&MountActivation> {

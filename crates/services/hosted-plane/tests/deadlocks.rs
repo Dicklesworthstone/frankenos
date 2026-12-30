@@ -231,7 +231,10 @@ fn service_worker_answers_a_ping_beside_a_silent_client() {
 
     drop(release_tx);
     stalled_client.join().expect("join stalled client");
-    drop(server.shutdown());
+    assert!(
+        server.shutdown().expect("clean server shutdown"),
+        "server sockets must be removed on shutdown"
+    );
 
     let ok = ping_reply
         .as_ref()
@@ -306,8 +309,11 @@ fn service_worker_trickling_client_hits_total_deadline() {
     });
 
     let outcome = done_rx.recv_timeout(Duration::from_secs(7));
-    drop(trickler.join());
-    drop(server.shutdown());
+    trickler.join().expect("join trickler thread");
+    assert!(
+        server.shutdown().expect("clean server shutdown"),
+        "server sockets must be removed on shutdown"
+    );
 
     let (elapsed, closed) =
         outcome.expect("service-worker trickler test stood still past 7s watchdog");
@@ -389,8 +395,11 @@ fn operator_read_is_answered_while_another_process_holds_the_depot() {
     let pub_outcome = pub_rx.recv_timeout(Duration::from_secs(2));
     // Release `<profile>/depot` so any unfixed publisher exits cleanly without waiting 5 s.
     drop(depot_guard);
-    drop(publisher.join());
-    drop(server.shutdown());
+    publisher.join().expect("join publisher thread");
+    assert!(
+        server.shutdown().expect("clean server shutdown"),
+        "server sockets must be removed on shutdown"
+    );
 
     let ok = query_reply
         .as_ref()
@@ -517,8 +526,8 @@ fn egress_broker_refuses_at_once_when_silent_clients_fill_it() {
 
     // Close all 32 silent clients so broker workers exit immediately and teardown is instant.
     drop(silent);
-    drop(call_thread.join());
-    drop(probe_thread.join());
+    call_thread.join().expect("join call thread");
+    probe_thread.join().expect("join probe thread");
 
     // Once slots free up, the broker serves probes cleanly again (allow a brief window
     // for the 32 worker threads to observe EOF and exit).
@@ -544,7 +553,10 @@ fn egress_broker_refuses_at_once_when_silent_clients_fill_it() {
         "admit while saturated must fail closed, not return Running"
     );
 
-    drop(broker.shutdown());
+    assert!(
+        broker.shutdown().expect("clean broker shutdown"),
+        "broker socket must be removed on shutdown"
+    );
     peer.shutdown();
 
     let (call_elapsed, call_res) = call_result.expect(

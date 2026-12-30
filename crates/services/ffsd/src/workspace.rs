@@ -98,6 +98,7 @@ pub struct MergeProposal {
     pub proposal_id: String,
     pub ws_id: String,
     pub pinned_target_head: String,
+    pub pinned_target_generation: u64,
     pub pinned_manifest_digest: String,
     pub merged_digest: String,
     pub merged_files: BTreeMap<String, (u32, Vec<u8>)>,
@@ -235,6 +236,7 @@ pub struct WorkspaceRegistry {
     target_path_prefix: String,
     target_files: BTreeMap<String, (u32, Vec<u8>)>,
     target_head_digest: String,
+    target_generation: u64,
     fencer: PathLeaseFencer,
     check_manifest: CheckManifest,
     merge_drivers: BTreeMap<String, MergeDriverKind>,
@@ -256,6 +258,7 @@ impl WorkspaceRegistry {
             target_path_prefix: target_path_prefix.to_string(),
             target_files: initial_files,
             target_head_digest,
+            target_generation: 0,
             fencer: PathLeaseFencer::new(1, 1),
             check_manifest: CheckManifest::new(owner_principal, required_checks),
             merge_drivers: BTreeMap::new(),
@@ -371,9 +374,16 @@ impl WorkspaceRegistry {
         if ws.closed {
             return Err(WorkspaceError::WorkspaceClosed(ws_id.to_string()));
         }
-        let changed = !ws.branch.incremental_diff().is_empty()
-            || ws.branch.namespace_digest() != ws.base_head_digest;
-        if !changed && !force_for_bulk_delete {
+        let current_digest = ws.branch.namespace_digest();
+        let changed =
+            !ws.branch.incremental_diff().is_empty() || current_digest != ws.base_head_digest;
+        if !force_for_bulk_delete
+            && (!changed
+                || ws
+                    .checkpoints
+                    .last()
+                    .is_some_and(|cp| cp.root_digest == current_digest))
+        {
             return Ok(None);
         }
         let seq = self.next_checkpoint_seq;
@@ -608,6 +618,7 @@ impl WorkspaceRegistry {
             proposal_id: proposal_id.to_string(),
             ws_id: ws_id.to_string(),
             pinned_target_head: self.target_head_digest.clone(),
+            pinned_target_generation: self.target_generation,
             pinned_manifest_digest: self.check_manifest.manifest_digest.clone(),
             merged_digest,
             merged_files: merged,
@@ -712,7 +723,9 @@ impl WorkspaceRegistry {
                 "check manifest replaced after scratch merge",
             ));
         }
-        if prop.pinned_target_head != self.target_head_digest {
+        if prop.pinned_target_head != self.target_head_digest
+            || prop.pinned_target_generation != self.target_generation
+        {
             return Err(WorkspaceError::RevalidationRequired(
                 "target head moved after scratch merge",
             ));
@@ -746,6 +759,7 @@ impl WorkspaceRegistry {
         // Atomic root switch!
         self.target_files = prop.merged_files.clone();
         self.target_head_digest = prop.merged_digest.clone();
+        self.target_generation = self.target_generation.saturating_add(1);
         if let Some(p) = self.proposals.get_mut(proposal_id) {
             p.state = ProposalState::Promoted;
         }

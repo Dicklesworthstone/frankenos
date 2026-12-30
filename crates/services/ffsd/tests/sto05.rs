@@ -406,6 +406,94 @@ fn fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery() 
     assert_eq!(rec_grafted.watermark_lsn, 0);
     assert!(rec_grafted.files.is_empty());
 
+    // Batch F1 regressions (H13, H14, H15):
+    // H14: misplaced committed LSN-1 block moved from slot 0 to slot 1 must fail closed.
+    let mut misplaced = srv.device().snapshot_durable_bytes().expect("snap h14");
+    let slot0_off = (ffsd::ext4::JOURNAL_START_LBA as usize) * blk_sz;
+    let slot1_off = (ffsd::ext4::JOURNAL_START_LBA as usize + 1) * blk_sz;
+    let mut slot0_copy = vec![0u8; blk_sz];
+    slot0_copy.copy_from_slice(&misplaced[slot0_off..slot0_off + blk_sz]);
+    misplaced[slot1_off..slot1_off + blk_sz].copy_from_slice(&slot0_copy);
+    misplaced[slot0_off..slot0_off + blk_sz].fill(0);
+    assert!(matches!(
+        recover_ext4_image(&misplaced),
+        Err(FfsdError::CorruptJournal(_))
+    ));
+
+    // H13: remount_from_device must scrub dirty volatile journal slots so a later fsync_root
+    // cannot resurrect an unsynced commit.
+    let mut srv_vol =
+        FfsdServer::format_and_mount(SimByteDevice::new("sim-h13"), 5, 4).expect("mount h13");
+    srv_vol.open_activation("c1");
+    srv_vol
+        .prepare_private(
+            "c1",
+            5,
+            "op-synced",
+            JournalOp::CreateWrite {
+                name: "durable.txt".into(),
+                content: b"DURABLE".to_vec(),
+                synced: true,
+            },
+        )
+        .expect("prep synced");
+    srv_vol
+        .publish_private("op-synced", true)
+        .expect("pub synced");
+    srv_vol
+        .prepare_private(
+            "c1",
+            5,
+            "op-unsynced",
+            JournalOp::CreateWrite {
+                name: "volatile.txt".into(),
+                content: b"VOLATILE-ONLY".to_vec(),
+                synced: false,
+            },
+        )
+        .expect("prep unsynced");
+    srv_vol
+        .publish_private("op-unsynced", false)
+        .expect("pub unsynced");
+    let mut rem_vol =
+        FfsdServer::remount_from_device(srv_vol.device().clone(), 4).expect("remount h13");
+    rem_vol.fsync_root().expect("fsync after remount h13");
+    let rec_vol = recover_ext4_image(&rem_vol.device().snapshot_durable_bytes().expect("snap rem"))
+        .expect("recover h13");
+    assert_eq!(rec_vol.watermark_lsn, 1);
+    assert!(rec_vol.files.contains_key("durable.txt"));
+    assert!(!rec_vol.files.contains_key("volatile.txt"));
+
+    // H15: open_activation must never overwrite/un-cancel a cancelled activation or reset counters,
+    // and pre-open cancel_activation must leave the client cancelled.
+    let mut srv_act =
+        FfsdServer::format_and_mount(SimByteDevice::new("sim-h15"), 6, 4).expect("mount h15");
+    srv_act.open_activation("c_act");
+    srv_act.poll_activation("c_act", 512).expect("poll");
+    srv_act
+        .prepare_private(
+            "c_act",
+            6,
+            "op-h15",
+            JournalOp::CreateWrite {
+                name: "x.txt".into(),
+                content: b"X".to_vec(),
+                synced: true,
+            },
+        )
+        .expect("prep h15");
+    srv_act.cancel_activation("c_act");
+    let reopened = srv_act.open_activation("c_act");
+    assert!(reopened.cancelled);
+    assert_eq!(reopened.poll_count, 1);
+    assert_eq!(reopened.charged_bytes, 512);
+    assert!(matches!(
+        srv_act.publish_private("op-h15", true),
+        Err(FfsdError::ActivationCancelled(_))
+    ));
+    srv_act.cancel_activation("c_pre");
+    assert!(srv_act.open_activation("c_pre").cancelled);
+
     verify_ucr37_rename_cancellation_race();
 }
 
@@ -3449,6 +3537,66 @@ fn ext4_corrupt_inode_extent_and_append_fail_closed() {
     assert!(
         v_huge.fsck_validate().is_err(),
         "fsck_validate must reject regular-file i_size exceeding volume capacity"
+    );
+
+    // (g) Batch F2 (H5): fsck_validate must reject regular files with initialized extents past EOF,
+    //     and journaled volumes with corrupt JBD2 superblock or bad inode-8 metadata/extents.
+    let mut past_eof = sparse_vol.to_bytes();
+    past_eof[s_ioff + 0x04..s_ioff + 0x08].copy_from_slice(&0u32.to_le_bytes());
+    let v_past_eof = Ext4Volume::open_bytes(&past_eof).expect("open past_eof");
+    assert!(
+        v_past_eof.fsck_validate().is_err(),
+        "fsck_validate must reject initialized extent past i_size == 0"
+    );
+
+    let j_tmp =
+        std::env::temp_dir().join(format!("fos-sto05-h5-journal-{}.ext4", std::process::id()));
+    let j_vol =
+        Ext4Volume::create_journaled_file(&j_tmp, 128, 16, "H5JRNL").expect("create journaled");
+    let j_good = j_vol.to_bytes();
+    let _ = std::fs::remove_file(&j_tmp);
+    assert!(
+        Ext4Volume::open_bytes(&j_good)
+            .expect("open good journal")
+            .fsck_validate()
+            .expect("good journal fsck")
+            .valid
+    );
+    let j_ino_off = (INODE_TABLE_START_BLOCK as usize) * BLOCK_SIZE + 7 * EXT4_INODE_SIZE;
+    let j_first_blk = u32::from_le_bytes(
+        j_good[j_ino_off + 0x3C..j_ino_off + 0x40]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    // Zero JBD2 superblock block 0 -> must fail fsck_validate!
+    let mut j_zero_sb = j_good.clone();
+    j_zero_sb[j_first_blk * BLOCK_SIZE..(j_first_blk + 1) * BLOCK_SIZE].fill(0);
+    assert!(
+        Ext4Volume::open_bytes(&j_zero_sb)
+            .expect("open j_zero_sb")
+            .fsck_validate()
+            .is_err(),
+        "fsck_validate must reject zeroed JBD2 superblock"
+    );
+    // Bad inode-8 links_count (9 instead of 1) -> must fail fsck_validate!
+    let mut j_bad_links = j_good.clone();
+    j_bad_links[j_ino_off + 0x1A..j_ino_off + 0x1C].copy_from_slice(&9u16.to_le_bytes());
+    assert!(
+        Ext4Volume::open_bytes(&j_bad_links)
+            .expect("open j_bad_links")
+            .fsck_validate()
+            .is_err(),
+        "fsck_validate must reject inode-8 links_count != 1"
+    );
+    // Bad inode-8 logical_block = 5 (sparse journal) -> must fail fsck_validate!
+    let mut j_sparse = j_good;
+    j_sparse[j_ino_off + 0x34..j_ino_off + 0x38].copy_from_slice(&5u32.to_le_bytes());
+    assert!(
+        Ext4Volume::open_bytes(&j_sparse)
+            .expect("open j_sparse")
+            .fsck_validate()
+            .is_err(),
+        "fsck_validate must reject sparse journal inode extent"
     );
 
     let mut gap_dir = dup_vol.to_bytes();

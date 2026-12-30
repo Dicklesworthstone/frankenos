@@ -821,7 +821,7 @@ fn fos_iqra_historical_cut_does_not_leak_post_cut_live_budget() {
         st.witness().head_seq()
     };
 
-    let _ = cli
+    let res_reply = cli
         .call(
             "alice",
             true,
@@ -833,7 +833,12 @@ fn fos_iqra_historical_cut_does_not_leak_post_cut_live_budget() {
             ]),
         )
         .expect("reserve");
-    let _ = cli
+    assert_eq!(
+        res_reply.get("ok").and_then(JsonValue::as_bool),
+        Some(true),
+        "exposure.reserve must succeed before verifying historical cut isolation: {res_reply:?}"
+    );
+    let rec_reply = cli
         .call(
             "alice",
             true,
@@ -845,9 +850,26 @@ fn fos_iqra_historical_cut_does_not_leak_post_cut_live_budget() {
             ]),
         )
         .expect("reconcile");
+    assert_eq!(
+        rec_reply.get("ok").and_then(JsonValue::as_bool),
+        Some(true),
+        "exposure.reconcile must succeed before verifying historical cut isolation: {rec_reply:?}"
+    );
 
     {
         let st = srv.state().lock().expect("lock");
+        let head_after = st.witness().head_seq();
+        assert!(
+            head_after > cut_before,
+            "witness head must advance after exposure reserve/reconcile (before={cut_before}, after={head_after})"
+        );
+        let head_cap = st
+            .assemble_capsule_at_cut(head_after, "alice", Clearance::Public, None)
+            .expect("head_after capsule");
+        assert_eq!(
+            head_cap.live_budget_spent, 200,
+            "head capsule must reflect post-cut spend=200 so cut_before=0 proves true historical reconstruction"
+        );
         let cap = st
             .assemble_capsule_at_cut(cut_before, "alice", Clearance::Public, Some(1))
             .expect("cut_before had capture_seq=1");
@@ -863,11 +885,14 @@ fn fos_iqra_historical_cut_does_not_leak_post_cut_live_budget() {
             Some(850),
             "live_budget_available must agree with fields.budget_available at cut_before"
         );
-        // Refusal: passing the post-cut capture_seq (3) for cut_before (capture_seq=1) fails closed.
+        // Refusal: passing the post-cut capture_seq (3) for cut_before (capture_seq=1) fails closed
+        // specifically with FreshLiveCaptureRequired (not an unrelated error).
+        let err = st
+            .assemble_capsule_at_cut(cut_before, "alice", Clearance::Public, Some(3))
+            .expect_err("mismatched expected_capture_seq at historical cut must fail closed");
         assert!(
-            st.assemble_capsule_at_cut(cut_before, "alice", Clearance::Public, Some(3))
-                .is_err(),
-            "mismatched expected_capture_seq at historical cut must fail closed"
+            err.to_string().contains("FreshLiveCaptureRequired"),
+            "expected FreshLiveCaptureRequired for stale capture_seq, got: {err}"
         );
     }
     assert!(srv.shutdown().expect("shutdown"));

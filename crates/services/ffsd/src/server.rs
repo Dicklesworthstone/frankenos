@@ -97,8 +97,12 @@ pub const MAX_LEASES_PER_CLIENT: usize = 64;
 pub const MAX_TOTAL_LEASES: usize = 2048;
 /// Maximum tracked distinct client activations per daemon instance.
 pub const MAX_ACTIVATIONS: usize = 4096;
-/// Maximum retained idempotency dedup entries per daemon instance.
+/// Maximum retained idempotency dedup entries per client activation (`FOS-INV-50`).
 pub const MAX_APPLIED_OPS: usize = 4096;
+/// Global hard upper bound on retained idempotency dedup entries across all clients.
+pub const MAX_TOTAL_APPLIED_OPS: usize = MAX_APPLIED_OPS * 16;
+/// Hard upper bound on JSON object fields accepted by `parse_flat_json_object`.
+pub const MAX_JSON_OBJECT_FIELDS: usize = 64;
 /// Default maximum number of concurrent client connections served simultaneously.
 pub const DEFAULT_MAX_CONCURRENT_CLIENTS: usize = 16;
 /// Hard upper bound on configured concurrent client connections.
@@ -513,7 +517,7 @@ pub struct Ext4SocketServer<V: ServedVolume = Ext4Volume> {
     activations: BTreeMap<String, ClientActivation>,
     cancelled_scopes: std::collections::BTreeSet<String>,
     applied_ops: BTreeMap<String, AppliedOp>,
-    applied_ops_order: VecDeque<String>,
+    applied_ops_order_by_client: BTreeMap<String, VecDeque<String>>,
     watches: BTreeMap<u64, SocketWatch>,
     leases: BTreeMap<u64, SocketLease>,
     shutdown_requested: bool,
@@ -581,7 +585,7 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
             activations: BTreeMap::new(),
             cancelled_scopes: std::collections::BTreeSet::new(),
             applied_ops: BTreeMap::new(),
-            applied_ops_order: VecDeque::new(),
+            applied_ops_order_by_client: BTreeMap::new(),
             watches: BTreeMap::new(),
             leases: BTreeMap::new(),
             shutdown_requested: false,
@@ -846,6 +850,20 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
                     self.durable_seq,
                 );
             }
+            let client_would_evict = self
+                .applied_ops_order_by_client
+                .get(&req.client_id)
+                .is_some_and(|q| q.len() >= MAX_APPLIED_OPS);
+            if !client_would_evict && self.applied_ops.len() >= MAX_TOTAL_APPLIED_OPS {
+                return error_json(
+                    "IDEMPOTENCY_LIMIT_EXCEEDED",
+                    &format!(
+                        "server reached maximum of {MAX_TOTAL_APPLIED_OPS} tracked idempotency receipts"
+                    ),
+                    self.mount_gen,
+                    self.durable_seq,
+                );
+            }
         }
 
         let active_op_id = req
@@ -879,14 +897,18 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
                 None
             };
             if !self.applied_ops.contains_key(&dedup_key) {
-                while self.applied_ops.len() >= MAX_APPLIED_OPS {
-                    if let Some(oldest) = self.applied_ops_order.pop_front() {
+                let client_queue = self
+                    .applied_ops_order_by_client
+                    .entry(req.client_id.clone())
+                    .or_default();
+                while client_queue.len() >= MAX_APPLIED_OPS {
+                    if let Some(oldest) = client_queue.pop_front() {
                         self.applied_ops.remove(&oldest);
                     } else {
                         break;
                     }
                 }
-                self.applied_ops_order.push_back(dedup_key.clone());
+                client_queue.push_back(dedup_key.clone());
             }
             self.applied_ops.insert(
                 dedup_key,
@@ -1670,11 +1692,18 @@ impl<V: ServedVolume> Ext4SocketServer<V> {
                 )
             }
             "cancel_client" => {
-                let target = req
-                    .target_client
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&req.client_id);
+                let target = match req.target_client.as_deref() {
+                    None => req.client_id.as_str(),
+                    Some(s) if s.trim().is_empty() => {
+                        return error_json(
+                            "BAD_REQUEST",
+                            "target_client must not be empty",
+                            self.mount_gen,
+                            self.durable_seq,
+                        );
+                    }
+                    Some(s) => s,
+                };
                 if is_scoped_client(&req.client_id)
                     && target != req.client_id
                     && !is_child_scope(&req.client_id, target)
@@ -3184,6 +3213,11 @@ fn parse_flat_json_object(input: &str) -> Result<BTreeMap<String, FlatVal>, Stri
         return Ok(out);
     }
     loop {
+        if out.len() >= MAX_JSON_OBJECT_FIELDS {
+            return Err(format!(
+                "JSON object exceeds maximum of {MAX_JSON_OBJECT_FIELDS} fields"
+            ));
+        }
         skip_ws(bytes, &mut pos);
         let key = parse_json_str(bytes, &mut pos)?;
         skip_ws(bytes, &mut pos);
@@ -4456,6 +4490,127 @@ mod tests {
             "early-return refused request leaked stale active_op"
         );
         assert_eq!(tsrv.volume().clear_calls, 1);
+
+        // Batch F2 regressions (H1, H2, M1):
+        // H2: oversized JSON object (>MAX_JSON_OBJECT_FIELDS) fails fast with BAD_REQUEST.
+        let mut wide = String::from("{");
+        for i in 0..(MAX_JSON_OBJECT_FIELDS + 32) {
+            if i > 0 {
+                wide.push(',');
+            }
+            wide.push_str(&format!("\"k{i}\":{i}"));
+        }
+        wide.push('}');
+        let wide_resp = tsrv.handle_line(&wide);
+        assert!(
+            wide_resp.contains("\"code\":\"BAD_REQUEST\""),
+            "{wide_resp}"
+        );
+
+        // M1: cancel_client with explicit empty/whitespace target_client returns BAD_REQUEST
+        // without self-cancelling the caller.
+        for bad_target in ["", "   "] {
+            let resp = tsrv.handle_request(SocketRequest {
+                op: "cancel_client".to_owned(),
+                client_id: "admin".to_owned(),
+                mount_gen: Some(1),
+                target_client: Some(bad_target.to_owned()),
+                ..SocketRequest::default()
+            });
+            assert!(resp.contains("\"code\":\"BAD_REQUEST\""), "{resp}");
+        }
+        let ping_admin = tsrv.handle_request(SocketRequest {
+            op: "ping".to_owned(),
+            client_id: "admin".to_owned(),
+            mount_gen: Some(1),
+            ..SocketRequest::default()
+        });
+        assert!(ping_admin.contains("\"ok\":true"), "{ping_admin}");
+
+        // H1: another client executing >MAX_APPLIED_OPS ops must NOT evict victim's idempotency
+        // receipts (append retry stays replayed; released lease retry stays live:false).
+        let r_app = tsrv.handle_request(SocketRequest {
+            op: "append".to_owned(),
+            client_id: "victim".to_owned(),
+            mount_gen: Some(1),
+            op_id: Some("v-app-1".to_owned()),
+            path: Some("/ledger.log".to_owned()),
+            data_hex: Some("41".to_owned()),
+            ..SocketRequest::default()
+        });
+        assert!(r_app.contains("\"ok\":true"), "{r_app}");
+        let r_acq = tsrv.handle_request(SocketRequest {
+            op: "lease_acquire".to_owned(),
+            client_id: "victim".to_owned(),
+            mount_gen: Some(1),
+            op_id: Some("v-lease-1".to_owned()),
+            path: Some("/repo".to_owned()),
+            ..SocketRequest::default()
+        });
+        let lid = match parse_flat_json_object(&r_acq)
+            .expect("parse lease")
+            .get("lease_id")
+        {
+            Some(FlatVal::U64(id)) => *id,
+            other => panic!("missing lease_id: {other:?}"),
+        };
+        let r_rel = tsrv.handle_request(SocketRequest {
+            op: "lease_release".to_owned(),
+            client_id: "victim".to_owned(),
+            mount_gen: Some(1),
+            lease_id: Some(lid),
+            ..SocketRequest::default()
+        });
+        assert!(r_rel.contains("\"ok\":true"), "{r_rel}");
+        for i in 0..(MAX_APPLIED_OPS + 16) {
+            let acq = tsrv.handle_request(SocketRequest {
+                op: "lease_acquire".to_owned(),
+                client_id: "host:zone:noisy:r1".to_owned(),
+                mount_gen: Some(1),
+                op_id: Some(format!("noisy-{i}")),
+                path: Some("/noisy".to_owned()),
+                ..SocketRequest::default()
+            });
+            let n_lid = match parse_flat_json_object(&acq)
+                .expect("parse noisy lease")
+                .get("lease_id")
+            {
+                Some(FlatVal::U64(id)) => *id,
+                other => panic!("missing noisy lease_id: {other:?}"),
+            };
+            let rel = tsrv.handle_request(SocketRequest {
+                op: "lease_release".to_owned(),
+                client_id: "host:zone:noisy:r1".to_owned(),
+                mount_gen: Some(1),
+                lease_id: Some(n_lid),
+                ..SocketRequest::default()
+            });
+            assert!(rel.contains("\"ok\":true"), "{rel}");
+        }
+        let r_app_retry = tsrv.handle_request(SocketRequest {
+            op: "append".to_owned(),
+            client_id: "victim".to_owned(),
+            mount_gen: Some(1),
+            op_id: Some("v-app-1".to_owned()),
+            path: Some("/ledger.log".to_owned()),
+            data_hex: Some("41".to_owned()),
+            ..SocketRequest::default()
+        });
+        assert!(r_app_retry.contains("\"replayed\":true"), "{r_app_retry}");
+        assert_eq!(tsrv.volume().inner.read_file("/ledger.log").unwrap(), b"A");
+        let r_lease_retry = tsrv.handle_request(SocketRequest {
+            op: "lease_acquire".to_owned(),
+            client_id: "victim".to_owned(),
+            mount_gen: Some(1),
+            op_id: Some("v-lease-1".to_owned()),
+            path: Some("/repo".to_owned()),
+            ..SocketRequest::default()
+        });
+        assert!(
+            r_lease_retry.contains("\"replayed\":true") && r_lease_retry.contains("\"live\":false"),
+            "{r_lease_retry}"
+        );
+        assert_eq!(tsrv.active_lease_count(), 0);
     }
 
     #[test]

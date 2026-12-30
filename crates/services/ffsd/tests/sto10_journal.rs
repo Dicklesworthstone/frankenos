@@ -63,18 +63,28 @@ struct MemStats {
 }
 
 fn read_proc_mem() -> MemStats {
-    let Ok(text) = fs::read_to_string("/proc/self/status") else {
-        return MemStats::default();
-    };
-    let mut stats = MemStats::default();
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            stats.vm_rss_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
-        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
-            stats.vm_hwm_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+    if let Ok(text) = fs::read_to_string("/proc/self/status") {
+        let mut stats = MemStats::default();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                stats.vm_rss_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+            } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                stats.vm_hwm_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+            }
         }
+        return stats;
     }
-    stats
+    let pid = std::process::id().to_string();
+    let vm_rss_kb = Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse().ok());
+    MemStats {
+        vm_rss_kb,
+        vm_hwm_kb: None,
+    }
 }
 
 // ── External tools & scratch directories ─────────────────────────────────
@@ -2763,13 +2773,17 @@ fn fos_iyxc_ffscore_open_replay_drop_1000_rss_stays_bounded() {
         after_1000.vm_rss_kb,
         after_1000.vm_hwm_kb
     );
-    if let (Some(w), Some(e)) = (after_warmup.vm_rss_kb, after_1000.vm_rss_kb) {
-        let delta_kb = e.saturating_sub(w);
-        assert!(
-            delta_kb < 32 * 1024,
-            "FfsCoreVolume leaked {delta_kb} KiB across 1,000 open/replay/drop cycles (warmup={w} KiB, end={e} KiB)"
-        );
-    }
+    let w = after_warmup
+        .vm_rss_kb
+        .expect("did-not-run: process RSS unavailable for warmup measurement");
+    let e = after_1000
+        .vm_rss_kb
+        .expect("did-not-run: process RSS unavailable after 1,000 cycles");
+    let delta_kb = e.saturating_sub(w);
+    assert!(
+        delta_kb < 32 * 1024,
+        "FfsCoreVolume leaked {delta_kb} KiB across 1,000 open/replay/drop cycles (warmup={w} KiB, end={e} KiB)"
+    );
 }
 
 /// Full G1 W1–W4 streaming crash-cut campaign on 10 worker threads (<60s target, <=1 GiB HWM).
@@ -2879,10 +2893,20 @@ fn fos_iyxc_journaled_crash_campaign_w1_to_w4_with_tears_and_replay_cuts() {
         mem.vm_hwm_kb
     );
 
-    if let Some(hwm_kb) = mem.vm_hwm_kb {
+    #[cfg(target_os = "linux")]
+    let hwm_kb = mem
+        .vm_hwm_kb
+        .expect("Linux /proc/self/status VmHWM must be readable for peak RSS gate");
+    #[cfg(target_os = "linux")]
+    assert!(
+        hwm_kb * 1024 <= MAX_RSS_BYTES,
+        "W1-W4 peak RSS ({hwm_kb} KiB) exceeded 1 GiB ceiling"
+    );
+    #[cfg(not(target_os = "linux"))]
+    if let Some(rss_kb) = mem.vm_hwm_kb.or(mem.vm_rss_kb) {
         assert!(
-            hwm_kb * 1024 <= MAX_RSS_BYTES,
-            "W1-W4 peak RSS ({hwm_kb} KiB) exceeded 1 GiB ceiling"
+            rss_kb * 1024 <= MAX_RSS_BYTES,
+            "W1-W4 RSS ({rss_kb} KiB) exceeded 1 GiB ceiling"
         );
     }
     // A replay name that no workload has would otherwise check nothing and pass.

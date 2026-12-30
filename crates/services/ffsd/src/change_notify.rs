@@ -8,7 +8,11 @@
 
 use crate::device::FfsdError;
 use depotd::blake3_hex;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+pub const MAX_WATCH_CAPACITY: usize = 4096;
+pub const MAX_TOTAL_WATCHES: usize = 2048;
+pub const MAX_JOURNAL_CAPACITY: usize = 65_536;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEntry {
@@ -115,8 +119,10 @@ impl WatchState {
             ChangeKind::Created { path }
             | ChangeKind::Modified { path, .. }
             | ChangeKind::AttrChanged { path, .. }
-            | ChangeKind::Removed { path }
-            | ChangeKind::ServerChanged { path, .. } => self.matches_path(path),
+            | ChangeKind::Removed { path } => self.matches_path(path),
+            ChangeKind::ServerChanged { path, .. } => {
+                self.matches_path(path) || self.is_strict_ancestor_of_prefix(path)
+            }
             ChangeKind::Renamed { old_path, new_path } => {
                 self.matches_path(old_path)
                     || self.matches_path(new_path)
@@ -167,7 +173,7 @@ pub enum PendingOp {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct PendingMutation {
     pub tx_id: u64,
     op: PendingOp,
@@ -188,6 +194,7 @@ pub struct NamespaceChangeHub {
     next_seq: u64,
     next_watch_id: u64,
     next_tx_id: u64,
+    pending_txs: BTreeSet<u64>,
     entries: BTreeMap<String, FileEntry>,
     watches: BTreeMap<u64, WatchState>,
     journal_capacity: usize,
@@ -230,9 +237,10 @@ impl NamespaceChangeHub {
             next_seq: 0,
             next_watch_id: 1,
             next_tx_id: 1,
+            pending_txs: BTreeSet::new(),
             entries: BTreeMap::new(),
             watches: BTreeMap::new(),
-            journal_capacity: journal_capacity.max(1),
+            journal_capacity: journal_capacity.clamp(1, MAX_JOURNAL_CAPACITY),
             journal_ring: VecDeque::new(),
         }
     }
@@ -253,7 +261,7 @@ impl NamespaceChangeHub {
             WatchState {
                 prefix: normalize_watch_prefix(prefix),
                 recursive,
-                capacity: capacity.max(1),
+                capacity: capacity.clamp(1, MAX_WATCH_CAPACITY),
                 queue: VecDeque::new(),
                 overflowed_from_seq: None,
                 dropped_count: 0,
@@ -262,16 +270,30 @@ impl NamespaceChangeHub {
         id
     }
 
-    /// Validated watch registration rejecting `\0` and `..` traversal segments fail-closed.
+    /// Validated watch registration rejecting relative/empty prefixes, `\0`, `.`/`..`,
+    /// out-of-bounds capacities, and exceeding `MAX_TOTAL_WATCHES` fail-closed.
     pub fn try_add_watch(
         &mut self,
         prefix: &str,
         recursive: bool,
         capacity: usize,
     ) -> Result<u64, FfsdError> {
-        if prefix.contains('\0') || prefix.split('/').any(|seg| seg == "..") {
+        if !prefix.starts_with('/')
+            || prefix.contains('\0')
+            || prefix.split('/').any(|seg| seg == "." || seg == "..")
+        {
             return Err(FfsdError::OracleViolation(format!(
                 "invalid watch prefix: {prefix:?}"
+            )));
+        }
+        if capacity == 0 || capacity > MAX_WATCH_CAPACITY {
+            return Err(FfsdError::OracleViolation(format!(
+                "watch capacity {capacity} outside 1..={MAX_WATCH_CAPACITY}"
+            )));
+        }
+        if self.watches.len() >= MAX_TOTAL_WATCHES {
+            return Err(FfsdError::OracleViolation(format!(
+                "watch table limit {MAX_TOTAL_WATCHES} reached"
             )));
         }
         Ok(self.add_watch(prefix, recursive, capacity))
@@ -285,23 +307,52 @@ impl NamespaceChangeHub {
     pub fn prepare(&mut self, op: PendingOp) -> PendingMutation {
         let tx_id = self.next_tx_id;
         self.next_tx_id = self.next_tx_id.saturating_add(1);
+        self.pending_txs.insert(tx_id);
         PendingMutation { tx_id, op }
     }
 
-    /// Explicitly abort a prepared mutation: emits ZERO change events and leaves
-    /// the namespace completely unchanged (`fos-926s`).
-    pub fn abort(&mut self, _pending: PendingMutation) {}
+    /// Explicitly abort a prepared mutation: removes its pending transaction ID,
+    /// emits ZERO change events, and leaves the namespace unchanged (`fos-926s`).
+    pub fn abort(&mut self, pending: PendingMutation) {
+        self.pending_txs.remove(&pending.tx_id);
+    }
+
+    fn has_path_conflict(&self, path: &str, ignore: Option<&str>) -> bool {
+        // Reject creating/renaming a path whose strict ancestor is an existing file
+        // (e.g., `/work/a` exists while targeting `/work/a/b`), or whose strict descendant
+        // already exists (e.g., `/dir/child` exists while targeting `/dir`).
+        let mut cursor = path;
+        while let Some((anc, _)) = cursor.rsplit_once('/') {
+            if anc.is_empty() {
+                break;
+            }
+            if ignore != Some(anc) && self.entries.contains_key(anc) {
+                return true;
+            }
+            cursor = anc;
+        }
+        let child_prefix = format!("{path}/");
+        self.entries
+            .keys()
+            .any(|k| ignore != Some(k.as_str()) && k.starts_with(&child_prefix))
+    }
 
     /// Publish a prepared mutation atomically, emitting its change event at the
     /// exact namespace publication point (`fos-926s`).
     pub fn commit(&mut self, pending: PendingMutation) -> Result<ChangeEvent, FfsdError> {
+        if !self.pending_txs.remove(&pending.tx_id) {
+            return Err(FfsdError::OracleViolation(format!(
+                "unregistered or already settled pending tx {}",
+                pending.tx_id
+            )));
+        }
         let (inode, kind) =
             match pending.op {
                 PendingOp::Create { path, mode, data } => {
                     validate_event_path(&path)?;
-                    if self.entries.contains_key(&path) {
+                    if self.entries.contains_key(&path) || self.has_path_conflict(&path, None) {
                         return Err(FfsdError::OracleViolation(format!(
-                            "already exists: {path}"
+                            "already exists or file/dir collision: {path}"
                         )));
                     }
                     let inode = self.next_inode;
@@ -355,6 +406,16 @@ impl NamespaceChangeHub {
                     if old_path == new_path {
                         return Err(FfsdError::OracleViolation(format!(
                             "self rename is a no-op: {old_path}"
+                        )));
+                    }
+                    if !self.entries.contains_key(&old_path) {
+                        return Err(FfsdError::OracleViolation(format!(
+                            "missing src: {old_path}"
+                        )));
+                    }
+                    if self.has_path_conflict(&new_path, Some(&old_path)) {
+                        return Err(FfsdError::OracleViolation(format!(
+                            "file/dir collision on rename target: {new_path}"
                         )));
                     }
                     let entry = self.entries.remove(&old_path).ok_or_else(|| {

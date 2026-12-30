@@ -312,6 +312,44 @@ fn fos_8mri_fos_hfox_whiteout_rename_crash_and_incremental_diff_merge() {
     oracle_conflicts.sort();
     let got_conflicts: Vec<String> = res.conflicts.iter().map(|c| c.path.clone()).collect();
     assert_eq!(got_conflicts, oracle_conflicts);
+
+    // Batch F1 regressions (H10, M17):
+    // H10: unlinking an open upper file must keep its quota charged until the final handle closes.
+    let mut q_stack = BranchStack::from_frozen_base(BaseLayer::new(), 1024);
+    q_stack
+        .create_file("q.bin", 0o644, &[0xAA; 1024])
+        .expect("fill 1024 quota");
+    let h1 = q_stack.open_handle("q.bin").expect("open h1");
+    let h2 = q_stack.open_handle("q.bin").expect("open h2");
+    q_stack.unlink("q.bin").expect("unlink open q.bin");
+    assert_eq!(q_stack.used_upper_bytes(), 1024);
+    assert!(matches!(
+        q_stack.create_file("over.bin", 0o644, &[0xBB; 1]),
+        Err(BranchError::QuotaExceeded { .. })
+    ));
+    assert_eq!(q_stack.read_handle(h1, 1024).unwrap().len(), 1024);
+    assert_eq!(q_stack.read_handle(h2, 1024).unwrap().len(), 1024);
+    q_stack.close_handle(h1).expect("close h1");
+    assert_eq!(q_stack.used_upper_bytes(), 1024);
+    q_stack.close_handle(h2).expect("close h2");
+    assert_eq!(q_stack.used_upper_bytes(), 0);
+    q_stack
+        .create_file("fresh.bin", 0o644, &[0xCC; 1024])
+        .expect("reclaimed quota allows fresh 1024-byte file");
+
+    // M17: three_way_merge prunes file/dir collisions from clean_left/clean_right and sorts conflicts.
+    let base_c = BaseLayer::new();
+    let mut left_c = BranchStack::from_frozen_base(base_c.clone(), 4096);
+    let mut right_c = BranchStack::from_frozen_base(base_c, 4096);
+    left_c.create_file("pkg/mod.rs", 0o644, b"L").unwrap();
+    left_c.create_file("z.txt", 0o644, b"ZL").unwrap();
+    right_c.create_file("pkg", 0o644, b"R").unwrap();
+    right_c.create_file("z.txt", 0o644, b"ZR").unwrap();
+    let res_c = three_way_merge(&left_c, &right_c);
+    assert!(!res_c.clean_left_paths.contains(&"pkg/mod.rs".to_string()));
+    assert!(!res_c.clean_right_paths.contains(&"pkg".to_string()));
+    let c_paths: Vec<&str> = res_c.conflicts.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(c_paths, vec!["pkg", "pkg/mod.rs", "z.txt"]);
 }
 
 #[test]

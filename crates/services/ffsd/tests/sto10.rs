@@ -1985,6 +1985,8 @@ fn fos_7tr81_non_journaled_truncate_mkdir_grown_dir_and_rmdir_survive_follow_up_
     assert!(gvol.fsck_validate().expect("post-create-grow fsck").valid);
     let cr_grow_matrix = exhaustive_subsets_for_last_op(&gbase1, &gvol);
     let mut cr_grow_counts = MatrixCounts::default();
+    let mut cr_grow_saw_absent = 0usize;
+    let mut cr_grow_saw_present = 0usize;
     for grp in &cr_grow_matrix.groups {
         for st in &grp.subset_states {
             let files = verify_cut_readable_and_survives_follow_up_write(
@@ -1992,11 +1994,28 @@ fn fos_7tr81_non_journaled_truncate_mkdir_grown_dir_and_rmdir_survive_follow_up_
                 &format!("create-grow group {} kind {:?}", grp.group_index, st.kind),
                 &mut cr_grow_counts,
             );
-            if let Some(got) = files.get(&grow_file) {
-                assert_eq!(got, &grow_payload);
+            if !files.is_empty() {
+                for idx in 0..15usize {
+                    let filler = format!("/d/{idx:02}_{}", "x".repeat(249));
+                    assert!(
+                        files.contains_key(&filler),
+                        "create-grow group {} lost pre-existing filler {filler}",
+                        grp.group_index
+                    );
+                }
+                if let Some(got) = files.get(&grow_file) {
+                    assert_eq!(got, &grow_payload);
+                    cr_grow_saw_present += 1;
+                } else {
+                    cr_grow_saw_absent += 1;
+                }
             }
         }
     }
+    assert!(
+        cr_grow_saw_absent > 0 && cr_grow_saw_present > 0,
+        "create-grow must observe both absent ({cr_grow_saw_absent}) and present ({cr_grow_saw_present}) cuts"
+    );
     eprintln!(
         "sto10 matrix op=write_file_create_grow: served={} refused={}",
         cr_grow_counts.served, cr_grow_counts.refused
@@ -2019,11 +2038,21 @@ fn fos_7tr81_non_journaled_truncate_mkdir_grown_dir_and_rmdir_survive_follow_up_
     let mut mk_grow_counts = MatrixCounts::default();
     for grp in &mk_grow_matrix.groups {
         for st in &grp.subset_states {
-            let _ = verify_cut_readable_and_survives_follow_up_write(
+            let files = verify_cut_readable_and_survives_follow_up_write(
                 &st.bytes,
                 &format!("mkdir-grow group {} kind {:?}", grp.group_index, st.kind),
                 &mut mk_grow_counts,
             );
+            if !files.is_empty() {
+                for idx in 0..15usize {
+                    let filler = format!("/d/{idx:02}_{}", "y".repeat(249));
+                    assert!(
+                        files.contains_key(&filler),
+                        "mkdir-grow group {} lost pre-existing filler {filler}",
+                        grp.group_index
+                    );
+                }
+            }
         }
     }
     eprintln!(
@@ -2779,10 +2808,10 @@ fn fsck_validate_refuses_e2fsck_rejected_corruptions_and_accepts_linux_deleted_i
             .arg(&mkfs_img)
             .output()
             .expect("e2fsck on mkfs.ext4 volume after write");
+        let mk_chk_stdout = String::from_utf8_lossy(&mk_chk.stdout);
         assert!(
-            mk_chk.status.success(),
-            "e2fsck failed on mkfs.ext4 volume after ffsd write:\n{}",
-            String::from_utf8_lossy(&mk_chk.stdout)
+            mk_chk.status.success() && !mk_chk_stdout.contains("Fix? no"),
+            "e2fsck failed on mkfs.ext4 volume after ffsd write:\n{mk_chk_stdout}"
         );
     }
 }
@@ -2951,7 +2980,11 @@ fn fos_7tr81_open_bytes_refuses_deleted_inode_slot_on_create_and_mkdir_cuts() {
             .arg(&file_img)
             .output()
             .expect("e2fsck");
-        assert!(chk.status.success(), "e2fsck failed on seeded file_img");
+        let chk_stdout = String::from_utf8_lossy(&chk.stdout);
+        assert!(
+            chk.status.success() && !chk_stdout.contains("Fix? no"),
+            "e2fsck failed on seeded file_img:\n{chk_stdout}"
+        );
 
         let mut vol = Ext4Volume::open_file_for_write(&file_img).expect("open_file_for_write");
         let base = vol.to_bytes();
@@ -3057,7 +3090,11 @@ fn fos_7tr81_open_bytes_refuses_deleted_inode_slot_on_create_and_mkdir_cuts() {
             .arg(img_path)
             .output()
             .expect("e2fsck");
-        assert!(chk.status.success(), "{tag}: e2fsck failed on seeded image");
+        let chk_stdout = String::from_utf8_lossy(&chk.stdout);
+        assert!(
+            chk.status.success() && !chk_stdout.contains("Fix? no"),
+            "{tag}: e2fsck failed on seeded image:\n{chk_stdout}"
+        );
 
         let mut vol = Ext4Volume::open_file_for_write(img_path).expect("open_file_for_write");
         let base = vol.to_bytes();
@@ -3189,7 +3226,11 @@ fn fos_7tr81_e2fsck_brings_back_no_wrong_file_from_a_reused_inode() {
         .arg(&file_img)
         .output()
         .expect("e2fsck file_img");
-    assert!(chk.status.success());
+    let chk_stdout = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk.status.success() && !chk_stdout.contains("Fix? no"),
+        "e2fsck failed on file_img:\n{chk_stdout}"
+    );
 
     let mut fvol = Ext4Volume::open_file_for_write(&file_img).expect("open_file_for_write");
     let new_payload: Vec<u8> = (0..5000u32).map(|i| ((i * 31 + 9) & 0xFF) as u8).collect();

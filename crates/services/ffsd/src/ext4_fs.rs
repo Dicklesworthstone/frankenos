@@ -2330,8 +2330,49 @@ impl Ext4Volume {
                     "journal inode has non-zero i_dtime".into(),
                 ));
             }
-            for blk in jinode.phys_blocks() {
-                if blk < FIRST_DATA_BLOCK_NUM || blk >= self.block_count {
+            if jinode.links_count != 1 {
+                return Err(FfsdError::OracleViolation(format!(
+                    "journal inode links_count {} != 1",
+                    jinode.links_count
+                )));
+            }
+            let jpblocks = jinode.phys_blocks();
+            if jpblocks.is_empty() {
+                return Err(FfsdError::OracleViolation(
+                    "journal inode has zero allocated blocks".into(),
+                ));
+            }
+            let mut expected_logical = 0u32;
+            for ext in &jinode.extents {
+                if ext.logical_block != expected_logical || ext.len == 0 {
+                    return Err(FfsdError::OracleViolation(format!(
+                        "journal inode has non-contiguous extent at logical {} (expected {})",
+                        ext.logical_block, expected_logical
+                    )));
+                }
+                expected_logical = expected_logical
+                    .checked_add(u32::from(ext.len))
+                    .ok_or_else(|| {
+                        FfsdError::OracleViolation("journal inode extent logical overflow".into())
+                    })?;
+            }
+            let expected_jbytes = u32::try_from(jpblocks.len() * BLOCK_SIZE).unwrap_or(u32::MAX);
+            if jinode.size != expected_jbytes {
+                return Err(FfsdError::OracleViolation(format!(
+                    "journal inode size {} != expected {}",
+                    jinode.size, expected_jbytes
+                )));
+            }
+            let expected_jblocks_512 =
+                u32::try_from(jpblocks.len() * (BLOCK_SIZE / 512)).unwrap_or(u32::MAX);
+            if jinode.blocks_512 != expected_jblocks_512 {
+                return Err(FfsdError::OracleViolation(format!(
+                    "journal inode i_blocks_lo {} != expected {}",
+                    jinode.blocks_512, expected_jblocks_512
+                )));
+            }
+            for &blk in &jpblocks {
+                if blk <= FIRST_DATA_BLOCK_NUM || blk >= self.block_count {
                     return Err(FfsdError::OracleViolation(format!(
                         "journal inode references out-of-range block {blk}"
                     )));
@@ -2341,6 +2382,21 @@ impl Ext4Volume {
                         "double-allocated journal block {blk}"
                     )));
                 }
+            }
+            let jsb = &self.blocks[jpblocks[0] as usize];
+            let j_magic = u32::from_be_bytes([jsb[0x00], jsb[0x01], jsb[0x02], jsb[0x03]]);
+            let j_blocktype = u32::from_be_bytes([jsb[0x04], jsb[0x05], jsb[0x06], jsb[0x07]]);
+            let j_blocksize = u32::from_be_bytes([jsb[0x0C], jsb[0x0D], jsb[0x0E], jsb[0x0F]]);
+            let j_maxlen = u32::from_be_bytes([jsb[0x10], jsb[0x11], jsb[0x12], jsb[0x13]]);
+            if j_magic != 0xC03B_3998
+                || !matches!(j_blocktype, 3 | 4)
+                || j_blocksize != BLOCK_SIZE as u32
+                || j_maxlen != jpblocks.len() as u32
+            {
+                return Err(FfsdError::OracleViolation(format!(
+                    "invalid JBD2 superblock header (magic=0x{j_magic:08x}, type={j_blocktype}, bsize={j_blocksize}, maxlen={j_maxlen}, blocks={})",
+                    jpblocks.len()
+                )));
             }
         }
         let mut claimed_inodes: BTreeSet<u32> = (1..EXT4_GOOD_OLD_FIRST_INO).collect();
@@ -2498,6 +2554,17 @@ impl Ext4Volume {
                                         "file inode {} size {} exceeds volume capacity {}",
                                         e.ino, finode.size, max_file_bytes
                                     )));
+                                }
+                                let max_logical = finode.size.div_ceil(BLOCK_SIZE as u32);
+                                for ext in &finode.extents {
+                                    let end_logical =
+                                        ext.logical_block.checked_add(u32::from(ext.len));
+                                    if end_logical.is_none_or(|end| end > max_logical) {
+                                        return Err(FfsdError::OracleViolation(format!(
+                                            "file inode {} initialized extent [{}, +{}) exceeds EOF ({} bytes)",
+                                            e.ino, ext.logical_block, ext.len, finode.size
+                                        )));
+                                    }
                                 }
                                 let pblocks = finode.phys_blocks();
                                 if u32::try_from(pblocks.len() * (BLOCK_SIZE / 512))

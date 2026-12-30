@@ -228,6 +228,9 @@ pub struct BranchStack {
     used_upper_bytes: u64,
     next_handle_id: u64,
     open_handles: BTreeMap<u64, OpenHandle>,
+    /// Unlinked inodes still kept alive by open handles: `v_ino -> (bytes, upper_charged)`.
+    /// Upper quota remains charged until the final open handle closes (`§19.2`, `fos-6lnc`).
+    orphaned_inodes: BTreeMap<u64, (Vec<u8>, bool)>,
     frozen: bool,
     writer_region_closed: bool,
     writer_region_live_work: usize,
@@ -259,6 +262,7 @@ impl BranchStack {
             used_upper_bytes: 0,
             next_handle_id: 1,
             open_handles: BTreeMap::new(),
+            orphaned_inodes: BTreeMap::new(),
             frozen: false,
             writer_region_closed: false,
             writer_region_live_work: 0,
@@ -300,6 +304,7 @@ impl BranchStack {
             used_upper_bytes: used,
             next_handle_id: 1,
             open_handles: BTreeMap::new(),
+            orphaned_inodes: BTreeMap::new(),
             frozen: img.frozen,
             writer_region_closed: img.writer_region_closed,
             writer_region_live_work: 0,
@@ -732,7 +737,9 @@ impl BranchStack {
             .get(&handle_id)
             .ok_or(BranchError::HandleNotFound(handle_id))?
             .clone();
-        let data = if let Some(ref anon) = handle.anonymous_data {
+        let data = if let Some((anon, _)) = self.orphaned_inodes.get(&handle.v_ino) {
+            anon.clone()
+        } else if let Some(ref anon) = handle.anonymous_data {
             anon.clone()
         } else {
             self.read_v_ino_bytes(handle.v_ino)
@@ -748,10 +755,36 @@ impl BranchStack {
     }
 
     pub fn close_handle(&mut self, handle_id: u64) -> Result<(), BranchError> {
-        self.open_handles
+        let closed = self
+            .open_handles
             .remove(&handle_id)
-            .map(|_| ())
-            .ok_or(BranchError::HandleNotFound(handle_id))
+            .ok_or(BranchError::HandleNotFound(handle_id))?;
+        let still_open = self.open_handles.values().any(|h| h.v_ino == closed.v_ino);
+        if !still_open
+            && let Some((bytes, upper_charged)) = self.orphaned_inodes.remove(&closed.v_ino)
+            && upper_charged
+        {
+            self.used_upper_bytes = self.used_upper_bytes.saturating_sub(bytes.len() as u64);
+        }
+        Ok(())
+    }
+
+    /// Retire an inode whose last visible link was just removed: preserve a single shared
+    /// copy in `orphaned_inodes` while open handles remain and keep upper quota charged
+    /// until the last open handle closes (`§19.2`, `fos-6lnc`).
+    fn retire_unlinked_v_ino(&mut self, v_ino: u64, bytes_before: Option<Vec<u8>>) {
+        let has_open = self.open_handles.values().any(|h| h.v_ino == v_ino);
+        let removed_upper_data = self.upper_nodes.remove(&v_ino).and_then(|n| n.data);
+        if has_open {
+            if let Some(data) = bytes_before {
+                let upper_charged = removed_upper_data.is_some();
+                self.orphaned_inodes
+                    .entry(v_ino)
+                    .or_insert((data, upper_charged));
+            }
+        } else if let Some(data) = removed_upper_data {
+            self.used_upper_bytes = self.used_upper_bytes.saturating_sub(data.len() as u64);
+        }
     }
 
     /// Unlink `path`, writing a whiteout if `path` exists in `base`. If this removes
@@ -770,18 +803,7 @@ impl BranchStack {
         }
 
         if self.visible_nlink(v_ino) == 0 {
-            if let Some(data) = bytes_before {
-                for h in self.open_handles.values_mut() {
-                    if h.v_ino == v_ino && h.anonymous_data.is_none() {
-                        h.anonymous_data = Some(data.clone());
-                    }
-                }
-            }
-            if let Some(removed) = self.upper_nodes.remove(&v_ino)
-                && let Some(data) = removed.data
-            {
-                self.used_upper_bytes = self.used_upper_bytes.saturating_sub(data.len() as u64);
-            }
+            self.retire_unlinked_v_ino(v_ino, bytes_before);
         }
         Ok(())
     }
@@ -877,16 +899,7 @@ impl BranchStack {
         if let Some((old_dst_v, old_bytes)) = old_dst_info
             && self.visible_nlink(old_dst_v) == 0
         {
-            for h in self.open_handles.values_mut() {
-                if h.v_ino == old_dst_v && h.anonymous_data.is_none() {
-                    h.anonymous_data = Some(old_bytes.clone());
-                }
-            }
-            if let Some(removed) = self.upper_nodes.remove(&old_dst_v)
-                && let Some(d) = removed.data
-            {
-                self.used_upper_bytes = self.used_upper_bytes.saturating_sub(d.len() as u64);
-            }
+            self.retire_unlinked_v_ino(old_dst_v, Some(old_bytes));
         }
         Ok(true)
     }
@@ -1120,7 +1133,11 @@ impl BranchStack {
         self.upper_nodes.clear();
         self.upper_links.clear();
         self.whiteouts.clear();
-        self.used_upper_bytes = 0;
+        self.used_upper_bytes = self
+            .orphaned_inodes
+            .values()
+            .filter_map(|(bytes, upper_charged)| upper_charged.then_some(bytes.len() as u64))
+            .sum();
         self.stack_generation += 1;
         self.staged_compaction_layers = 0;
         let committed = self.export_persisted();
@@ -1269,12 +1286,19 @@ pub fn three_way_merge(left: &BranchStack, right: &BranchStack) -> MergeResult {
             prefix = anc;
         }
     }
-    for path in collision_paths {
-        merged.remove(&path);
-        conflicts.push(MergeConflict {
-            path,
-            reason: "file-vs-directory ancestor/descendant collision across branches",
-        });
+    if !collision_paths.is_empty() {
+        clean_left.retain(|p| !collision_paths.contains(p));
+        clean_right.retain(|p| !collision_paths.contains(p));
+        for path in collision_paths {
+            merged.remove(&path);
+            if !conflicts.iter().any(|c| c.path == path) {
+                conflicts.push(MergeConflict {
+                    path,
+                    reason: "file-vs-directory ancestor/descendant collision across branches",
+                });
+            }
+        }
+        conflicts.sort_by(|a, b| a.path.cmp(&b.path));
     }
 
     MergeResult {

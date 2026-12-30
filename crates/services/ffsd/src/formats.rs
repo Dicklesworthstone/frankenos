@@ -378,6 +378,24 @@ impl SecondaryVolumeMount {
         })
     }
 
+    /// Validate and mount from a borrowed device slice without mutating the caller's buffer.
+    pub fn mount_borrowed(
+        format: SecondaryFormat,
+        mode: MountMode,
+        backing: &[u8],
+    ) -> Result<Self, FormatError> {
+        if mode != MountMode::ReadOnly {
+            return Err(FormatError::SecondaryWriteModeForbidden(format));
+        }
+        validate_secondary_header(format, backing)?;
+        Ok(Self {
+            format,
+            backing: backing.to_vec(),
+            reads: 0,
+            writes: 0,
+        })
+    }
+
     pub fn format(&self) -> SecondaryFormat {
         self.format
     }
@@ -662,32 +680,46 @@ pub fn run_sto15_integrated() -> Result<String, FfsdError> {
     //    ReadWrite mounts refused; valid ReadOnly mounts allow reads and
     //    strictly refuse writes with 0 device mutations!
     let mut k44g_all_ok = true;
-    for (fmt, good_img) in [
-        (SecondaryFormat::Ntfs, make_valid_ntfs_image()),
-        (SecondaryFormat::Btrfs, make_valid_btrfs_image()),
-        (SecondaryFormat::Zfs, make_valid_zfs_image()),
+    for (fmt, good_img, expected_payload) in [
+        (
+            SecondaryFormat::Ntfs,
+            make_valid_ntfs_image(),
+            &b"NTFS-IMPORT-DAT"[..],
+        ),
+        (
+            SecondaryFormat::Btrfs,
+            make_valid_btrfs_image(),
+            &b"BTRFS-IMPORT-DA"[..],
+        ),
+        (
+            SecondaryFormat::Zfs,
+            make_valid_zfs_image(),
+            &b"ZFS-IMPORT-DATA"[..],
+        ),
     ] {
-        // Malformed media (bad magic) refused cleanly!
+        // Malformed media (bad magic) refused cleanly on the borrowed slice without mutating it!
         let mut bad_img = good_img.clone();
         bad_img[0..128].fill(0xFE);
         let bad_digest_before = blake3_hex(&bad_img);
         let malformed_refused = matches!(
-            SecondaryVolumeMount::mount(fmt, MountMode::ReadOnly, bad_img.clone()),
+            SecondaryVolumeMount::mount_borrowed(fmt, MountMode::ReadOnly, &bad_img),
             Err(FormatError::MalformedVolume { format, .. }) if format == fmt
         );
         let bad_digest_after = blake3_hex(&bad_img);
 
-        // ReadWrite mode refused!
+        // ReadWrite mode refused on the borrowed slice without mutating it!
         let rw_refused = matches!(
-            SecondaryVolumeMount::mount(fmt, MountMode::ReadWrite, good_img.clone()),
+            SecondaryVolumeMount::mount_borrowed(fmt, MountMode::ReadWrite, &good_img),
             Err(FormatError::SecondaryWriteModeForbidden(f)) if f == fmt
         );
 
-        // Valid ReadOnly mount succeeds for reads and refuses writes with 0 mutations!
-        let mut mnt = SecondaryVolumeMount::mount(fmt, MountMode::ReadOnly, good_img)
+        // Valid ReadOnly mount succeeds for reads, returns exact fixture bytes, and refuses
+        // writes with 0 device mutations!
+        let mut mnt = SecondaryVolumeMount::mount_borrowed(fmt, MountMode::ReadOnly, &good_img)
             .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
         let pre_dig = mnt.digest();
-        let read_ok = mnt.read_slice(1024, 15).is_ok();
+        let read_ok = matches!(mnt.read_slice(1024, 15), Ok(slice) if slice == expected_payload)
+            && mnt.reads() == 1;
         let write_refused = matches!(
             mnt.write_slice(1024, b"ILLEGAL-WRITE"),
             Err(FormatError::ReadOnlyMountWriteForbidden(f)) if f == fmt

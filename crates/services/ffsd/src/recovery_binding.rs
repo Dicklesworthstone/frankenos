@@ -1551,13 +1551,15 @@ pub fn compute_evidence_receipt_digest_v2(bundle: &RecoveryEvidenceBundle<'_>) -
     push_len_field(&mut acc, &bundle.declared_geometry);
     push_len_field(&mut acc, &bundle.declared_mount_gen.to_string());
     push_len_field(&mut acc, &bundle.declared_owner_pid.to_string());
+    push_len_opt(&mut acc, bundle.declared_serving_instance_id.as_deref());
+    push_len_opt(&mut acc, bundle.declared_run_id.as_deref());
     push_len_field(&mut acc, &bundle.stream.block_owner_device_id);
     push_len_field(&mut acc, &base_d);
     push_len_field(&mut acc, &cut_d);
     push_len_field(&mut acc, &stream_d);
     push_len_field(&mut acc, &bundle.cut_index.to_string());
     match (&bundle.executed_cuts, &bundle.executed_cut_indices) {
-        (Some(evs), _) => {
+        (Some(evs), maybe_indices) => {
             push_len_field(&mut acc, "evidenced");
             let mut rows: Vec<String> = evs
                 .iter()
@@ -1566,6 +1568,7 @@ pub fn compute_evidence_receipt_digest_v2(bundle: &RecoveryEvidenceBundle<'_>) -
                     push_len_field(&mut row, &e.cut_index.to_string());
                     push_len_field(&mut row, &e.image_digest);
                     push_len_field(&mut row, e.reader_kind.as_str());
+                    push_len_field(&mut row, &e.reader_tool);
                     push_len_field(&mut row, e.status.as_str());
                     push_len_field(&mut row, if e.structural_valid { "1" } else { "0" });
                     row
@@ -1575,6 +1578,18 @@ pub fn compute_evidence_receipt_digest_v2(bundle: &RecoveryEvidenceBundle<'_>) -
             push_len_field(&mut acc, &rows.len().to_string());
             for row in rows {
                 push_len_field(&mut acc, &row);
+            }
+            match maybe_indices {
+                Some(cs) => {
+                    push_len_field(&mut acc, "indices_some");
+                    let mut sorted = cs.clone();
+                    sorted.sort_unstable();
+                    push_len_field(&mut acc, &sorted.len().to_string());
+                    for c in sorted {
+                        push_len_field(&mut acc, &c.to_string());
+                    }
+                }
+                None => push_len_field(&mut acc, "indices_none"),
             }
         }
         (None, Some(cs)) => {
@@ -1588,16 +1603,61 @@ pub fn compute_evidence_receipt_digest_v2(bundle: &RecoveryEvidenceBundle<'_>) -
         }
         (None, None) => push_len_field(&mut acc, "none"),
     }
+    match &bundle.independent_client_log {
+        Some(log) => {
+            push_len_field(&mut acc, "client_log_some");
+            push_len_field(&mut acc, &log.source_revision);
+            push_len_field(&mut acc, &log.run_id);
+            push_len_field(&mut acc, &log.serving_instance_id);
+            push_len_field(&mut acc, &log.device_id);
+            push_len_field(&mut acc, &log.mount_gen.to_string());
+            push_len_field(&mut acc, &log.owner_pid.to_string());
+            push_len_field(
+                &mut acc,
+                if log.workload_boundary_complete { "1" } else { "0" },
+            );
+            push_len_field(
+                &mut acc,
+                if log.enforce_bounded_caps { "1" } else { "0" },
+            );
+            push_len_field(&mut acc, &log.calls.len().to_string());
+            for c in &log.calls {
+                let op_n = c.op_name.as_deref().unwrap_or("unspecified");
+                push_len_field(&mut acc, &c.canonical_joint_tuple(op_n));
+                push_len_field(&mut acc, if c.sync_acknowledged { "1" } else { "0" });
+                push_len_field(&mut acc, c.outcome.as_str());
+            }
+        }
+        None => push_len_field(&mut acc, "client_log_none"),
+    }
+    match &bundle.replica {
+        Some(rep) => {
+            push_len_field(&mut acc, "replica_some");
+            push_len_field(&mut acc, &rep.device_id);
+            push_len_field(&mut acc, if rep.structural_valid { "1" } else { "0" });
+            push_len_field(&mut acc, &rep.recovered_files.len().to_string());
+            for (path, bytes) in &rep.recovered_files {
+                push_len_field(&mut acc, path);
+                push_len_field(&mut acc, &blake3_hex(bytes));
+            }
+        }
+        None => push_len_field(&mut acc, "replica_none"),
+    }
     match &bundle.reader_report {
         Some(r) => {
             push_len_field(&mut acc, "some");
             push_len_field(&mut acc, r.reader_kind.as_str());
             push_len_field(&mut acc, &r.reader_tool);
             push_len_field(&mut acc, &r.source_revision);
+            push_len_field(&mut acc, &r.detected_format);
             push_len_field(&mut acc, r.status.as_str());
             push_len_field(&mut acc, &r.image_digest);
             push_len_field(&mut acc, if r.structural_valid { "1" } else { "0" });
             push_len_field(&mut acc, &r.recovered_files.len().to_string());
+            for (path, bytes) in &r.recovered_files {
+                push_len_field(&mut acc, path);
+                push_len_field(&mut acc, &blake3_hex(bytes));
+            }
         }
         None => push_len_field(&mut acc, "none"),
     }
@@ -1752,11 +1812,32 @@ fn apply_effect_to_namespace(
                 if let Some(data) = ns.remove(&rec.path) {
                     ns.insert(dst.clone(), data);
                     true
-                } else if let Some(ref bytes) = rec.expected_content {
-                    ns.insert(dst.clone(), bytes.clone());
-                    true
                 } else {
-                    false
+                    let src_prefix = format!("{}/", rec.path.trim_end_matches('/'));
+                    let dst_base = dst.trim_end_matches('/');
+                    let moved_children: Vec<(String, Vec<u8>)> = ns
+                        .keys()
+                        .filter(|k| k.starts_with(&src_prefix))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .filter_map(|old_k| {
+                            let tail = old_k.strip_prefix(&src_prefix)?.to_owned();
+                            let v = ns.remove(&old_k)?;
+                            Some((format!("{dst_base}/{tail}"), v))
+                        })
+                        .collect();
+                    if !moved_children.is_empty() {
+                        for (new_k, v) in moved_children {
+                            ns.insert(new_k, v);
+                        }
+                        true
+                    } else if let Some(ref bytes) = rec.expected_content {
+                        ns.insert(dst.clone(), bytes.clone());
+                        true
+                    } else {
+                        false
+                    }
                 }
             } else {
                 false
@@ -2332,6 +2413,30 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
                         });
                     }
                 }
+                // Also validate post-cut stream tail events when `executed_cuts` is absent so
+                // corrupt OOB LBAs or missing post_block_bytes after `cut_index` fail closed (M13).
+                if bundle.cut_index < total_events && bundle.executed_cuts.is_none() {
+                    if let Ok(all_digests) = bundle
+                        .stream
+                        .durable_cut_digests_all(bundle.base_image_bytes)
+                    {
+                        for (idx, ev) in bundle.stream.events.iter().enumerate().skip(bundle.cut_index)
+                        {
+                            if ev.durable_prefix_digest != all_digests[idx] {
+                                rejections.push(RejectionReason::DurablePrefixMismatch {
+                                    expected: all_digests[idx].clone(),
+                                    observed: ev.durable_prefix_digest.clone(),
+                                });
+                                break;
+                            }
+                        }
+                    } else {
+                        rejections.push(RejectionReason::DurablePrefixMismatch {
+                            expected: "replayable-full-stream-tail".to_owned(),
+                            observed: "stream_tail_replay_error".to_owned(),
+                        });
+                    }
+                }
             }
             Err(_) => {
                 rejections.push(RejectionReason::DurablePrefixMismatch {
@@ -2352,6 +2457,8 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
     let mut boundary_incomplete_dnr = false;
     let mut cap_exceeded_dnr = false;
     let mut unchecked_evidence_dnr = false;
+    let mut no_log_observed_file_spans = 0usize;
+    let mut no_log_verified_sync_ack_count = 0usize;
 
     if let Some(ref client_log) = bundle.independent_client_log {
         // 5a. Partition identity binding (source, run, serving instance, device, mount_gen, PID).
@@ -2854,19 +2961,26 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
                 observed: 0,
             });
         }
+        no_log_observed_file_spans = observed_file_spans;
         // Without an independent client log, every file-mutating acknowledgement must carry
         // verifiable expected content (or be an explicit `rm` checking absence), and at least
-        // one sync-acknowledged op must be verified when file mutations were observed.
+        // one sync-acknowledged file-mutating op must be verified when file mutations were
+        // observed. Non-file ops (`fsync`/`mkdir`/`rmdir`) MUST NOT satisfy this guard (C1).
         let mut verified_sync_ack_count = 0usize;
+        let mut saw_unsynced_file_ack = false;
         for ack in &bundle.acknowledged_ops {
-            if !ack.sync_acknowledged {
-                continue;
-            }
             let key = (ack.mount_gen, ack.client_id.clone(), ack.op_id.clone());
             let resolved_op = ack
                 .op_name
                 .as_deref()
                 .or_else(|| observed_spans.get(&key).map(|s| s.op_name.as_str()));
+            if !ack.sync_acknowledged {
+                if resolved_op.is_some_and(is_file_mutating_op) {
+                    saw_unsynced_file_ack = true;
+                }
+                continue;
+            }
+            let is_file_op = resolved_op.is_some_and(is_file_mutating_op);
             let needs_expected_content = matches!(resolved_op, Some("write" | "append" | "mv"))
                 || ack.dst_path.is_some();
             if needs_expected_content && ack.expected_content.is_none() {
@@ -2879,10 +2993,31 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
                         ack.op_id
                     ),
                 });
-            } else {
-                verified_sync_ack_count += 1;
+            } else if is_file_op {
+                if resolved_op == Some("rm")
+                    && (ack.expected_content.is_some() || ack.dst_path.is_some())
+                {
+                    unchecked_evidence_dnr = true;
+                    rejections.push(RejectionReason::UncheckedOperationEvidence {
+                        detail: format!(
+                            "rm ack {}:{} carries unexpected content/dst_path",
+                            ack.client_id, ack.op_id
+                        ),
+                    });
+                } else {
+                    verified_sync_ack_count += 1;
+                }
+            } else if resolved_op == Some("fsync") && saw_unsynced_file_ack {
+                unchecked_evidence_dnr = true;
+                rejections.push(RejectionReason::UncheckedOperationEvidence {
+                    detail: format!(
+                        "synced fsync {}:{} follows an unverified sync_acknowledged=false file op",
+                        ack.client_id, ack.op_id
+                    ),
+                });
             }
         }
+        no_log_verified_sync_ack_count = verified_sync_ack_count;
         if observed_file_spans > 0 && verified_sync_ack_count == 0 && !bundle.acknowledged_ops.is_empty()
         {
             unchecked_evidence_dnr = true;
@@ -2898,6 +3033,7 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
     //    Bare cut index ranges without per-cut evidence are refused (`UnprovenCutClaim`).
     let mut campaign_cuts_complete = false;
     let mut cut_reader_missing_dnr = false;
+    let mut all_cuts_external_tool = true;
     if total_events > 0 {
         match (&bundle.executed_cuts, &bundle.executed_cut_indices) {
             (None, Some(indices)) if !indices.is_empty() => {
@@ -2907,14 +3043,6 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
                 });
             }
             (Some(cut_evidences), maybe_indices) => {
-                if let Some(indices) = maybe_indices
-                    && indices.len() != cut_evidences.len()
-                {
-                    rejections.push(RejectionReason::UnprovenCutClaim {
-                        claimed_cuts: indices.len(),
-                        evidenced_cuts: cut_evidences.len(),
-                    });
-                }
                 let mut seen = BTreeSet::new();
                 let mut dupes = Vec::new();
                 let mut all_evidences_ok = true;
@@ -2922,6 +3050,9 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
                     .stream
                     .durable_cut_digests_all(bundle.base_image_bytes);
                 for ev in cut_evidences {
+                    if !ev.reader_kind.is_external_tool() {
+                        all_cuts_external_tool = false;
+                    }
                     let c = ev.cut_index;
                     if c == 0 || c > total_events || !seen.insert(c) {
                         dupes.push(c);
@@ -2972,6 +3103,17 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
                         }
                     }
                 }
+                let mut indices_match = true;
+                if let Some(indices) = maybe_indices {
+                    let claimed: BTreeSet<usize> = indices.iter().copied().collect();
+                    if indices.len() != cut_evidences.len() || claimed != seen {
+                        indices_match = false;
+                        rejections.push(RejectionReason::UnprovenCutClaim {
+                            claimed_cuts: indices.len(),
+                            evidenced_cuts: cut_evidences.len(),
+                        });
+                    }
+                }
                 let missing: Vec<usize> =
                     (1..=total_events).filter(|c| !seen.contains(c)).collect();
                 if !missing.is_empty() || !dupes.is_empty() {
@@ -2980,11 +3122,7 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
                         missing_cuts: missing,
                         duplicate_cuts: dupes,
                     });
-                } else if all_evidences_ok
-                    && maybe_indices
-                        .as_ref()
-                        .is_none_or(|idx| idx.len() == cut_evidences.len())
-                {
+                } else if all_evidences_ok && indices_match {
                     campaign_cuts_complete = true;
                 }
             }
@@ -3013,6 +3151,7 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
     let mut replica_covered_dishonest_primary = false;
     if let Some(ref replica) = bundle.replica {
         if replica.device_id.trim().is_empty()
+            || bundle.stream.block_owner_device_id.trim().is_empty()
             || replica.device_id.trim() == bundle.stream.block_owner_device_id.trim()
         {
             rejections.push(RejectionReason::SameDomainReplicaForbidden {
@@ -3025,9 +3164,18 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
             let all_ack_preserved = if use_projected_namespace {
                 replica.recovered_files == expected_namespace
             } else {
-                bundle.acknowledged_ops.iter().any(|a| a.sync_acknowledged)
+                (no_log_observed_file_spans == 0 || no_log_verified_sync_ack_count > 0)
+                    && bundle.acknowledged_ops.iter().any(|a| a.sync_acknowledged)
                     && bundle.acknowledged_ops.iter().all(|ack| {
                         if !ack.sync_acknowledged {
+                            return true;
+                        }
+                        let key = (ack.mount_gen, ack.client_id.clone(), ack.op_id.clone());
+                        let resolved_op = ack
+                            .op_name
+                            .as_deref()
+                            .or_else(|| observed_spans.get(&key).map(|s| s.op_name.as_str()));
+                        if resolved_op.is_some_and(|op| !is_file_mutating_op(op)) {
                             return true;
                         }
                         match (&ack.expected_content, &ack.dst_path) {
@@ -3154,9 +3302,18 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
                         if !ack.sync_acknowledged {
                             continue;
                         }
+                        let key = (ack.mount_gen, ack.client_id.clone(), ack.op_id.clone());
+                        let resolved_op = ack
+                            .op_name
+                            .as_deref()
+                            .or_else(|| observed_spans.get(&key).map(|s| s.op_name.as_str()));
+                        if resolved_op.is_some_and(|op| !is_file_mutating_op(op)) {
+                            continue;
+                        }
                         let matched = match (&ack.expected_content, &ack.dst_path) {
                             (Some(exp), Some(dst)) => {
-                                !reader.recovered_files.contains_key(&ack.path)
+                                (dst == &ack.path
+                                    || !reader.recovered_files.contains_key(&ack.path))
                                     && reader.recovered_files.get(dst) == Some(exp)
                             }
                             (Some(exp), None) => reader.recovered_files.get(&ack.path) == Some(exp),
@@ -3208,7 +3365,8 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
         !model_only_subject && !has_hard_violation && !unchecked_evidence_dnr && total_events > 0;
     let independent_recovery_credit =
         hosted_served_recovery_credit && reader_independent_ok && !reader_missing_did_not_run;
-    let external_e2fsprogs_credit = independent_recovery_credit && reader_external_ok;
+    let external_e2fsprogs_credit =
+        independent_recovery_credit && reader_external_ok && all_cuts_external_tool;
     let all_calls_proven = independent_recovery_credit
         && workload_boundary_complete
         && !boundary_incomplete_dnr
@@ -4144,6 +4302,142 @@ mod tests {
             "legacy V2 receipt digest must report UnsupportedLegacyDigestVersion: {:?}",
             j_leg_rcpt.rejections
         );
+
+        // Batch F2 regressions (C1, M10, M11, M12, M15):
+        // C1: no-log mode with [write(sync=false), fsync(sync=true)] + empty recovered_files
+        // must NOT pass or grant recovery credit.
+        let mut vol_c1 = Ext4Volume::format_memory(64, "C1BYP").expect("format c1");
+        let base_c1 = vol_c1.to_bytes();
+        vol_c1.attach_observer(
+            "rev-c1".into(),
+            "unix-socket".into(),
+            EmbeddingKind::Hosted,
+            PersistenceProfile::HonestSyncAll,
+            "dev-c1".into(),
+            1,
+            None,
+            true,
+        );
+        vol_c1.set_active_op("op-w1".into(), "c1".into(), "write".into(), 1);
+        vol_c1.write_file("/crit.txt", b"VALUABLE").expect("write");
+        vol_c1.clear_active_op();
+        vol_c1.set_active_op("op-f1".into(), "c1".into(), "fsync".into(), 1);
+        vol_c1.sync().expect("fsync");
+        vol_c1.clear_active_op();
+        let stream_c1 = vol_c1.trace_recorder().expect("rec").snapshot();
+        let cut_c1 = vol_c1.to_bytes();
+        let det_c1 = inspect_block_boundary(&cut_c1);
+        let reader_c1 = IndependentReaderReport {
+            reader_kind: ReaderKind::ExternalE2fsprogs,
+            reader_tool: "e2fsck+debugfs".to_owned(),
+            status: CheckStatus::Passed,
+            reason: None,
+            source_revision: "rev-c1".to_owned(),
+            image_digest: blake3_hex(&cut_c1),
+            detected_format: det_c1.format_id().to_owned(),
+            structural_valid: true,
+            recovered_files: BTreeMap::new(),
+        };
+        let mut w_unsynced =
+            ClientAckRecord::file_write(1, "c1", "op-w1", "/crit.txt", b"VALUABLE".to_vec(), false);
+        w_unsynced.expected_content = None;
+        let fsync_ack = ClientAckRecord {
+            mount_gen: 1,
+            client_id: "c1".to_owned(),
+            op_id: "op-f1".to_owned(),
+            op_name: Some("fsync".to_owned()),
+            path: String::new(),
+            dst_path: None,
+            expected_content: None,
+            byte_len: Some(0),
+            flags: String::new(),
+            sync_acknowledged: true,
+            outcome: ClientAttemptOutcome::Applied,
+            invoke_seq: None,
+            complete_seq: None,
+        };
+        let b_c1 = RecoveryEvidenceBundle {
+            declared_source_revision: "rev-c1".to_owned(),
+            declared_engine: BackendEngine::ServedExt4Fs,
+            declared_features: det_c1.features_string(),
+            declared_transport: "unix-socket".to_owned(),
+            declared_embedding: EmbeddingKind::Hosted,
+            declared_format: det_c1.format_id().to_owned(),
+            declared_geometry: det_c1.geometry_tag(),
+            declared_mount_gen: 1,
+            declared_owner_pid: std::process::id(),
+            declared_serving_instance_id: Some("srv-1".to_owned()),
+            declared_run_id: Some("run-1".to_owned()),
+            base_image_bytes: &base_c1,
+            cut_image_bytes: &cut_c1,
+            stream: &stream_c1,
+            cut_index: stream_c1.events.len(),
+            executed_cut_indices: None,
+            executed_cuts: None,
+            acknowledged_ops: vec![w_unsynced, fsync_ack],
+            independent_client_log: None,
+            reader_report: Some(reader_c1.clone()),
+            replica: None,
+            asserted_receipt_digest: None,
+        };
+        let j_c1 = evaluate_recovery_evidence(&b_c1);
+        assert_ne!(j_c1.status, CheckStatus::Passed);
+        assert!(!j_c1.hosted_served_recovery_credit);
+        assert!(!j_c1.independent_recovery_credit);
+
+        // M10: blank block_owner_device_id with non-empty replica must fail SameDomainReplicaForbidden.
+        let mut blank_stream = stream_c1.clone();
+        blank_stream.block_owner_device_id = "   ".to_owned();
+        blank_stream.persistence_profile = PersistenceProfile::DishonestDropFlushes;
+        blank_stream.stream_digest = blank_stream.recompute_stream_digest();
+        let mut b_m10 = b_c1.clone();
+        b_m10.stream = &blank_stream;
+        b_m10.replica = Some(ReplicaEvidence {
+            device_id: "nvme1n1".to_owned(),
+            recovered_files: BTreeMap::new(),
+            structural_valid: true,
+        });
+        let j_m10 = evaluate_recovery_evidence(&b_m10);
+        assert_eq!(j_m10.status, CheckStatus::Failed);
+        assert!(
+            j_m10
+                .rejections
+                .iter()
+                .any(|r| matches!(r, RejectionReason::SameDomainReplicaForbidden { .. }))
+        );
+
+        // M11: compute_evidence_receipt_digest_v2 changes when serving_instance_id or recovered_files content changes.
+        let d_base = compute_evidence_receipt_digest_v2(&b_c1);
+        let mut b_m11 = b_c1.clone();
+        b_m11.declared_serving_instance_id = Some("srv-2".to_owned());
+        assert_ne!(d_base, compute_evidence_receipt_digest_v2(&b_m11));
+        let mut r_mut = reader_c1;
+        r_mut.recovered_files.insert("/crit.txt".to_owned(), b"OTHER".to_vec());
+        let mut b_m11_f = b_c1.clone();
+        b_m11_f.reader_report = Some(r_mut);
+        assert_ne!(d_base, compute_evidence_receipt_digest_v2(&b_m11_f));
+
+        // M15: apply_effect_to_namespace relocates directory descendants on directory rename.
+        let mut ns = BTreeMap::new();
+        ns.insert("/d1/sub/f.txt".to_owned(), b"hello".to_vec());
+        let mv_dir = ClientAckRecord {
+            mount_gen: 1,
+            client_id: "c1".to_owned(),
+            op_id: "mv-dir".to_owned(),
+            op_name: Some("mv".to_owned()),
+            path: "/d1/sub".to_owned(),
+            dst_path: Some("/d2/sub".to_owned()),
+            expected_content: None,
+            byte_len: None,
+            flags: String::new(),
+            sync_acknowledged: true,
+            outcome: ClientAttemptOutcome::Applied,
+            invoke_seq: None,
+            complete_seq: None,
+        };
+        assert!(apply_effect_to_namespace(&mut ns, "mv", &mv_dir));
+        assert!(!ns.contains_key("/d1/sub/f.txt"));
+        assert_eq!(ns.get("/d2/sub/f.txt").map(Vec::as_slice), Some(b"hello".as_slice()));
     }
 
     #[test]

@@ -431,6 +431,89 @@ fn fos_fytb_stalled_seal_custody_survival_and_e2e_harness() {
     assert!(done.durable_claimed);
     assert_eq!(done.root_digest, stalled.root_digest);
 
+    // Batch F1 regressions (M18, M19):
+    // M19: consecutive propose_merge calls without intervening edits do not duplicate checkpoints.
+    let mut reg_f1 = WorkspaceRegistry::new("repo/f1", sample_base(), "owner:f1", default_checks());
+    reg_f1.fork_workspace("ws-dup", 10, 101, 65_536).unwrap();
+    reg_f1
+        .workspace_mut("ws-dup")
+        .unwrap()
+        .branch
+        .create_file("dup.txt", 0o644, b"v1")
+        .unwrap();
+    reg_f1.propose_merge("p-dup-1", "ws-dup").unwrap();
+    assert_eq!(reg_f1.workspace("ws-dup").unwrap().checkpoints.len(), 1);
+    reg_f1.propose_merge("p-dup-2", "ws-dup").unwrap();
+    assert_eq!(reg_f1.workspace("ws-dup").unwrap().checkpoints.len(), 1);
+    reg_f1
+        .workspace_mut("ws-dup")
+        .unwrap()
+        .branch
+        .write_at("dup.txt", 0, b"v2")
+        .unwrap();
+    reg_f1.propose_merge("p-dup-3", "ws-dup").unwrap();
+    assert_eq!(reg_f1.workspace("ws-dup").unwrap().checkpoints.len(), 2);
+
+    // M18: ABA target-head promotion (H0 -> H1 -> H0) still forces RevalidationRequired on p-aba-1.
+    let h0 = reg_f1.target_head_digest().to_string();
+    let orig_lib = reg_f1.target_files().get("src/lib.rs").unwrap().1.clone();
+    reg_f1.fork_workspace("ws-aba-1", 11, 111, 65_536).unwrap();
+    reg_f1.fork_workspace("ws-aba-2", 12, 112, 65_536).unwrap();
+    reg_f1
+        .workspace_mut("ws-aba-1")
+        .unwrap()
+        .branch
+        .create_file("aba.txt", 0o644, b"aba")
+        .unwrap();
+    reg_f1.propose_merge("p-aba-1", "ws-aba-1").unwrap();
+    reg_f1
+        .run_checks("p-aba-1", default_checks(), false)
+        .unwrap();
+    reg_f1
+        .workspace_mut("ws-aba-2")
+        .unwrap()
+        .branch
+        .write_at("src/lib.rs", 0, b"pub fn temp_h1() {}\n")
+        .unwrap();
+    reg_f1.propose_merge("p-aba-2", "ws-aba-2").unwrap();
+    reg_f1
+        .run_checks("p-aba-2", default_checks(), false)
+        .unwrap();
+    let tok_aba = reg_f1
+        .fencer_mut()
+        .acquire_lease("s-aba", "k-aba", 12, 112, "repo/f1/**", 100)
+        .unwrap();
+    reg_f1
+        .promote_proposal("p-aba-2", tok_aba.token, 12, 112, None)
+        .unwrap();
+    assert_ne!(reg_f1.target_head_digest(), h0);
+    // Revert back to H0 via ws-aba-3:
+    reg_f1.fork_workspace("ws-aba-3", 13, 113, 65_536).unwrap();
+    reg_f1
+        .workspace_mut("ws-aba-3")
+        .unwrap()
+        .branch
+        .unlink("src/lib.rs")
+        .unwrap();
+    reg_f1
+        .workspace_mut("ws-aba-3")
+        .unwrap()
+        .branch
+        .create_file("src/lib.rs", 0o644, &orig_lib)
+        .unwrap();
+    reg_f1.propose_merge("p-aba-3", "ws-aba-3").unwrap();
+    reg_f1
+        .run_checks("p-aba-3", default_checks(), false)
+        .unwrap();
+    reg_f1
+        .promote_proposal("p-aba-3", tok_aba.token, 12, 112, None)
+        .unwrap();
+    assert_eq!(reg_f1.target_head_digest(), h0);
+    assert!(matches!(
+        reg_f1.promote_proposal("p-aba-1", tok_aba.token, 12, 112, None),
+        Err(WorkspaceError::RevalidationRequired(_))
+    ));
+
     // Invoke Python E2E harness (`fos-qse0`)!
     let bin = env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_ffsd").to_string());
     let repo_root = env::var("FOS_REPO_ROOT")

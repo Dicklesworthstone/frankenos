@@ -314,7 +314,6 @@ pub struct PathLeaseFencer {
     path_inodes: BTreeMap<String, u64>,
     leases: BTreeMap<LeaseToken, ActiveLease>,
     pending_writes: Vec<AcceptedMappedWrite>,
-    published_write_ids: BTreeSet<u64>,
     receipts: BTreeMap<(String, String), HistoricalReceipt>,
     closed_regions: BTreeSet<u64>,
 }
@@ -332,7 +331,6 @@ impl PathLeaseFencer {
             path_inodes: BTreeMap::new(),
             leases: BTreeMap::new(),
             pending_writes: Vec::new(),
-            published_write_ids: BTreeSet::new(),
             receipts: BTreeMap::new(),
             closed_regions: BTreeSet::new(),
         }
@@ -371,6 +369,11 @@ impl PathLeaseFencer {
                 "bind alias would create a cycle or self-mapping".into(),
             ));
         }
+        if self.bind_aliases.contains_key(&a) {
+            return Err(LeaseError::UnfenceablePath(
+                "bind alias already registered".into(),
+            ));
+        }
         // Reject dynamic bind-alias registration over any active/draining lease or registered
         // inode path so callers cannot redirect around live fences (`FOS-INV-18`).
         let alias_subtree = format!("{a}/**");
@@ -388,7 +391,18 @@ impl PathLeaseFencer {
                 "cannot add bind alias overlapping live leases or registered inode paths".into(),
             ));
         }
-        self.bind_aliases.insert(a, c);
+        self.bind_aliases.insert(a.clone(), c);
+        let cycle_free = self.canonicalize(&a).is_ok()
+            && self
+                .bind_aliases
+                .keys()
+                .all(|k| self.canonicalize(k).is_ok());
+        if !cycle_free {
+            self.bind_aliases.remove(&a);
+            return Err(LeaseError::UnfenceablePath(
+                "bind alias would create a multi-hop cycle".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -798,10 +812,15 @@ impl PathLeaseFencer {
             if lease.state != LeaseState::Active && lease.state != LeaseState::Draining {
                 continue;
             }
-            if !equivs
+            let in_lease = equivs
                 .iter()
-                .any(|p| glob_matches_path(&lease.canonical_glob, p))
-            {
+                .any(|p| glob_matches_path(&lease.canonical_glob, p));
+            let is_ancestor = !in_lease
+                && equivs.iter().any(|p| {
+                    is_ancestor_of_glob(p, &lease.canonical_glob)
+                        || self.has_strict_descendant_inode_in_lease(p, &lease.canonical_glob)
+                });
+            if !in_lease && !is_ancestor {
                 continue;
             }
             if lease.internal_base_lock {
@@ -814,6 +833,13 @@ impl PathLeaseFencer {
                 return Err(LeaseError::SuccessorBlockedPendingDrain {
                     prior_token: lease.token,
                     pending_writes: self.unsynced_count(lease.token),
+                });
+            }
+            if is_ancestor {
+                return Err(LeaseError::NonHolderWriteRefused {
+                    canonical_path: canonical,
+                    fence_token: lease.token,
+                    reason: "path is a fenced ancestor of an active lease",
                 });
             }
             match presented_token {
@@ -1009,7 +1035,17 @@ impl PathLeaseFencer {
             let dst_in = equivs_dst
                 .iter()
                 .any(|p| glob_matches_path(&lease.canonical_glob, p));
-            if !src_in && !dst_in {
+            let src_ancestor = !src_in
+                && equivs_src.iter().any(|p| {
+                    is_ancestor_of_glob(p, &lease.canonical_glob)
+                        || self.has_strict_descendant_inode_in_lease(p, &lease.canonical_glob)
+                });
+            let dst_ancestor = !dst_in
+                && equivs_dst.iter().any(|p| {
+                    is_ancestor_of_glob(p, &lease.canonical_glob)
+                        || self.has_strict_descendant_inode_in_lease(p, &lease.canonical_glob)
+                });
+            if !src_in && !dst_in && !src_ancestor && !dst_ancestor {
                 continue;
             }
             if lease.internal_base_lock {
@@ -1028,9 +1064,9 @@ impl PathLeaseFencer {
                 && self
                     .validate_holder_token(lease.token, caller_region_id, caller_thread_id, &c_src)
                     .is_ok();
-            // Cross-boundary hard link (one side inside lease, one side outside) is ALWAYS refused
-            // for non-holders and also refused to prevent escaping lease coverage!
-            if !is_holder || src_in != dst_in {
+            // Cross-boundary hard link (one side inside lease, one side outside, or touching
+            // an ancestor prefix of an active lease) is ALWAYS refused (`§18.10`, `FOS-INV-18`).
+            if src_ancestor || dst_ancestor || !is_holder || src_in != dst_in {
                 return Err(LeaseError::CrossBoundaryHardLinkFenced {
                     canonical_src: c_src,
                     canonical_dst: c_dst,
@@ -1124,42 +1160,49 @@ impl PathLeaseFencer {
         if !self.leases.contains_key(&token) {
             return Err(LeaseError::LeaseNotFound(token));
         }
+        if token.boot_epoch != self.boot_epoch
+            || token.mount_gen != self.mount_gen
+            || mount_gen != token.mount_gen
+        {
+            return Err(LeaseError::StaleLeaseFence {
+                presented: token,
+                current_boot_epoch: self.boot_epoch,
+                current_mount_gen: self.mount_gen,
+            });
+        }
         let mut pending_indices = Vec::new();
         for (idx, w) in self.pending_writes.iter().enumerate() {
             if w.token != token || w.synced {
                 continue;
             }
-            if !self.published_write_ids.contains(&w.write_id) {
-                let op_id = format!(
-                    "lease-drain-{}-{}-{}-{}",
-                    token.boot_epoch, token.mount_gen, token.seq, w.write_id
-                );
-                match srv.tx_decision(&op_id) {
-                    None => {
-                        srv.prepare_private(
-                            "lease-drain",
-                            mount_gen,
-                            &op_id,
-                            JournalOp::CreateWrite {
-                                name: w.canonical_path.clone(),
-                                content: w.bytes.clone(),
-                                synced: true,
-                            },
-                        )
+            let op_id = format!(
+                "lease-drain-{}-{}-{}-{}",
+                token.boot_epoch, token.mount_gen, token.seq, w.write_id
+            );
+            match srv.tx_decision(&op_id) {
+                None => {
+                    srv.prepare_private(
+                        "lease-drain",
+                        mount_gen,
+                        &op_id,
+                        JournalOp::CreateWrite {
+                            name: w.canonical_path.clone(),
+                            content: w.bytes.clone(),
+                            synced: true,
+                        },
+                    )
+                    .map_err(LeaseError::Storage)?;
+                    srv.publish_private(&op_id, true)
                         .map_err(LeaseError::Storage)?;
-                        srv.publish_private(&op_id, true)
-                            .map_err(LeaseError::Storage)?;
-                    }
-                    Some(crate::ext4::DecisionSlot::Pending) => {
-                        srv.publish_private(&op_id, true)
-                            .map_err(LeaseError::Storage)?;
-                    }
-                    Some(crate::ext4::DecisionSlot::Published) => {}
-                    Some(crate::ext4::DecisionSlot::Aborted) => {
-                        return Err(LeaseError::Storage(FfsdError::TxAborted(op_id)));
-                    }
                 }
-                self.published_write_ids.insert(w.write_id);
+                Some(crate::ext4::DecisionSlot::Pending) => {
+                    srv.publish_private(&op_id, true)
+                        .map_err(LeaseError::Storage)?;
+                }
+                Some(crate::ext4::DecisionSlot::Published) => {}
+                Some(crate::ext4::DecisionSlot::Aborted) => {
+                    return Err(LeaseError::Storage(FfsdError::TxAborted(op_id)));
+                }
             }
             pending_indices.push(idx);
         }
@@ -1218,10 +1261,7 @@ impl PathLeaseFencer {
                 lease.state = LeaseState::Expired;
             }
         }
-        self.pending_writes.retain(|w| w.synced);
-        let synced_ids: BTreeSet<u64> = self.pending_writes.iter().map(|w| w.write_id).collect();
-        self.published_write_ids
-            .retain(|id| synced_ids.contains(id));
+        self.pending_writes.clear();
     }
 
     /// `fos lease why` diagnostic for a path or bind alias (redacted; never exposes foreign holder identity).

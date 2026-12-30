@@ -162,6 +162,51 @@ fn fos_isds_bind_alias_ancestor_rename_hardlink_and_frozen_base_fenced() {
         "a/a/a/a/a/a/a/a/a/a",
         pathological_glob
     ));
+
+    // Batch F1 regressions (H8, M16):
+    // H8: check_write_authorized and check_hard_link_authorized must fence ancestor prefixes
+    // of active leases, hard-linked descendants, and frozen bases (matching lease_why).
+    fencer
+        .register_inode_path("other_dir/hl.rs", 777)
+        .expect("register outside hard link");
+    fencer
+        .register_inode_path("repo/workspace/src/net/core.rs", 777)
+        .expect("register leased hard link");
+    assert!(matches!(
+        fencer.check_write_authorized(None, 20, 200, "repo/workspace/src"),
+        Err(LeaseError::NonHolderWriteRefused { .. })
+    ));
+    assert!(matches!(
+        fencer.check_write_authorized(None, 20, 200, "other_dir"),
+        Err(LeaseError::NonHolderWriteRefused { .. })
+    ));
+    assert!(matches!(
+        fencer.check_write_authorized(None, 20, 200, "base"),
+        Err(LeaseError::FrozenBaseImmutable { fence_token, .. }) if fence_token == base_tok
+    ));
+    assert!(matches!(
+        fencer.check_hard_link_authorized(None, 20, 200, "free/f.rs", "repo/workspace/src"),
+        Err(LeaseError::CrossBoundaryHardLinkFenced { .. })
+    ));
+    // Unfenced sibling under repo/workspace/src still succeeds.
+    assert_eq!(
+        fencer
+            .check_write_authorized(None, 20, 200, "repo/workspace/src/app.rs")
+            .unwrap(),
+        "repo/workspace/src/app.rs"
+    );
+
+    // M16: add_bind_alias rejects multi-hop cycles and duplicate alias keys without poisoning table.
+    f2.add_bind_alias("cyc_a", "cyc_b").unwrap();
+    assert!(matches!(
+        f2.add_bind_alias("cyc_b", "cyc_a"),
+        Err(LeaseError::UnfenceablePath(_))
+    ));
+    assert!(matches!(
+        f2.add_bind_alias("cyc_a", "other/target"),
+        Err(LeaseError::UnfenceablePath(_))
+    ));
+    assert_eq!(f2.canonicalize("cyc_a/x").unwrap(), "cyc_b/x");
 }
 
 #[test]
@@ -243,6 +288,26 @@ fn fos_ynad_delayed_mapped_write_survives_expiry_and_blocks_successor_until_sync
         Err(LeaseError::SuccessorBlockedPendingDrain { prior_token, pending_writes: 1 })
             if prior_token == g3.token
     ));
+    // Batch F1 regression (H9): wrong mount_gen fails with StaleLeaseFence, and retrying
+    // drain_and_sync_to_volume against a restarted/fresh server must still durably write err/a.rs!
+    assert!(matches!(
+        fencer.drain_and_sync_to_volume(g3.token, &mut srv_err, 99),
+        Err(LeaseError::StaleLeaseFence { .. })
+    ));
+    let mut srv_fresh = FfsdServer::format_and_mount(SimByteDevice::new("ynad-fresh"), 7, 4).unwrap();
+    srv_fresh.open_activation("lease-drain");
+    assert_eq!(
+        fencer
+            .drain_and_sync_to_volume(g3.token, &mut srv_fresh, 7)
+            .unwrap(),
+        1
+    );
+    let rec_fresh =
+        recover_ext4_image(&srv_fresh.device().snapshot_durable_bytes().unwrap()).unwrap();
+    assert_eq!(
+        rec_fresh.files.get("err/a.rs").map(Vec::as_slice),
+        Some(b"MUST-NOT-DROP".as_slice())
+    );
 
     // Regression: draining an unknown lease token must fail with LeaseNotFound, and
     // acquiring a lease whose `now_tick + ttl_ticks` overflows u64 must fail closed.
