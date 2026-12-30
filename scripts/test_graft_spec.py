@@ -534,21 +534,112 @@ def check_consumer(module, rows):
                 raise ValueError(f"{isa} layout {lname} differs from the registry")
 
 
-def _strip_rust_block_comments(text):
-    """Replace Rust block comments /* ... */ with spaces while preserving line count and // comments."""
-    def _repl(match):
-        tok = match.group(0)
+_RUST_LEX_START = re.compile(
+    r"//[^\n]*|/\*|(?<![A-Za-z0-9_])[bc]?r#*\"|(?<![A-Za-z0-9_])[bc]?\"|'"
+)
+_RUST_BLOCK_TOKEN = re.compile(r"/\*|\*/")
+_RUST_STR_TOKEN = re.compile(r'\\.|"', re.S)
+
+
+def _lex_rust(text, *, strip_line_comments=False, strip_strings=False):
+    """Single-pass Rust lexer preserving line counts across comments, strings, and char literals.
+
+    Handles nested block comments (`/* /* ... */ */`), line comments (`// ...`),
+    raw/byte/C strings (`"..."`, `b"..."`, `c"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`),
+    and char/byte-char literals so string contents like `"/*"` or `"//"` can never hide code.
+    """
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        m = _RUST_LEX_START.search(text, i)
+        if m is None:
+            out.append(text[i:])
+            break
+        if m.start() > i:
+            out.append(text[i:m.start()])
+        tok = m.group(0)
         if tok.startswith("//"):
-            return tok
-        return "\n" * tok.count("\n") or " "
-    return re.sub(r"//[^\n]*|/\*.*?\*/", _repl, text, flags=re.S)
+            if not strip_line_comments:
+                out.append(tok)
+            i = m.end()
+        elif tok == "/*":
+            depth = 1
+            pos = m.end()
+            while depth > 0:
+                bm = _RUST_BLOCK_TOKEN.search(text, pos)
+                if bm is None:
+                    pos = n
+                    break
+                depth += 1 if bm.group(0) == "/*" else -1
+                pos = bm.end()
+            newlines = text.count("\n", m.start(), pos)
+            out.append("\n" * newlines if newlines else " ")
+            i = pos
+        elif tok.endswith('"') and "r" in tok:
+            end_seq = '"' + ("#" * tok.count("#"))
+            end_pos = text.find(end_seq, m.end())
+            pos = n if end_pos == -1 else end_pos + len(end_seq)
+            if strip_strings:
+                out.append("\n" * text.count("\n", m.start(), pos) + " ")
+            else:
+                out.append(text[m.start():pos])
+            i = pos
+        elif tok.endswith('"'):
+            pos = m.end()
+            while pos < n:
+                sm = _RUST_STR_TOKEN.search(text, pos)
+                if sm is None:
+                    pos = n
+                    break
+                pos = sm.end()
+                if sm.group(0) == '"':
+                    break
+            if strip_strings:
+                out.append("\n" * text.count("\n", m.start(), pos) + " ")
+            else:
+                out.append(text[m.start():pos])
+            i = pos
+        else:
+            # Single quote: escaped char literal (`'\''`, `'\\'`, `'\x41'`, `'\u{1234}'`),
+            # simple char literal (`'a'`), or lifetime (`'static`).
+            end_start = m.end()
+            if end_start + 1 < n and text[end_start] == "\\" and text[end_start + 1] != "\n":
+                j = text.find("'", end_start + 2)
+                nl = text.find("\n", end_start)
+                if j != -1 and (nl == -1 or j < nl):
+                    out.append(" " if strip_strings else text[m.start():j + 1])
+                    i = j + 1
+                    continue
+            elif end_start + 1 < n and text[end_start + 1] == "'" and text[end_start] != "\n":
+                out.append(" " if strip_strings else text[m.start():end_start + 2])
+                i = end_start + 2
+                continue
+            out.append("'")
+            i = end_start
+    return "".join(out)
+
+
+def _strip_rust_block_comments(text):
+    """Replace Rust block comments /* ... */ (including nested) while preserving line count and // comments."""
+    return _lex_rust(text, strip_line_comments=False, strip_strings=False)
+
+
+def _strip_rust_code(text):
+    """Strip Rust comments (// and nested /* ... */) and string/char literals while preserving line count."""
+    return _lex_rust(text, strip_line_comments=True, strip_strings=True)
 
 
 def consumer_bypasses(text):
     """Every way Tier 0 could hold an ABI value, mask, or record layout outside the generated tables."""
     unblocked = _strip_rust_block_comments(text)
-    found = [f"line {i}: {m[1]}" for i, line in enumerate(unblocked.splitlines(), 1)
-             if (m := re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+(\w+)\s*:", line)) and ABI_NAME.match(m[1])]
+    uncommented = _lex_rust(text, strip_line_comments=True, strip_strings=False)
+    code_only = _strip_rust_code(text)
+    found = [
+        f"line {i}: {m[1]}"
+        for i, line in enumerate(code_only.splitlines(), 1)
+        for m in re.finditer(r"(?<![A-Za-z0-9_])const\s+(\w+)\s*:", line)
+        if ABI_NAME.match(m[1])
+    ]
     found += [f"line {i}: numbered dispatch" for i, line in enumerate(unblocked.splitlines(), 1)
               if re.search(r"TargetIsa::(?:X86_64|Aarch64)\s*,\s*\d", line)]
     inline_layout_patterns = (
@@ -560,8 +651,7 @@ def consumer_bypasses(text):
         (r"\bpair_bytes\s*=\s*\[\s*0u8\s*;\s*8\s*\]", "inline pipefd_pair buffer size"),
         (r"\bpair_bytes\[\s*(?:0\.\.4|4\.\.8)\s*\]", "inline pipefd_pair slice"),
     )
-    for i, line in enumerate(unblocked.splitlines(), 1):
-        code = line.split("//", 1)[0]
+    for i, code in enumerate(code_only.splitlines(), 1):
         for pattern, label in inline_layout_patterns:
             if re.search(pattern, code):
                 found.append(f"line {i}: {label}")
@@ -571,7 +661,7 @@ def consumer_bypasses(text):
                    "linux_abi::x86_64::layout::utsname", "linux_abi::aarch64::layout::utsname",
                    "linux_abi::x86_64::layout::iovec", "linux_abi::aarch64::layout::iovec",
                    "linux_abi::x86_64::layout::pipefd_pair", "linux_abi::aarch64::layout::pipefd_pair"):
-        if needle not in text:
+        if needle not in uncommented:
             found.append(f"missing {needle}")
     return found
 
@@ -579,10 +669,12 @@ def consumer_bypasses(text):
 def boot_file_bypasses(label, text):
     """Scan one fos-boot source file for handwritten Linux ABI constants or numbered syscall tables."""
     unblocked = _strip_rust_block_comments(text)
+    code_only = _strip_rust_code(text)
     found = [
         f"{label}:{i}: {m[1]}"
-        for i, line in enumerate(unblocked.splitlines(), 1)
-        if (m := re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+(\w+)\s*:", line)) and ABI_NAME.match(m[1])
+        for i, line in enumerate(code_only.splitlines(), 1)
+        for m in re.finditer(r"(?<![A-Za-z0-9_])const\s+(\w+)\s*:", line)
+        if ABI_NAME.match(m[1])
     ]
     found += [
         f"{label}:{i}: numbered dispatch"
@@ -591,14 +683,14 @@ def boot_file_bypasses(label, text):
     ]
     found += [
         f"{label}:{i}: handwritten LinuxSyscall enum"
-        for i, line in enumerate(unblocked.splitlines(), 1)
-        if re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+LinuxSyscall\b", line)
+        for i, line in enumerate(code_only.splitlines(), 1)
+        if re.search(r"\benum\s+LinuxSyscall\b", line)
     ]
     if label in ("calls.rs", "console.rs", "wait_calls.rs", "signal_calls.rs", "nucleus/signal.rs",
                  "nucleus.rs"):
         # A cfg(test) item can be followed by production code. Keep all
         # lines, including continuations of a type or a slice expression.
-        code = re.sub(r"//[^\n]*", "", unblocked)
+        code = code_only
         if label == "nucleus.rs":
             rules = (
                 (r"\bfrom_timespec\s*\([^;{}]*?\+\s*16(?:_?usize)?\b", "handwritten timespec size"),
@@ -619,14 +711,16 @@ def boot_file_bypasses(label, text):
 
 def stat_bypasses(text):
     """fos-k2d41: the lab and fos-boot have `struct stat` and `struct statx` written in one place, from the generated layouts."""
+    uncommented = _lex_rust(text, strip_line_comments=True, strip_strings=False)
     needles = ("linux_abi::x86_64::{layout::stat as at,", "linux_abi::aarch64::{layout::stat as at,")
-    return boot_file_bypasses("stat_calls.rs", text) + [f"missing {needle}" for needle in needles if needle not in text]
+    return boot_file_bypasses("stat_calls.rs", text) + [f"missing {needle}" for needle in needles if needle not in uncommented]
 
 
 def wait_bypasses(text):
     """fos-6ne5g: the same for `struct epoll_event`, whose fields are at other places on each ISA."""
+    uncommented = _lex_rust(text, strip_line_comments=True, strip_strings=False)
     needles = [f" {isa}::layout::epoll_event::{{DATA_OFFSET, EVENTS_OFFSET, STRIDE}}" for isa in ARCHES]
-    return boot_file_bypasses("wait_calls.rs", text) + [f"missing {needle}" for needle in needles if needle not in text]
+    return boot_file_bypasses("wait_calls.rs", text) + [f"missing {needle}" for needle in needles if needle not in uncommented]
 
 
 def boot_consumer_bypasses(src_dir=BOOT_SRC, *, nucleus_override=None):
@@ -656,6 +750,8 @@ def boot_consumer_bypasses(src_dir=BOOT_SRC, *, nucleus_override=None):
         text = nucleus_override if (nucleus_override is not None and path == BOOT_NUCLEUS) else path.read_text(encoding="utf-8")
         found.extend(boot_file_bypasses(path.relative_to(src_dir).as_posix(), text))
     nucleus_text = nucleus_override if nucleus_override is not None else BOOT_NUCLEUS.read_text(encoding="utf-8")
+    nucleus_uncommented = _lex_rust(nucleus_text, strip_line_comments=True, strip_strings=False)
+    nucleus_code = _strip_rust_code(nucleus_text)
     for needle in (
         "fos_nucleus_region::graft_tier0::linux_abi",
         "linux_abi::x86_64::lookup(nr)",
@@ -668,11 +764,11 @@ def boot_consumer_bypasses(src_dir=BOOT_SRC, *, nucleus_override=None):
         "linux_abi::aarch64::audit::AUDIT_ARCH",
         "landlock_access_fs::{",
     ):
-        if needle not in nucleus_text:
+        if needle not in nucleus_uncommented:
             found.append(f"missing {needle}")
     # fos-o8r8d: every Landlock FS right must come from generated landlock_access_fs::{...}
     # and no locally renamed handwritten const may feed linux_landlock_check_path.
-    ll_import_match = re.search(r"landlock_access_fs::\{([^}]*)\}", nucleus_text, re.S)
+    ll_import_match = re.search(r"landlock_access_fs::\{([^}]*)\}", nucleus_code, re.S)
     ll_import_body = ll_import_match.group(1) if ll_import_match else ""
     for ll_name in constant_probe.LANDLOCK_ACCESS_FS:
         if not re.search(rf"\b{ll_name}\b", ll_import_body):
@@ -685,7 +781,7 @@ def boot_consumer_bypasses(src_dir=BOOT_SRC, *, nucleus_override=None):
         r"|\b[0-9][0-9_]*(?:[ui](?:8|16|32|64|128|size))?\b"
         r"|\b[A-Za-z_][A-Za-z0-9_]*\b"
     )
-    for m in re.finditer(r"linux_landlock_check_path\s*\(([^;]+?)\)\s*(?:\?|\{|$)", nucleus_text, re.S):
+    for m in re.finditer(r"linux_landlock_check_path\s*\(([^;]+?)\)\s*(?:\?|\{|$)", nucleus_code, re.S):
         body = m.group(1)
         if "proc:" in body or "needed:" in body:
             continue
@@ -703,8 +799,8 @@ def boot_consumer_bypasses(src_dir=BOOT_SRC, *, nucleus_override=None):
                 start = idx + 1
         parts.append(body[start:].strip())
         if len(parts) >= 4:
-            needed_expr = re.sub(r"//[^\n]*", "", _strip_rust_block_comments(parts[3]))
-            line_no = nucleus_text[:m.start()].count("\n") + 1
+            needed_expr = parts[3]
+            line_no = nucleus_code[:m.start()].count("\n") + 1
             for tok in ll_token_re.findall(needed_expr):
                 if not allowed_ll_ident.fullmatch(tok):
                     found.append(f"nucleus.rs:{line_no}: non-generated landlock right {tok}")
@@ -885,12 +981,49 @@ PROBE_C = ROOT / "scripts/probe_linux_stat_raw.c"
 ALLOWED_PROBE_C_INCLUDES = frozenset({"<stddef.h>", "<stdint.h>", "<stdlib.h>", "<string.h>"})
 
 
+def _strip_c_comments(source_text):
+    """Strip C // and /* ... */ comments outside string/char literals while preserving newlines."""
+    out = []
+    i, n = 0, len(source_text)
+    while i < n:
+        ch = source_text[i]
+        nxt = source_text[i + 1] if i + 1 < n else ""
+        if ch in ('"', "'"):
+            quote = ch
+            start = i
+            i += 1
+            while i < n:
+                if source_text[i] == "\\":
+                    i += 2
+                    continue
+                if source_text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            out.append(source_text[start:i])
+            continue
+        if ch == "/" and nxt == "/":
+            while i < n and source_text[i] != "\n":
+                i += 1
+            out.append(" ")
+            continue
+        if ch == "/" and nxt == "*":
+            end_pos = source_text.find("*/", i + 2)
+            chunk = source_text[i:] if end_pos == -1 else source_text[i:end_pos + 2]
+            out.append("\n" * chunk.count("\n") if "\n" in chunk else " ")
+            i = n if end_pos == -1 else end_pos + 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def compiled_probe_violations(source_text):
     """Audit the compiled stat probe for clean-room compliance: no composite types, ISO C11 headers only."""
-    # Apply C translation phase 2 line-splicing before stripping // and /* ... */ in one left-to-right pass
-    # so `// /*\n#include <sys/stat.h>\n// */` or `#\\\ninclude` cannot erase or hide real C code.
+    # Apply C translation phase 2 line-splicing before stripping comments outside string/char literals
+    # so `// /*`, `"/*"\n#include <sys/stat.h>\n/* */`, or `#\\\ninclude` cannot erase or hide real C code.
     spliced = re.sub(r"\\\r?\n", "", source_text)
-    stripped = re.sub(r"//[^\n]*|/\*.*?\*/", " ", spliced, flags=re.S)
+    stripped = _strip_c_comments(spliced)
     found = []
     if re.search(r"\b(?:struct|union)\b", stripped):
         found.append("composite_type_forbidden")
@@ -1415,6 +1548,8 @@ class GraftSpec(unittest.TestCase):
             ("\n#include <sys/syscall.h>\n", "forbidden_include:<sys/syscall.h>"),
             ("\n#include <linux/stat.h>\n", "forbidden_include:<linux/stat.h>"),
             ("\n// /*\n#include <sys/stat.h>\nstruct stat s;\n// */\n", "forbidden_include:<sys/stat.h>"),
+            ('\nconst char *s = "/*";\n#include <sys/stat.h>\nstruct stat st;\n/* */\n', "forbidden_include:<sys/stat.h>"),
+            ('\nconst char *s = "/*";\nstruct stat st;\n/* */\n', "composite_type_forbidden"),
             ("\n#\\\ninclude <linux/stat.h>\n", "forbidden_include:<linux/stat.h>"),
             ("\nstr\\\nuct hidden { int x; };\n", "composite_type_forbidden"),
         ):
@@ -1826,6 +1961,9 @@ class GraftSpec(unittest.TestCase):
         self.assertEqual(consumer_bypasses(text), [])
         for injected, needle in (("\npub const EPERM: i64 = 1;\n", "EPERM"),
                                  ("\n/* inline */ const EPERM: i64 = 1;\n", "EPERM"),
+                                 ("\n#[allow(dead_code)] const EPERM: i64 = 1;\n", "EPERM"),
+                                 ('\nlet _ = "/*";\nconst EPERM: i64 = 1;\n/* end */\n', "EPERM"),
+                                 ('\nlet _ = "//"; let accmode = flags & 3;\n', "inline O_ACCMODE mask"),
                                  ("\nconst SYS_EXIT_AARCH64: u64 = 93;\n", "SYS_EXIT_AARCH64"),
                                  ("\npub(crate) const POLLRDNORM: u32 = 0x40;\n", "POLLRDNORM"),
                                  ("\n// (TargetIsa::Aarch64, 94) => exit\n", "numbered dispatch"),
@@ -1839,11 +1977,16 @@ class GraftSpec(unittest.TestCase):
                                  ("\npair_bytes[4..8].copy_from_slice(&w_fd.to_le_bytes());\n", "inline pipefd_pair slice")):
             self.assertTrue(any(needle in f for f in consumer_bypasses(text + injected)), needle)
         self.assertTrue(boot_file_bypasses("wait_calls.rs", "let mut wire = [0u8; /* hide */ 16];"))
+        self.assertTrue(boot_file_bypasses("wait_calls.rs", 'let _ = "//"; let mut wire = [0u8; 16];'))
+        self.assertTrue(boot_file_bypasses("wait_calls.rs", 'let _ = "/*"; let mut wire = [0u8; 16]; /* */'))
         self.assertTrue(boot_file_bypasses("nucleus.rs", "/* hide */ const LINUX_EPERM: i64 = 1;"))
+        self.assertTrue(boot_file_bypasses("nucleus.rs", "#[allow(dead_code)] const LINUX_EPERM: i64 = 1;"))
+        self.assertTrue(boot_file_bypasses("nucleus.rs", "#[allow(dead_code)] enum LinuxSyscall { Read }"))
+        self.assertEqual(boot_file_bypasses("nucleus.rs", "/* outer /* inner */ const LINUX_EPERM: i64 = 1; */"), [])
         for removed in ("linux_abi::aarch64::lookup(nr)", "O_ACCMODE",
                         "linux_abi::aarch64::layout::utsname", "linux_abi::aarch64::layout::iovec",
                         "linux_abi::aarch64::layout::pipefd_pair"):
-            bypass = text.replace(removed, "/* removed */")
+            bypass = text.replace(removed, f"/* {removed} */")
             self.assertIn(f"missing {removed}", consumer_bypasses(bypass))
         text = STAT_CALLS.read_text()
         self.assertEqual(stat_bypasses(text), [])
@@ -2065,7 +2208,7 @@ class GraftSpec(unittest.TestCase):
             "wait_calls::answer(",
             "landlock_access_fs::{",
         ):
-            hits = boot_consumer_bypasses(nucleus_override=text.replace(removed, "0"))
+            hits = boot_consumer_bypasses(nucleus_override=text.replace(removed, f"/* {removed} */"))
             self.assertIn(f"missing {removed}", hits)
         # fos-o8r8d: a handwritten Landlock constant returning under a DIFFERENT local name
         # (both replacing a generated import AND feeding linux_landlock_check_path directly) is caught!

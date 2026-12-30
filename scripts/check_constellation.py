@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 import tomllib
@@ -1068,11 +1069,21 @@ def check_linked_closure(
         if isinstance(blake3, dict) and not blake3.get("optional") and isinstance(blake3.get("features"), list)
         else []
     )
-    folder = manifest.parent
-    while not (folder / "Cargo.lock").is_file() and folder != workspace_root:
+    resolved_root = workspace_root.resolve()
+    folder = manifest.parent.resolve()
+    while not (folder / "Cargo.lock").exists() and folder != resolved_root and folder != folder.parent:
         folder = folder.parent
+    cargo_lock = folder / "Cargo.lock"
+    if cargo_lock.is_symlink():
+        return [
+            make_error(
+                "ForbiddenSymlink",
+                f"Symlinked Cargo.lock refused for linked closure {rel_manifest}: {cargo_lock}",
+                manifest=rel_manifest,
+                path=str(cargo_lock),
+            )
+        ], {}
     try:
-        cargo_lock = folder / "Cargo.lock"
         content = cargo_lock.read_bytes()
         packages = tomllib.loads(content.decode("utf-8"))["package"]
         # Without a lock file of its own, a crate outside the workspace would find that of the root.
@@ -1110,8 +1121,19 @@ def check_linked_closure(
                 raptorq.append({"consumer": user, "crate": "asupersync", "source": "asupersync-builtin"})
         if source.startswith("git+"):
             url, _, revision = source.partition("#")
-            project = url.partition("?")[0].rstrip("/").rpartition("/")[2].removesuffix(".git")
+            clean_url = url.removeprefix("git+").partition("?")[0].rstrip("/").removesuffix(".git")
+            project = clean_url.rpartition("/")[2]
             revisions.setdefault(project, set()).add(revision)
+            if not project or clean_url.lower() != f"https://github.com/dicklesworthstone/{project.lower()}":
+                errors.append(
+                    make_error(
+                        "UntrustedGitSource",
+                        f"{rel_manifest} resolves {package['name']!r} from untrusted git repository {clean_url!r}",
+                        manifest=rel_manifest,
+                        project=project,
+                        source=clean_url,
+                    )
+                )
 
     admitted = {
         proj.get("id"): proj.get("admitted_commit") for proj in lock_data.get("project", []) if isinstance(proj, dict)
@@ -1137,7 +1159,8 @@ def check_linked_closure(
     for package in packages:
         needs.setdefault(package["name"], set()).update(dep.split(" ")[0] for dep in package.get("dependencies", []))
     excused = {"iana-time-zone-haiku"}
-    if "pure" in blake3_features:
+    blake3_count = sum(1 for package in packages if package.get("name") == "blake3")
+    if "pure" in blake3_features and blake3_count == 1:
         excused.add("blake3")
     # The shortest way from the crate to each of the others, to show how the compiler got in.
     ways = {str(name): [str(name)]}
@@ -1175,6 +1198,9 @@ def check_linked_closure(
         errors.extend(check_image_convergence(profile, lock_data))
     return errors, {
         "manifest": rel_manifest,
+        "cargo_lock": str(cargo_lock.resolve().relative_to(resolved_root))
+        if cargo_lock.resolve().is_relative_to(resolved_root)
+        else str(cargo_lock),
         "cargo_lock_sha256": hashlib.sha256(content).hexdigest(),
         "packages": len(packages),
         "asupersync": sorted({f"{entry['version']} {entry['source']}" for entry in asupersync}),
@@ -1228,13 +1254,53 @@ def scan_workspace_manifests(
     declared_linked_norm = {_norm_crate_name(x) for x in declared_linked}
 
     manifests: list[Path] = []
+    all_locks: list[Path] = []
     skip_dirs = {".git", "target", ".beads", ".venv", "node_modules"}
-    for candidate in sorted(workspace_root.rglob("Cargo.toml")):
-        rel_parts = candidate.relative_to(workspace_root).parts
-        if any(part in skip_dirs for part in rel_parts[:-1]):
-            continue
-        if candidate.is_file():
-            manifests.append(candidate)
+    for dirpath, dirnames, filenames in os.walk(workspace_root, followlinks=False):
+        dir_p = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            if dname in skip_dirs:
+                continue
+            sub = dir_p / dname
+            if sub.is_symlink():
+                errors.append(
+                    make_error(
+                        "ForbiddenSymlink",
+                        f"Symlinked directory refused under workspace root: {sub.relative_to(workspace_root)}",
+                        path=str(sub.relative_to(workspace_root)),
+                    )
+                )
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            if fname == "Cargo.toml":
+                cand = dir_p / fname
+                if cand.is_symlink():
+                    errors.append(
+                        make_error(
+                            "ForbiddenSymlink",
+                            f"Symlinked Cargo.toml refused: {cand.relative_to(workspace_root)}",
+                            path=str(cand.relative_to(workspace_root)),
+                        )
+                    )
+                elif cand.is_file():
+                    manifests.append(cand)
+            elif fname == "Cargo.lock":
+                cand_lock = dir_p / fname
+                if cand_lock.is_symlink():
+                    errors.append(
+                        make_error(
+                            "ForbiddenSymlink",
+                            f"Symlinked Cargo.lock refused: {cand_lock.relative_to(workspace_root)}",
+                            path=str(cand_lock.relative_to(workspace_root)),
+                        )
+                    )
+                elif cand_lock.is_file():
+                    all_locks.append(cand_lock)
+    manifests.sort()
+    all_locks.sort()
 
     if not manifests:
         errors.append(
@@ -1285,6 +1351,36 @@ def scan_workspace_manifests(
                                     path=member,
                                 )
                             )
+
+        # Check [package].build, [lib].path, and [[bin]]/[[test]]/[[bench]]/[[example]].path escapes.
+        source_path_specs: list[tuple[str, str]] = []
+        pkg_tbl = parsed.get("package")
+        if isinstance(pkg_tbl, dict) and isinstance(pkg_tbl.get("build"), str) and pkg_tbl["build"].strip():
+            source_path_specs.append(("package.build", pkg_tbl["build"].strip()))
+        lib_tbl = parsed.get("lib")
+        if isinstance(lib_tbl, dict) and isinstance(lib_tbl.get("path"), str) and lib_tbl["path"].strip():
+            source_path_specs.append(("lib.path", lib_tbl["path"].strip()))
+        for arr_key in ("bin", "test", "bench", "example"):
+            arr = parsed.get(arr_key)
+            if isinstance(arr, list):
+                for entry in arr:
+                    if isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"].strip():
+                        source_path_specs.append((f"{arr_key}.path", entry["path"].strip()))
+        for sec_label, raw_src_path in source_path_specs:
+            resolved_src = (manifest.parent / raw_src_path).resolve()
+            try:
+                resolved_src.relative_to(resolved_root)
+            except ValueError:
+                sibling_path_escapes += 1
+                errors.append(
+                    make_error(
+                        "SiblingPathEscape",
+                        f"{rel_manifest} [{sec_label}] points outside workspace via {raw_src_path!r}",
+                        manifest=rel_manifest,
+                        section=sec_label,
+                        path=raw_src_path,
+                    )
+                )
 
         for section, dep_tbl in _iter_manifest_dep_tables(parsed):
             for dep_key, spec in sorted(dep_tbl.items()):
@@ -1357,12 +1453,48 @@ def scan_workspace_manifests(
 
     closures = []
     cross_asupersync: dict[str, list[str]] = {}
+    checked_locks: set[str] = set()
     for manifest in linking_manifests:
         closure_errors, closure = check_linked_closure(manifest, workspace_root, lock_data)
         errors.extend(closure_errors)
         closures.append(closure)
+        if isinstance(closure.get("cargo_lock"), str):
+            checked_locks.add(closure["cargo_lock"])
         for line in closure.get("asupersync", []):
             cross_asupersync.setdefault(line, []).append(str(closure.get("manifest", manifest)))
+
+    # Doctrine C2 applies to EVERY Cargo.lock in the workspace, not only suite-linking manifests.
+    for lock_path in all_locks:
+        rel_lock = str(lock_path.relative_to(workspace_root))
+        if rel_lock in checked_locks:
+            continue
+        try:
+            lock_pkgs = tomllib.loads(lock_path.read_text(encoding="utf-8")).get("package", [])
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            errors.append(
+                make_error(
+                    "MalformedCargoLock",
+                    f"Failed to parse {rel_lock}: {exc}",
+                    path=rel_lock,
+                )
+            )
+            continue
+        if isinstance(lock_pkgs, list):
+            for pkg_name in sorted(
+                {
+                    p["name"]
+                    for p in lock_pkgs
+                    if isinstance(p, dict) and isinstance(p.get("name"), str) and _is_tokio_crate(p["name"])
+                }
+            ):
+                errors.append(
+                    make_error(
+                        "ForbiddenTokioDependency",
+                        f"{rel_lock} resolves forbidden Tokio-ecosystem crate {pkg_name!r} (Doctrine C2)",
+                        manifest=rel_lock,
+                        crate=pkg_name,
+                    )
+                )
 
     if len(cross_asupersync) > 1:
         errors.append(
@@ -2241,6 +2373,13 @@ def build_ucr19_report(lock_data: dict[str, Any], stats: dict[str, Any]) -> dict
 
 def _load_json_probe(path: Path, label: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Load a JSON probe file; return (data, unavailable_error)."""
+    if path.is_symlink():
+        return None, make_error(
+            "ForbiddenSymlink",
+            f"Symlinked {label} file refused: {path}",
+            path=str(path),
+            probe=label,
+        )
     if not path.is_file():
         return None, make_error(
             "MissingProbeFile",
@@ -2357,30 +2496,30 @@ def run_cli(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    # Check required inputs exist (exit 2 = did-not-run / unavailable).
+    # Check required inputs exist and are non-symlinks (exit 2 = did-not-run / unavailable).
     unavailable_errors: list[dict[str, Any]] = []
-    if not args.lock.is_file():
+    if args.lock.is_symlink() or not args.lock.is_file():
         unavailable_errors.append(
-            make_error("MissingLockFile", f"Lock file not found: {args.lock}", path=str(args.lock))
+            make_error("MissingLockFile", f"Lock file not found or symlinked: {args.lock}", path=str(args.lock))
         )
-    if not args.plan.is_file():
+    if args.plan.is_symlink() or not args.plan.is_file():
         unavailable_errors.append(
-            make_error("MissingPlanFile", f"Plan file not found: {args.plan}", path=str(args.plan))
+            make_error("MissingPlanFile", f"Plan file not found or symlinked: {args.plan}", path=str(args.plan))
         )
-    if not args.workspace_root.is_dir():
+    if args.workspace_root.is_symlink() or not args.workspace_root.is_dir():
         unavailable_errors.append(
             make_error(
                 "MissingWorkspaceRoot",
-                f"Workspace root directory not found: {args.workspace_root}",
+                f"Workspace root directory not found or symlinked: {args.workspace_root}",
                 path=str(args.workspace_root),
             )
         )
 
-    if args.baseline_lock is not None and not args.baseline_lock.is_file():
+    if args.baseline_lock is not None and (args.baseline_lock.is_symlink() or not args.baseline_lock.is_file()):
         unavailable_errors.append(
             make_error(
                 "MissingBaselineLockFile",
-                f"Baseline lock file not found: {args.baseline_lock}",
+                f"Baseline lock file not found or symlinked: {args.baseline_lock}",
                 path=str(args.baseline_lock),
             )
         )

@@ -274,7 +274,8 @@ def strip_rust_comments_and_strings(src):
             out.append(" ")
             continue
         # Raw string literal r#"..."#, br#"..."#, or cr#"..."#
-        if ch == "r" or (ch in ("b", "c") and nxt == "r"):
+        prev_ident = i > 0 and (src[i - 1].isalnum() or src[i - 1] == "_")
+        if not prev_ident and (ch == "r" or (ch in ("b", "c") and nxt == "r")):
             j = i + (2 if ch in ("b", "c") else 1)
             hashes = 0
             while j < n and src[j] == "#":
@@ -292,7 +293,7 @@ def strip_rust_comments_and_strings(src):
                 i = end_pos + len(end_seq)
                 continue
         # Normal, byte, or C string literal.
-        if ch == '"' or (ch in ("b", "c") and nxt == '"'):
+        if ch == '"' or (not prev_ident and ch in ("b", "c") and nxt == '"'):
             i += 2 if ch in ("b", "c") else 1
             while i < n:
                 if src[i] == "\\":
@@ -328,29 +329,49 @@ def strip_rust_comments_and_strings(src):
     return "".join(out)
 
 
-def scan_crate_unsafe_sites(root, pkg_dir):
-    """Lexical scan of production src/**/*.rs files for real `unsafe` keyword occurrences."""
+def scan_crate_unsafe_sites(root, pkg_dir, extra_rs=()):
+    """Lexical scan of production src/**/*.rs, build.rs, and custom lib/bin paths for real `unsafe`."""
     src_dir = pkg_dir / "src"
-    if src_dir.is_symlink():
-        return [], [f"{src_dir.relative_to(root).as_posix()}: symlink-escaped source directory"]
-    if not src_dir.is_dir():
-        return [], []
     sites = []
     symlink_defects = []
     rs_files = []
-    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
-        dir_p = Path(dirpath)
-        kept_dirs = []
-        for dname in sorted(dirnames):
-            sub = dir_p / dname
-            if sub.is_symlink():
-                symlink_defects.append(f"{sub.relative_to(root).as_posix()}: symlink-escaped source directory")
+    if src_dir.is_symlink():
+        symlink_defects.append(f"{src_dir.relative_to(root).as_posix()}: symlink-escaped source directory")
+    elif src_dir.is_dir():
+        for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+            dir_p = Path(dirpath)
+            kept_dirs = []
+            for dname in sorted(dirnames):
+                sub = dir_p / dname
+                if sub.is_symlink():
+                    symlink_defects.append(f"{sub.relative_to(root).as_posix()}: symlink-escaped source directory")
+                else:
+                    kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+            for fname in sorted(filenames):
+                if fname.endswith(".rs"):
+                    rs_files.append(dir_p / fname)
+    # Also cover default build.rs and any manifest-declared [package].build / [lib].path / [[bin]].path.
+    seen_rs = {p for p in rs_files}
+    candidates = [pkg_dir / "build.rs"]
+    for rel_path in extra_rs:
+        candidates.append(pkg_dir / rel_path)
+    for cand in candidates:
+        if cand in seen_rs:
+            continue
+        if cand.is_symlink():
+            try:
+                label = cand.relative_to(root).as_posix()
+            except ValueError:
+                label = str(cand)
+            symlink_defects.append(f"{label}: symlink-escaped source file")
+            seen_rs.add(cand)
+        elif cand.exists():
+            if not local_file(root, cand):
+                symlink_defects.append(f"{pkg_dir.relative_to(root).as_posix()}: source path escapes checkout ({cand.name})")
             else:
-                kept_dirs.append(dname)
-        dirnames[:] = kept_dirs
-        for fname in sorted(filenames):
-            if fname.endswith(".rs"):
-                rs_files.append(dir_p / fname)
+                rs_files.append(cand)
+            seen_rs.add(cand)
     for path in sorted(rs_files):
         if path.is_symlink() or not local_file(root, path):
             symlink_defects.append(f"{path.relative_to(root).as_posix()}: symlink-escaped source file")
@@ -561,6 +582,19 @@ def discover_packages(root):
         normal_deps = sorted(base_normal | target_normal)
         dev_deps = sorted(extract_dep_names(data.get("dev-dependencies")) | target_dev)
 
+        extra_rs = []
+        pkg_build = data["package"].get("build")
+        if isinstance(pkg_build, str) and pkg_build.strip():
+            extra_rs.append(pkg_build.strip())
+        lib_tbl = data.get("lib")
+        if isinstance(lib_tbl, dict) and isinstance(lib_tbl.get("path"), str) and lib_tbl["path"].strip():
+            extra_rs.append(lib_tbl["path"].strip())
+        bins_tbl = data.get("bin")
+        if isinstance(bins_tbl, list):
+            for entry in bins_tbl:
+                if isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"].strip():
+                    extra_rs.append(entry["path"].strip())
+
         packages.append(dict(
             name=name,
             rel_dir=rel_dir,
@@ -573,6 +607,7 @@ def discover_packages(root):
             normal_deps=normal_deps,
             target_only_deps=target_only_deps,
             dev_deps=dev_deps,
+            extra_rs=tuple(extra_rs),
         ))
 
     if not packages:
@@ -891,7 +926,7 @@ def check_package_contracts(root, packages, inv_rows, allow_map, ledger_counts, 
                 # Unsafe boundary check against registries/unsafe-crates.toml, unsafe_ledger.toml & src/.
                 ub_val = fields.get("unsafe boundary", "")
                 admitted_rows = allow_map.get(name, [])
-                src_unsafe, src_symlink_defects = scan_crate_unsafe_sites(root, pkg["dir"])
+                src_unsafe, src_symlink_defects = scan_crate_unsafe_sites(root, pkg["dir"], pkg.get("extra_rs", ()))
                 pkg_defects += src_symlink_defects
                 if not admitted_rows:
                     if "admitted(" in ub_val.lower():
@@ -1219,6 +1254,9 @@ def copy_tree(dest):
         contract = pkg_dir / "CONTRACT.md"
         if local_file(ROOT, contract):
             shutil.copy2(contract, dest_pkg / "CONTRACT.md")
+        build_rs = pkg_dir / "build.rs"
+        if local_file(ROOT, build_rs):
+            shutil.copy2(build_rs, dest_pkg / "build.rs")
         src_dir = pkg_dir / "src"
         if src_dir.is_dir():
             for rs in src_dir.rglob("*.rs"):
@@ -1646,6 +1684,25 @@ class SpecTemplate(unittest.TestCase):
         (bad_ws / "Cargo.toml").write_text('[workspace]\nmembers = "crates/lab/fos-seam"\n', "utf-8")
         _, _, _, _, ws_defects = discover_packages(bad_ws)
         self.assertIn("Cargo.toml: malformed workspace members", ws_defects)
+
+        # 9. Unsafe code hidden in build.rs or custom [lib].path outside src/ is caught in non-admitted crates.
+        sneaky = self.tmp.parent / "sneaky-build-rs"
+        copy_tree(sneaky)
+        (sneaky / "crates/tools/fos-sh/build.rs").write_text("fn main() { unsafe {} }\n", "utf-8")
+        alt_dir = sneaky / "crates/tools/fos-utils/alt"
+        alt_dir.mkdir()
+        (alt_dir / "lib.rs").write_text("pub fn bad() { unsafe {} }\n", "utf-8")
+        utils_toml = sneaky / "crates/tools/fos-utils/Cargo.toml"
+        utils_toml.write_text(utils_toml.read_text("utf-8") + '\n[lib]\npath = "alt/lib.rs"\n', "utf-8")
+        _, sneaky_defects = check_tree(sneaky)
+        self.assertTrue(
+            any("crates/tools/fos-sh: unledgered unsafe boundary in non-admitted crate (crates/tools/fos-sh/build.rs:1)" in d for d in sneaky_defects),
+            sneaky_defects,
+        )
+        self.assertTrue(
+            any("crates/tools/fos-utils: unledgered unsafe boundary in non-admitted crate (crates/tools/fos-utils/alt/lib.rs:1)" in d for d in sneaky_defects),
+            sneaky_defects,
+        )
 
 
 if __name__ == "__main__":

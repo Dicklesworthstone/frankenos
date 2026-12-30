@@ -370,6 +370,55 @@ class Gov03UnitTests(unittest.TestCase):
             errors, _ = cc.scan_workspace_manifests(ws, lock_data)
             self.assertEqual([(error["code"], error["chain"]) for error in errors], [("CBuildPath", way) for way in STACKER_WAYS])
 
+    def test_non_suite_lock_tokio_git_origin_blake3_dup_and_symlink_refusal(self) -> None:
+        lock_data = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))
+
+        # 1. Transitive tokio in a NON-suite crate's Cargo.lock (fos-utils) is caught.
+        with tempfile.TemporaryDirectory(prefix="fos-gov03-nonsuite-") as td:
+            ws = copy_minimal_workspace(Path(td))
+            utils_lock = ws / "crates" / "tools" / "fos-utils" / "Cargo.lock"
+            utils_lock.write_text(
+                utils_lock.read_text(encoding="utf-8")
+                + '\n[[package]]\nname = "tokio-util"\nversion = "0.7.12"\n',
+                encoding="utf-8",
+            )
+            # Also inject [package] build = "../../outside.rs" escape and a symlinked dir.
+            utils_toml = ws / "crates" / "tools" / "fos-utils" / "Cargo.toml"
+            utils_toml.write_text(
+                utils_toml.read_text(encoding="utf-8").replace(
+                    "[package]\n", '[package]\nbuild = "../../../../outside-build.rs"\n', 1
+                ),
+                encoding="utf-8",
+            )
+            outside_dir = Path(td) / "outside_dir"
+            outside_dir.mkdir()
+            (ws / "crates" / "tools" / "linked_crate").symlink_to(outside_dir)
+            errs, _ = cc.scan_workspace_manifests(ws, lock_data)
+            codes = {e["code"] for e in errs}
+            self.assertIn("ForbiddenTokioDependency", codes)
+            self.assertIn("SiblingPathEscape", codes)
+            self.assertIn("ForbiddenSymlink", codes)
+
+        # 2. Duplicate blake3 version in Cargo.lock cannot piggyback on pure, and spoofed git host is refused.
+        with tempfile.TemporaryDirectory(prefix="fos-gov03-git-blake3-") as td:
+            ws = copy_minimal_workspace(Path(td))
+            atlas_lock = ws / "crates" / "services" / "atlasd" / "Cargo.lock"
+            raw = atlas_lock.read_text(encoding="utf-8")
+            spoofed = raw.replace(
+                "git+https://github.com/Dicklesworthstone/frankensqlite",
+                "git+https://evil.example/attacker/frankensqlite",
+                1,
+            )
+            self.assertNotEqual(spoofed, raw)
+            spoofed += '\n[[package]]\nname = "blake3"\nversion = "0.3.8"\ndependencies = [\n "cc",\n]\n'
+            atlas_lock.write_text(spoofed, encoding="utf-8")
+            errs, _ = cc.check_linked_closure(
+                ws / "crates" / "services" / "atlasd" / "Cargo.toml", ws, lock_data
+            )
+            codes = {e["code"] for e in errs}
+            self.assertIn("UntrustedGitSource", codes)
+            self.assertIn("CBuildPath", codes)
+
 
 # ---------------------------------------------------------------------------
 # E2E harness helpers
