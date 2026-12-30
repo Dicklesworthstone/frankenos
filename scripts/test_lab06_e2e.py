@@ -531,6 +531,28 @@ class Lab06UnitTests(unittest.TestCase):
         # It is part of it if a branch leads there, or if a BR, whose targets the code does not show, may.
         self.assertEqual(behind(cbz, bl(7, 9), ret, *deep), 16 + 16 + 96 * 1024)
         self.assertEqual(behind(br, bl(7, 9), ret, *deep), 16 + 16 + 96 * 1024)
+        adr, to_x9, push_64, pop_64 = 0x1000000A, 0x9100013F, 0xD10103FF, 0x910103FF  # ADR X10, .; MOV SP, X9
+
+        def body(*words: int) -> int:
+            """The entry calls a function that pushes 16 and goes on with `words`, from word 5."""
+            return frame.stack_depth(pe([push_pair, bl(1, 4), ret, 0, push_lr, *words, ret]))[0] - 16
+
+        # What is pushed after a call counts too, and what one way pops is still pushed on the other one.
+        self.assertEqual(body(bl(5, 7), push_64), 16 + 64)
+        self.assertEqual(body(push_64, 0xB4000068, pop_64, ret, push_64), 16 + 64 + 64)  # CBZ X8, three words on
+        # Behind a BR without an ADR each place that no branch leads to starts with nothing pushed.
+        self.assertEqual(body(br, push_64, br, push_64), 64)
+        self.assertEqual(body(br, push_64, ret, push_64), 64)
+        self.assertEqual(body(push_64, cbz, br, push_64), 16 + 64 + 64)
+        self.assertEqual(body(push_64, 0x14000002, br, push_64), 16 + 64 + 64)  # B two words on
+        self.assertEqual(body(adr, br, push_64), 16 + 64)
+        # Such a place may go to another stack. All other code may not, also behind a call or a jump table.
+        self.assertEqual(body(br, to_x9), 16)
+        self.assertEqual(body(br, 0xCB2963FF), 16)  # SUB SP, SP, X9
+        self.assertEqual(body(br, adr, br, to_x9), 16)
+        for words in ((nop, to_x9), (bl(5, 7), to_x9), (adr, br, to_x9), (adr, br, br, to_x9)):
+            with self.assertRaisesRegex(ValueError, "register-sized"):
+                body(*words)
         # What the bound cannot cover is refused, never undercounted.
         for words, message in (
             (program([push_lr, 0xCB2963FF]), "register-sized"),  # SUB SP, SP, X9

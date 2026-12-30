@@ -713,9 +713,12 @@ def _arm64_code(efi, roots=()):
     (a tail call, counted as a call). One ends at the next, or at the first RET, B, BRK or UDF that
     no branch of its own leads past: what follows is a function that only a pointer reaches, and
     not part of the one in front of it. After a BR, whose targets are not in the code, only the
-    next function ends it. A frame is its prologue's pushes before the first call or
-    branch out: pre-indexed STP/STR to SP, SUB SP, SP, #imm, and the __chkstk-sized
-    SUB SP, SP, X15, UXTX #4 with X15 from MOVZ/MOVK. Raises ValueError for another image."""
+    next function ends it. A frame is the most that its pushes and pops keep at once, wherever they
+    stand: pre-indexed STP/STR to SP, SUB SP, SP, #imm, and the __chkstk-sized
+    SUB SP, SP, X15, UXTX #4 with X15 from MOVZ/MOVK. A BR by a jump table has an ADR in front of it.
+    Behind any other one stands hand-written code, such as a vector table: a place there that no
+    branch leads to is an entry of its own. It starts with nothing pushed, and it may go to another
+    stack. Raises ValueError for another image."""
     def get(at, fmt):
         try:
             return struct.unpack_from("<" + fmt, efi, at)[0]
@@ -769,16 +772,19 @@ def _arm64_code(efi, roots=()):
         starts |= found
     ordered = sorted(starts)
     frames, calls, odd, jumps, takes = {}, {}, {}, set(), {}
+    aimed = {branch(pc, w) if is_b(w) else cond_branch(pc, w) for pc, w in words.items()}
     for n, start in enumerate(ordered):
         if start not in words:
             continue
         end = ordered[n + 1] if n + 1 < len(ordered) else 1 << 64
-        cur, peak, x15, fp, targets, farthest, table = 0, 0, 0, False, set(), start, False
+        cur, peak, x15, fp, targets, farthest, table, entries = 0, 0, 0, False, set(), start, False, False
         pages, taken, near = {}, set(), set()
         i = bisect.bisect_left(addrs, start)
         while i < len(addrs) and addrs[i] < end:
             pc, w = addrs[i], words[addrs[i]]
             i += 1
+            if cur is None:  # behind a block's end
+                cur = 0 if entries and pc not in aimed else peak
             ct = cond_branch(pc, w)
             if ct is not None and start <= ct < end and ct > farthest:
                 farthest = ct
@@ -812,9 +818,9 @@ def _arm64_code(efi, roots=()):
                 elif w == 0xCB2F73FF:  # SUB SP, SP, X15, UXTX #4
                     cur += x15 * 16
                     x15 = 0
-                elif w & 0x7F20001F in (0x4B20001F, 0x0B20001F):
+                elif not entries and w & 0x7F20001F in (0x4B20001F, 0x0B20001F):
                     odd.setdefault(start, f"register-sized stack adjustment at {pc:#x}")  # SP +/- another register
-            if w & 0x7F80001F in (0x1100001F, 0x5100001F):
+            if not entries and w & 0x7F80001F in (0x1100001F, 0x5100001F):
                 rn = (w >> 5) & 31
                 if rn != 31 and not (fp and rn == 29 and (w >> 31) == 1):
                     # MOV/ADD/SUB SP, Xn (except frame-pointer restore)
@@ -822,7 +828,9 @@ def _arm64_code(efi, roots=()):
             peak = max(peak, cur)
             if (is_bl(w) and not chkstk) or (is_b(w) and branch(pc, w) in starts and branch(pc, w) != start):
                 targets.add(branch(pc, w))
-            table |= w & 0xFFFFFC1F == 0xD61F0000  # BR
+            if w & 0xFFFFFC1F == 0xD61F0000:  # BR
+                entries |= not near
+                table, cur = True, None
             if w & 0xFFDFFC1F == 0xD61F0000:  # BR, BLR
                 jumps.add(start)
             # The compiler makes an address of an ADRP and an ADD in one block. A register that is written in
@@ -841,7 +849,7 @@ def _arm64_code(efi, roots=()):
             if _arm64_ends_block(w):
                 if not table and pc >= farthest:
                     break
-                cur = peak
+                cur = None
         # In front of a BR, an ADR is where a jump table counts from.
         frames[start], calls[start], takes[start] = peak, targets, taken if table else taken | near
     return entry, frames, calls, odd, jumps, takes
