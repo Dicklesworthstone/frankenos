@@ -5,6 +5,7 @@
 
 pub mod cx;
 pub mod kernel_profile;
+pub mod ring;
 pub mod several;
 pub mod timer;
 
