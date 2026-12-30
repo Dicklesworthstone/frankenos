@@ -1326,14 +1326,17 @@ fn type_contains_capability_handle<'a>(
 }
 
 const RUST_RESERVED_KEYWORDS: &[&str] = &[
-    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
-    "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut",
-    "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
-    "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final", "macro",
-    "override", "priv", "try", "typeof", "unsized", "virtual", "yield",
+    "_", "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+    "extern", "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod",
+    "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
+    "true", "type", "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final",
+    "macro", "override", "priv", "try", "typeof", "unsized", "virtual", "yield",
 ];
 
 const RESERVED_GENERATED_NAMES: &[&str] = &[
+    "str",
+    "usize",
+    "std",
     "Epistemic",
     "Untrusted",
     "ScalarInt",
@@ -1372,6 +1375,9 @@ const RESERVED_GENERATED_NAMES: &[&str] = &[
     "WIRE_PROTOCOL",
     "generated_ipc_client",
     "is_single_json_object",
+    "scan_root_object",
+    "json_string_at",
+    "NEXT_REQUEST_ID",
 ];
 
 fn check_rust_keyword(
@@ -1463,6 +1469,17 @@ fn validate_rust_codegen_safety(
             .or_insert(("enum", e.span));
         for v in &e.variants {
             check_rust_keyword("enum variant", v, e.span, None, diags);
+            if v == "as_str" {
+                diags.push(Diagnostic {
+                    code: "GeneratedNameCollision",
+                    span: e.span,
+                    method: None,
+                    message: format!(
+                        "enum variant `{}::{v}` collides with generated method `{}::as_str`",
+                        e.name, e.name
+                    ),
+                });
+            }
         }
     }
 
@@ -1512,12 +1529,6 @@ fn validate_rust_codegen_safety(
     }
 
     let multi_service = iface.services.len() > 1;
-    let has_status_method = !multi_service
-        && iface
-            .services
-            .iter()
-            .flat_map(|svc| &svc.methods)
-            .any(|m| m.name == "status");
     let mut seen_stems: BTreeMap<String, String> = BTreeMap::new();
     let mut seen_wire_args: BTreeMap<String, String> = BTreeMap::new();
 
@@ -1567,15 +1578,6 @@ fn validate_rust_codegen_safety(
                         "method `{label}` generates IPC encoder stem `{stem_snake}` which collides with `{first}`"
                     ),
                 });
-            } else if !has_status_method && stem_snake == "status" {
-                diags.push(Diagnostic {
-                    code: "GeneratedNameCollision",
-                    span: m.span,
-                    method: Some(m.name.clone()),
-                    message: format!(
-                        "method `{label}` generates IPC encoder `encode_status_ipc_frame` which collides with the built-in status helper"
-                    ),
-                });
             }
             let wire_args_name = format!("{}WireArgs", pascal_case_stem(&stem_snake));
             if let Some(first) = seen_wire_args.insert(wire_args_name.clone(), label.clone()) {
@@ -1599,5 +1601,56 @@ fn validate_rust_codegen_safety(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_and_validate;
+
+    #[test]
+    fn refuses_underscore_reserved_primitives_and_as_str_enum_variant() {
+        let underscore_cases = [
+            "interface fos.u@1;\nrecord _ { x: u32 }\nservice S { method ok() -> bool { effect R0; } }\n",
+            "interface fos.u@1;\nrecord R { _: u32 }\nservice S { method ok() -> bool { effect R0; } }\n",
+            "interface fos.u@1;\nenum _ { A }\nservice S { method ok() -> bool { effect R0; } }\n",
+            "interface fos.u@1;\nenum E { _ }\nservice S { method ok() -> bool { effect R0; } }\n",
+            "interface fos.u@1;\nservice S { method _() -> bool { effect R0; } }\n",
+            "interface fos.u@1;\nservice S { method ok(_: u32) -> bool { effect R0; } }\n",
+        ];
+        for src in underscore_cases {
+            let diags = parse_and_validate(src).expect_err("bare `_` must be refused");
+            assert!(
+                diags.iter().any(|d| d.code == "ReservedRustKeyword"),
+                "expected ReservedRustKeyword for {src}, got {diags:?}"
+            );
+        }
+
+        for name in ["str", "usize", "std"] {
+            for decl in [
+                format!("interface fos.p@1;\nrecord {name} {{ x: u32 }}\nservice S {{ method ok() -> bool {{ effect R0; }} }}\n"),
+                format!("interface fos.p@1;\nenum {name} {{ A }}\nservice S {{ method ok() -> bool {{ effect R0; }} }}\n"),
+            ] {
+                let diags = parse_and_validate(&decl)
+                    .expect_err("reserved primitive/extern crate name must be refused");
+                assert!(
+                    diags.iter().any(|d| d.code == "GeneratedNameCollision" && d.message.contains(name)),
+                    "expected GeneratedNameCollision for `{name}`, got {diags:?}"
+                );
+            }
+        }
+
+        let as_str_src =
+            "interface fos.e@1;\nenum Mode { Fast, as_str }\nservice S { method ok() -> Mode { effect R0; } }\n";
+        let diags = parse_and_validate(as_str_src).expect_err("enum variant `as_str` must be refused");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "GeneratedNameCollision" && d.message.contains("as_str")),
+            "expected GeneratedNameCollision for `as_str`, got {diags:?}"
+        );
+
+        let clean = "interface fos.ok@1;\nrecord Item { x: u32 }\nenum Mode { Fast, Safe }\nservice S { method ok(v: Item) -> Mode { effect R0; } }\n";
+        assert!(parse_and_validate(clean).is_ok());
     }
 }

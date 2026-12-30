@@ -9,7 +9,9 @@
 use fos_sh::exec::{ShellState, sha256_hex, visible};
 use fos_sh::ext4_volume::ext4_error_exit_code;
 use fos_sh::ffsd_client::FfsdClient;
-use fos_sh::plane_client::{JsonVal, PlaneClient, PlaneError, exit_for_class, parse_json};
+use fos_sh::plane_client::{
+    JsonVal, PlaneClient, PlaneError, exit_for_class, parse_json, session_intro_recovery_fixes,
+};
 use fos_sh::run_run01_self_test;
 use nervec::plane_session::check_unix_socket_path;
 use std::env;
@@ -670,23 +672,37 @@ fn run_mcp_subcommand(
                 .env("FOS_MCP_PRINCIPAL", actor)
                 .env("FOS_MCP_SESSION", secret),
             Err(e) => {
-                if let PlaneError::SessionStoreRefused(refused) = &e {
-                    eprintln!(
-                        "fos mcp serve: {}: {} (fix: {})",
-                        nervec::plane_session::SESSION_STORE_REFUSED_CODE,
-                        visible(&refused.message),
-                        visible(&refused.fix)
-                    );
-                } else {
-                    eprintln!(
-                        "fos mcp serve: no session for `{}`: {}",
-                        visible(actor),
-                        visible(&e.to_string())
-                    );
+                match &e {
+                    PlaneError::SessionStoreRefused(refused) => {
+                        eprintln!(
+                            "fos mcp serve: {}: {} (fix: {})",
+                            nervec::plane_session::SESSION_STORE_REFUSED_CODE,
+                            visible(&refused.message),
+                            visible(&refused.fix)
+                        );
+                    }
+                    PlaneError::SessionIntroUncertain { principal, detail } => {
+                        let fixes = session_intro_recovery_fixes(principal);
+                        let fix_cmd = fixes
+                            .first()
+                            .map_or("fos doctor --json", |f| f.command.as_str());
+                        eprintln!(
+                            "fos mcp serve: OUTCOME_UNKNOWN: {} (fix: {})",
+                            visible(detail),
+                            visible(fix_cmd)
+                        );
+                    }
+                    _ => {
+                        eprintln!(
+                            "fos mcp serve: no session for `{}`: {}",
+                            visible(actor),
+                            visible(&e.to_string())
+                        );
+                    }
                 }
                 let code = match &e {
                     PlaneError::Remote { class, .. } => exit_for_class(class),
-                    PlaneError::SessionIntroUncertain { class, .. } => exit_for_class(class),
+                    PlaneError::SessionIntroUncertain { .. } => exit_for_class("unknown_outcome"),
                     PlaneError::RequestTooLarge { .. } | PlaneError::SocketPathTooLong(_) => {
                         exit_for_class("usage")
                     }

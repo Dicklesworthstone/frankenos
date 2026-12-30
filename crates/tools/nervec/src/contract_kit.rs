@@ -230,41 +230,475 @@ pub fn is_warning(value: &JsonValue) -> bool {
         && !text("message").trim().is_empty()
 }
 
-/// Whether a list of commands, or a single one, has one that would change something.
-fn names_an_effect(commands: Option<&JsonValue>) -> bool {
-    let changes = |c: &JsonValue| {
-        let effect = c.get("effect").and_then(JsonValue::as_str);
-        effect.is_some_and(|effect| effect != "R0")
+const R0_METHODS: &[&str] = &[
+    "capabilities",
+    "robot-docs",
+    "doctor",
+    "situation",
+    "capsule",
+    "atlas",
+    "edit-status",
+    "status",
+    "agent-show",
+    "anchor-as-of",
+    "anchor-export-verify",
+    "anchor-verify",
+    "approval-list",
+    "approval-status",
+    "atlas-query",
+    "audit-checkpoint",
+    "audit-use-cert",
+    "audit-non-use-cert",
+    "audit-cert-use",
+    "audit-cert-non-use",
+    "capsule-assemble",
+    "config-get",
+    "config-views",
+    "crash-list",
+    "crash-view",
+    "crash-open-harvest",
+    "exposure-status",
+    "graph-query",
+    "identity-may-approve",
+    "lease-list",
+    "lease-show",
+    "lease-status",
+    "lease-check",
+    "lease-check-write",
+    "mail-inbox",
+    "mail-events",
+    "mail-search",
+    "mail-contact-list",
+    "oci-list",
+    "op-status",
+    "op-reconcile",
+    "plane-confinement",
+    "plane-doctor",
+    "secret-list",
+    "service-list",
+    "service-status",
+    "service-ping",
+    "service-check-auth",
+    "service-token",
+    "session-replay",
+    "swarm-status",
+    "workspace-situation",
+    "workspace-atlas",
+    "workspace-edit-status",
+    "workspace-swarm-status",
+    "workspace-compare",
+    "workspace-oci-list",
+    "workspace-doctor",
+    "workspace-confinement",
+    "workspace-audit-use-cert",
+    "workspace-audit-non-use-cert",
+    "workspace-crash-list",
+    "workspace-graph-query",
+    "workspace-anchor-as-of",
+    "workspace-anchor-export-verify",
+    "workspace-capsule-assemble",
+    "workspace-lease-list",
+    "workspace-status",
+    "workspace-list",
+];
+
+const MUTATOR_METHODS: &[&str] = &[
+    "exposure-reconcile",
+    "workspace-exposure-reconcile",
+    "config-import-view",
+    "crash-unlock-vault",
+    "crash-lock-vault",
+    "mail-mark-read",
+];
+
+const MUTATOR_VERBS: &[&str] = &[
+    "acquire",
+    "revoke",
+    "renew",
+    "release",
+    "send",
+    "reply",
+    "ack",
+    "mark-read",
+    "edit",
+    "fork",
+    "promote",
+    "discard",
+    "undo",
+    "run",
+    "carve",
+    "budget",
+    "commit",
+    "rollback",
+    "start",
+    "eval",
+    "vote",
+    "challenge",
+    "add",
+    "rotate",
+    "unlock",
+    "lock",
+    "ref",
+    "sign",
+    "raw",
+    "enroll",
+    "login",
+    "delegate",
+    "auth",
+    "agent",
+    "capture",
+    "grant",
+    "reserve",
+    "cancel",
+    "publish",
+    "import",
+    "materialize",
+    "stop",
+    "restart",
+    "fault",
+    "register",
+    "end",
+    "rebuild",
+    "policy",
+    "request",
+    "respond",
+    "record",
+    "harvest",
+    "core",
+    "node",
+    "edge",
+    "compact",
+    "epoch",
+    "advance",
+    "batch",
+    "sync",
+    "resend",
+    "retry",
+    "repeat",
+];
+
+fn split_shell_segments(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let (mut parts, mut start, mut i, mut quote) = (Vec::new(), 0usize, 0usize, None::<u8>);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b';' | b'\n' => {
+                parts.push(&text[start..i]);
+                i += 1;
+                start = i;
+            }
+            b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                parts.push(&text[start..i]);
+                i += 2;
+                start = i;
+            }
+            b'|' => {
+                parts.push(&text[start..i]);
+                i += if bytes.get(i + 1) == Some(&b'|') {
+                    2
+                } else {
+                    1
+                };
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+fn split_cmd_tokens(seg: &str) -> Vec<String> {
+    let (mut tokens, mut cur, mut quote) = (Vec::new(), String::new(), None::<char>);
+    let mut chars = seg.chars();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\'
+                && q == '"'
+                && let Some(next) = chars.next()
+            {
+                cur.push(next);
+            } else if c == q {
+                quote = None;
+            } else {
+                cur.push(c);
+            }
+        } else if c == '\'' || c == '"' {
+            quote = Some(c);
+        } else if c.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn takes_flag_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--nerve"
+            | "--socket"
+            | "--plane-socket"
+            | "--nerve-sock"
+            | "--ffsd-sock"
+            | "--format"
+            | "--meta"
+            | "--embedding"
+            | "--principal"
+            | "--actor"
+            | "--deadline"
+            | "--profile"
+            | "--workspace"
+            | "--bundle"
+            | "--config"
+            | "--approval"
+            | "--approval-id"
+            | "--approval-op-id"
+            | "--idempotency-key"
+            | "--idem"
+            | "--operation"
+            | "--scope"
+            | "--agent"
+            | "--run-id"
+            | "--fields"
+            | "--holder"
+            | "--key"
+            | "--zone"
+    )
+}
+
+fn has_flag(tokens: &[String], flag: &str) -> bool {
+    tokens
+        .iter()
+        .any(|t| t == flag || t.starts_with(&format!("{flag}=")))
+}
+
+fn method_name_advises_resend(norm: &str, tokens: &[String]) -> Option<bool> {
+    if norm == "config-views" {
+        return Some(has_flag(tokens, "--zone"));
+    }
+    if matches!(norm, "service-token" | "crash-open-harvest") {
+        return Some(
+            has_flag(tokens, "--approval-op-id") || has_flag(tokens, "--require-approval"),
+        );
+    }
+    if MUTATOR_METHODS.contains(&norm) {
+        return Some(true);
+    }
+    if R0_METHODS.contains(&norm) || norm.ends_with("-status") {
+        return Some(false);
+    }
+    None
+}
+
+fn last_segment_mutates(tok: &str) -> bool {
+    MUTATOR_VERBS.contains(&tok)
+        || tok
+            .rsplit('-')
+            .next()
+            .is_some_and(|tail| MUTATOR_VERBS.contains(&tail))
+}
+
+fn is_negated_at(words: &[String], idx: usize) -> bool {
+    let prev1 = idx.checked_sub(1).map(|i| words[i].as_str());
+    let prev2 = idx.checked_sub(2).map(|i| words[i].as_str());
+    matches!(
+        prev1,
+        Some(
+            "not"
+                | "never"
+                | "don't"
+                | "dont"
+                | "no"
+                | "avoid"
+                | "without"
+                | "cannot"
+                | "can't"
+                | "cant"
+                | "mustn't"
+                | "mustnt"
+        )
+    ) || matches!(
+        (prev2, prev1),
+        (Some("not" | "never" | "forbidden"), Some("to"))
+            | (Some("refrain"), Some("from"))
+            | (
+                Some("not" | "never"),
+                Some("call" | "run" | "send" | "invoke" | "execute")
+            )
+    )
+}
+
+fn prose_advises_resend(text: &str) -> bool {
+    for clause in text.split([',', ';', '.', ':', '!', '?', '\n']) {
+        let words: Vec<String> = clause
+            .split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| {
+                    !c.is_ascii_alphanumeric() && !matches!(c, '\'' | '_' | '-')
+                })
+                .to_ascii_lowercase()
+            })
+            .filter(|w| !w.is_empty())
+            .collect();
+        for (i, w) in words.iter().enumerate() {
+            if matches!(
+                w.as_str(),
+                "resend" | "resending" | "fos_lease_acquire" | "fos_lease_revoke"
+            ) && !is_negated_at(&words, i)
+            {
+                return true;
+            }
+            if w == "lease"
+                && words
+                    .get(i + 1)
+                    .is_some_and(|n| matches!(n.as_str(), "acquire" | "revoke"))
+                && !is_negated_at(&words, i)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const R0_SOLO_COMMANDS: &[&str] = &[
+    "capabilities",
+    "robot-docs",
+    "doctor",
+    "situation",
+    "capsule",
+    "edit-status",
+    "status",
+];
+
+fn is_two_word_service(a: &str, b: &str) -> bool {
+    matches!(
+        (a, b),
+        ("config", "trial")
+            | ("mail", "contact")
+            | ("workspace", "lease" | "keys" | "idem" | "epoch" | "budget")
+    )
+}
+
+fn command_segment_advises_resend(seg: &str) -> bool {
+    let tokens = split_cmd_tokens(seg);
+    let Some(first) = tokens.first().map(|s| s.to_ascii_lowercase()) else {
+        return false;
     };
-    commands.is_some_and(|c| {
-        c.as_array()
-            .map_or(changes(c), |list| list.iter().any(changes))
-    })
+    if let Some(rest) = first.strip_prefix("fos_") {
+        let norm = rest.replace('_', "-");
+        return method_name_advises_resend(&norm, &tokens[1..])
+            .unwrap_or_else(|| last_segment_mutates(&norm));
+    }
+    let start_idx = if first == "fos" {
+        1
+    } else if first == "nervec" && tokens.get(1).is_some_and(|t| t.eq_ignore_ascii_case("fos")) {
+        2
+    } else {
+        return prose_advises_resend(seg);
+    };
+    let tail = &tokens[start_idx..];
+    let (mut head, mut i) = (Vec::new(), 0usize);
+    while i < tail.len() && head.len() < 3 {
+        let tok = &tail[i];
+        if tok == "--" {
+            break;
+        }
+        if tok.starts_with('-') {
+            i += if takes_flag_value(tok) { 2 } else { 1 };
+            continue;
+        }
+        head.push(tok.to_ascii_lowercase().replace('_', "-"));
+        i += 1;
+    }
+    if head
+        .first()
+        .is_some_and(|h0| R0_SOLO_COMMANDS.contains(&h0.as_str()))
+    {
+        return false;
+    }
+    for len in [3usize, 2] {
+        if head.len() >= len {
+            let joined = head[..len].join("-");
+            if let Some(res) = method_name_advises_resend(&joined, tail) {
+                return res;
+            }
+        }
+    }
+    if let (Some(a), Some(b)) = (head.first(), head.get(1)) {
+        if is_two_word_service(a, b) {
+            if head.get(2).is_some_and(|v| last_segment_mutates(v)) {
+                return true;
+            }
+        } else if last_segment_mutates(b) {
+            return true;
+        }
+    }
+    if let Some(h0) = head.first() {
+        if let Some(res) = method_name_advises_resend(h0, tail) {
+            return res;
+        }
+        return matches!(h0.as_str(), "resend" | "resending" | "retry" | "repeat");
+    }
+    false
 }
 
-fn mentions_mutator_command(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("lease acquire")
-        || lower.contains("lease revoke")
-        || lower.contains("fos_lease_acquire")
-        || lower.contains("fos_lease_revoke")
-        || lower.contains("resend")
-}
-
-fn advises_resend_value(val: Option<&JsonValue>) -> bool {
+/// Shared unknown-outcome (exit 11) resend-advice checker used by `contract_kit`,
+/// `validator`, and `fos_cli`. Judges commands by their declared effect and method head
+/// (never substring-matching arguments) and ignores negated prose such as "do not resend".
+pub fn advises_resend_value(val: Option<&JsonValue>) -> bool {
     let Some(v) = val else {
         return false;
     };
     match v {
         JsonValue::Array(items) => items.iter().any(|item| advises_resend_value(Some(item))),
         JsonValue::Object(map) => {
-            if let Some(cmd) = map.get("command").and_then(JsonValue::as_str) {
-                mentions_mutator_command(cmd)
-            } else {
-                mentions_mutator_command(&v.to_canonical_string())
+            if map
+                .get("effect")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|e| e != "R0")
+                || map.get("destructive").and_then(JsonValue::as_bool) == Some(true)
+            {
+                return true;
             }
+            if let Some(cmd) = map.get("command").and_then(JsonValue::as_str) {
+                return split_shell_segments(cmd)
+                    .into_iter()
+                    .any(command_segment_advises_resend)
+                    || map
+                        .get("rationale")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(prose_advises_resend);
+            }
+            map.values().any(|item| advises_resend_value(Some(item)))
         }
-        other => mentions_mutator_command(&other.to_canonical_string()),
+        JsonValue::Str(s) => split_shell_segments(s)
+            .into_iter()
+            .any(command_segment_advises_resend),
+        _ => false,
     }
 }
 
@@ -609,9 +1043,7 @@ pub fn validate_agent_envelope(
                 err.get("safe_alternative"),
                 obj.get("commands"),
             ];
-            let effect = surfaces.into_iter().any(names_an_effect);
-            let mentions_mutator = surfaces.into_iter().any(advises_resend_value);
-            if effect || mentions_mutator {
+            if surfaces.into_iter().any(advises_resend_value) {
                 return Err(ContractViolation {
                     row: "ExitCodes",
                     code: "RESEND_ADVICE_FORBIDDEN",

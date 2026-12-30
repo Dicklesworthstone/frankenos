@@ -4,7 +4,7 @@
 //! directly against DEC-87, §23.2, and Appendix D invariants so a defect shared by
 //! generated client and server adapters is still caught.
 
-use crate::contract_kit::class_exit;
+use crate::contract_kit::{advises_resend_value, class_exit};
 use crate::json::{JsonValue, decode_strict_u64, parse_json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -169,8 +169,7 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
                     .and_then(JsonValue::as_bool)
             });
         if exit_code == Some(11) || class == "unknown_outcome" {
-            let mut advice_text = String::new();
-            for val in [
+            let advises_resend = [
                 map.get("fix"),
                 map.get("advice"),
                 map.get("commands"),
@@ -179,16 +178,7 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
                 map.get("error").and_then(|e| e.get("safe_alternative")),
             ]
             .into_iter()
-            .flatten()
-            {
-                advice_text.push(' ');
-                advice_text.push_str(&val.to_canonical_string().to_ascii_lowercase());
-            }
-            let advises_resend = advice_text.contains("lease acquire")
-                || advice_text.contains("lease revoke")
-                || advice_text.contains("fos_lease_acquire")
-                || advice_text.contains("fos_lease_revoke")
-                || advice_text.contains("resend");
+            .any(advises_resend_value);
             if exit_code != Some(11)
                 || (!class.is_empty() && class != "unknown_outcome")
                 || wrote != "unknown"

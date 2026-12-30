@@ -22975,21 +22975,24 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
         reg_to_txt.calls
     );
 
-    // 1. Second-session `session.register` timeout (text): exit 8, says the request was not sent
-    //    and a session may remain open (never "nothing was changed" and never OUTCOME_UNKNOWN),
-    //    and cleanup uses caller's 10ms deadline (not 25s).
+    // 1. Second-session `session.register` timeout (text): exit 11 (`OUTCOME_UNKNOWN`), names
+    //    `DEADLINE_EXCEEDED`, says the request was not sent and a session may remain open (never
+    //    "nothing was changed"), offers an existing read-only query, and cleanup keeps 10ms deadline.
     assert_eq!(
         reg_to_txt.code,
-        Some(8),
-        "register timeout text must exit 8: {:?}",
+        Some(11),
+        "register timeout text must exit 11: {:?}",
         reg_to_txt.said
     );
     assert!(
-        reg_to_txt.said.contains("DEADLINE_EXCEEDED")
+        reg_to_txt.said.contains("OUTCOME_UNKNOWN")
+            && reg_to_txt.said.contains("DEADLINE_EXCEEDED")
             && reg_to_txt.said.contains("the request was not sent")
             && reg_to_txt.said.contains("session may remain open")
-            && !reg_to_txt.said.contains("nothing was changed")
-            && !reg_to_txt.said.contains("OUTCOME_UNKNOWN"),
+            && reg_to_txt
+                .said
+                .contains("fos atlas query --agent bob --json")
+            && !reg_to_txt.said.contains("nothing was changed"),
         "unexpected register timeout text: {:?}",
         reg_to_txt.said
     );
@@ -23010,35 +23013,19 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
     );
 
     // 2. Second-session `session.register` timeout, EOF, and malformed reply (`--json`):
-    //    never OUTCOME_UNKNOWN, `wrote` is `"unknown"` (session may remain open), message never
-    //    claims "nothing was changed", and cleanup `session.end` keeps caller's 10ms deadline.
-    for (label, case, exp_exit, exp_code, exp_class) in [
-        (
-            "reg_to_json",
-            &reg_to_json,
-            8,
-            "DEADLINE_EXCEEDED",
-            "deadline",
-        ),
-        (
-            "reg_eof_json",
-            &reg_eof_json,
-            7,
-            "TRANSPORT_INTERRUPTED",
-            "unavailable",
-        ),
-        (
-            "reg_mal_json",
-            &reg_mal_json,
-            14,
-            "MALFORMED_REPLY",
-            "integrity",
-        ),
+    //    exit 11 (`OUTCOME_UNKNOWN`, `unknown_outcome`, `wrote="unknown"`, `retryable=false`),
+    //    message names the underlying error and says the request was not sent though a session
+    //    may remain open (never "nothing was changed"), `error.fix` offers an existing read-only
+    //    command, and cleanup `session.end` keeps caller's 10ms deadline.
+    for (label, case, exp_cause) in [
+        ("reg_to_json", &reg_to_json, "DEADLINE_EXCEEDED"),
+        ("reg_eof_json", &reg_eof_json, "TRANSPORT_INTERRUPTED"),
+        ("reg_mal_json", &reg_mal_json, "MALFORMED_REPLY"),
     ] {
         assert_eq!(
             case.code,
-            Some(exp_exit),
-            "{label}: expected exit {exp_exit}: {:?}",
+            Some(11),
+            "{label}: expected exit 11: {:?}",
             case.said
         );
         let env = parse_json(case.said.trim()).expect("parse register json");
@@ -23047,14 +23034,14 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
             env.get("error")
                 .and_then(|e| e.get("code"))
                 .and_then(JsonVal::as_str),
-            Some(exp_code),
+            Some("OUTCOME_UNKNOWN"),
             "{label}: {env:?}"
         );
         assert_eq!(
             env.get("error")
                 .and_then(|e| e.get("class"))
                 .and_then(JsonVal::as_str),
-            Some(exp_class),
+            Some("unknown_outcome"),
             "{label}: {env:?}"
         );
         assert_eq!(
@@ -23064,16 +23051,45 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
             Some("unknown"),
             "{label}: dispatched session.register may leave session open: {env:?}"
         );
+        assert_eq!(
+            env.get("error")
+                .and_then(|e| e.get("retryable"))
+                .and_then(JsonVal::as_bool),
+            Some(false),
+            "{label}: unknown_outcome must not be retryable: {env:?}"
+        );
         let msg = env
             .get("error")
             .and_then(|e| e.get("message"))
             .and_then(JsonVal::as_str)
             .unwrap_or("");
         assert!(
-            msg.contains("the request was not sent")
+            msg.contains(exp_cause)
+                && msg.contains("the request was not sent")
                 && msg.contains("session may remain open")
                 && !msg.contains("nothing was changed"),
             "{label}: unexpected message: {msg:?}"
+        );
+        let fix = env
+            .get("error")
+            .and_then(|e| e.get("fix"))
+            .and_then(JsonVal::as_array)
+            .and_then(|arr| arr.first())
+            .expect("register unknown_outcome must include read-only fix");
+        assert_eq!(
+            fix.get("command").and_then(JsonVal::as_str),
+            Some("fos atlas query --agent bob --json"),
+            "{label}: unexpected fix: {fix:?}"
+        );
+        assert_eq!(
+            fix.get("effect").and_then(JsonVal::as_str),
+            Some("R0"),
+            "{label}: fix must be R0: {fix:?}"
+        );
+        assert_eq!(
+            fix.get("destructive").and_then(JsonVal::as_bool),
+            Some(false),
+            "{label}: fix must not be destructive: {fix:?}"
         );
         assert_eq!(
             s2_calls(&case.calls),
@@ -24141,4 +24157,396 @@ fn fos_sh_refuses_loose_or_symlinked_session_store_and_overlong_real_socket() {
     );
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn fos_situation_refuses_unsafe_session_store_and_read_only_malformed_reply_reports_wrote_none() {
+    use fos_sh::plane_client::{JsonVal, parse_json};
+    use nervec::plane_session::{Next, PlaneSession, SESSION_STORE_REFUSED_CODE};
+    use std::io::{self, BufRead, BufReader, Write as _};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+    use std::path::Path;
+    use std::process::Command;
+
+    let base = PathBuf::from(format!("/tmp/fos-sh-sit-ro-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&base));
+    std::fs::create_dir_all(&base).expect("create base");
+    let sock = base.join("nerve.sock");
+    let listener = UnixListener::bind(&sock).expect("bind mock sock");
+    listener.set_nonblocking(true).expect("set nonblocking");
+
+    let bin = env!("CARGO_BIN_EXE_fos-sh");
+    let run_shell = |session_dir: &Path, script: &str| {
+        Command::new(bin)
+            .env_remove("FOS_NERVE_SOCK")
+            .env_remove("FOS_FFSD_SOCK")
+            .env("FOS_SESSION_DIR", session_dir)
+            .arg("--nerve-sock")
+            .arg(&sock)
+            .args(["-c", script])
+            .output()
+            .expect("invoke fos-sh")
+    };
+
+    // 1. `fos situation` (text and `--json`) refuses 0755 dir, 0644 file, and symlinked dir
+    //    with exit 5 (`SESSION_STORE_REFUSED`, `denied`, `wrote="none"`, `retryable=false`)
+    //    and makes zero connections to the plane.
+    let dir_755 = base.join("dir-755");
+    std::fs::create_dir(&dir_755).expect("mkdir 755");
+    std::fs::set_permissions(&dir_755, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    let want_755_fix = format!("chmod 700 {}", dir_755.display());
+
+    let sit_json = run_shell(&dir_755, "fos situation --json");
+    assert_eq!(
+        sit_json.status.code(),
+        Some(5),
+        "fos situation --json on 0755 store must exit 5: out={} err={}",
+        String::from_utf8_lossy(&sit_json.stdout),
+        String::from_utf8_lossy(&sit_json.stderr)
+    );
+    let env = parse_json(String::from_utf8_lossy(&sit_json.stdout).trim()).expect("parse json");
+    let err = env.get("error").expect("error object");
+    assert_eq!(
+        err.get("code").and_then(JsonVal::as_str),
+        Some(SESSION_STORE_REFUSED_CODE)
+    );
+    assert_eq!(err.get("class").and_then(JsonVal::as_str), Some("denied"));
+    assert_eq!(err.get("wrote").and_then(JsonVal::as_str), Some("none"));
+    assert_eq!(err.get("retryable").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        err.get("fix")
+            .and_then(JsonVal::as_array)
+            .and_then(|a| a.first())
+            .and_then(|f| f.get("command"))
+            .and_then(JsonVal::as_str),
+        Some(want_755_fix.as_str())
+    );
+
+    let sit_txt = run_shell(&dir_755, "fos situation");
+    assert_eq!(sit_txt.status.code(), Some(5));
+    let sit_err = String::from_utf8_lossy(&sit_txt.stderr);
+    assert!(
+        sit_err.contains(SESSION_STORE_REFUSED_CODE) && sit_err.contains(&want_755_fix),
+        "fos situation text refusal missing code/fix: {sit_err}"
+    );
+
+    let good_dir = base.join("good-dir");
+    std::fs::create_dir(&good_dir).expect("mkdir good");
+    std::fs::set_permissions(&good_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 700");
+    let mut sess =
+        PlaneSession::kept_in(Some(good_dir.clone()), &sock, "operator").expect("seed session");
+    assert_eq!(
+        sess.after(Some("SESSION_REQUIRED")).expect("write secret"),
+        Next::Introduce
+    );
+    let sock_dir = std::fs::read_dir(&good_dir)
+        .expect("read good")
+        .next()
+        .expect("sock_dir")
+        .expect("entry")
+        .path();
+    let op_file = sock_dir.join("operator");
+    std::fs::set_permissions(&op_file, std::fs::Permissions::from_mode(0o644)).expect("chmod 644");
+    let sit_644 = run_shell(&good_dir, "fos situation --json");
+    assert_eq!(sit_644.status.code(), Some(5));
+    let env_644 = parse_json(String::from_utf8_lossy(&sit_644.stdout).trim()).expect("parse 644");
+    assert_eq!(
+        env_644
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonVal::as_str),
+        Some(SESSION_STORE_REFUSED_CODE)
+    );
+    assert_eq!(
+        env_644
+            .get("error")
+            .and_then(|e| e.get("fix"))
+            .and_then(JsonVal::as_array)
+            .and_then(|a| a.first())
+            .and_then(|f| f.get("command"))
+            .and_then(JsonVal::as_str),
+        Some(format!("chmod 600 {}", op_file.display()).as_str())
+    );
+    std::fs::set_permissions(&op_file, std::fs::Permissions::from_mode(0o600)).expect("restore");
+
+    let link_dir = base.join("link-dir");
+    symlink(&good_dir, &link_dir).expect("symlink dir");
+    let sit_sym = run_shell(&link_dir, "fos situation --json");
+    assert_eq!(sit_sym.status.code(), Some(5));
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+        "unsafe session store must fail before connecting"
+    );
+
+    // 2. Read-only malformed replies emit exit 14 with `wrote == "none"`, and `fos situation`
+    //    on lost `session.register` reply exits 11 (`OUTCOME_UNKNOWN`, `wrote == "unknown"`).
+    listener.set_nonblocking(false).expect("set blocking");
+    let srv = std::thread::spawn(move || {
+        // 4 read-only malformed replies: exposure.status, mail.inbox, secret.list (before rotate),
+        // and dry-run service.stop; then 2 connections for situation's SESSION_REQUIRED + EOF on session.register.
+        for step in 0..6 {
+            let (mut conn, _) = listener.accept().expect("accept client");
+            let mut line = String::new();
+            BufReader::new(conn.try_clone().expect("clone"))
+                .read_line(&mut line)
+                .expect("read req");
+            let req = parse_json(line.trim()).expect("parse req");
+            let req_id = req
+                .get("request_id")
+                .and_then(JsonVal::as_str)
+                .expect("request_id");
+            let method = req.get("method").and_then(JsonVal::as_str).expect("method");
+            match step {
+                0..=3 => {
+                    writeln!(
+                        conn,
+                        r#"{{"ok":true,"meta":{{"request_id":"{req_id}","posture":"COOPERATIVE_GATE"}},"data":{{}}}}"#
+                    )
+                    .expect("write empty malformed data");
+                }
+                4 => {
+                    assert_eq!(method, "service.list");
+                    writeln!(
+                        conn,
+                        r#"{{"ok":false,"meta":{{"request_id":"{req_id}","posture":"COOPERATIVE_GATE"}},"error":{{"code":"SESSION_REQUIRED","class":"denied","message":"register first","wrote":"none","retryable":false}}}}"#
+                    )
+                    .expect("write SESSION_REQUIRED");
+                }
+                _ => {
+                    assert_eq!(method, "session.register");
+                    drop(conn);
+                }
+            }
+        }
+    });
+
+    for cmd in [
+        "fos exposure status --json",
+        "fos mail inbox --json",
+        "echo nextsecret | fos secret rotate s1 --json",
+        "fos service stop svc1 --dry-run --json",
+    ] {
+        let out = run_shell(&good_dir, cmd);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(14),
+            "`{cmd}` malformed reply must exit 14: out={stdout} err={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rep = parse_json(stdout.trim()).expect("parse malformed json");
+        let e = rep.get("error").expect("error");
+        assert_eq!(
+            e.get("code").and_then(JsonVal::as_str),
+            Some("MALFORMED_REPLY"),
+            "{cmd}: {stdout}"
+        );
+        assert_eq!(
+            e.get("class").and_then(JsonVal::as_str),
+            Some("integrity"),
+            "{cmd}: {stdout}"
+        );
+        assert_eq!(
+            e.get("wrote").and_then(JsonVal::as_str),
+            Some("none"),
+            "read-only `{cmd}` malformed reply must report wrote=none: {stdout}"
+        );
+        assert_eq!(
+            e.get("retryable").and_then(JsonVal::as_bool),
+            Some(false),
+            "{cmd}: {stdout}"
+        );
+    }
+
+    let fresh_dir = base.join("fresh-sit");
+    let sit_lost = run_shell(&fresh_dir, "fos situation --json");
+    let sit_lost_out = String::from_utf8_lossy(&sit_lost.stdout);
+    assert_eq!(
+        sit_lost.status.code(),
+        Some(11),
+        "fos situation with lost session.register must exit 11: out={sit_lost_out} err={}",
+        String::from_utf8_lossy(&sit_lost.stderr)
+    );
+    let sit_lost_env = parse_json(sit_lost_out.trim()).expect("parse sit_lost json");
+    let sit_lost_err = sit_lost_env.get("error").expect("error");
+    assert_eq!(
+        sit_lost_err.get("code").and_then(JsonVal::as_str),
+        Some("OUTCOME_UNKNOWN")
+    );
+    assert_eq!(
+        sit_lost_err.get("class").and_then(JsonVal::as_str),
+        Some("unknown_outcome")
+    );
+    assert_eq!(
+        sit_lost_err.get("wrote").and_then(JsonVal::as_str),
+        Some("unknown")
+    );
+    assert_eq!(
+        sit_lost_err.get("retryable").and_then(JsonVal::as_bool),
+        Some(false)
+    );
+    let sit_lost_msg = sit_lost_err
+        .get("message")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("");
+    assert!(
+        sit_lost_msg.contains("TRANSPORT_INTERRUPTED")
+            && sit_lost_msg.contains("the request was not sent")
+            && sit_lost_msg.contains("session may remain open"),
+        "unexpected sit_lost message: {sit_lost_msg:?}"
+    );
+    assert_eq!(
+        sit_lost_err
+            .get("fix")
+            .and_then(JsonVal::as_array)
+            .and_then(|a| a.first())
+            .and_then(|f| f.get("command"))
+            .and_then(JsonVal::as_str),
+        Some("fos atlas query --agent operator --json")
+    );
+    srv.join().expect("join server");
+
+    drop(std::fs::remove_dir_all(&base));
+}
+
+#[test]
+fn fos_sh_connects_to_pinned_canonical_socket_and_creates_private_store_under_umask() {
+    use fos_sh::plane_client::{JsonVal, parse_json};
+    use std::io::{self, BufRead, BufReader, Write as _};
+    use std::os::unix::fs::{MetadataExt, symlink};
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    let base = PathBuf::from(format!("/tmp/fos-sh-pin-umask-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&base));
+    let dir_a = base.join("a");
+    let dir_b = base.join("b");
+    std::fs::create_dir_all(&dir_a).expect("mkdir a");
+    std::fs::create_dir_all(&dir_b).expect("mkdir b");
+    let sock_a = dir_a.join("nerve.sock");
+    let sock_b = dir_b.join("nerve.sock");
+    let listener_a = UnixListener::bind(&sock_a).expect("bind sock_a");
+    let listener_b = UnixListener::bind(&sock_b).expect("bind sock_b");
+    listener_b.set_nonblocking(true).expect("b nonblocking");
+
+    let link = base.join("link.sock");
+    symlink(&sock_a, &link).expect("symlink link -> sock_a");
+    let link_for_srv = link.clone();
+    let sock_b_for_srv = sock_b.clone();
+
+    let srv = std::thread::spawn(move || {
+        let mut registered: Option<String> = None;
+        for step in 0..3 {
+            let (mut conn, _) = listener_a.accept().expect("accept on sock_a");
+            let mut line = String::new();
+            BufReader::new(conn.try_clone().expect("clone"))
+                .read_line(&mut line)
+                .expect("read req");
+            let req = parse_json(line.trim()).expect("parse req");
+            let req_id = req
+                .get("request_id")
+                .and_then(JsonVal::as_str)
+                .expect("request_id");
+            let method = req.get("method").and_then(JsonVal::as_str).expect("method");
+            let sess = req
+                .get("session")
+                .and_then(JsonVal::as_str)
+                .map(str::to_string);
+            let reply = match step {
+                0 => {
+                    assert_eq!(method, "exposure.status");
+                    std::fs::remove_file(&link_for_srv).expect("unlink link");
+                    symlink(&sock_b_for_srv, &link_for_srv).expect("repoint link -> sock_b");
+                    format!(
+                        r#"{{"ok":false,"meta":{{"request_id":"{req_id}","posture":"COOPERATIVE_GATE"}},"error":{{"code":"SESSION_REQUIRED","class":"denied","message":"register first","wrote":"none","retryable":false}}}}"#
+                    )
+                }
+                1 => {
+                    assert_eq!(method, "session.register");
+                    registered = sess;
+                    assert!(registered.is_some());
+                    format!(
+                        r#"{{"ok":true,"meta":{{"request_id":"{req_id}","posture":"COOPERATIVE_GATE"}},"data":{{"session_id":"s1"}}}}"#
+                    )
+                }
+                _ => {
+                    assert_eq!(method, "exposure.status");
+                    assert_eq!(sess, registered);
+                    format!(
+                        r#"{{"ok":true,"meta":{{"request_id":"{req_id}","posture":"COOPERATIVE_GATE"}},"data":{{"available":200,"spent":0,"unsettled_exposure_total":0,"conserved":true,"live_capture_seq":1}}}}"#
+                    )
+                }
+            };
+            writeln!(conn, "{reply}").expect("write reply");
+        }
+    });
+
+    let bin = env!("CARGO_BIN_EXE_fos-sh");
+    let store = base.join("umask-store");
+    let out = Command::new("sh")
+        .args([
+            "-c",
+            "umask 0277; exec \"$@\"",
+            "_",
+            bin,
+            "--nerve-sock",
+            link.to_str().expect("link utf8"),
+            "-c",
+            "fos exposure status --json",
+        ])
+        .env_remove("FOS_NERVE_SOCK")
+        .env_remove("FOS_FFSD_SOCK")
+        .env("FOS_SESSION_DIR", &store)
+        .output()
+        .expect("run fos-sh under umask 0277");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fos-sh under umask 0277 on pinned socket must succeed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    srv.join().expect("join sock_a server");
+    assert!(
+        matches!(listener_b.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+        "sock_b must receive zero connections after link repoint"
+    );
+
+    assert_eq!(
+        std::fs::symlink_metadata(&store)
+            .expect("stat store")
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let sock_dir = std::fs::read_dir(&store)
+        .expect("read store")
+        .next()
+        .expect("sock_dir")
+        .expect("entry")
+        .path();
+    assert_eq!(
+        std::fs::symlink_metadata(&sock_dir)
+            .expect("stat sock_dir")
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(sock_dir.join(".lock"))
+            .expect("stat .lock")
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(sock_dir.join("operator"))
+            .expect("stat operator")
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    drop(std::fs::remove_dir_all(&base));
 }

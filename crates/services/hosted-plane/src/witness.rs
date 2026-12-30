@@ -7,7 +7,7 @@ use depotd::{blake3, blake3_hex};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -1179,14 +1179,20 @@ impl HostedCommitSlot {
 
     fn persist(&self, path: &Path) -> Result<(), PlaneError> {
         let encoded = self.encode();
-        let mut file = OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .map_err(Failure::Unsettled)?;
+        let (mut file, _) = open_witness_regular(path, OpenOptions::new().write(true)).map_err(
+            |err| match err {
+                crate::workflow::RegularReadError::Io(e) => PlaneError::from(Failure::Unsettled(e)),
+                other => map_witness_open_err(path, other),
+            },
+        )?;
+        file.set_len(0).map_err(Failure::Unsettled)?;
         write_line(&mut file, &encoded).map_err(Failure::Unsettled)?;
         sync_file(&file).map_err(Failure::Unsettled)?;
-        if fs::read(path).map_err(Failure::Unsettled)? != encoded {
+        let readback = read_witness_regular(path, false).map_err(|err| match err {
+            PlaneError::Io(msg) => PlaneError::OutcomeUnknown(msg),
+            other => other,
+        })?;
+        if readback != encoded {
             return Err(PlaneError::OutcomeUnknown(
                 "commitment slot readback did not match publication".into(),
             ));
@@ -1369,13 +1375,19 @@ fn cut_back(file: &File, end: u64) -> io::Result<()> {
 /// nothing follows. That line is written again, because after a failed sync the
 /// next one can succeed without the lost data.
 fn settle_end(log_path: &Path, end: u64, last_line: &[u8]) -> io::Result<()> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create(end == 0)
-        .truncate(false)
-        .mode(0o600)
-        .open(log_path)?;
-    let len = file.metadata()?.len();
+    let (file, meta) = open_witness_regular(
+        log_path,
+        OpenOptions::new()
+            .write(true)
+            .create(end == 0)
+            .truncate(false)
+            .mode(0o600),
+    )
+    .map_err(|err| match err {
+        crate::workflow::RegularReadError::NotRegular(e)
+        | crate::workflow::RegularReadError::Io(e) => e,
+    })?;
+    let len = meta.len();
     if len < end {
         return Err(io::Error::other(
             "the file is shorter than its last whole line",
@@ -1441,30 +1453,82 @@ fn inspect_witness_regular_path(jail: &ProfileJail, path: &Path) -> Result<bool,
     }
 }
 
-fn read_witness_regular(path: &Path, missing_ok: bool) -> Result<Vec<u8>, PlaneError> {
-    match crate::workflow::read_regular_file(path) {
-        Ok(raw) => Ok(raw),
-        Err(crate::workflow::RegularReadError::NotRegular(e))
+#[cfg(target_os = "macos")]
+const WITNESS_OPEN_FLAGS: i32 = 0x0004 | 0x0100; // O_NONBLOCK | O_NOFOLLOW
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const WITNESS_OPEN_FLAGS: i32 = 0x0800 | 0x20000; // O_NONBLOCK | O_NOFOLLOW
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const WITNESS_OPEN_FLAGS: i32 = 0x0800 | 0x8000; // O_NONBLOCK | O_NOFOLLOW
+
+/// Open a Witness log or sidecar for a change, without following a symbolic link at the final
+/// component and without blocking on a FIFO, then verify on the open descriptor
+/// that it is a regular file.
+pub(crate) fn open_witness_regular(
+    path: &Path,
+    options: &mut OpenOptions,
+) -> Result<(File, fs::Metadata), crate::workflow::RegularReadError> {
+    let file = options
+        .custom_flags(WITNESS_OPEN_FLAGS)
+        .open(path)
+        .map_err(|e| {
+            if crate::workflow::is_symlink_error(&e)
+                || e.kind() == io::ErrorKind::IsADirectory
+                || e.kind() == io::ErrorKind::Unsupported
+                || e.raw_os_error() == Some(6)
+            {
+                crate::workflow::RegularReadError::NotRegular(e)
+            } else {
+                crate::workflow::RegularReadError::Io(e)
+            }
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(crate::workflow::RegularReadError::Io)?;
+    if !meta.is_file() {
+        let kind = if meta.is_dir() {
+            io::ErrorKind::IsADirectory
+        } else {
+            io::ErrorKind::Other
+        };
+        return Err(crate::workflow::RegularReadError::NotRegular(
+            io::Error::new(kind, "not a regular file"),
+        ));
+    }
+    Ok((file, meta))
+}
+
+pub(crate) fn map_witness_open_err(
+    path: &Path,
+    err: crate::workflow::RegularReadError,
+) -> PlaneError {
+    match err {
+        crate::workflow::RegularReadError::NotRegular(e)
             if crate::workflow::is_symlink_error(&e) =>
         {
-            Err(PlaneError::LivePathForbidden(format!(
-                "witness symlink refused: {}",
-                path.display()
-            )))
+            PlaneError::LivePathForbidden(format!("witness symlink refused: {}", path.display()))
         }
-        Err(crate::workflow::RegularReadError::NotRegular(e)) => {
-            Err(PlaneError::InvalidInput(format!(
-                "witness path is not a regular file ({}): {e}",
-                path.display()
-            )))
-        }
+        crate::workflow::RegularReadError::NotRegular(e) => PlaneError::InvalidInput(format!(
+            "witness path is not a regular file ({}): {e}",
+            path.display()
+        )),
+        crate::workflow::RegularReadError::Io(e) => PlaneError::Io(e.to_string()),
+    }
+}
+
+fn read_witness_regular(path: &Path, missing_ok: bool) -> Result<Vec<u8>, PlaneError> {
+    let (mut file, _) = match crate::workflow::open_regular_file(path) {
+        Ok(pair) => pair,
         Err(crate::workflow::RegularReadError::Io(e))
             if missing_ok && e.kind() == io::ErrorKind::NotFound =>
         {
-            Ok(Vec::new())
+            return Ok(Vec::new());
         }
-        Err(crate::workflow::RegularReadError::Io(e)) => Err(PlaneError::Io(e.to_string())),
-    }
+        Err(err) => return Err(map_witness_open_err(path, err)),
+    };
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)
+        .map_err(|e| PlaneError::Io(e.to_string()))?;
+    Ok(raw)
 }
 
 fn read_log(log_path: &Path) -> Result<Vec<u8>, PlaneError> {
@@ -1593,11 +1657,14 @@ impl CutLine {
         // The newline in front keeps a copy apart from an earlier, torn one.
         let entry = format!("\n{}\n", entry.to_canonical_string());
         let copy = |side: PathBuf| -> io::Result<()> {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(&side)?;
+            let (mut file, _) = open_witness_regular(
+                &side,
+                OpenOptions::new().create(true).append(true).mode(0o600),
+            )
+            .map_err(|err| match err {
+                crate::workflow::RegularReadError::NotRegular(e)
+                | crate::workflow::RegularReadError::Io(e) => e,
+            })?;
             write_line(&mut file, entry.as_bytes())?;
             sync_file(&file)?;
             durable::sync_dir_of(&side)
@@ -2059,12 +2126,16 @@ impl HostedWitness {
                     (&slot0_path, encoded.as_slice()),
                     (&slot1_path, encoded.as_slice()),
                 ] {
-                    let mut file = OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .mode(0o600)
-                        .open(path)
-                        .map_err(Failure::Unsettled)?;
+                    let (mut file, _) = open_witness_regular(
+                        path,
+                        OpenOptions::new().create_new(true).write(true).mode(0o600),
+                    )
+                    .map_err(|err| match err {
+                        crate::workflow::RegularReadError::Io(e) => {
+                            PlaneError::from(Failure::Unsettled(e))
+                        }
+                        other => map_witness_open_err(path, other),
+                    })?;
                     write_line(&mut file, bytes).map_err(Failure::Unsettled)?;
                     sync_file(&file).map_err(Failure::Unsettled)?;
                 }
@@ -2220,10 +2291,13 @@ impl HostedWitness {
             };
             highest_gen = mmr.next_gen;
             for path in [&log_path, &frontier_path] {
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(path)
-                    .map_err(Failure::Unsettled)?;
+                let (file, _) = open_witness_regular(path, OpenOptions::new().write(true))
+                    .map_err(|err| match err {
+                        crate::workflow::RegularReadError::Io(e) => {
+                            PlaneError::from(Failure::Unsettled(e))
+                        }
+                        other => map_witness_open_err(path, other),
+                    })?;
                 sync_file(&file).map_err(Failure::Unsettled)?;
             }
             durable::sync_dir_of(&frontier_path).map_err(Failure::Unsettled)?;
@@ -2308,14 +2382,29 @@ impl HostedWitness {
     ) -> Result<(), PlaneError> {
         let mut line = event.to_json().to_canonical_string();
         line.push('\n');
-        let created = !recovery_path.exists();
+        let created = match fs::symlink_metadata(recovery_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(PlaneError::LivePathForbidden(format!(
+                    "witness symlink refused: {}",
+                    recovery_path.display()
+                )));
+            }
+            Ok(meta) if meta.file_type().is_file() => false,
+            Ok(_) => {
+                return Err(PlaneError::InvalidInput(format!(
+                    "witness path is not a regular file: {}",
+                    recovery_path.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(e) => return Err(PlaneError::Io(e.to_string())),
+        };
         {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(recovery_path)
-                .map_err(|e| PlaneError::Io(e.to_string()))?;
+            let (mut file, _) = open_witness_regular(
+                recovery_path,
+                OpenOptions::new().create(true).append(true).mode(0o600),
+            )
+            .map_err(|err| map_witness_open_err(recovery_path, err))?;
             file.write_all(line.as_bytes())
                 .map_err(|e| PlaneError::Io(e.to_string()))?;
             file.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
@@ -2449,11 +2538,16 @@ impl HostedWitness {
     /// A shorter log or a different last record is damage. Damage further back
     /// is found by the next full read. The caller keeps other writers out.
     pub(crate) fn must_reload(&self) -> Result<bool, PlaneError> {
-        let len = match fs::metadata(&self.log_path) {
-            Ok(meta) => meta.len(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(e) => return Err(PlaneError::Io(e.to_string())),
+        let opened = match crate::workflow::open_regular_file(&self.log_path) {
+            Ok(pair) => Some(pair),
+            Err(crate::workflow::RegularReadError::Io(e))
+                if e.kind() == io::ErrorKind::NotFound =>
+            {
+                None
+            }
+            Err(err) => return Err(map_witness_open_err(&self.log_path, err)),
         };
+        let len = opened.as_ref().map_or(0, |(_, meta)| meta.len());
         if len < self.log_bytes {
             return Err(PlaneError::ChainTampered(format!(
                 "witness log lost records: {len} bytes, {} known",
@@ -2464,8 +2558,13 @@ impl HostedWitness {
             let mut known = last.to_json().to_canonical_string();
             known.push('\n');
             let mut found = vec![0; known.len()];
-            File::open(&self.log_path)
-                .and_then(|log| log.read_exact_at(&mut found, self.log_bytes - known.len() as u64))
+            let (file, _) = opened.ok_or_else(|| {
+                PlaneError::ChainTampered(format!(
+                    "witness log lost records: 0 bytes, {} known",
+                    self.log_bytes
+                ))
+            })?;
+            file.read_exact_at(&mut found, self.log_bytes - known.len() as u64)
                 .map_err(|e| PlaneError::Io(e.to_string()))?;
             if found != known.as_bytes() {
                 return Err(PlaneError::ChainTampered(format!(
@@ -2708,11 +2807,12 @@ impl HostedWitness {
 
     fn open_for_append(&self) -> Result<File, PlaneError> {
         let not_recorded = |e: io::Error| PlaneError::Io(format!("not recorded: {e}"));
-        let file = OpenOptions::new()
-            .append(true)
-            .open(&self.log_path)
-            .map_err(not_recorded)?;
-        let len = file.metadata().map_err(not_recorded)?.len();
+        let (file, meta) = open_witness_regular(&self.log_path, OpenOptions::new().append(true))
+            .map_err(|err| match err {
+                crate::workflow::RegularReadError::Io(e) => not_recorded(e),
+                other => map_witness_open_err(&self.log_path, other),
+            })?;
+        let len = meta.len();
         if len != self.log_bytes {
             return Err(PlaneError::ChainTampered(format!(
                 "not recorded: the log has {len} bytes, {} known. {TWO_WRITERS}",
@@ -3019,16 +3119,11 @@ impl HostedWitness {
             .to_canonical_string();
         frontier_line.push('\n');
         let slot_idx = 1 - self.commit_slot_index;
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(&self.log_path)
-            .map_err(|e| PlaneError::Io(e.to_string()))?;
-        let len = file
-            .metadata()
-            .map_err(|e| PlaneError::Io(e.to_string()))?
-            .len();
-        let prior = fs::read(self.commit_slot_path(self.commit_slot_index))
-            .map_err(|e| PlaneError::Io(e.to_string()))?;
+        let (mut file, meta) =
+            open_witness_regular(&self.log_path, OpenOptions::new().append(true))
+                .map_err(|err| map_witness_open_err(&self.log_path, err))?;
+        let len = meta.len();
+        let prior = read_witness_regular(&self.commit_slot_path(self.commit_slot_index), false)?;
         if len != self.log_bytes || prior != previous.encode() {
             return Err(PlaneError::ChainTampered(
                 "stale MMR writer or damaged predecessor".into(),
@@ -3922,6 +4017,330 @@ pub(crate) mod settle_tests {
             reopen.is_ok(),
             "crash during genesis MMR sidecar creation permanently bricked empty log: {reopen:?}"
         );
+    }
+
+    /// Every open of `witness.log` and its sidecars — both at startup (including
+    /// nested ancestor symlinks, plain logs, and MMR logs with missing sidecars)
+    /// and after startup (`must_reload`, `open_for_append`, `settle_end`, `CutLine::copy`,
+    /// MMR append/predecessor/peer persist, `append_recovery_event`, and importer
+    /// `witness_has_torn_tail`) — refuses symlinks and returns without waiting on a FIFO.
+    #[test]
+    fn fos_sta01_post_open_witness_and_sidecar_opens_refuse_symlinks_and_fifos() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        fn mkfifo(path: &Path) {
+            let status = Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .expect("spawn mkfifo");
+            assert!(status.success(), "mkfifo failed for {}", path.display());
+        }
+
+        fn run_bounded<T: Send + 'static>(
+            label: &str,
+            f: impl FnOnce() -> T + Send + 'static,
+        ) -> T {
+            let (tx, rx) = mpsc::channel();
+            let handle = thread::spawn(move || {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "receiver may already have timed out if the call blocked"
+                )]
+                let _ = tx.send(f());
+            });
+            let out = rx
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("{label} blocked on FIFO"));
+            handle.join().expect("bounded helper thread panicked");
+            out
+        }
+
+        // 1. Post-open `must_reload`, `open_for_append`, `settle_end`, and `CutLine::copy`.
+        {
+            let (root, jail) = profile("post-open-plain");
+            let mut log = HostedWitness::open(&jail, "witness.log").unwrap();
+            add(&mut log, "plain-1").unwrap();
+            let log_path = root.join("witness.log");
+            let real_copy = root.join("real-witness.log");
+            let orig_bytes = fs::read(&log_path).unwrap();
+            fs::rename(&log_path, &real_copy).unwrap();
+            symlink("real-witness.log", &log_path).unwrap();
+
+            assert!(
+                matches!(log.must_reload(), Err(PlaneError::LivePathForbidden(_))),
+                "must_reload must refuse post-open symlink"
+            );
+            assert!(
+                matches!(
+                    add(&mut log, "plain-sym"),
+                    Err(PlaneError::LivePathForbidden(_))
+                ),
+                "open_for_append must refuse post-open symlink"
+            );
+            assert_eq!(
+                fs::read(&real_copy).unwrap(),
+                orig_bytes,
+                "symlink target must remain untouched"
+            );
+
+            let settle_err = settle_end(&log_path, orig_bytes.len() as u64, &orig_bytes)
+                .expect_err("settle_end must refuse symlink");
+            assert!(
+                crate::workflow::is_symlink_error(&settle_err),
+                "expected symlink error from settle_end, got {settle_err:?}"
+            );
+            assert_eq!(fs::read(real_copy).unwrap(), orig_bytes);
+
+            let cut_target = root.join("real-cut");
+            fs::write(&cut_target, b"keep").unwrap();
+            symlink("real-cut", root.join("witness.log.cut")).unwrap();
+            let cut = CutLine::copy(&jail, "witness.log", 0, b"partial");
+            assert!(!cut.copied, "CutLine::copy must refuse symlink sidecar");
+            assert_eq!(fs::read(cut_target).unwrap(), b"keep");
+
+            // Swap `witness.log` to a FIFO: none of `must_reload`, `append`, or `settle_end` may block.
+            fs::remove_file(&log_path).unwrap();
+            mkfifo(&log_path);
+            let fifo_settle = log_path;
+            let settle_fifo_res = run_bounded("settle_end on FIFO", move || {
+                settle_end(&fifo_settle, 0, b"")
+            });
+            assert!(settle_fifo_res.is_err(), "settle_end must refuse FIFO");
+
+            let log = run_bounded("must_reload and append on FIFO", move || {
+                assert!(
+                    matches!(log.must_reload(), Err(PlaneError::InvalidInput(_))),
+                    "must_reload must refuse FIFO without blocking"
+                );
+                assert!(
+                    matches!(
+                        add(&mut log, "plain-fifo"),
+                        Err(PlaneError::InvalidInput(_))
+                    ),
+                    "open_for_append must refuse FIFO without blocking"
+                );
+                log
+            });
+            drop(log);
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        // 2. Post-open MMR append (log, predecessor slot, target peer slot in `persist`)
+        //    and `append_recovery_event` on symlinks and FIFOs.
+        {
+            let (root, jail) = profile("post-open-mmr");
+            let mut mmr = HostedWitness::open_with_mmr(&jail, "mmr.log", 11).unwrap();
+            let (_, sample_slot) = mmr
+                .append_sync_with_mmr(
+                    "mmr-1",
+                    "a",
+                    WitnessKind::SessionEvent,
+                    JsonValue::obj(vec![("event", JsonValue::str_val("situation.read"))]),
+                )
+                .unwrap();
+
+            // (a) Post-open symlink on `mmr.log`.
+            let mmr_path = root.join("mmr.log");
+            let real_mmr = root.join("real-mmr.log");
+            let orig_mmr = fs::read(&mmr_path).unwrap();
+            fs::rename(&mmr_path, &real_mmr).unwrap();
+            symlink("real-mmr.log", &mmr_path).unwrap();
+            assert!(
+                matches!(
+                    add(&mut mmr, "mmr-sym-log"),
+                    Err(PlaneError::LivePathForbidden(_))
+                ),
+                "MMR append must refuse post-open symlink on log"
+            );
+            assert_eq!(fs::read(&real_mmr).unwrap(), orig_mmr);
+            fs::remove_file(&mmr_path).unwrap();
+            fs::rename(real_mmr, mmr_path).unwrap();
+
+            // (b) Post-open symlink on predecessor commit slot (commit.1).
+            let prev_slot_path = mmr.commit_slot_path(1);
+            let real_prev = root.join("real-slot-1");
+            let orig_prev = fs::read(&prev_slot_path).unwrap();
+            fs::rename(&prev_slot_path, &real_prev).unwrap();
+            symlink("real-slot-1", &prev_slot_path).unwrap();
+            assert!(
+                matches!(
+                    add(&mut mmr, "mmr-sym-prev-slot"),
+                    Err(PlaneError::LivePathForbidden(_))
+                ),
+                "MMR append must refuse post-open symlink on predecessor slot"
+            );
+            assert_eq!(fs::read(&real_prev).unwrap(), orig_prev);
+            fs::remove_file(&prev_slot_path).unwrap();
+            fs::rename(real_prev, prev_slot_path).unwrap();
+
+            // (c) Post-open symlink and FIFO on target peer commit slot (`persist`).
+            let peer_slot_path = mmr.commit_slot_path(0);
+            let real_peer = root.join("real-slot-0");
+            let orig_peer = fs::read(&peer_slot_path).unwrap();
+            fs::rename(&peer_slot_path, &real_peer).unwrap();
+            symlink("real-slot-0", &peer_slot_path).unwrap();
+            assert!(
+                matches!(
+                    add(&mut mmr, "mmr-sym-peer-slot"),
+                    Err(PlaneError::LivePathForbidden(_))
+                ),
+                "HostedCommitSlot::persist must refuse post-open symlink on peer slot"
+            );
+            assert_eq!(
+                fs::read(real_peer).unwrap(),
+                orig_peer,
+                "peer symlink target must remain untouched"
+            );
+            fs::remove_file(&peer_slot_path).unwrap();
+            mkfifo(&peer_slot_path);
+            let fifo_peer = peer_slot_path;
+            let persist_fifo = run_bounded("HostedCommitSlot::persist on FIFO", move || {
+                sample_slot.persist(&fifo_peer)
+            });
+            assert!(
+                matches!(persist_fifo, Err(PlaneError::InvalidInput(_))),
+                "HostedCommitSlot::persist must refuse FIFO without blocking: {persist_fifo:?}"
+            );
+
+            // (d) `append_recovery_event` refuses symlink and FIFO without blocking.
+            let rec_path = root.join("mmr.log.mmr.recovery");
+            let rec_target = root.join("real-recovery");
+            fs::write(&rec_target, b"keep-rec").unwrap();
+            symlink("real-recovery", &rec_path).unwrap();
+            let ev = HostedRecoveryEvent {
+                kind: "torn_tail_discarded".into(),
+                at_seq: 1,
+                detail: "test".into(),
+            };
+            assert!(
+                matches!(
+                    HostedWitness::append_recovery_event(&rec_path, &ev),
+                    Err(PlaneError::LivePathForbidden(_))
+                ),
+                "append_recovery_event must refuse symlink"
+            );
+            assert_eq!(fs::read(rec_target).unwrap(), b"keep-rec");
+            fs::remove_file(&rec_path).unwrap();
+            mkfifo(&rec_path);
+            let rec_fifo = rec_path;
+            let rec_fifo_res = run_bounded("append_recovery_event on FIFO", move || {
+                HostedWitness::append_recovery_event(&rec_fifo, &ev)
+            });
+            assert!(
+                matches!(rec_fifo_res, Err(PlaneError::InvalidInput(_))),
+                "append_recovery_event must refuse FIFO without blocking: {rec_fifo_res:?}"
+            );
+
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        // 3. Importer `witness_has_torn_tail`: missing, clean, torn, in-profile symlink, and FIFO.
+        {
+            let (root, jail) = profile("torn-tail-helper");
+            assert!(!crate::migration::witness_has_torn_tail(&jail).unwrap());
+            let log_path = root.join("witness.log");
+            fs::write(&log_path, b"{\"seq\":1}\n").unwrap();
+            assert!(!crate::migration::witness_has_torn_tail(&jail).unwrap());
+            fs::write(&log_path, b"{\"seq\":1}").unwrap();
+            assert!(crate::migration::witness_has_torn_tail(&jail).unwrap());
+
+            fs::rename(&log_path, root.join("real-torn.log")).unwrap();
+            symlink("real-torn.log", &log_path).unwrap();
+            assert!(
+                matches!(
+                    crate::migration::witness_has_torn_tail(&jail),
+                    Err(PlaneError::LivePathForbidden(_))
+                ),
+                "witness_has_torn_tail must refuse in-profile symlink"
+            );
+
+            fs::remove_file(&log_path).unwrap();
+            mkfifo(&log_path);
+            let root_fifo = root.clone();
+            let fifo_res = run_bounded("witness_has_torn_tail on FIFO", move || {
+                let jail_fifo = ProfileJail::open(&root_fifo).unwrap();
+                crate::migration::witness_has_torn_tail(&jail_fifo)
+            });
+            assert!(
+                matches!(fifo_res, Err(PlaneError::InvalidInput(_))),
+                "witness_has_torn_tail must refuse FIFO without blocking: {fifo_res:?}"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        // 4. Nested ancestor symlink (`sub/witness.log`), plain log symlink, and MMR
+        //    `witness.log` symlink when a sidecar is missing.
+        {
+            let (root, jail) = profile("ancestor-and-missing-sidecar");
+            let real_dir = root.join("real-sub");
+            fs::create_dir(&real_dir).unwrap();
+            fs::write(real_dir.join("witness.log"), b"").unwrap();
+            symlink("real-sub", root.join("sub")).unwrap();
+            assert!(
+                matches!(
+                    HostedWitness::open(&jail, "sub/witness.log"),
+                    Err(PlaneError::LivePathForbidden(_))
+                ),
+                "open must refuse symlinked ancestor component"
+            );
+            assert!(
+                matches!(
+                    HostedWitness::verify_and_read_all(&jail, "sub/witness.log"),
+                    Err(PlaneError::LivePathForbidden(_))
+                ),
+                "verify_and_read_all must refuse symlinked ancestor component"
+            );
+
+            // Plain non-MMR log symlink.
+            let plain_real = root.join("real-plain.log");
+            fs::write(plain_real, b"").unwrap();
+            symlink("real-plain.log", root.join("plain.log")).unwrap();
+            assert!(
+                matches!(
+                    HostedWitness::open(&jail, "plain.log"),
+                    Err(PlaneError::LivePathForbidden(_))
+                ),
+                "open must refuse plain log symlink"
+            );
+            assert!(
+                matches!(
+                    HostedWitness::verify_and_read_all(&jail, "plain.log"),
+                    Err(PlaneError::LivePathForbidden(_))
+                ),
+                "verify_and_read_all must refuse plain log symlink"
+            );
+
+            // MMR `witness.log` symlink with one sidecar missing must still fail as
+            // `LivePathForbidden` (proving `inspect_witness_regular_path` runs before
+            // the missing-sidecar shortcut).
+            let mut mmr = HostedWitness::open_with_mmr(&jail, "mmr2.log", 22).unwrap();
+            add(&mut mmr, "mmr2-1").unwrap();
+            drop(mmr);
+            let mmr2_path = root.join("mmr2.log");
+            fs::rename(&mmr2_path, root.join("real-mmr2.log")).unwrap();
+            symlink("real-mmr2.log", mmr2_path).unwrap();
+            fs::remove_file(root.join("mmr2.log.mmr.commit.1")).unwrap();
+            assert!(
+                matches!(
+                    HostedWitness::open(&jail, "mmr2.log"),
+                    Err(PlaneError::LivePathForbidden(_))
+                ),
+                "MMR log symlink with missing sidecar must still return LivePathForbidden"
+            );
+            assert!(
+                matches!(
+                    HostedWitness::verify_and_read_all(&jail, "mmr2.log"),
+                    Err(PlaneError::LivePathForbidden(_))
+                ),
+                "verify_and_read_all on MMR log symlink with missing sidecar must return LivePathForbidden"
+            );
+
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

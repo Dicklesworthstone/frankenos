@@ -277,6 +277,18 @@ fn valid_auth_token(value: &str) -> bool {
     !value.trim().is_empty() && !value.chars().any(char::is_control)
 }
 
+fn echo_request_id(req: &JsonValue, reply: &mut JsonValue) {
+    if let Some(req_id) = req
+        .get("request_id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| valid_auth_token(s))
+        && let JsonValue::Object(root) = reply
+        && let Some(JsonValue::Object(meta)) = root.get_mut("meta")
+    {
+        meta.insert("request_id".to_string(), jstr(req_id));
+    }
+}
+
 impl LeaseState {
     // Index only outstanding reservations. Exact names and proper ancestors
     // are point lookups. All descendants sort together under the slash prefix.
@@ -1286,6 +1298,12 @@ impl LeaseState {
     }
 
     fn handle_request(&mut self, req: &JsonValue) -> JsonValue {
+        let mut reply = self.handle_request_inner(req);
+        echo_request_id(req, &mut reply);
+        reply
+    }
+
+    fn handle_request_inner(&mut self, req: &JsonValue) -> JsonValue {
         self.total_requests += 1;
         let surface = req
             .get("surface")
@@ -3723,6 +3741,8 @@ fn valid_sample_frame(req: &JsonValue) -> bool {
                     | "simulate_deadline"
                     | "cancel_before_dispatch"
                     | "cancel_after_dispatch"
+                    | "request_id"
+                    | "op_id"
             )
         })
     }) && [
@@ -3738,6 +3758,10 @@ fn valid_sample_frame(req: &JsonValue) -> bool {
         && ["wire_protocol", "session", "session_mac", "mode"]
             .iter()
             .all(|k| req.get(k).is_none_or(|v| v.as_str().is_some()))
+        && ["request_id", "op_id"].iter().all(|k| {
+            req.get(k)
+                .is_none_or(|v| v.as_str().is_some_and(valid_auth_token))
+        })
 }
 
 fn allowed_cli_request(req: &JsonValue) -> bool {
@@ -3873,17 +3897,21 @@ fn serve_one_connection(
             state.epoch,
         );
         let mut reply = match parse_json(trimmed) {
-            Ok(req) if cli_only && !allowed_cli_request(&req) => state.err_envelope(
-                "cli",
-                "unavailable",
-                SAMPLE_PRINCIPAL,
-                5,
-                "denied",
-                "PERMISSION_DENIED",
-                "outside the foreground sample session",
-                "none",
-                false,
-            ),
+            Ok(req) if cli_only && !allowed_cli_request(&req) => {
+                let mut r = state.err_envelope(
+                    "cli",
+                    "unavailable",
+                    SAMPLE_PRINCIPAL,
+                    5,
+                    "denied",
+                    "PERMISSION_DENIED",
+                    "outside the foreground sample session",
+                    "none",
+                    false,
+                );
+                echo_request_id(&req, &mut r);
+                r
+            }
             Ok(req) => {
                 if let Some((start, epoch_base)) = clock_anchor {
                     let now = epoch_base
@@ -4808,7 +4836,7 @@ fn dispatch_with_membrane(
         // Refuse BEFORE delivering a single byte to the service handler!
         // Never echo any payload bytes from the rejected channel.
         let _ = opaque_delivered_bytes.load(Ordering::SeqCst);
-        return state.err_envelope(
+        let mut reply = state.err_envelope(
             surface,
             method,
             principal,
@@ -4819,6 +4847,8 @@ fn dispatch_with_membrane(
             "none",
             false,
         );
+        echo_request_id(req, &mut reply);
+        return reply;
     }
     delivered_bytes.fetch_add(raw_len, Ordering::SeqCst);
     let mut reply = state.handle_request(req);

@@ -521,6 +521,20 @@ fn count_tree_mutations(pre: &TreeDigestSnapshot, post: &TreeDigestSnapshot) -> 
     changed.len() as u64
 }
 
+/// Single Depot-root visibility rule shared by `plane.doctor`, `oci.list`,
+/// and `oci.materialize`: operators see every root, while non-operator callers
+/// never see roots owned by `system/archive-importer`.
+pub(crate) fn depot_root_visible(owner: &str, operator: bool) -> bool {
+    operator || owner != crate::migration::ARCHIVE_IMPORTER_PRINCIPAL
+}
+
+const PENDING_MMR_DETAIL_PREFIX: &str = "pending MMR publication in ";
+const SETTLE_PENDING_MMR_REPAIR: &str = "open_profile_with_server_to_settle_mmr_publication";
+
+fn is_pending_mmr_detail(detail: &str) -> bool {
+    detail.starts_with(PENDING_MMR_DETAIL_PREFIX)
+}
+
 /// Active published Depot root whose object is missing from disk (`fos-bmkt`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MissingDepotRoot {
@@ -552,7 +566,9 @@ pub struct DoctorReport {
     pub(crate) uncovered_depot_roots: Vec<UncoveredDepotRoot>,
     pub(crate) depot_hard_failure: bool,
     pub(crate) depot_unreadable: bool,
-    pub(crate) depot_verified_objects: usize,
+    pub(crate) depot_visible_verified_objects: usize,
+    pub(crate) depot_visible_verified_roots: usize,
+    pub(crate) depot_verified_journals: Option<VerifiedDepotJournals>,
     pub(crate) vault_verified: Option<(usize, String)>,
     pub(crate) identity_verified: Option<(usize, String)>,
 }
@@ -767,7 +783,7 @@ fn read_witness_log(obs: &mut ReadOnlyObserver, rel: &str) -> Result<WitnessLogR
                     "interrupted commit publication awaits writer roll-forward"
                 };
                 return Ok(WitnessLogRead::ChainError(format!(
-                    "pending MMR publication in {rel} ({kind})"
+                    "{PENDING_MMR_DETAIL_PREFIX}{rel} ({kind})"
                 )));
             }
             if verified.torn_tail_bytes > 0 {
@@ -1103,16 +1119,23 @@ fn check_identity_authority(
             ),
             None,
         )),
-        WitnessLogRead::ChainError(err) => Ok((
-            finding(
-                CheckStatus::Failed,
-                "critical",
-                err,
-                Some("restore_identity_witness_from_backup"),
-                Vec::new(),
-            ),
-            None,
-        )),
+        WitnessLogRead::ChainError(err) => {
+            let repair = if is_pending_mmr_detail(&err) {
+                SETTLE_PENDING_MMR_REPAIR
+            } else {
+                "restore_identity_witness_from_backup"
+            };
+            Ok((
+                finding(
+                    CheckStatus::Failed,
+                    "critical",
+                    err,
+                    Some(repair),
+                    Vec::new(),
+                ),
+                None,
+            ))
+        }
         WitnessLogRead::Missing => Ok((
             finding(
                 CheckStatus::DidNotRun,
@@ -1349,7 +1372,9 @@ fn diagnose_profile_readonly_with_hook<F: FnOnce(&Path)>(
             uncovered_depot_roots: Vec::new(),
             depot_hard_failure: false,
             depot_unreadable: false,
-            depot_verified_objects: 0,
+            depot_visible_verified_objects: 0,
+            depot_visible_verified_roots: 0,
+            depot_verified_journals: None,
             vault_verified: None,
             identity_verified: None,
         });
@@ -1433,17 +1458,22 @@ fn diagnose_profile_readonly_with_hook<F: FnOnce(&Path)>(
             });
         }
         WitnessLogRead::ChainError(err) => {
-            let mut missing = Vec::new();
-            if !obs.exists("repair/witness_backup.anchor") {
-                missing.push("repair/witness_backup.anchor".into());
-            }
+            let (repair_action, missing) = if is_pending_mmr_detail(&err) {
+                (SETTLE_PENDING_MMR_REPAIR, Vec::new())
+            } else {
+                let mut missing = Vec::new();
+                if !obs.exists("repair/witness_backup.anchor") {
+                    missing.push("repair/witness_backup.anchor".into());
+                }
+                ("reconcile_witness_chain_from_anchor", missing)
+            };
             findings.push(CheckFinding {
                 check_id: "witness_chain_integrity".into(),
                 invariant: "FOS-INV-14".into(),
                 status: CheckStatus::Failed,
                 severity: "critical".into(),
                 detail: err,
-                repair_action: Some("reconcile_witness_chain_from_anchor".into()),
+                repair_action: Some(repair_action.into()),
                 missing_prerequisites: missing,
             });
         }
@@ -1683,7 +1713,11 @@ fn diagnose_profile_readonly_with_hook<F: FnOnce(&Path)>(
     }
 
     // Check 3: Vault witness chain and sealed custody envelope (FOS-INV-23).
-    let (vault_finding, vault_verified) = check_vault_custody(&mut obs)?;
+    let (mut vault_finding, vault_verified) = check_vault_custody(&mut obs)?;
+    if vault_finding.status == CheckStatus::Failed && is_pending_mmr_detail(&vault_finding.detail) {
+        vault_finding.repair_action = Some(SETTLE_PENDING_MMR_REPAIR.into());
+        vault_finding.missing_prerequisites.clear();
+    }
     findings.push(vault_finding);
 
     // Check 4: Identity authority witness chain and replay (FOS-INV-19).
@@ -1951,8 +1985,13 @@ fn diagnose_profile_readonly_with_hook<F: FnOnce(&Path)>(
         closure: Vec<String>,
     }
     let mut required_roots: Vec<RequiredRoot<'_>> = Vec::new();
+    let mut visible_verified_roots: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut visible_verified_objects: BTreeSet<(String, String)> = BTreeSet::new();
     if let Some(journals) = verified_journals.as_ref() {
         for root in journals.active_roots() {
+            if depot_root_visible(&root.owner, false) {
+                visible_verified_roots.insert((root.domain.clone(), root.root_name.clone()));
+            }
             required_roots.push(RequiredRoot {
                 domain: root.domain.as_str(),
                 root_name: root.root_name.as_str(),
@@ -1979,6 +2018,8 @@ fn diagnose_profile_readonly_with_hook<F: FnOnce(&Path)>(
                     owner: root.owner.clone(),
                     generation: root.generation,
                 });
+            } else if depot_root_visible(&root.owner, false) {
+                visible_verified_roots.insert(key.clone());
             }
         }
     }
@@ -1992,6 +2033,9 @@ fn diagnose_profile_readonly_with_hook<F: FnOnce(&Path)>(
     {
         for digest in closure {
             if verified_domain_objects.contains(&(domain.to_string(), digest.clone())) {
+                if depot_root_visible(owner, false) {
+                    visible_verified_objects.insert((domain.to_string(), digest));
+                }
                 continue;
             }
             let hex = digest.strip_prefix("blake3:").unwrap_or(digest.as_str());
@@ -2188,7 +2232,9 @@ fn diagnose_profile_readonly_with_hook<F: FnOnce(&Path)>(
         uncovered_depot_roots,
         depot_hard_failure,
         depot_unreadable,
-        depot_verified_objects: verified_obj_count,
+        depot_visible_verified_objects: visible_verified_objects.len(),
+        depot_visible_verified_roots: visible_verified_roots.len(),
+        depot_verified_journals: verified_journals,
         vault_verified,
         identity_verified,
     })
@@ -3780,6 +3826,7 @@ mod tests {
             ForeignSealed,
             MissingSealed,
             MissingSealedDamagedPending,
+            DamagedSealedWithFittingPending,
         }
 
         let cases = [
@@ -3881,6 +3928,11 @@ mod tests {
                 VaultCase::MissingSealedDamagedPending,
                 Expected::Failed,
             ),
+            (
+                "damaged_sealed_fitting_pending",
+                VaultCase::DamagedSealedWithFittingPending,
+                Expected::Failed,
+            ),
         ];
 
         for (tag, case, expected) in cases {
@@ -3912,6 +3964,11 @@ mod tests {
                     let pend = dir.0.join(PENDING_FILE);
                     fs::write(&pend, b"unreadable-orphan-regular").unwrap();
                     fs::set_permissions(&pend, fs::Permissions::from_mode(0o000)).unwrap();
+                    if fs::read(&pend).is_ok() {
+                        eprintln!(
+                            "SKIP: unreadable pending permission check is not strict because process can read mode 000 files"
+                        );
+                    }
                     mode_guard = Some(RestoreMode(pend, 0o600));
                 }
                 VaultCase::PendingWithStaleMain => {
@@ -4116,6 +4173,12 @@ mod tests {
                     seed_sealed(&dir.0);
                     fs::remove_file(dir.0.join(CUSTODY_FILE)).unwrap();
                     fs::write(dir.0.join(PENDING_FILE), b"{damaged").unwrap();
+                }
+                VaultCase::DamagedSealedWithFittingPending => {
+                    seed_sealed(&dir.0);
+                    let fitting = fs::read(dir.0.join(CUSTODY_FILE)).unwrap();
+                    fs::write(dir.0.join(CUSTODY_FILE), b"{truncated").unwrap();
+                    fs::write(dir.0.join(PENDING_FILE), fitting).unwrap();
                 }
             }
 
@@ -5767,6 +5830,24 @@ mod tests {
                 w_finding.detail.contains("pending MMR publication"),
                 "{kind}: detail must report pending MMR publication: {w_finding:?}"
             );
+            let expected_sub = if kind == "torn_newest_slot1" {
+                "torn newest commit slot awaits writer repair"
+            } else {
+                "interrupted commit publication awaits writer roll-forward"
+            };
+            assert!(
+                w_finding.detail.contains(expected_sub),
+                "{kind}: detail must name `{expected_sub}`: {w_finding:?}"
+            );
+            assert_eq!(
+                w_finding.repair_action.as_deref(),
+                Some(SETTLE_PENDING_MMR_REPAIR),
+                "{kind}: pending MMR publication must direct opening the profile with the server: {w_finding:?}"
+            );
+            assert!(
+                w_finding.missing_prerequisites.is_empty(),
+                "{kind}: pending MMR publication must not invent missing prerequisites: {w_finding:?}"
+            );
             assert_eq!(rep.overall_status, CheckStatus::Failed, "{kind}");
 
             let jail = ProfileJail::open(&dir.0).unwrap();
@@ -5791,6 +5872,55 @@ mod tests {
                 "{kind}: settled profile must pass doctor: {:?}",
                 rep_after.findings
             );
+        }
+
+        // Pending MMR publication on `secrets-witness.log` and `identity-witness.log` also
+        // reports the server-open settle repair action with no backup prerequisite.
+        for (log_file, check_id) in [
+            (VAULT_WITNESS_FILE, "vault_custody_integrity"),
+            (IDENTITY_WITNESS_FILE, "identity_authority_integrity"),
+        ] {
+            let dir = TempProfile::new(&format!("mmrpar-pend-{}", log_file.replace('.', "_")));
+            let _ = seed_mmr_profile(&dir.0);
+            let slot1_path = dir.0.join(format!("{log_file}.mmr.commit.1"));
+            let mut raw = fs::read(&slot1_path).unwrap();
+            raw[100] ^= 0xFF;
+            fs::write(slot1_path, raw).unwrap();
+
+            let rep = diagnose_profile_readonly(&dir.0, false).expect("diagnose pending sub-log");
+            let finding = rep
+                .findings
+                .iter()
+                .find(|f| f.check_id == check_id)
+                .expect("sub-log finding");
+            assert_eq!(
+                finding.status,
+                CheckStatus::Failed,
+                "{log_file}: {finding:?}"
+            );
+            assert!(
+                finding.detail.contains("pending MMR publication")
+                    && finding
+                        .detail
+                        .contains("torn newest commit slot awaits writer repair"),
+                "{log_file}: {finding:?}"
+            );
+            assert_eq!(
+                finding.repair_action.as_deref(),
+                Some(SETTLE_PENDING_MMR_REPAIR),
+                "{log_file}: {finding:?}"
+            );
+            assert!(
+                finding.missing_prerequisites.is_empty(),
+                "{log_file}: {finding:?}"
+            );
+            let jail = ProfileJail::open(&dir.0).unwrap();
+            assert!(
+                HostedState::open(jail).is_ok(),
+                "{log_file}: server open must settle pending MMR publication"
+            );
+            let rep_after = diagnose_profile_readonly(&dir.0, false).unwrap();
+            assert_eq!(rep_after.overall_status, CheckStatus::Passed, "{log_file}");
         }
 
         // Unterminated trailing record on an MMR log must fail with the exact same words
@@ -5944,6 +6074,86 @@ mod tests {
                     Err(PlaneError::LivePathForbidden(_))
                 ),
                 "{rel}: HostedState::open must refuse in-profile symlink"
+            );
+        }
+
+        // Non-regular directories on `witness.log`, `.mmr.commit.0`, and `.mmr.commit.1` must
+        // fail in both doctor and `HostedWitness`/`HostedState::open`, and symlinks on
+        // vault/identity MMR sidecars must be refused uniformly too.
+        for rel in [
+            "witness.log",
+            "witness.log.mmr.commit.0",
+            "witness.log.mmr.commit.1",
+        ] {
+            let dir = TempProfile::new(&format!("mmrpar-dir-{}", rel.replace('.', "_")));
+            let _ = seed_mmr_profile(&dir.0);
+            let p = dir.0.join(rel);
+            fs::remove_file(&p).unwrap();
+            fs::create_dir(p).unwrap();
+
+            let rep = diagnose_profile_readonly(&dir.0, false).expect("diagnose non-regular dir");
+            let w_finding = rep
+                .findings
+                .iter()
+                .find(|f| f.check_id == "witness_chain_integrity")
+                .expect("witness finding");
+            assert_eq!(
+                w_finding.status,
+                CheckStatus::Failed,
+                "{rel}: {w_finding:?}"
+            );
+            assert!(
+                w_finding.detail.contains("not a regular file"),
+                "{rel}: {w_finding:?}"
+            );
+            let jail = ProfileJail::open(&dir.0).unwrap();
+            assert!(
+                matches!(
+                    HostedWitness::verify_and_read_all(&jail, "witness.log"),
+                    Err(PlaneError::InvalidInput(_))
+                ),
+                "{rel}: verify_and_read_all must refuse directory"
+            );
+            assert!(
+                matches!(HostedState::open(jail), Err(PlaneError::InvalidInput(_))),
+                "{rel}: HostedState::open must refuse directory"
+            );
+        }
+
+        for (log_file, sidecar, check_id) in [
+            (
+                VAULT_WITNESS_FILE,
+                "secrets-witness.log.mmr.frontier",
+                "vault_custody_integrity",
+            ),
+            (
+                IDENTITY_WITNESS_FILE,
+                "identity-witness.log.mmr.commit.0",
+                "identity_authority_integrity",
+            ),
+        ] {
+            let dir = TempProfile::new(&format!("mmrpar-subsym-{}", sidecar.replace('.', "_")));
+            let _ = seed_mmr_profile(&dir.0);
+            let p = dir.0.join(sidecar);
+            let real_name = format!("real-{sidecar}");
+            fs::rename(&p, dir.0.join(&real_name)).unwrap();
+            std::os::unix::fs::symlink(real_name, p).unwrap();
+
+            let rep = diagnose_profile_readonly(&dir.0, false).expect("diagnose sub-log symlink");
+            let f = rep
+                .findings
+                .iter()
+                .find(|f| f.check_id == check_id)
+                .expect("sub-log finding");
+            assert_eq!(f.status, CheckStatus::Failed, "{sidecar}: {f:?}");
+            assert!(f.detail.contains("symlink"), "{sidecar}: {f:?}");
+            let jail = ProfileJail::open(&dir.0).unwrap();
+            assert!(
+                matches!(
+                    HostedWitness::verify_and_read_all(&jail, log_file),
+                    Err(PlaneError::LivePathForbidden(_))
+                ),
+                "{sidecar}: verify_and_read_all must refuse in-profile symlink"
             );
         }
 
@@ -6306,6 +6516,13 @@ mod tests {
                     CheckStatus::Failed,
                     "{tag}: corrupt peer must override unreadable file: {mixed_finding:?}"
                 );
+                assert!(
+                    mixed_finding
+                        .missing_prerequisites
+                        .iter()
+                        .any(|p| p == expected_prereq),
+                    "{tag}: corrupt peer must preserve unreadable file prerequisite `{expected_prereq}`: {mixed_finding:?}"
+                );
                 assert_eq!(rep_mixed.overall_status, CheckStatus::Failed, "{tag}");
             } else {
                 eprintln!(
@@ -6610,6 +6827,7 @@ mod tests {
             SymlinkPendingNothingRecorded,
             DirPendingNothingRecorded,
             DamagedSealedPresentNothingRecorded,
+            ZeroModeSealedPresentNothingRecorded,
         }
 
         let cases = [
@@ -6641,6 +6859,11 @@ mod tests {
             (
                 "damaged_sealed_nothing_recorded",
                 PendingCase::DamagedSealedPresentNothingRecorded,
+                false,
+            ),
+            (
+                "zero_mode_sealed_nothing_recorded",
+                PendingCase::ZeroModeSealedPresentNothingRecorded,
                 false,
             ),
         ];
@@ -6690,6 +6913,11 @@ mod tests {
                     let pend_path = dir.0.join(PENDING_FILE);
                     fs::write(&pend_path, b"{}").unwrap();
                     fs::set_permissions(&pend_path, fs::Permissions::from_mode(0o000)).unwrap();
+                    if fs::read(&pend_path).is_ok() {
+                        eprintln!(
+                            "SKIP: unreadable pending permission check is not strict because process can read mode 000 files"
+                        );
+                    }
                     mode_guard = Some(RestoreMode(pend_path, 0o600));
                 }
                 PendingCase::SymlinkPendingNothingRecorded => {
@@ -6713,6 +6941,18 @@ mod tests {
                     drop(v);
                     fs::write(dir.0.join(CUSTODY_FILE), foreign_sealed).unwrap();
                 }
+                PendingCase::ZeroModeSealedPresentNothingRecorded => {
+                    drop(v);
+                    let sealed_path = dir.0.join(CUSTODY_FILE);
+                    fs::write(&sealed_path, b"orphan-unreadable").unwrap();
+                    fs::set_permissions(&sealed_path, fs::Permissions::from_mode(0o000)).unwrap();
+                    if fs::read(&sealed_path).is_ok() {
+                        eprintln!(
+                            "SKIP: mode-000 orphan sealed check is not strict because process can read mode 000 files"
+                        );
+                    }
+                    mode_guard = Some(RestoreMode(sealed_path, 0o600));
+                }
             }
 
             let rep = diagnose_profile_readonly(&dir.0, false).expect("diagnose");
@@ -6725,6 +6965,14 @@ mod tests {
                 .expect("vault finding");
             let doctor_ok =
                 finding.status == CheckStatus::Passed && rep.overall_status == CheckStatus::Passed;
+            if !expected_ok {
+                assert_eq!(
+                    finding.status,
+                    CheckStatus::Failed,
+                    "{tag}: failed nothing-recorded case must report Failed (not DidNotRun): {finding:?}"
+                );
+                assert_eq!(rep.overall_status, CheckStatus::Failed, "{tag}");
+            }
 
             let w2 = HostedWitness::open(&jail, VAULT_WITNESS_FILE).unwrap();
             let mut v2 = SecretsVault::open(w2, Some(pass), policy(), boot());
@@ -6769,6 +7017,11 @@ mod tests {
         fs::write(&pend_path, b"unneeded").unwrap();
         let _guard = RestoreMode(pend_path.clone(), 0o600);
         fs::set_permissions(&pend_path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&pend_path).is_ok() {
+            eprintln!(
+                "SKIP: unreadable pending permission check is not strict because process can read mode 000 files"
+            );
+        }
         let rep = diagnose_profile_readonly(&dir_absent.0, false).unwrap();
         let vf = rep
             .findings
@@ -6803,7 +7056,8 @@ mod tests {
         assert_eq!(rep_sym.overall_status, CheckStatus::Failed);
         fs::remove_file(&pend_path).unwrap();
 
-        fs::write(dir_absent.0.join(CUSTODY_FILE), b"orphan-sealed").unwrap();
+        let orphan_sealed = dir_absent.0.join(CUSTODY_FILE);
+        fs::write(&orphan_sealed, b"orphan-sealed").unwrap();
         let rep_orphan = diagnose_profile_readonly(&dir_absent.0, false).unwrap();
         let vf_orphan = rep_orphan
             .findings
@@ -6812,5 +7066,34 @@ mod tests {
             .expect("vault finding");
         assert_eq!(vf_orphan.status, CheckStatus::Failed, "{vf_orphan:?}");
         assert_eq!(rep_orphan.overall_status, CheckStatus::Failed);
+
+        // Mode-000 orphaned `secrets-custody.sealed` with absent log must still fail
+        // directly (not DidNotRun) in both offline doctor and `SecretsVault`.
+        let _sealed_guard = RestoreMode(orphan_sealed.clone(), 0o600);
+        fs::set_permissions(&orphan_sealed, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&orphan_sealed).is_ok() {
+            eprintln!(
+                "SKIP: mode-000 orphan sealed check is not strict because process can read mode 000 files"
+            );
+        }
+        let rep_orphan_perm = diagnose_profile_readonly(&dir_absent.0, false).unwrap();
+        let vf_orphan_perm = rep_orphan_perm
+            .findings
+            .iter()
+            .find(|f| f.check_id == "vault_custody_integrity")
+            .expect("vault finding");
+        assert_eq!(
+            vf_orphan_perm.status,
+            CheckStatus::Failed,
+            "{vf_orphan_perm:?}"
+        );
+        assert_eq!(vf_orphan_perm.severity, "critical", "{vf_orphan_perm:?}");
+        assert_eq!(rep_orphan_perm.overall_status, CheckStatus::Failed);
+        let jail_absent = ProfileJail::open(&dir_absent.0).unwrap();
+        let w_absent = HostedWitness::open(&jail_absent, VAULT_WITNESS_FILE).unwrap();
+        let mut v_absent = SecretsVault::open(w_absent, Some(pass), policy(), boot());
+        assert!(v_absent.custody_unsettled().is_some());
+        assert!(v_absent.unlock_vault(&op, pass).is_err());
+        drop(_sealed_guard);
     }
 }

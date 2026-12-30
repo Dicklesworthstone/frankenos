@@ -12,8 +12,8 @@ use crate::codegen::{
     validate_replay_fields, validate_wire_type_value,
 };
 use crate::contract_kit::{
-    EpistemicValue, class_exit, exit_class, is_foreign_text_wrapper, is_warning, reply_exit,
-    unknown_field, valid_disposition, validate_agent_envelope,
+    EpistemicValue, advises_resend_value, class_exit, exit_class, is_foreign_text_wrapper,
+    is_warning, reply_exit, unknown_field, valid_disposition, validate_agent_envelope,
 };
 use crate::hosted::{
     LabFault, LabTransport, SAMPLE_PRINCIPAL, exchange_lease, request_digest, start_lease_sample,
@@ -1544,7 +1544,10 @@ impl FosRuntime {
                 }
                 "--idempotency-key" => {
                     i += 1;
-                    idempotency_key = args.get(i).cloned();
+                    let Some(v) = args.get(i).filter(|v| !v.is_empty()) else {
+                        return self.invalid_options(format, meta_full);
+                    };
+                    idempotency_key = Some(v.clone());
                 }
                 "--id" | "--lease" => {
                     i += 1;
@@ -2274,7 +2277,10 @@ impl FosRuntime {
                         return self.invalid_options(format, meta_full);
                     }
                     j += 1;
-                    let Some(v) = args.get(j).filter(|v| !v.starts_with("--")) else {
+                    let Some(v) = args
+                        .get(j)
+                        .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                    else {
                         return self.invalid_options(format, meta_full);
                     };
                     idempotency_key = Some(v.clone());
@@ -5090,15 +5096,54 @@ fn repair_commands(error: &JsonValue) -> Option<Vec<&str>> {
         .collect()
 }
 
-fn advises_mutator_resend(fix_text: &str) -> bool {
-    let lower = fix_text.to_ascii_lowercase();
-    let mentions_mutator = lower.contains("lease acquire")
-        || lower.contains("lease revoke")
-        || lower.contains("fos_lease_acquire")
-        || lower.contains("fos_lease_revoke")
-        || lower.contains("resend");
-    let mentions_status = lower.contains("status") && !lower.contains("do not status");
-    mentions_mutator && !mentions_status
+/// Parse a 4-column TOON command row (`command,rationale,effect,destructive`) into
+/// the same JSON object shape checked by `advises_resend_value`.
+fn parse_toon_command_row(row: &str) -> Option<JsonValue> {
+    let mut fields = Vec::with_capacity(4);
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in row.chars() {
+        if in_quotes {
+            cur.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' && cur.is_empty() {
+            in_quotes = true;
+            cur.push(ch);
+        } else if ch == ',' && fields.len() < 3 {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    fields.push(cur);
+    if fields.len() != 4 {
+        return None;
+    }
+    let decode = |raw: &str| -> JsonValue {
+        if raw.starts_with('"') {
+            parse_json(raw).unwrap_or_else(|_| jstr(raw))
+        } else {
+            jstr(raw)
+        }
+    };
+    let destructive = match fields[3].as_str() {
+        "true" => JsonValue::Bool(true),
+        "false" => JsonValue::Bool(false),
+        _ => return None,
+    };
+    Some(jobj(vec![
+        ("command", decode(&fields[0])),
+        ("rationale", decode(&fields[1])),
+        ("effect", decode(&fields[2])),
+        ("destructive", destructive),
+    ]))
 }
 
 /// Independent output verifier with optional embedding provenance and replay checks (`fos-g4bbx`).
@@ -5197,10 +5242,18 @@ pub fn verify_cli_stream_with_options(
                 ) {
                     return Err("INVALID_DISPOSITION: error conflicts with Appendix D.2".into());
                 }
-                let Some(repair) = repair_commands(error) else {
+                if repair_commands(error).is_none() {
                     return Err("INVALID_ENVELOPE: `fix` is not a list of commands".into());
-                };
-                if code == 11 && advises_mutator_resend(&repair.join("\n")) {
+                }
+                if code == 11
+                    && [
+                        error.get("fix"),
+                        error.get("safe_alternative"),
+                        parsed.get("commands"),
+                    ]
+                    .into_iter()
+                    .any(advises_resend_value)
+                {
                     return Err(
                         "RESEND_ADVICE_FORBIDDEN: unknown outcome (exit 11) must advise status/probe, never resend"
                             .into(),
@@ -5398,11 +5451,19 @@ pub fn verify_cli_stream_with_options(
                 {
                     return Err("INVALID_DISPOSITION: error conflicts with Appendix D.2".into());
                 }
-                if code == 11 && advises_mutator_resend(&repair.join("\n")) {
-                    return Err(
-                        "RESEND_ADVICE_FORBIDDEN: TOON unknown outcome (exit 11) must advise status/probe, never resend"
-                            .into(),
-                    );
+                if code == 11 {
+                    let toon_commands: Vec<JsonValue> = repair
+                        .iter()
+                        .copied()
+                        .chain(children(5).iter().filter_map(|r| r.strip_prefix("  ")))
+                        .map(|row| parse_toon_command_row(row).unwrap_or_else(|| jstr(row)))
+                        .collect();
+                    if advises_resend_value(Some(&JsonValue::Array(toon_commands))) {
+                        return Err(
+                            "RESEND_ADVICE_FORBIDDEN: TOON unknown outcome (exit 11) must advise status/probe, never resend"
+                                .into(),
+                        );
+                    }
                 }
             }
             Ok(())

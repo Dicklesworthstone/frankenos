@@ -176,11 +176,12 @@ guest cleanup.
   before `session.register` is sent, the vote cannot have been counted and no session can be open,
   so the command returns the transport/deadline/integrity error with `wrote="none"` and `"nothing
   was changed"` (never `OUTCOME_UNKNOWN`) and sends no `session.end`. If `session.register` itself
-  loses its reply after dispatch (timeout, cut transport, or malformed reply), the request was not
-  sent so it is not `OUTCOME_UNKNOWN`, but because a session may remain open on the plane the
-  command exits with the deadline/transport/integrity code (`8`/`7`/`14`), sets `wrote="unknown"`,
-  and says the request was not sent though a session may remain open (never `"nothing was
-  changed"`). A person's session is ended only if the plane may have heard its introduction (not
+  loses its reply after dispatch (timeout, cut transport, or malformed reply), a session may remain
+  open on the plane, so the command exits `11` (`OUTCOME_UNKNOWN`, `class="unknown_outcome"`,
+  `wrote="unknown"`, `retryable=false`), names the transport, deadline, or integrity error while
+  still stating that the request itself was not sent though a session may remain open (never
+  `"nothing was changed"`), and puts an existing read-only query in `error.fix` (such as
+  `fos atlas query --agent <principal> --json`). A person's session is ended only if the plane may have heard its introduction (not
   after `SESSION_UNKNOWN` or a refused introduction), and cleanup after a lost answer keeps the
   caller's deadline instead of waiting for the default deadline.
   `fos approval status` verifies `operation_id`, `effect.details` (when `effect` is present),
@@ -188,7 +189,8 @@ guest cleanup.
   approval that was used. Marked texts (`text_of`) require `state == "Known"`, and reply counters refuse
   negative numbers (exit `14`). If every source answered,
   `fos situation` exits with the code of `fos doctor` and its `--json` reply is `ok: true` with all
-  sections. A report of the doctor without `logs` is a source that failed there. An
+  sections, and fails closed with `SESSION_STORE_REFUSED` (exit `5`) on an unsafe local session store
+  or `OUTCOME_UNKNOWN` (exit `11`) if `session.register` loses its reply. A report of the doctor without `logs` is a source that failed there. An
   unknown doctor status exits `14` while preserving exit `10` (`PARTIAL_SITUATION`) when any source
   failed or `meta.posture` was omitted (never fabricating `"UNKNOWN"`).
   Missing or wrong-typed required reply fields (including malformed `oci.materialize` replies in

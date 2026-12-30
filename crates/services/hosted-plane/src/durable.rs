@@ -6,13 +6,17 @@
 //! be undone by a power cut. So a caller learns which of the two happened.
 
 use crate::witness::{DiskStep, PlaneError, disk};
+use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+static UNSYNCED_PARENTS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+static UNSYNCED_PARENT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Why a file is not what the caller asked for.
 #[derive(Debug)]
@@ -53,6 +57,115 @@ impl From<Failure> for PlaneError {
     }
 }
 
+fn dir_key(dir: &Path) -> PathBuf {
+    let effective = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    fs::canonicalize(effective).unwrap_or_else(|_| effective.components().collect())
+}
+
+fn record_unsynced_parent(dir: &Path) {
+    let key = dir_key(dir);
+    let mut set = UNSYNCED_PARENTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if set.insert(key) {
+        UNSYNCED_PARENT_COUNT.store(set.len(), Ordering::Release);
+    }
+}
+
+fn clear_unsynced_parent(dir: &Path) {
+    if UNSYNCED_PARENT_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let key = dir_key(dir);
+    let lex: PathBuf = if dir.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        dir.components().collect()
+    };
+    let mut set = UNSYNCED_PARENTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let removed = set.remove(&key) | set.remove(&lex);
+    if removed {
+        UNSYNCED_PARENT_COUNT.store(set.len(), Ordering::Release);
+    }
+}
+
+/// True when any strict ancestor of `path` is remembered as unsynced after an
+/// earlier directory creation whose parent sync failed.
+#[cfg(test)]
+pub(crate) fn has_unsynced_parent(path: &Path) -> bool {
+    if UNSYNCED_PARENT_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let set = UNSYNCED_PARENTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    path.ancestors()
+        .skip(1)
+        .any(|anc| set.contains(&dir_key(anc)))
+}
+
+/// Sync every strict ancestor of `path` that an earlier directory creation left
+/// unsynced, top-down. Returns `Ok(true)` if at least one ancestor was synced,
+/// or `Ok(false)` with zero syncs when every ancestor is already durable.
+pub(crate) fn sync_unsynced_parents(path: &Path) -> io::Result<bool> {
+    if UNSYNCED_PARENT_COUNT.load(Ordering::Acquire) == 0 {
+        return Ok(false);
+    }
+    let pending: Vec<PathBuf> = {
+        let set = UNSYNCED_PARENTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut found = Vec::new();
+        for anc in path.ancestors().skip(1) {
+            let key = dir_key(anc);
+            if set.contains(&key) {
+                found.push(key);
+            }
+        }
+        found.reverse();
+        found
+    };
+    let mut synced = false;
+    for dir in pending {
+        sync_dir(&dir)?;
+        synced = true;
+    }
+    Ok(synced)
+}
+
+/// Sync any directory at or under `root` that an earlier directory creation left
+/// unsynced, top-down. Returns `Ok(true)` if at least one directory was synced.
+pub(crate) fn sync_unsynced_under(root: &Path) -> io::Result<bool> {
+    if UNSYNCED_PARENT_COUNT.load(Ordering::Acquire) == 0 {
+        return Ok(false);
+    }
+    let root_key = dir_key(root);
+    let pending: Vec<PathBuf> = {
+        let set = UNSYNCED_PARENTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.iter()
+            .filter(|dir| dir.starts_with(&root_key))
+            .cloned()
+            .collect()
+    };
+    let mut synced = false;
+    for dir in pending {
+        match sync_dir(&dir) {
+            Ok(()) => synced = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => clear_unsynced_parent(&dir),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(synced)
+}
+
 fn sync_dir(dir: &Path) -> io::Result<()> {
     disk(DiskStep::SyncDir)?;
     // The parent of a bare file name is empty and means the current directory.
@@ -61,7 +174,9 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     } else {
         dir
     };
-    File::open(dir)?.sync_all()
+    File::open(dir)?.sync_all()?;
+    clear_unsynced_parent(dir);
+    Ok(())
 }
 
 /// Make the names in the directory of `path` durable.
@@ -510,23 +625,19 @@ pub(crate) fn settle_zone_leftovers_with_sync(
 pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o700).create(path)?;
     sync_dir_of(path).inspect_err(|_| {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "the caller reports the failed sync, and a folder that got content stays"
-        )]
-        let _ = fs::remove_dir(path);
+        if fs::remove_dir(path).is_err()
+            && let Some(parent) = path.parent()
+        {
+            record_unsynced_parent(parent);
+        }
     })
 }
 
 /// Create a directory and the missing ones above it, each durable in its parent.
+/// If an earlier call created a directory along `path` and failed to sync its
+/// parent, this call retries syncing every unsynced ancestor before succeeding.
+/// A call on a directory whose ancestors are already durable performs no sync.
 pub(crate) fn create_dirs(path: &Path) -> Result<(), Failure> {
-    create_dirs_synced(path, false)
-}
-
-/// Same as [`create_dirs`], optionally syncing the parent of `path` even when `path`
-/// already exists on disk (e.g. when a previous creation left its parent unsynced and
-/// another process recreated `path` in between).
-pub(crate) fn create_dirs_synced(path: &Path, sync_if_present: bool) -> Result<(), Failure> {
     let mut missing = Vec::new();
     let mut at = path;
     while !at.as_os_str().is_empty() && !at.is_dir() {
@@ -535,16 +646,24 @@ pub(crate) fn create_dirs_synced(path: &Path, sync_if_present: bool) -> Result<(
         at = parent;
     }
     if missing.is_empty() {
-        if sync_if_present {
-            sync_dir_of(path).map_err(Failure::Unsettled)?;
-        }
+        sync_unsynced_parents(path).map_err(Failure::Unsettled)?;
         return Ok(());
     }
+    // `missing.last()` will sync `at` (its parent) once created; sync any unsynced
+    // ancestors strictly above `at` first so none are missed or synced twice.
+    sync_unsynced_parents(at).map_err(Failure::Unsettled)?;
     for dir in missing.into_iter().rev() {
         match fs::create_dir(dir) {
             // Another process can have made it in the meantime.
             Err(e) if !dir.is_dir() => return Err(Failure::Unchanged(e)),
-            _ => sync_dir_of(dir).map_err(Failure::Unsettled)?,
+            _ => {
+                if let Err(e) = sync_dir_of(dir) {
+                    if let Some(parent) = dir.parent() {
+                        record_unsynced_parent(parent);
+                    }
+                    return Err(Failure::Unsettled(e));
+                }
+            }
         }
     }
     Ok(())
@@ -1062,9 +1181,22 @@ mod tests {
             );
         }
 
-        let dir = place("create-dirs-synced");
+        let dir = place("create-dirs-unsynced-ancestors");
         let sub = dir.join("zones");
-        fs::create_dir(&sub).unwrap();
+        // Initial `create_dirs` failing `SyncDir` leaves `sub` on disk with `dir` remembered unsynced.
+        fail(&[SyncDir]);
+        assert!(unsettled(create_dirs(&sub).unwrap_err()));
+        fail(&[]);
+        assert!(sub.is_dir());
+        assert!(has_unsynced_parent(&sub));
+
+        // A retry while `SyncDir` fails again stays unsettled and keeps the parent remembered.
+        fail(&[SyncDir]);
+        assert!(unsettled(create_dirs(&sub).unwrap_err()));
+        fail(&[]);
+        assert!(has_unsynced_parent(&sub));
+
+        // A succeeding retry syncs the unsynced parent exactly once and clears it.
         let syncs = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&syncs);
         let mut res = Ok(());
@@ -1075,16 +1207,126 @@ mod tests {
                 }
             },
             || {
-                res = create_dirs_synced(&sub, true);
+                res = create_dirs(&sub);
             },
         );
-        res.unwrap();
+        res.as_ref().unwrap();
         assert_eq!(syncs.load(Ordering::Relaxed), 1);
+        assert!(!has_unsynced_parent(&sub));
+
+        // A call on a folder already known to be durable performs zero directory syncs.
+        syncs.store(0, Ordering::Relaxed);
+        let seen = Arc::clone(&syncs);
+        watch(
+            move |step| {
+                if step == SyncDir {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || {
+                res = create_dirs(&sub);
+            },
+        );
+        res.as_ref().unwrap();
+        assert_eq!(syncs.load(Ordering::Relaxed), 0);
+
+        // Multi-level unsynced ancestor with child still missing: `a` is created while
+        // `dir` fails sync; retry must sync `dir` before creating `a/b` and syncing `a`.
+        let deep = dir.join("a/b");
+        fail(&[SyncDir]);
+        assert!(unsettled(create_dirs(&deep).unwrap_err()));
+        fail(&[]);
+        assert!(dir.join("a").is_dir());
+        assert!(!deep.exists());
+        assert!(has_unsynced_parent(&deep));
 
         fail(&[SyncDir]);
-        let err = create_dirs_synced(&sub, true).unwrap_err();
+        assert!(unsettled(create_dirs(&deep).unwrap_err()));
         fail(&[]);
-        assert!(unsettled(err));
+        assert!(!deep.exists());
+        assert!(has_unsynced_parent(&deep));
+
+        syncs.store(0, Ordering::Relaxed);
+        let seen = Arc::clone(&syncs);
+        watch(
+            move |step| {
+                if step == SyncDir {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || {
+                res = create_dirs(&deep);
+            },
+        );
+        res.as_ref().unwrap();
+        assert_eq!(syncs.load(Ordering::Relaxed), 2);
+        assert!(deep.is_dir());
+        assert!(!has_unsynced_parent(&deep));
+
+        syncs.store(0, Ordering::Relaxed);
+        let seen = Arc::clone(&syncs);
+        watch(
+            move |step| {
+                if step == SyncDir {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || {
+                res = create_dirs(&deep);
+            },
+        );
+        res.as_ref().unwrap();
+        assert_eq!(syncs.load(Ordering::Relaxed), 0);
+
+        // Multi-level unsynced ancestor where another process creates the leaf in between:
+        // retry sees `missing.is_empty()` and still syncs the unsynced ancestor `dir`.
+        let raced = dir.join("c/d");
+        fail(&[SyncDir]);
+        assert!(unsettled(create_dirs(&raced).unwrap_err()));
+        fail(&[]);
+        assert!(dir.join("c").is_dir());
+        fs::create_dir(&raced).unwrap();
+        assert!(has_unsynced_parent(&raced));
+
+        syncs.store(0, Ordering::Relaxed);
+        let seen = Arc::clone(&syncs);
+        watch(
+            move |step| {
+                if step == SyncDir {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || {
+                res = create_dirs(&raced);
+            },
+        );
+        res.as_ref().unwrap();
+        assert_eq!(syncs.load(Ordering::Relaxed), 1);
+        assert!(!has_unsynced_parent(&raced));
+
+        // `sync_unsynced_under` settles an unsynced nested directory under a subtree root
+        // once and does zero syncs once clean.
+        let z_root = dir.join("zroot");
+        create_dirs(&z_root.join("z1")).unwrap();
+        fail(&[SyncDir]);
+        assert!(unsettled(create_dirs(&z_root.join("z1/etc")).unwrap_err()));
+        fail(&[]);
+        syncs.store(0, Ordering::Relaxed);
+        let seen = Arc::clone(&syncs);
+        let mut synced_any = false;
+        watch(
+            move |step| {
+                if step == SyncDir {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || {
+                synced_any = sync_unsynced_under(&z_root).unwrap();
+            },
+        );
+        assert!(synced_any);
+        assert_eq!(syncs.load(Ordering::Relaxed), 1);
+        assert!(!sync_unsynced_under(&z_root).unwrap());
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -14,7 +14,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -156,6 +156,8 @@ fn current_uid() -> io::Result<u32> {
     Ok(File::from(fd).metadata()?.uid())
 }
 
+const EXPORT_PRIVATE_STORE_FIX: &str = "export FOS_SESSION_DIR=\"$(mktemp -d)\"";
+
 fn check_owner_and_mode(
     kind: &str,
     path: &Path,
@@ -164,32 +166,42 @@ fn check_owner_and_mode(
     expected_uid: u32,
 ) -> io::Result<()> {
     if uid != expected_uid {
-        let fix = "export FOS_SESSION_DIR=/path/to/private-session-dir".to_string();
+        let fix = EXPORT_PRIVATE_STORE_FIX.to_string();
         return Err(store_refused(
             format!(
-                "{kind} `{}` belongs to uid {uid}, not current user uid {expected_uid}; remove it or set `FOS_SESSION_DIR` to a private directory you own (`chmod 700`)",
+                "{kind} `{}` belongs to uid {uid}, not current user uid {expected_uid}; run `{fix}` to use a private directory you own",
                 path.display()
             ),
             fix,
         ));
     }
-    if mode & 0o022 != 0 {
-        let (cmd, tail) = if kind == "session directory" {
-            (
-                format!("chmod 700 {}", shell_arg(path)),
-                "or set `FOS_SESSION_DIR` to a private directory",
-            )
-        } else {
-            (format!("chmod 600 {}", shell_arg(path)), "or remove it")
-        };
-        return Err(store_refused(
-            format!(
-                "{kind} `{}` is writable by group or others (mode {:04o}); run `{cmd}` {tail}",
+    if mode & 0o077 != 0 {
+        let (cmd, message) = if kind == "session directory" {
+            let cmd = format!("chmod 700 {}", shell_arg(path));
+            let msg = format!(
+                "{kind} `{}` is accessible to group or others (mode {:04o}); run `{cmd}` or set `FOS_SESSION_DIR` to a private directory",
                 path.display(),
                 mode & 0o7777
-            ),
-            cmd,
-        ));
+            );
+            (cmd, msg)
+        } else if kind == "session lock file" {
+            let cmd = format!("chmod 600 {}", shell_arg(path));
+            let msg = format!(
+                "{kind} `{}` is accessible to group or others (mode {:04o}); run `{cmd}`",
+                path.display(),
+                mode & 0o7777
+            );
+            (cmd, msg)
+        } else {
+            let cmd = format!("chmod 600 {}", shell_arg(path));
+            let msg = format!(
+                "{kind} `{}` is accessible to group or others (mode {:04o}); run `{cmd}` or remove it",
+                path.display(),
+                mode & 0o7777
+            );
+            (cmd, msg)
+        };
+        return Err(store_refused(message, cmd));
     }
     Ok(())
 }
@@ -440,7 +452,12 @@ impl PlaneSession {
         match &self.file {
             Some(file) => {
                 let old = self.secret.as_deref().filter(|_| used_up);
-                self.secret = Some(keep(file, old)?);
+                self.secret = Some(keep_in(
+                    self.store.as_deref(),
+                    file,
+                    old,
+                    SESSION_LOCK_TIMEOUT,
+                )?);
             }
             None if self.secret.is_some() => {}
             None => {
@@ -547,35 +564,43 @@ fn read(file: &Path) -> io::Result<Option<String>> {
         Err(e)
             if e.kind() == io::ErrorKind::IsADirectory || e.raw_os_error() == Some(ERRNO_ENXIO) =>
         {
-            let fix = if e.kind() == io::ErrorKind::IsADirectory {
-                "export FOS_SESSION_DIR=/path/to/private-session-dir".to_string()
-            } else {
-                format!("rm {}", shell_arg(file))
-            };
-            return Err(store_refused(
-                format!(
-                    "session file `{}` is not a regular file; remove it or set `FOS_SESSION_DIR` to a private directory you own (`chmod 700`)",
+            let (fix, message) = if e.kind() == io::ErrorKind::IsADirectory {
+                let fix = EXPORT_PRIVATE_STORE_FIX.to_string();
+                let msg = format!(
+                    "session file `{}` is a directory, not a regular file; run `{fix}` to use a private session directory",
                     file.display()
-                ),
-                fix,
-            ));
+                );
+                (fix, msg)
+            } else {
+                let cmd = format!("rm {}", shell_arg(file));
+                let msg = format!(
+                    "session file `{}` is not a regular file; remove it (`{cmd}`) or set `FOS_SESSION_DIR` to a private directory you own (`chmod 700`)",
+                    file.display()
+                );
+                (cmd, msg)
+            };
+            return Err(store_refused(message, fix));
         }
         Err(e) => return Err(e),
     };
     let meta = opened.metadata()?;
     if !meta.is_file() {
-        let fix = if meta.is_dir() {
-            "export FOS_SESSION_DIR=/path/to/private-session-dir".to_string()
-        } else {
-            format!("rm {}", shell_arg(file))
-        };
-        return Err(store_refused(
-            format!(
-                "session file `{}` is not a regular file; remove it or set `FOS_SESSION_DIR` to a private directory you own (`chmod 700`)",
+        let (fix, message) = if meta.is_dir() {
+            let fix = EXPORT_PRIVATE_STORE_FIX.to_string();
+            let msg = format!(
+                "session file `{}` is a directory, not a regular file; run `{fix}` to use a private session directory",
                 file.display()
-            ),
-            fix,
-        ));
+            );
+            (fix, msg)
+        } else {
+            let cmd = format!("rm {}", shell_arg(file));
+            let msg = format!(
+                "session file `{}` is not a regular file; remove it (`{cmd}`) or set `FOS_SESSION_DIR` to a private directory you own (`chmod 700`)",
+                file.display()
+            );
+            (cmd, msg)
+        };
+        return Err(store_refused(message, fix));
     }
     check_owner_and_mode("session file", file, meta.uid(), meta.mode(), me)?;
     if meta.len() > MAX_SESSION_FILE_BYTES {
@@ -627,17 +652,59 @@ fn lock_within(lock: &File, limit: Duration) -> io::Result<()> {
     }
 }
 
-/// The secret in this file, or a new one if there is none or only this `old` one.
-/// Commands that run at the same time get the same.
-fn keep(file: &Path, old: Option<&str>) -> io::Result<String> {
-    keep_within(file, old, SESSION_LOCK_TIMEOUT)
+fn create_missing_ancestors(path: &Path) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = path;
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
+                match cur.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() && parent != cur => {
+                        cur = parent;
+                    }
+                    _ => break,
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
-fn keep_within(file: &Path, old: Option<&str>, lock_timeout: Duration) -> io::Result<String> {
-    let me = current_uid()?;
-    let dir = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    if !check_dir_trust(dir, me)? {
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+/// Create `dir` (when absent) with exact mode 0700 without following a symlink on `dir`,
+/// then open it with `O_NOFOLLOW` and verify type, owner, and mode via `fstat`.
+fn ensure_private_dir(dir: &Path, me: u32, create_ancestors: bool) -> io::Result<File> {
+    check_dir_trust(dir, me)?;
+    if create_ancestors
+        && let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_missing_ancestors(parent)?;
+    }
+    let created = match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e),
+    };
+    if created
+        && let Ok(lmeta) = fs::symlink_metadata(dir)
+        && !lmeta.file_type().is_symlink()
+        && lmeta.is_dir()
+        && lmeta.uid() == me
+        && (lmeta.mode() & 0o777) != 0o700
+    {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     let dir_file = match OpenOptions::new()
         .read(true)
@@ -657,7 +724,7 @@ fn keep_within(file: &Path, old: Option<&str>, lock_timeout: Duration) -> io::Re
         }
         Err(e) => return Err(e),
     };
-    let dir_meta = dir_file.metadata()?;
+    let mut dir_meta = dir_file.metadata()?;
     if !dir_meta.is_dir() {
         let cmd = format!("rm {}", shell_arg(dir));
         return Err(store_refused(
@@ -668,6 +735,10 @@ fn keep_within(file: &Path, old: Option<&str>, lock_timeout: Duration) -> io::Re
             cmd,
         ));
     }
+    if created && dir_meta.uid() == me && (dir_meta.mode() & 0o777) != 0o700 {
+        dir_file.set_permissions(fs::Permissions::from_mode(0o700))?;
+        dir_meta = dir_file.metadata()?;
+    }
     check_owner_and_mode(
         "session directory",
         dir,
@@ -675,67 +746,145 @@ fn keep_within(file: &Path, old: Option<&str>, lock_timeout: Duration) -> io::Re
         dir_meta.mode(),
         me,
     )?;
-    // A principal has no name that starts so, because its dot would be written `%2e`.
-    let lock_path = dir.join(".lock");
-    let lock = match OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(OPEN_REGULAR_FLAGS)
-        .open(&lock_path)
-    {
-        Ok(f) => f,
-        Err(e) if e.raw_os_error() == Some(ERRNO_ELOOP) => {
-            let cmd = format!("rm {}", shell_arg(&lock_path));
-            return Err(store_refused(
-                format!(
-                    "session lock file `{}` is a symbolic link; remove it (`{cmd}`) or set `FOS_SESSION_DIR` to a private directory (`chmod 700`)",
-                    lock_path.display()
-                ),
-                cmd,
-            ));
-        }
-        Err(e)
-            if e.raw_os_error() == Some(ERRNO_ENXIO) || e.kind() == io::ErrorKind::IsADirectory =>
-        {
-            let fix = if e.kind() == io::ErrorKind::IsADirectory {
-                "export FOS_SESSION_DIR=/path/to/private-session-dir".to_string()
-            } else {
-                format!("rm {}", shell_arg(&lock_path))
-            };
-            return Err(store_refused(
-                format!(
-                    "session lock file `{}` is not a regular file; remove it or set `FOS_SESSION_DIR` to a private directory (`chmod 700`)",
-                    lock_path.display()
-                ),
-                fix,
-            ));
-        }
-        Err(e) => return Err(e),
-    };
-    let lock_meta = lock.metadata()?;
-    if !lock_meta.is_file() {
-        let fix = if lock_meta.is_dir() {
-            "export FOS_SESSION_DIR=/path/to/private-session-dir".to_string()
-        } else {
-            format!("rm {}", shell_arg(&lock_path))
-        };
-        return Err(store_refused(
+    Ok(dir_file)
+}
+
+fn open_private_lock(lock_path: &Path, me: u32) -> io::Result<File> {
+    let lock_not_regular = || {
+        let fix = EXPORT_PRIVATE_STORE_FIX.to_string();
+        store_refused(
             format!(
-                "session lock file `{}` is not a regular file; remove it or set `FOS_SESSION_DIR` to a private directory (`chmod 700`)",
+                "session lock file `{}` is not a regular file; run `{fix}` to use a private session directory",
                 lock_path.display()
             ),
             fix,
-        ));
+        )
+    };
+    for attempt in 0..2 {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(OPEN_REGULAR_FLAGS)
+            .open(lock_path)
+        {
+            Ok(f) => {
+                f.set_permissions(fs::Permissions::from_mode(0o600))?;
+                let meta = f.metadata()?;
+                if !meta.is_file() {
+                    return Err(lock_not_regular());
+                }
+                check_owner_and_mode("session lock file", lock_path, meta.uid(), meta.mode(), me)?;
+                return Ok(f);
+            }
+            Err(e) if e.raw_os_error() == Some(ERRNO_ELOOP) => {
+                let fix = EXPORT_PRIVATE_STORE_FIX.to_string();
+                return Err(store_refused(
+                    format!(
+                        "session lock file `{}` is a symbolic link; run `{fix}` to use a private session directory",
+                        lock_path.display()
+                    ),
+                    fix,
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                match OpenOptions::new()
+                    .write(true)
+                    .custom_flags(OPEN_REGULAR_FLAGS)
+                    .open(lock_path)
+                {
+                    Ok(f) => {
+                        let meta = f.metadata()?;
+                        if !meta.is_file() {
+                            return Err(lock_not_regular());
+                        }
+                        check_owner_and_mode(
+                            "session lock file",
+                            lock_path,
+                            meta.uid(),
+                            meta.mode(),
+                            me,
+                        )?;
+                        return Ok(f);
+                    }
+                    Err(open_err) if open_err.kind() == io::ErrorKind::NotFound && attempt == 0 => {
+                        continue;
+                    }
+                    Err(open_err) if open_err.raw_os_error() == Some(ERRNO_ELOOP) => {
+                        let fix = EXPORT_PRIVATE_STORE_FIX.to_string();
+                        return Err(store_refused(
+                            format!(
+                                "session lock file `{}` is a symbolic link; run `{fix}` to use a private session directory",
+                                lock_path.display()
+                            ),
+                            fix,
+                        ));
+                    }
+                    Err(open_err)
+                        if open_err.raw_os_error() == Some(ERRNO_ENXIO)
+                            || open_err.kind() == io::ErrorKind::IsADirectory =>
+                    {
+                        return Err(lock_not_regular());
+                    }
+                    Err(open_err) if open_err.kind() == io::ErrorKind::PermissionDenied => {
+                        if let Ok(lmeta) = fs::symlink_metadata(lock_path) {
+                            if lmeta.file_type().is_symlink() {
+                                let fix = EXPORT_PRIVATE_STORE_FIX.to_string();
+                                return Err(store_refused(
+                                    format!(
+                                        "session lock file `{}` is a symbolic link; run `{fix}` to use a private session directory",
+                                        lock_path.display()
+                                    ),
+                                    fix,
+                                ));
+                            }
+                            if !lmeta.is_file() {
+                                return Err(lock_not_regular());
+                            }
+                            check_owner_and_mode(
+                                "session lock file",
+                                lock_path,
+                                lmeta.uid(),
+                                lmeta.mode(),
+                                me,
+                            )?;
+                        }
+                        return Err(open_err);
+                    }
+                    Err(open_err) => return Err(open_err),
+                }
+            }
+            Err(e) => return Err(e),
+        }
     }
-    check_owner_and_mode(
-        "session lock file",
-        &lock_path,
-        lock_meta.uid(),
-        lock_meta.mode(),
-        me,
-    )?;
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "session lock file disappeared during open",
+    ))
+}
+
+#[cfg(test)]
+fn keep_within(file: &Path, old: Option<&str>, lock_timeout: Duration) -> io::Result<String> {
+    keep_in(None, file, old, lock_timeout)
+}
+
+/// The secret in this file, or a new one if there is none or only this `old` one.
+/// Commands that run at the same time get the same.
+fn keep_in(
+    store: Option<&Path>,
+    file: &Path,
+    old: Option<&str>,
+    lock_timeout: Duration,
+) -> io::Result<String> {
+    let me = current_uid()?;
+    let dir = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if let Some(store) = store {
+        drop(ensure_private_dir(store, me, true)?);
+    }
+    let dir_file = ensure_private_dir(dir, me, store.is_none())?;
+    // A principal has no name that starts so, because its dot would be written `%2e`.
+    let lock_path = dir.join(".lock");
+    let lock = open_private_lock(&lock_path, me)?;
     lock_within(&lock, lock_timeout)?;
     if let Some(secret) = read(file)?.filter(|secret| Some(&**secret) != old) {
         return Ok(secret);
@@ -753,6 +902,7 @@ fn keep_within(file: &Path, old: Option<&str>, lock_timeout: Duration) -> io::Re
         .mode(0o600)
         .custom_flags(OPEN_REGULAR_FLAGS)
         .open(&new_path)?;
+    new.set_permissions(fs::Permissions::from_mode(0o600))?;
     // Without its secret, a name stays taken until the session ends.
     if let Err(e) = writeln!(new, "{secret}").and_then(|()| new.sync_all()) {
         drop(new);
@@ -1113,7 +1263,7 @@ mod tests {
 
     #[test]
     fn plane_session_256_capitals_and_long_socket_dir_work_from_intro_to_end() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
 
         let dir =
             PathBuf::from("/tmp").join(format!("p{:x}{:08x}", std::process::id(), unique() as u32));
@@ -1299,7 +1449,7 @@ mod tests {
 
     #[test]
     fn plane_session_keep_recreates_leftover_new_with_0600_and_ignores_symlink() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
 
         let dir = PathBuf::from("/tmp").join(format!(
             "ps-new-{}-{:08x}",
@@ -1361,7 +1511,7 @@ mod tests {
 
     #[test]
     fn plane_session_refuses_foreign_or_writable_dirs_and_files_with_fix() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
 
         let me = current_uid().expect("current uid");
         let other_uid = me.wrapping_add(1);
@@ -1493,7 +1643,7 @@ mod tests {
 
     #[test]
     fn plane_session_refuses_symlinks_and_fifos_on_lock_and_file_without_blocking() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
         use std::process::Command;
 
         let base = PathBuf::from("/tmp").join(format!(
@@ -1594,7 +1744,7 @@ mod tests {
 
     #[test]
     fn plane_session_treats_uppercase_hex_as_absent_and_keeps_checked_socket_path() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
 
         let base = PathBuf::from("/tmp").join(format!(
             "ps-hex-sock-{}-{:08x}",
@@ -1676,7 +1826,7 @@ mod tests {
 
     #[test]
     fn plane_session_refuses_short_symlink_to_overlong_real_path_with_real_path_and_len() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
 
         let tag = format!("ps-long-{}-{:08x}", std::process::id(), unique() as u32);
         let base = PathBuf::from("/tmp").join(&tag);
@@ -1754,6 +1904,393 @@ mod tests {
             format!("chmod 600 {}", alice_file.display())
         );
         assert!(file_refused.message.contains(&file_refused.fix));
+
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[test]
+    fn plane_session_refuses_group_or_other_readable_modes_and_never_advises_removing_lock() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let base = PathBuf::from("/tmp").join(format!(
+            "ps-priv-{}-{:08x}",
+            std::process::id(),
+            unique() as u32
+        ));
+        let sock = base.join("nerve.sock");
+        fs::create_dir_all(&base).expect("create base");
+        fs::write(&sock, "").expect("create dummy socket");
+
+        // 1. Any group or other bit (read, execute, or write) on store or sock_dir is refused with chmod 700.
+        for mode in [0o755, 0o750, 0o740, 0o710, 0o705, 0o704, 0o701] {
+            let store = base.join(format!("dir with space {mode:o}"));
+            fs::create_dir_all(&store).expect("create loose store");
+            fs::set_permissions(&store, fs::Permissions::from_mode(mode)).expect("chmod store");
+            let err = PlaneSession::kept_in(Some(store.clone()), &sock, "alice")
+                .expect_err("group/other-accessible store must be refused");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{mode:o}");
+            let refused = session_store_refused(&err).expect("SessionStoreRefused");
+            assert_eq!(
+                refused.fix,
+                format!("chmod 700 '{}'", store.display()),
+                "path with spaces must be shell-quoted"
+            );
+            assert!(
+                !refused.fix.contains("/path/to/"),
+                "no placeholder path: {}",
+                refused.fix
+            );
+            fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).expect("restore store");
+        }
+
+        // 2. Group/other-readable session file and `.lock` are refused with chmod 600, and `.lock`
+        //    never advises removing the lock file.
+        let good_store = base.join("good-store");
+        let mut sess =
+            PlaneSession::kept_in(Some(good_store.clone()), &sock, "alice").expect("open session");
+        assert_eq!(
+            sess.after(Some("SESSION_REQUIRED")).expect("seed session"),
+            Next::Introduce
+        );
+        let sock_dir = fs::read_dir(&good_store)
+            .expect("read store")
+            .next()
+            .expect("sock_dir")
+            .expect("entry")
+            .path();
+        let alice_file = sock_dir.join("alice");
+        let lock_file = sock_dir.join(".lock");
+
+        for mode in [0o644, 0o640, 0o604, 0o610, 0o601] {
+            fs::set_permissions(&alice_file, fs::Permissions::from_mode(mode)).expect("chmod file");
+            let err = PlaneSession::kept_in(Some(good_store.clone()), &sock, "alice")
+                .expect_err("group/other-accessible session file must be refused");
+            let refused = session_store_refused(&err).expect("SessionStoreRefused");
+            assert_eq!(refused.fix, format!("chmod 600 {}", alice_file.display()));
+            fs::set_permissions(&alice_file, fs::Permissions::from_mode(0o600)).expect("restore");
+
+            fs::set_permissions(&lock_file, fs::Permissions::from_mode(mode)).expect("chmod lock");
+            let lock_err = keep_within(&alice_file, None, Duration::from_secs(1))
+                .expect_err("group/other-accessible lock file must be refused");
+            let lock_refused = session_store_refused(&lock_err).expect("SessionStoreRefused");
+            assert_eq!(
+                lock_refused.fix,
+                format!("chmod 600 {}", lock_file.display())
+            );
+            let msg_lower = lock_refused.message.to_ascii_lowercase();
+            assert!(
+                !msg_lower.contains("remove") && !msg_lower.contains("rm "),
+                "lock refusal must never advise removing .lock: {}",
+                lock_refused.message
+            );
+            fs::set_permissions(&lock_file, fs::Permissions::from_mode(0o600)).expect("restore");
+        }
+
+        // 3. Foreign uid, directory in place of session file, and symlink/directory/FIFO in place of
+        //    `.lock` emit a concrete runnable fix with no placeholder path and never advise `rm .lock`.
+        let me = current_uid().expect("uid");
+        let foreign_err = check_owner_and_mode(
+            "session directory",
+            Path::new("/tmp/other-store"),
+            me.wrapping_add(1),
+            0o700,
+            me,
+        )
+        .expect_err("foreign uid must be refused");
+        let foreign_refused = session_store_refused(&foreign_err).expect("SessionStoreRefused");
+        assert_eq!(foreign_refused.fix, EXPORT_PRIVATE_STORE_FIX);
+        assert!(!foreign_refused.fix.contains("/path/to/"));
+
+        let dir_as_file = sock_dir.join("bob");
+        fs::create_dir(&dir_as_file).expect("dir as session file");
+        let dir_file_err = read(&dir_as_file).expect_err("dir as session file must be refused");
+        let dir_file_refused = session_store_refused(&dir_file_err).expect("SessionStoreRefused");
+        assert_eq!(dir_file_refused.fix, EXPORT_PRIVATE_STORE_FIX);
+        assert!(!dir_file_refused.fix.contains("/path/to/"));
+        fs::remove_dir(&dir_as_file).expect("remove dir_as_file");
+
+        fs::remove_file(&lock_file).expect("remove regular .lock");
+        let decoy = base.join("decoy");
+        fs::write(&decoy, "keep").expect("write decoy");
+        symlink(&decoy, &lock_file).expect("symlink .lock");
+        let sym_lock_err = keep_within(&alice_file, None, Duration::from_secs(1))
+            .expect_err("symlink .lock must be refused");
+        let sym_lock_refused = session_store_refused(&sym_lock_err).expect("SessionStoreRefused");
+        assert_eq!(sym_lock_refused.fix, EXPORT_PRIVATE_STORE_FIX);
+        assert!(!sym_lock_refused.fix.contains("rm "));
+        assert!(
+            !sym_lock_refused
+                .message
+                .to_ascii_lowercase()
+                .contains("remove")
+        );
+        fs::remove_file(&lock_file).expect("remove symlink .lock");
+
+        fs::create_dir(&lock_file).expect("dir .lock");
+        let dir_lock_err = keep_within(&alice_file, None, Duration::from_secs(1))
+            .expect_err("dir .lock must be refused");
+        let dir_lock_refused = session_store_refused(&dir_lock_err).expect("SessionStoreRefused");
+        assert_eq!(dir_lock_refused.fix, EXPORT_PRIVATE_STORE_FIX);
+        assert!(!dir_lock_refused.fix.contains("/path/to/"));
+        fs::remove_dir(&lock_file).expect("remove dir .lock");
+
+        let fifo_ok = Command::new("mkfifo")
+            .arg(&lock_file)
+            .status()
+            .expect("mkfifo .lock");
+        assert!(fifo_ok.success());
+        let fifo_lock_err = keep_within(&alice_file, None, Duration::from_secs(1))
+            .expect_err("fifo .lock must be refused");
+        let fifo_lock_refused = session_store_refused(&fifo_lock_err).expect("SessionStoreRefused");
+        assert_eq!(fifo_lock_refused.fix, EXPORT_PRIVATE_STORE_FIX);
+        assert!(!fifo_lock_refused.fix.contains("rm "));
+
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[test]
+    fn plane_session_rechecks_store_between_kept_in_and_after_and_refuses_symlink_or_fifo_sock_dir()
+    {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let base = PathBuf::from("/tmp").join(format!(
+            "ps-race-{}-{:08x}",
+            std::process::id(),
+            unique() as u32
+        ));
+        let sock = base.join("nerve.sock");
+        fs::create_dir_all(&base).expect("create base");
+        fs::write(&sock, "").expect("create dummy socket");
+
+        // 1. Store absent at `kept_in`, replaced by a symlink before `after()`:
+        //    must be refused without following the symlink into the target directory.
+        let victim = base.join("victim");
+        fs::create_dir(&victim).expect("create victim");
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o700)).expect("chmod victim");
+        let store_sym = base.join("store-sym");
+        let mut sess_sym =
+            PlaneSession::kept_in(Some(store_sym.clone()), &sock, "alice").expect("kept_in");
+        symlink(&victim, &store_sym).expect("plant symlink at store before after()");
+        let err = sess_sym
+            .after(Some("SESSION_REQUIRED"))
+            .expect_err("symlinked store planted before after() must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        let refused = session_store_refused(&err).expect("SessionStoreRefused");
+        assert_eq!(refused.fix, format!("rm {}", store_sym.display()));
+        assert_eq!(
+            fs::read_dir(&victim).expect("read victim").count(),
+            0,
+            "victim target must remain empty"
+        );
+
+        // 2. Store absent at `kept_in`, replaced by a 0755 dir before `after()`:
+        //    must be refused with chmod 700 and never create sock_dir inside it.
+        let store_loose = base.join("store-loose");
+        let mut sess_loose =
+            PlaneSession::kept_in(Some(store_loose.clone()), &sock, "alice").expect("kept_in");
+        fs::create_dir(&store_loose).expect("plant loose store");
+        fs::set_permissions(&store_loose, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        let err_loose = sess_loose
+            .after(Some("SESSION_REQUIRED"))
+            .expect_err("0755 store planted before after() must be refused");
+        let refused_loose = session_store_refused(&err_loose).expect("SessionStoreRefused");
+        assert_eq!(
+            refused_loose.fix,
+            format!("chmod 700 {}", store_loose.display())
+        );
+        assert_eq!(
+            fs::read_dir(&store_loose)
+                .expect("read store_loose")
+                .count(),
+            0,
+            "no socket subdir may be created inside an untrusted store"
+        );
+
+        // 3. Direct `keep_in` with a symlinked store must refuse without following into `victim`.
+        let direct_err = keep_in(
+            Some(&store_sym),
+            &store_sym.join("sock").join("alice"),
+            None,
+            Duration::from_secs(1),
+        )
+        .expect_err("keep_in must refuse symlinked store");
+        assert_eq!(direct_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_dir(&victim).expect("read victim").count(), 0);
+
+        // 4. Symlink or FIFO in place of `sock_dir` itself in `keep_within`:
+        //    must be refused promptly without blocking or writing into target.
+        let sym_sock_dir = base.join("sym-sock-dir");
+        symlink(&victim, &sym_sock_dir).expect("symlink sock_dir");
+        let sym_dir_err = keep_within(&sym_sock_dir.join("alice"), None, Duration::from_secs(1))
+            .expect_err("symlink sock_dir must be refused");
+        assert_eq!(sym_dir_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            session_store_refused(&sym_dir_err)
+                .expect("SessionStoreRefused")
+                .fix,
+            format!("rm {}", sym_sock_dir.display())
+        );
+        assert_eq!(fs::read_dir(&victim).expect("read victim").count(), 0);
+
+        let fifo_sock_dir = base.join("fifo-sock-dir");
+        let mk = Command::new("mkfifo")
+            .arg(&fifo_sock_dir)
+            .status()
+            .expect("mkfifo sock_dir");
+        assert!(mk.success());
+        let started = Instant::now();
+        let fifo_dir_err = keep_within(&fifo_sock_dir.join("alice"), None, Duration::from_secs(1))
+            .expect_err("FIFO sock_dir must be refused");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "FIFO sock_dir blocked: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(fifo_dir_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            session_store_refused(&fifo_dir_err)
+                .expect("SessionStoreRefused")
+                .fix,
+            format!("rm {}", fifo_sock_dir.display())
+        );
+
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[test]
+    fn plane_session_refuses_fifo_lock_with_open_reader_and_ignores_oversized_secret_file() {
+        use std::process::Command;
+
+        let base = PathBuf::from("/tmp").join(format!(
+            "ps-fifo-big-{}-{:08x}",
+            std::process::id(),
+            unique() as u32
+        ));
+        let dir = base.join("dir");
+        fs::create_dir_all(&dir).expect("create dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
+
+        // 1. Open a non-blocking reader on `.lock` FIFO so `open(O_WRONLY|O_NONBLOCK)` succeeds
+        //    and exercises the post-open `!meta.is_file()` guard.
+        let lock_path = dir.join(".lock");
+        let mk = Command::new("mkfifo")
+            .arg(&lock_path)
+            .status()
+            .expect("mkfifo .lock");
+        assert!(mk.success());
+        let reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(OPEN_REGULAR_FLAGS)
+            .open(&lock_path)
+            .expect("open FIFO reader");
+        let started = Instant::now();
+        let err = keep_within(&dir.join("alice"), None, Duration::from_secs(1))
+            .expect_err("FIFO .lock with active reader must be refused after open");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "FIFO .lock with reader blocked: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        let refused = session_store_refused(&err).expect("SessionStoreRefused");
+        assert_eq!(refused.fix, EXPORT_PRIVATE_STORE_FIX);
+        drop(reader);
+        fs::remove_file(&lock_path).expect("remove FIFO .lock");
+
+        // 2. Oversized secret file (> 512 bytes) is treated as absent and cleanly replaced.
+        let alice_file = dir.join("alice");
+        let mut oversized = format!("{SECRET}{}", "a".repeat(DIGITS));
+        while oversized.len() <= MAX_SESSION_FILE_BYTES as usize {
+            oversized.push(' ');
+        }
+        fs::write(&alice_file, &oversized).expect("write oversized secret file");
+        fs::set_permissions(&alice_file, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        assert_eq!(
+            read(&alice_file).expect("read oversized"),
+            None,
+            "file exceeding MAX_SESSION_FILE_BYTES must be treated as absent"
+        );
+        let fresh = keep_within(&alice_file, None, Duration::from_secs(1))
+            .expect("keep_within replaces oversized file");
+        assert!(fresh.starts_with(SECRET));
+        assert_eq!(
+            read(&alice_file).expect("read fresh").as_deref(),
+            Some(fresh.as_str())
+        );
+
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[test]
+    fn plane_session_concurrent_cold_start_with_no_store_converges_with_private_modes() {
+        use std::sync::{Arc, Barrier};
+
+        let base = PathBuf::from("/tmp").join(format!(
+            "ps-cold-{}-{:08x}",
+            std::process::id(),
+            unique() as u32
+        ));
+        let store = base.join("nested").join("store");
+        let sock = base.join("nerve.sock");
+        fs::create_dir_all(&base).expect("create base");
+        fs::write(&sock, "").expect("create dummy sock");
+        assert!(!store.exists());
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let b = Arc::clone(&barrier);
+            let st = store.clone();
+            let sk = sock.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                let mut sess = PlaneSession::kept_in(Some(st), &sk, "alice").expect("kept_in");
+                assert_eq!(
+                    sess.after(Some("SESSION_REQUIRED")).expect("after"),
+                    Next::Introduce
+                );
+                sess.secret().expect("secret present").to_string()
+            }));
+        }
+        let sec1 = handles.remove(0).join().expect("join thread 1");
+        let sec2 = handles.remove(0).join().expect("join thread 2");
+        assert_eq!(
+            sec1, sec2,
+            "concurrent cold-start callers must converge on one secret"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&store).expect("stat store").mode() & 0o777,
+            0o700
+        );
+        let sock_dir = fs::read_dir(&store)
+            .expect("read store")
+            .next()
+            .expect("sock_dir")
+            .expect("entry")
+            .path();
+        assert_eq!(
+            fs::symlink_metadata(&sock_dir)
+                .expect("stat sock_dir")
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(sock_dir.join(".lock"))
+                .expect("stat .lock")
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(sock_dir.join("alice"))
+                .expect("stat alice")
+                .mode()
+                & 0o777,
+            0o600
+        );
 
         drop(fs::remove_dir_all(&base));
     }

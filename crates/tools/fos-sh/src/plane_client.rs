@@ -473,9 +473,7 @@ pub enum PlaneError {
     /// or broken reply): the requested operation itself was never sent, though the
     /// plane may have opened a session that remains open.
     SessionIntroUncertain {
-        code: &'static str,
-        class: &'static str,
-        retryable: bool,
+        principal: String,
         detail: String,
     },
     Transport(String),
@@ -678,6 +676,23 @@ fn recovery_cmd(command: impl Into<String>, rationale: impl Into<String>) -> Rec
     RecoveryCommand {
         command: command.into(),
         rationale: rationale.into(),
+    }
+}
+
+/// Read-only recovery queries after a lost `session.register` reply, always naming an
+/// existing read-only `fos` command even if `principal` is not a plain identifier word.
+pub fn session_intro_recovery_fixes(principal: &str) -> Vec<RecoveryCommand> {
+    match recovery_plan(
+        principal,
+        "session.register",
+        &RecoveryContext::default(),
+        "",
+    ) {
+        RecoveryPlan::Queries(cmds) if !cmds.is_empty() => cmds,
+        _ => vec![recovery_cmd(
+            "fos doctor --json",
+            "Inspect plane status before repeating. Do not send the call again before",
+        )],
     }
 }
 
@@ -1652,35 +1667,22 @@ impl PlaneClient {
                     self.heard = true;
                     self.lost_reply = true;
                     self.last_op.clear();
-                    let (code, class, retryable, detail) = match lost {
-                        PlaneError::DeadlineExceeded(detail) => {
-                            ("DEADLINE_EXCEEDED", "deadline", true, detail)
-                        }
-                        PlaneError::Transport(detail) => {
-                            ("TRANSPORT_INTERRUPTED", "unavailable", true, detail)
-                        }
+                    let (cause_code, detail) = match lost {
+                        PlaneError::DeadlineExceeded(detail) => ("DEADLINE_EXCEEDED", detail),
+                        PlaneError::Transport(detail) => ("TRANSPORT_INTERRUPTED", detail),
                         PlaneError::MismatchedRequestId { expected, .. } => (
                             "MISMATCHED_REQUEST_ID",
-                            "integrity",
-                            false,
                             format!("expected request_id `{expected}`"),
                         ),
                         PlaneError::ProtocolViolation(msg) | PlaneError::MalformedReply(msg) => {
-                            ("MALFORMED_REPLY", "integrity", false, msg)
+                            ("MALFORMED_REPLY", msg)
                         }
-                        other => (
-                            "TRANSPORT_INTERRUPTED",
-                            "unavailable",
-                            true,
-                            other.to_string(),
-                        ),
+                        other => ("TRANSPORT_INTERRUPTED", other.to_string()),
                     };
                     return Err(PlaneError::SessionIntroUncertain {
-                        code,
-                        class,
-                        retryable,
+                        principal: principal.to_string(),
                         detail: format!(
-                            "a session with {}: {detail}; the request was not sent, though a session may remain open",
+                            "{cause_code}: a session with {}: {detail}; the request was not sent, though a session may remain open",
                             self.sock_path.display()
                         ),
                     });

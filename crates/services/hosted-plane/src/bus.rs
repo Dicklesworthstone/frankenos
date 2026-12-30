@@ -34,7 +34,10 @@ use crate::crash::{
     BootSlot, ClearanceLevel, CrashError, CrashKind, CrashOrigin, CrashRecord, LocalCrashStore,
     SealedCrashBlob,
 };
-use crate::doctor::{CheckFinding, CheckStatus, compute_overall_status, diagnose_profile_readonly};
+use crate::doctor::{
+    CheckFinding, CheckStatus, compute_overall_status, depot_root_visible,
+    diagnose_profile_readonly,
+};
 use crate::durable::{self, GoOn};
 use crate::graph::{EdgeKind, SystemGraph};
 use crate::identity::{
@@ -513,8 +516,6 @@ pub struct HostedState {
     view_unsaved: Option<String>,
     // Why settling leftover zone replacement dirs failed on startup or materialize.
     zones_unsettled: Option<String>,
-    // Whether creating `<ws>/zones` itself left `<ws>` unsynced (`Failure::Unsettled`).
-    zones_parent_unsynced: bool,
     // The unfinished lines that were cut from the logs.
     cuts: Vec<CutLine>,
     // What the request of this turn found out before it. The owner of this process
@@ -661,7 +662,6 @@ impl HostedState {
             depot_refused,
             view_unsaved: None,
             zones_unsettled,
-            zones_parent_unsynced: false,
             cuts,
             ready: None,
             touched: RefCell::default(),
@@ -864,24 +864,20 @@ impl HostedState {
             && let Some(ws_root) = &self.workspace_root
             && let Ok(ws_jail) = WorkspaceJail::open(ws_root)
         {
-            let mut synced_parent = false;
-            if self.zones_parent_unsynced {
-                match durable::sync_dir_of(&ws_jail.root().join("zones")) {
-                    Ok(()) => {
-                        self.zones_parent_unsynced = false;
-                        synced_parent = true;
+            let zones_path = ws_jail.root().join("zones");
+            match durable::sync_unsynced_parents(&zones_path).and_then(|synced_parent| {
+                durable::sync_unsynced_under(&zones_path).map(|_| synced_parent)
+            }) {
+                Ok(synced_parent) => {
+                    if let Ok((_, zones_dir)) = ws_jail.resolve_rel("zones") {
+                        match durable::settle_zone_leftovers_with_sync(&zones_dir, !synced_parent) {
+                            Ok(true) => self.zones_unsettled = None,
+                            Ok(false) => {}
+                            Err(e) => self.zones_unsettled = Some(e.to_string()),
+                        }
                     }
-                    Err(e) => self.zones_unsettled = Some(e.to_string()),
                 }
-            }
-            if !self.zones_parent_unsynced
-                && let Ok((_, zones_dir)) = ws_jail.resolve_rel("zones")
-            {
-                match durable::settle_zone_leftovers_with_sync(&zones_dir, !synced_parent) {
-                    Ok(true) => self.zones_unsettled = None,
-                    Ok(false) => {}
-                    Err(e) => self.zones_unsettled = Some(e.to_string()),
-                }
+                Err(e) => self.zones_unsettled = Some(e.to_string()),
             }
         }
         Ok(())
@@ -4155,9 +4151,9 @@ impl HostedState {
             Method::OciImport => {
                 self.handle_oci_import(request_id, posture, surface, op_id, principal, args)
             }
-            Method::OciList => self.handle_oci_list(request_id, posture, surface, args),
+            Method::OciList => self.handle_oci_list(request_id, posture, surface, caller, args),
             Method::OciMaterialize => {
-                self.handle_oci_materialize(request_id, posture, surface, op_id, principal, args)
+                self.handle_oci_materialize(request_id, posture, surface, op_id, caller, args)
             }
             Method::ServiceList => self.handle_service_list(request_id, posture, surface),
             Method::ServiceStatus => self.handle_service_status(request_id, posture, surface, args),
@@ -5100,6 +5096,7 @@ impl HostedState {
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        caller: &Caller,
         args: &JsonValue,
     ) -> DispatchOutcome {
         let domain = args
@@ -5109,6 +5106,9 @@ impl HostedState {
             .unwrap_or(DEFAULT_OCI_DOMAIN);
         let mut images = Vec::new();
         for root in self.depot.list_roots(domain) {
+            if !depot_root_visible(&root.owner, caller.operator) {
+                continue;
+            }
             if let Some(meta) = self.depot.object_meta(domain, &root.digest)
                 && meta.kind == ObjectKind::OciImage
             {
@@ -5140,9 +5140,10 @@ impl HostedState {
         posture: MediationPosture,
         surface: &str,
         op_id: &str,
-        principal: &str,
+        caller: &Caller,
         args: &JsonValue,
     ) -> DispatchOutcome {
+        let principal = caller.principal.as_str();
         let Some(ws_root) = self.workspace_root.clone() else {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
@@ -5201,6 +5202,25 @@ impl HostedState {
             }
         };
 
+        let not_found = || {
+            DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "OCI_IMAGE_NOT_FOUND",
+                &format!("OCI image `{image_name}` is not published in depot domain `{domain}`"),
+                JsonValue::Null,
+            ))
+        };
+        if self
+            .depot
+            .list_roots(domain)
+            .into_iter()
+            .any(|r| r.root_name == image_name && !depot_root_visible(&r.owner, caller.operator))
+        {
+            return not_found();
+        }
+
         let image = match self.depot.open_oci(domain, image_name) {
             Ok(img) => img,
             Err(DepotError::StoreBusy(reason)) => {
@@ -5211,18 +5231,7 @@ impl HostedState {
                     &PlaneError::ProfileBusy(reason),
                 ));
             }
-            Err(DepotError::NotFound(_)) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "OCI_IMAGE_NOT_FOUND",
-                    &format!(
-                        "OCI image `{image_name}` is not published in depot domain `{domain}`"
-                    ),
-                    JsonValue::Null,
-                ));
-            }
+            Err(DepotError::NotFound(_)) => return not_found(),
             Err(e) => {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
@@ -5357,13 +5366,11 @@ impl HostedState {
             }
             Ok(_) => match try_lock_dir(zones_parent) {
                 Ok(Some(lock)) => {
-                    let mut synced_parent = false;
-                    if self.zones_parent_unsynced {
-                        match durable::sync_dir_of(zones_parent) {
-                            Ok(()) => {
-                                self.zones_parent_unsynced = false;
-                                synced_parent = true;
-                            }
+                    let synced_parent =
+                        match durable::sync_unsynced_parents(zones_parent).and_then(|synced| {
+                            durable::sync_unsynced_under(zones_parent).map(|_| synced)
+                        }) {
+                            Ok(synced) => synced,
                             Err(e) => {
                                 self.zones_unsettled = Some(e.to_string());
                                 return DispatchOutcome::Reply(Self::err_envelope(
@@ -5375,8 +5382,7 @@ impl HostedState {
                                     JsonValue::Null,
                                 ));
                             }
-                        }
-                    }
+                        };
                     match durable::settle_zone_leftovers_locked_with_sync(
                         zones_parent,
                         &lock,
@@ -5497,10 +5503,9 @@ impl HostedState {
         // Stage into a fresh sibling directory first and atomically swap into `zone_dir`
         // while holding `zones_lock` so concurrent profiles never discard in-flight stages.
         if zones_lock.is_none() {
-            if let Err(e) = durable::create_dirs_synced(zones_parent, self.zones_parent_unsynced) {
+            if let Err(e) = durable::create_dirs(zones_parent) {
                 if matches!(e, durable::Failure::Unsettled(_)) {
                     self.zones_unsettled = Some(e.to_string());
-                    self.zones_parent_unsynced = true;
                 }
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
@@ -5511,7 +5516,6 @@ impl HostedState {
                     JsonValue::Null,
                 ));
             }
-            self.zones_parent_unsynced = false;
             let lock = match try_lock_dir(zones_parent) {
                 Ok(Some(lock)) => lock,
                 Ok(None) => {
@@ -10239,6 +10243,16 @@ impl HostedState {
             let Some(reason) = reason else {
                 continue;
             };
+            if store == CUSTODY_FILE
+                && self.vault.custody_unreadable_only()
+                && report.findings.iter().any(|f| {
+                    f.check_id == "vault_custody_integrity"
+                        && f.status == CheckStatus::DidNotRun
+                        && f.severity == "warning"
+                })
+            {
+                continue;
+            }
             let (check_id, is_depot) = match store {
                 WITNESS_FILE => ("witness_chain_integrity", false),
                 ATLAS_FILE => ("atlas_witness_agreement", false),
@@ -10517,43 +10531,61 @@ impl HostedState {
             .atlas
             .depot_roots
             .values()
-            .any(|root| caller.operator || HostedAtlas::depot_root_visible_to_scoped(root));
+            .any(|root| depot_root_visible(&root.owner, caller.operator));
         let sees_missing_depot_root = report
             .missing_depot_roots
             .iter()
-            .any(|m| m.owner != crate::migration::ARCHIVE_IMPORTER_PRINCIPAL)
+            .any(|m| depot_root_visible(&m.owner, false))
             || report
                 .uncovered_depot_roots
                 .iter()
-                .any(|u| u.owner != crate::migration::ARCHIVE_IMPORTER_PRINCIPAL);
+                .any(|u| depot_root_visible(&u.owner, false));
+        let has_visible_depot_verification = report.depot_visible_verified_objects > 0
+            || report.depot_visible_verified_roots > 0
+            || report
+                .depot_verified_journals
+                .as_ref()
+                .is_some_and(|journals| {
+                    self.atlas
+                        .depot_roots
+                        .iter()
+                        .any(|((domain, root_name), root)| {
+                            depot_root_visible(&root.owner, false)
+                                && journals.covers_published_root(
+                                    domain,
+                                    root_name,
+                                    &root.digest,
+                                    root.generation,
+                                )
+                        })
+                });
         for finding in &mut report.findings {
             let more = "`fos doctor --full` says more, to a person at a terminal";
-            if !told(finding)
-                && finding.check_id == "depot_object_integrity"
-                && finding.status == CheckStatus::Failed
-                && !report.depot_hard_failure
-                && !sees_missing_depot_root
-            {
-                // Only hidden published root(s) are missing objects or uncovered in
-                // `depot/roots.log`; do not leak their existence to a non-operator (`fos-bmkt`).
+            if !told(finding) && finding.check_id == "depot_object_integrity" {
+                // Evaluate scoped Depot status solely from visible roots, objects, and
+                // verified journal frames rather than redacting an all-principals sum.
                 finding.repair_action = None;
                 finding.missing_prerequisites.clear();
-                if report.depot_unreadable {
+                if report.depot_hard_failure || sees_missing_depot_root {
+                    finding.status = CheckStatus::Failed;
+                    finding.severity = "critical".into();
+                    finding.detail = format!("not in order. {more}");
+                } else if report.depot_unreadable {
                     finding.status = CheckStatus::DidNotRun;
                     finding.severity = "warning".into();
                     finding.detail = format!("could not be checked. {more}");
-                } else if sees_depot_root && report.depot_verified_objects > 0 {
-                    finding.status = CheckStatus::Passed;
-                    finding.severity = "info".into();
-                    finding.detail = "in order".into();
-                } else if sees_depot_root {
-                    finding.status = CheckStatus::DidNotRun;
-                    finding.severity = "warning".into();
-                    finding.detail = format!("could not be checked. {more}");
-                } else {
+                } else if !sees_depot_root {
                     finding.status = CheckStatus::DidNotRun;
                     finding.severity = "info".into();
                     finding.detail = "there is no published object that you can see".into();
+                } else if has_visible_depot_verification {
+                    finding.status = CheckStatus::Passed;
+                    finding.severity = "info".into();
+                    finding.detail = "in order".into();
+                } else {
+                    finding.status = CheckStatus::DidNotRun;
+                    finding.severity = "warning".into();
+                    finding.detail = format!("could not be checked. {more}");
                 }
                 continue;
             }
@@ -10565,17 +10597,6 @@ impl HostedState {
                 finding.severity = "warning".into();
             }
             if !told(finding) {
-                if finding.check_id == "depot_object_integrity"
-                    && !sees_depot_root
-                    && finding.status != CheckStatus::Failed
-                    && !(finding.status == CheckStatus::DidNotRun && finding.severity == "warning")
-                {
-                    finding.status = CheckStatus::DidNotRun;
-                    finding.severity = "info".into();
-                    finding.detail = "there is no published object that you can see".into();
-                    finding.repair_action = None;
-                    continue;
-                }
                 finding.detail = match finding.status {
                     CheckStatus::Passed => "in order".into(),
                     CheckStatus::Failed => format!("not in order. {more}"),
@@ -11357,7 +11378,7 @@ impl HostedState {
                     ));
                 }
             };
-            let missing = match fs::symlink_metadata(&etc_dir) {
+            match fs::symlink_metadata(&etc_dir) {
                 Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
@@ -11368,8 +11389,8 @@ impl HostedState {
                         JsonValue::Null,
                     ));
                 }
-                Ok(_) => false,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
@@ -11380,7 +11401,7 @@ impl HostedState {
                         JsonValue::Null,
                     ));
                 }
-            };
+            }
             // The files change in the workspace, so the log says so before and after.
             let fields = JsonValue::obj(vec![
                 ("method", JsonValue::str_val("config.views")),
@@ -11394,7 +11415,10 @@ impl HostedState {
                 ));
             }
             self.touched.borrow_mut().note(&etc_dir);
-            if missing && let Err(e) = durable::create_dirs(&etc_dir) {
+            if let Err(e) = durable::create_dirs(&etc_dir) {
+                if matches!(e, durable::Failure::Unsettled(_)) {
+                    self.zones_unsettled = Some(e.to_string());
+                }
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
                     posture,
@@ -32674,6 +32698,46 @@ while True:
         plane.remove();
 
         assert_eq!(code(&op_missing), "ok", "{op_missing:?}");
+        let op_wire = Way::Out.reply(op_missing.clone(), Some(Method::PlaneDoctor));
+        let op_wire_parsed =
+            parse_json(&op_wire.to_canonical_string()).expect("valid operator plane.doctor wire");
+        let op_wire_data = data(&op_wire_parsed);
+        assert_eq!(
+            op_wire_data.get("pre_tree_digest"),
+            Some(&JsonValue::Null),
+            "wire plane.doctor reply must keep null pre_tree_digest: {op_wire_data:?}"
+        );
+        assert_eq!(
+            op_wire_data.get("post_tree_digest"),
+            Some(&JsonValue::Null),
+            "wire plane.doctor reply must keep null post_tree_digest: {op_wire_data:?}"
+        );
+        assert_eq!(
+            op_wire_data.get("observed_reads"),
+            Some(&JsonValue::str_val("0")),
+            "wire plane.doctor observed_reads must encode as decimal text: {op_wire_data:?}"
+        );
+        assert_eq!(
+            op_wire_data.get("observed_writes"),
+            Some(&JsonValue::str_val("0")),
+            "wire plane.doctor observed_writes must encode as decimal text: {op_wire_data:?}"
+        );
+        let op_back = Way::Back.reply(op_wire_parsed, Some(Method::PlaneDoctor));
+        assert_eq!(
+            data(&op_back).get("pre_tree_digest"),
+            Some(&JsonValue::Null),
+            "decoded operator reply must keep null pre_tree_digest: {op_back:?}"
+        );
+        assert_eq!(
+            data(&op_back).get("post_tree_digest"),
+            Some(&JsonValue::Null),
+            "decoded operator reply must keep null post_tree_digest: {op_back:?}"
+        );
+        assert_eq!(
+            data(&op_back).get("observed_reads"),
+            Some(&JsonValue::Int(0)),
+            "{op_back:?}"
+        );
         let op_d = data(&op_missing);
         assert_eq!(
             op_d.get("overall_status").and_then(JsonValue::as_str),
@@ -32692,6 +32756,19 @@ while True:
         );
 
         assert_eq!(code(&bob_missing), "ok", "{bob_missing:?}");
+        let bob_wire = Way::Out.reply(bob_missing.clone(), Some(Method::PlaneDoctor));
+        let bob_wire_parsed =
+            parse_json(&bob_wire.to_canonical_string()).expect("valid agent plane.doctor wire");
+        assert_eq!(
+            data(&bob_wire_parsed).get("pre_tree_digest"),
+            None,
+            "wire agent reply must omit pre_tree_digest: {bob_wire_parsed:?}"
+        );
+        assert_eq!(
+            data(&bob_wire_parsed).get("post_tree_digest"),
+            None,
+            "wire agent reply must omit post_tree_digest: {bob_wire_parsed:?}"
+        );
         let bob_d = data(&bob_missing);
         assert_eq!(
             bob_d.get("overall_status").and_then(JsonValue::as_str),
@@ -32708,6 +32785,748 @@ while True:
             None,
             "non-operator must still omit post_tree_digest: {bob_d:?}"
         );
+    }
+
+    /// Scoped `plane.doctor` must evaluate `depot_object_integrity` strictly from
+    /// Depot roots, objects, and verified journal frames visible to a non-operator:
+    /// - A withdrawn-and-swept visible root covered by `depot/roots.log` stays `passed`
+    ///   (`"in order"`) even when a hidden `system/archive-importer` root has a missing
+    ///   object or is uncovered in `depot/roots.log`.
+    /// - When a visible root is cut back from Depot journals and `witness.log` fails
+    ///   full replay (`replayed_atlas == None`), a healthy hidden importer blob (alone
+    ///   or beside a missing hidden blob) must never flip `depot_object_integrity` from
+    ///   `did-not-run`/`warning` to `passed`.
+    /// - Mixed visible + hidden uncovered/missing roots must always fail for agents.
+    /// - Unreadable `depot/pin_wal.log` or `depot/domains` beside an uncovered hidden
+    ///   importer root must match the empty-profile `did-not-run`/`warning` reply
+    ///   byte-for-byte.
+    #[test]
+    fn fos_bmkt_doctor_scoped_depot_counts_only_visible_roots_and_objects() {
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                #[expect(clippy::let_underscore_must_use, reason = "best-effort chmod restore")]
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        fn depot_finding(doc: &JsonValue) -> &JsonValue {
+            doc.get("findings")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .iter()
+                .find(|f| f.get("check_id") == Some(&text("depot_object_integrity")))
+                .unwrap()
+        }
+
+        fn publish_importer_blob(
+            plane: &mut Plane,
+            op_id: &str,
+            root_name: &str,
+            payload: &[u8],
+        ) -> String {
+            let put = plane
+                .state
+                .depot
+                .put(
+                    "hosted_mvp",
+                    ObjectKind::Blob,
+                    payload,
+                    &[],
+                    op_id,
+                    crate::migration::ARCHIVE_IMPORTER_PRINCIPAL,
+                )
+                .unwrap();
+            let published = plane
+                .state
+                .depot
+                .publish_root(root_name, &put.pub_id, &put.digest, put.generation, false)
+                .unwrap();
+            plane
+                .state
+                .record_and_apply(
+                    op_id,
+                    crate::migration::ARCHIVE_IMPORTER_PRINCIPAL,
+                    WitnessKind::DepotPublish,
+                    JsonValue::obj(vec![
+                        ("domain", text(&published.domain)),
+                        ("root_name", text(&published.root_name)),
+                        ("digest", text(&published.digest)),
+                        ("generation", JsonValue::from(published.generation)),
+                    ]),
+                )
+                .unwrap();
+            published.digest
+        }
+
+        fn blob_path(root: &Path, domain: &str, digest: &str) -> PathBuf {
+            let hex = digest.strip_prefix("blake3:").unwrap();
+            root.join("depot/domains")
+                .join(domain)
+                .join("objects")
+                .join(&hex[..2])
+                .join(hex)
+        }
+
+        // Part A: withdrawn-and-swept visible root stays `passed` beside missing or uncovered hidden root.
+        #[derive(Clone, Copy)]
+        enum WithdrawnWorld {
+            VisibleAlone,
+            PlusMissingImporter,
+            PlusUncoveredImporter,
+        }
+        let root_a = crate::witness::short_test_dir("doc-vis-withdrawn");
+        let [wa_alone, wa_missing, wa_uncov] = [
+            WithdrawnWorld::VisibleAlone,
+            WithdrawnWorld::PlusMissingImporter,
+            WithdrawnWorld::PlusUncoveredImporter,
+        ]
+        .map(|world| {
+            plan_op_ids();
+            CLOCK.set(Some(1_790_000_000_000));
+            let mut plane = Plane::at(&root_a);
+            let ann = introduce(&mut plane, "ann", "d-ann-vis-w");
+            let bob = introduce(&mut plane, "bob", "d-bob-vis-w");
+            let op = Caller::local("op");
+
+            let put = dispatch_exact(
+                &mut plane,
+                &ann,
+                "ann-vis-w",
+                "depot.publish",
+                JsonValue::obj(words(&[("root_name", "first"), ("content", "one")])),
+            );
+            assert_eq!(code(&put), "ok", "{put:?}");
+            plane
+                .state
+                .depot
+                .remove_root("hosted_mvp", "first")
+                .unwrap();
+            let snap = plane.state.depot.begin_mark().unwrap();
+            plane.state.depot.finish_sweep(&snap).unwrap();
+            assert_eq!(plane.state.depot.live_object_count("hosted_mvp"), 0);
+
+            let saved_pin = fs::read(plane.root.join("depot/pin_wal.log")).unwrap();
+            let saved_roots = fs::read(plane.root.join("depot/roots.log")).unwrap();
+
+            match world {
+                WithdrawnWorld::VisibleAlone => {}
+                WithdrawnWorld::PlusMissingImporter => {
+                    let imp_digest =
+                        publish_importer_blob(&mut plane, "imp-w-miss", "imp-miss", b"hidden-miss");
+                    fs::remove_file(blob_path(&plane.root, "hosted_mvp", &imp_digest)).unwrap();
+                }
+                WithdrawnWorld::PlusUncoveredImporter => {
+                    let _ = publish_importer_blob(
+                        &mut plane,
+                        "imp-w-uncov",
+                        "imp-uncov",
+                        b"hidden-uncov",
+                    );
+                    fs::write(plane.root.join("depot/pin_wal.log"), saved_pin).unwrap();
+                    fs::write(plane.root.join("depot/roots.log"), saved_roots).unwrap();
+                    plane.restart();
+                }
+            }
+
+            let bob_doc = dispatch_exact(
+                &mut plane,
+                &bob,
+                "bob-doc-w",
+                "plane.doctor",
+                JsonValue::obj(vec![]),
+            );
+            let op_doc = dispatch_exact(
+                &mut plane,
+                &op,
+                "op-doc-w",
+                "plane.doctor",
+                JsonValue::obj(vec![]),
+            );
+            plane.remove();
+            CLOCK.set(None);
+            random_op_ids();
+            (bob_doc, op_doc)
+        });
+        assert_eq!(code(&wa_alone.0), "ok", "{:?}", wa_alone.0);
+        assert_eq!(
+            data(&wa_alone.0)
+                .get("overall_status")
+                .and_then(JsonValue::as_str),
+            Some("passed"),
+            "{:?}",
+            wa_alone.0
+        );
+        assert_eq!(
+            depot_finding(&data(&wa_alone.0))
+                .get("status")
+                .and_then(JsonValue::as_str),
+            Some("passed"),
+            "{:?}",
+            wa_alone.0
+        );
+        for (label, (bob_doc, op_doc)) in [
+            ("withdrawn-plus-missing-importer", &wa_missing),
+            ("withdrawn-plus-uncovered-importer", &wa_uncov),
+        ] {
+            assert_eq!(
+                wa_alone.0.to_canonical_string(),
+                bob_doc.to_canonical_string(),
+                "{label}: Bob's reply must match withdrawn visible root alone byte-for-byte"
+            );
+            assert_eq!(
+                data(op_doc)
+                    .get("overall_status")
+                    .and_then(JsonValue::as_str),
+                Some("failed"),
+                "{label}: operator must still see hidden fault: {op_doc:?}"
+            );
+        }
+
+        // Part B: healthy hidden importer blob must not flip an unverified visible root
+        // (`witness.log` damaged so `replayed_atlas == None`, visible root cut back) to `passed`.
+        #[derive(Clone, Copy)]
+        enum DamagedWitnessWorld {
+            VisibleCutOnly,
+            PlusHealthyImporter,
+            PlusHealthyAndMissingImporter,
+        }
+        let root_b = crate::witness::short_test_dir("doc-vis-cnt");
+        let [wb_only, wb_healthy, wb_healthy_miss] = [
+            DamagedWitnessWorld::VisibleCutOnly,
+            DamagedWitnessWorld::PlusHealthyImporter,
+            DamagedWitnessWorld::PlusHealthyAndMissingImporter,
+        ]
+        .map(|world| {
+            plan_op_ids();
+            CLOCK.set(Some(1_790_000_000_000));
+            let mut plane = Plane::at(&root_b);
+            let ann = introduce(&mut plane, "ann", "d-ann-vis-b");
+            let bob = introduce(&mut plane, "bob", "d-bob-vis-b");
+            let op = Caller::local("op");
+
+            let put = dispatch_exact(
+                &mut plane,
+                &ann,
+                "ann-vis-b",
+                "depot.publish",
+                JsonValue::obj(words(&[("root_name", "first"), ("content", "one")])),
+            );
+            assert_eq!(code(&put), "ok", "{put:?}");
+            let vis_digest = plane
+                .state
+                .atlas
+                .depot_roots
+                .get(&("hosted_mvp".to_string(), "first".to_string()))
+                .expect("visible root")
+                .digest
+                .clone();
+            fs::remove_file(blob_path(&plane.root, "hosted_mvp", &vis_digest)).unwrap();
+            fs::write(plane.root.join("depot/pin_wal.log"), b"").unwrap();
+            fs::write(plane.root.join("depot/roots.log"), b"").unwrap();
+            plane.restart();
+
+            match world {
+                DamagedWitnessWorld::VisibleCutOnly => {}
+                DamagedWitnessWorld::PlusHealthyImporter => {
+                    let _ = publish_importer_blob(
+                        &mut plane,
+                        "imp-b-ok",
+                        "imp-ok",
+                        b"healthy-hidden-blob",
+                    );
+                }
+                DamagedWitnessWorld::PlusHealthyAndMissingImporter => {
+                    let _ = publish_importer_blob(
+                        &mut plane,
+                        "imp-b-ok",
+                        "imp-ok",
+                        b"healthy-hidden-blob",
+                    );
+                    let gone = publish_importer_blob(
+                        &mut plane,
+                        "imp-b-gone",
+                        "imp-gone",
+                        b"missing-hidden-blob",
+                    );
+                    fs::remove_file(blob_path(&plane.root, "hosted_mvp", &gone)).unwrap();
+                }
+            }
+
+            // Flip one hex character in record 1's `record_hash` in place (same byte length,
+            // last record intact) so live `must_reload()` allows dispatch while offline
+            // `diagnose_profile_readonly` fails Check 1 and leaves `replayed_atlas = None`.
+            let w_path = plane.root.join("witness.log");
+            let mut w_bytes = fs::read(&w_path).unwrap();
+            let nl = w_bytes.iter().position(|&b| b == b'\n').unwrap();
+            assert!(nl + 1 < w_bytes.len(), "expected multiple witness records");
+            let needle = b"\"record_hash\":\"blake3:";
+            let pos = w_bytes[..nl]
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .expect("record_hash in record 1")
+                + needle.len();
+            w_bytes[pos] = if w_bytes[pos] == b'0' { b'1' } else { b'0' };
+            fs::write(w_path, w_bytes).unwrap();
+
+            let bob_doc = dispatch_exact(
+                &mut plane,
+                &bob,
+                "bob-doc-b",
+                "plane.doctor",
+                JsonValue::obj(vec![]),
+            );
+            let op_doc = dispatch_exact(
+                &mut plane,
+                &op,
+                "op-doc-b",
+                "plane.doctor",
+                JsonValue::obj(vec![]),
+            );
+            plane.remove();
+            CLOCK.set(None);
+            random_op_ids();
+            (bob_doc, op_doc)
+        });
+        let wb_only_d = data(&wb_only.0);
+        let wb_only_f = depot_finding(&wb_only_d);
+        assert_eq!(
+            wb_only_f.get("status").and_then(JsonValue::as_str),
+            Some("did-not-run"),
+            "{wb_only_f:?}"
+        );
+        assert_eq!(
+            wb_only_f.get("severity").and_then(JsonValue::as_str),
+            Some("warning"),
+            "{wb_only_f:?}"
+        );
+        for (label, (bob_doc, _)) in [
+            ("healthy-importer-beside-cut-visible", &wb_healthy),
+            (
+                "healthy-and-missing-importer-beside-cut-visible",
+                &wb_healthy_miss,
+            ),
+        ] {
+            assert_eq!(
+                wb_only.0.to_canonical_string(),
+                bob_doc.to_canonical_string(),
+                "{label}: hidden importer blob must not flip Bob's depot_object_integrity to passed"
+            );
+        }
+        assert_eq!(
+            depot_finding(&data(&wb_healthy.1))
+                .get("status")
+                .and_then(JsonValue::as_str),
+            Some("passed"),
+            "operator still sees healthy importer object verified: {:?}",
+            wb_healthy.1
+        );
+        assert_eq!(
+            depot_finding(&data(&wb_healthy_miss.1))
+                .get("status")
+                .and_then(JsonValue::as_str),
+            Some("failed"),
+            "operator still sees missing importer object failed: {:?}",
+            wb_healthy_miss.1
+        );
+
+        // Part C: mixed visible + hidden uncovered/missing faults must fail for both Bob and op.
+        for mode in ["both-uncovered", "vis-uncov-imp-miss", "imp-uncov-vis-miss"] {
+            let mut plane = Plane::new(&format!("doc-mix-{mode}"));
+            let ann = introduce(&mut plane, "ann", "d-ann-mix");
+            let bob = introduce(&mut plane, "bob", "d-bob-mix");
+            let op = Caller::local("op");
+
+            let put = dispatch_exact(
+                &mut plane,
+                &ann,
+                "ann-mix-vis",
+                "depot.publish",
+                JsonValue::obj(words(&[("root_name", "vis-root"), ("content", "vis")])),
+            );
+            assert_eq!(code(&put), "ok", "{put:?}");
+            let vis_digest = plane
+                .state
+                .atlas
+                .depot_roots
+                .get(&("hosted_mvp".to_string(), "vis-root".to_string()))
+                .unwrap()
+                .digest
+                .clone();
+            let saved_pin = fs::read(plane.root.join("depot/pin_wal.log")).unwrap();
+            let saved_roots = fs::read(plane.root.join("depot/roots.log")).unwrap();
+
+            match mode {
+                "both-uncovered" => {
+                    let _ = publish_importer_blob(&mut plane, "imp-mix", "imp-root", b"hidden");
+                    fs::write(plane.root.join("depot/pin_wal.log"), b"").unwrap();
+                    fs::write(plane.root.join("depot/roots.log"), b"").unwrap();
+                    plane.restart();
+                }
+                "vis-uncov-imp-miss" => {
+                    // Wipe Ann's visible root from journals, then publish an active importer root
+                    // whose blob is removed so visible is uncovered and hidden is missing.
+                    fs::write(plane.root.join("depot/pin_wal.log"), b"").unwrap();
+                    fs::write(plane.root.join("depot/roots.log"), b"").unwrap();
+                    plane.restart();
+                    let imp2 =
+                        publish_importer_blob(&mut plane, "imp-mix-2", "imp-root-2", b"hidden-2");
+                    fs::remove_file(blob_path(&plane.root, "hosted_mvp", &imp2)).unwrap();
+                }
+                "imp-uncov-vis-miss" => {
+                    let _ = publish_importer_blob(&mut plane, "imp-mix", "imp-root", b"hidden");
+                    fs::write(plane.root.join("depot/pin_wal.log"), saved_pin).unwrap();
+                    fs::write(plane.root.join("depot/roots.log"), saved_roots).unwrap();
+                    fs::remove_file(blob_path(&plane.root, "hosted_mvp", &vis_digest)).unwrap();
+                    plane.restart();
+                }
+                _ => unreachable!(),
+            }
+
+            for (who, caller) in [("bob", &bob), ("op", &op)] {
+                let doc = dispatch_exact(
+                    &mut plane,
+                    caller,
+                    &format!("{who}-doc-mix"),
+                    "plane.doctor",
+                    JsonValue::obj(vec![]),
+                );
+                assert_eq!(code(&doc), "ok", "{mode}/{who}: {doc:?}");
+                let d = data(&doc);
+                assert_eq!(
+                    d.get("overall_status").and_then(JsonValue::as_str),
+                    Some("failed"),
+                    "{mode}/{who}: mixed visible+hidden fault must fail: {d:?}"
+                );
+                assert_eq!(
+                    depot_finding(&d).get("status").and_then(JsonValue::as_str),
+                    Some("failed"),
+                    "{mode}/{who}: depot check must fail: {d:?}"
+                );
+            }
+            plane.remove();
+        }
+
+        // Part D: unreadable `depot/pin_wal.log` or `depot/domains` beside an uncovered hidden
+        // importer root must match the empty-profile `did-not-run`/`warning` reply byte-for-byte.
+        for (target_rel, is_dir) in [("depot/pin_wal.log", false), ("depot/domains", true)] {
+            let root_d = crate::witness::short_test_dir("doc-unrd-hid");
+            let mut replies: Vec<Option<JsonValue>> = Vec::new();
+            for with_hidden in [false, true] {
+                plan_op_ids();
+                CLOCK.set(Some(1_790_000_000_000));
+                let mut plane = Plane::at(&root_d);
+                let bob = introduce(&mut plane, "bob", "d-bob-unrd");
+                fs::create_dir_all(plane.root.join("depot/domains")).unwrap();
+                if with_hidden {
+                    let _ = publish_importer_blob(&mut plane, "imp-unrd", "imp-unrd", b"hidden");
+                }
+                fs::write(plane.root.join("depot/pin_wal.log"), b"").unwrap();
+                fs::write(plane.root.join("depot/roots.log"), b"").unwrap();
+                plane.restart();
+                let target = plane.root.join(target_rel);
+                let orig_mode = if is_dir { 0o700 } else { 0o600 };
+                let guard = RestoreMode(target.clone(), orig_mode);
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+                let denied = if is_dir {
+                    fs::read_dir(target).is_err()
+                } else {
+                    fs::read(target).is_err()
+                };
+                let rep = if denied {
+                    Some(dispatch_exact(
+                        &mut plane,
+                        &bob,
+                        "bob-doc-unrd",
+                        "plane.doctor",
+                        JsonValue::obj(vec![]),
+                    ))
+                } else {
+                    eprintln!(
+                        "SKIP: unreadable {target_rel} permission check skipped (running as root)"
+                    );
+                    None
+                };
+                drop(guard);
+                plane.remove();
+                CLOCK.set(None);
+                random_op_ids();
+                replies.push(rep);
+            }
+            if let [Some(empty_rep), Some(hidden_rep)] = replies.as_slice() {
+                assert_eq!(
+                    empty_rep.to_canonical_string(),
+                    hidden_rep.to_canonical_string(),
+                    "{target_rel}: Bob's reply with uncovered hidden root must match empty profile byte-for-byte"
+                );
+                let d = data(hidden_rep);
+                assert_eq!(
+                    d.get("overall_status").and_then(JsonValue::as_str),
+                    Some("did-not-run"),
+                    "{target_rel}: {d:?}"
+                );
+                let f = depot_finding(&d);
+                assert_eq!(
+                    f.get("status").and_then(JsonValue::as_str),
+                    Some("did-not-run"),
+                    "{target_rel}: {f:?}"
+                );
+                assert_eq!(
+                    f.get("severity").and_then(JsonValue::as_str),
+                    Some("warning"),
+                    "{target_rel}: {f:?}"
+                );
+            }
+        }
+    }
+
+    /// `oci.list` and `oci.materialize` enforce the same `depot_root_visible` rule as
+    /// `plane.doctor` and `HostedAtlas::depot_root_visible_to_scoped`: non-operators
+    /// never see `system/archive-importer` OCI roots (`oci.materialize` returns the exact
+    /// same `OCI_IMAGE_NOT_FOUND` reply as for a nonexistent image, even when the hidden
+    /// image blob is damaged), while operators see and materialize everything.
+    #[test]
+    fn fos_bmkt_oci_list_and_materialize_hide_importer_roots_from_agents() {
+        let mut plane = Plane::new("oci-vis-hide");
+        let _ann = introduce(&mut plane, "ann", "d-ann-oci-vis");
+        let bob = introduce(&mut plane, "bob", "d-bob-oci-vis");
+        let op = Caller::local("op");
+
+        // Build distinct 1-file USTAR tar layers so visible and importer images have
+        // different manifest digests.
+        fn ustar_one_file(name: &str, body: &[u8]) -> Vec<u8> {
+            assert!(name.len() <= 100 && body.len() <= 512);
+            let mut tar = vec![0u8; 2048];
+            tar[0..name.len()].copy_from_slice(name.as_bytes());
+            tar[100..108].copy_from_slice(b"0000644\0");
+            tar[108..116].copy_from_slice(b"0000000\0");
+            tar[116..124].copy_from_slice(b"0000000\0");
+            let size_oct = format!("{:011o}\0", body.len());
+            tar[124..136].copy_from_slice(size_oct.as_bytes());
+            tar[136..148].copy_from_slice(b"00000000000\0");
+            tar[148..156].copy_from_slice(b"        ");
+            tar[156] = b'0';
+            tar[257..263].copy_from_slice(b"ustar\0");
+            tar[263..265].copy_from_slice(b"00");
+            let sum: u32 = tar[0..512].iter().map(|&b| u32::from(b)).sum();
+            let cksum = format!("{sum:06o}\0 ");
+            tar[148..156].copy_from_slice(cksum.as_bytes());
+            tar[512..512 + body.len()].copy_from_slice(body);
+            tar
+        }
+
+        let pub_tar = ustar_one_file("hello.txt", b"hi");
+        let imp_tar = ustar_one_file("secret.txt", b"sh");
+
+        let seed_image =
+            |plane: &mut Plane, op_id: &str, owner: &str, name: &str, tar: &[u8]| -> String {
+                let layer = OciLayer {
+                    sha256: fos_kernel_crypto::sha256::sha256(tar),
+                    archive: tar,
+                };
+                let offer = plane
+                    .state
+                    .depot
+                    .import_oci_layers(DEFAULT_OCI_DOMAIN, &[layer], op_id, owner)
+                    .unwrap();
+                let published = plane
+                    .state
+                    .depot
+                    .publish_root(name, &offer.pub_id, &offer.digest, offer.generation, false)
+                    .unwrap();
+                plane
+                    .state
+                    .record_and_apply(
+                        op_id,
+                        owner,
+                        WitnessKind::DepotPublish,
+                        JsonValue::obj(vec![
+                            ("domain", text(&published.domain)),
+                            ("root_name", text(&published.root_name)),
+                            ("digest", text(&published.digest)),
+                            ("generation", JsonValue::from(published.generation)),
+                        ]),
+                    )
+                    .unwrap();
+                published.digest
+            };
+
+        let pub_digest = seed_image(&mut plane, "op-pub-oci", "ann", "public-img", &pub_tar);
+        let imp_digest = seed_image(
+            &mut plane,
+            "op-imp-oci",
+            crate::migration::ARCHIVE_IMPORTER_PRINCIPAL,
+            "imp-img",
+            &imp_tar,
+        );
+        assert_ne!(pub_digest, imp_digest);
+
+        // Shared visibility parity with `HostedAtlas::depot_root_visible_to_scoped`.
+        assert_eq!(plane.state.atlas.depot_roots.len(), 2);
+        for root in plane.state.atlas.depot_roots.values() {
+            assert_eq!(
+                depot_root_visible(&root.owner, false),
+                HostedAtlas::depot_root_visible_to_scoped(root),
+                "depot_root_visible must match HostedAtlas::depot_root_visible_to_scoped for {}",
+                root.owner
+            );
+            assert!(
+                depot_root_visible(&root.owner, true),
+                "operators must see every root"
+            );
+        }
+
+        // `oci.list`: agent sees only `public-img`, operator sees both.
+        let bob_list = dispatch_exact(
+            &mut plane,
+            &bob,
+            "bob-oci-list",
+            "oci.list",
+            JsonValue::obj(vec![]),
+        );
+        assert_eq!(code(&bob_list), "ok", "{bob_list:?}");
+        let bob_data = data(&bob_list);
+        let bob_images = bob_data
+            .get("images")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(
+            bob_data.get("count").and_then(JsonValue::as_u64),
+            Some(1),
+            "{bob_list:?}"
+        );
+        assert_eq!(bob_images.len(), 1, "{bob_images:?}");
+        assert_eq!(
+            bob_images[0].get("image").and_then(JsonValue::as_str),
+            Some("public-img"),
+            "{bob_images:?}"
+        );
+
+        let op_list = dispatch_exact(
+            &mut plane,
+            &op,
+            "op-oci-list",
+            "oci.list",
+            JsonValue::obj(vec![]),
+        );
+        assert_eq!(code(&op_list), "ok", "{op_list:?}");
+        let op_data = data(&op_list);
+        let op_names: Vec<&str> = op_data
+            .get("images")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.get("image").and_then(JsonValue::as_str))
+            .collect();
+        assert_eq!(
+            op_data.get("count").and_then(JsonValue::as_u64),
+            Some(2),
+            "{op_list:?}"
+        );
+        assert!(op_names.contains(&"public-img"), "{op_names:?}");
+        assert!(op_names.contains(&"imp-img"), "{op_names:?}");
+
+        // `oci.materialize`: hidden importer image answers byte-for-byte identically to a
+        // nonexistent image (modulo caller-supplied image name in the message), and never
+        // discloses underlying blob corruption.
+        let bob_hidden = dispatch_exact(
+            &mut plane,
+            &bob,
+            "bob-mat-hidden",
+            "oci.materialize",
+            JsonValue::obj(words(&[("image", "imp-img"), ("zone", "z-bob-hid")])),
+        );
+        let bob_absent = dispatch_exact(
+            &mut plane,
+            &bob,
+            "bob-mat-absent",
+            "oci.materialize",
+            JsonValue::obj(words(&[("image", "no-such-img"), ("zone", "z-bob-hid")])),
+        );
+        assert_eq!(code(&bob_hidden), "OCI_IMAGE_NOT_FOUND", "{bob_hidden:?}");
+        assert_eq!(code(&bob_absent), "OCI_IMAGE_NOT_FOUND", "{bob_absent:?}");
+        let norm = |reply: &JsonValue, req_id: &str, name: &str| {
+            reply
+                .to_canonical_string()
+                .replace(req_id, "<REQ>")
+                .replace(name, "<IMG>")
+        };
+        assert_eq!(
+            norm(&bob_hidden, "bob-mat-hidden", "imp-img"),
+            norm(&bob_absent, "bob-mat-absent", "no-such-img"),
+            "hidden importer image must answer identically to a missing image"
+        );
+        assert!(!plane.ws.join("zones/z-bob-hid").exists());
+
+        // Even if the hidden importer manifest blob is corrupt on disk, an agent still receives
+        // the exact same `OCI_IMAGE_NOT_FOUND` rather than `OCI_INTEGRITY_ERROR`, while an
+        // operator receives `OCI_INTEGRITY_ERROR`.
+        let imp_hex = imp_digest.strip_prefix("blake3:").unwrap();
+        let imp_manifest = plane
+            .root
+            .join("depot/domains")
+            .join(DEFAULT_OCI_DOMAIN)
+            .join("objects")
+            .join(&imp_hex[..2])
+            .join(imp_hex);
+        let orig_manifest = fs::read(&imp_manifest).unwrap();
+        fs::write(&imp_manifest, b"corrupt-hidden-manifest").unwrap();
+        let bob_damaged = dispatch_exact(
+            &mut plane,
+            &bob,
+            "bob-mat-damaged",
+            "oci.materialize",
+            JsonValue::obj(words(&[("image", "imp-img"), ("zone", "z-bob-dmg")])),
+        );
+        assert_eq!(
+            norm(&bob_damaged, "bob-mat-damaged", "imp-img"),
+            norm(&bob_absent, "bob-mat-absent", "no-such-img"),
+            "corrupt hidden image must not leak OCI_INTEGRITY_ERROR to an agent: {bob_damaged:?}"
+        );
+        let op_damaged = dispatch_exact(
+            &mut plane,
+            &op,
+            "op-mat-damaged",
+            "oci.materialize",
+            JsonValue::obj(words(&[("image", "imp-img"), ("zone", "z-op-dmg")])),
+        );
+        assert_eq!(
+            code(&op_damaged),
+            "OCI_INTEGRITY_ERROR",
+            "operator must still see integrity error on corrupt importer image: {op_damaged:?}"
+        );
+        // The depot does not open a damaged object again before its next start.
+        fs::write(imp_manifest, orig_manifest).unwrap();
+        plane.restart();
+
+        // Operator materializes the importer image; agent materializes the visible image.
+        let op_mat = dispatch_exact(
+            &mut plane,
+            &op,
+            "op-mat-imp",
+            "oci.materialize",
+            JsonValue::obj(words(&[("image", "imp-img"), ("zone", "z-op-imp")])),
+        );
+        assert_eq!(code(&op_mat), "ok", "{op_mat:?}");
+        assert_eq!(
+            fs::read_to_string(plane.ws.join("zones/z-op-imp/secret.txt")).unwrap(),
+            "sh"
+        );
+
+        let bob_mat = dispatch_exact(
+            &mut plane,
+            &bob,
+            "bob-mat-pub",
+            "oci.materialize",
+            JsonValue::obj(words(&[("image", "public-img"), ("zone", "z-bob-pub")])),
+        );
+        assert_eq!(code(&bob_mat), "ok", "{bob_mat:?}");
+        assert_eq!(
+            fs::read_to_string(plane.ws.join("zones/z-bob-pub/hello.txt")).unwrap(),
+            "hi"
+        );
+
+        plane.remove();
     }
 
     /// Two worlds: Ann has a supervised service running or not (with identical Depot state).
@@ -40345,12 +41164,12 @@ mod supervised_exit_tests {
         );
         assert!(all_failed());
         assert!(plane.state.zones_unsettled.is_some());
-        assert!(plane.state.zones_parent_unsynced);
+        assert!(durable::has_unsynced_parent(&plane.ws.join("zones")));
         assert!(has_store(&plane, "zones"));
         assert!(plane.ws.join("zones").is_dir());
 
-        // `oci.materialize` with existing `zones/` and `zones_parent_unsynced` must retry
-        // syncing `<ws>` before settling `zones/` and fail closed if that sync fails.
+        // `oci.materialize` with existing `zones/` and an unsynced workspace parent must
+        // retry syncing `<ws>` before settling `zones/` and fail closed if that sync fails.
         fail(&[SyncDir, SyncDir]);
         let retry_parent_sync = plane.call_as(
             &ann,
@@ -40365,12 +41184,20 @@ mod supervised_exit_tests {
             "OUTCOME_UNKNOWN",
             "{retry_parent_sync:?}"
         );
+        assert!(
+            retry_parent_sync
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(JsonValue::as_str)
+                .is_some_and(|m| m.contains("sync zones parent dir")),
+            "retry on existing zones/ with unsynced parent must fail at parent sync, got {retry_parent_sync:?}"
+        );
         assert!(all_failed());
-        assert!(plane.state.zones_parent_unsynced);
+        assert!(durable::has_unsynced_parent(&plane.ws.join("zones")));
         assert!(plane.state.zones_unsettled.is_some());
 
         // If `zones/` is absent at the initial stat in `oci.materialize` and another process
-        // creates `zones/` before `create_dirs_synced`, `zones_parent_unsynced` must still
+        // creates `zones/` before `create_dirs`, the remembered unsynced parent must still
         // sync `<ws>` rather than clearing silently.
         let zones_dir = plane.ws.join("zones");
         fs::remove_dir(&zones_dir).unwrap();
@@ -40404,7 +41231,7 @@ mod supervised_exit_tests {
         );
         assert!(all_failed());
         assert!(zones_dir.is_dir());
-        assert!(plane.state.zones_parent_unsynced);
+        assert!(durable::has_unsynced_parent(&zones_dir));
         assert!(plane.state.zones_unsettled.is_some());
 
         // Removing the unsynced `zones/` directory must not trick `refresh()` into clearing
@@ -40435,7 +41262,7 @@ mod supervised_exit_tests {
             Some(&JsonValue::str_val("Verified"))
         );
         assert!(plane.state.zones_unsettled.is_some());
-        assert!(plane.state.zones_parent_unsynced);
+        assert!(durable::has_unsynced_parent(&zones_dir));
 
         fail(&[]);
         let parent_syncs = Arc::new(AtomicUsize::new(0));
@@ -40465,7 +41292,7 @@ mod supervised_exit_tests {
             Some(&JsonValue::str_val("Verified"))
         );
         assert!(plane.state.zones_unsettled.is_none());
-        assert!(!plane.state.zones_parent_unsynced);
+        assert!(!durable::has_unsynced_parent(&zones_dir));
         assert!(!has_store(&plane, "zones"));
 
         // 1b. `oci.materialize` ending with `Failure::Unsettled` on zone replacement sets
@@ -40992,6 +41819,11 @@ mod supervised_exit_tests {
         assert!(!plane.root.join("secrets-custody.sealed").exists());
         fs::write(&pending_path, b"orphan-before-log").unwrap();
         fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&pending_path).is_ok() {
+            eprintln!(
+                "SKIP: unreadable pending permission check is not strict because process can read mode 000 files"
+            );
+        }
         reopen_with_pass(&mut plane);
         assert!(plane.state.vault.custody_unsettled().is_none());
         assert!(!has_store(&plane, "secrets-custody.sealed"));
@@ -41293,6 +42125,11 @@ mod supervised_exit_tests {
         }
         fs::write(&pending_path, b"unneeded-beside-valid-sealed").unwrap();
         fs::set_permissions(&pending_path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&pending_path).is_ok() {
+            eprintln!(
+                "SKIP: unreadable pending permission check is not strict because process can read mode 000 files"
+            );
+        }
         reopen_with_pass(&mut plane);
         assert!(plane.state.vault.custody_unsettled().is_none());
         let ok_valid_plus_orphan = super::approval_tests::data(&plane.call_as(
@@ -41565,6 +42402,450 @@ mod supervised_exit_tests {
             ok_restored.get("verdict"),
             Some(&JsonValue::str_val("Verified"))
         );
+
+        plane.remove();
+    }
+
+    #[test]
+    fn vault_custody_online_parity_recovery_and_zone_dir_sync() {
+        use crate::witness::DiskStep::SyncDir;
+        use crate::witness::settle_tests::{all_failed, fail};
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                #[expect(clippy::let_underscore_must_use, reason = "best-effort chmod restore")]
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let non_use_args = |who: &str, place: &str| {
+            JsonValue::obj(vec![
+                ("root_principal", JsonValue::str_val(who)),
+                ("protected_subtree", JsonValue::str_val(place)),
+            ])
+        };
+        let find_vault_finding = |doc: &JsonValue| -> JsonValue {
+            doc.get("findings")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .iter()
+                .find(|f| f.get("check_id") == Some(&JsonValue::str_val("vault_custody_integrity")))
+                .cloned()
+                .expect("vault_custody_integrity finding")
+        };
+
+        let mut plane = super::lease_tests::Plane::new("vault-online-parity-zones");
+        let ann = super::approval_tests::introduce(&mut plane, "ann", "d-ann");
+        let op = Caller::local("op");
+
+        // 1. `oci.materialize` 1-fault recovery on existing `zones/`: `refresh()` fails #1
+        //    on syncing `<ws>`, then `oci.materialize` itself retries syncing `<ws>`, clears
+        //    both `has_unsynced_parent` and `zones_unsettled`, and materializes `zones/z0`.
+        let tar = [0u8; 1024];
+        let layer = OciLayer {
+            sha256: fos_kernel_crypto::sha256::sha256(&tar),
+            archive: &tar,
+        };
+        let offer = plane
+            .state
+            .depot
+            .import_oci_layers(DEFAULT_OCI_DOMAIN, &[layer], "op-oci-recover", "ann")
+            .unwrap();
+        plane
+            .state
+            .depot
+            .publish_root("app", &offer.pub_id, &offer.digest, offer.generation, false)
+            .unwrap();
+        let zones_dir = plane.ws.join("zones");
+        fail(&[SyncDir]);
+        let initial_fail = plane.call_as(
+            &ann,
+            "oci.materialize",
+            &JsonValue::obj(vec![
+                ("image", JsonValue::str_val("app")),
+                ("zone", JsonValue::str_val("z0")),
+            ]),
+        );
+        assert_eq!(
+            super::lease_tests::code(&initial_fail),
+            "OUTCOME_UNKNOWN",
+            "{initial_fail:?}"
+        );
+        assert!(all_failed());
+        assert!(zones_dir.is_dir());
+        assert!(durable::has_unsynced_parent(&zones_dir));
+        assert!(plane.state.zones_unsettled.is_some());
+
+        fail(&[SyncDir]);
+        let recovered = plane.call_as(
+            &ann,
+            "oci.materialize",
+            &JsonValue::obj(vec![
+                ("image", JsonValue::str_val("app")),
+                ("zone", JsonValue::str_val("z0")),
+            ]),
+        );
+        assert_eq!(super::lease_tests::code(&recovered), "ok", "{recovered:?}");
+        assert!(all_failed());
+        assert!(!durable::has_unsynced_parent(&zones_dir));
+        assert!(plane.state.zones_unsettled.is_none());
+        assert!(plane.ws.join("zones/z0").is_dir());
+
+        // 2. `config.views` creating `zones/z0/etc`: a failed `SyncDir` remembers `zones/z0`
+        //    unsynced and sets `zones_unsettled`; retrying with existing `etc/` must still
+        //    sync `zones/z0` rather than skipping `create_dirs`.
+        let etc_dir = plane.ws.join("zones/z0/etc");
+        assert!(!etc_dir.exists());
+        fail(&[SyncDir]);
+        let cfg_fail = plane.call_as(
+            &op,
+            "config.views",
+            &JsonValue::obj(vec![("zone", JsonValue::str_val("z0"))]),
+        );
+        assert_eq!(
+            super::lease_tests::code(&cfg_fail),
+            "OUTCOME_UNKNOWN",
+            "{cfg_fail:?}"
+        );
+        assert!(all_failed());
+        assert!(etc_dir.is_dir());
+        assert!(durable::has_unsynced_parent(&etc_dir));
+        assert!(plane.state.zones_unsettled.is_some());
+
+        fail(&[SyncDir, SyncDir]);
+        let cfg_retry_fail = plane.call_as(
+            &op,
+            "config.views",
+            &JsonValue::obj(vec![("zone", JsonValue::str_val("z0"))]),
+        );
+        assert_eq!(
+            super::lease_tests::code(&cfg_retry_fail),
+            "OUTCOME_UNKNOWN",
+            "{cfg_retry_fail:?}"
+        );
+        assert!(
+            cfg_retry_fail
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(JsonValue::as_str)
+                .is_some_and(|m| m.contains("create zone etc dir")),
+            "retry on existing etc/ with unsynced parent must fail at create_dirs, got {cfg_retry_fail:?}"
+        );
+        assert!(all_failed());
+        assert!(durable::has_unsynced_parent(&etc_dir));
+
+        // 1-fault retry: `refresh()` fails #1 on `sync_unsynced_under`, then `config.views`
+        // itself calls `durable::create_dirs(&etc_dir)`, syncing `zones/z0` before writing views.
+        fail(&[SyncDir]);
+        let cfg_ok = plane.call_as(
+            &op,
+            "config.views",
+            &JsonValue::obj(vec![("zone", JsonValue::str_val("z0"))]),
+        );
+        assert_eq!(super::lease_tests::code(&cfg_ok), "ok", "{cfg_ok:?}");
+        assert!(all_failed());
+        assert!(!durable::has_unsynced_parent(&etc_dir));
+        assert!(etc_dir.join("resolv.conf").is_file());
+        // Follow-up request lets `refresh()` clear `zones_unsettled`.
+        let cert_after_cfg = super::approval_tests::data(&plane.call_as(
+            &op,
+            "audit.cert.non-use",
+            &non_use_args("ann", "/workspace/zones/z2"),
+        ));
+        assert_eq!(
+            cert_after_cfg.get("verdict"),
+            Some(&JsonValue::str_val("Verified"))
+        );
+        assert!(plane.state.zones_unsettled.is_none());
+
+        // 3. Mode-000 orphaned `secrets-custody.sealed` when nothing is recorded fails in
+        //    both offline doctor and online `plane.doctor`.
+        let sealed_path = plane.root.join("secrets-custody.sealed");
+        fs::write(&sealed_path, b"orphan-empty-log").unwrap();
+        let orphan_guard = RestoreMode(sealed_path.clone(), 0o600);
+        fs::set_permissions(&sealed_path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&sealed_path).is_ok() {
+            eprintln!(
+                "SKIP: mode-000 orphan sealed check is not strict because process can read mode 000 files"
+            );
+        }
+        {
+            let jail = ProfileJail::open(&plane.root).unwrap();
+            plane.state =
+                HostedState::open_internal(jail, Some(plane.ws.clone()), Some("pass")).unwrap();
+        }
+        let doc_orphan_op = super::approval_tests::data(&plane.call_as(
+            &op,
+            "plane.doctor",
+            &JsonValue::obj(vec![]),
+        ));
+        assert_eq!(
+            doc_orphan_op.get("overall_status"),
+            Some(&JsonValue::str_val("failed")),
+            "{doc_orphan_op:?}"
+        );
+        assert_eq!(
+            find_vault_finding(&doc_orphan_op).get("status"),
+            Some(&JsonValue::str_val("failed"))
+        );
+        drop(orphan_guard);
+        fs::remove_file(&sealed_path).unwrap();
+
+        // 4. Record a secret, then verify online vs offline `plane.doctor` parity on an
+        //    unreadable recorded `secrets-custody.sealed` (`DidNotRun` / `warning` while
+        //    certificates stay `Withheld`), plus recovery without restart once readable.
+        {
+            let jail = ProfileJail::open(&plane.root).unwrap();
+            plane.state =
+                HostedState::open_internal(jail, Some(plane.ws.clone()), Some("pass")).unwrap();
+        }
+        assert_eq!(
+            super::lease_tests::code(&plane.call_as(
+                &op,
+                "secret.unlock",
+                &JsonValue::obj(vec![("passphrase", JsonValue::str_val("pass"))]),
+            )),
+            "ok"
+        );
+        assert_eq!(
+            super::lease_tests::code(&plane.call_as(
+                &op,
+                "secret.add",
+                &JsonValue::obj(vec![
+                    ("secret_id", JsonValue::str_val("k1")),
+                    ("value", JsonValue::str_val("secret-value-0001")),
+                ]),
+            )),
+            "ok"
+        );
+        let saved_sealed = fs::read(&sealed_path).unwrap();
+
+        let perm_guard = RestoreMode(sealed_path.clone(), 0o600);
+        fs::set_permissions(&sealed_path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&sealed_path).is_err() {
+            let jail = ProfileJail::open(&plane.root).unwrap();
+            plane.state =
+                HostedState::open_internal(jail, Some(plane.ws.clone()), Some("pass")).unwrap();
+
+            let offline = diagnose_profile_readonly(&plane.root, false).unwrap();
+            let off_vf = offline
+                .findings
+                .iter()
+                .find(|f| f.check_id == "vault_custody_integrity")
+                .expect("offline vault finding");
+            assert_eq!(off_vf.status, CheckStatus::DidNotRun, "{off_vf:?}");
+            assert_eq!(off_vf.severity, "warning", "{off_vf:?}");
+            assert_eq!(offline.overall_status, CheckStatus::DidNotRun);
+
+            let online_op = super::approval_tests::data(&plane.call_as(
+                &op,
+                "plane.doctor",
+                &JsonValue::obj(vec![]),
+            ));
+            let on_vf_op = find_vault_finding(&online_op);
+            assert_eq!(
+                on_vf_op.get("status"),
+                Some(&JsonValue::str_val("did-not-run")),
+                "online plane.doctor must match offline DidNotRun on unreadable custody: {on_vf_op:?}"
+            );
+            assert_eq!(
+                on_vf_op.get("severity"),
+                Some(&JsonValue::str_val("warning")),
+                "{on_vf_op:?}"
+            );
+            assert_eq!(
+                on_vf_op.get("repair_action"),
+                Some(&JsonValue::Null),
+                "{on_vf_op:?}"
+            );
+            assert_eq!(
+                online_op.get("overall_status"),
+                Some(&JsonValue::str_val("did-not-run")),
+                "{online_op:?}"
+            );
+
+            let online_ag = super::approval_tests::data(&plane.call_as(
+                &ann,
+                "plane.doctor",
+                &JsonValue::obj(vec![]),
+            ));
+            let on_vf_ag = find_vault_finding(&online_ag);
+            assert_eq!(
+                on_vf_ag.get("status"),
+                Some(&JsonValue::str_val("did-not-run")),
+                "{on_vf_ag:?}"
+            );
+            assert_eq!(
+                on_vf_ag.get("severity"),
+                Some(&JsonValue::str_val("warning")),
+                "{on_vf_ag:?}"
+            );
+            assert_eq!(
+                online_ag.get("overall_status"),
+                Some(&JsonValue::str_val("did-not-run")),
+                "{online_ag:?}"
+            );
+
+            // Certificates stay withheld while custody cannot be read.
+            let withheld_unreadable = super::approval_tests::data(&plane.call_as(
+                &op,
+                "audit.cert.non-use",
+                &non_use_args("ann", "/workspace/clean"),
+            ));
+            assert_eq!(
+                withheld_unreadable.get("verdict"),
+                Some(&JsonValue::str_val("Withheld"))
+            );
+            assert_eq!(
+                withheld_unreadable.get("reason"),
+                Some(&JsonValue::str_val("secrets_custody_unsettled"))
+            );
+
+            // Restoring read permission clears the unsettled state without restart.
+            fs::set_permissions(&sealed_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let recovered_doc = super::approval_tests::data(&plane.call_as(
+                &op,
+                "plane.doctor",
+                &JsonValue::obj(vec![]),
+            ));
+            assert_eq!(
+                recovered_doc.get("overall_status"),
+                Some(&JsonValue::str_val("passed")),
+                "{recovered_doc:?}"
+            );
+            let recovered_cert = super::approval_tests::data(&plane.call_as(
+                &op,
+                "audit.cert.non-use",
+                &non_use_args("ann", "/workspace/clean"),
+            ));
+            assert_eq!(
+                recovered_cert.get("verdict"),
+                Some(&JsonValue::str_val("Verified"))
+            );
+        } else {
+            eprintln!(
+                "SKIP: unreadable sealed custody parity assertions skipped because process can read mode 000 files"
+            );
+        }
+        drop(perm_guard);
+
+        // 5. Verified-passphrase `secret.unlock` failing AEAD on tampered ciphertext unsettles
+        //    custody with text naming damage or an older passphrase, withholds certificates,
+        //    fails `plane.doctor`, and clears only after restoring good bytes and unlocking.
+        let mut tampered = saved_sealed.clone();
+        let ct_text = std::str::from_utf8(&saved_sealed).unwrap();
+        let ct_pos = ct_text.find("\"ciphertext\":\"").unwrap() + 14;
+        tampered[ct_pos] = if saved_sealed[ct_pos] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        fs::write(&sealed_path, &tampered).unwrap();
+        {
+            let jail = ProfileJail::open(&plane.root).unwrap();
+            plane.state =
+                HostedState::open_internal(jail, Some(plane.ws.clone()), Some("pass")).unwrap();
+        }
+        let bad_unlock = plane.call_as(
+            &op,
+            "secret.unlock",
+            &JsonValue::obj(vec![("passphrase", JsonValue::str_val("pass"))]),
+        );
+        assert_eq!(
+            super::lease_tests::code(&bad_unlock),
+            "WITNESS_ERROR",
+            "{bad_unlock:?}"
+        );
+        assert!(
+            plane
+                .state
+                .vault
+                .custody_unsettled()
+                .is_some_and(|why| why.contains("custody_unavailable:mismatched")
+                    && why.contains("damaged")
+                    && why.contains("older passphrase")),
+            "expected mismatch text in custody_unsettled, got {:?}",
+            plane.state.vault.custody_unsettled()
+        );
+        let withheld_tampered = super::approval_tests::data(&plane.call_as(
+            &op,
+            "audit.cert.non-use",
+            &non_use_args("ann", "/workspace/clean"),
+        ));
+        assert_eq!(
+            withheld_tampered.get("verdict"),
+            Some(&JsonValue::str_val("Withheld"))
+        );
+        assert_eq!(
+            withheld_tampered.get("reason"),
+            Some(&JsonValue::str_val("secrets_custody_unsettled"))
+        );
+        let doc_tampered = super::approval_tests::data(&plane.call_as(
+            &op,
+            "plane.doctor",
+            &JsonValue::obj(vec![]),
+        ));
+        assert_eq!(
+            find_vault_finding(&doc_tampered).get("status"),
+            Some(&JsonValue::str_val("failed")),
+            "{doc_tampered:?}"
+        );
+        // `refresh()` does not clear the proven post-decrypt fault.
+        assert!(plane.state.vault.custody_unsettled().is_some());
+
+        fs::write(&sealed_path, &saved_sealed).unwrap();
+        assert_eq!(
+            super::lease_tests::code(&plane.call_as(
+                &op,
+                "secret.unlock",
+                &JsonValue::obj(vec![("passphrase", JsonValue::str_val("pass"))]),
+            )),
+            "ok"
+        );
+        assert!(plane.state.vault.custody_unsettled().is_none());
+        let ok_after_unlock = super::approval_tests::data(&plane.call_as(
+            &op,
+            "audit.cert.non-use",
+            &non_use_args("ann", "/workspace/clean"),
+        ));
+        assert_eq!(
+            ok_after_unlock.get("verdict"),
+            Some(&JsonValue::str_val("Verified"))
+        );
+
+        // 6. Server opened without an operator passphrase clears a repaired byte-level fault
+        //    on the next request without restarting.
+        fs::write(&sealed_path, b"truncated").unwrap();
+        {
+            let jail = ProfileJail::open(&plane.root).unwrap();
+            plane.state = HostedState::open_internal(jail, Some(plane.ws.clone()), None).unwrap();
+        }
+        let withheld_no_pass = super::approval_tests::data(&plane.call_as(
+            &op,
+            "audit.cert.non-use",
+            &non_use_args("ann", "/workspace/clean"),
+        ));
+        assert_eq!(
+            withheld_no_pass.get("verdict"),
+            Some(&JsonValue::str_val("Withheld"))
+        );
+        assert_eq!(
+            withheld_no_pass.get("reason"),
+            Some(&JsonValue::str_val("secrets_custody_unsettled"))
+        );
+        fs::write(&sealed_path, &saved_sealed).unwrap();
+        let ok_no_pass_repaired = super::approval_tests::data(&plane.call_as(
+            &op,
+            "audit.cert.non-use",
+            &non_use_args("ann", "/workspace/clean"),
+        ));
+        assert_eq!(
+            ok_no_pass_repaired.get("verdict"),
+            Some(&JsonValue::str_val("Verified"))
+        );
+        assert!(plane.state.vault.custody_unsettled().is_none());
 
         plane.remove();
     }

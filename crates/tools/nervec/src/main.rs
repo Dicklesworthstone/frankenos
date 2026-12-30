@@ -4,8 +4,8 @@
 
 use nervec::check::check_evolution;
 use nervec::codegen::{
-    generate_bundle, method_table, verify_bundle_inventory, verify_wire_against_generated,
-    wire_from_schema_id, write_bundle,
+    generate_bundle, is_valid_duration_str, method_table, verify_bundle_inventory,
+    verify_wire_against_generated, wire_from_schema_id, write_bundle,
 };
 use nervec::contract_kit::{
     judge_replies, reply_exit, run_contract_kit, run_cross_transport_retry_matrix,
@@ -21,7 +21,7 @@ use nervec::hosted::{
 };
 use nervec::json::{JsonValue, parse_canonical_u64_str, parse_json};
 use nervec::parser::{MAX_SOURCE_BYTES, parse_and_validate_bytes};
-use nervec::plane_session::PlaneSession;
+use nervec::plane_session::{PlaneSession, unique};
 use nervec::secret_input;
 use nervec::validator::validate_binding_trace_json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1482,68 +1482,129 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
         }
     };
     let schema_label = schema_id_name.unwrap_or_else(|| format!("fos.lease.{method}.v1"));
-
-    // Validate declared Nerve arguments strictly against the matched tool in `mcp_tools.json`.
-    if is_declared_nerve_method {
-        let arg_doc = JsonValue::Object(arguments.clone()).to_canonical_string();
-        if let Err(err) = verify_wire_against_generated(&bundle_dir, "mcp", tool_name, &arg_doc) {
-            let structured = jobj(vec![
-                ("ok", JsonValue::Bool(false)),
-                ("tool_version", jstr("nervec-mcp-surface/0.1.0")),
-                ("data", JsonValue::Null),
-                (
-                    "meta",
-                    jobj(vec![
-                        ("schema", jstr(&schema_label)),
-                        ("anchor", jstr("mcp-client-precheck")),
-                        ("surface", jstr("mcp")),
-                        ("embedding", jstr("Hosted")),
-                    ]),
-                ),
-                ("warnings", JsonValue::Array(Vec::new())),
-                ("commands", JsonValue::Array(Vec::new())),
-                (
-                    "error",
-                    jobj(vec![
-                        ("code", jstr("WIRE_TYPE_REJECTED")),
-                        ("class", jstr("usage")),
-                        ("message", jstr(&err)),
-                        ("wrote", jstr("none")),
-                        ("retryable", JsonValue::Bool(false)),
-                        ("fix", JsonValue::Array(Vec::new())),
-                    ]),
-                ),
-            ]);
-            return finish_json(
-                &jobj(vec![
-                    ("jsonrpc", jstr("2.0")),
-                    ("id", rpc_id),
-                    (
-                        "result",
-                        jobj(vec![
-                            ("isError", JsonValue::Bool(true)),
-                            ("structuredContent", structured),
-                        ]),
-                    ),
+    let reject_wire = |rpc_id: JsonValue, err: &str| -> ExitCode {
+        let structured = jobj(vec![
+            ("ok", JsonValue::Bool(false)),
+            ("tool_version", jstr("nervec-mcp-surface/0.1.0")),
+            ("data", JsonValue::Null),
+            (
+                "meta",
+                jobj(vec![
+                    ("schema", jstr(&schema_label)),
+                    ("anchor", jstr("mcp-client-precheck")),
+                    ("surface", jstr("mcp")),
+                    ("embedding", jstr("Hosted")),
                 ]),
-                ExitCode::from(2),
-            );
-        }
-    }
+            ),
+            ("warnings", JsonValue::Array(Vec::new())),
+            ("commands", JsonValue::Array(Vec::new())),
+            (
+                "error",
+                jobj(vec![
+                    ("code", jstr("WIRE_TYPE_REJECTED")),
+                    ("class", jstr("usage")),
+                    ("message", jstr(err)),
+                    ("wrote", jstr("none")),
+                    ("retryable", JsonValue::Bool(false)),
+                    ("fix", JsonValue::Array(Vec::new())),
+                ]),
+            ),
+        ]);
+        finish_json(
+            &jobj(vec![
+                ("jsonrpc", jstr("2.0")),
+                ("id", rpc_id),
+                (
+                    "result",
+                    jobj(vec![
+                        ("isError", JsonValue::Bool(true)),
+                        ("structuredContent", structured),
+                    ]),
+                ),
+            ]),
+            ExitCode::from(2),
+        )
+    };
 
-    let mut wire_args = arguments.clone();
-    for k in [
+    let sample_ctx_keys = [
         "approval_id",
         "approval_token",
         "withhold_holder",
         "clearance",
         "key_ttl",
         "challenge_ttl",
-    ] {
-        if let Some(v) = ctx.get(k) {
-            wire_args.insert(k.to_string(), v.clone());
+    ];
+    let mut wire_args = arguments.clone();
+    if bundle_interface == "fos.lease@1" {
+        // Validate declared Nerve arguments strictly against `mcp_tools.json`, then check
+        // each lease-sample `params.context` overlay option by its own sample type.
+        if is_declared_nerve_method {
+            let arg_doc = JsonValue::Object(arguments.clone()).to_canonical_string();
+            if let Err(err) = verify_wire_against_generated(&bundle_dir, "mcp", tool_name, &arg_doc)
+            {
+                return reject_wire(rpc_id, &err);
+            }
+        }
+        for k in sample_ctx_keys {
+            if let Some(v) = ctx.get(k) {
+                let allowed = match k {
+                    "key_ttl" => matches!(method, "acquire" | "revoke"),
+                    "challenge_ttl" | "approval_id" | "approval_token" => method == "revoke",
+                    "withhold_holder" | "clearance" => {
+                        matches!(method, "acquire" | "list" | "show" | "status")
+                    }
+                    _ => false,
+                };
+                if !allowed {
+                    return reject_wire(
+                        rpc_id,
+                        &format!("context option `{k}` is not valid for lease method `{method}`"),
+                    );
+                }
+                let type_ok = match k {
+                    "key_ttl" | "challenge_ttl" => v.as_str().is_some_and(is_valid_duration_str),
+                    "approval_id" | "approval_token" => v
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control)),
+                    "withhold_holder" | "clearance" => v.as_bool().is_some(),
+                    _ => false,
+                };
+                if !type_ok {
+                    return reject_wire(
+                        rpc_id,
+                        &format!("invalid value for lease sample context option `{k}`"),
+                    );
+                }
+                wire_args.insert(k.to_string(), v.clone());
+            }
+        }
+    } else {
+        for k in sample_ctx_keys {
+            if let Some(v) = ctx.get(k) {
+                wire_args.insert(k.to_string(), v.clone());
+            }
+        }
+        // Validate the exact `wire_args` that will be transmitted, with no exceptions.
+        if is_declared_nerve_method {
+            let wire_doc = JsonValue::Object(wire_args.clone()).to_canonical_string();
+            if let Err(err) =
+                verify_wire_against_generated(&bundle_dir, "mcp", tool_name, &wire_doc)
+            {
+                return reject_wire(rpc_id, &err);
+            }
         }
     }
+    if wire_args
+        .get("idempotency_key")
+        .and_then(JsonValue::as_str)
+        .is_some_and(str::is_empty)
+    {
+        return reject_wire(
+            rpc_id,
+            "an empty `idempotency_key` names no request; choose a non-empty key or omit it",
+        );
+    }
+
     let principal = ctx
         .get("principal")
         .and_then(JsonValue::as_str)
@@ -1552,7 +1613,9 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
         .get("grants")
         .cloned()
         .unwrap_or_else(|| JsonValue::Array(Vec::new()));
+    let req_id = format!("nervec-mcp-{}-{:016x}", std::process::id(), unique());
     let mut frame_pairs = vec![
+        ("request_id", jstr(&req_id)),
         ("surface", jstr("mcp")),
         ("wire_protocol", jstr("mcp-jsonrpc-2.0")),
         ("method", jstr(method)),
@@ -1703,13 +1766,19 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
                 .and_then(|m| m.get("surface"))
                 .and_then(JsonValue::as_str)
                 == Some("mcp");
-            let digest_ok = reply
+            let reply_req_id = reply
+                .get("meta")
+                .and_then(|m| m.get("request_id"))
+                .and_then(JsonValue::as_str);
+            let reply_digest = reply
                 .get("meta")
                 .and_then(|m| m.get("request_digest"))
-                .and_then(JsonValue::as_str)
-                == Some(&request_digest(&frame));
-            if validate_agent_envelope(&reply, &[]).is_err() || !emb_ok || !surface_ok || !digest_ok
-            {
+                .and_then(JsonValue::as_str);
+            let expected_digest = request_digest(&frame);
+            let corr_ok = (reply_req_id.is_some() || reply_digest.is_some())
+                && reply_req_id.is_none_or(|r| r == req_id.as_str())
+                && reply_digest.is_none_or(|d| d == expected_digest.as_str());
+            if validate_agent_envelope(&reply, &[]).is_err() || !emb_ok || !surface_ok || !corr_ok {
                 if is_mutation {
                     return emit_mcp(
                         rpc_id,

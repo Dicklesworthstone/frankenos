@@ -60,8 +60,12 @@ pub(crate) fn is_valid_scalar_int(n: i64) -> bool {
     n.unsigned_abs() < (1_u64 << 53)
 }
 
+fn is_optional_workspace_field(name: &str, ty: &TypeExpr) -> bool {
+    name == "workspace" && matches!(ty, TypeExpr::Named(n) if n == "DirHandle")
+}
+
 fn is_optional_workspace(p: &ParamDef) -> bool {
-    p.name == "workspace" && matches!(&p.ty, TypeExpr::Named(n) if n == "DirHandle")
+    is_optional_workspace_field(&p.name, &p.ty)
 }
 
 fn is_nullable_param(p: &ParamDef) -> bool {
@@ -413,7 +417,9 @@ impl<'a> TableTypes<'a> {
         reply: bool,
     ) -> Result<String, String> {
         let kind = self.kind(ty, reply)?;
-        let required = !ty.is_optional() && default.is_none() && kind != "Type::Handle";
+        let optional_workspace =
+            !reply && self.open.is_empty() && is_optional_workspace_field(name, ty);
+        let required = !ty.is_optional() && default.is_none() && !optional_workspace;
         Ok(format!(
             "Param {{ name: {name:?}, ty: {kind}, required: {required}, default: {default:?} }}"
         ))
@@ -489,6 +495,16 @@ impl<'a> TableTypes<'a> {
     }
 }
 
+fn ipc_wire_arg_type(p: &ParamDef) -> String {
+    if p.ty.is_optional() {
+        rust_type_for(&p.ty)
+    } else if is_nullable_param(p) {
+        format!("Option<{}>", rust_type_for(&p.ty))
+    } else {
+        rust_type_for(&p.ty)
+    }
+}
+
 fn ipc_field_serializer(
     expr: &str,
     ty: &TypeExpr,
@@ -498,26 +514,54 @@ fn ipc_field_serializer(
 ) -> String {
     match ty {
         TypeExpr::Named(n) => match n.as_str() {
-            "u64" | "i64" | "u128" | "i128" => format!("format!(\"\\\"{{}}\\\"\", {expr})"),
-            "u8" | "u16" | "u32" | "i32" => format!("format!(\"{{}}\", {expr})"),
-            "bool" => format!("serialize_bool({expr})"),
-            "Scalar" => format!("serialize_scalar({expr})"),
-            "WitnessPayload" => format!("serialize_witness_payload({expr})"),
-            other if enums.contains(other) => format!("escape_json_str({other}::as_str({expr}))"),
+            "u64" | "i64" | "u128" | "i128" => {
+                format!("Ok::<String, String>(format!(\"\\\"{{}}\\\"\", {expr}))")
+            }
+            "u8" | "u16" | "u32" | "i32" => {
+                format!("Ok::<String, String>(format!(\"{{}}\", {expr}))")
+            }
+            "bool" => format!("Ok::<String, String>(serialize_bool({expr}))"),
+            "Scalar" => format!("Ok::<String, String>(serialize_scalar({expr}))"),
+            "WitnessPayload" => format!("Ok::<String, String>(serialize_witness_payload({expr}))"),
+            "Name" | "Hash" | "PrincipalRef" | "LeaseId" | "FieldSet" => {
+                format!("validate_name({expr}, \"{n}\")")
+            }
+            "RelPath" | "DirHandle" | "SecretText" => {
+                format!("validate_non_empty({expr}, \"{n}\")")
+            }
+            "Duration" => format!("validate_duration({expr})"),
+            "Timestamp" | "ObjectAlias" | "LeaseAdminHandle" => {
+                format!("validate_clean_non_empty({expr}, \"{n}\")")
+            }
+            "Text" => format!("Ok::<String, String>(escape_json_str({expr}))"),
+            other if enums.contains(other) => {
+                format!("Ok::<String, String>(escape_json_str({other}::as_str({expr})))")
+            }
             other if records.contains(other) => format!("serialize_record_{other}({expr})"),
-            _ => format!("escape_json_str({expr})"),
+            other
+                if other.ends_with("Handle")
+                    || other.ends_with("Id")
+                    || other.ends_with("Alias")
+                    || other.ends_with("Ref") =>
+            {
+                format!("validate_clean_non_empty({expr}, \"{other}\")")
+            }
+            _ => format!("Ok::<String, String>(escape_json_str({expr}))"),
         },
         TypeExpr::Option(inner) => {
             let bind = format!("opt{depth}");
             let inner_ser = ipc_field_serializer(&bind, inner, enums, records, depth + 1);
-            format!("match {expr} {{ Some({bind}) => {inner_ser}, None => \"null\".to_string() }}")
+            format!(
+                "match {expr} {{ Some({bind}) => {inner_ser}, None => Ok::<String, String>(\"null\".to_string()) }}"
+            )
         }
         TypeExpr::List(inner) | TypeExpr::Page(inner) => {
             let list = format!("list{depth}");
             let item = format!("item{depth}");
+            let parts = format!("parts{depth}");
             let item_ser = ipc_field_serializer(&item, inner, enums, records, depth + 1);
             format!(
-                "{{ let {list} = {expr}; format!(\"[{arr}]\", {list}.iter().map(|{item}| {item_ser}).collect::<Vec<String>>().join(\",\")) }}",
+                "{{ let {list} = {expr}; let mut {parts}: Vec<String> = Vec::with_capacity({list}.len()); for {item} in {list}.iter() {{ {parts}.push({item_ser}?); }} Ok::<String, String>(format!(\"[{arr}]\", {parts}.join(\",\"))) }}",
                 arr = "{}",
             )
         }
@@ -525,27 +569,33 @@ fn ipc_field_serializer(
             let map = format!("map{depth}");
             let k = format!("k{depth}");
             let v = format!("v{depth}");
+            let parts = format!("parts{depth}");
             let val_ser = ipc_field_serializer(&v, inner, enums, records, depth + 1);
             format!(
-                "{{ let {map} = {expr}; format!(\"{obj}\", {map}.iter().map(|({k}, {v})| format!(\"{kv}\", escape_json_str({k}), {val_ser})).collect::<Vec<String>>().join(\",\")) }}",
+                "{{ let {map} = {expr}; let mut {parts}: Vec<String> = Vec::with_capacity({map}.len()); for ({k}, {v}) in {map}.iter() {{ let {k}_json = validate_name({k}, \"map key\")?; {parts}.push(format!(\"{kv}\", {k}_json, {val_ser}?)); }} Ok::<String, String>(format!(\"{obj}\", {parts}.join(\",\"))) }}",
                 obj = "{{{}}}",
                 kv = "{}:{}",
             )
         }
         TypeExpr::Untrusted(inner) => {
             let u = format!("u{depth}");
+            let lbl = format!("label{depth}");
+            let orig = format!("origin{depth}");
             let inner_ser =
                 ipc_field_serializer(&format!("&{u}.untrusted"), inner, enums, records, depth + 1);
             format!(
-                "{{ let {u} = {expr}; format!(\"{tmpl}\", escape_json_str(&{u}.label), escape_json_str(&{u}.origin), {inner_ser}) }}",
+                "{{ let {u} = {expr}; let {lbl} = validate_clean_non_empty(&{u}.label, \"Untrusted.label\")?; let {orig} = validate_clean_non_empty(&{u}.origin, \"Untrusted.origin\")?; Ok::<String, String>(format!(\"{tmpl}\", {lbl}, {orig}, {inner_ser}?)) }}",
                 tmpl = r#"{{\"label\":{},\"origin\":{},\"untrusted\":{}}}"#,
             )
         }
         TypeExpr::Epistemic(inner) => {
             let v = format!("ep{depth}");
+            let how = format!("how{depth}");
+            let reason = format!("reason{depth}");
+            let as_of = format!("as_of{depth}");
             let inner_ser = ipc_field_serializer(&v, inner, enums, records, depth + 1);
             format!(
-                "match {expr} {{ Epistemic::Known({v}) => format!(\"{k}\", {inner_ser}), Epistemic::Pending {{ how }} => format!(\"{p}\", escape_json_str(how)), Epistemic::Unknown {{ reason }} => format!(\"{u}\", escape_json_str(reason)), Epistemic::Withheld {{ how }} => format!(\"{w}\", escape_json_str(how)), Epistemic::Stale {{ value: {v}, as_of }} => format!(\"{s}\", {inner_ser}, escape_json_str(as_of)), Epistemic::Absent => \"{a}\".to_string() }}",
+                "match {expr} {{ Epistemic::Known({v}) => Ok::<String, String>(format!(\"{k}\", {inner_ser}?)), Epistemic::Pending {{ how: {how} }} => Ok::<String, String>(format!(\"{p}\", escape_json_str({how}))), Epistemic::Unknown {{ reason: {reason} }} => Ok::<String, String>(format!(\"{u}\", escape_json_str({reason}))), Epistemic::Withheld {{ how: {how} }} => Ok::<String, String>(format!(\"{w}\", escape_json_str({how}))), Epistemic::Stale {{ value: {v}, as_of: {as_of} }} => Ok::<String, String>(format!(\"{s}\", {inner_ser}?, escape_json_str({as_of}))), Epistemic::Absent => Ok::<String, String>(\"{a}\".to_string()) }}",
                 k = r#"{{\"state\":\"Known\",\"value\":{}}}"#,
                 p = r#"{{\"state\":\"Pending\",\"how\":{}}}"#,
                 u = r#"{{\"state\":\"Unknown\",\"reason\":{}}}"#,
@@ -718,8 +768,8 @@ fn mcp_tool_name(iface: &InterfaceDef, svc_name: &str, m: &MethodDef) -> String 
 
 fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
     let multi_service = iface.services.len() > 1;
-    let has_status_method = !multi_service
-        && iface
+    let emit_status_helper = !multi_service
+        && !iface
             .services
             .iter()
             .flat_map(|svc| &svc.methods)
@@ -788,9 +838,27 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
     out.push_str("        pub epoch: Option<u64>,\n");
     out.push_str("        pub session_mac: Option<String>,\n");
     out.push_str("        pub mode: Option<String>,\n");
+    out.push_str("        pub request_id: Option<String>,\n");
+    out.push_str(
+        "        /// Operation id for loss-of-reply reconciliation (`hosted-plane/src/bus.rs`):\n",
+    );
+    out.push_str("        /// when `None`, omitted on the wire so the plane defaults `op_id` to `request_id`;\n");
+    out.push_str("        /// when `Some`, must be non-empty so retries carry one `op_id` across distinct `request_id`s.\n");
+    out.push_str("        pub op_id: Option<String>,\n");
     out.push_str("        pub drop_reply: bool,\n");
     out.push_str("        pub drop_reply_on_commit: bool,\n");
     out.push_str("        pub require_approval: bool,\n");
+    out.push_str("        pub approval_id: Option<String>,\n");
+    out.push_str("        pub approval_token: Option<String>,\n");
+    out.push_str("        pub withhold_holder: Option<bool>,\n");
+    out.push_str("        pub clearance: Option<bool>,\n");
+    out.push_str("    }\n\n");
+    out.push_str("    static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);\n\n");
+    out.push_str("    fn next_request_id() -> String {\n");
+    out.push_str(
+        "        let seq = NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);\n",
+    );
+    out.push_str("        format!(\"ipc-{}-{seq}\", std::process::id())\n");
     out.push_str("    }\n\n");
     out.push_str("    #[derive(Clone, Debug, PartialEq, Eq)]\n");
     out.push_str("    pub enum IpcTransportOutcome {\n");
@@ -814,6 +882,62 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
     out.push_str("        }\n");
     out.push_str("        out.push('\"');\n");
     out.push_str("        out\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fn validate_name(s: &str, kind: &str) -> Result<String, String> {\n");
+    out.push_str(
+        "        if !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic()) {\n",
+    );
+    out.push_str("            Ok(escape_json_str(s))\n");
+    out.push_str("        } else {\n");
+    out.push_str("            Err(format!(\"invalid {kind}: expected 1..=256 visible ASCII bytes without spaces\"))\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fn validate_non_empty(s: &str, kind: &str) -> Result<String, String> {\n");
+    out.push_str("        if !s.is_empty() {\n");
+    out.push_str("            Ok(escape_json_str(s))\n");
+    out.push_str("        } else {\n");
+    out.push_str("            Err(format!(\"invalid {kind}: must be non-empty\"))\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n\n");
+    out.push_str(
+        "    fn validate_clean_non_empty(s: &str, kind: &str) -> Result<String, String> {\n",
+    );
+    out.push_str("        if !s.trim().is_empty() && !s.chars().any(|c| c.is_control()) {\n");
+    out.push_str("            Ok(escape_json_str(s))\n");
+    out.push_str("        } else {\n");
+    out.push_str("            Err(format!(\"invalid {kind}: must be non-empty and free of control characters\"))\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    fn validate_duration(s: &str) -> Result<String, String> {\n");
+    out.push_str("        let parsed = if let Some(d) = s.strip_suffix(\"ms\") {\n");
+    out.push_str("            Some((d, 1_u64))\n");
+    out.push_str("        } else {\n");
+    out.push_str("            s.as_bytes().split_last().and_then(|(unit, digits)| {\n");
+    out.push_str("                let scale = match unit {\n");
+    out.push_str("                    b's' => 1_000_u64,\n");
+    out.push_str("                    b'm' => 60_000_u64,\n");
+    out.push_str("                    b'h' => 3_600_000_u64,\n");
+    out.push_str("                    b'd' => 86_400_000_u64,\n");
+    out.push_str("                    _ => return None,\n");
+    out.push_str("                };\n");
+    out.push_str("                std::str::from_utf8(digits).ok().map(|d| (d, scale))\n");
+    out.push_str("            })\n");
+    out.push_str("        };\n");
+    out.push_str("        let ok = parsed.is_some_and(|(digits, scale)| {\n");
+    out.push_str("            !digits.is_empty()\n");
+    out.push_str("                && !digits.starts_with('0')\n");
+    out.push_str("                && digits.bytes().all(|b| b.is_ascii_digit())\n");
+    out.push_str("                && digits\n");
+    out.push_str("                    .parse::<u64>()\n");
+    out.push_str("                    .ok()\n");
+    out.push_str("                    .and_then(|n| n.checked_mul(scale))\n");
+    out.push_str("                    .is_some_and(|ms| ms > 0)\n");
+    out.push_str("        });\n");
+    out.push_str("        if ok {\n");
+    out.push_str("            Ok(escape_json_str(s))\n");
+    out.push_str("        } else {\n");
+    out.push_str("            Err(\"invalid Duration: expected positive duration within u64 milliseconds\".to_string())\n");
+    out.push_str("        }\n");
     out.push_str("    }\n\n");
     out.push_str("    fn serialize_bool(v: &bool) -> String {\n");
     out.push_str("        if *v {\n");
@@ -841,12 +965,12 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
             out.push_str("    #[allow(non_snake_case)]\n");
             if rec.fields.is_empty() {
                 out.push_str(&format!(
-                    "    fn serialize_record_{}(_v: &{}) -> String {{\n        \"{{}}\".to_string()\n    }}\n\n",
+                    "    fn serialize_record_{}(_v: &{}) -> Result<String, String> {{\n        Ok(\"{{}}\".to_string())\n    }}\n\n",
                     rec.name, rec.name
                 ));
             } else {
                 out.push_str(&format!(
-                    "    fn serialize_record_{}(v: &{}) -> String {{\n",
+                    "    fn serialize_record_{}(v: &{}) -> Result<String, String> {{\n",
                     rec.name, rec.name
                 ));
                 out.push_str("        let mut pairs: Vec<(String, String)> = Vec::new();\n");
@@ -854,7 +978,7 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
                     if let TypeExpr::Option(inner) = &f.ty {
                         let ser = ipc_field_serializer("val", inner, &enum_set, &record_set, 0);
                         out.push_str(&format!(
-                            "        if let Some(val) = v.{}.as_ref() {{\n            pairs.push((\"{}\".to_string(), {ser}));\n        }}\n",
+                            "        if let Some(val) = v.{}.as_ref() {{\n            pairs.push((\"{}\".to_string(), {ser}?));\n        }}\n",
                             f.name, f.name
                         ));
                     } else {
@@ -866,24 +990,35 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
                             0,
                         );
                         out.push_str(&format!(
-                            "        pairs.push((\"{}\".to_string(), {ser}));\n",
+                            "        pairs.push((\"{}\".to_string(), {ser}?));\n",
                             f.name
                         ));
                     }
                 }
                 out.push_str("        let body: Vec<String> = pairs.iter().map(|(k, val)| format!(\"{}:{val}\", escape_json_str(k))).collect();\n");
-                out.push_str("        format!(\"{{{}}}\", body.join(\",\"))\n");
+                out.push_str("        Ok(format!(\"{{{}}}\", body.join(\",\")))\n");
                 out.push_str("    }\n\n");
             }
         }
     }
-    out.push_str("    fn encode_frame(ctx: &IpcCallContext, method: &str, args_pairs: &[(String, String)]) -> String {\n");
+    out.push_str("    fn encode_frame(ctx: &IpcCallContext, method: &str, args_pairs: &[(String, String)]) -> Result<String, String> {\n");
+    out.push_str(
+        "        let principal_json = validate_non_empty(&ctx.principal, \"principal\")?;\n",
+    );
+    out.push_str("        let request_id_json = match ctx.request_id.as_deref() {\n");
+    out.push_str("            Some(id) => validate_clean_non_empty(id, \"request_id\")?,\n");
+    out.push_str("            None => escape_json_str(&next_request_id()),\n");
+    out.push_str("        };\n");
     out.push_str("        let mut fields: Vec<(String, String)> = vec![\n");
     out.push_str("            (\"surface\".to_string(), escape_json_str(\"ipc\")),\n");
     out.push_str("            (\"wire_protocol\".to_string(), escape_json_str(WIRE_PROTOCOL)),\n");
+    out.push_str("            (\"request_id\".to_string(), request_id_json),\n");
     out.push_str("            (\"method\".to_string(), escape_json_str(method)),\n");
-    out.push_str("            (\"principal\".to_string(), escape_json_str(&ctx.principal)),\n");
+    out.push_str("            (\"principal\".to_string(), principal_json),\n");
     out.push_str("        ];\n");
+    out.push_str("        if let Some(ref op) = ctx.op_id {\n");
+    out.push_str("            fields.push((\"op_id\".to_string(), validate_clean_non_empty(op, \"op_id\")?));\n");
+    out.push_str("        }\n");
     out.push_str("        let grants_json: Vec<String> = ctx.grants.iter().map(|g| escape_json_str(g)).collect();\n");
     out.push_str("        fields.push((\"grants\".to_string(), format!(\"[{}]\", grants_json.join(\",\"))));\n");
     out.push_str("        if let Some(ref s) = ctx.session {\n");
@@ -911,37 +1046,66 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
         "            fields.push((\"require_approval\".to_string(), \"true\".to_string()));\n",
     );
     out.push_str("        }\n");
-    out.push_str("        let args_str: Vec<String> = args_pairs.iter().map(|(k, v)| format!(\"{}:{v}\", escape_json_str(k))).collect();\n");
+    out.push_str("        let mut merged_args: Vec<(String, String)> = args_pairs.to_vec();\n");
+    out.push_str("        let has_arg = |pairs: &[(String, String)], key: &str| pairs.iter().any(|(k, _)| k == key);\n");
+    out.push_str("        if let Some(ref aid) = ctx.approval_id {\n");
+    out.push_str("            if !has_arg(&merged_args, \"approval_id\") {\n");
+    out.push_str("                merged_args.push((\"approval_id\".to_string(), validate_clean_non_empty(aid, \"approval_id\")?));\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("        if let Some(ref atok) = ctx.approval_token {\n");
+    out.push_str("            if !has_arg(&merged_args, \"approval_token\") {\n");
+    out.push_str("                merged_args.push((\"approval_token\".to_string(), validate_clean_non_empty(atok, \"approval_token\")?));\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("        if let Some(wh) = ctx.withhold_holder {\n");
+    out.push_str("            if !has_arg(&merged_args, \"withhold_holder\") {\n");
+    out.push_str("                merged_args.push((\"withhold_holder\".to_string(), serialize_bool(&wh)));\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("        if let Some(cl) = ctx.clearance {\n");
+    out.push_str("            if !has_arg(&merged_args, \"clearance\") {\n");
+    out.push_str(
+        "                merged_args.push((\"clearance\".to_string(), serialize_bool(&cl)));\n",
+    );
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("        let args_str: Vec<String> = merged_args.iter().map(|(k, v)| format!(\"{}:{v}\", escape_json_str(k))).collect();\n");
     out.push_str(
         "        fields.push((\"args\".to_string(), format!(\"{{{}}}\", args_str.join(\",\"))));\n",
     );
     out.push_str("        let body: Vec<String> = fields.iter().map(|(k, v)| format!(\"{}:{v}\", escape_json_str(k))).collect();\n");
-    out.push_str("        format!(\"{{{}}}\", body.join(\",\"))\n");
+    out.push_str("        Ok(format!(\"{{{}}}\", body.join(\",\")))\n");
     out.push_str("    }\n\n");
-    if !has_status_method {
+    if emit_status_helper {
         out.push_str("    pub fn encode_status_ipc_frame(\n");
         out.push_str("        ctx: &IpcCallContext,\n");
         out.push_str("        operation: &str,\n");
         out.push_str("        idempotency_key: &str,\n");
-        out.push_str("        withhold_holder: Option<bool>,\n");
-        out.push_str("        clearance: Option<bool>,\n");
-        out.push_str("    ) -> String {\n");
-        out.push_str("        let mut args = vec![\n");
-        out.push_str("            (\"operation\".to_string(), escape_json_str(operation)),\n");
+        out.push_str("    ) -> Result<String, String> {\n");
+        out.push_str("        let args = vec![\n");
+        out.push_str("            (\"operation\".to_string(), validate_non_empty(operation, \"operation\")?),\n");
         out.push_str(
-            "            (\"idempotency_key\".to_string(), escape_json_str(idempotency_key)),\n",
+            "            (\"idempotency_key\".to_string(), validate_non_empty(idempotency_key, \"idempotency_key\")?),\n",
         );
         out.push_str("        ];\n");
-        out.push_str("        if let Some(wh) = withhold_holder {\n");
-        out.push_str("            args.push((\"withhold_holder\".to_string(), if wh { \"true\" } else { \"false\" }.to_string()));\n");
-        out.push_str("        }\n");
-        out.push_str("        if let Some(cl) = clearance {\n");
-        out.push_str("            args.push((\"clearance\".to_string(), if cl { \"true\" } else { \"false\" }.to_string()));\n");
-        out.push_str("        }\n");
         out.push_str("        encode_frame(ctx, \"status\", &args)\n");
         out.push_str("    }\n\n");
     }
     out.push_str("    pub fn invoke_ipc_unix(sock_path: &Path, frame_json: &str, is_mutation: bool) -> IpcTransportOutcome {\n");
+    out.push_str("        if frame_json.contains(['\\n', '\\r']) {\n");
+    out.push_str("            return IpcTransportOutcome::UnavailableBeforeAdmission(\"request frame must be a single line\".to_string());\n");
+    out.push_str("        }\n");
+    out.push_str("        let expected_request_id = match super::json_string_at(frame_json, &[\"request_id\"]) {\n");
+    out.push_str("            Some(id) if !id.is_empty() => id,\n");
+    out.push_str("            _ => {\n");
+    out.push_str("                return IpcTransportOutcome::UnavailableBeforeAdmission(\n");
+    out.push_str(
+        "                    \"request frame missing non-empty request_id\".to_string(),\n",
+    );
+    out.push_str("                );\n");
+    out.push_str("            }\n");
+    out.push_str("        };\n");
     out.push_str("        let mut stream = match UnixStream::connect(sock_path) {\n");
     out.push_str("            Ok(s) => s,\n");
     out.push_str("            Err(e) => return IpcTransportOutcome::UnavailableBeforeAdmission(format!(\"connect failed: {e}\")),\n");
@@ -960,7 +1124,23 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
     out.push_str("        let mut reader = BufReader::new(stream).take(1 << 20);\n");
     out.push_str("        let mut line = String::new();\n");
     out.push_str("        match reader.read_line(&mut line) {\n");
-    out.push_str("            Ok(n) if n > 0 && line.ends_with('\\n') => IpcTransportOutcome::Reply(line.trim().to_string()),\n");
+    out.push_str("            Ok(n) if n > 0 && line.ends_with('\\n') => {\n");
+    out.push_str("                let trimmed = line.trim();\n");
+    out.push_str(
+        "                match super::json_string_at(trimmed, &[\"meta\", \"request_id\"]) {\n",
+    );
+    out.push_str("                    Some(reply_id) if reply_id == expected_request_id => {\n");
+    out.push_str("                        IpcTransportOutcome::Reply(trimmed.to_string())\n");
+    out.push_str("                    }\n");
+    out.push_str("                    _ => {\n");
+    out.push_str("                        if is_mutation {\n");
+    out.push_str("                            IpcTransportOutcome::ReplyLostUnknown(\"reply meta.request_id missing or mismatched after possible mutation dispatch\".to_string())\n");
+    out.push_str("                        } else {\n");
+    out.push_str("                            IpcTransportOutcome::UnavailableBeforeAdmission(\"reply meta.request_id missing or mismatched on read-only query\".to_string())\n");
+    out.push_str("                        }\n");
+    out.push_str("                    }\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
     out.push_str("            _ => {\n");
     out.push_str("                if is_mutation {\n");
     out.push_str("                    IpcTransportOutcome::ReplyLostUnknown(\"lost reply after possible mutation dispatch\".to_string())\n");
@@ -979,12 +1159,7 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
             let has_param = |name: &str| m.params.iter().any(|p| p.name == name);
             let extra_dry_run = m.dry_run && !has_param("dry_run");
             let extra_idem = m.idempotency_key && !has_param("idempotency_key");
-            let extra_approval_id = matches!(m.effect, Some(EffectClass::R2 | EffectClass::R3))
-                && !has_param("approval_id");
-            let extra_approval_token = matches!(m.effect, Some(EffectClass::R2 | EffectClass::R3))
-                && !has_param("approval_token");
-            let extra_withhold_holder = !has_param("withhold_holder");
-            let extra_clearance = !has_param("clearance");
+            let has_any_arg = !m.params.is_empty() || extra_dry_run || extra_idem;
 
             out.push_str("    #[derive(Clone, Debug)]\n");
             out.push_str(&format!("    pub struct {struct_name} {{\n"));
@@ -992,7 +1167,7 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
                 out.push_str(&format!(
                     "        pub {}: {},\n",
                     p.name,
-                    rust_type_for(&p.ty)
+                    ipc_wire_arg_type(p)
                 ));
             }
             if extra_dry_run {
@@ -1001,62 +1176,72 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
             if extra_idem {
                 out.push_str("        pub idempotency_key: Option<String>,\n");
             }
-            if extra_approval_id {
-                out.push_str("        pub approval_id: Option<String>,\n");
-            }
-            if extra_approval_token {
-                out.push_str("        pub approval_token: Option<String>,\n");
-            }
-            if extra_withhold_holder {
-                out.push_str("        pub withhold_holder: Option<bool>,\n");
-            }
-            if extra_clearance {
-                out.push_str("        pub clearance: Option<bool>,\n");
-            }
             out.push_str("    }\n\n");
 
+            let args_ident = if has_any_arg { "args" } else { "_args" };
             out.push_str(&format!(
-                "    pub fn encode_{stem_snake}_ipc_frame(ctx: &IpcCallContext, args: &{struct_name}) -> String {{\n"
+                "    pub fn encode_{stem_snake}_ipc_frame(ctx: &IpcCallContext, {args_ident}: &{struct_name}) -> Result<String, String> {{\n"
             ));
+            if !has_any_arg {
+                out.push_str(&format!(
+                    "        encode_frame(ctx, \"{wire_method}\", &[])\n"
+                ));
+                out.push_str("    }\n\n");
+                continue;
+            }
             out.push_str("        let mut pairs: Vec<(String, String)> = Vec::new();\n");
             for p in &m.params {
+                let is_declared_idem = p.name == "idempotency_key"
+                    && matches!(
+                        match &p.ty {
+                            TypeExpr::Option(inner) => inner.as_ref(),
+                            other => other,
+                        },
+                        TypeExpr::Named(n) if n == "Text"
+                    );
                 if let TypeExpr::Option(inner) = &p.ty {
-                    let ser = ipc_field_serializer("v", inner, &enum_set, &record_set, 0);
+                    let ser = if is_declared_idem {
+                        "validate_non_empty(v, \"idempotency_key\")".to_string()
+                    } else {
+                        ipc_field_serializer("v", inner, &enum_set, &record_set, 0)
+                    };
                     out.push_str(&format!(
-                        "        if let Some(v) = args.{}.as_ref() {{\n            pairs.push((\"{}\".to_string(), {ser}));\n        }}\n",
+                        "        if let Some(v) = args.{}.as_ref() {{\n            pairs.push((\"{}\".to_string(), {ser}?));\n        }}\n",
+                        p.name, p.name
+                    ));
+                } else if is_nullable_param(p) {
+                    let ser = if is_declared_idem {
+                        "validate_non_empty(v, \"idempotency_key\")".to_string()
+                    } else {
+                        ipc_field_serializer("v", &p.ty, &enum_set, &record_set, 0)
+                    };
+                    out.push_str(&format!(
+                        "        if let Some(v) = args.{}.as_ref() {{\n            pairs.push((\"{}\".to_string(), {ser}?));\n        }}\n",
                         p.name, p.name
                     ));
                 } else {
-                    let ser = ipc_field_serializer(
-                        &format!("&args.{}", p.name),
-                        &p.ty,
-                        &enum_set,
-                        &record_set,
-                        0,
-                    );
+                    let ser = if is_declared_idem {
+                        format!("validate_non_empty(&args.{}, \"idempotency_key\")", p.name)
+                    } else {
+                        ipc_field_serializer(
+                            &format!("&args.{}", p.name),
+                            &p.ty,
+                            &enum_set,
+                            &record_set,
+                            0,
+                        )
+                    };
                     out.push_str(&format!(
-                        "        pairs.push((\"{}\".to_string(), {ser}));\n",
+                        "        pairs.push((\"{}\".to_string(), {ser}?));\n",
                         p.name
                     ));
                 }
             }
             if extra_dry_run {
-                out.push_str("        if let Some(dr) = args.dry_run {\n            pairs.push((\"dry_run\".to_string(), if dr { \"true\" } else { \"false\" }.to_string()));\n        }\n");
+                out.push_str("        if let Some(dr) = args.dry_run {\n            pairs.push((\"dry_run\".to_string(), serialize_bool(&dr)));\n        }\n");
             }
             if extra_idem {
-                out.push_str("        if let Some(ref k) = args.idempotency_key {\n            pairs.push((\"idempotency_key\".to_string(), escape_json_str(k)));\n        }\n");
-            }
-            if extra_approval_id {
-                out.push_str("        if let Some(ref aid) = args.approval_id {\n            pairs.push((\"approval_id\".to_string(), escape_json_str(aid)));\n        }\n");
-            }
-            if extra_approval_token {
-                out.push_str("        if let Some(ref atok) = args.approval_token {\n            pairs.push((\"approval_token\".to_string(), escape_json_str(atok)));\n        }\n");
-            }
-            if extra_withhold_holder {
-                out.push_str("        if let Some(wh) = args.withhold_holder {\n            pairs.push((\"withhold_holder\".to_string(), if wh { \"true\" } else { \"false\" }.to_string()));\n        }\n");
-            }
-            if extra_clearance {
-                out.push_str("        if let Some(cl) = args.clearance {\n            pairs.push((\"clearance\".to_string(), if cl { \"true\" } else { \"false\" }.to_string()));\n        }\n");
+                out.push_str("        if let Some(ref k) = args.idempotency_key {\n            pairs.push((\"idempotency_key\".to_string(), validate_non_empty(k, \"idempotency_key\")?));\n        }\n");
             }
             out.push_str(&format!(
                 "        encode_frame(ctx, \"{wire_method}\", &pairs)\n"
@@ -1075,7 +1260,8 @@ fn generate_ipc_rust(iface: &InterfaceDef, source_sha256: &str) -> String {
         "// interface: {}@{}  source_sha256: {}\n",
         iface.name, iface.major, source_sha256
     ));
-    out.push_str("#![forbid(unsafe_code)]\n\n");
+    out.push_str("#![forbid(unsafe_code)]\n");
+    out.push_str("#![allow(non_camel_case_types, non_snake_case)]\n\n");
     out.push_str("pub const INTERFACE_NAME: &str = \"");
     out.push_str(&iface.name);
     out.push_str("\";\n");
@@ -1175,7 +1361,9 @@ fn generate_ipc_rust(iface: &InterfaceDef, source_sha256: &str) -> String {
     out.push_str("        &self.0\n");
     out.push_str("    }\n");
     out.push_str("}\n\n");
-    out.push_str("fn is_single_json_object(raw: &str) -> bool {\n");
+    out.push_str(
+        "fn scan_root_object(raw: &str, target: Option<&[&str]>) -> Option<Option<String>> {\n",
+    );
     out.push_str("    fn skip_ws(b: &[u8], mut i: usize) -> usize {\n");
     out.push_str(
         "        while i < b.len() && matches!(b[i], b' ' | b'\\t' | b'\\r' | b'\\n') {\n",
@@ -1184,40 +1372,89 @@ fn generate_ipc_rust(iface: &InterfaceDef, source_sha256: &str) -> String {
     out.push_str("        }\n");
     out.push_str("        i\n");
     out.push_str("    }\n");
-    out.push_str("    fn scan_string(b: &[u8], mut i: usize) -> Option<usize> {\n");
+    out.push_str("    fn parse_hex4(b: &[u8], i: usize) -> Option<u32> {\n");
+    out.push_str(
+        "        if i + 4 > b.len() || !b[i..i + 4].iter().all(u8::is_ascii_hexdigit) {\n",
+    );
+    out.push_str("            return None;\n");
+    out.push_str("        }\n");
+    out.push_str("        let hex = std::str::from_utf8(&b[i..i + 4]).ok()?;\n");
+    out.push_str("        u32::from_str_radix(hex, 16).ok()\n");
+    out.push_str("    }\n");
+    out.push_str("    fn scan_string(b: &[u8], mut i: usize) -> Option<(usize, String)> {\n");
     out.push_str("        if b.get(i) != Some(&b'\"') {\n");
     out.push_str("            return None;\n");
     out.push_str("        }\n");
     out.push_str("        i += 1;\n");
+    out.push_str("        let mut out = String::new();\n");
     out.push_str("        while i < b.len() {\n");
     out.push_str("            match b[i] {\n");
-    out.push_str("                b'\"' => return Some(i + 1),\n");
+    out.push_str("                b'\"' => return Some((i + 1, out)),\n");
     out.push_str("                b'\\\\' => {\n");
     out.push_str("                    i += 1;\n");
-    out.push_str("                    match *b.get(i)? {\n");
-    out.push_str("                        b'\"' | b'\\\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 1,\n");
+    out.push_str("                    let esc = *b.get(i)?;\n");
+    out.push_str("                    i += 1;\n");
+    out.push_str("                    match esc {\n");
+    out.push_str("                        b'\"' => out.push('\"'),\n");
+    out.push_str("                        b'\\\\' => out.push('\\\\'),\n");
+    out.push_str("                        b'/' => out.push('/'),\n");
+    out.push_str("                        b'b' => out.push('\\x08'),\n");
+    out.push_str("                        b'f' => out.push('\\x0c'),\n");
+    out.push_str("                        b'n' => out.push('\\n'),\n");
+    out.push_str("                        b'r' => out.push('\\r'),\n");
+    out.push_str("                        b't' => out.push('\\t'),\n");
     out.push_str("                        b'u' => {\n");
-    out.push_str("                            i += 1;\n");
-    out.push_str("                            if i + 4 > b.len() || !b[i..i + 4].iter().all(u8::is_ascii_hexdigit) {\n");
-    out.push_str("                                return None;\n");
-    out.push_str("                            }\n");
+    out.push_str("                            let code = parse_hex4(b, i)?;\n");
     out.push_str("                            i += 4;\n");
+    out.push_str("                            if (0xD800..=0xDBFF).contains(&code) {\n");
+    out.push_str("                                if b.get(i..i + 2) != Some(b\"\\\\u\") {\n");
+    out.push_str("                                    return None;\n");
+    out.push_str("                                }\n");
+    out.push_str("                                i += 2;\n");
+    out.push_str("                                let low = parse_hex4(b, i)?;\n");
+    out.push_str("                                i += 4;\n");
+    out.push_str("                                if !(0xDC00..=0xDFFF).contains(&low) {\n");
+    out.push_str("                                    return None;\n");
+    out.push_str("                                }\n");
+    out.push_str("                                let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));\n");
+    out.push_str(
+        "                                out.push(std::primitive::char::from_u32(combined)?);\n",
+    );
+    out.push_str("                            } else if (0xDC00..=0xDFFF).contains(&code) {\n");
+    out.push_str("                                return None;\n");
+    out.push_str("                            } else {\n");
+    out.push_str(
+        "                                out.push(std::primitive::char::from_u32(code)?);\n",
+    );
+    out.push_str("                            }\n");
     out.push_str("                        }\n");
     out.push_str("                        _ => return None,\n");
     out.push_str("                    }\n");
     out.push_str("                }\n");
     out.push_str("                c if c < 0x20 => return None,\n");
-    out.push_str("                _ => i += 1,\n");
+    out.push_str("                _ => {\n");
+    out.push_str("                    let start = i;\n");
+    out.push_str("                    while i < b.len() && b[i] != b'\"' && b[i] != b'\\\\' && b[i] >= 0x20 {\n");
+    out.push_str("                        i += 1;\n");
+    out.push_str("                    }\n");
+    out.push_str("                    out.push_str(std::str::from_utf8(&b[start..i]).ok()?);\n");
+    out.push_str("                }\n");
     out.push_str("            }\n");
     out.push_str("        }\n");
     out.push_str("        None\n");
     out.push_str("    }\n");
     out.push_str("    fn scan_number(b: &[u8], mut i: usize) -> Option<usize> {\n");
+    out.push_str("        let start = i;\n");
     out.push_str("        if b.get(i) == Some(&b'-') {\n");
     out.push_str("            i += 1;\n");
     out.push_str("        }\n");
     out.push_str("        match *b.get(i)? {\n");
-    out.push_str("            b'0' => i += 1,\n");
+    out.push_str("            b'0' => {\n");
+    out.push_str("                i += 1;\n");
+    out.push_str("                if b.get(i).is_some_and(u8::is_ascii_digit) {\n");
+    out.push_str("                    return None;\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
     out.push_str("            b'1'..=b'9' => {\n");
     out.push_str("                i += 1;\n");
     out.push_str("                while i < b.len() && b[i].is_ascii_digit() {\n");
@@ -1226,38 +1463,26 @@ fn generate_ipc_rust(iface: &InterfaceDef, source_sha256: &str) -> String {
     out.push_str("            }\n");
     out.push_str("            _ => return None,\n");
     out.push_str("        }\n");
-    out.push_str("        if b.get(i) == Some(&b'.') {\n");
-    out.push_str("            i += 1;\n");
-    out.push_str("            if !b.get(i).is_some_and(u8::is_ascii_digit) {\n");
-    out.push_str("                return None;\n");
-    out.push_str("            }\n");
-    out.push_str("            while i < b.len() && b[i].is_ascii_digit() {\n");
-    out.push_str("                i += 1;\n");
-    out.push_str("            }\n");
+    out.push_str("        if matches!(b.get(i), Some(b'.' | b'e' | b'E')) {\n");
+    out.push_str("            return None;\n");
     out.push_str("        }\n");
-    out.push_str("        if matches!(b.get(i), Some(b'e' | b'E')) {\n");
-    out.push_str("            i += 1;\n");
-    out.push_str("            if matches!(b.get(i), Some(b'+' | b'-')) {\n");
-    out.push_str("                i += 1;\n");
-    out.push_str("            }\n");
-    out.push_str("            if !b.get(i).is_some_and(u8::is_ascii_digit) {\n");
-    out.push_str("                return None;\n");
-    out.push_str("            }\n");
-    out.push_str("            while i < b.len() && b[i].is_ascii_digit() {\n");
-    out.push_str("                i += 1;\n");
-    out.push_str("            }\n");
+    out.push_str("        let s = std::str::from_utf8(&b[start..i]).ok()?;\n");
+    out.push_str(
+        "        if s == \"-0\" || (s.parse::<i64>().is_err() && s.parse::<u64>().is_err()) {\n",
+    );
+    out.push_str("            return None;\n");
     out.push_str("        }\n");
     out.push_str("        Some(i)\n");
     out.push_str("    }\n");
-    out.push_str("    fn scan_value(b: &[u8], i: usize, depth: usize) -> Option<usize> {\n");
+    out.push_str("    fn scan_value(b: &[u8], i: usize, depth: usize, target: Option<&[&str]>, found: &mut Option<String>) -> Option<usize> {\n");
     out.push_str("        if depth > 64 {\n");
     out.push_str("            return None;\n");
     out.push_str("        }\n");
     out.push_str("        let i = skip_ws(b, i);\n");
     out.push_str("        match *b.get(i)? {\n");
-    out.push_str("            b'{' => scan_object(b, i, depth + 1),\n");
+    out.push_str("            b'{' => scan_object(b, i, depth + 1, target, found),\n");
     out.push_str("            b'[' => scan_array(b, i, depth + 1),\n");
-    out.push_str("            b'\"' => scan_string(b, i),\n");
+    out.push_str("            b'\"' => scan_string(b, i).map(|(next, _)| next),\n");
     out.push_str("            b't' if b[i..].starts_with(b\"true\") => Some(i + 4),\n");
     out.push_str("            b'f' if b[i..].starts_with(b\"false\") => Some(i + 5),\n");
     out.push_str("            b'n' if b[i..].starts_with(b\"null\") => Some(i + 4),\n");
@@ -1266,15 +1491,16 @@ fn generate_ipc_rust(iface: &InterfaceDef, source_sha256: &str) -> String {
     out.push_str("        }\n");
     out.push_str("    }\n");
     out.push_str("    fn scan_array(b: &[u8], mut i: usize, depth: usize) -> Option<usize> {\n");
-    out.push_str("        if b.get(i) != Some(&b'[') {\n");
+    out.push_str("        if depth > 64 || b.get(i) != Some(&b'[') {\n");
     out.push_str("            return None;\n");
     out.push_str("        }\n");
     out.push_str("        i = skip_ws(b, i + 1);\n");
     out.push_str("        if b.get(i) == Some(&b']') {\n");
     out.push_str("            return Some(i + 1);\n");
     out.push_str("        }\n");
+    out.push_str("        let mut ignore = None;\n");
     out.push_str("        loop {\n");
-    out.push_str("            i = scan_value(b, i, depth)?;\n");
+    out.push_str("            i = scan_value(b, i, depth, None, &mut ignore)?;\n");
     out.push_str("            i = skip_ws(b, i);\n");
     out.push_str("            match *b.get(i)? {\n");
     out.push_str("                b',' => i += 1,\n");
@@ -1283,22 +1509,43 @@ fn generate_ipc_rust(iface: &InterfaceDef, source_sha256: &str) -> String {
     out.push_str("            }\n");
     out.push_str("        }\n");
     out.push_str("    }\n");
-    out.push_str("    fn scan_object(b: &[u8], mut i: usize, depth: usize) -> Option<usize> {\n");
-    out.push_str("        if b.get(i) != Some(&b'{') {\n");
+    out.push_str("    fn scan_object(b: &[u8], mut i: usize, depth: usize, target: Option<&[&str]>, found: &mut Option<String>) -> Option<usize> {\n");
+    out.push_str("        if depth > 64 || b.get(i) != Some(&b'{') {\n");
     out.push_str("            return None;\n");
     out.push_str("        }\n");
     out.push_str("        i = skip_ws(b, i + 1);\n");
     out.push_str("        if b.get(i) == Some(&b'}') {\n");
     out.push_str("            return Some(i + 1);\n");
     out.push_str("        }\n");
+    out.push_str("        let mut keys = std::collections::BTreeSet::new();\n");
     out.push_str("        loop {\n");
     out.push_str("            i = skip_ws(b, i);\n");
-    out.push_str("            i = scan_string(b, i)?;\n");
-    out.push_str("            i = skip_ws(b, i);\n");
+    out.push_str("            let (next, key) = scan_string(b, i)?;\n");
+    out.push_str("            if !keys.insert(key.clone()) {\n");
+    out.push_str("                return None;\n");
+    out.push_str("            }\n");
+    out.push_str("            i = skip_ws(b, next);\n");
     out.push_str("            if b.get(i) != Some(&b':') {\n");
     out.push_str("                return None;\n");
     out.push_str("            }\n");
-    out.push_str("            i = scan_value(b, i + 1, depth)?;\n");
+    out.push_str("            let matched = match target {\n");
+    out.push_str(
+        "                Some([head, rest @ ..]) if key.as_str() == *head => Some(rest),\n",
+    );
+    out.push_str("                _ => None,\n");
+    out.push_str("            };\n");
+    out.push_str("            if let Some([]) = matched {\n");
+    out.push_str("                let val_i = skip_ws(b, i + 1);\n");
+    out.push_str("                if b.get(val_i) == Some(&b'\"') {\n");
+    out.push_str("                    let (after, val) = scan_string(b, val_i)?;\n");
+    out.push_str("                    *found = Some(val);\n");
+    out.push_str("                    i = after;\n");
+    out.push_str("                } else {\n");
+    out.push_str("                    i = scan_value(b, i + 1, depth, None, found)?;\n");
+    out.push_str("                }\n");
+    out.push_str("            } else {\n");
+    out.push_str("                i = scan_value(b, i + 1, depth, matched, found)?;\n");
+    out.push_str("            }\n");
     out.push_str("            i = skip_ws(b, i);\n");
     out.push_str("            match *b.get(i)? {\n");
     out.push_str("                b',' => i += 1,\n");
@@ -1309,10 +1556,15 @@ fn generate_ipc_rust(iface: &InterfaceDef, source_sha256: &str) -> String {
     out.push_str("    }\n");
     out.push_str("    let b = raw.as_bytes();\n");
     out.push_str("    let start = skip_ws(b, 0);\n");
-    out.push_str("    let Some(end) = scan_object(b, start, 0) else {\n");
-    out.push_str("        return false;\n");
-    out.push_str("    };\n");
-    out.push_str("    skip_ws(b, end) == b.len()\n");
+    out.push_str("    let mut found = None;\n");
+    out.push_str("    let end = scan_object(b, start, 1, target, &mut found)?;\n");
+    out.push_str("    (skip_ws(b, end) == b.len()).then_some(found)\n");
+    out.push_str("}\n\n");
+    out.push_str("fn is_single_json_object(raw: &str) -> bool {\n");
+    out.push_str("    scan_root_object(raw, None).is_some()\n");
+    out.push_str("}\n\n");
+    out.push_str("fn json_string_at(raw: &str, path: &[&str]) -> Option<String> {\n");
+    out.push_str("    scan_root_object(raw, Some(path)).flatten()\n");
     out.push_str("}\n\n");
 
     for e in &iface.enums {
@@ -3359,4 +3611,103 @@ fn extract_from_method_schema(m: &JsonValue) -> Result<ExtractedMethodSchema, St
         dry_run,
         idempotency_key,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{generate_bundle, method_table};
+    use crate::json::{JsonValue, parse_json};
+    use crate::parser::parse_and_validate;
+
+    #[test]
+    fn dir_handle_is_optional_only_for_workspace_param_in_table_and_surfaces() {
+        const SRC: &str = r#"interface fos.handles@1;
+
+record DirBox {
+  dir: DirHandle,
+  workspace: DirHandle,
+}
+
+service Handles {
+  method with_ws(workspace: DirHandle) -> bool { effect R0; tier core; }
+  method with_dir(dir: DirHandle) -> bool { effect R0; tier core; }
+  method with_box(item: DirBox) -> bool { effect R0; tier core; }
+}
+"#;
+        let iface = parse_and_validate(SRC).expect("parse handles");
+        let table = method_table(std::slice::from_ref(&iface)).expect("method_table");
+        assert!(
+            table.contains(
+                r#"name: "handles.with_ws", interface: "fos.handles@1", effect: Effect::R0, authority: Authority::Session, core: true, keyed: false, dry_run: false, about: "", params: &[Param { name: "workspace", ty: Type::Handle, required: false, default: None }]"#
+            ),
+            "workspace: DirHandle param must be optional in method_table:\n{table}"
+        );
+        assert!(
+            table.contains(
+                r#"name: "handles.with_dir", interface: "fos.handles@1", effect: Effect::R0, authority: Authority::Session, core: true, keyed: false, dry_run: false, about: "", params: &[Param { name: "dir", ty: Type::Handle, required: true, default: None }]"#
+            ),
+            "dir: DirHandle param must be required in method_table:\n{table}"
+        );
+        assert!(
+            table.contains(
+                r#"const HANDLES_DIR_BOX: &[Param] = &[Param { name: "dir", ty: Type::Handle, required: true, default: None }, Param { name: "workspace", ty: Type::Handle, required: true, default: None }];"#
+            ),
+            "record DirHandle fields must be required in method_table:\n{table}"
+        );
+
+        let bundle = generate_bundle(&iface, SRC);
+        let mcp = parse_json(&bundle.files["mcp_tools.json"]).expect("parse mcp");
+        let tools = mcp
+            .get("tools")
+            .and_then(JsonValue::as_array)
+            .expect("tools");
+        let required_of = |method: &str| -> Vec<String> {
+            tools
+                .iter()
+                .find(|t| t.get("method").and_then(JsonValue::as_str) == Some(method))
+                .and_then(|t| t.get("inputSchema"))
+                .and_then(|s| s.get("required"))
+                .and_then(JsonValue::as_array)
+                .expect("required array")
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        };
+        assert_eq!(required_of("with_ws"), Vec::<String>::new());
+        assert_eq!(required_of("with_dir"), vec!["dir".to_string()]);
+        assert_eq!(required_of("with_box"), vec!["item".to_string()]);
+    }
+
+    #[test]
+    fn multi_service_interface_omits_bare_encode_status_ipc_frame() {
+        const MULTI_SRC: &str = r#"interface fos.multi@1;
+
+service Alpha {
+  method ping() -> bool { effect R0; tier core; }
+}
+
+service Beta {
+  method pong() -> bool { effect R0; tier core; }
+}
+"#;
+        let multi = parse_and_validate(MULTI_SRC).expect("parse multi");
+        let multi_bundle = generate_bundle(&multi, MULTI_SRC);
+        assert!(
+            !multi_bundle.files["ipc_binding.rs"].contains("encode_status_ipc_frame"),
+            "multi-service interface must not emit bare encode_status_ipc_frame"
+        );
+
+        const SINGLE_SRC: &str = r#"interface fos.single@1;
+
+service Alpha {
+  method ping() -> bool { effect R0; tier core; }
+}
+"#;
+        let single = parse_and_validate(SINGLE_SRC).expect("parse single");
+        let single_bundle = generate_bundle(&single, SINGLE_SRC);
+        assert!(
+            single_bundle.files["ipc_binding.rs"].contains("pub fn encode_status_ipc_frame("),
+            "single-service interface without a status method keeps encode_status_ipc_frame"
+        );
+    }
 }

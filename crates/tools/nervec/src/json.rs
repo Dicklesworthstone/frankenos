@@ -14,9 +14,18 @@ pub enum JsonValue {
     Null,
     Bool(bool),
     Int(i64),
+    /// Unsigned integer above `i64::MAX`, so every integer in `i64::MIN..=u64::MAX`
+    /// has a single representation. Construct with `JsonValue::from(u64)`.
+    Wide(u64),
     Str(String),
     Array(Vec<JsonValue>),
     Object(BTreeMap<String, JsonValue>),
+}
+
+impl From<u64> for JsonValue {
+    fn from(n: u64) -> Self {
+        i64::try_from(n).map_or(Self::Wide(n), Self::Int)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +77,14 @@ impl JsonValue {
         }
     }
 
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Int(n) => u64::try_from(*n).ok(),
+            Self::Wide(n) => Some(*n),
+            _ => None,
+        }
+    }
+
     pub fn get(&self, key: &str) -> Option<&JsonValue> {
         self.as_object()?.get(key)
     }
@@ -85,6 +102,7 @@ impl JsonValue {
             Self::Bool(true) => out.push_str("true"),
             Self::Bool(false) => out.push_str("false"),
             Self::Int(n) => out.push_str(&n.to_string()),
+            Self::Wide(n) => out.push_str(&n.to_string()),
             Self::Str(s) => write_escaped_str(s, out),
             Self::Array(items) => {
                 out.push('[');
@@ -154,7 +172,7 @@ pub fn decode_strict_u64(val: &JsonValue, field: &str) -> Result<u64, String> {
         JsonValue::Str(s) => {
             parse_canonical_u64_str(s).map_err(|e| format!("field `{field}` wide-int error: {e}"))
         }
-        JsonValue::Int(_) => Err(format!(
+        JsonValue::Int(_) | JsonValue::Wide(_) => Err(format!(
             "field `{field}` must encode u64 as a quoted canonical decimal string (Appendix D), not a bare JSON number"
         )),
         _ => Err(format!(
@@ -295,12 +313,17 @@ impl<'a> Parser<'a> {
                 offset: start,
             });
         }
-        let n = slice.parse::<i64>().map_err(|_| JsonError {
-            code: "IntegerOverflow",
-            message: format!("integer {slice} overflows i64"),
-            offset: start,
-        })?;
-        Ok(JsonValue::Int(n))
+        if let Ok(n) = slice.parse::<i64>() {
+            Ok(JsonValue::Int(n))
+        } else if let Ok(n) = slice.parse::<u64>() {
+            Ok(JsonValue::from(n))
+        } else {
+            Err(JsonError {
+                code: "IntegerOverflow",
+                message: format!("integer {slice} overflows i64/u64"),
+                offset: start,
+            })
+        }
     }
 
     fn parse_string(&mut self) -> Result<String, JsonError> {
@@ -557,6 +580,56 @@ impl<'a> Parser<'a> {
                     });
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JsonValue, decode_strict_u64, parse_json};
+
+    #[test]
+    fn wide_unsigned_integers_roundtrip_and_overflow_is_refused() {
+        let just_over_i64 = i64::MAX as u64 + 1;
+        for (raw, expected) in [
+            ("-9223372036854775808", JsonValue::Int(i64::MIN)),
+            ("0", JsonValue::Int(0)),
+            ("9223372036854775807", JsonValue::Int(i64::MAX)),
+            ("9223372036854775808", JsonValue::Wide(just_over_i64)),
+            ("18446744073709551615", JsonValue::Wide(u64::MAX)),
+        ] {
+            let parsed = parse_json(raw).unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_canonical_string(), raw);
+        }
+        assert_eq!(JsonValue::from(0_u64), JsonValue::Int(0));
+        assert_eq!(JsonValue::from(i64::MAX as u64), JsonValue::Int(i64::MAX));
+        assert_eq!(
+            JsonValue::from(just_over_i64),
+            JsonValue::Wide(just_over_i64)
+        );
+        assert_eq!(JsonValue::from(u64::MAX), JsonValue::Wide(u64::MAX));
+        assert_eq!(JsonValue::Wide(u64::MAX).as_u64(), Some(u64::MAX));
+        assert_eq!(JsonValue::Wide(u64::MAX).as_i64(), None);
+        assert_eq!(JsonValue::Int(-1).as_u64(), None);
+        assert_eq!(JsonValue::Int(7).as_u64(), Some(7));
+
+        let payload = parse_json(r#"{"records":[{"payload":{"amount":9223372036854775808,"max":18446744073709551615}}]}"#)
+            .expect("valid plane reply with wide u64 payload");
+        assert_eq!(
+            payload.to_canonical_string(),
+            r#"{"records":[{"payload":{"amount":9223372036854775808,"max":18446744073709551615}}]}"#
+        );
+
+        assert!(
+            decode_strict_u64(&JsonValue::Wide(just_over_i64), "amount")
+                .unwrap_err()
+                .contains("bare JSON number")
+        );
+
+        for bad in ["18446744073709551616", "-9223372036854775809"] {
+            let err = parse_json(bad).expect_err("out-of-range integer must fail");
+            assert_eq!(err.code, "IntegerOverflow", "{bad}: {err}");
         }
     }
 }

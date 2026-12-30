@@ -14,7 +14,7 @@ use crate::parser::{AndOrOp, Command, CondExpr, RedirectKind, Word, WordPart, pa
 use crate::plane_client::{
     JsonVal, MAX_FRAME_BYTES, PlaneClient, PlaneError, PlaneReply, RecoveryContext, RecoveryPlan,
     exit_for_class, fixes_in, how_to_ask, only_reads_call, parse_json, recovery_plan, refusal,
-    refusal_with_fixes, warnings_in,
+    refusal_with_fixes, session_intro_recovery_fixes, warnings_in,
 };
 use nervec::plane_session::Deadline;
 use nervec::secret_input;
@@ -4522,10 +4522,8 @@ impl ShellState {
                     | PlaneError::ProtocolViolation(_)
                     | PlaneError::MalformedReply(_)
                     | PlaneError::BeforeDispatchIntegrity { .. }
-                    | PlaneError::SessionIntroUncertain {
-                        class: "integrity",
-                        ..
-                    }
+                    | PlaneError::SessionIntroUncertain { .. }
+                    | PlaneError::SessionStoreRefused(_)
                     | PlaneError::RequestTooLarge { .. }
                     | PlaneError::SocketPathTooLong(_)
             )
@@ -6490,6 +6488,20 @@ impl ShellState {
                 append_fixes(&mut line, &fixes_in(&envelope));
                 ("denied".into(), line, envelope)
             }
+            PlaneError::SessionIntroUncertain { principal, detail } => {
+                let fixes = session_intro_recovery_fixes(&principal);
+                let envelope = refusal_with_fixes(
+                    "OUTCOME_UNKNOWN",
+                    "unknown_outcome",
+                    &detail,
+                    "unknown",
+                    false,
+                    &fixes,
+                );
+                let mut line = format!("OUTCOME_UNKNOWN: {}", visible(&detail));
+                append_fixes(&mut line, &fixes_in(&envelope));
+                ("unknown_outcome".into(), line, envelope)
+            }
             other => {
                 let (code, class, again, wrote) = match &other {
                     PlaneError::NotConnected => ("PLANE_UNAVAILABLE", "unavailable", false, "none"),
@@ -6508,12 +6520,6 @@ impl ShellState {
                     PlaneError::BeforeDispatchIntegrity { code, .. } => {
                         (*code, "integrity", false, "none")
                     }
-                    PlaneError::SessionIntroUncertain {
-                        code,
-                        class,
-                        retryable,
-                        ..
-                    } => (*code, *class, *retryable, "unknown"),
                     PlaneError::DeadlineExceeded(_) | PlaneError::BeforeDispatchDeadline(_) => {
                         ("DEADLINE_EXCEEDED", "deadline", true, "none")
                     }
@@ -6547,6 +6553,18 @@ impl ShellState {
         evaluate: impl FnOnce(&PlaneReply) -> CheckedOutcome,
     ) -> i32 {
         let dry_run_mode = self.dry_run;
+        let mut recovery_ctx = RecoveryContext::from_call(method, &args);
+        if self.approval.is_some() && recovery_ctx.approval_op_id.is_none() {
+            recovery_ctx.approval_op_id = self.approval.clone();
+        }
+        if dry_run_mode.is_some() {
+            recovery_ctx.dry_run = true;
+        }
+        let call_wrote = if only_reads_call(method, &recovery_ctx) {
+            "none"
+        } else {
+            "unknown"
+        };
         let rep = match self
             .call_hosted_plane_defer(principal, method, args, want_json, stdout, stderr)
         {
@@ -6558,6 +6576,7 @@ impl ShellState {
                 return emit_malformed_reply(
                     cmd,
                     "missing or invalid field `dry_run`",
+                    "none",
                     want_json,
                     stdout,
                     stderr,
@@ -6586,6 +6605,7 @@ impl ShellState {
                         return emit_malformed_reply(
                             cmd,
                             &format!("missing or invalid field `{field}`"),
+                            "none",
                             want_json,
                             stdout,
                             stderr,
@@ -6610,6 +6630,7 @@ impl ShellState {
                 return emit_malformed_reply(
                     cmd,
                     &format!("missing or invalid field `{field}`"),
+                    call_wrote,
                     want_json,
                     stdout,
                     stderr,
@@ -6825,6 +6846,7 @@ impl ShellState {
             return emit_malformed_reply(
                 "fos approval vote",
                 &format!("missing or invalid field `{field}`"),
+                "none",
                 want_json,
                 stdout,
                 stderr,
@@ -8378,6 +8400,7 @@ impl ShellState {
                                     return emit_malformed_reply(
                                         "fos secret rotate",
                                         &format!("secret.list missing or invalid field `{f}`"),
+                                        "none",
                                         want_json,
                                         stdout,
                                         stderr,
@@ -8392,6 +8415,7 @@ impl ShellState {
                                         return emit_malformed_reply(
                                             "fos secret rotate",
                                             &format!("secret.list missing or invalid field `{f}`"),
+                                            "none",
                                             want_json,
                                             stdout,
                                             stderr,
@@ -8405,6 +8429,7 @@ impl ShellState {
                                     return emit_malformed_reply(
                                         "fos secret rotate",
                                         "secret.list missing or invalid field `version`",
+                                        "none",
                                         want_json,
                                         stdout,
                                         stderr,
@@ -11227,6 +11252,7 @@ impl ShellState {
                             return emit_malformed_reply(
                                 "fos mail inbox",
                                 &format!("missing or invalid field `{field}`"),
+                                "none",
                                 want_json,
                                 stdout,
                                 stderr,
@@ -11433,6 +11459,7 @@ impl ShellState {
                         return emit_malformed_reply(
                             "fos mail events",
                             &format!("missing or invalid field `{field}`"),
+                            "none",
                             want_json,
                             stdout,
                             stderr,
@@ -11880,6 +11907,7 @@ impl ShellState {
                         return emit_malformed_reply(
                             "fos zone create",
                             "oci.materialize missing or invalid field `zone_root`",
+                            "unknown",
                             false,
                             stdout,
                             stderr,
@@ -11889,6 +11917,7 @@ impl ShellState {
                         return emit_malformed_reply(
                             "fos zone create",
                             &format!("oci.materialize returned invalid `zone_root`: {e}"),
+                            "unknown",
                             false,
                             stdout,
                             stderr,
@@ -11899,6 +11928,7 @@ impl ShellState {
                         return emit_malformed_reply(
                             "fos zone create",
                             "oci.materialize missing or invalid field `tree_digest`",
+                            "unknown",
                             false,
                             stdout,
                             stderr,
@@ -14915,10 +14945,10 @@ fn situation_err_reason(err: &PlaneError) -> String {
         PlaneError::DeadlineExceeded(detail) | PlaneError::BeforeDispatchDeadline(detail) => {
             format!("DEADLINE_EXCEEDED: {detail}")
         }
-        PlaneError::BeforeDispatchIntegrity { code, detail }
-        | PlaneError::SessionIntroUncertain { code, detail, .. } => {
+        PlaneError::BeforeDispatchIntegrity { code, detail } => {
             format!("{code}: {detail}")
         }
+        PlaneError::SessionIntroUncertain { detail, .. } => detail.clone(),
         other => other.to_string(),
     }
 }
@@ -14929,47 +14959,89 @@ fn emit_situation_integrity_err(
     stdout: &mut String,
     stderr: &mut String,
 ) -> i32 {
-    let (code, class, wrote, msg) = match &err {
-        PlaneError::MismatchedRequestId { .. } => (
-            "MISMATCHED_REQUEST_ID",
-            "integrity",
-            "none",
-            err.to_string(),
-        ),
-        PlaneError::ProtocolViolation(_) | PlaneError::MalformedReply(_) => {
-            ("MALFORMED_REPLY", "integrity", "none", err.to_string())
+    match err {
+        PlaneError::SessionStoreRefused(refused) => {
+            let code = nervec::plane_session::SESSION_STORE_REFUSED_CODE;
+            let fixes = [crate::plane_client::RecoveryCommand {
+                command: refused.fix.clone(),
+                rationale: "Fix local session store permissions or path".to_string(),
+            }];
+            let envelope =
+                refusal_with_fixes(code, "denied", &refused.message, "none", false, &fixes);
+            if want_json {
+                emit_json_line(stdout, &envelope);
+            } else {
+                let shown = situation_render_str(&refused.message, SITUATION_ERR_MAX_BYTES, false);
+                let mut line = format!("{code}: {shown}");
+                append_fixes(&mut line, &fixes_in(&envelope));
+                stderr.push_str(&line);
+                stderr.push('\n');
+            }
+            exit_for_class("denied")
         }
-        PlaneError::BeforeDispatchIntegrity { code, .. } => {
-            (*code, "integrity", "none", err.to_string())
+        PlaneError::SessionIntroUncertain { principal, detail } => {
+            let fixes = session_intro_recovery_fixes(&principal);
+            let envelope = refusal_with_fixes(
+                "OUTCOME_UNKNOWN",
+                "unknown_outcome",
+                &detail,
+                "unknown",
+                false,
+                &fixes,
+            );
+            if want_json {
+                emit_json_line(stdout, &envelope);
+            } else {
+                let shown = situation_render_str(&detail, SITUATION_ERR_MAX_BYTES, false);
+                let mut line = format!("OUTCOME_UNKNOWN: {shown}");
+                append_fixes(&mut line, &fixes_in(&envelope));
+                stderr.push_str(&line);
+                stderr.push('\n');
+            }
+            exit_for_class("unknown_outcome")
         }
-        PlaneError::SessionIntroUncertain { code, class, .. } => {
-            (*code, *class, "unknown", err.to_string())
+        other => {
+            let (code, class, wrote, msg) = match &other {
+                PlaneError::MismatchedRequestId { .. } => (
+                    "MISMATCHED_REQUEST_ID",
+                    "integrity",
+                    "none",
+                    other.to_string(),
+                ),
+                PlaneError::ProtocolViolation(_) | PlaneError::MalformedReply(_) => {
+                    ("MALFORMED_REPLY", "integrity", "none", other.to_string())
+                }
+                PlaneError::BeforeDispatchIntegrity { code, .. } => {
+                    (*code, "integrity", "none", other.to_string())
+                }
+                PlaneError::RequestTooLarge { .. } => {
+                    ("REQUEST_TOO_LARGE", "usage", "none", other.to_string())
+                }
+                PlaneError::SocketPathTooLong(_) => {
+                    ("SOCKET_PATH_TOO_LONG", "usage", "none", other.to_string())
+                }
+                _ => (
+                    "PLANE_UNAVAILABLE",
+                    "unavailable",
+                    "none",
+                    other.to_string(),
+                ),
+            };
+            if want_json {
+                emit_json_line(stdout, &refusal(code, class, &msg, wrote, false, None));
+            } else {
+                let shown = situation_render_str(&msg, SITUATION_ERR_MAX_BYTES, false);
+                stderr.push_str(&format!("{code}: {shown}\n"));
+            }
+            exit_for_class(class)
         }
-        PlaneError::RequestTooLarge { .. } => {
-            ("REQUEST_TOO_LARGE", "usage", "none", err.to_string())
-        }
-        PlaneError::SocketPathTooLong(_) => {
-            ("SOCKET_PATH_TOO_LONG", "usage", "none", err.to_string())
-        }
-        other => (
-            "PLANE_UNAVAILABLE",
-            "unavailable",
-            "none",
-            other.to_string(),
-        ),
-    };
-    if want_json {
-        emit_json_line(stdout, &refusal(code, class, &msg, wrote, false, None));
-    } else {
-        let shown = situation_render_str(&msg, SITUATION_ERR_MAX_BYTES, false);
-        stderr.push_str(&format!("{code}: {shown}\n"));
     }
-    exit_for_class(class)
 }
 
 fn emit_malformed_reply(
     cmd: &str,
     detail: &str,
+    wrote: &str,
     want_json: bool,
     stdout: &mut String,
     stderr: &mut String,
@@ -14978,7 +15050,7 @@ fn emit_malformed_reply(
     if want_json {
         emit_json_line(
             stdout,
-            &refusal("MALFORMED_REPLY", "integrity", &msg, "unknown", false, None),
+            &refusal("MALFORMED_REPLY", "integrity", &msg, wrote, false, None),
         );
     } else {
         stderr.push_str(&format!("MALFORMED_REPLY: {}\n", visible(&msg)));

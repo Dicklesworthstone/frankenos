@@ -9382,18 +9382,18 @@ fn ctx() -> IpcCallContext {{
 
 fn main() {{
     let c = ctx();
-    println!("take_u8\t{{}}", encode_take_u8_ipc_frame(&c, &TakeU8WireArgs {{ v: 255, withhold_holder: None, clearance: None }}));
-    println!("take_u16\t{{}}", encode_take_u16_ipc_frame(&c, &TakeU16WireArgs {{ v: 65535, withhold_holder: None, clearance: None }}));
-    println!("take_u32\t{{}}", encode_take_u32_ipc_frame(&c, &TakeU32WireArgs {{ v: 4_294_967_295, withhold_holder: None, clearance: None }}));
-    println!("take_i32\t{{}}", encode_take_i32_ipc_frame(&c, &TakeI32WireArgs {{ v: -2_147_483_648, withhold_holder: None, clearance: None }}));
-    println!("take_u64\t{{}}", encode_take_u64_ipc_frame(&c, &TakeU64WireArgs {{ v: u64::MAX, withhold_holder: None, clearance: None }}));
-    println!("take_i64\t{{}}", encode_take_i64_ipc_frame(&c, &TakeI64WireArgs {{ v: i64::MIN, withhold_holder: None, clearance: None }}));
-    println!("take_u128\t{{}}", encode_take_u128_ipc_frame(&c, &TakeU128WireArgs {{ v: u128::MAX, withhold_holder: None, clearance: None }}));
-    println!("take_i128\t{{}}", encode_take_i128_ipc_frame(&c, &TakeI128WireArgs {{ v: i128::MIN, withhold_holder: None, clearance: None }}));
-    println!("take_bool\t{{}}", encode_take_bool_ipc_frame(&c, &TakeBoolWireArgs {{ v: true, withhold_holder: None, clearance: None }}));
-    println!("take_scalar\t{{}}", encode_take_scalar_ipc_frame(&c, &TakeScalarWireArgs {{ v: Scalar::int(-7).unwrap(), withhold_holder: None, clearance: None }}));
+    println!("take_u8\t{{}}", encode_take_u8_ipc_frame(&c, &TakeU8WireArgs {{ v: 255 }}).unwrap());
+    println!("take_u16\t{{}}", encode_take_u16_ipc_frame(&c, &TakeU16WireArgs {{ v: 65535 }}).unwrap());
+    println!("take_u32\t{{}}", encode_take_u32_ipc_frame(&c, &TakeU32WireArgs {{ v: 4_294_967_295 }}).unwrap());
+    println!("take_i32\t{{}}", encode_take_i32_ipc_frame(&c, &TakeI32WireArgs {{ v: -2_147_483_648 }}).unwrap());
+    println!("take_u64\t{{}}", encode_take_u64_ipc_frame(&c, &TakeU64WireArgs {{ v: u64::MAX }}).unwrap());
+    println!("take_i64\t{{}}", encode_take_i64_ipc_frame(&c, &TakeI64WireArgs {{ v: i64::MIN }}).unwrap());
+    println!("take_u128\t{{}}", encode_take_u128_ipc_frame(&c, &TakeU128WireArgs {{ v: u128::MAX }}).unwrap());
+    println!("take_i128\t{{}}", encode_take_i128_ipc_frame(&c, &TakeI128WireArgs {{ v: i128::MIN }}).unwrap());
+    println!("take_bool\t{{}}", encode_take_bool_ipc_frame(&c, &TakeBoolWireArgs {{ v: true }}).unwrap());
+    println!("take_scalar\t{{}}", encode_take_scalar_ipc_frame(&c, &TakeScalarWireArgs {{ v: Scalar::int(-7).unwrap() }}).unwrap());
     let good_payload = WitnessPayload::parse("{{\"seq\":1,\"s\":\"a\\\"}}x\"}}").expect("valid json object payload");
-    println!("take_payload\t{{}}", encode_take_payload_ipc_frame(&c, &TakePayloadWireArgs {{ v: good_payload, withhold_holder: None, clearance: None }}));
+    println!("take_payload\t{{}}", encode_take_payload_ipc_frame(&c, &TakePayloadWireArgs {{ v: good_payload }}).unwrap());
     for bad in [
         "{{}}, \"principal\": \"x\", \"y\": {{}}",
         "{{}}{{}}",
@@ -9409,21 +9409,21 @@ fn main() {{
     }}
     // The peer reads line by line: the second line of this payload would be a request of its own.
     let lines = WitnessPayload::parse("{{\"a\":[\n{{\"method\":\"other\"}}\r\n]}}").expect("line breaks between tokens are spacing");
-    let frame = encode_take_payload_ipc_frame(&c, &TakePayloadWireArgs {{ v: lines, withhold_holder: None, clearance: None }});
+    let frame = encode_take_payload_ipc_frame(&c, &TakePayloadWireArgs {{ v: lines }}).unwrap();
     assert!(!frame.contains(['\n', '\r']), "one request is one line: {{frame:?}}");
-    println!("take_enum\t{{}}", encode_take_enum_ipc_frame(&c, &TakeEnumWireArgs {{ v: Mode::Safe, withhold_holder: None, clearance: None }}));
-    println!("take_record\t{{}}", encode_take_record_ipc_frame(&c, &TakeRecordWireArgs {{ v: Tag {{ label: "v1".to_string(), count: 12, note: Some("ok".to_string()) }}, withhold_holder: None, clearance: None }}));
-    println!("take_list_name\t{{}}", encode_take_list_name_ipc_frame(&c, &TakeListNameWireArgs {{ v: vec!["alpha".to_string(), "beta".to_string()], withhold_holder: None, clearance: None }}));
-    println!("take_list_record\t{{}}", encode_take_list_record_ipc_frame(&c, &TakeListRecordWireArgs {{ v: vec![Tag {{ label: "v1".to_string(), count: 3, note: None }}], withhold_holder: None, clearance: None }}));
+    println!("take_enum\t{{}}", encode_take_enum_ipc_frame(&c, &TakeEnumWireArgs {{ v: Mode::Safe }}).unwrap());
+    println!("take_record\t{{}}", encode_take_record_ipc_frame(&c, &TakeRecordWireArgs {{ v: Tag {{ label: "v1".to_string(), count: 12, note: Some("ok".to_string()) }} }}).unwrap());
+    println!("take_list_name\t{{}}", encode_take_list_name_ipc_frame(&c, &TakeListNameWireArgs {{ v: vec!["alpha".to_string(), "beta".to_string()] }}).unwrap());
+    println!("take_list_record\t{{}}", encode_take_list_record_ipc_frame(&c, &TakeListRecordWireArgs {{ v: vec![Tag {{ label: "v1".to_string(), count: 3, note: None }}] }}).unwrap());
     let mut m = BTreeMap::new();
     m.insert("flag".to_string(), Scalar::Bool(true));
     m.insert("num".to_string(), Scalar::int(7).unwrap());
     m.insert("text".to_string(), Scalar::Str("hi".to_string()));
-    println!("take_map_scalar\t{{}}", encode_take_map_scalar_ipc_frame(&c, &TakeMapScalarWireArgs {{ v: m, withhold_holder: None, clearance: None }}));
-    println!("take_untrusted\t{{}}", encode_take_untrusted_ipc_frame(&c, &TakeUntrustedWireArgs {{ v: Untrusted {{ label: "foreign-text".to_string(), origin: "bob".to_string(), untrusted: "raw".to_string() }}, withhold_holder: None, clearance: None }}));
-    println!("take_epistemic\t{{}}", encode_take_epistemic_ipc_frame(&c, &TakeEpistemicWireArgs {{ v: Epistemic::Known(42), withhold_holder: None, clearance: None }}));
-    println!("take_opt_u64\t{{}}", encode_take_opt_u64_ipc_frame(&c, &TakeOptU64WireArgs {{ v: None, withhold_holder: None, clearance: None }}));
-    println!("take_opt_enum\t{{}}", encode_take_opt_enum_ipc_frame(&c, &TakeOptEnumWireArgs {{ v: Some(Mode::Fast), withhold_holder: None, clearance: None }}));
+    println!("take_map_scalar\t{{}}", encode_take_map_scalar_ipc_frame(&c, &TakeMapScalarWireArgs {{ v: m }}).unwrap());
+    println!("take_untrusted\t{{}}", encode_take_untrusted_ipc_frame(&c, &TakeUntrustedWireArgs {{ v: Untrusted {{ label: "foreign-text".to_string(), origin: "bob".to_string(), untrusted: "raw".to_string() }} }}).unwrap());
+    println!("take_epistemic\t{{}}", encode_take_epistemic_ipc_frame(&c, &TakeEpistemicWireArgs {{ v: Epistemic::Known(42) }}).unwrap());
+    println!("take_opt_u64\t{{}}", encode_take_opt_u64_ipc_frame(&c, &TakeOptU64WireArgs {{ v: None }}).unwrap());
+    println!("take_opt_enum\t{{}}", encode_take_opt_enum_ipc_frame(&c, &TakeOptEnumWireArgs {{ v: Some(Mode::Fast) }}).unwrap());
 }}
 "#,
         bundle_dir.join("ipc_binding.rs")
@@ -11045,8 +11045,8 @@ fn hosted_plane_binary() -> &'static Path {
                 .join("../../..")
                 .canonicalize()
                 .expect("resolve repo root");
-            let plane_target =
-                std::env::temp_dir().join(format!("nervec-agt01-plane-{}", std::process::id()));
+            // Below the target folder, so the next run finds this build and none is left behind.
+            let plane_target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("hosted-plane");
             let status = Command::new("cargo")
                 .args([
                     "build",
@@ -14353,10 +14353,9 @@ fn main() {{
         &ctx,
         &SetOneWireArgs {{
             v: Scalar::int(max_ok).unwrap(),
-            withhold_holder: None,
-            clearance: None,
         }},
-    );
+    )
+    .unwrap();
     assert!(f1.contains(&max_ok.to_string()), "{{f1}}");
 
     let mut m = BTreeMap::new();
@@ -14365,10 +14364,9 @@ fn main() {{
         &ctx,
         &SetMapWireArgs {{
             m,
-            withhold_holder: None,
-            clearance: None,
         }},
-    );
+    )
+    .unwrap();
     assert!(f2.contains(&min_ok.to_string()), "{{f2}}");
 
     let f3 = encode_set_rec_ipc_frame(
@@ -14378,10 +14376,9 @@ fn main() {{
                 key: "k".to_string(),
                 value: Scalar::int(42).unwrap(),
             }},
-            withhold_holder: None,
-            clearance: None,
         }},
-    );
+    )
+    .unwrap();
     assert!(f3.contains("42"), "{{f3}}");
 }}
 "#,
@@ -14408,4 +14405,1592 @@ fn main() {{
         String::from_utf8_lossy(&run.stderr)
     );
     drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn generated_ipc_client_frames_request_id_optional_args_and_value_validation() {
+    use std::process::Command;
+
+    const WORKSPACE: &str = include_str!("../../../../nerve/workspace.nerve");
+    const PLANE: &str = include_str!("../../../../nerve/plane.nerve");
+
+    let ws_iface = parse_and_validate(WORKSPACE).expect("parse workspace.nerve");
+    let plane_iface = parse_and_validate(PLANE).expect("parse plane.nerve");
+    let lease_iface = parse_and_validate(LEASE_NERVE).expect("parse lease.nerve");
+
+    let ws_bundle = generate_bundle(&ws_iface, WORKSPACE);
+    let plane_bundle = generate_bundle(&plane_iface, PLANE);
+    let lease_bundle = generate_bundle(&lease_iface, LEASE_NERVE);
+
+    assert!(
+        !plane_bundle.files["ipc_binding.rs"].contains("encode_status_ipc_frame"),
+        "multi-service plane.nerve must not emit bare encode_status_ipc_frame"
+    );
+
+    let dir = temp_dir("ipc-client-contract");
+    let ws_ipc = dir.join("ws_ipc_binding.rs");
+    let plane_ipc = dir.join("plane_ipc_binding.rs");
+    let lease_ipc = dir.join("lease_ipc_binding.rs");
+    let driver_rs = dir.join("driver.rs");
+    let driver_bin = dir.join("driver");
+
+    fs::write(&ws_ipc, &ws_bundle.files["ipc_binding.rs"]).expect("write ws ipc");
+    fs::write(&plane_ipc, &plane_bundle.files["ipc_binding.rs"]).expect("write plane ipc");
+    fs::write(&lease_ipc, &lease_bundle.files["ipc_binding.rs"]).expect("write lease ipc");
+
+    let header = format!(
+        "#![forbid(unsafe_code)]\n#[allow(dead_code)]\n#[path = {:?}]\nmod ws_binding;\n#[allow(dead_code)]\n#[path = {:?}]\nmod plane_binding;\n#[allow(dead_code)]\n#[path = {:?}]\nmod lease_binding;\n",
+        ws_ipc.to_str().expect("ws path utf8"),
+        plane_ipc.to_str().expect("plane path utf8"),
+        lease_ipc.to_str().expect("lease path utf8"),
+    );
+
+    let driver_body = r###"
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::path::Path;
+use std::thread;
+
+fn extract_str_field(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = &json[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mock_sock = Path::new(&args[0]);
+    let sample_sock = Path::new(&args[1]);
+    let absent_sock = Path::new(&args[2]);
+
+    // 1. workspace.nerve: auto request_id, omitted defaults/workspace/op_id/sample options,
+    //    explicit request_id/op_id, and wire-type validation before sending.
+    {
+        use ws_binding::OciLayer;
+        use ws_binding::generated_ipc_client::{
+            EditWireArgs, IpcCallContext, OciImportWireArgs, encode_edit_ipc_frame,
+            encode_oci_import_ipc_frame,
+        };
+
+        let ctx = IpcCallContext {
+            principal: "agent/BlueStork".to_string(),
+            ..Default::default()
+        };
+        let edit_ok = EditWireArgs {
+            workspace: None,
+            path: "src/main.rs".to_string(),
+            content: "fn main() {}".to_string(),
+            cost: None,
+            key_session: None,
+            key_epoch: None,
+            fence_token: None,
+            dry_run: None,
+            idempotency_key: None,
+        };
+        let f1 = encode_edit_ipc_frame(&ctx, &edit_ok).expect("encode edit 1");
+        let f2 = encode_edit_ipc_frame(&ctx, &edit_ok).expect("encode edit 2");
+        let id1 = extract_str_field(&f1, "request_id").expect("auto request_id 1");
+        let id2 = extract_str_field(&f2, "request_id").expect("auto request_id 2");
+        assert!(id1.starts_with("ipc-") && id2.starts_with("ipc-"), "{f1} / {f2}");
+        assert_ne!(id1, id2, "auto request_ids must be distinct");
+        for omitted in [
+            "\"op_id\"",
+            "\"workspace\"",
+            "\"cost\"",
+            "\"withhold_holder\"",
+            "\"clearance\"",
+            "\"approval_id\"",
+            "\"approval_token\"",
+        ] {
+            assert!(!f1.contains(omitted), "unexpected field {omitted} in {f1}");
+        }
+
+        let explicit_ctx = IpcCallContext {
+            principal: "agent/BlueStork".to_string(),
+            request_id: Some("req-explicit-1".to_string()),
+            op_id: Some("op-shared-1".to_string()),
+            ..Default::default()
+        };
+        let f_exp = encode_edit_ipc_frame(&explicit_ctx, &edit_ok).expect("explicit ids");
+        assert_eq!(
+            extract_str_field(&f_exp, "request_id").as_deref(),
+            Some("req-explicit-1")
+        );
+        assert_eq!(
+            extract_str_field(&f_exp, "op_id").as_deref(),
+            Some("op-shared-1")
+        );
+
+        for bad_ctx in [
+            IpcCallContext { principal: String::new(), ..Default::default() },
+            IpcCallContext {
+                principal: "agent/BlueStork".to_string(),
+                request_id: Some(String::new()),
+                ..Default::default()
+            },
+            IpcCallContext {
+                principal: "agent/BlueStork".to_string(),
+                request_id: Some("   ".to_string()),
+                ..Default::default()
+            },
+            IpcCallContext {
+                principal: "agent/BlueStork".to_string(),
+                request_id: Some("bad\nid".to_string()),
+                ..Default::default()
+            },
+            IpcCallContext {
+                principal: "agent/BlueStork".to_string(),
+                op_id: Some(String::new()),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                encode_edit_ipc_frame(&bad_ctx, &edit_ok).is_err(),
+                "invalid context must be refused: {bad_ctx:?}"
+            );
+        }
+
+        let mut bad_ws = edit_ok.clone();
+        bad_ws.workspace = Some(String::new());
+        assert!(encode_edit_ipc_frame(&ctx, &bad_ws).is_err());
+
+        let mut bad_path = edit_ok.clone();
+        bad_path.path = String::new();
+        assert!(encode_edit_ipc_frame(&ctx, &bad_path).is_err());
+
+        let mut bad_idem = edit_ok.clone();
+        bad_idem.idempotency_key = Some(String::new());
+        assert!(encode_edit_ipc_frame(&ctx, &bad_idem).is_err());
+
+        assert!(
+            encode_oci_import_ipc_frame(
+                &ctx,
+                &OciImportWireArgs {
+                    workspace: None,
+                    image: "has space".to_string(),
+                    domain: None,
+                    layers: vec![],
+                    idempotency_key: None,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            encode_oci_import_ipc_frame(
+                &ctx,
+                &OciImportWireArgs {
+                    workspace: None,
+                    image: "app:v1".to_string(),
+                    domain: None,
+                    layers: vec![OciLayer {
+                        path: String::new(),
+                        sha256: "deadbeef".to_string(),
+                    }],
+                    idempotency_key: None,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            encode_oci_import_ipc_frame(
+                &ctx,
+                &OciImportWireArgs {
+                    workspace: None,
+                    image: "app:v1".to_string(),
+                    domain: None,
+                    layers: vec![OciLayer {
+                        path: "layer.tar".to_string(),
+                        sha256: "bad sha".to_string(),
+                    }],
+                    idempotency_key: None,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            encode_oci_import_ipc_frame(
+                &ctx,
+                &OciImportWireArgs {
+                    workspace: None,
+                    image: "app:v1".to_string(),
+                    domain: None,
+                    layers: vec![OciLayer {
+                        path: "layer.tar".to_string(),
+                        sha256: "deadbeef".to_string(),
+                    }],
+                    idempotency_key: None,
+                },
+            )
+            .is_ok()
+        );
+    }
+
+    // 2. plane.nerve: zero-arg method compiles clean, defaults omit, Map keys & SecretText validate.
+    {
+        use plane_binding::Scalar;
+        use plane_binding::generated_ipc_client::{
+            ConfigTrialStartWireArgs, ExposureStatusWireArgs, IpcCallContext, MailInboxWireArgs,
+            SecretUnlockWireArgs, encode_config_trial_start_ipc_frame,
+            encode_exposure_status_ipc_frame, encode_mail_inbox_ipc_frame,
+            encode_secret_unlock_ipc_frame,
+        };
+
+        let ctx = IpcCallContext {
+            principal: "agent/BlueStork".to_string(),
+            ..Default::default()
+        };
+        let exp_frame = encode_exposure_status_ipc_frame(&ctx, &ExposureStatusWireArgs {})
+            .expect("zero-arg exposure status");
+        assert!(exp_frame.contains("\"method\":\"exposure.status\""), "{exp_frame}");
+        assert!(exp_frame.contains("\"args\":{}"), "{exp_frame}");
+
+        let inbox_frame = encode_mail_inbox_ipc_frame(
+            &ctx,
+            &MailInboxWireArgs {
+                after_cursor: None,
+                limit: None,
+                include_bodies: None,
+            },
+        )
+        .expect("mail inbox defaults");
+        assert!(!inbox_frame.contains("\"limit\""), "{inbox_frame}");
+        assert!(!inbox_frame.contains("\"include_bodies\""), "{inbox_frame}");
+
+        for bad_key in [
+            String::new(),
+            "bad key".to_string(),
+            "caf\u{00e9}".to_string(),
+            "a".repeat(257),
+        ] {
+            let mut changes = BTreeMap::new();
+            changes.insert(bad_key.clone(), Scalar::Bool(true));
+            assert!(
+                encode_config_trial_start_ipc_frame(
+                    &ctx,
+                    &ConfigTrialStartWireArgs {
+                        trial_id: "t1".to_string(),
+                        expected_head: "abcd".to_string(),
+                        changes,
+                        coerce_strings: None,
+                        window_ms: None,
+                        approval_op_id: None,
+                        dry_run: None,
+                    },
+                )
+                .is_err(),
+                "invalid map key must be refused: {bad_key:?}"
+            );
+        }
+        let mut good_changes = BTreeMap::new();
+        good_changes.insert("timeout_ms".to_string(), Scalar::int(1000).unwrap());
+        let trial_frame = encode_config_trial_start_ipc_frame(
+            &ctx,
+            &ConfigTrialStartWireArgs {
+                trial_id: "t1".to_string(),
+                expected_head: "abcd".to_string(),
+                changes: good_changes,
+                coerce_strings: None,
+                window_ms: None,
+                approval_op_id: None,
+                dry_run: None,
+            },
+        )
+        .expect("valid trial_start");
+        assert!(!trial_frame.contains("\"coerce_strings\""), "{trial_frame}");
+        assert!(!trial_frame.contains("\"window_ms\""), "{trial_frame}");
+
+        assert!(
+            encode_secret_unlock_ipc_frame(
+                &ctx,
+                &SecretUnlockWireArgs {
+                    passphrase: String::new(),
+                    approval_op_id: None,
+                    dry_run: None,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            encode_secret_unlock_ipc_frame(
+                &ctx,
+                &SecretUnlockWireArgs {
+                    passphrase: "valid-secret".to_string(),
+                    approval_op_id: None,
+                    dry_run: None,
+                },
+            )
+            .is_ok()
+        );
+    }
+
+    // 3. lease.nerve: Duration exact u64 ms validation, context sample options, 3-arg status,
+    //    request_id reply verification on mock peer, and live hosted-sample roundtrip.
+    {
+        use lease_binding::generated_ipc_client::{
+            AcquireWireArgs, IpcCallContext, IpcTransportOutcome, ListWireArgs,
+            encode_acquire_ipc_frame, encode_list_ipc_frame, encode_status_ipc_frame,
+            invoke_ipc_unix,
+        };
+
+        let ctx = IpcCallContext {
+            principal: "agent/BlueStork".to_string(),
+            grants: vec!["dir(lease)".to_string()],
+            ..Default::default()
+        };
+        let default_ttl_frame = encode_acquire_ipc_frame(
+            &ctx,
+            &AcquireWireArgs {
+                dir: "workspace".to_string(),
+                rel_path: "src/lib.rs".to_string(),
+                ttl: None,
+                reason: "work".to_string(),
+                dry_run: None,
+                idempotency_key: Some("k-default-ttl".to_string()),
+            },
+        )
+        .expect("default ttl acquire");
+        assert!(!default_ttl_frame.contains("\"ttl\""), "{default_ttl_frame}");
+
+        for bad_dur in [
+            "0s",
+            "0ms",
+            "05m",
+            "18446744073709551616ms",
+            "18446744073709552s",
+            "999999999999999m",
+            "30w",
+            "",
+        ] {
+            assert!(
+                encode_acquire_ipc_frame(
+                    &ctx,
+                    &AcquireWireArgs {
+                        dir: "workspace".to_string(),
+                        rel_path: "src/lib.rs".to_string(),
+                        ttl: Some(bad_dur.to_string()),
+                        reason: "work".to_string(),
+                        dry_run: None,
+                        idempotency_key: None,
+                    },
+                )
+                .is_err(),
+                "invalid Duration must be refused: {bad_dur:?}"
+            );
+        }
+        for good_dur in ["30m", "18446744073709551615ms", "18446744073709551s"] {
+            assert!(
+                encode_acquire_ipc_frame(
+                    &ctx,
+                    &AcquireWireArgs {
+                        dir: "workspace".to_string(),
+                        rel_path: "src/lib.rs".to_string(),
+                        ttl: Some(good_dur.to_string()),
+                        reason: "work".to_string(),
+                        dry_run: None,
+                        idempotency_key: None,
+                    },
+                )
+                .is_ok(),
+                "valid Duration must be accepted: {good_dur:?}"
+            );
+        }
+
+        let sample_opts_ctx = IpcCallContext {
+            principal: "agent/BlueStork".to_string(),
+            withhold_holder: Some(true),
+            clearance: Some(false),
+            approval_id: Some("ap-1".to_string()),
+            approval_token: Some("tok-1".to_string()),
+            ..Default::default()
+        };
+        let status_frame =
+            encode_status_ipc_frame(&sample_opts_ctx, "acquire", "k-1").expect("status frame");
+        for present in [
+            "\"withhold_holder\":true",
+            "\"clearance\":false",
+            "\"approval_id\":\"ap-1\"",
+            "\"approval_token\":\"tok-1\"",
+        ] {
+            assert!(status_frame.contains(present), "missing {present} in {status_frame}");
+        }
+        assert!(encode_status_ipc_frame(&ctx, "", "k-1").is_err());
+        assert!(encode_status_ipc_frame(&ctx, "acquire", "").is_err());
+
+        // Refusal before connect when frame lacks request_id or contains raw line breaks.
+        assert!(matches!(
+            invoke_ipc_unix(
+                absent_sock,
+                r#"{"surface":"ipc","method":"list","principal":"agent/BlueStork","args":{}}"#,
+                true,
+            ),
+            IpcTransportOutcome::UnavailableBeforeAdmission(_)
+        ));
+        assert!(matches!(
+            invoke_ipc_unix(
+                absent_sock,
+                "{\"request_id\":\"a\"}\n{\"request_id\":\"b\"}",
+                false,
+            ),
+            IpcTransportOutcome::UnavailableBeforeAdmission(_)
+        ));
+
+        // Mock Unix peer testing reply request_id verification.
+        let listener = UnixListener::bind(mock_sock).expect("bind mock sock");
+        let peer = thread::spawn(move || {
+            for case in 0..5 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().expect("clone"))
+                    .read_line(&mut line)
+                    .expect("read req");
+                let req_id = extract_str_field(&line, "request_id").expect("peer saw request_id");
+                let reply = match case {
+                    0 => format!(r#"{{"ok":true,"meta":{{"request_id":"{req_id}"}},"data":{{}}}}"#),
+                    1 => r#"{"ok":true,"meta":{"request_id":"wrong-id"},"data":{}}"#.to_string(),
+                    2 => format!(
+                        r#"{{"ok":true,"data":{{"meta":{{"request_id":"{req_id}"}}}},"meta":{{"request_id":"wrong-id"}}}}"#
+                    ),
+                    3 => r#"{"ok":true,"meta":{},"data":{}}"#.to_string(),
+                    _ => format!(
+                        r#"{{"ok":true,"meta":{{"request_id":"{req_id}","request_id":"{req_id}"}},"data":{{}}}}"#
+                    ),
+                };
+                writeln!(stream, "{reply}").expect("write reply");
+            }
+        });
+
+        let list_frame =
+            encode_list_ipc_frame(&ctx, &ListWireArgs { holder: None, fields: None }).unwrap();
+        assert!(matches!(
+            invoke_ipc_unix(mock_sock, &list_frame, false),
+            IpcTransportOutcome::Reply(_)
+        ));
+        assert!(matches!(
+            invoke_ipc_unix(mock_sock, &default_ttl_frame, true),
+            IpcTransportOutcome::ReplyLostUnknown(_)
+        ));
+        assert!(matches!(
+            invoke_ipc_unix(mock_sock, &default_ttl_frame, true),
+            IpcTransportOutcome::ReplyLostUnknown(_)
+        ));
+        assert!(matches!(
+            invoke_ipc_unix(mock_sock, &list_frame, false),
+            IpcTransportOutcome::UnavailableBeforeAdmission(_)
+        ));
+        assert!(matches!(
+            invoke_ipc_unix(mock_sock, &default_ttl_frame, true),
+            IpcTransportOutcome::ReplyLostUnknown(_)
+        ));
+        peer.join().expect("mock peer");
+
+        // Live hosted-sample roundtrip with auto request_id + omitted ttl default + explicit op_id.
+        let list_live =
+            encode_list_ipc_frame(&ctx, &ListWireArgs { holder: None, fields: None }).unwrap();
+        let live_id1 = extract_str_field(&list_live, "request_id").unwrap();
+        match invoke_ipc_unix(sample_sock, &list_live, false) {
+            IpcTransportOutcome::Reply(raw) => {
+                assert!(raw.contains("\"ok\":true"), "live list reply: {raw}");
+                assert!(raw.contains(&live_id1), "echoed request_id missing: {raw}");
+            }
+            other => panic!("expected live list Reply, got {other:?}"),
+        }
+
+        let live_acq_ctx = IpcCallContext {
+            principal: "agent/BlueStork".to_string(),
+            grants: vec!["dir(lease)".to_string()],
+            op_id: Some("op-live-1".to_string()),
+            ..Default::default()
+        };
+        let acq_live = encode_acquire_ipc_frame(
+            &live_acq_ctx,
+            &AcquireWireArgs {
+                dir: "workspace".to_string(),
+                rel_path: "src/live.rs".to_string(),
+                ttl: None,
+                reason: "live test".to_string(),
+                dry_run: Some(false),
+                idempotency_key: Some("k-live-1".to_string()),
+            },
+        )
+        .unwrap();
+        let live_id2 = extract_str_field(&acq_live, "request_id").unwrap();
+        assert_ne!(live_id1, live_id2);
+        match invoke_ipc_unix(sample_sock, &acq_live, true) {
+            IpcTransportOutcome::Reply(raw) => {
+                assert!(raw.contains("\"ok\":true"), "live acquire reply: {raw}");
+                assert!(raw.contains(&live_id2), "echoed request_id missing: {raw}");
+            }
+            other => panic!("expected live acquire Reply, got {other:?}"),
+        }
+    }
+}
+"###;
+
+    fs::write(&driver_rs, format!("{header}\n{driver_body}")).expect("write driver.rs");
+    let compile = Command::new("rustc")
+        .args(["--edition", "2024", "-D", "warnings"])
+        .arg(&driver_rs)
+        .arg("-o")
+        .arg(&driver_bin)
+        .output()
+        .expect("compile ipc client driver");
+    assert!(
+        compile.status.success(),
+        "rustc failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let sock_dir = socket_dir("ipc-client-live");
+    let mock_sock = sock_dir.join("mock.sock");
+    let sample_sock = sock_dir.join("sample.sock");
+    let absent_sock = sock_dir.join("absent.sock");
+    let (_server, _submitted) = start_lease_sample(&sample_sock).expect("start lease sample");
+
+    let run = Command::new(&driver_bin)
+        .arg(&mock_sock)
+        .arg(&sample_sock)
+        .arg(&absent_sock)
+        .output()
+        .expect("run ipc client driver");
+    assert!(
+        run.status.success(),
+        "ipc client driver failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    drop(fs::remove_dir_all(&dir));
+    drop(fs::remove_dir_all(&sock_dir));
+}
+
+#[test]
+fn witness_payload_parser_matches_plane_strict_json_rules() {
+    use std::process::Command;
+
+    const WORKSPACE: &str = include_str!("../../../../nerve/workspace.nerve");
+    let iface = parse_and_validate(WORKSPACE).expect("parse workspace.nerve");
+    let bundle = generate_bundle(&iface, WORKSPACE);
+
+    let dir = temp_dir("witness-payload-strict");
+    let ipc_src = dir.join("ipc_binding.rs");
+    let driver_rs = dir.join("driver.rs");
+    let driver_bin = dir.join("driver");
+    fs::write(&ipc_src, &bundle.files["ipc_binding.rs"]).expect("write ipc_binding.rs");
+
+    let header = format!(
+        "#![forbid(unsafe_code)]\n#[allow(dead_code)]\n#[path = {:?}]\nmod binding;\n",
+        ipc_src.to_str().expect("ipc path utf8"),
+    );
+    let driver_body = r###"
+use binding::WitnessPayload;
+
+fn nested_obj(depth: usize, inner: &str) -> String {
+    let prefix = r#"{"a":"#.repeat(depth - 1);
+    let suffix = "}".repeat(depth - 1);
+    if inner.is_empty() {
+        format!("{prefix}{{}}{suffix}")
+    } else {
+        format!("{prefix}{{\"a\":{inner}}}{suffix}")
+    }
+}
+
+fn main() {
+    let rejected = vec![
+        r#"{"a":1,"a":2}"#.to_string(),
+        r#"{"a":1,"\u0061":2}"#.to_string(),
+        r#"{"outer":{"k":1,"\u006b":2}}"#.to_string(),
+        "{\"\\uD83D\\uDE00\":1,\"\u{1F600}\":2}".to_string(),
+        r#"{"x":1.5}"#.to_string(),
+        r#"{"x":1.0}"#.to_string(),
+        r#"{"x":1e3}"#.to_string(),
+        r#"{"x":1E+2}"#.to_string(),
+        r#"{"x":-0}"#.to_string(),
+        r#"{"x":01}"#.to_string(),
+        r#"{"x":-01}"#.to_string(),
+        r#"{"s":"\uD800"}"#.to_string(),
+        r#"{"s":"\uDC00"}"#.to_string(),
+        r#"{"s":"\uD800\u0041"}"#.to_string(),
+        r#"{"s":"\uD800\uD800"}"#.to_string(),
+        r#"{"n":18446744073709551616}"#.to_string(),
+        r#"{"n":-9223372036854775809}"#.to_string(),
+        nested_obj(65, ""),
+        nested_obj(65, "0"),
+        format!("{{\"a\":{}{}}}", "[".repeat(64), "]".repeat(64)),
+    ];
+    for raw in &rejected {
+        assert!(
+            WitnessPayload::parse(raw).is_err(),
+            "WitnessPayload::parse must reject: {raw:?}"
+        );
+    }
+
+    let accepted = vec![
+        r#"{"s":"\uD83D\uDE00"}"#.to_string(),
+        r#"{"min":-9223372036854775808,"max_i64":9223372036854775807,"wide":9223372036854775808,"max_u64":18446744073709551615}"#.to_string(),
+        nested_obj(64, ""),
+        nested_obj(64, "0"),
+        format!("{{\"a\":{}{}}}", "[".repeat(63), "]".repeat(63)),
+    ];
+    for raw in &accepted {
+        assert!(
+            WitnessPayload::parse(raw).is_ok(),
+            "WitnessPayload::parse must accept: {raw:?}"
+        );
+    }
+}
+"###;
+
+    fs::write(&driver_rs, format!("{header}\n{driver_body}")).expect("write driver.rs");
+    let compile = Command::new("rustc")
+        .args(["--edition", "2024", "-D", "warnings"])
+        .arg(&driver_rs)
+        .arg("-o")
+        .arg(&driver_bin)
+        .output()
+        .expect("compile witness payload driver");
+    assert!(
+        compile.status.success(),
+        "rustc failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let run = Command::new(&driver_bin)
+        .output()
+        .expect("run witness payload driver");
+    assert!(
+        run.status.success(),
+        "witness payload driver failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn wide_u64_payload_in_atlas_reply_parses_through_fos_cli() {
+    use nervec::fos_cli::{FosRuntime, OutputFormat, verify_cli_stream};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    const WORKSPACE: &str = include_str!("../../../../nerve/workspace.nerve");
+
+    assert!(
+        decode_strict_u64(&JsonValue::Wide(u64::MAX), "token").is_err(),
+        "bare JsonValue::Wide must still be refused by decode_strict_u64"
+    );
+
+    let sock_dir = socket_dir("wide-u64-atlas");
+    let sock = sock_dir.join("plane.sock");
+    let listener = UnixListener::bind(&sock).expect("bind plane.sock");
+    let reply_template = concat!(
+        r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_1_ab"},"data":{"#,
+        r#""matched_records":"1","#,
+        r#""records":[{"seq":"1","op_id":"op-1","principal":"agent/BlueStork","kind":"budget.grant","#,
+        r#""payload":{"above_i64":9223372036854775808,"max_u64":18446744073709551615}}],"#,
+        r#""atlas":{"applied_seq":"1","cut_digest":"abcd1234","sessions":[],"leases":[],"slots":[],"mail":[],"operations":[],"depot_roots":[]}"#,
+        r#"}}"#
+    );
+
+    let peer = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().expect("clone"))
+                .read_line(&mut line)
+                .expect("read request");
+            let req = parse_json(line.trim()).expect("parse request");
+            let id = req
+                .get("request_id")
+                .and_then(JsonValue::as_str)
+                .expect("request_id");
+            let reply = reply_template.replace("ASKED", id);
+            writeln!(stream, "{reply}").expect("write reply");
+        }
+    });
+
+    let mut fos = FosRuntime::from_nerve(WORKSPACE, false).expect("workspace runtime");
+    for (fmt_arg, fmt) in [("json", OutputFormat::Json), ("toon", OutputFormat::Toon)] {
+        let args = vec![
+            "workspace".to_string(),
+            "atlas".to_string(),
+            "--plane-socket".to_string(),
+            sock.to_str().expect("sock utf8").to_string(),
+            "--format".to_string(),
+            fmt_arg.to_string(),
+        ];
+        let got = fos.execute(&args, None);
+        assert_eq!(got.exit_code, 0, "{fmt_arg} failed: {}", got.rendered);
+        assert!(
+            got.rendered.contains("9223372036854775808"),
+            "{fmt_arg} missing 2^63: {}",
+            got.rendered
+        );
+        assert!(
+            got.rendered.contains("18446744073709551615"),
+            "{fmt_arg} missing u64::MAX: {}",
+            got.rendered
+        );
+        if fmt == OutputFormat::Json {
+            assert_eq!(
+                verify_cli_stream(OutputFormat::Json, 0, &got.rendered),
+                Ok(()),
+                "json envelope invalid: {}",
+                got.rendered
+            );
+        }
+    }
+    peer.join().expect("peer");
+    drop(fs::remove_dir_all(&sock_dir));
+}
+
+#[test]
+fn non_idiomatic_casing_compiles_clean_under_deny_warnings() {
+    use std::process::Command;
+
+    const CASING_SRC: &str = r#"interface fos.casing@1;
+
+enum low_enum {
+  low_var,
+}
+
+record low_rec {
+  BigField: low_enum,
+}
+
+service low_svc {
+  method MixedCall(BadArg: low_rec) -> low_rec {
+    effect R0;
+    tier core;
+  }
+}
+"#;
+    let iface = parse_and_validate(CASING_SRC).expect("parse non-idiomatic casing");
+    let bundle = generate_bundle(&iface, CASING_SRC);
+
+    let dir = temp_dir("casing-deny-warnings");
+    let ipc_src = dir.join("ipc_binding.rs");
+    fs::write(&ipc_src, &bundle.files["ipc_binding.rs"]).expect("write ipc_binding.rs");
+    let compile = Command::new("rustc")
+        .args([
+            "--edition",
+            "2024",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "metadata",
+            "-D",
+            "warnings",
+            "--out-dir",
+        ])
+        .arg(&dir)
+        .arg(&ipc_src)
+        .output()
+        .expect("compile casing ipc_binding.rs");
+    assert!(
+        compile.status.success(),
+        "non-idiomatic casing failed under -D warnings:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    const MULTI_STATUS_SRC: &str = r#"interface fos.svcstatus@1;
+
+service Alpha {
+  method status() -> bool { effect R0; tier core; }
+}
+
+service Beta {
+  method ping() -> bool { effect R0; tier core; }
+}
+"#;
+    let ms_iface = parse_and_validate(MULTI_STATUS_SRC).expect("parse multi-service status");
+    let ms_bundle = generate_bundle(&ms_iface, MULTI_STATUS_SRC);
+    let ms_ipc = dir.join("ms_ipc_binding.rs");
+    fs::write(&ms_ipc, &ms_bundle.files["ipc_binding.rs"]).expect("write ms_ipc_binding.rs");
+    let ms_compile = Command::new("rustc")
+        .args([
+            "--edition",
+            "2024",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "metadata",
+            "-D",
+            "warnings",
+            "--out-dir",
+        ])
+        .arg(&dir)
+        .arg(&ms_ipc)
+        .output()
+        .expect("compile multi-service status ipc_binding.rs");
+    assert!(
+        ms_compile.status.success(),
+        "multi-service status failed under -D warnings:\n{}",
+        String::from_utf8_lossy(&ms_compile.stderr)
+    );
+
+    for (code, src) in [
+        (
+            "ReservedRustKeyword",
+            "interface fos.u@1;\nrecord _ { x: u32 }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "ReservedRustKeyword",
+            "interface fos.u@1;\nrecord R { _: u32 }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "ReservedRustKeyword",
+            "interface fos.u@1;\nservice _ { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "ReservedRustKeyword",
+            "interface fos.u@1;\nservice S { method _() -> bool { effect R0; } }\n",
+        ),
+        (
+            "ReservedRustKeyword",
+            "interface fos.u@1;\nservice S { method ok(_: u32) -> bool { effect R0; } }\n",
+        ),
+        (
+            "GeneratedNameCollision",
+            "interface fos.u@1;\nrecord str { x: u32 }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "GeneratedNameCollision",
+            "interface fos.u@1;\nrecord usize { x: u32 }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "GeneratedNameCollision",
+            "interface fos.u@1;\nrecord std { x: u32 }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "GeneratedNameCollision",
+            "interface fos.u@1;\nenum E { as_str }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+    ] {
+        let diags = parse_and_validate(src).expect_err(src);
+        assert!(
+            diags.iter().any(|d| d.code == code),
+            "expected {code} for {src:?}, got {diags:?}"
+        );
+    }
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn unified_resend_advice_check_judges_by_method_and_ignores_negated_prose() {
+    use nervec::contract_kit::validate_agent_envelope;
+    use nervec::fos_cli::{OutputFormat, render_envelope, verify_cli_stream_with_options};
+
+    let cmd = |command: &str, rationale: &str, effect: &str| {
+        jobj(vec![
+            ("command", jstr(command)),
+            ("rationale", jstr(rationale)),
+            ("effect", jstr(effect)),
+            ("destructive", JsonValue::Bool(effect == "R3")),
+        ])
+    };
+    let env_11 = |fix: Vec<JsonValue>, safe_alt: Option<JsonValue>, commands: Vec<JsonValue>| {
+        let mut err = vec![
+            ("code", jstr("REPLY_LOST_UNKNOWN")),
+            ("class", jstr("unknown_outcome")),
+            ("message", jstr("lost reply")),
+            ("wrote", jstr("unknown")),
+            ("retryable", JsonValue::Bool(false)),
+            ("fix", JsonValue::Array(fix)),
+        ];
+        if let Some(alt) = safe_alt {
+            err.push(("safe_alternative", alt));
+        }
+        jobj(vec![
+            ("ok", JsonValue::Bool(false)),
+            ("tool_version", jstr("fos 1.0.0")),
+            ("data", JsonValue::Null),
+            (
+                "meta",
+                jobj(vec![
+                    ("schema", jstr("fos.op.status.v1")),
+                    ("anchor", jstr("cut-1")),
+                ]),
+            ),
+            ("warnings", JsonValue::Array(vec![])),
+            ("commands", JsonValue::Array(commands)),
+            ("error", jobj(err)),
+        ])
+    };
+
+    // 1. Declared R0 commands whose identifiers contain "resend" and negated prose ("Do not resend")
+    //    must pass across contract_kit, fos_cli (JSON and TOON), and validator traces.
+    let good_commands = [
+        (
+            "fos op status agent/resend resend-1",
+            "Do not resend before checking operation state",
+        ),
+        (
+            "fos identity may-approve key-resend-1 --json",
+            "Never resend; inspect approval authority first",
+        ),
+        (
+            "fos lease status --operation acquire --idempotency-key key-resend-1",
+            "Don't resend, query status first",
+        ),
+        (
+            "fos atlas query --agent agent/resend --json",
+            "See session records in Witness/Atlas. Do not resend before checking",
+        ),
+    ];
+    for (command, rationale) in good_commands {
+        let good = env_11(vec![cmd(command, rationale, "R0")], None, vec![]);
+        validate_agent_envelope(&good, &[])
+            .unwrap_or_else(|e| panic!("contract_kit rejected R0 `{command}`: {e:?}"));
+        let json_out = render_envelope(&good, OutputFormat::Json);
+        verify_cli_stream_with_options(OutputFormat::Json, 11, &json_out, None, None)
+            .unwrap_or_else(|e| panic!("fos_cli JSON rejected R0 `{command}`: {e}"));
+        let toon_out = render_envelope(&good, OutputFormat::Toon);
+        verify_cli_stream_with_options(OutputFormat::Toon, 11, &toon_out, None, None)
+            .unwrap_or_else(|e| panic!("fos_cli TOON rejected R0 `{command}`: {e}\n{toon_out}"));
+
+        let trace = format!(
+            r#"{{"events":[{{"kind":"op","exit_code":11,"class":"unknown_outcome","wrote":"unknown","retryable":false,"fix":{},"advice":{}}}]}}"#,
+            jstr(command).to_canonical_string(),
+            jstr(rationale).to_canonical_string()
+        );
+        let v = validate_binding_trace_json(&trace).expect("parse good trace");
+        assert!(
+            !v.iter().any(|x| x.code == "ResendAfterUnknownOutcome"),
+            "validator rejected R0 `{command}` / negated prose `{rationale}`: {v:?}"
+        );
+    }
+
+    // 2. Mixed status + mutator in `error.fix`, mutator in `commands`, non-R0 effect on status,
+    //    and non-lease mutators (`fos mail send`, `fos workspace edit`) must fail in all three.
+    let bad_envs = [
+        (
+            "mixed status + lease acquire",
+            env_11(
+                vec![
+                    cmd("fos lease status --idempotency-key k1", "Check", "R0"),
+                    cmd("fos lease acquire src/a", "Retry", "R0"),
+                ],
+                None,
+                vec![],
+            ),
+        ),
+        (
+            "mutator in top-level commands",
+            env_11(
+                vec![cmd("fos lease status --idempotency-key k1", "Check", "R0")],
+                None,
+                vec![cmd("fos mail send bob hi", "Send again", "R0")],
+            ),
+        ),
+        (
+            "mislabeled R0 workspace edit",
+            env_11(
+                vec![cmd("fos workspace edit a.txt", "Write again", "R0")],
+                None,
+                vec![],
+            ),
+        ),
+        (
+            "non-R0 effect on status",
+            env_11(
+                vec![cmd("fos lease status --idempotency-key k1", "Check", "R1")],
+                None,
+                vec![],
+            ),
+        ),
+        (
+            "positive resend advice in rationale",
+            env_11(
+                vec![cmd(
+                    "fos lease status --idempotency-key k1",
+                    "Do not resend immediately; resend after 5s",
+                    "R0",
+                )],
+                None,
+                vec![],
+            ),
+        ),
+    ];
+    for (label, bad) in bad_envs {
+        assert_eq!(
+            validate_agent_envelope(&bad, &[]).unwrap_err().code,
+            "RESEND_ADVICE_FORBIDDEN",
+            "contract_kit missed {label}"
+        );
+        let json_out = render_envelope(&bad, OutputFormat::Json);
+        assert!(
+            verify_cli_stream_with_options(OutputFormat::Json, 11, &json_out, None, None).is_err(),
+            "fos_cli JSON missed {label}"
+        );
+        let toon_out = render_envelope(&bad, OutputFormat::Toon);
+        assert!(
+            verify_cli_stream_with_options(OutputFormat::Toon, 11, &toon_out, None, None).is_err(),
+            "fos_cli TOON missed {label}\n{toon_out}"
+        );
+    }
+
+    // 3. Validator catches positive resend prose and mutators even when paired with negated prose.
+    for (label, trace) in [
+        (
+            "positive prose resend",
+            r#"{"events":[{"kind":"op","exit_code":11,"class":"unknown_outcome","wrote":"unknown","retryable":false,"advice":"Please resend the request"}]}"#,
+        ),
+        (
+            "mixed negated and positive prose resend",
+            r#"{"events":[{"kind":"op","exit_code":11,"class":"unknown_outcome","wrote":"unknown","retryable":false,"advice":"Do not resend right away; resend after timeout"}]}"#,
+        ),
+        (
+            "chained shell mutator",
+            r#"{"events":[{"kind":"op","exit_code":11,"class":"unknown_outcome","wrote":"unknown","retryable":false,"fix":"fos lease status --idempotency-key k1 && fos lease acquire src/a"}]}"#,
+        ),
+        (
+            "mail send mutator",
+            r#"{"events":[{"kind":"op","exit_code":11,"class":"unknown_outcome","wrote":"unknown","retryable":false,"fix":"fos mail send bob subject"}]}"#,
+        ),
+    ] {
+        let v = validate_binding_trace_json(trace).expect("parse bad trace");
+        assert!(
+            v.iter().any(|x| x.code == "ResendAfterUnknownOutcome"),
+            "validator missed {label}: {v:?}"
+        );
+    }
+}
+
+#[test]
+fn mcp_call_sends_request_id_checks_merged_wire_args_and_refuses_empty_idempotency_key() {
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+
+    let root = socket_dir("mcp-reqid-idem");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("repo root");
+    let plane_src = fs::read_to_string(repo_root.join("nerve/plane.nerve")).expect("plane.nerve");
+    let plane_iface = parse_and_validate(&plane_src).expect("parse plane.nerve");
+    let plane_bundle = generate_bundle(&plane_iface, &plane_src);
+    let plane_dir = root.join("plane-bundle");
+    write_bundle(&plane_bundle, &plane_dir).expect("write plane bundle");
+
+    let lease_iface = parse_and_validate(LEASE_NERVE).expect("parse lease.nerve");
+    let lease_bundle = generate_bundle(&lease_iface, LEASE_NERVE);
+    let lease_dir = root.join("lease-bundle");
+    write_bundle(&lease_bundle, &lease_dir).expect("write lease bundle");
+
+    let sock = root.join("mock.sock");
+    let listener = UnixListener::bind(&sock).expect("bind mock.sock");
+    // Expect exactly 3 live calls: (1) plane.nerve approval.status (ok, echoing request_id only),
+    // (2) plane.nerve approval.status with mismatched request_id (refused), (3) lease.nerve acquire
+    // with valid context key_ttl (echoing request_id + request_digest).
+    let srv = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        for idx in 0..3 {
+            let (mut stream, _) = listener.accept().expect("accept mcp-call");
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().expect("clone"))
+                .read_line(&mut line)
+                .expect("read frame");
+            let req = parse_json(line.trim()).expect("parse frame");
+            let req_id = req
+                .get("request_id")
+                .and_then(JsonValue::as_str)
+                .expect("mcp-call frame must include non-empty request_id")
+                .to_string();
+            assert!(!req_id.is_empty(), "request_id must be non-empty");
+            captured.push(req.clone());
+            let reply = match idx {
+                0 => jobj(vec![
+                    ("ok", JsonValue::Bool(true)),
+                    ("tool_version", jstr("mock-plane/0.1")),
+                    ("data", jobj(vec![("echo", jstr("ok"))])),
+                    (
+                        "meta",
+                        jobj(vec![
+                            ("schema", jstr("fos.approval.status.v1")),
+                            ("anchor", jstr("w1_1")),
+                            ("surface", jstr("mcp")),
+                            ("embedding", jstr("Hosted")),
+                            ("request_id", jstr(&req_id)),
+                        ]),
+                    ),
+                    ("warnings", JsonValue::Array(vec![])),
+                    ("commands", JsonValue::Array(vec![])),
+                ]),
+                1 => jobj(vec![
+                    ("ok", JsonValue::Bool(true)),
+                    ("tool_version", jstr("mock-plane/0.1")),
+                    ("data", jobj(vec![("echo", jstr("wrong-id"))])),
+                    (
+                        "meta",
+                        jobj(vec![
+                            ("schema", jstr("fos.approval.status.v1")),
+                            ("anchor", jstr("w1_2")),
+                            ("surface", jstr("mcp")),
+                            ("embedding", jstr("Hosted")),
+                            ("request_id", jstr("forged-other-id")),
+                        ]),
+                    ),
+                    ("warnings", JsonValue::Array(vec![])),
+                    ("commands", JsonValue::Array(vec![])),
+                ]),
+                _ => {
+                    let digest = nervec::hosted::request_digest(&req);
+                    jobj(vec![
+                        ("ok", JsonValue::Bool(true)),
+                        ("tool_version", jstr("mock-lease/0.1")),
+                        ("data", jobj(vec![("echo", jstr("lease-ok"))])),
+                        (
+                            "meta",
+                            jobj(vec![
+                                ("schema", jstr("fos.lease.acquire.v1")),
+                                ("anchor", jstr("w1_3")),
+                                ("surface", jstr("mcp")),
+                                ("embedding", jstr("Hosted")),
+                                ("request_id", jstr(&req_id)),
+                                ("request_digest", jstr(&digest)),
+                            ]),
+                        ),
+                        ("warnings", JsonValue::Array(vec![])),
+                        ("commands", JsonValue::Array(vec![])),
+                    ])
+                }
+            };
+            writeln!(stream, "{}", reply.to_canonical_string()).expect("write reply");
+        }
+        captured
+    });
+
+    let bin = env!("CARGO_BIN_EXE_nervec");
+    let call_mcp = |bundle: &Path, tool: &str, args_json: &str, ctx_json: &str| {
+        let mut child = Command::new(bin)
+            .args([
+                "mcp-call",
+                "--bundle",
+                bundle.to_str().expect("bundle utf8"),
+                "--socket",
+                sock.to_str().expect("sock utf8"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mcp-call");
+        let rpc = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool}","arguments":{args_json},"context":{ctx_json}}}}}"#
+        );
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(rpc.as_bytes())
+            .expect("write rpc");
+        drop(child.stdin.take());
+        let out = child.wait_with_output().expect("wait mcp-call");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let parsed = parse_json(stdout.trim()).expect("parse mcp json");
+        (out.status.code(), parsed, stdout)
+    };
+
+    // Pre-dispatch refusals (0 frames hit the server):
+    // 1. Non-lease interface: undeclared context field (`approval_id`) merged into wire_args must be refused.
+    let (rc_ctx, resp_ctx, raw_ctx) = call_mcp(
+        &plane_dir,
+        "fos_approval_status",
+        r#"{"operation_id":"op-1"}"#,
+        r#"{"approval_id":"ap-1"}"#,
+    );
+    assert_eq!(rc_ctx, Some(2), "undeclared ctx key must exit 2: {raw_ctx}");
+    assert_eq!(
+        resp_ctx
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("error"))
+            .and_then(|e| e.get("code")),
+        Some(&jstr("WIRE_TYPE_REJECTED"))
+    );
+
+    // 2. Non-lease interface: empty `idempotency_key` must be refused pre-dispatch.
+    let (rc_ek, resp_ek, raw_ek) = call_mcp(
+        &plane_dir,
+        "fos_lease_acquire",
+        r#"{"path":"src/a","idempotency_key":""}"#,
+        r#"{}"#,
+    );
+    assert_eq!(
+        rc_ek,
+        Some(2),
+        "empty idempotency_key must exit 2: {raw_ek}"
+    );
+    assert_eq!(
+        resp_ek
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("error"))
+            .and_then(|e| e.get("code")),
+        Some(&jstr("WIRE_TYPE_REJECTED"))
+    );
+
+    // 3. Lease sample: bad sample context option type (`key_ttl: "bogus"`, `clearance: "yes"`,
+    //    `approval_id` on `list`) and empty `idempotency_key` must be refused pre-dispatch.
+    for (tool, args_j, ctx_j) in [
+        (
+            "fos_lease_acquire",
+            r#"{"dir":"workspace","rel_path":"src/a","reason":"r","idempotency_key":"k1"}"#,
+            r#"{"key_ttl":"bogus"}"#,
+        ),
+        ("fos_lease_list", r#"{}"#, r#"{"clearance":"not-bool"}"#),
+        ("fos_lease_list", r#"{}"#, r#"{"approval_id":"ap-1"}"#),
+        (
+            "fos_lease_acquire",
+            r#"{"dir":"workspace","rel_path":"src/a","reason":"r","idempotency_key":""}"#,
+            r#"{}"#,
+        ),
+    ] {
+        let (rc, resp, raw) = call_mcp(&lease_dir, tool, args_j, ctx_j);
+        assert_eq!(rc, Some(2), "{tool} bad ctx/idem must exit 2: {raw}");
+        assert_eq!(
+            resp.get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("error"))
+                .and_then(|e| e.get("code")),
+            Some(&jstr("WIRE_TYPE_REJECTED"))
+        );
+    }
+
+    // Live calls (3 frames hit server):
+    let (rc0, _, raw0) = call_mcp(
+        &plane_dir,
+        "fos_approval_status",
+        r#"{"operation_id":"op-1"}"#,
+        r#"{}"#,
+    );
+    assert_eq!(rc0, Some(0), "matching request_id must succeed: {raw0}");
+
+    let (rc1, _, raw1) = call_mcp(
+        &plane_dir,
+        "fos_approval_status",
+        r#"{"operation_id":"op-1"}"#,
+        r#"{}"#,
+    );
+    assert_eq!(
+        rc1,
+        Some(7),
+        "mismatched request_id on read must be refused: {raw1}"
+    );
+
+    let (rc2, _, raw2) = call_mcp(
+        &lease_dir,
+        "fos_lease_acquire",
+        r#"{"dir":"workspace","rel_path":"src/a","reason":"r","idempotency_key":"k1"}"#,
+        r#"{"key_ttl":"5s"}"#,
+    );
+    assert_eq!(
+        rc2,
+        Some(0),
+        "lease sample with valid key_ttl and echoed request_id must succeed: {raw2}"
+    );
+
+    let captured = srv.join().expect("join mock server");
+    assert_eq!(captured.len(), 3);
+    assert_eq!(
+        captured[2].get("args").and_then(|a| a.get("key_ttl")),
+        Some(&jstr("5s"))
+    );
+
+    // 4. `nervec fos` also refuses empty `--idempotency-key ""` on both lease and dynamic interfaces.
+    let cli_lease = Command::new(bin)
+        .args([
+            "fos",
+            "lease",
+            "acquire",
+            "--dir",
+            "workspace",
+            "--rel-path",
+            "src/a",
+            "--reason",
+            "r",
+            "--idempotency-key",
+            "",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("invoke nervec fos lease acquire with empty key");
+    assert_eq!(
+        cli_lease.status.code(),
+        Some(2),
+        "fos lease acquire empty key must exit 2: {}",
+        String::from_utf8_lossy(&cli_lease.stdout)
+    );
+    let cli_dyn = Command::new(bin)
+        .args([
+            "fos",
+            "--nerve",
+            repo_root
+                .join("nerve/plane.nerve")
+                .to_str()
+                .expect("plane utf8"),
+            "lease",
+            "acquire",
+            "--path",
+            "src/a",
+            "--idempotency-key",
+            "",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("invoke nervec fos dynamic acquire with empty key");
+    assert_eq!(
+        cli_dyn.status.code(),
+        Some(2),
+        "fos dynamic empty key must exit 2: {}",
+        String::from_utf8_lossy(&cli_dyn.stdout)
+    );
+
+    drop(fs::remove_dir_all(&root));
+}
+
+#[test]
+fn fos_cli_connects_to_pinned_canonical_socket_and_enforces_umask_proof_private_session_store() {
+    use nervec::plane_session::SESSION_STORE_REFUSED_CODE;
+    use std::io::{self, BufRead, BufReader, Write as _};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    let root = socket_dir("cli-pin-umask");
+    let dir_a = root.join("a");
+    let dir_b = root.join("b");
+    fs::create_dir_all(&dir_a).expect("create dir_a");
+    fs::create_dir_all(&dir_b).expect("create dir_b");
+    let sock_a = dir_a.join("nerve.sock");
+    let sock_b = dir_b.join("nerve.sock");
+    let listener_a = UnixListener::bind(&sock_a).expect("bind sock_a");
+    let listener_b = UnixListener::bind(&sock_b).expect("bind sock_b");
+    listener_b.set_nonblocking(true).expect("b nonblocking");
+
+    let link = root.join("link.sock");
+    symlink(&sock_a, &link).expect("symlink link -> sock_a");
+    let link_for_srv = link.clone();
+    let sock_b_for_srv = sock_b.clone();
+
+    // Server A handles 4 requests:
+    //  - Call 1 (under umask 0277): initial exposure.status -> repoints `link -> sock_b` BEFORE
+    //    replying SESSION_REQUIRED -> then receives session.register + retry exposure.status on sock_a!
+    //  - Call 2 (reusing saved session directly on sock_a): succeeds with the saved secret.
+    let srv = std::thread::spawn(move || {
+        let mut registered: Option<String> = None;
+        for step in 0..4 {
+            let (mut conn, _) = listener_a.accept().expect("accept on sock_a");
+            let mut line = String::new();
+            BufReader::new(conn.try_clone().expect("clone"))
+                .read_line(&mut line)
+                .expect("read req");
+            let req = parse_json(line.trim()).expect("parse req");
+            let req_id = req
+                .get("request_id")
+                .and_then(JsonValue::as_str)
+                .expect("request_id");
+            let method = req
+                .get("method")
+                .and_then(JsonValue::as_str)
+                .expect("method");
+            let sess = req
+                .get("session")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string);
+            let reply = match step {
+                0 => {
+                    assert_eq!(method, "exposure.status");
+                    fs::remove_file(&link_for_srv).expect("unlink link");
+                    symlink(&sock_b_for_srv, &link_for_srv).expect("repoint link -> sock_b");
+                    format!(
+                        r#"{{"ok":false,"meta":{{"anchor":"w1_1","request_id":"{req_id}"}},"error":{{"code":"SESSION_REQUIRED","class":"denied","message":"register first","wrote":"none","retryable":false}}}}"#
+                    )
+                }
+                1 => {
+                    assert_eq!(method, "session.register");
+                    registered = sess;
+                    assert!(registered.is_some());
+                    format!(
+                        r#"{{"ok":true,"meta":{{"anchor":"w1_2","request_id":"{req_id}"}},"data":{{"session_id":"s1"}}}}"#
+                    )
+                }
+                _ => {
+                    assert_eq!(method, "exposure.status");
+                    assert_eq!(sess, registered);
+                    format!(
+                        r#"{{"ok":true,"meta":{{"anchor":"w1_3","request_id":"{req_id}"}},"data":{{"available":"200","spent":"0","unsettled_exposure_total":"0","conserved":true,"live_capture_seq":"1"}}}}"#
+                    )
+                }
+            };
+            writeln!(conn, "{reply}").expect("write reply");
+        }
+    });
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("repo root");
+    let plane_nerve = repo_root.join("nerve/plane.nerve");
+    let bin = env!("CARGO_BIN_EXE_nervec");
+    let store = root.join("umask-store");
+
+    // 1. Run under restrictive `umask 0277` with non-existent store and symlinked socket:
+    //    must create 0700 dirs and 0600 files, and follow pinned sock_a even after link repoints!
+    let out1 = Command::new("sh")
+        .args([
+            "-c",
+            "umask 0277; exec \"$@\"",
+            "_",
+            bin,
+            "fos",
+            "--nerve",
+            plane_nerve.to_str().expect("plane utf8"),
+            "exposure",
+            "status",
+            "--principal",
+            "alice",
+            "--plane-socket",
+            link.to_str().expect("link utf8"),
+            "--format",
+            "json",
+        ])
+        .env("FOS_SESSION_DIR", &store)
+        .output()
+        .expect("run nervec fos under umask 0277");
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "umask 0277 cold start on pinned socket must succeed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(
+        matches!(listener_b.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+        "sock_b must receive zero connections after link repoint"
+    );
+
+    // Verify exact 0700 / 0600 modes despite `umask 0277`.
+    assert_eq!(
+        fs::symlink_metadata(&store).expect("stat store").mode() & 0o777,
+        0o700
+    );
+    let sock_dir = fs::read_dir(&store)
+        .expect("read store")
+        .next()
+        .expect("sock_dir")
+        .expect("entry")
+        .path();
+    assert_eq!(
+        fs::symlink_metadata(&sock_dir)
+            .expect("stat sock_dir")
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let lock_file = sock_dir.join(".lock");
+    let alice_file = sock_dir.join("alice");
+    assert_eq!(
+        fs::symlink_metadata(&lock_file).expect("stat .lock").mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::symlink_metadata(&alice_file)
+            .expect("stat alice")
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // 2. Second invocation directly on sock_a reuses the saved secret.
+    let out2 = Command::new(bin)
+        .args([
+            "fos",
+            "--nerve",
+            plane_nerve.to_str().expect("plane utf8"),
+            "exposure",
+            "status",
+            "--principal",
+            "alice",
+            "--plane-socket",
+            sock_a.to_str().expect("sock_a utf8"),
+            "--format",
+            "json",
+        ])
+        .env("FOS_SESSION_DIR", &store)
+        .output()
+        .expect("run second nervec fos");
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "second call must reuse saved session: {}",
+        String::from_utf8_lossy(&out2.stdout)
+    );
+    srv.join().expect("join sock_a server");
+
+    // 3. Making store 0755 or secret file 0644 refuses with exit 5 SESSION_STORE_REFUSED.
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+    let out755 = Command::new(bin)
+        .args([
+            "fos",
+            "--nerve",
+            plane_nerve.to_str().expect("plane utf8"),
+            "exposure",
+            "status",
+            "--principal",
+            "alice",
+            "--plane-socket",
+            sock_a.to_str().expect("sock_a utf8"),
+            "--format",
+            "json",
+        ])
+        .env("FOS_SESSION_DIR", &store)
+        .output()
+        .expect("run nervec fos on 0755 store");
+    assert_eq!(out755.status.code(), Some(5));
+    let env755 =
+        parse_json(String::from_utf8_lossy(&out755.stdout).trim()).expect("parse 0755 json");
+    assert_eq!(
+        env755
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some(SESSION_STORE_REFUSED_CODE)
+    );
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).expect("restore 0700");
+
+    fs::set_permissions(&alice_file, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    let out644 = Command::new(bin)
+        .args([
+            "fos",
+            "--nerve",
+            plane_nerve.to_str().expect("plane utf8"),
+            "exposure",
+            "status",
+            "--principal",
+            "alice",
+            "--plane-socket",
+            sock_a.to_str().expect("sock_a utf8"),
+            "--format",
+            "json",
+        ])
+        .env("FOS_SESSION_DIR", &store)
+        .output()
+        .expect("run nervec fos on 0644 file");
+    assert_eq!(out644.status.code(), Some(5));
+    let env644 =
+        parse_json(String::from_utf8_lossy(&out644.stdout).trim()).expect("parse 0644 json");
+    assert_eq!(
+        env644
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some(SESSION_STORE_REFUSED_CODE)
+    );
+
+    drop(fs::remove_dir_all(&root));
 }

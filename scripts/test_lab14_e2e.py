@@ -485,17 +485,16 @@ fn main() {
     let dry_run = Some(args[5] == "dry");
     let (frame, changes) = match args[1].as_str() {
         "acquire" => (encode_acquire_ipc_frame(&ctx, &AcquireWireArgs {
-            dir: "workspace".into(), rel_path: text(6), ttl: "30m".into(), reason: text(7),
-            dry_run, idempotency_key: key, withhold_holder: None, clearance: None }), true),
+            dir: "workspace".into(), rel_path: text(6), ttl: Some("30m".into()), reason: text(7),
+            dry_run, idempotency_key: key }).unwrap(), true),
         "revoke" => (encode_revoke_ipc_frame(&ctx, &RevokeWireArgs {
             lease: text(6), expected_token: args[7].parse().unwrap(), reason: text(8), dry_run,
-            idempotency_key: key, approval_id: None, approval_token: None,
-            withhold_holder: None, clearance: None }), true),
+            idempotency_key: key }).unwrap(), true),
         "show" => (encode_show_ipc_frame(&ctx, &ShowWireArgs {
-            id: text(6), fields: None, withhold_holder: None, clearance: None }), false),
-        "status" => (encode_status_ipc_frame(&ctx, "acquire", &text(4), None, None), false),
+            id: text(6), fields: None }).unwrap(), false),
+        "status" => (encode_status_ipc_frame(&ctx, "acquire", &text(4)).unwrap(), false),
         _ => (encode_list_ipc_frame(&ctx, &ListWireArgs {
-            holder: None, fields: None, withhold_holder: None, clearance: None }), false),
+            holder: None, fields: None }).unwrap(), false),
     };
     match invoke_ipc_unix(std::path::Path::new(&args[0]), &frame, changes) {
         IpcTransportOutcome::Reply(reply) => println!("{reply}"),
@@ -809,7 +808,7 @@ def only_reads(ask: Any, answer: Any) -> Any:
         return ask, answer
     return None, {"ok": False, "tool_version": "read-only/1", "data": None, "warnings": [], "commands": [],
                   "meta": {"principal": ask["principal"], "schema": "fos.error.v1", "embedding": "Hosted",
-                           "anchor": "none", "request_id": "none"},
+                           "anchor": "none", "request_id": ask.get("request_id", "none")},
                   "error": {"code": "NOT_OFFERED", "class": "denied", "message": "this adapter only reads", "fix": [],
                             "retryable": False, "wrote": "none"}}
 

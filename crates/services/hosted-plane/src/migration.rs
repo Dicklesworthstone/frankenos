@@ -1826,17 +1826,14 @@ fn with_partial_progress(
     }
 }
 
-fn witness_has_torn_tail(jail: &ProfileJail) -> Result<bool, PlaneError> {
+pub(crate) fn witness_has_torn_tail(jail: &ProfileJail) -> Result<bool, PlaneError> {
     let path = jail.resolve_rel("witness.log")?;
-    let mut file = match File::open(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(PlaneError::Io(e.to_string())),
-        Ok(f) => f,
+    let (mut file, meta) = match open_regular_file(&path) {
+        Ok(pair) => pair,
+        Err(RegularReadError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(crate::witness::map_witness_open_err(&path, err)),
     };
-    let len = file
-        .metadata()
-        .map_err(|e| PlaneError::Io(e.to_string()))?
-        .len();
+    let len = meta.len();
     if len == 0 {
         return Ok(false);
     }

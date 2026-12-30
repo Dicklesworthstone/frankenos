@@ -333,9 +333,42 @@ pub struct SecretsVault {
     next_audit_seq: u64,
     custody: Option<CustodyKey>,
     custody_cache: Result<CachedWitnessCustody, &'static str>,
-    disk_custody_unsettled: Option<String>,
+    disk_custody_unsettled: Option<DiskCustodyFault>,
     unfinished: Option<Unfinished>,
     orphan_pending: Option<String>,
+}
+
+const PENDING_UNLOCK_REASON: &str = "pending custody file awaits unlock to finish";
+
+const VERIFIED_UNLOCK_MISMATCH_REASON: &str = "custody_unavailable:mismatched (the sealed file does not open with the server's passphrase: it is either damaged, bound to another release policy, or sealed with an older passphrase; if it was sealed with an older passphrase, run `hosted-plane vault-reseal`)";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiskCustodyFaultKind {
+    /// A required custody file could not be read (e.g. permission denied).
+    CouldNotCheck,
+    /// Proven by byte-level inspection without a passphrase (including pending unlock).
+    ByteLevel,
+    /// Proven during decrypt or witness reconciliation on a syntactically valid envelope.
+    PostDecrypt,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiskCustodyFault {
+    kind: DiskCustodyFaultKind,
+    reason: String,
+}
+
+impl DiskCustodyFault {
+    fn is_byte_level(&self) -> bool {
+        matches!(
+            self.kind,
+            DiskCustodyFaultKind::CouldNotCheck | DiskCustodyFaultKind::ByteLevel
+        )
+    }
+
+    fn is_could_not_check(&self) -> bool {
+        self.kind == DiskCustodyFaultKind::CouldNotCheck
+    }
 }
 
 /// A change of the vault that is recorded, while its file is not in place yet
@@ -358,7 +391,7 @@ struct Restored {
 
 struct RestoreFailure {
     code: &'static str,
-    disk_unsettled: Option<String>,
+    disk_fault: Option<DiskCustodyFault>,
 }
 
 impl SecretsVault {
@@ -375,7 +408,7 @@ impl SecretsVault {
             .parent()
             .unwrap_or_else(|| Path::new("."));
         let disk_custody_unsettled =
-            disk_verdict_unsettled(&inspect_custody_dir(log_dir, witness.records()));
+            disk_verdict_fault(&inspect_custody_dir(log_dir, witness.records()));
         let seal_denial_text = Self::check_seal(&seal_policy, &initial_boot)
             .err()
             .map(|e| e.to_string());
@@ -522,8 +555,16 @@ impl SecretsVault {
         self.sealed_available = false;
         self.seal_denial_reason = None;
         self.seal_denial_text = self.evaluate_seal().err().map(|e| e.to_string());
-        if let Some(why) = disk_verdict_unsettled(&self.inspect_disk_custody()) {
-            self.disk_custody_unsettled = Some(why);
+        match disk_verdict_fault(&self.inspect_disk_custody()) {
+            Some(fault) => self.disk_custody_unsettled = Some(fault),
+            None if self
+                .disk_custody_unsettled
+                .as_ref()
+                .is_some_and(DiskCustodyFault::is_byte_level) =>
+            {
+                self.disk_custody_unsettled = None;
+            }
+            None => {}
         }
         self.custody = None;
         // Drop and zeroize in-memory secret material and ephemeral credential refs across reboot.
@@ -550,7 +591,7 @@ impl SecretsVault {
         if !ct_eq_str(&blake3_hex(passphrase.as_bytes()), expected) {
             return Err(SecretError::InvalidOperatorPassphrase);
         }
-        self.open_custody(operator_id, passphrase)
+        self.open_custody(operator_id, passphrase, true)
     }
 
     /// Give the vault another passphrase (`fos-phl4l.1`). This is the way out for one
@@ -587,7 +628,8 @@ impl SecretsVault {
             )),
             known => known,
         };
-        self.open_custody(operator_id, old).map_err(keep_both)?;
+        self.open_custody(operator_id, old, false)
+            .map_err(keep_both)?;
         let Some(custody) = &mut self.custody else {
             return Err(SecretError::NothingSealed);
         };
@@ -607,20 +649,33 @@ impl SecretsVault {
     }
 
     /// Restore what the files have, if nobody did that yet, and open the vault.
-    fn open_custody(&mut self, operator_id: &str, passphrase: &str) -> Result<(), SecretError> {
+    fn open_custody(
+        &mut self,
+        operator_id: &str,
+        passphrase: &str,
+        passphrase_verified: bool,
+    ) -> Result<(), SecretError> {
         match self.evaluate_seal() {
             Ok(()) => {
-                let restored = match self.prepare_restore_custody(passphrase) {
+                let restored = match self.prepare_restore_custody(passphrase, passphrase_verified) {
                     Ok(restored) => restored,
                     Err(failure) => {
                         let detail = format!("custody_unavailable:{}", failure.code);
                         self.unlocked_by = None;
                         self.sealed_available = false;
-                        self.disk_custody_unsettled = failure.disk_unsettled;
+                        if let Some(fault) = failure.disk_fault {
+                            self.disk_custody_unsettled = Some(fault);
+                        }
                         self.record_refusal(operator_id, "secret.unlock_denied", &detail);
                         return Err(SecretError::Witness(detail));
                     }
                 };
+                if let Some(restored) = restored.as_ref() {
+                    self.disk_custody_unsettled = restored.unfinished.then(|| DiskCustodyFault {
+                        kind: DiskCustodyFaultKind::ByteLevel,
+                        reason: PENDING_UNLOCK_REASON.into(),
+                    });
+                }
                 self.record_audit(
                     operator_id,
                     "secret.unlock",
@@ -1393,17 +1448,18 @@ impl SecretsVault {
     fn prepare_restore_custody(
         &self,
         passphrase: &str,
+        passphrase_verified: bool,
     ) -> Result<Option<Restored>, RestoreFailure> {
         if self.custody.is_some() {
             return Ok(None);
         }
         let verdict = self.inspect_disk_custody();
-        let verdict_unsettled = disk_verdict_unsettled(&verdict);
+        let verdict_fault = disk_verdict_fault(&verdict);
         let (sealed, unfinished) = match verdict {
             CustodyDiskVerdict::InOrder { sealed: None, .. } => {
                 let salt = os_random().map_err(|code| RestoreFailure {
                     code,
-                    disk_unsettled: verdict_unsettled,
+                    disk_fault: verdict_fault,
                 })?;
                 return Ok(Some(Restored {
                     secrets: BTreeMap::new(),
@@ -1420,34 +1476,46 @@ impl SecretsVault {
             CustodyDiskVerdict::Failed { code, .. } => {
                 return Err(RestoreFailure {
                     code,
-                    disk_unsettled: verdict_unsettled,
+                    disk_fault: verdict_fault,
                 });
             }
             CustodyDiskVerdict::CouldNotCheck { .. } => {
                 return Err(RestoreFailure {
                     code: "unreadable",
-                    disk_unsettled: verdict_unsettled,
+                    disk_fault: verdict_fault,
                 });
             }
         };
         let (expected, _, expected_zones) =
             witness_custody(self.witness.records()).map_err(|code| RestoreFailure {
                 code,
-                disk_unsettled: Some(format!("custody_unavailable:{code}")),
+                disk_fault: Some(DiskCustodyFault {
+                    kind: DiskCustodyFaultKind::ByteLevel,
+                    reason: format!("custody_unavailable:{code}"),
+                }),
             })?;
         let (secrets, tightened_egress_zones, custody) =
             sealed.open(passphrase, &self.seal_policy).map_err(|code| {
-                // AEAD failure (`"mismatched"`) cannot be distinguished from a wrong
-                // passphrase on valid bytes, so preserve the byte-level verdict.
-                let disk_unsettled = if code == "mismatched" {
-                    verdict_unsettled
+                // When the server already checked the passphrase (`unlock_vault`), AEAD
+                // failure means either damage, a policy mismatch, or an older passphrase,
+                // and custody must stay unsettled. When the passphrase is unverified
+                // (`reseal`), a wrong guess proves nothing and preserves prior state.
+                let disk_fault = if code == "mismatched" {
+                    if passphrase_verified {
+                        Some(DiskCustodyFault {
+                            kind: DiskCustodyFaultKind::PostDecrypt,
+                            reason: VERIFIED_UNLOCK_MISMATCH_REASON.into(),
+                        })
+                    } else {
+                        verdict_fault
+                    }
                 } else {
-                    Some(format!("custody_unavailable:{code}"))
+                    Some(DiskCustodyFault {
+                        kind: DiskCustodyFaultKind::PostDecrypt,
+                        reason: format!("custody_unavailable:{code}"),
+                    })
                 };
-                RestoreFailure {
-                    code,
-                    disk_unsettled,
-                }
+                RestoreFailure { code, disk_fault }
             })?;
         let agrees = secrets.len() == expected.len()
             && secrets.values().all(|e| {
@@ -1458,7 +1526,10 @@ impl SecretsVault {
         if !agrees {
             return Err(RestoreFailure {
                 code: "lost_history",
-                disk_unsettled: Some("custody_unavailable:lost_history".into()),
+                disk_fault: Some(DiskCustodyFault {
+                    kind: DiskCustodyFaultKind::PostDecrypt,
+                    reason: "custody_unavailable:lost_history".into(),
+                }),
             });
         }
         Ok(Some(Restored {
@@ -1594,6 +1665,14 @@ impl SecretsVault {
 
     /// Put the file of the last change in its place, if that is still to do.
     pub(crate) fn finish_change(&mut self) -> Result<(), SecretError> {
+        if self.custody.is_none()
+            && self
+                .disk_custody_unsettled
+                .as_ref()
+                .is_some_and(DiskCustodyFault::is_byte_level)
+        {
+            self.disk_custody_unsettled = disk_verdict_fault(&self.inspect_disk_custody());
+        }
         if self.orphan_pending.is_some() {
             self.discard_orphan_pending()?;
         }
@@ -1633,8 +1712,8 @@ impl SecretsVault {
         if let Err(why) = &self.custody_cache {
             return Some(*why);
         }
-        if let Some(why) = self.disk_custody_unsettled.as_deref() {
-            return Some(why);
+        if let Some(fault) = self.disk_custody_unsettled.as_ref() {
+            return Some(fault.reason.as_str());
         }
         if let Some(why) = self.seal_denial_text.as_deref() {
             return Some(why);
@@ -1643,6 +1722,20 @@ impl SecretsVault {
             return Some("vault seal verification failed");
         }
         None
+    }
+
+    /// True when the only reason custody is unsettled is that a required file on disk
+    /// could not be read (e.g. permission denied), rather than a proven custody fault.
+    pub(crate) fn custody_unreadable_only(&self) -> bool {
+        self.unfinished.is_none()
+            && self.orphan_pending.is_none()
+            && self.custody_cache.is_ok()
+            && self.seal_denial_text.is_none()
+            && self.seal_denial_reason.is_none()
+            && self
+                .disk_custody_unsettled
+                .as_ref()
+                .is_some_and(DiskCustodyFault::is_could_not_check)
     }
 }
 
@@ -1818,14 +1911,14 @@ pub(crate) fn inspect_custody_files<R: CustodyReader>(
     let nothing_recorded = replay.is_empty();
     let salt_digest = replay.salt_digest();
 
-    match inspect_one_sealed(CUSTODY_FILE, reader, records, salt_digest) {
-        OneSealed::Fits(sealed) => match pending_kind {
+    if nothing_recorded {
+        let empty_verdict = |pending: &Result<CustodyEntryKind, io::Error>| match pending {
             Ok(CustodyEntryKind::Missing) => CustodyDiskVerdict::InOrder {
-                sealed: Some(sealed),
+                sealed: None,
                 orphan_pending: false,
             },
             Ok(CustodyEntryKind::Regular) => CustodyDiskVerdict::InOrder {
-                sealed: Some(sealed),
+                sealed: None,
                 orphan_pending: true,
             },
             Err(e) => CustodyDiskVerdict::CouldNotCheck {
@@ -1834,14 +1927,64 @@ pub(crate) fn inspect_custody_files<R: CustodyReader>(
                 err: e.to_string(),
             },
             Ok(CustodyEntryKind::Symlink | CustodyEntryKind::Other) => unreachable!(),
-        },
-        OneSealed::Missing if nothing_recorded => match pending_kind {
+        };
+        return match reader.stat_entry(CUSTODY_FILE) {
+            Ok(CustodyEntryKind::Missing) => empty_verdict(&pending_kind),
+            Ok(CustodyEntryKind::Symlink) => CustodyDiskVerdict::Failed {
+                code: "unreadable",
+                detail: format!("{CUSTODY_FILE} symlink refused"),
+                missing_file: None,
+            },
+            Ok(CustodyEntryKind::Other) => CustodyDiskVerdict::Failed {
+                code: "unreadable",
+                detail: format!("{CUSTODY_FILE} is not a regular file"),
+                missing_file: None,
+            },
+            Err(e) => CustodyDiskVerdict::CouldNotCheck {
+                rel: CUSTODY_FILE,
+                permission_denied: e.kind() == ErrorKind::PermissionDenied,
+                err: e.to_string(),
+            },
+            Ok(CustodyEntryKind::Regular) => match reader.read_regular(CUSTODY_FILE) {
+                Ok(raw) => {
+                    let code = parse_sealed_custody(&raw, records, salt_digest)
+                        .err()
+                        .unwrap_or("mismatched");
+                    CustodyDiskVerdict::Failed {
+                        code,
+                        detail: format!("{CUSTODY_FILE} custody envelope invalid ({code})"),
+                        missing_file: None,
+                    }
+                }
+                Err(RegularReadError::NotRegular(e)) => CustodyDiskVerdict::Failed {
+                    code: "unreadable",
+                    detail: format!("{CUSTODY_FILE} is not a regular file: {e}"),
+                    missing_file: None,
+                },
+                Err(RegularReadError::Io(e)) if e.kind() == ErrorKind::NotFound => {
+                    empty_verdict(&pending_kind)
+                }
+                // Nothing is recorded, so no bytes in `secrets-custody.sealed` can be valid;
+                // presence alone proves the fault even when permissions prevent reading it.
+                Err(RegularReadError::Io(_)) => CustodyDiskVerdict::Failed {
+                    code: "mismatched",
+                    detail: format!(
+                        "{CUSTODY_FILE} is present while secrets-witness.log records no sealed custody"
+                    ),
+                    missing_file: None,
+                },
+            },
+        };
+    }
+
+    match inspect_one_sealed(CUSTODY_FILE, reader, records, salt_digest) {
+        OneSealed::Fits(sealed) => match pending_kind {
             Ok(CustodyEntryKind::Missing) => CustodyDiskVerdict::InOrder {
-                sealed: None,
+                sealed: Some(sealed),
                 orphan_pending: false,
             },
             Ok(CustodyEntryKind::Regular) => CustodyDiskVerdict::InOrder {
-                sealed: None,
+                sealed: Some(sealed),
                 orphan_pending: true,
             },
             Err(e) => CustodyDiskVerdict::CouldNotCheck {
@@ -1934,14 +2077,21 @@ fn inspect_custody_dir(dir: &Path, records: &[WitnessRecord]) -> CustodyDiskVerd
     inspect_custody_files(records, &mut reader)
 }
 
-fn disk_verdict_unsettled(verdict: &CustodyDiskVerdict) -> Option<String> {
+fn disk_verdict_fault(verdict: &CustodyDiskVerdict) -> Option<DiskCustodyFault> {
     match verdict {
         CustodyDiskVerdict::InOrder { .. } => None,
-        CustodyDiskVerdict::PendingUnlock { .. } => {
-            Some("pending custody file awaits unlock to finish".into())
-        }
-        CustodyDiskVerdict::Failed { code, .. } => Some(format!("custody_unavailable:{code}")),
-        CustodyDiskVerdict::CouldNotCheck { .. } => Some("custody_unavailable:unreadable".into()),
+        CustodyDiskVerdict::PendingUnlock { .. } => Some(DiskCustodyFault {
+            kind: DiskCustodyFaultKind::ByteLevel,
+            reason: PENDING_UNLOCK_REASON.into(),
+        }),
+        CustodyDiskVerdict::Failed { code, .. } => Some(DiskCustodyFault {
+            kind: DiskCustodyFaultKind::ByteLevel,
+            reason: format!("custody_unavailable:{code}"),
+        }),
+        CustodyDiskVerdict::CouldNotCheck { .. } => Some(DiskCustodyFault {
+            kind: DiskCustodyFaultKind::CouldNotCheck,
+            reason: "custody_unavailable:unreadable".into(),
+        }),
     }
 }
 
@@ -3464,7 +3614,7 @@ mod tests {
         assert!(Stop::now(&root) == nothing, "a refusal wrote something");
         // The older version went on here, without the question who knows it.
         let mut vault = started(&root, Some(public));
-        vault.open_custody("operator", public).unwrap();
+        vault.open_custody("operator", public, true).unwrap();
         CHANGES[0].1(&mut vault).unwrap();
         let begin = Stop::now(&root);
 
@@ -3585,6 +3735,11 @@ mod tests {
         let pend = root.join(PENDING_FILE);
         fs::write(&pend, b"unneeded-orphan").unwrap();
         fs::set_permissions(&pend, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&pend).is_ok() {
+            eprintln!(
+                "SKIP: unreadable pending permission check is not strict because process can read mode 000 files"
+            );
+        }
         let mut v_ok = started(&root, Some(PASS));
         assert_eq!(v_ok.custody_unsettled(), None);
         assert_eq!(
@@ -3719,5 +3874,319 @@ mod tests {
         );
         assert_eq!(v_o.custody_unsettled(), None);
         fs::remove_dir_all(root_orphan).unwrap();
+    }
+
+    /// Verifies post-decrypt fault preservation across failed restores, verified-unlock
+    /// mismatch unsettling, byte-level fault recovery across all repair paths, mode-000
+    /// orphaned sealed files when nothing is recorded, and non-regular reseal refusals.
+    #[test]
+    fn vault_custody_fault_preservation_recovery_and_reseal_checks() {
+        use std::os::unix::fs::symlink;
+
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                #[expect(clippy::let_underscore_must_use, reason = "best-effort chmod restore")]
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let valid_boot = || ObservedBootProfile {
+            release_profile: "release".into(),
+            rollback_counter: 1,
+            host_config_digest: "config".into(),
+            release_signed: true,
+        };
+        let policy = SimulatedSealPolicy {
+            expected_release_profile: "release".into(),
+            min_rollback_floor: 1,
+            host_config_digest: "config".into(),
+        };
+
+        // 1. Nothing recorded + non-regular paths in `reseal`: broken symlink on `CUSTODY_FILE`
+        //    and symlink/dir on `PENDING_FILE` must fail as `custody_unavailable:unreadable`,
+        //    never `NothingSealed`.
+        let (root_empty, _) = profile("empty-reseal-and-zero-mode");
+        symlink(
+            root_empty.join("missing-target"),
+            root_empty.join(CUSTODY_FILE),
+        )
+        .unwrap();
+        assert_eq!(
+            started(&root_empty, None).reseal("operator", PASS, NEW_PASS),
+            Err(SecretError::Witness(
+                "custody_unavailable:unreadable".into()
+            ))
+        );
+        fs::remove_file(root_empty.join(CUSTODY_FILE)).unwrap();
+
+        symlink(root_empty.join(LOG), root_empty.join(PENDING_FILE)).unwrap();
+        assert_eq!(
+            started(&root_empty, None).reseal("operator", PASS, NEW_PASS),
+            Err(SecretError::Witness(
+                "custody_unavailable:unreadable".into()
+            ))
+        );
+        fs::remove_file(root_empty.join(PENDING_FILE)).unwrap();
+
+        fs::create_dir(root_empty.join(PENDING_FILE)).unwrap();
+        assert_eq!(
+            started(&root_empty, None).reseal("operator", PASS, NEW_PASS),
+            Err(SecretError::Witness(
+                "custody_unavailable:unreadable".into()
+            ))
+        );
+        fs::remove_dir(root_empty.join(PENDING_FILE)).unwrap();
+
+        // 2. Nothing recorded + mode-000 regular `secrets-custody.sealed`: presence alone is
+        //    a proven `Failed` verdict, never `CouldNotCheck`.
+        let orphan_sealed = root_empty.join(CUSTODY_FILE);
+        fs::write(&orphan_sealed, b"orphan-regular-bytes").unwrap();
+        let orphan_guard = RestoreMode(orphan_sealed.clone(), 0o600);
+        fs::set_permissions(&orphan_sealed, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&orphan_sealed).is_ok() {
+            eprintln!(
+                "SKIP: mode-000 orphan sealed check is not strict because process can read mode 000 files"
+            );
+        }
+        let verdict_empty = inspect_custody_dir(&root_empty, &[]);
+        assert!(
+            matches!(verdict_empty, CustodyDiskVerdict::Failed { .. }),
+            "mode-000 sealed file with nothing recorded must fail directly"
+        );
+        let mut v_empty = started(&root_empty, Some(PASS));
+        assert!(v_empty.custody_unsettled().is_some());
+        assert!(!v_empty.custody_unreadable_only());
+        assert!(v_empty.unlock_vault(&me(), PASS).is_err());
+        drop(orphan_guard);
+        fs::remove_dir_all(root_empty).unwrap();
+
+        // 3. Post-decrypt `lost_history` and post-AEAD `partial` faults are recorded on unlock
+        //    and must NEVER be cleared by wrong-passphrase `reseal`, `set_observed_boot_profile`,
+        //    or `finish_change`.
+        let root = after("post-decrypt-faults", 2);
+        let good_sealed = fs::read(root.join(CUSTODY_FILE)).unwrap();
+        let good_doc = parse_json(std::str::from_utf8(&good_sealed).unwrap()).unwrap();
+        let salt: [u8; 32] = unhex(good_doc.get("salt").unwrap().as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let last_rec = started(&root, Some(PASS))
+            .witness()
+            .records()
+            .last()
+            .unwrap()
+            .clone();
+        let key = CustodyKey::derive(PASS, salt, true);
+
+        // 3a. Valid outer envelope whose decrypted payload omits recorded secrets (`lost_history`).
+        let lost_sealed = key
+            .seal(&policy, &last_rec, &BTreeMap::new(), &BTreeSet::new())
+            .unwrap();
+        fs::write(root.join(CUSTODY_FILE), lost_sealed.as_bytes()).unwrap();
+        let mut v_lost = started(&root, Some(PASS));
+        assert_eq!(v_lost.custody_unsettled(), None);
+        assert_eq!(
+            v_lost.unlock_vault(&me(), PASS),
+            Err(SecretError::Witness(
+                "custody_unavailable:lost_history".into()
+            ))
+        );
+        assert_eq!(
+            v_lost.custody_unsettled(),
+            Some("custody_unavailable:lost_history")
+        );
+        assert_eq!(
+            v_lost.reseal("operator", "WRONG_OLD", NEW_PASS),
+            Err(SecretError::Witness(
+                "custody_unavailable:mismatched".into()
+            ))
+        );
+        assert_eq!(
+            v_lost.custody_unsettled(),
+            Some("custody_unavailable:lost_history"),
+            "wrong old passphrase in reseal must never clear proven lost_history"
+        );
+        v_lost.set_observed_boot_profile(valid_boot());
+        assert_eq!(
+            v_lost.custody_unsettled(),
+            Some("custody_unavailable:lost_history")
+        );
+        v_lost.finish_change().unwrap();
+        assert_eq!(
+            v_lost.custody_unsettled(),
+            Some("custody_unavailable:lost_history")
+        );
+
+        // 3b. Valid outer envelope whose decrypted plaintext fails `decode_custody` (`partial`).
+        let nonce: [u8; aead::NONCE_LEN] = os_random().unwrap();
+        let aad = custody_aad(&policy, last_rec.seq, &last_rec.record_hash);
+        let mut bad_plain = b"not-valid-custody-json".to_vec();
+        let bad_tag = aead::seal_in_place(&key.key, &nonce, &[&aad], &mut bad_plain)
+            .ok()
+            .unwrap();
+        let bad_decode_sealed = JsonValue::obj(vec![
+            ("schema", JsonValue::Int(1)),
+            ("salt", JsonValue::str_val(hex_bytes(&salt))),
+            ("nonce", JsonValue::str_val(hex_bytes(&nonce))),
+            (
+                "witness_seq",
+                JsonValue::Int(i64::try_from(last_rec.seq).unwrap()),
+            ),
+            (
+                "witness_head",
+                JsonValue::str_val(last_rec.record_hash.as_str()),
+            ),
+            ("ciphertext", JsonValue::str_val(hex_bytes(&bad_plain))),
+            ("tag", JsonValue::str_val(hex_bytes(&bad_tag))),
+        ])
+        .to_canonical_string();
+        fs::write(root.join(CUSTODY_FILE), bad_decode_sealed.as_bytes()).unwrap();
+        let mut v_bad_plain = started(&root, Some(PASS));
+        assert_eq!(
+            v_bad_plain.unlock_vault(&me(), PASS),
+            Err(SecretError::Witness("custody_unavailable:partial".into()))
+        );
+        assert_eq!(
+            v_bad_plain.custody_unsettled(),
+            Some("custody_unavailable:partial")
+        );
+        assert_eq!(
+            v_bad_plain.reseal("operator", "WRONG_OLD", NEW_PASS),
+            Err(SecretError::Witness(
+                "custody_unavailable:mismatched".into()
+            ))
+        );
+        assert_eq!(
+            v_bad_plain.custody_unsettled(),
+            Some("custody_unavailable:partial")
+        );
+
+        // 4. Verified-passphrase `unlock_vault` failing AEAD (tampered ciphertext or file sealed
+        //    with an older passphrase) must unsettle custody with text naming both causes, while
+        //    wrong-passphrase `reseal` on good bytes leaves custody settled.
+        let mut tampered = good_sealed.clone();
+        let ct_text = std::str::from_utf8(&good_sealed).unwrap();
+        let ct_pos = ct_text.find("\"ciphertext\":\"").unwrap() + 14;
+        tampered[ct_pos] = if good_sealed[ct_pos] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        fs::write(root.join(CUSTODY_FILE), &tampered).unwrap();
+        let mut v_tampered = started(&root, Some(PASS));
+        assert_eq!(v_tampered.custody_unsettled(), None);
+        assert_eq!(
+            v_tampered.unlock_vault(&me(), PASS),
+            Err(SecretError::Witness(
+                "custody_unavailable:mismatched".into()
+            ))
+        );
+        let mismatch_why = v_tampered
+            .custody_unsettled()
+            .expect("verified-passphrase unlock AEAD failure must unsettle vault")
+            .to_owned();
+        assert!(
+            mismatch_why.contains("custody_unavailable:mismatched")
+                && mismatch_why.contains("damaged")
+                && mismatch_why.contains("older passphrase")
+                && mismatch_why.contains("hosted-plane vault-reseal"),
+            "unexpected mismatch reason: {mismatch_why}"
+        );
+        // Boot-profile refresh and `finish_change` do not clear a proven post-decrypt mismatch.
+        v_tampered.set_observed_boot_profile(valid_boot());
+        assert_eq!(v_tampered.custody_unsettled(), Some(mismatch_why.as_str()));
+        v_tampered.finish_change().unwrap();
+        assert_eq!(v_tampered.custody_unsettled(), Some(mismatch_why.as_str()));
+        // Wrong passphrase on `reseal` leaves that proven mismatch intact.
+        assert_eq!(
+            v_tampered.reseal("operator", "WRONG_OLD", NEW_PASS),
+            Err(SecretError::Witness(
+                "custody_unavailable:mismatched".into()
+            ))
+        );
+        assert_eq!(v_tampered.custody_unsettled(), Some(mismatch_why.as_str()));
+        // Restoring good bytes and unlocking clears it.
+        fs::write(root.join(CUSTODY_FILE), &good_sealed).unwrap();
+        v_tampered.unlock_vault(&me(), PASS).unwrap();
+        assert_eq!(v_tampered.custody_unsettled(), None);
+
+        // Older passphrase mismatch on a server started with a different passphrase unsettles too.
+        let mut v_other_pass = started(&root, Some(NEW_PASS));
+        assert_eq!(
+            v_other_pass.unlock_vault(&me(), NEW_PASS),
+            Err(SecretError::Witness(
+                "custody_unavailable:mismatched".into()
+            ))
+        );
+        assert!(
+            v_other_pass
+                .custody_unsettled()
+                .is_some_and(|why| why.contains("older passphrase") && why.contains("damaged"))
+        );
+
+        // 5. Healthy vault corrupted on disk after open: `set_observed_boot_profile` notices
+        //    the corruption, and once repaired clears the byte-level fault.
+        let mut v_healthy_then_dmg = started(&root, Some(PASS));
+        assert_eq!(v_healthy_then_dmg.custody_unsettled(), None);
+        fs::write(root.join(CUSTODY_FILE), b"{truncated").unwrap();
+        v_healthy_then_dmg.set_observed_boot_profile(valid_boot());
+        assert_eq!(
+            v_healthy_then_dmg.custody_unsettled(),
+            Some("custody_unavailable:partial")
+        );
+        fs::write(root.join(CUSTODY_FILE), &good_sealed).unwrap();
+        v_healthy_then_dmg.set_observed_boot_profile(valid_boot());
+        assert_eq!(v_healthy_then_dmg.custody_unsettled(), None);
+
+        // 6. Byte-level fault recovery without operator passphrase via `finish_change()`.
+        fs::write(root.join(CUSTODY_FILE), b"{truncated").unwrap();
+        let mut v_no_pass = started(&root, None);
+        assert_eq!(
+            v_no_pass.custody_unsettled(),
+            Some("custody_unavailable:partial")
+        );
+        fs::write(root.join(CUSTODY_FILE), &good_sealed).unwrap();
+        v_no_pass.finish_change().unwrap();
+        assert_eq!(v_no_pass.custody_unsettled(), None);
+
+        // 7. Repaired disk where `prepare_restore_custody` succeeds and `record_audit` fails
+        //    cleanly on `Write`: stale disk fault clears immediately, while `PendingUnlock`
+        //    stays unsettled until rename finishes.
+        fs::write(root.join(CUSTODY_FILE), b"{truncated").unwrap();
+        let mut v_clean_write_fail = started(&root, Some(PASS));
+        assert_eq!(
+            v_clean_write_fail.custody_unsettled(),
+            Some("custody_unavailable:partial")
+        );
+        fs::write(root.join(CUSTODY_FILE), &good_sealed).unwrap();
+        fail(&[Write]);
+        assert!(v_clean_write_fail.unlock_vault(&me(), PASS).is_err());
+        assert!(all_failed());
+        assert!(v_clean_write_fail.witness().unsettled().is_none());
+        assert_eq!(
+            v_clean_write_fail.custody_unsettled(),
+            None,
+            "verified restore must clear stale disk fault even if record_audit fails cleanly"
+        );
+
+        fs::remove_file(root.join(CUSTODY_FILE)).unwrap();
+        fs::write(root.join(PENDING_FILE), &good_sealed).unwrap();
+        let mut v_pend_write_fail = started(&root, Some(PASS));
+        assert_eq!(
+            v_pend_write_fail.custody_unsettled(),
+            Some(PENDING_UNLOCK_REASON)
+        );
+        fail(&[Write]);
+        assert!(v_pend_write_fail.unlock_vault(&me(), PASS).is_err());
+        assert!(all_failed());
+        assert_eq!(
+            v_pend_write_fail.custody_unsettled(),
+            Some(PENDING_UNLOCK_REASON),
+            "pending unlock must stay unsettled when record_audit fails before rename"
+        );
+        v_pend_write_fail.unlock_vault(&me(), PASS).unwrap();
+        assert_eq!(v_pend_write_fail.custody_unsettled(), None);
+        fs::remove_dir_all(root).unwrap();
     }
 }

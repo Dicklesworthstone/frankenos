@@ -268,18 +268,17 @@ fn main() -> ExitCode {{
                 drop_reply: false,
                 drop_reply_on_commit: args[11] == "1",
                 require_approval: false,
+                ..Default::default()
             }};
             let w = AcquireWireArgs {{
                 dir: "workspace".to_string(),
                 rel_path: args[7].clone(),
-                ttl: "30m".to_string(),
+                ttl: Some("30m".to_string()),
                 reason: args[8].clone(),
                 dry_run: Some(dry),
                 idempotency_key: opt_str(&args[9]),
-                withhold_holder: None,
-                clearance: None,
             }};
-            (encode_acquire_ipc_frame(&ctx, &w), !dry)
+            (encode_acquire_ipc_frame(&ctx, &w).expect("encode acquire frame"), !dry)
         }}
         "revoke" => {{
             // args: 7=lease 8=expected_token_u64 9=reason 10=key 11=req_app 12=aid 13=atok 14=drop_on_commit
@@ -294,6 +293,9 @@ fn main() -> ExitCode {{
                 drop_reply: false,
                 drop_reply_on_commit: args[14] == "1",
                 require_approval: args[11] == "1",
+                approval_id: opt_str(&args[12]),
+                approval_token: opt_str(&args[13]),
+                ..Default::default()
             }};
             let w = RevokeWireArgs {{
                 lease: args[7].clone(),
@@ -301,12 +303,8 @@ fn main() -> ExitCode {{
                 reason: args[9].clone(),
                 dry_run: Some(false),
                 idempotency_key: opt_str(&args[10]),
-                approval_id: opt_str(&args[12]),
-                approval_token: opt_str(&args[13]),
-                withhold_holder: None,
-                clearance: None,
             }};
-            (encode_revoke_ipc_frame(&ctx, &w), true)
+            (encode_revoke_ipc_frame(&ctx, &w).expect("encode revoke frame"), true)
         }}
         "status" => {{
             // args: 7=operation 8=key 9=grant 10=narrow(0|1)
@@ -321,14 +319,12 @@ fn main() -> ExitCode {{
                 drop_reply: false,
                 drop_reply_on_commit: false,
                 require_approval: false,
+                withhold_holder: if narrow {{ Some(true) }} else {{ None }},
+                clearance: if narrow {{ Some(false) }} else {{ None }},
+                ..Default::default()
             }};
-            let f = encode_status_ipc_frame(
-                &ctx,
-                &args[7],
-                &args[8],
-                if narrow {{ Some(true) }} else {{ None }},
-                if narrow {{ Some(false) }} else {{ None }},
-            );
+            let f = encode_status_ipc_frame(&ctx, &args[7], &args[8])
+                .expect("encode status frame");
             (f, false)
         }}
         "show" => {{
@@ -344,14 +340,15 @@ fn main() -> ExitCode {{
                 drop_reply: false,
                 drop_reply_on_commit: false,
                 require_approval: false,
+                withhold_holder: if narrow {{ Some(true) }} else {{ None }},
+                clearance: Some(!narrow),
+                ..Default::default()
             }};
             let w = ShowWireArgs {{
                 id: args[7].clone(),
                 fields: opt_str(&args[8]),
-                withhold_holder: if narrow {{ Some(true) }} else {{ None }},
-                clearance: Some(!narrow),
             }};
-            (encode_show_ipc_frame(&ctx, &w), false)
+            (encode_show_ipc_frame(&ctx, &w).expect("encode show frame"), false)
         }}
         _ => return ExitCode::from(2),
     }};
