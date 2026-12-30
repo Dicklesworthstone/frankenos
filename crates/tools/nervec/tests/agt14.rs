@@ -309,7 +309,7 @@ fn run_all_other_ten_families_in_fos_lab() {
             lab.write_at(&Request::new(2), &probe, 0, payload).value() == &Err(Failure::Exhausted);
         *calls += 1;
         let allowed = lab
-            .write_at(&Request::new(payload.len() as u64), &probe, 0, payload)
+            .write_at(&Request::new(payload.len()), &probe, 0, payload)
             .value()
             == &Ok(payload.len());
         let ok = denied && allowed;
