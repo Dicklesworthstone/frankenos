@@ -279,6 +279,40 @@ class Gov03UnitTests(unittest.TestCase):
             self.assertIn("LinkedRevisionMismatch", codes_c)
             self.assertIn("CBuildPath", codes_c)
 
+        # 2c. P2-6: Tokio-ecosystem dependencies in any manifest or lockfile are rejected, and
+        #     cross-manifest asupersync divergence across linked closures is caught.
+        with tempfile.TemporaryDirectory(prefix="fos-gov03-tokio-") as td_t:
+            ws_t = copy_minimal_workspace(Path(td_t))
+            man_t = ws_t / "crates" / "services" / "atlasd" / "Cargo.toml"
+            man_t_txt = man_t.read_text(encoding="utf-8")
+            self.assertIn("[dependencies]\n", man_t_txt)
+            man_t.write_text(
+                man_t_txt.replace("[dependencies]\n", '[dependencies]\nhyper-util = "0.1"\n', 1),
+                encoding="utf-8",
+            )
+            lock_t = ws_t / "crates" / "services" / "atlasd" / "Cargo.lock"
+            lock_t.write_text(
+                lock_t.read_text(encoding="utf-8")
+                + '\n[[package]]\nname = "tokio"\nversion = "1.40.0"\n',
+                encoding="utf-8",
+            )
+            errs_t, _ = cc.scan_workspace_manifests(ws_t, lock_data)
+            tokio_crates = {
+                e["crate"] for e in errs_t if e["code"] == "ForbiddenTokioDependency"
+            }
+            self.assertIn("hyper-util", tokio_crates)
+            self.assertIn("tokio", tokio_crates)
+
+        with tempfile.TemporaryDirectory(prefix="fos-gov03-xasup-") as td_x:
+            ws_x = copy_minimal_workspace(Path(td_x))
+            lock_x = ws_x / "crates" / "services" / "atlasd" / "Cargo.lock"
+            orig_lock_x = lock_x.read_text(encoding="utf-8")
+            mutated_lock_x = orig_lock_x.replace('version = "0.7.0"', 'version = "0.6.9"', 1)
+            self.assertNotEqual(mutated_lock_x, orig_lock_x)
+            lock_x.write_text(mutated_lock_x, encoding="utf-8")
+            errs_x, _ = cc.scan_workspace_manifests(ws_x, lock_data)
+            self.assertIn("MultipleAsupersyncLines", {e["code"] for e in errs_x})
+
         # 3. Dangling open_ucrs, bool plan_row, int audited, bool unpublished_count, and null consumer_evidence rejected.
         mut_lock = tomllib.loads(LOCK_FILE.read_text(encoding="utf-8"))
         mut_lock["project"][0]["open_ucrs"] = ["UCR-999"]

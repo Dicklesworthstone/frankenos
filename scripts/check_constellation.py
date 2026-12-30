@@ -40,6 +40,24 @@ C_BUILD_TOOLS = frozenset(
     {"autotools", "bindgen", "cc", "cmake", "cxx-build", "nasm-rs", "pkg-config", "vcpkg"}
 )
 
+
+def _is_tokio_crate(name: str) -> bool:
+    """Doctrine C2: nothing from the Tokio ecosystem, anywhere, ever."""
+    lower = name.lower().replace("_", "-")
+    return (
+        lower == "tokio"
+        or lower.startswith("tokio-")
+        or lower == "hyper"
+        or lower.startswith("hyper-")
+        or lower == "tower"
+        or lower.startswith("tower-")
+        or lower == "tonic"
+        or lower.startswith("tonic-")
+        or lower == "axum"
+        or lower.startswith("axum-")
+        or lower in ("mio", "reqwest", "warp")
+    )
+
 VALID_UCR_STATES = frozenset({"open", "verified", "closed-with-consumer-evidence"})
 VALID_C_POLICIES = frozenset(
     {"temporary-with-exit", "confined-zone", "excluded-native", "out-of-scope"}
@@ -1139,6 +1157,18 @@ def check_linked_closure(
                     chain=chain,
                 )
             )
+    # Doctrine C2: nothing from the Tokio ecosystem, anywhere, ever.
+    for pkg_name in sorted({p["name"] for p in packages if _is_tokio_crate(p["name"])}):
+        chain = ways.get(pkg_name, [pkg_name])
+        errors.append(
+            make_error(
+                "ForbiddenTokioDependency",
+                f"{rel_manifest} resolves forbidden Tokio-ecosystem crate {pkg_name!r}: {' -> '.join(chain)}",
+                manifest=rel_manifest,
+                crate=pkg_name,
+                chain=chain,
+            )
+        )
     # A closure without either has nothing to converge. For an image that would be suspicious.
     if raptorq:
         profile = {"image": rel_manifest, "asupersync_entries": asupersync, "raptorq_entries": raptorq}
@@ -1287,6 +1317,17 @@ def scan_workspace_manifests(
                             )
                         )
 
+                if _is_tokio_crate(pkg_name):
+                    errors.append(
+                        make_error(
+                            "ForbiddenTokioDependency",
+                            f"{rel_manifest} [{section}] depends on forbidden Tokio-ecosystem crate {pkg_name!r} (Doctrine C2)",
+                            manifest=rel_manifest,
+                            section=section,
+                            crate=pkg_name,
+                        )
+                    )
+
                 norm_pkg = _norm_crate_name(pkg_name)
                 if norm_pkg in known_suite_names:
                     if manifest not in linking_manifests:
@@ -1315,10 +1356,23 @@ def scan_workspace_manifests(
             )
 
     closures = []
+    cross_asupersync: dict[str, list[str]] = {}
     for manifest in linking_manifests:
         closure_errors, closure = check_linked_closure(manifest, workspace_root, lock_data)
         errors.extend(closure_errors)
         closures.append(closure)
+        for line in closure.get("asupersync", []):
+            cross_asupersync.setdefault(line, []).append(str(closure.get("manifest", manifest)))
+
+    if len(cross_asupersync) > 1:
+        errors.append(
+            make_error(
+                "MultipleAsupersyncLines",
+                f"Workspace manifests diverge across {len(cross_asupersync)} asupersync lines: "
+                + ", ".join(f"{line} ({', '.join(ms)})" for line, ms in sorted(cross_asupersync.items())),
+                lines={line: ms for line, ms in sorted(cross_asupersync.items())},
+            )
+        )
 
     summary = {
         "manifests_scanned": len(manifests),
