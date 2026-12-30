@@ -2228,6 +2228,11 @@ impl Script<'_> {
             Ok(Got::Consumer(key)) => {
                 drop(slots);
                 self.install(key);
+                // By chance alone hardly any handle fits to a use with which a device can go on.
+                if self.one_in(2) {
+                    let again = Deed::Resume(key);
+                    self.call(What::Use(who, table, handle, again)).ok();
+                }
             }
             Ok(Got::Revoked(revoked)) => {
                 remember(&mut slots.revoked, REVOKED, pick, revoked);
@@ -2829,7 +2834,8 @@ struct Cast {
     /// Two handles in the table of `child`: to an object, and one that stands for `region`.
     inside: HandleValue,
     above: HandleValue,
-    mapping: ConsumerKey,
+    /// A device can go on with it.
+    resting: ConsumerKey,
     device: ConsumerKey,
     /// Its cell is revoked.
     dma: ConsumerKey,
@@ -2996,7 +3002,7 @@ impl Cast {
             script.install(key);
             Ok(key)
         };
-        let mapping = register(second, region, ConsumerKind::Mapping, false)?;
+        let resting = register(second, region, ConsumerKind::DeviceDma, false)?;
         let device = register(second, side, ConsumerKind::IoBuffer, true)?;
         let dma = register(third, region, ConsumerKind::DeviceDma, false)?;
         register(given, side, ConsumerKind::IoBuffer, true)?;
@@ -3029,7 +3035,7 @@ impl Cast {
             top,
             inside,
             above,
-            mapping,
+            resting,
             device,
             dma,
             revoked,
@@ -3214,7 +3220,7 @@ impl Cast {
                 },
             ),
             What::DeviceDone(self.device),
-            What::GiveBack(self.here, self.mapping),
+            What::GiveBack(self.here, self.resting),
             What::GiveBack(self.aside, self.device),
             What::Take(self.revoked),
             What::Take(self.stale),
@@ -3275,7 +3281,7 @@ impl Cast {
                     kind: ConsumerKind::IoBuffer,
                     device: false,
                 }),
-                Deed::Resume(self.mapping),
+                Deed::Resume(self.resting),
                 Deed::Resume(self.device),
                 Deed::Resume(self.dma),
                 Deed::IsRetired,

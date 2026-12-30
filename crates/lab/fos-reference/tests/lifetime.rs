@@ -1477,6 +1477,64 @@ fn fos_gmu0o_9_reference_eleven_kinds_severity_commutativity_and_grace() {
     assert_ne!(grace_cap(16, u), grace_cap(16, s));
 
     consumer_device_resumes_oob_returns_stale_and_installed_requires_installing_stage();
+    a_use_stays_with_its_region();
+}
+
+/// A device that works keeps the region that pays for it from closing. So only that region lets one
+/// go on, and only by a handle to the same part of the object.
+fn a_use_stays_with_its_region() {
+    use fos_reference::several::Member;
+    use fos_reference::several::objects::{Condition, Kind, Marks, Thing};
+
+    let grant = |cost| Budget {
+        cpu: 64 * cost,
+        ..Budget::cost(cost)
+    };
+    let mut m = Model::with_funded_close(grant(2)).expect("funded root");
+    let who = Member::first(ROOT);
+    let table = m.make_table(ROOT, 16, 8).expect("table");
+    let below = m.open_below(who, grant(1), None).expect("child");
+    let thing = Thing {
+        kind: Kind::Memory,
+        home: ROOT,
+        label: 0,
+        value: 0,
+        pages: 0,
+        pinned: false,
+        custody: false,
+        condition: Condition::Live,
+        behind: None,
+        region: None,
+    };
+    let all = Rights::READ
+        .with(Rights::DMA)
+        .with(Rights::DUPLICATE)
+        .with(Rights::DERIVE);
+    let (_, plain) = m
+        .make(who, table, thing, all, Marks::default())
+        .expect("object");
+    let (_, derived, _) = m.derive((who, table, plain), all, true).expect("cell");
+
+    let mut uses = |handle, needs, region| {
+        let id = m.register((who, table, handle), needs, region, false);
+        let id = id.expect("use");
+        assert_eq!(m.installed(id), Ok(false));
+        id
+    };
+    let own = uses(plain, Rights::DMA, ROOT);
+    let other = uses(plain, Rights::DMA, below);
+    let buffer = uses(plain, Rights::READ, ROOT);
+    let behind = uses(derived, Rights::DMA, ROOT);
+    for (handle, id, want) in [
+        (plain, other, Err(Refusal::Denied)),
+        (plain, buffer, Err(Refusal::WrongKind)),
+        (plain, behind, Err(Refusal::Denied)),
+        (derived, own, Err(Refusal::Denied)),
+        (plain, own, Ok(())),
+        (derived, behind, Ok(())),
+    ] {
+        assert_eq!(m.device_resumes((who, table, handle), id), want);
+    }
 }
 
 fn consumer_device_resumes_oob_returns_stale_and_installed_requires_installing_stage() {

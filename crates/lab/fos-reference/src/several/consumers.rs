@@ -34,6 +34,8 @@ pub struct Consumer {
     pub stage: Stage,
     /// A device works with it.
     pub device: bool,
+    /// What the handle had to allow.
+    needs: Rights,
     cell: Option<usize>,
 }
 
@@ -178,6 +180,7 @@ impl Model {
             region,
             stage: Stage::Installing,
             device,
+            needs,
             cell: name.cell,
         });
         Ok(consumers.len() - 1)
@@ -214,10 +217,16 @@ impl Model {
         let Some(entry) = self.consumers().get(id).copied() else {
             return Err(Refusal::Stale);
         };
-        if entry.object != name.object {
+        if entry.object != name.object || by.0.region != entry.region {
             return Err(Refusal::Denied);
         }
         let one = *self.consumer(id)?;
+        if one.needs != Rights::DMA {
+            return Err(Refusal::WrongKind);
+        }
+        if name.cell != one.cell {
+            return Err(Refusal::Denied);
+        }
         if self.is_void((one.object, one.cell)) {
             return Err(Refusal::Revoked);
         }
