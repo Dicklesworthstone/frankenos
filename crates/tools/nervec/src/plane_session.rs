@@ -84,7 +84,11 @@ pub fn socket_path_too_long(err: &io::Error) -> Option<&SocketPathTooLong> {
 }
 
 fn shell_arg(path: &Path) -> String {
-    let raw = path.display().to_string();
+    shell_word(path.display().to_string())
+}
+
+/// This text as one word of a command.
+pub(crate) fn shell_word(raw: String) -> String {
     let plain = !raw.is_empty()
         && raw.bytes().all(|b| {
             b.is_ascii_alphanumeric()
@@ -95,6 +99,19 @@ fn shell_arg(path: &Path) -> String {
     } else {
         format!("'{}'", raw.replace('\'', "'\\''"))
     }
+}
+
+/// The error code of `LimitNotKept`.
+pub const SESSION_LIMIT_NOT_KEPT_CODE: &str = "SESSION_LIMIT_NOT_KEPT";
+
+/// The plane registered a session, and then the file of its secret could not be changed
+/// (`fos-j446s`). It may still say what the session before could do, and the next one is
+/// made after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LimitNotKept {
+    pub message: String,
+    /// The command that repairs the folder or the file, if that is what stood in the way.
+    pub fix: Option<String>,
 }
 
 fn store_refused(message: String, fix: String) -> io::Error {
@@ -669,13 +686,13 @@ impl PlaneSession {
 
     /// The plane has registered this session as the user asked for it. If the file says
     /// something else about it, the plane did not know the secret. Then the file follows,
-    /// so that the next session is like this one.
-    pub fn registered(&mut self) -> io::Result<()> {
+    /// so that the next session is like this one. If that fails, the same call repairs it.
+    pub fn registered(&mut self) -> Result<(), LimitNotKept> {
         let Some(read_only) = self.wanted.filter(|wanted| *wanted != self.read_only) else {
             return Ok(());
         };
         if let (Some(file), Some(secret)) = (&self.file, &self.secret) {
-            change(
+            let changed = change(
                 self.store.as_deref(),
                 self.store_id,
                 file,
@@ -689,7 +706,24 @@ impl PlaneSession {
                         Ok((Saved { secret, read_only }, true))
                     }
                 },
-            )?;
+            );
+            if let Err(e) = changed {
+                let (this, next) = if read_only {
+                    ("as read-only", "have all rights")
+                } else {
+                    ("with all rights", "be read-only")
+                };
+                return Err(LimitNotKept {
+                    message: format!(
+                        "the plane registered this session {this}, but `{}` could not be changed, so the next session may {next}: {e}",
+                        file.display()
+                    ),
+                    // In another folder this session is unknown.
+                    fix: session_store_refused(&e)
+                        .map(|refused| refused.fix.clone())
+                        .filter(|fix| fix != EXPORT_PRIVATE_STORE_FIX),
+                });
+            }
         }
         self.read_only = read_only;
         Ok(())
@@ -1810,9 +1844,29 @@ mod tests {
         assert!(!wide.read_only() && wide.secret() != later.secret());
         assert_eq!(said(), format!("{}\n", wide.secret().unwrap()));
 
-        // A server that did not know this secret took it as read-only at once.
+        // A server that did not know this secret took it as read-only at once. While a
+        // folder is where the new file goes, the old one stays, and then the same call
+        // changes it.
+        let in_the_way = file.with_file_name(".new");
+        fs::create_dir(&in_the_way).unwrap();
         let mut again = open();
         again.register_as(true);
+        let unkept = again.registered().unwrap_err();
+        assert!(
+            unkept.message.contains("next session may have all rights"),
+            "{unkept:?}"
+        );
+        assert!(unkept.fix.is_none() && !again.read_only(), "{unkept:?}");
+        assert_eq!(said(), format!("{}\n", wide.secret().unwrap()));
+        fs::remove_dir(&in_the_way).unwrap();
+        // The advice to take another folder would not help this session.
+        let lock = file.with_file_name(".lock");
+        fs::rename(&lock, dir.join("lock")).unwrap();
+        std::os::unix::fs::symlink(dir.join("lock"), &lock).unwrap();
+        let unkept = again.registered().unwrap_err();
+        assert!(unkept.message.contains("symbolic link"), "{unkept:?}");
+        assert!(unkept.fix.is_none() && !open().read_only(), "{unkept:?}");
+        fs::remove_file(&lock).unwrap();
         again.registered().unwrap();
         assert!(again.secret() == wide.secret() && open().read_only());
         assert_eq!(said(), limited(&again));

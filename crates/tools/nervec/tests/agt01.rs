@@ -6505,12 +6505,12 @@ fn nervec_secret_stdin_survives_session_introduction_retry() {
     let bad_out = bad_child.wait_with_output().expect("wait bad child");
     bad_stop.store(true, Ordering::Release);
     let bad_count = bad_peer.join().expect("join bad peer");
-    assert_eq!(
-        bad_out.status.code(),
-        Some(7),
-        "mismatched session.register request_id must fail with exit 7: {}",
-        String::from_utf8_lossy(&bad_out.stdout)
-    );
+    // The registration was sent, and nobody knows whose answer this is.
+    let shown = String::from_utf8_lossy(&bad_out.stdout).into_owned();
+    assert_eq!(bad_out.status.code(), Some(11), "{shown}");
+    let reply = parse_json(shown.trim()).expect("a reply in JSON");
+    let wrote = reply.get("error").and_then(|e| e.get("wrote")?.as_str());
+    assert_eq!(wrote, Some("unknown"), "{shown}");
     assert_eq!(
         bad_count, 2,
         "must not retry main command after mismatched session.register reply"
@@ -12133,6 +12133,180 @@ fn fos_j446s_nervec_keeps_a_session_read_only() {
     assert_eq!(exit, Some(0), "{reply:?}");
     drop(guard);
     fs::remove_dir_all(root).expect("remove the test's own folder");
+}
+
+/// The plane takes a session as read-only, and then the file of its secret cannot say so.
+/// The command must not claim that nothing was done, and the same command repairs it.
+#[test]
+fn fos_j446s_a_registration_that_the_file_cannot_follow_is_no_refusal() {
+    use nervec::contract_kit::validate_agent_envelope;
+    use nervec::plane_session::{Next, PlaneSession};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("resolve repo root");
+    let nerve = repo_root.join("nerve/plane.nerve");
+    let (guard, root, sessions, nerve_sock) = start_hosted_plane_workspace("unkept", &[]);
+    let run_fos = |method: &[&str]| -> (Option<i32>, JsonValue) {
+        let out = Command::new(env!("CARGO_BIN_EXE_nervec"))
+            .args(["fos", "--nerve", nerve.to_str().expect("nerve utf8")])
+            .args(method)
+            .args(["--principal", "eve", "--format", "json", "--plane-socket"])
+            .arg(&nerve_sock)
+            .env("FOS_SESSION_DIR", &sessions)
+            .output()
+            .expect("invoke nervec fos");
+        let shown = String::from_utf8_lossy(&out.stdout).into_owned();
+        let reply = parse_json(shown.trim())
+            .unwrap_or_else(|e| panic!("{method:?}: {e}: {shown}{:?}", out.stderr));
+        (out.status.code(), reply)
+    };
+
+    // A session with all rights in the file, whose secret this plane has never seen.
+    let store = Some(sessions.clone());
+    let mut own = PlaneSession::kept_in(store, &nerve_sock, "eve").expect("open the store");
+    let next = own.after(Some("SESSION_REQUIRED")).expect("keep a secret");
+    assert_eq!(next, Next::Introduce);
+    let secret = own.secret().expect("a secret").to_owned();
+    let sockets = fs::read_dir(&sessions).expect("list the sockets");
+    let folders: Vec<_> = sockets.map(|dir| dir.expect("a socket").path()).collect();
+    assert_eq!(folders.len(), 1, "{folders:?}");
+    let kept = || fs::read_to_string(folders[0].join("eve")).expect("read the session of eve");
+    assert_eq!(kept(), format!("{secret}\n"));
+
+    let not_kept = |label: &str, repair: Option<String>| {
+        let (exit, reply) = run_fos(&["session", "register", "--read-only"]);
+        assert_eq!(exit, Some(10), "[{label}] {reply:?}");
+        validate_agent_envelope(&reply, &[]).unwrap_or_else(|e| panic!("[{label}] {e:?}"));
+        let error = reply.get("error").expect("an error");
+        let text = |key: &str| error.get(key).and_then(JsonValue::as_str);
+        assert_eq!(text("code"), Some("SESSION_LIMIT_NOT_KEPT"), "[{label}]");
+        assert_eq!(text("wrote"), Some("partial"), "[{label}] {reply:?}");
+        assert_eq!(error.get("retryable"), Some(&JsonValue::Bool(false)));
+        let message = text("message").expect("a message");
+        assert!(
+            message.contains("may have all rights"),
+            "[{label}] {message}"
+        );
+        let commands: Vec<_> = error
+            .get("fix")
+            .and_then(JsonValue::as_array)
+            .expect("a list of repairs")
+            .iter()
+            .filter_map(|fix| fix.get("command")?.as_str().map(str::to_owned))
+            .collect();
+        let again = format!(
+            "fos session register --read-only --principal eve --plane-socket {}",
+            nerve_sock.display()
+        );
+        let wanted: Vec<_> = repair.into_iter().chain([again]).collect();
+        assert_eq!(commands, wanted, "[{label}]");
+        assert_eq!(kept(), format!("{secret}\n"), "[{label}] the file");
+        // The plane did register it, and as read-only.
+        let send = ["mail", "send", "--recipient", "ann", "--subject", "no"];
+        let (exit, reply) = run_fos(&[&send[..], &["--idempotency-key", label]].concat());
+        assert_eq!(exit, Some(5), "[{label}] {reply:?}");
+        let code = reply.get("error").and_then(|e| e.get("code"));
+        assert_eq!(
+            code.and_then(JsonValue::as_str),
+            Some("PERMISSION_DENIED"),
+            "[{label}] {reply:?}"
+        );
+    };
+    // A folder where the new file goes, and a lock that everybody could write to.
+    let staged = folders[0].join(".new");
+    fs::create_dir(&staged).expect("put a folder in the way");
+    not_kept("k-folder", None);
+    fs::remove_dir(&staged).expect("take the folder away");
+    let lock = folders[0].join(".lock");
+    let mode = |bits| fs::set_permissions(&lock, fs::Permissions::from_mode(bits)).expect("chmod");
+    mode(0o666);
+    not_kept("k-lock", Some(format!("chmod 600 {}", lock.display())));
+    mode(0o600);
+
+    let (exit, reply) = run_fos(&["session", "register", "--read-only"]);
+    assert_eq!(exit, Some(0), "{reply:?}");
+    assert_eq!(kept(), format!("{secret} read-only\n"));
+    drop(guard);
+    fs::remove_dir_all(root).expect("remove the test's own folder");
+}
+
+/// The plane asks for a session. Then its answer to `session.register` is lost, or it is
+/// gone before that request. Only in the second case is it certain that it wrote nothing.
+#[test]
+fn fos_j446s_a_lost_answer_to_a_registration_is_an_unknown_outcome() {
+    use nervec::contract_kit::validate_agent_envelope;
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::process::Command;
+
+    fn next(listener: &UnixListener) -> (UnixStream, String, String) {
+        let (stream, _) = listener.accept().expect("a request");
+        let mut line = String::new();
+        BufReader::new(&stream)
+            .read_line(&mut line)
+            .expect("read the request");
+        let request = parse_json(line.trim()).expect("a request in JSON");
+        let text = |key: &str| {
+            request
+                .get(key)
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+        };
+        let id = text("request_id").expect("request_id");
+        (stream, id, text("method").expect("method"))
+    }
+
+    let nerve = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../nerve/plane.nerve");
+    for (label, hears, exit, code, wrote) in [
+        ("lost", true, 11, "OUTCOME_UNKNOWN", "unknown"),
+        ("gone", false, 7, "TRANSPORT_INTERRUPTED", "none"),
+    ] {
+        let dir = socket_dir(&format!("j446s-{label}"));
+        let sock = dir.join("nerve.sock");
+        let listener = UnixListener::bind(&sock).expect("bind the plane's socket");
+        let plane = std::thread::spawn(move || {
+            let (mut stream, id, first) = next(&listener);
+            // Without this listener nobody can connect any more.
+            let listener = hears.then_some(listener);
+            let refusal = format!(
+                r#"{{"ok":false,"meta":{{"anchor":"w1_1_ab","request_id":"{id}"}},"error":{{"code":"SESSION_REQUIRED","class":"denied","message":"register first","wrote":"none","retryable":false}}}}"#
+            );
+            writeln!(stream, "{refusal}").expect("ask for a session");
+            // The second request arrives, and its connection ends without an answer.
+            (first, listener.map(|listener| next(&listener).2))
+        });
+        let out = Command::new(env!("CARGO_BIN_EXE_nervec"))
+            .args(["fos", "--nerve", nerve, "mail", "send", "--recipient"])
+            .args(["ann", "--subject", "no", "--idempotency-key", label])
+            .args(["--principal", "eve", "--format", "json", "--plane-socket"])
+            .arg(&sock)
+            .env("FOS_SESSION_DIR", dir.join("sessions"))
+            .output()
+            .expect("invoke nervec fos");
+        let shown = String::from_utf8_lossy(&out.stdout).into_owned();
+        let reply = parse_json(shown.trim()).expect("a reply in JSON");
+        assert_eq!(out.status.code(), Some(exit), "[{label}] {shown}");
+        validate_agent_envelope(&reply, &[]).unwrap_or_else(|e| panic!("[{label}] {e:?}"));
+        let error = reply.get("error").expect("an error");
+        let text = |key: &str| error.get(key).and_then(JsonValue::as_str);
+        assert_eq!((text("code"), text("wrote")), (Some(code), Some(wrote)));
+        let retry = error.get("retryable");
+        assert_eq!(retry, Some(&JsonValue::Bool(!hears)), "[{label}] {shown}");
+        let question = format!(
+            "fos agent show --name eve --principal eve --plane-socket {}",
+            sock.display()
+        );
+        assert_eq!(shown.contains(&question), hears, "[{label}] {shown}");
+        let (first, second) = plane.join().expect("the plane");
+        assert_eq!(first, "mail.send", "[{label}]");
+        let wanted = hears.then_some("session.register");
+        assert_eq!(second.as_deref(), wanted, "[{label}]");
+        fs::remove_dir_all(dir).expect("remove the test's own folder");
+    }
 }
 
 #[test]

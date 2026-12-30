@@ -22,9 +22,9 @@ use crate::hosted::{
 use crate::json::{JsonValue, parse_canonical_u64_str, parse_json};
 use crate::parser::{BUILTIN_TYPES, parse_and_validate};
 use crate::plane_session::{
-    Deadline, Next, PlaneSession, SESSION_STORE_REFUSED_CODE, check_unix_socket_path,
-    connect_agent_socket, refuse_operator_socket, session_store_refused, socket_path_too_long,
-    unique,
+    Deadline, Next, PlaneSession, SESSION_LIMIT_NOT_KEPT_CODE, SESSION_STORE_REFUSED_CODE,
+    check_unix_socket_path, connect_agent_socket, refuse_operator_socket, session_store_refused,
+    shell_word, socket_path_too_long, unique,
 };
 use crate::secret_input;
 use crate::sha256::sha256_hex;
@@ -1127,6 +1127,7 @@ fn introduce(
     secret: &str,
     read_only: bool,
     deadline: Deadline,
+    sent: &mut bool,
 ) -> io::Result<JsonValue> {
     let id = format!("nervec-fos-session-{:016x}", unique());
     let limit = read_only.then_some(("read_only", JsonValue::Bool(true)));
@@ -1143,6 +1144,7 @@ fn introduce(
     let mut stream = connect_agent_socket(sock, expected_target)?;
     stream.set_read_timeout(Some(deadline.patience()))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    *sent = true;
     stream.write_all(format!("{}\n", frame.to_canonical_string()).as_bytes())?;
     let mut line = String::new();
     let n = BufReader::new(stream.take(MAX_DYNAMIC_REPLY_BYTES + 1)).read_line(&mut line)?;
@@ -1162,6 +1164,25 @@ fn introduce(
         ));
     }
     Ok(reply)
+}
+
+/// The command that registers the caller's own session, or finds it registered.
+fn register_command(principal: &str, sock: &str, read_only: bool) -> String {
+    format!(
+        "fos session register{} --principal {} --plane-socket {}",
+        if read_only { " --read-only" } else { "" },
+        shell_word(principal.into()),
+        shell_word(sock.into()),
+    )
+}
+
+/// The command that asks whether the caller's own session is open.
+fn session_query(principal: &str, sock: &str) -> String {
+    let name = shell_word(principal.into());
+    format!(
+        "fos agent show --name {name} --principal {name} --plane-socket {}",
+        shell_word(sock.into()),
+    )
 }
 
 /// The command that asks what became of a change of this service whose reply was
@@ -2796,6 +2817,7 @@ impl FosRuntime {
             } else {
                 None
             };
+            let mut sent = false;
             let introduced = match own_session.as_mut().map(|own| (own.after(refusal), own)) {
                 Some((Ok(Next::Introduce), own)) => introduce(
                     connect_sock,
@@ -2804,15 +2826,10 @@ impl FosRuntime {
                     own.secret().unwrap_or_default(),
                     own.read_only(),
                     deadline,
+                    &mut sent,
                 )
                 .map(Some),
                 Some((Err(e), _)) => Err(e),
-                Some((Ok(Next::Answer), own))
-                    if wire_method == "session.register"
-                        && parsed.get("ok") == Some(&JsonValue::Bool(true)) =>
-                {
-                    own.registered().map(|()| None)
-                }
                 Some((Ok(Next::Answer), _)) | None => Ok(None),
             };
             match introduced {
@@ -2830,6 +2847,22 @@ impl FosRuntime {
                             "none",
                             false,
                             &refused.fix,
+                            format,
+                            meta_full,
+                        );
+                    }
+                    if sent {
+                        return self.err_reply(
+                            11,
+                            "OUTCOME_UNKNOWN",
+                            "unknown_outcome",
+                            &format!(
+                                "no answer from {sock} to `session.register`: {e}. The plane may have opened the session. The command itself was not sent. Ask whether the session is open before you give it again"
+                            ),
+                            &spec.interface,
+                            "unknown",
+                            false,
+                            &session_query(eff_principal, &sock),
                             format,
                             meta_full,
                         );
@@ -2854,6 +2887,28 @@ impl FosRuntime {
         let peer_anchor = peer_anchor_from_meta(parsed.get("meta"));
         self.peer_anchor = Some(peer_anchor.clone());
         let mut ok = parsed.get("ok").and_then(JsonValue::as_bool);
+        // The plane has registered the session, whatever becomes of the file.
+        if wire_method == "session.register"
+            && ok == Some(true)
+            && let Some(Err(unkept)) = own_session.as_mut().map(PlaneSession::registered)
+        {
+            let limited = wire_args.contains(&("read_only", JsonValue::Bool(true)));
+            let again = register_command(eff_principal, &sock, limited);
+            let message = format!("{}. The same command repairs it", unkept.message);
+            let fix = unkept.fix.iter().chain([&again]);
+            return self.err_reply_inner(
+                10,
+                SESSION_LIMIT_NOT_KEPT_CODE,
+                "partial",
+                &message,
+                &spec.interface,
+                "partial",
+                false,
+                fix.map(|command| self.repair(command)).collect(),
+                format,
+                meta_full,
+            );
+        }
         let warned = warnings_of(&parsed);
         let schema = method_def.schema_name(&svc_def.name, iface.major);
         // The class of a refusal decides the exit code. A reply without one says

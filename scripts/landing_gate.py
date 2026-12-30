@@ -511,6 +511,8 @@ ISOLATED = {
                 "nervec_schema_and_wire_match_real_plane_contract_arguments",
                 "workspace_compare_with_removed_file_passes_real_hosted_plane",
                 "fos_j446s_nervec_keeps_a_session_read_only",
+                "fos_j446s_a_registration_that_the_file_cannot_follow_is_no_refusal",
+                "fos_j446s_a_lost_answer_to_a_registration_is_an_unknown_outcome",
                 "validator_refuses_uncompilable_rust_and_nested_untrusted_compiles_clean",
                 "real_plane_previews_match_declared_preview_report_across_methods",
                 "real_plane_repeated_calls_checked_against_declared_replay_fields",

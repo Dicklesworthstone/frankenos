@@ -1524,9 +1524,6 @@ impl PlaneClient {
             None => PlaneSession::of(&self.sock_path, principal)
                 .map_err(|e| map_session_err("connect", e))?,
         };
-        if method == "session.register" {
-            session.register_as(args.get("read_only") == Some(&JsonVal::Bool(true)));
-        }
         if session.secret().is_none() {
             // A caller without a saved session will resend with a 76-byte session secret
             // (`fos-session-` + 64 hex chars) after `session.register`; refuse before opening
@@ -1597,10 +1594,6 @@ impl PlaneClient {
                     match reply {
                         Ok(rep) => {
                             self.heard = true;
-                            if method == "session.register" {
-                                let kept = session.registered();
-                                kept.map_err(|e| map_session_err("a session with", e))?;
-                            }
                             return Ok((rep, kept_secret));
                         }
                         Err(err @ PlaneError::Remote { .. }) => {
